@@ -2582,6 +2582,9 @@ impl Browser {
             if sandbox.navigation_blocked {
                 dom.set_navigation_sandboxed(true);
             }
+            if sandbox.automatic_features_blocked {
+                dom.set_automatic_features_sandboxed(true);
+            }
             if sandbox.forms_blocked {
                 dom.set_forms_sandboxed(true);
             }

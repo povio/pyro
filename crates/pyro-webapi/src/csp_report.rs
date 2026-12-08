@@ -504,11 +504,37 @@ type Planned = (Url, Delivery, String);
 /// names a group, that group's endpoint gets the report, and nothing goes out when the document
 /// has no endpoint of that name. Otherwise each http(s) `report-uri` gets one, resolved against
 /// the violation's URL.
+#[cfg(test)]
 fn plan(page: &PageDom, v: &Violation, targets: &ReportTargets) -> Vec<Planned> {
+    plan_with(page, v, targets, None)
+}
+
+fn plan_with(
+    page: &PageDom,
+    v: &Violation,
+    targets: &ReportTargets,
+    response: Option<(&Url, Option<&str>)>,
+) -> Vec<Planned> {
     let mut state = page.csp_reports.borrow_mut();
     let state = state.for_doc(page.document());
     if let Some(group) = &targets.group {
-        let Some(endpoint) = state.endpoint(group).or_else(|| crate::reporting_store::report_to_endpoint(page, group)) else {
+        let endpoint = if let Some((base, headers)) = response {
+            let (endpoints, report_to) = match headers.and_then(|v| v.split_once('\n')) {
+                Some((e, r)) => ((!e.is_empty()).then_some(e), Some(r)),
+                None => (headers, None),
+            };
+            if let (Some(report_to), true) = (report_to, pyro_net::is_potentially_trustworthy_url(base)) {
+                crate::reporting_store::apply_report_to(&page.context_services(), base, report_to);
+            }
+            let own = endpoints
+                .filter(|_| pyro_net::is_potentially_trustworthy_url(base))
+                .map(|e| parse_reporting_endpoints(e, base))
+                .and_then(|list| list.into_iter().rfind(|(n, _)| n == group).map(|(_, u)| u));
+            own.or_else(|| crate::reporting_store::report_to_endpoint_for(page, base, group))
+        } else {
+            state.endpoint(group).or_else(|| crate::reporting_store::report_to_endpoint(page, group))
+        };
+        let Some(endpoint) = endpoint else {
             return Vec::new();
         };
         if !state.take_slot() {
@@ -568,14 +594,41 @@ pub(crate) fn completed(page: &PageDom, v: &Violation) -> Violation {
 /// Delivers the reports of violation `v` of the page's document to `targets` (CSP 3 "report a
 /// violation", after its event). Returns the number of requests started.
 pub fn report_violation(page: &Rc<PageDom>, v: &Violation, targets: &ReportTargets) -> usize {
-    report_violation_from(page, v, targets, None)
+    report_violation_inner(page, v, targets, None, None)
 }
 
-/// [`report_violation`] for a violation of a response that never became a document (a
-/// `frame-ancestors` one): `page` only supplies the network and the slots, and `origin` (the
-/// response's, `None`: the page's) is the report request's origin, so a report to the embedder's
-/// origin is cross-origin for it and carries no cookies.
+/// Delivers reports of a blocked navigation response (`frame-ancestors`), resolving `report-to`
+/// groups against `response_url` and `reporting_headers` rather than the parent document.
+pub fn report_response_violation(
+    page: &Rc<PageDom>,
+    v: &Violation,
+    targets: &ReportTargets,
+    response_url: &str,
+    reporting_headers: Option<&str>,
+) -> usize {
+    let base = Url::parse(response_url).ok();
+    let origin = base.as_ref().map(|u| u.origin().ascii_serialization());
+    report_violation_inner(
+        page,
+        v,
+        targets,
+        origin.as_deref(),
+        base.as_ref().map(|b| (b, reporting_headers)),
+    )
+}
+
+/// [`report_violation`] for a violation of a response that never became a document.
 pub fn report_violation_from(page: &Rc<PageDom>, v: &Violation, targets: &ReportTargets, origin: Option<&str>) -> usize {
+    report_violation_inner(page, v, targets, origin, None)
+}
+
+fn report_violation_inner(
+    page: &Rc<PageDom>,
+    v: &Violation,
+    targets: &ReportTargets,
+    origin: Option<&str>,
+    response: Option<(&Url, Option<&str>)>,
+) -> usize {
     if targets.group.is_none() && targets.uris.is_empty() {
         return 0;
     }
@@ -602,7 +655,7 @@ pub fn report_violation_from(page: &Rc<PageDom>, v: &Violation, targets: &Report
         }
     }
     let mut started = 0;
-    for (endpoint, delivery, body) in plan(page, &v, targets) {
+    for (endpoint, delivery, body) in plan_with(page, &v, targets, response) {
         let mut request = report_request(page, endpoint, delivery, body);
         if let Some(origin) = origin {
             request.origin = Some(origin.to_owned());

@@ -815,6 +815,7 @@ impl Browser {
             dom.set_image_source(node, picture_source.as_deref());
         }
         let top_credentials = self.page(page.page).and_then(|p| p.top_credentials.clone());
+        let mut blocked_credentials_url = None;
         let source = {
             let dom = bindings.dom.borrow();
             match picture_source.as_deref().or(dom.get_attribute(node, "src").ok().flatten()) {
@@ -837,9 +838,13 @@ impl Browser {
                         if u.username().is_empty() && u.password().is_none() {
                             return true;
                         }
-                        top_credentials.as_ref().is_some_and(|(orig, user, pass)| {
+                        let allowed = top_credentials.as_ref().is_some_and(|(orig, user, pass)| {
                             u.origin() == *orig && u.username() == user && u.password() == pass.as_deref()
-                        })
+                        });
+                        if !allowed {
+                            blocked_credentials_url = Some(u.clone());
+                        }
+                        allowed
                     })
                     .map_or(Source::Invalid, |u| Source::Url(u.to_string())),
             }
@@ -970,6 +975,18 @@ impl Browser {
             Source::Url(url) => url,
             Source::None | Source::Invalid => {
                 let invalid = matches!(source, Source::Invalid);
+                if let Some(parsed) = blocked_credentials_url.take() {
+                    if !bindings.is_image_document_url(parsed.as_str()) {
+                        let mut check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                        check.is_imageset = pyro_webapi::resource_timing::element_initiator(
+                            &bindings.dom.borrow(),
+                            node,
+                            pyro_webapi::resource_timing::Initiator::Img,
+                        ) == pyro_webapi::resource_timing::Initiator::Imageset;
+                        let img_loc = bindings.take_image_source_location(node);
+                        let _ = pyro_webapi::csp::check_request_located(&bindings, check, None, img_loc.as_ref());
+                    }
+                }
                 let mut state = self.doc_mut(page).expect("page");
                 state.images.entries.remove(&node);
                 state.images.offers.retain(|(_, owner, ..)| *owner != node);

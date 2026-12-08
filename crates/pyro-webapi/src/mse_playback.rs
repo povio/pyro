@@ -603,7 +603,11 @@ pub(super) fn refresh(p: &Rc<PageDom>, node: NodeId) {
     }
     if old < HAVE_ENOUGH_DATA && ready == HAVE_ENOUGH_DATA {
         queue_event(p, node, gen, "canplaythrough");
-        if peek(p, node, |st| st.can_autoplay && st.paused) && attr(p, node, "autoplay") && may_play(p, node) {
+        if peek(p, node, |st| st.can_autoplay && st.paused)
+            && attr(p, node, "autoplay")
+            && may_play(p, node)
+            && !p.automatic_features_sandboxed()
+        {
             with(p, node, |st| {
                 st.paused = false;
                 st.show_poster = false;

@@ -1186,6 +1186,12 @@ pub(crate) fn decode_with_ports<'s>(
         if message.codecs.iter().any(|resource| (resource.needs_webcodecs() && !exposed) || !resource.readable_in(&page)) {
             return Err(JsError::dom("DataCloneError", "Serialized resources are not available to the receiving agent cluster"));
         }
+        if message.codecs.iter().any(|r| matches!(r, CodecResource::Module { .. })) && !crate::csp::wasm_allowed(&page) {
+            return Err(JsError::dom(
+                "DataCloneError",
+                "Refused to deserialize WebAssembly.Module because neither 'wasm-unsafe-eval' nor 'unsafe-eval' is an allowed source of script in the Content Security Policy",
+            ));
+        }
     }
     let (_, decode) = wire_functions(s)?;
     let list = s.array(&[])?;

@@ -1831,8 +1831,10 @@ fn past_current_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
             return;
         }
         // HTML: autoplay once enough data is there (deferred while prerendering).
-        let autoplay =
-            peek(page, node, |st| st.can_autoplay && st.paused) && attr(page, node, "autoplay") && may_play(page, node);
+        let autoplay = peek(page, node, |st| st.can_autoplay && st.paused)
+            && attr(page, node, "autoplay")
+            && may_play(page, node)
+            && !page.automatic_features_sandboxed();
         if autoplay {
             let start_autoplay = move |page: &Rc<PageDom>| {
                 if !peek(page, node, |st| st.can_autoplay && st.paused) || !attr(page, node, "autoplay") {

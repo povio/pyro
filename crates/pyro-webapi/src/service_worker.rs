@@ -3788,10 +3788,14 @@ pub(crate) fn worker_container<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     if crate::worker_scope::secure_worker(s) != Some(true) {
         return Ok(s.undefined());
     }
+    worker_module(s)?.get_atom("container")
+}
+
+fn worker_module<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     let page = crate::target::page_of(s)?;
     let holder = crate::worker_scope::module_holder(s, &page)?;
     if let Some(existing) = s.get_hidden(holder, KEY)?.and_then(|v| v.as_object()) {
-        return existing.get_atom("container");
+        return Ok(existing);
     }
     let native = s.object();
     native.set_atom("deliverMessage", s.function("deliverMessage", |s, _, args| {
@@ -3848,7 +3852,7 @@ pub(crate) fn worker_container<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     let module = factory.as_object().ok_or_else(unavailable)?.call(None, &[roots.0.get(s), roots.1.get(s)])?;
     *module_slot.borrow_mut() = Some(Persistent::new(s, module));
     s.set_hidden(holder, KEY, module)?;
-    module.as_object().ok_or_else(unavailable)?.get_atom("container")
+    module.as_object().ok_or_else(unavailable)
 }
 
 /// Registers the dedicated/shared worker's realm and `RemotePoster` on its `ControlLink` so
@@ -3928,7 +3932,7 @@ where
 /// Exposes `[Exposed=(Window,Worker), SecureContext]` Service Worker interfaces on a
 /// secure dedicated or shared worker global.
 pub(crate) fn install_worker_globals(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
-    let m = module(s, page)?;
+    let m = worker_module(s)?;
     for name in ["ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "NavigationPreloadManager"] {
         replace(s, page, name, m.get_atom(name)?)?;
     }

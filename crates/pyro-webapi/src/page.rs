@@ -126,6 +126,8 @@ pub struct PageDom {
     /// Explicit domain set via `document.domain = ...` (`None` until set);
     /// shared (`Rc`) across documents that alias the same origin (`about:blank`, `about:srcdoc`).
     document_domain: RefCell<Rc<RefCell<Option<String>>>>,
+    /// The sandboxed automatic features browsing context flag (no `allow-scripts`): media autoplay is disabled.
+    automatic_features_sandboxed: Cell<bool>,
     /// The sandboxed forms browsing context flag (no `allow-forms`): forms submit nothing.
     /// Set by the embedder.
     forms_sandboxed: Cell<bool>,
@@ -1488,6 +1490,7 @@ impl PageDom {
             document_domain_sandboxed: Cell::new(false),
             document_domain: RefCell::new(Rc::new(RefCell::new(None))),
             forms_sandboxed: Cell::new(false),
+            automatic_features_sandboxed: Cell::new(false),
             storage_access_sandboxed: Cell::new(false),
             presentation_sandboxed: Cell::new(false),
             digital_request: RefCell::new(None),
@@ -2430,6 +2433,12 @@ impl PageDom {
     }
     pub fn presentation_sandboxed(&self) -> bool {
         self.presentation_sandboxed.get()
+    }
+    pub fn set_automatic_features_sandboxed(&self, sandboxed: bool) {
+        self.automatic_features_sandboxed.set(sandboxed);
+    }
+    pub fn automatic_features_sandboxed(&self) -> bool {
+        self.automatic_features_sandboxed.get()
     }
     pub fn set_forms_sandboxed(&self, sandboxed: bool) {
         self.forms_sandboxed.set(sandboxed);

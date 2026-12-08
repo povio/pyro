@@ -2288,6 +2288,7 @@ pub(crate) fn create(
             }
         }
     }
+    bindings.set_automatic_features_sandboxed(frame.sandbox.automatic_features_blocked);
     bindings.set_forms_sandboxed(frame.sandbox.forms_blocked);
     bindings.set_storage_access_sandboxed(frame.sandbox.storage_access_blocked);
     bindings.set_presentation_sandboxed(frame.sandbox.presentation_blocked);

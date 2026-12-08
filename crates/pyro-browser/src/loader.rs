@@ -4327,7 +4327,13 @@ impl Browser {
         if !outcome.violations.is_empty() {
             // The frame's current document supplies the network the reports go out on.
             if let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
-                pyro_webapi::csp::report_response_violations(&bindings, &outcome.violations, &resource.url, resource.status);
+                pyro_webapi::csp::report_response_violations(
+                    &bindings,
+                    &outcome.violations,
+                    &resource.url,
+                    resource.status,
+                    resource.reporting_endpoints.as_deref(),
+                );
             }
         }
         outcome.blocked
@@ -5139,6 +5145,9 @@ impl Browser {
                 sandbox.downloads_blocked |= flags.downloads_blocked;
                 sandbox.storage_access_blocked |= flags.storage_access_blocked;
                 sandbox.presentation_blocked |= flags.presentation_blocked;
+            }
+            if flags.automatic_features_blocked {
+                page_dom.set_automatic_features_sandboxed(true);
             }
             if flags.forms_blocked {
                 page_dom.set_forms_sandboxed(true);
@@ -7088,6 +7097,7 @@ impl Browser {
             }
         }
         // A redirected script is the response URL's (its base URL, for the `import()`s in it).
+        let request_url = url;
         let redirected = self.doc(page).and_then(|p| p.preloads.script_response_url(url));
         let url = redirected.as_deref().unwrap_or(url);
         // HTML "create a classic script": a cross-origin no-cors classic script has a sanitized
@@ -7098,7 +7108,7 @@ impl Browser {
         let sanitized_url = bindings
             .as_ref()
             .filter(|dom| dom.script_url_muted_exact(url))
-            .map(|dom| dom.register_sanitized_script_url(url))
+            .map(|dom| dom.register_sanitized_script_url(request_url))
             .or_else(|| {
                 let info = element.dom.try_borrow().ok()?.script_info(element.node).ok()?;
                 if info.src.is_some()
