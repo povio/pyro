@@ -1547,6 +1547,7 @@ impl ToCss for ScrollSnapAlign {
 pub enum ScrollSnapStop {
     Normal,
     Always,
+    Before,
 }
 
 /// pyro: the `scroll-initial-target` property (CSS Scroll Snap 2): `none | nearest`. With
