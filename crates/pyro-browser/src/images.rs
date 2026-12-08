@@ -926,12 +926,12 @@ impl Browser {
                     dom.set_natural_size(node, image.natural);
                     dom.set_reported_natural_size(node, image.reported);
                 }
-                bindings.image_loaded(node, raw_src.as_deref().unwrap_or(""), true);
                 if let Some((bytes, clean)) = image.bytes {
                     if request_state.0 != 0 || bindings.wants_image_bytes() {
                         bindings.set_image_bytes(node, bytes.bytes().clone(), clean);
                     }
                 }
+                bindings.image_loaded(node, raw_src.as_deref().unwrap_or(""), true);
                 if bindings.dom.borrow_mut().add_ref(node).is_ok() {
                     let hold = ResourceNode { dom: bindings.dom.clone(), node };
                     bindings.keep_loading_image(node, true);
@@ -1243,7 +1243,6 @@ impl Browser {
             dom.set_reported_natural_size(node, reported);
             dom.set_animated_image(node, animated);
         }
-        bindings.image_loaded(node, &src, decodable);
         // pyro: a successful load goes into the list of available images (HTML "update the image
         // data"), its bytes with it for a canvas the script makes later.
         let raster = raster.filter(|r| r.body.len() <= MAX_IMAGE_BYTES);
@@ -1308,6 +1307,7 @@ impl Browser {
         if let Some(r) = raster.filter(|_| cors || bindings.wants_image_bytes()) {
             bindings.set_image_bytes(node, r.body, clean);
         }
+        bindings.image_loaded(node, &src, decodable);
         let mut suppress_error = false;
         if let Some(mut state) = self.doc_mut(page) {
             if let Some(image) = state.images.entries.get_mut(&node).filter(|i| i.generation == generation) {
