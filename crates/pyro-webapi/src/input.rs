@@ -4669,17 +4669,20 @@ fn hover_chain(page: &PageDom, node: NodeId) -> Vec<NodeId> {
 #[derive(Default)]
 pub(crate) struct HoverTrail {
     /// The hovered node's ancestors (inclusive, innermost first, ending at the document) as they
-    /// were when it became hovered; after a removal, only those that survived it.
+    /// were when it became hovered; after a removal or unslotting, only those that survived it.
     chain: Vec<NodeId>,
     /// `Dom::removal_count` when the trail was last brought up to date.
     mark: u64,
-    /// The hovered node was removed from the document since it became hovered (also when it was
-    /// inserted again, e.g. moved): its pointer is no longer over it until a boundary update.
+    /// The hovered node's flat-tree ancestry broke since it became hovered (either `prev` itself
+    /// was removed, or an ancestor/slot assignment changed).
     removed: bool,
+    /// The hovered node itself was removed from the document (or re-inserted): it hears no out or
+    /// leave, unlike a still-connected node whose slot assignment was lost.
+    prev_removed: bool,
 }
 
 /// Brings the hover trail up to date with the removals since it was last looked at. Whether the
-/// hovered node was removed since it became hovered.
+/// hovered node's flat-tree ancestry broke since it became hovered.
 fn refresh_hover_trail(page: &PageDom) -> bool {
     let Some(prev) = page.hovered_raw() else { return false };
     let (now, prev_connected) = {
@@ -4695,17 +4698,27 @@ fn refresh_hover_trail(page: &PageDom) -> bool {
     }
     trail.mark = now;
     let connected = |n: NodeId| dom.is_connected(n).unwrap_or(false);
+    let slot_active_for_prev = |n: NodeId| {
+        if dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "slot") {
+            dom.assigned_slot_any(prev) == Some(n)
+        } else {
+            true
+        }
+    };
     if trail.removed {
-        trail.chain.retain(|&n| connected(n));
+        let prev_removed = trail.prev_removed;
+        trail.chain.retain(|&n| connected(n) && (prev_removed || n == prev || slot_active_for_prev(n)));
         return true;
     }
     let removed = (now != since).then(|| dom.nodes_removed_since(since)).flatten();
-    let gone = !prev_flat_live || removed.as_ref().is_some_and(|r| r.contains(&prev));
+    let prev_actually_removed = !prev_connected || removed.as_ref().is_some_and(|r| r.contains(&prev));
+    let gone = !prev_flat_live || prev_actually_removed;
     if gone {
         trail.removed = true;
+        trail.prev_removed = prev_actually_removed;
         match removed {
-            Some(r) => trail.chain.retain(|n| connected(*n) && !r.contains(n)),
-            None => trail.chain.retain(|&n| connected(n) && n != prev),
+            Some(r) => trail.chain.retain(|&n| connected(n) && !r.contains(&n) && (prev_actually_removed || n == prev || slot_active_for_prev(n))),
+            None => trail.chain.retain(|&n| connected(n) && (!prev_actually_removed || n != prev) && (prev_actually_removed || n == prev || slot_active_for_prev(n))),
         }
     }
     gone
@@ -4786,7 +4799,8 @@ fn dispatch_boundary_events_phase(
     // A `prev` removed from the document since it was hovered (also one inserted again) gets no
     // out or leave, and the ancestors that survived the removal count as already entered.
     let prev_removed = refresh_hover_trail(page);
-    let prev_connected = !prev_removed && prev.is_some_and(|p| page.dom.borrow().is_connected(p).unwrap_or(false));
+    let prev_gone = prev_removed && page.hover_trail.borrow().prev_removed;
+    let prev_connected = !prev_gone && prev.is_some_and(|p| page.dom.borrow().is_connected(p).unwrap_or(false));
     let prev_chain = match prev {
         Some(_) if prev_removed => page.hover_trail.borrow().chain.clone(),
         Some(p) => hover_chain(page, p),
@@ -4797,6 +4811,7 @@ fn dispatch_boundary_events_phase(
         chain: target_chain.clone(),
         mark: page.dom.borrow().removal_count(),
         removed: false,
+        prev_removed: false,
     };
     let (left, entered) = boundary_chains(prev_chain, target_chain);
     let connected = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
@@ -4869,7 +4884,8 @@ pub fn pointer_left_document(page: &Rc<PageDom>, fallback: &MouseInput) {
     let Some(prev) = page.hovered_raw() else { return };
     let m = MouseInput { x: last.as_ref().map_or(fallback.x, |p| p.x), y: last.as_ref().map_or(fallback.y, |p| p.y), movement: (0.0, 0.0), ..fallback.clone() };
     let prev_removed = refresh_hover_trail(page);
-    let prev_connected = !prev_removed && page.dom.borrow().is_connected(prev).unwrap_or(false);
+    let prev_gone = prev_removed && page.hover_trail.borrow().prev_removed;
+    let prev_connected = !prev_gone && page.dom.borrow().is_connected(prev).unwrap_or(false);
     let chain = if prev_removed { page.hover_trail.borrow().chain.clone() } else { hover_chain(page, prev) };
     let doc = page.document();
     let _ = page.dom.borrow_mut().set_hovered(doc, None);

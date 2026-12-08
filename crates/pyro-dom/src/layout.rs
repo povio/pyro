@@ -8724,6 +8724,9 @@ impl Layout {
             || pseudo.is_scroll_button()
         {
             self.push_scroll();
+            if !self.style.style_overridden() {
+                let _ = self.synced_geometry_source(dom);
+            }
         }
         let timing_pseudo = match pseudo {
             style::selector_parser::PseudoElement::Before => Some(crate::style::PseudoElement::Before),

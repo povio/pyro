@@ -280,10 +280,8 @@ fn key_of_in(keys: &[(NodeId, u64)], id: NodeId) -> Option<u64> {
 
 fn children_match(doc: &BaseDocument, keys: &[(NodeId, u64)], id: NodeId, want: &[u64]) -> bool {
     let Some(node) = doc.get_node(id) else { return false };
-    if node.children.len() != want.len() {
-        return false;
-    }
-    node.children.iter().zip(want).all(|(&cid, &wkey)| key_of_in(keys, cid) == Some(wkey))
+    // Preserve unkeyed synthetic children created by blitz-dom (e.g. button `<input>` label text).
+    node.children.iter().filter_map(|&cid| key_of_in(keys, cid)).eq(want.iter().copied())
 }
 
 impl Mirror {
@@ -1008,14 +1006,14 @@ impl Mirror {
         // A replaced node keeps its key: its parent's key list looks the same.
         let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
         if *old_top != top || renewed(&top) {
-            mutations += reorder(&mut m, root, &top, dom_slots, extra_nodes);
+            mutations += reorder(&mut m, root, &top, keys, dom_slots, extra_nodes);
             *old_top = top.clone();
         }
         for n in new {
             let want = scratch.kids.get(&n.key).unwrap_or(&empty);
             let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
             if !children_match(m.doc, keys, id, want) || renewed(want) {
-                mutations += reorder(&mut m, id, want, dom_slots, extra_nodes);
+                mutations += reorder(&mut m, id, want, keys, dom_slots, extra_nodes);
             }
         }
 
@@ -1220,7 +1218,7 @@ impl Mirror {
                             dropped.push((old, Some(n.key)));
                         }
                         if old_kids != want || !want.is_empty() {
-                            mutations += reorder(&mut m, id, &want, dom_slots, extra_nodes);
+                            mutations += reorder(&mut m, id, &want, keys, dom_slots, extra_nodes);
                         }
                     }
                     // The parent's own list.
@@ -1241,7 +1239,7 @@ impl Mirror {
                             m.doc.root_node().id
                         }
                     };
-                    mutations += reorder(&mut m, pid, kids, dom_slots, extra_nodes);
+                    mutations += reorder(&mut m, pid, kids, keys, dom_slots, extra_nodes);
                     if parent.is_none() {
                         top.clone_from(kids);
                     }
@@ -1523,11 +1521,13 @@ fn reorder(
     m: &mut DocumentMutator<'_>,
     parent: NodeId,
     want: &[u64],
+    keys: &[(NodeId, u64)],
     dom_slots: &[(u32, NodeId)],
     extra_nodes: &FxHashMap<u64, NodeId>,
 ) -> u32 {
     let want: Vec<NodeId> = want.iter().map(|&k| lookup_node(dom_slots, extra_nodes, k).expect("entry")).collect();
-    let have = m.child_ids(parent);
+    // Only manage mirrored (keyed) children; leave blitz-dom's unkeyed synthetic children (e.g. button labels) untouched.
+    let have: Vec<NodeId> = m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect();
     if have == want {
         return 0;
     }
@@ -1575,7 +1575,10 @@ fn reorder(
         m.remove_node(id);
         ops += 1;
     }
-    debug_assert_eq!(m.child_ids(parent).as_slice(), want.as_slice());
+    debug_assert_eq!(
+        m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect::<Vec<_>>(),
+        want
+    );
     ops
 }
 
@@ -1650,10 +1653,12 @@ mod reorder_tests {
             let mut m = doc.mutate();
             let parent = m.create_element(blitz_dom::qual_name!("div"), vec![]);
             m.append_children(root, &[parent]);
+            let mut keys = Vec::new();
+            let mut dom_slots = Vec::new();
             let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
             let mut entry = |m: &mut DocumentMutator<'_>, key: u64| {
                 let id = m.create_element(blitz_dom::qual_name!("span"), vec![]);
-                extra_nodes.insert(key, id);
+                set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(key));
                 id
             };
             // Children 0..5 and 9 (dropped); 7 is new.
@@ -1662,8 +1667,8 @@ mod reorder_tests {
             entry(&mut m, 7);
             let mut want: Vec<u64> = perm.iter().map(|&k| k as u64).collect();
             want.insert(2, 7);
-            let ops = reorder(&mut m, parent, &want, &[], &extra_nodes);
-            let ids: Vec<NodeId> = want.iter().map(|k| extra_nodes[k]).collect();
+            let ops = reorder(&mut m, parent, &want, &keys, &dom_slots, &extra_nodes);
+            let ids: Vec<NodeId> = want.iter().map(|&k| lookup_node(&dom_slots, &extra_nodes, k).unwrap()).collect();
             assert_eq!(m.child_ids(parent).to_vec(), ids, "{perm:?}");
             assert!(m.doc.get_node(old[5]).unwrap().parent.is_none(), "dropped child detached");
             let at: Vec<Option<usize>> = perm.iter().map(|&k| Some(k)).collect();
@@ -1685,11 +1690,13 @@ mod reorder_tests {
         let mut m = doc.mutate();
         let html = m.create_element(blitz_dom::qual_name!("html"), vec![]);
         m.append_children(root, &[html]);
+        let mut keys = Vec::new();
+        let mut dom_slots = Vec::new();
         let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
         let mut entry = |m: &mut DocumentMutator<'_>, key: u64, tag: &str| {
             let name = QualName::new(None, blitz_dom::ns!(html), tag.into());
             let id = m.create_element(name, vec![]);
-            extra_nodes.insert(key, id);
+            set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(key));
             id
         };
         let parent = entry(&mut m, 0, "div");
@@ -1704,7 +1711,7 @@ mod reorder_tests {
         assert_eq!(doc.focused_node(), Some(moved));
 
         let mut m = doc.mutate();
-        reorder(&mut m, parent, &[2, 3], &[], &extra_nodes);
+        reorder(&mut m, parent, &[2, 3], &keys, &dom_slots, &extra_nodes);
         assert_eq!(m.child_ids(parent).to_vec(), vec![moved, stays]);
         assert!(m.doc.get_node(leaving).unwrap().parent.is_none());
         drop(m);

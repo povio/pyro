@@ -659,6 +659,7 @@ impl BlitzGeometry {
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, style_only);
                     let target_states = r.scroll_target_states(self.page);
                     dom.set_scroll_target_states(
+                        doc,
                         target_states
                             .into_iter()
                             .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
