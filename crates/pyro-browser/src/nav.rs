@@ -4421,10 +4421,18 @@ impl JsClass for Performance {
             p.nav.notify_entry(s, "mark", object)?;
             Ok(object)
         });
+        def.method("markConditional", 1, |s, p, a| {
+            pyro_webapi::perf::loaf::mark_conditional(s, &p.target.page, &a, p.nav.now_ms())?;
+            Ok(s.undefined())
+        });
         def.method("measure", 1, |s, p, a| {
             let object = p.user.measure(s, &a, p.nav.now_ms(), &|name| timing_attribute_timestamp(p, name))?;
             p.nav.notify_entry(s, "measure", object)?;
             Ok(object)
+        });
+        def.method("measureConditional", 1, |s, p, a| {
+            pyro_webapi::perf::loaf::measure_conditional(s, &p.target.page, &a, p.nav.now_ms())?;
+            Ok(s.undefined())
         });
         def.method("clearMarks", 0, |s, p, a| p.user.clear(true, &a).map(|()| s.undefined()));
         def.method("clearMeasures", 0, |s, p, a| p.user.clear(false, &a).map(|()| s.undefined()));

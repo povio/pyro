@@ -1659,6 +1659,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         w.target.page.finish_pre_paint_snapshot();
     }
     w.target.page.sync_frame_resources();
+    for frame in &frame_tree_extra {
+        frame.sync_frame_resources();
+    }
     // The performance-entry modules (`pyro_webapi::perf`): the end of the update is its
     // presentation. A presentation is later than its paint by at least one tick of the clock.
     // Both clock reads are on the 0.1 ms grid of `performance.now()`, and a presentation must be
@@ -1680,7 +1683,49 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         }
     }
     let render_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { render_start } else { now_ms };
-    pyro_webapi::perf::rendering_update(&w.target.page, &pyro_webapi::perf::FrameInfo { start: now_ms, paint_time, presented, render_start, style_and_layout_start, style_ms, layout_ms });
+    let root_at_anchor = w.nav.time_at(frame_start_instant);
+    if pyro_webapi::perf::loaf::ENABLED {
+        if let Some(host) = w.frame_host() {
+            for (child_key, child_frame, _) in &tree_realms {
+                let Some(child_at_anchor) = browser.doc(*child_key).map(|d| d.nav.time_at(frame_start_instant)) else {
+                    continue;
+                };
+                for anc_key in host.same_origin_ancestor_keys(*child_key) {
+                    let Some(anc_dom) = host.page_dom(anc_key) else { continue };
+                    let Some(anc_at_anchor) = browser.doc(anc_key).map(|d| d.nav.time_at(frame_start_instant)) else {
+                        continue;
+                    };
+                    pyro_webapi::perf::loaf::merge_descendant_user_timing(&anc_dom, child_frame, anc_at_anchor - child_at_anchor);
+                }
+            }
+        }
+    }
+    let root_frame = pyro_webapi::perf::FrameInfo {
+        start: now_ms,
+        paint_time,
+        presented,
+        render_start,
+        style_and_layout_start,
+        style_ms,
+        layout_ms,
+    };
+    pyro_webapi::perf::rendering_update(&w.target.page, &root_frame);
+    for (child_key, frame, _) in &tree_realms {
+        let offset = browser
+            .doc(*child_key)
+            .map_or(0.0, |d| d.nav.time_at(frame_start_instant) - root_at_anchor);
+        let child_frame = pyro_webapi::perf::FrameInfo {
+            start: (root_frame.start + offset).max(0.0),
+            paint_time: (root_frame.paint_time + offset).max(0.0),
+            presented: (root_frame.presented + offset).max(0.0),
+            render_start: (root_frame.render_start + offset).max(0.0),
+            style_and_layout_start: (root_frame.style_and_layout_start + offset).max(0.0),
+            style_ms,
+            layout_ms,
+        };
+        pyro_webapi::perf::rendering_update(frame, &child_frame);
+        pyro_webapi::smooth_scroll::request_frames(frame);
+    }
     if pyro_webapi::perf::loaf::ENABLED && paint_time - render_start > pyro_webapi::perf::LONG_TASK_MS {
         if let Some(host) = w.frame_host() {
             if let Some(key) = w.frame_key().filter(|k| k.child.is_some()) {

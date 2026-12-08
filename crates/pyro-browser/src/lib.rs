@@ -4413,6 +4413,17 @@ impl Browser {
     }
 
     /// Restores a top-level document from the back/forward cache if `entry.doc` is parked.
+    pub(crate) fn has_live_or_bfcached_loader(&self, frame: FrameKey, loader: &LoaderId) -> bool {
+        if self.doc(frame).is_some_and(|p| p.main_frame.loader_id == *loader) {
+            return true;
+        }
+        let Some(page) = self.page(frame.page) else { return false };
+        page.bfcache.iter().any(|entry| match frame.child {
+            None => entry.loader_id == *loader,
+            Some(child_id) => entry.children.get(&child_id).is_some_and(|c| c.main_frame.loader_id == *loader),
+        })
+    }
+
     pub(crate) fn try_restore_bfcache(&mut self, page_id: PageId, index: usize, entry: &nav::Entry) -> bool {
         let cached = {
             let Some(p) = self.page_mut(page_id) else { return false };

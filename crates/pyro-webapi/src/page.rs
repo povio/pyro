@@ -3842,6 +3842,13 @@ impl PageDom {
     /// Starts layout-dependent resource requests when a rendering opportunity observes changed styles.
     pub fn sync_frame_resources(&self) {
         self.sync_responsive_frames();
+        if self.try_layout().is_none() {
+            let needs = self.dom.try_borrow().is_ok_and(|dom| dom.inline_url_seen())
+                || !self.images.borrow().is_empty();
+            if needs {
+                drop(self.layout());
+            }
+        }
         if let (Ok(dom), Some(layout)) = (self.dom.try_borrow(), self.try_layout()) {
             let stamp = { let s = layout.style().observation_stamp(&dom); (s.0, s.1) };
             if stamp != self.load_layout_version.get() || self.load_layout_version.get() == (0, 0) {
@@ -4866,6 +4873,9 @@ impl PageDom {
         // pyro: what a responsively embedded child document's content became sizes its iframe
         // before the observers gather.
         self.sync_responsive_frames();
+        if self.load_complete.get() {
+            self.sync_frame_resources();
+        }
         // HTML "update the rendering": the ResizeObserver step comes before the IntersectionObserver
         // one, so its notification task is queued first (WPT resize-observer `ordering`).
         crate::resize_observer::after_task(self);

@@ -1344,7 +1344,7 @@ impl PageHooks for Hooks {
         Some(Arc::new(move |task| {
             let loader = loader.clone();
             let _ = handle.post(move |b| {
-                if b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) {
+                if b.has_live_or_bfcached_loader(page, &loader) {
                     task();
                 }
             });

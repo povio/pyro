@@ -1042,6 +1042,9 @@ impl Registration {
         }
         self.notify();
         for version in versions {
+            if let Some(next) = version.evaluated.take() {
+                next(false);
+            }
             version.redundant();
         }
     }
@@ -2972,6 +2975,12 @@ fn fetched_script(
         settle.done(error);
         end_update(registration);
     };
+    if registration.uninstalling.get() {
+        return fail(reply_error(
+            "AbortError",
+            &format!("{prefix}: The service worker installation was aborted."),
+        ));
+    }
     let (head, body) = match result {
         Ok(found) => found,
         // Fetch with the redirect mode "error": `register()` rejects redirects with SecurityError, while `update()` rejects with TypeError.
@@ -3282,6 +3291,15 @@ fn start_version(
     referrer_policy: Option<pyro_net::ReferrerPolicy>,
     settle: Settle,
 ) {
+    if registration.uninstalling.get() {
+        registration.rollback_update_via_cache();
+        settle.done(reply_error(
+            "AbortError",
+            &format!("Failed to register a ServiceWorker for scope ('{}') with script ('{script_url}'): The service worker installation was aborted.", registration.scope),
+        ));
+        end_update(registration);
+        return;
+    }
     if VERSIONS.with(|v| v.borrow().len()) >= MAX_VERSIONS {
         registration.rollback_update_via_cache();
         settle.done(reply_error("QuotaExceededError", "Too many service workers are running."));
@@ -3364,10 +3382,18 @@ fn start_version(
         if !ok {
             version.redundant();
             registration.rollback_update_via_cache();
-            settle.done(reply_error(
-                "TypeError",
-                &format!("Failed to register a ServiceWorker for scope ('{}') with script ('{}'): ServiceWorker script evaluation failed", registration.scope, version.script_url),
-            ));
+            let (name, msg) = if registration.uninstalling.get() {
+                (
+                    "AbortError",
+                    format!("Failed to register a ServiceWorker for scope ('{}') with script ('{}'): The service worker installation was aborted.", registration.scope, version.script_url),
+                )
+            } else {
+                (
+                    "TypeError",
+                    format!("Failed to register a ServiceWorker for scope ('{}') with script ('{}'): ServiceWorker script evaluation failed", registration.scope, version.script_url),
+                )
+            };
+            settle.done(reply_error(name, &msg));
             end_update(&registration);
             return;
         }

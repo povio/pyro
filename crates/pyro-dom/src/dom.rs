@@ -5230,6 +5230,7 @@ impl Dom {
         let (i, el) = self.el(id)?;
         let local = local_name!("style");
         let slot = el.attrs.iter().position(|a| a.name.local == local && a.name.ns == ns!());
+        let url_seen = base_url.is_some() || Self::contains_css_url_icase(&canonical);
         let backing = (semantic.is_some() || typed.is_some() || cascade.is_some() || base_url.is_some()).then(|| {
             std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed, cascade, base_url })
         });
@@ -5239,6 +5240,9 @@ impl Dom {
             Some(k) => dom.change_attr(i, k, &canonical),
             None => dom.append_attr(i, QualName::new(None, ns!(), local.clone()), &canonical),
         });
+        if url_seen {
+            self.inline_url_seen = true;
+        }
         let el = self.n_mut(i).element_mut().unwrap();
         el.set_semantic_style(backing);
         el.set_checked_style_backing(true);

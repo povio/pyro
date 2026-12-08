@@ -7633,12 +7633,18 @@ impl Browser {
             pyro_webapi::trusted_types::sync_compile_strings(&scope, dom);
         }
         // Long Animation Frames: the script is an entry point named by its URL.
+        // Cross-origin no-cors classic scripts expose the pre-redirect request URL.
+        let invoker_url = if bindings.as_ref().is_some_and(|dom| dom.script_url_muted_exact(url)) {
+            request_url
+        } else {
+            url
+        };
         let span = bindings.as_deref().map(|dom| {
             pyro_webapi::perf::script::ScriptSpan::begin(
                 dom,
                 &scope,
                 pyro_webapi::perf::script::ScriptKind::ClassicScript,
-                pyro_webapi::perf::script::Invoker::Url(url),
+                pyro_webapi::perf::script::Invoker::Url(invoker_url),
                 None,
             )
         });
