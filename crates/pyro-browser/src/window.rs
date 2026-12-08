@@ -1489,6 +1489,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     pyro_webapi::popover::check_select_picker_appearances(&w.target.page);
     // pyro: the frame determines `content-visibility: auto` relevance anew (CSS Contain 2 § 4.1).
     pyro_webapi::layout_api::content_visibility_frame(&w.target.page);
+    for frame in &frame_tree_extra {
+        pyro_webapi::layout_api::content_visibility_frame(frame);
+    }
     // The style update of the frame before this one, when the document changed since and none
     // ran yet (the first frame after a load, whose update is a task of its own that this
     // frame's timer can beat): the styles a callback of this frame changes then have their
@@ -1512,6 +1515,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);
+    for frame in &frame_tree_extra {
+        pyro_webapi::layout_api::content_visibility_events(frame);
+    }
     pyro_webapi::fullscreen::flush_pending_events();
     clear_frame_timers(w);
     // HTML video frame callbacks run before the animation frame callbacks, and an animation frame

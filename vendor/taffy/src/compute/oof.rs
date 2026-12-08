@@ -1446,7 +1446,11 @@ pub(crate) fn perform_oof_layout(
 
         #[cfg(feature = "content_size")]
         {
-            let relative_location = Point { x: location.x - area_offset.x, y: location.y - area_offset.y };
+            let anchor_shift = tree.oof_anchor_scroll_offset(candidate.node, node_id);
+            let relative_location = Point {
+                x: location.x - area_offset.x + anchor_shift.x,
+                y: location.y - area_offset.y + anchor_shift.y,
+            };
             absolute_overflow_rect = absolute_overflow_rect.union(compute_scrollable_overflow_contribution(
                 relative_location,
                 final_size,

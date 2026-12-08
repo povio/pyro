@@ -209,6 +209,20 @@ pub fn compute_root_layout_in(
             let claims = tree.get_core_container_style(root).is_containing_block();
             if !claims.absolute && !claims.fixed { tree.clear_anchor_geometry_dependencies(root); }
         }
+        #[cfg(feature = "content_size")]
+        let root_scrollable = {
+            let scroll_rect = layout.scrollable_overflow_rect.rect();
+            let reversed = layout.scrollable_overflow_rect.is_reversed();
+            (viewport_scrollable.x || viewport_scrollable.y).then(|| crate::geometry::Rect {
+                left: if reversed.x { crate::util::sys::f32_min(0.0, scroll_rect.left) } else { 0.0 },
+                right: if reversed.x { area_size.width } else { crate::util::sys::f32_max(area_size.width, scroll_rect.right) },
+                top: if reversed.y { crate::util::sys::f32_min(0.0, scroll_rect.top) } else { 0.0 },
+                bottom: if reversed.y { area_size.height } else { crate::util::sys::f32_max(area_size.height, scroll_rect.bottom) },
+            })
+        };
+        #[cfg(not(feature = "content_size"))]
+        let root_scrollable = None;
+        tree.set_oof_scrollable_size(root, root_scrollable);
         oof::perform_oof_layout(
             tree,
             root,
@@ -225,6 +239,7 @@ pub fn compute_root_layout_in(
             &mut unclaimed,
             true,
         );
+        tree.set_oof_scrollable_size(root, None);
         debug_assert!(unclaimed.is_empty(), "the root positioning pass must claim all remaining candidates");
         if !root_is_cached {
             tree.add_hoisted_children(root, &hoisted);

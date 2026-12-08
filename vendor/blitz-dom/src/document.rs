@@ -1903,6 +1903,7 @@ impl BaseDocument {
         for id in blocks { self.nodes[id].insert_damage(crate::layout::damage::ONLY_RELAYOUT); }
     }
     pub fn commit_anchor_frame(&mut self) {
+        self.anchor_area_snapshots.get_mut().clear();
         for id in self.anchor_pending_options.drain() {
             if let Some((index,_)) = self.anchor_last_option.get(&id) { self.anchor_rendered_options.insert(id,*index); }
             else { self.anchor_rendered_options.remove(&id); }
@@ -1917,6 +1918,11 @@ impl BaseDocument {
     pub fn anchor_index_work(&self) -> u64 { self.anchor_index.borrow().work.get() }
     pub fn anchor_boundary_entries(&self) -> usize { self.anchor_index.borrow().boundary_entries() }
     pub fn has_anchor_sources(&self) -> bool { !self.named_anchor_nodes.is_empty() || !self.popover_anchors.is_empty() }
+    pub fn anchor_scrolled_oof_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.oof_hoisted.iter().copied().filter(|&id| {
+            self.nodes.get(id).is_some_and(|n| n.anchor_scroll_axes() != (None, None))
+        })
+    }
 
     pub fn set_popover_anchors(&mut self, anchors: HashMap<NodeId, NodeId>) {
         if self.popover_anchors == anchors { return; }

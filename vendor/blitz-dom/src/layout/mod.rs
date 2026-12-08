@@ -4214,7 +4214,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         if owner != container { return None; }
         let (node, container) = (self.node_from_id(id), self.node_from_id(container));
         let style = node.primary_styles()?;
-        if !style.get_box().position.is_absolutely_positioned() { return None; }
+        let pos = style.get_box().position;
+        if !pos.is_absolutely_positioned() { return None; }
+        if node.taffy_position() == taffy::Position::Fixed && self.oof_is_viewport(taffy_node_id(container.id)) {
+            return None;
+        }
         self.default_anchor_rect(node, container, &style)?;
         Some((
             taffy::Size {
@@ -4328,10 +4332,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 
     fn position_try_scroll_offset(&self, candidate: NodeId, container: NodeId) -> taffy::Point<f32> {
         let node = self.node_from_id(container);
+        let is_viewport = self.oof_is_viewport(container) && self.node_from_id(candidate).taffy_position() != taffy::Position::Fixed;
         let offset = self.timeline_scroll.as_ref().map_or_else(|| {
-            let point = node.scroll_offset();
+            let point = if is_viewport { node.tree().viewport_scroll() } else { *node.scroll_offset() };
             (point.x, point.y)
-        }, |(map, _)| map.get(&node.id).copied().unwrap_or_default());
+        }, |(map, vp)| if is_viewport { *vp } else { map.get(&node.id).copied().unwrap_or_default() });
         let shift = self.node_from_id(candidate).anchor_scroll_offset_in(Some(node.id), |id| {
             if let Some((map, viewport)) = self.timeline_scroll.as_ref() {
                 let (x,y) = id.map_or(*viewport, |id| map.get(&id).copied().unwrap_or_default());
@@ -4743,13 +4748,14 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let axes = (tracks.0 != PositionAreaTrack::SpanAll, tracks.1 != PositionAreaTrack::SpanAll);
         node.set_anchor_scroll_axes((axes.0.then_some(anchor), axes.1.then_some(anchor)));
         let live = || self.position_try_scroll_offset(taffy_node_id(node.id), taffy_node_id(container.id));
+        let is_viewport = self.oof_is_viewport(taffy_node_id(container.id)) && node.taffy_position() != taffy::Position::Fixed;
         let cb_scroll = self.timeline_scroll.as_ref().map_or_else(
             || {
-                let point = container.scroll_offset();
+                let point = if is_viewport { container.tree().viewport_scroll() } else { *container.scroll_offset() };
                 taffy::Point { x: point.x as f32, y: point.y as f32 }
             },
-            |(map, _)| {
-                let (x, y) = map.get(&container.id).copied().unwrap_or_default();
+            |(map, vp)| {
+                let (x, y) = if is_viewport { *vp } else { map.get(&container.id).copied().unwrap_or_default() };
                 taffy::Point { x: x as f32, y: y as f32 }
             },
         );
@@ -4866,6 +4872,32 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         })
     }
 
+    fn oof_anchor_scroll_offset(&self, node: NodeId, container: NodeId) -> taffy::Point<f32> {
+        let candidate = self.node_from_id(node);
+        if candidate.anchor_scroll_axes() == (None, None) {
+            return taffy::Point::ZERO;
+        }
+        let container_node = self.node_from_id(container);
+        let shift = candidate.anchor_scroll_offset_in(Some(container_node.id), |id| {
+            if let Some((map, viewport)) = self.timeline_scroll.as_ref() {
+                let (x, y) = id.map_or(*viewport, |id| map.get(&id).copied().unwrap_or_default());
+                crate::Point { x, y }
+            } else {
+                id.map_or_else(|| container_node.tree().viewport_scroll(), |id| *self.nodes[id].scroll_offset())
+            }
+        });
+        let phys = taffy::Point { x: shift.x as f32, y: shift.y as f32 };
+        container_node.primary_styles().map_or(phys, |style| {
+            use stylo_taffy::WritingModeExt;
+            let wm = style.writing_mode;
+            let mut logical = wm.logical_point(phys);
+            if wm.swaps_axes() && !wm.is_vertical_lr() {
+                logical.y = -logical.y;
+            }
+            logical
+        })
+    }
+
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
         self.doc.clear_anchor_transform_sources(dom_node_id(node_id));
     }
@@ -4945,9 +4977,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             .borrow_mut()
             .extend(hoisted.iter().copied().map(dom_node_id));
         for &hoisted_id in hoisted {
-            if self.node_from_id(hoisted_id).flags.contains(NodeFlags::POSITION_TRY_OPTIONS) {
+            let hoisted_node = self.node_from_id(hoisted_id);
+            if hoisted_node.flags.contains(NodeFlags::POSITION_TRY_OPTIONS) || hoisted_node.anchor_scroll_axes() != (None, None) {
                 let mut sources = vec![Some(containing_block)];
-                self.node_from_id(hoisted_id).anchor_scroll_offset_in(Some(containing_block), |source| {
+                hoisted_node.anchor_scroll_offset_in(Some(containing_block), |source| {
                     if source.is_none_or(|id| {
                         let overflow = taffy::CoreStyle::overflow(&self.nodes[id].layout_style());
                         overflow.x.is_scroll_container() || overflow.y.is_scroll_container()

@@ -204,6 +204,18 @@ pub(crate) fn candidates(
             cur = doc.get_node(id).and_then(|n| n.parent);
         }
     }
+    if doc.has_anchor_sources() && (probe.window_scroll != (0.0, 0.0) || !shifted.is_empty()) {
+        for id in doc.anchor_scrolled_oof_nodes() {
+            let mut cur = Some(id);
+            while let Some(nid) = cur {
+                if !d.no_cull.insert(nid) {
+                    break;
+                }
+                cur = doc.get_node(nid).and_then(|n| n.parent);
+            }
+        }
+        d.shifting = !d.no_cull.is_empty();
+    }
     if let Some(root) = doc.try_root_element() {
         d.visit(root.id);
     }

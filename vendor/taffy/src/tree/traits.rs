@@ -358,6 +358,10 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     fn oof_container_scroll(&self, _container: NodeId) -> crate::Point<f32> {
         crate::Point::ZERO
     }
+    /// The anchor scroll adjustment of `node` relative to `container` in `container`'s layout axes.
+    fn oof_anchor_scroll_offset(&self, _node: NodeId, _container: NodeId) -> crate::Point<f32> {
+        crate::Point::ZERO
+    }
 
     /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.
     ///

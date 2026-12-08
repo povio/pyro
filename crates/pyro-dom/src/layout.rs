@@ -4722,6 +4722,7 @@ impl Layout {
         // How far this document moves an element's box from where the
         // engine laid it out: its scrolled ancestors' offsets, less its
         // sticky ancestors' (the same as `hit_test_client_rect` applies).
+        let has_anchor_sources = source.has_anchor_sources();
         let offset = |key: u64| -> (f64, f64) {
             let Some(el) = node_of(dom, key) else { return (0.0, 0.0) };
             let (dx, dy) = match has_element_scroll {
@@ -4729,7 +4730,8 @@ impl Layout {
                 false => (0.0, 0.0),
             };
             let (kx, ky) = self.sticky_shift_in(dom, &sticky, el);
-            (dx - kx, dy - ky)
+            let (ax, ay) = if has_anchor_sources { self.anchor_shift(dom, el) } else { (0.0, 0.0) };
+            (dx - kx - ax, dy - ky - ay)
         };
         let mut shifted: Vec<u64> = Vec::new();
         if has_element_scroll {
