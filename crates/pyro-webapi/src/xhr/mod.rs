@@ -764,7 +764,11 @@ impl Xhr {
             let claim_req = crate::page::PreloadClaimRequest {
                 url: request.url.to_string(),
                 destination: pyro_net::csp::RequestDest::Empty,
-                crossorigin: (request.credentials == Credentials::Include).then(|| "use-credentials".to_owned()),
+                crossorigin: Some(if request.credentials == Credentials::Include {
+                    "use-credentials".to_owned()
+                } else {
+                    "anonymous".to_owned()
+                }),
                 credentials: request.credentials,
                 referrer: request.referrer.as_ref().map(|u| u.to_string()),
                 referrer_policy: request.referrer_policy,
@@ -1120,6 +1124,18 @@ impl Xhr {
         let callback = s.function("xhrTimeout", move |s, _, _| {
             if let Some(xhr) = weak.upgrade() {
                 if xhr.generation.get() == generation && xhr.active.get() == id && xhr.sent.get() {
+                    let completed_in_time = xhr
+                        .wire
+                        .borrow()
+                        .as_ref()
+                        .and_then(|w| w.lock().unwrap().terminal_at)
+                        .zip(xhr.started.get())
+                        .is_some_and(|(at, start)| {
+                            at.saturating_duration_since(start) < Duration::from_millis(u64::from(xhr.timeout.get()))
+                        });
+                    if completed_in_time {
+                        return Ok(s.undefined());
+                    }
                     xhr.fail("timeout");
                 }
             }

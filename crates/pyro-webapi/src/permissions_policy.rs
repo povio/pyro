@@ -803,8 +803,18 @@ pub fn client_hint_delegation(page: &PageDom) -> Option<std::sync::Arc<pyro_net:
         let features: Vec<(String, bool, Vec<String>)> = policy
             .delegated
             .iter()
-            .filter(|name| name.starts_with("ch-") && policy.enabled(name))
-            .map(|&name| (name.to_owned(), false, vec![own_origin.clone()]))
+            .filter(|name| name.starts_with("ch-") && !policy.disabled.contains(name))
+            .map(|&name| {
+                if let Some(d) = policy.declared.get(name) {
+                    let mut origins = d.allowlist.origins.clone();
+                    if d.allowlist.self_origin && !origins.contains(&own_origin) {
+                        origins.push(own_origin.clone());
+                    }
+                    (name.to_owned(), d.allowlist.star, origins)
+                } else {
+                    (name.to_owned(), false, vec![own_origin.clone()])
+                }
+            })
             .collect();
         return (!features.is_empty()).then(|| std::sync::Arc::new(pyro_net::HintDelegation { top_origin, features }));
     }

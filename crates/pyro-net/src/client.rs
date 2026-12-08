@@ -638,7 +638,7 @@ impl Shared {
                     && !req.cross_site_prefetch
                     && !req.defaults.no_accept_ch
                 {
-                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, same_origin && !framed, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
                 }
             }
             // The document's own `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements: its requests, not a
@@ -822,7 +822,8 @@ fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -
         Destination::Document | Destination::Iframe => crate::cookies::partition_key(url)?,
         _ => initiator_site?.to_owned(),
     };
-    Some(format!("{top}\n{frame}"))
+    let cross_ancestor = request.cross_site_ancestor || (request.destination != Destination::Document && top != frame);
+    Some(if cross_ancestor { format!("{top}\n{frame}\nx") } else { format!("{top}\n{frame}") })
 }
 
 /// The jar a request reads its cookies from and stores them in: the ephemeral one of a credentialless
@@ -3164,25 +3165,30 @@ impl Io {
                 && req.defaults.ephemeral_cookies.is_none()
                 && !req.headers.contains_key(header::COOKIE)
                 && !cookies_blocked(&req, &req.url)
-                && self.dbsc_refresh_hop(&req, origin_url.as_ref(), site).await
             {
-                let fresh = self.shared.build_headers(
-                    &self.cookies,
-                    &req,
-                    referrer.referrer.as_ref(),
-                    origin_url.as_ref(),
-                    cors_cross,
-                    site,
-                    basic_tainting,
-                    tainted,
-                );
-                match fresh.get(header::COOKIE) {
-                    Some(v) => {
-                        headers.insert(header::COOKIE, v.clone());
+                let (refreshed, skipped) = self.dbsc_refresh_hop(&req, origin_url.as_ref(), site).await;
+                if refreshed {
+                    let fresh = self.shared.build_headers(
+                        &self.cookies,
+                        &req,
+                        referrer.referrer.as_ref(),
+                        origin_url.as_ref(),
+                        cors_cross,
+                        site,
+                        basic_tainting,
+                        tainted,
+                    );
+                    match fresh.get(header::COOKIE) {
+                        Some(v) => {
+                            headers.insert(header::COOKIE, v.clone());
+                        }
+                        None => {
+                            headers.remove(header::COOKIE);
+                        }
                     }
-                    None => {
-                        headers.remove(header::COOKIE);
-                    }
+                }
+                if let Some(val) = skipped.and_then(|s| HeaderValue::from_str(&s).ok()) {
+                    headers.insert(http::HeaderName::from_static("secure-session-skipped"), val);
                 }
             }
             let cache_mode = self.shared.cache_mode(&req, &mut headers);
@@ -4150,9 +4156,9 @@ impl Io {
             if (clear.cache || clear.cookies) && !speculative {
                 self.shared.dictionaries.lock().unwrap().clear_origin(&url);
             }
-            // Clear-Site-Data "cache": the origin's responses in the HTTP cache go too.
+            // Clear-Site-Data "cache": the origin's responses in the HTTP cache (of this partition) go too.
             if clear.cache && !speculative {
-                self.shared.cache.lock().unwrap().clear_origin(&url);
+                self.shared.cache.lock().unwrap().clear_origin_in_partition(&url, partition.as_deref());
                 let mut bf_clears = self.shared.bfcache_clears.lock().unwrap();
                 if bf_clears.len() >= 64 {
                     bf_clears.remove(0);
@@ -4268,25 +4274,27 @@ impl Io {
                 drop(permit);
                 // Store the outer SXG response in the HTTP cache if storable (e.g. for
                 // `<link rel="prefetch">` followed by navigation).
-                if let Some(sent_hdrs) = sent.as_ref() {
-                    let mut cache = self.shared.cache.lock().unwrap();
-                    if cache.storable(status, &resp_headers, sent_hdrs, cache_mode)
-                        && outer_body.len() <= cache.max_entry_bytes()
-                    {
-                        let enc_len = outer_body.len() as u64;
-                        cache.insert(
-                            partition.as_deref(),
-                            &url,
-                            sent_hdrs,
-                            credentialed,
-                            status,
-                            &resp_headers,
-                            outer_body.clone(),
-                            request_time,
-                            response_time,
-                            protocol,
-                            enc_len,
-                        );
+                if !clear.cache {
+                    if let Some(sent_hdrs) = sent.as_ref() {
+                        let mut cache = self.shared.cache.lock().unwrap();
+                        if cache.storable(status, &resp_headers, sent_hdrs, cache_mode)
+                            && outer_body.len() <= cache.max_entry_bytes()
+                        {
+                            let enc_len = outer_body.len() as u64;
+                            cache.insert(
+                                partition.as_deref(),
+                                &url,
+                                sent_hdrs,
+                                credentialed,
+                                status,
+                                &resp_headers,
+                                outer_body.clone(),
+                                request_time,
+                                response_time,
+                                protocol,
+                                enc_len,
+                            );
+                        }
                     }
                 }
                 let nel_ref = referrer.header(&url).and_then(|s| Url::parse(&s).ok());

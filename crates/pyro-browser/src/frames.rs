@@ -855,6 +855,19 @@ impl FrameHost {
             .find(|(_, d)| d.main_frame.owner == Some(node))
             .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
     }
+    /// Finds the host and key owning the child frame for container `node`, checking
+    /// this host first and then sibling pages sharing its `Dom` (`dom_group`).
+    pub(crate) fn owner_in_group(self: &Rc<Self>, node: NodeId) -> Option<(Rc<FrameHost>, FrameKey)> {
+        if let Some(key) = self.owner(node) {
+            return Some((self.clone(), key));
+        }
+        for peer in self.dom_group() {
+            if let Some(key) = peer.owner(node) {
+                return Some((peer, key));
+            }
+        }
+        None
+    }
     fn emit(&self, event: PageEvent) {
         emit_to(&self.observer, self.page, &event);
     }
@@ -2635,6 +2648,27 @@ impl FrameHost {
             return Ok(s.null());
         }
         let name = self.world_of(source, s.realm().id())?;
+        let realm = self.realm(target, name.as_deref())?;
+        let scope = realm.scope()?;
+        let doc = scope.global().get("document")?;
+        let value = pyro_js::Persistent::new(&scope, doc);
+        Ok(value.get(s))
+    }
+    pub(crate) fn document_value_across<'s>(
+        self: &Rc<Self>,
+        s: &pyro_js::Scope<'s>,
+        source_host: &Rc<Self>,
+        source: FrameKey,
+        target: FrameKey,
+    ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
+        let same = source_host
+            .frame(source)
+            .zip(self.frame(target))
+            .is_some_and(|(a, b)| frames_same_origin_domain(&a, &b));
+        if !same {
+            return Ok(s.null());
+        }
+        let name = source_host.world_of(source, s.realm().id())?;
         let realm = self.realm(target, name.as_deref())?;
         let scope = realm.scope()?;
         let doc = scope.global().get("document")?;

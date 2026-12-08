@@ -1818,6 +1818,9 @@ impl JsClass for Element {
             let name = a.get(0);
             let name = n.page().names.arg(s, &name)?;
             let dom = n.page().dom.borrow();
+            if let Some(u) = dom.get_attribute_wtf16(n.id, name.text()).js()? {
+                return Ok(s.string_utf16(u));
+            }
             let found = match &name {
                 NameArg::Name(name) => dom.get_attribute_named_atom(n.id, name),
                 NameArg::Text(name) => dom.get_attribute_qualified_atom(n.id, name),
@@ -1838,15 +1841,30 @@ impl JsClass for Element {
             a.require(2, "Element.setAttribute")?;
             let (name, value_arg) = (a.get(0), a.get(1));
             let name = n.page().names.arg(s, &name)?;
-            let value = match crate::trusted_types::attribute_value(s, n.page(), n.id, &setattribute_local(n, name.text()), None, value_arg)? {
-                Some(trusted) => std::borrow::Cow::Owned(trusted),
-                None => str_of(&value_arg)?,
+            let trusted = crate::trusted_types::attribute_value(s, n.page(), n.id, &setattribute_local(n, name.text()), None, value_arg)?;
+            let value_cow;
+            let value: &str = if let Some(t) = trusted {
+                value_cow = std::borrow::Cow::Owned(t);
+                n.page().dom.borrow_mut().set_attribute(n.id, name.text(), &value_cow).js()?;
+                &value_cow
+            } else {
+                match DomText::from_value(value_arg)? {
+                    DomText::Wtf16(u) => {
+                        n.page().dom.borrow_mut().set_attribute_wtf16(n.id, name.text(), &u).js()?;
+                        value_cow = std::borrow::Cow::Owned(String::from_utf16_lossy(&u));
+                        &value_cow
+                    }
+                    DomText::Utf8(str_val) => {
+                        match &name {
+                            NameArg::Name(name) => n.page().dom.borrow_mut().set_attribute_named(n.id, name, &str_val),
+                            NameArg::Text(name) => n.page().dom.borrow_mut().set_attribute(n.id, name, &str_val),
+                        }
+                        .js()?;
+                        value_cow = std::borrow::Cow::Owned(str_val);
+                        &value_cow
+                    }
+                }
             };
-            match &name {
-                NameArg::Name(name) => n.page().dom.borrow_mut().set_attribute_named(n.id, name, &value),
-                NameArg::Text(name) => n.page().dom.borrow_mut().set_attribute(n.id, name, &value),
-            }
-            .js()?;
             if (name.text().eq_ignore_ascii_case("src") || name.text().eq_ignore_ascii_case("srcset"))
                 && n.page().dom.borrow().element(n.id).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
             {

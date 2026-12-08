@@ -106,6 +106,9 @@ pub struct PageDom {
     /// True once this document was replaced in its navigable by another document
     /// (HTML "active document": such a document is no longer active even while lingering).
     navigated_away: Cell<bool>,
+    /// True once this document has a `fetch` or `font` preload queued (`Preloads::add_fetched`),
+    /// so `claim_preload_resource` skips the event-loop hop when no claimable preload exists.
+    has_claimable_preload: Cell<bool>,
     /// SVG `<use>` elements with an instance, and a fingerprint of what each
     /// mirrors (`svg_use`).
     pub(crate) use_hosts: RefCell<Vec<(NodeId, u64)>>,
@@ -1748,6 +1751,7 @@ impl PageDom {
             adopted_into: RefCell::new(std::rc::Weak::new()),
             disposed: Cell::new(false),
             navigated_away: Cell::new(false),
+            has_claimable_preload: Cell::new(false),
             use_hosts: RefCell::new(Vec::new()),
             form_past_names: RefCell::default(),
             detached: Cell::new(false),
@@ -4848,12 +4852,19 @@ impl PageDom {
     pub(crate) fn hooks(&self) -> Option<Rc<dyn PageHooks>> {
         self.hooks.borrow().clone()
     }
+    /// Records that this document has at least one `fetch` or `font` preload entry.
+    pub fn note_claimable_preload(&self) {
+        self.has_claimable_preload.set(true);
+    }
     /// [`PageHooks::claim_preload_resource`].
     pub(crate) fn claim_preload_resource(
         &self,
         request: PreloadClaimRequest,
         done: Box<dyn FnOnce(Option<Result<PreloadClaimResponse, String>>)>,
     ) -> bool {
+        if !self.has_claimable_preload.get() && self.dom.borrow().peek_preload_events(self.document()).is_empty() {
+            return false;
+        }
         self.hooks().is_some_and(|h| h.claim_preload_resource(request, done))
     }
     /// The page's main-world realm: the earliest live realm without a world

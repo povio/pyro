@@ -1215,6 +1215,11 @@ impl Browser {
                 return self.fetch_document_resource_with(page, loader, request, finish, false);
             }
             doc.preloads.add_fetched(shape.clone(), slot.clone());
+            if matches!(request.kind, crate::ResourceKind::Fetch | crate::ResourceKind::Font) {
+                if let Some(dom) = doc.main_frame.page_dom.as_ref() {
+                    dom.note_claimable_preload();
+                }
+            }
         }
         let weak = Rc::downgrade(&slot);
         // This fetch must not take its own entry (or another preload's): `consume` off.
@@ -1679,6 +1684,7 @@ impl Browser {
             let spec_preloads = std::mem::take(&mut bd.speculation_preloads);
             (fetched, fetched_bytes, modules, reports, spec_preconnects, spec_preloads)
         };
+        let claimable = !fetched.is_empty();
         if let Some(mut doc) = self.doc_mut(page) {
             for (url, crossorigin) in spec_preconnects {
                 doc.nav.record_preconnect(&url, crossorigin.as_deref(), true);
@@ -1702,6 +1708,9 @@ impl Browser {
             for (url, entry) in modules {
                 doc.preloads.modules.entry(url).or_insert(entry);
             }
+        }
+        if claimable {
+            page_dom.note_claimable_preload();
         }
         for report in reports {
             page_dom.queue_resource_timing(report);

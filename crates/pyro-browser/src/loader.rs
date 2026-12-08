@@ -273,6 +273,7 @@ impl FetchRequest {
                 | ResourceKind::Iframe
                 | ResourceKind::Stylesheet
                 | ResourceKind::Script
+                | ResourceKind::Fetch
                 | ResourceKind::Prefetch
                 | ResourceKind::Image
                 | ResourceKind::Icon
@@ -651,11 +652,9 @@ impl ResourceLoader for NetLoader {
             ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             ResourceKind::Icon => pyro_net::Destination::Other,
-            // Destination "": `Other` sends `Sec-Fetch-Dest: empty` in no-cors mode.
-            ResourceKind::Prefetch => match &request.purpose {
-                Some(Purpose::PrefetchAs(dest)) => *dest,
-                _ => pyro_net::Destination::Prefetch,
-            },
+            // Destination "": `<link rel=prefetch>` always sends `Sec-Fetch-Dest: empty`
+            // regardless of its `as` attribute.
+            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
             ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
@@ -884,8 +883,7 @@ impl ResourceLoader for NetLoader {
         }
         req.is_frame_element = request.kind == ResourceKind::Iframe
             && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
-        req.is_prefetch_as_fetch = request.kind == ResourceKind::Prefetch
-            && matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch)));
+        req.is_prefetch_as_fetch = false;
         req.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed

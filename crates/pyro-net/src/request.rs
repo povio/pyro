@@ -82,10 +82,10 @@ impl Destination {
     }
 
     /// The destinations whose opaque (`no-cors`, cross-origin) responses are subject to Opaque
-    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image or
-    /// media element, and a `no-cors` `fetch()` (its blocked response is an opaque one with an
-    /// empty body, not an error: see `client::orb_neuters`). Not navigations, workers' own scripts,
-    /// beacons and reports (their response is never observable), nor prefetches.
+    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image,
+    /// media element, `<link rel=prefetch>`, and a `no-cors` `fetch()` (its blocked response is an
+    /// opaque one with an empty body, not an error: see `client::orb_neuters`). Not navigations,
+    /// workers' own scripts, beacons and reports (their response is never observable).
     pub fn is_orb_checked(self) -> bool {
         matches!(
             self,
@@ -95,6 +95,7 @@ impl Destination {
                 | Destination::Audio
                 | Destination::Video
                 | Destination::Fetch
+                | Destination::Prefetch
         )
     }
 

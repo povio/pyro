@@ -18,10 +18,16 @@ macro_rules! reflect_str {
     ($def:expr, $prop:literal, $attr:literal) => {
         $def.accessor(
             $prop,
-            |s, n| Ok(s.string(n.page().dom.borrow().get_attribute(n.id, $attr).js()?.unwrap_or(""))),
-            |_s, n, v| {
-                let arg0 = dom_string(v)?;
-                n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js()
+            |s, n| {
+                let dom = n.page().dom.borrow();
+                if let Some(u) = dom.get_attribute_wtf16(n.id, $attr).js()? {
+                    return Ok(s.string_utf16(u));
+                }
+                Ok(s.string(dom.get_attribute(n.id, $attr).js()?.unwrap_or("")))
+            },
+            |_s, n, v| match DomText::from_value(v)? {
+                DomText::Utf8(arg0) => n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js(),
+                DomText::Wtf16(u) => n.page().dom.borrow_mut().set_attribute_wtf16(n.id, $attr, &u).js(),
             },
         );
     };
@@ -69,10 +75,16 @@ macro_rules! reflect_str_nn {
     ($def:expr, $prop:literal, $attr:literal) => {
         $def.accessor(
             $prop,
-            |s, n| Ok(s.string(n.page().dom.borrow().get_attribute(n.id, $attr).js()?.unwrap_or(""))),
-            |_s, n, v| {
-                let arg0 = null_to_empty(v)?;
-                n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js()
+            |s, n| {
+                let dom = n.page().dom.borrow();
+                if let Some(u) = dom.get_attribute_wtf16(n.id, $attr).js()? {
+                    return Ok(s.string_utf16(u));
+                }
+                Ok(s.string(dom.get_attribute(n.id, $attr).js()?.unwrap_or("")))
+            },
+            |_s, n, v| match DomText::null_to_empty(v)? {
+                DomText::Utf8(arg0) => n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js(),
+                DomText::Wtf16(u) => n.page().dom.borrow_mut().set_attribute_wtf16(n.id, $attr, &u).js(),
             },
         );
     };
@@ -3198,11 +3210,19 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     );
     def.accessor(
         "value",
-        |s, n| Ok(s.string(&n.page().dom.borrow().value(n.id).js()?)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            if let Some(u) = dom.value_wtf16(n.id).js()? {
+                return Ok(s.string_utf16(u));
+            }
+            Ok(s.string(&dom.value(n.id).js()?))
+        },
         |_s, n, v| {
-            let arg0 = null_to_empty(v)?;
             let page = n.page();
-            page.dom.borrow_mut().set_value(n.id, &arg0).js()?;
+            match DomText::null_to_empty(v)? {
+                DomText::Utf8(arg0) => page.dom.borrow_mut().set_value(n.id, &arg0).js()?,
+                DomText::Wtf16(u) => page.dom.borrow_mut().set_value_wtf16(n.id, &u).js()?,
+            }
             crate::edit_commands::forget_control_undo(&page, n.id);
             // `value = ''` on a file input empties its selected files too.
             if page.dom.borrow().input_type(n.id).js()? == InputType::File {
@@ -3214,10 +3234,16 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     );
     def.accessor(
         "defaultValue",
-        |s, n| Ok(s.string(n.page().dom.borrow().get_attribute(n.id, "value").js()?.unwrap_or(""))),
-        |_s, n, v| {
-            let arg0 = dom_string(v)?;
-            n.page().dom.borrow_mut().set_attribute(n.id, "value", &arg0).js()
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            if let Some(u) = dom.get_attribute_wtf16(n.id, "value").js()? {
+                return Ok(s.string_utf16(u));
+            }
+            Ok(s.string(dom.get_attribute(n.id, "value").js()?.unwrap_or("")))
+        },
+        |_s, n, v| match DomText::from_value(v)? {
+            DomText::Utf8(arg0) => n.page().dom.borrow_mut().set_attribute(n.id, "value", &arg0).js(),
+            DomText::Wtf16(u) => n.page().dom.borrow_mut().set_attribute_wtf16(n.id, "value", &u).js(),
         },
     );
     def.accessor(

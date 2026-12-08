@@ -1386,7 +1386,7 @@ fn fetch_call<'s>(
                 && request.headers.is_empty()
                 && request.cache == pyro_net::CacheMode::Default
                 && request.redirect == RedirectMode::Follow
-                && matches!(request.mode, RequestMode::Cors | RequestMode::SameOrigin)
+                && matches!(request.mode, RequestMode::Cors | RequestMode::SameOrigin | RequestMode::NoCors)
                 && no_integrity
                 && !request.csp.as_ref().is_some_and(|c| c.blocks_request())
                 && !page.sw_controlled.get()
@@ -1400,8 +1400,11 @@ fn fetch_call<'s>(
                 let claim_req = crate::page::PreloadClaimRequest {
                     url: request.url.to_string(),
                     destination: pyro_net::csp::RequestDest::Empty,
-                    crossorigin: (request.credentials == Credentials::Include)
-                        .then(|| "use-credentials".to_owned()),
+                    crossorigin: match (request.mode, request.credentials) {
+                        (RequestMode::NoCors, _) => None,
+                        (_, Credentials::Include) => Some("use-credentials".to_owned()),
+                        _ => Some("anonymous".to_owned()),
+                    },
                     credentials: request.credentials,
                     referrer: request.referrer.as_ref().map(|u| u.to_string()),
                     referrer_policy: request.referrer_policy,
@@ -1425,7 +1428,9 @@ fn fetch_call<'s>(
                         match claimed {
                             None => start_fetch(page, net, request, wire, poster, keepalive, claimed_initiator),
                             Some(Ok(resp)) => {
-                                if resp.opaque || (!same_origin && !resp.cors_same_origin) {
+                                if request.mode != pyro_net::RequestMode::NoCors
+                                    && (resp.opaque || (!same_origin && !resp.cors_same_origin))
+                                {
                                     keepalive.take();
                                     receive(
                                         &wire,
@@ -1461,7 +1466,9 @@ fn fetch_call<'s>(
                                     redirected: resp.url != request.url.as_str(),
                                     from_cache: true,
                                     from_prefetch_cache: false,
-                                    kind: if resp.cors_same_origin {
+                                    kind: if request.mode == pyro_net::RequestMode::NoCors && !same_origin {
+                                        pyro_net::ResponseKind::Opaque
+                                    } else if resp.cors_same_origin {
                                         pyro_net::ResponseKind::Cors
                                     } else {
                                         pyro_net::ResponseKind::Basic

@@ -1843,6 +1843,68 @@ impl Dom {
         self.value(self.id_of(idx)).unwrap_or_default()
     }
 
+    /// Exact UTF-16 code units of `.value` when it contains lone surrogates.
+    pub fn value_wtf16(&self, id: NodeId) -> DomResult<Option<&[u16]>> {
+        if self.value_wtf16.is_empty() && self.attr_wtf16.is_empty() {
+            return Ok(None);
+        }
+        let i = self.check(id)?;
+        let e = self.n(i).element().ok_or(DomError::Type("not an element"))?;
+        let local = if e.is_html() { &*e.name.local } else { "" };
+        if let Some(u) = self.value_wtf16.get(&i) {
+            return Ok(Some(&**u));
+        }
+        if matches!(local, "input" | "button" | "option" | "output" | "param" | "li" | "meter" | "progress")
+            && e.control().and_then(|c| c.value.as_ref()).is_none()
+        {
+            return self.get_attribute_wtf16(id, "value");
+        }
+        Ok(None)
+    }
+
+    /// `.value` setter preserving exact UTF-16 code units for lone surrogates.
+    pub fn set_value_wtf16(&mut self, id: NodeId, units: &[u16]) -> DomResult<()> {
+        let lossy = String::from_utf16_lossy(units);
+        self.set_value(id, &lossy)?;
+        if String::from_utf16(units).is_err() {
+            let i = self.check(id)?;
+            let local = self.html_local(i).cloned().ok_or(DomError::Type("not an HTML element"))?;
+            match &*local {
+                "input" => {
+                    let ty = self.input_type_idx(i);
+                    match ty.value_mode() {
+                        ValueMode::Value if matches!(ty, InputType::Text | InputType::Search | InputType::Tel | InputType::Password) => {
+                            let clean: Vec<u16> = units.iter().copied().filter(|&u| u != 0x000A && u != 0x000D).collect();
+                            self.value_wtf16.insert(i, clean.into_boxed_slice());
+                        }
+                        ValueMode::Default | ValueMode::DefaultOn => {
+                            self.set_attribute_wtf16(id, "value", units)?;
+                        }
+                        _ => {}
+                    }
+                }
+                "textarea" => {
+                    let mut clean = Vec::with_capacity(units.len());
+                    let mut idx = 0;
+                    while idx < units.len() {
+                        if units[idx] == 0x000D {
+                            clean.push(0x000A);
+                            if units.get(idx + 1) == Some(&0x000A) {
+                                idx += 1;
+                            }
+                        } else {
+                            clean.push(units[idx]);
+                        }
+                        idx += 1;
+                    }
+                    self.value_wtf16.insert(i, clean.into_boxed_slice());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// `.value` getter for input/textarea/select/option/button.
     pub fn value(&self, id: NodeId) -> DomResult<String> {
         let i = self.check(id)?;
@@ -1897,6 +1959,9 @@ impl Dom {
     /// `.value` setter. A changed text value moves selection to the end; an unchanged value preserves it.
     pub fn set_value(&mut self, id: NodeId, v: &str) -> DomResult<()> {
         let i = self.check(id)?;
+        if !self.value_wtf16.is_empty() {
+            self.value_wtf16.remove(&i);
+        }
         let local = self.html_local(i).cloned().ok_or(DomError::Type("not an HTML element"))?;
         match &*local {
             "input" => {

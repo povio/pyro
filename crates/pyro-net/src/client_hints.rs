@@ -289,13 +289,14 @@ impl Store {
         &self,
         url: &Url,
         delegation: &HintDelegation,
+        same_origin_top: bool,
         ua: bool,
         viewport: Option<(u32, u32)>,
         width_hint: Option<u32>,
         h: &mut HeaderMap,
     ) {
         let target = url.origin().ascii_serialization();
-        if target == delegation.top_origin {
+        if same_origin_top && target == delegation.top_origin {
             return;
         }
         let Some(hints) = self.by_origin.get(&delegation.top_origin) else { return };
@@ -533,15 +534,18 @@ mod tests {
         };
         let b = Url::parse("https://b.test/y").unwrap();
         let mut h = HeaderMap::new();
-        store.add_delegated(&b, &delegation, true, None, None, &mut h);
+        store.add_delegated(&b, &delegation, false, true, None, None, &mut h);
         assert!(h.contains_key("sec-ch-device-memory") && !h.contains_key("sec-ch-dpr"));
         let mut h = HeaderMap::new();
-        store.add_delegated(&Url::parse("https://c.test/").unwrap(), &delegation, true, None, None, &mut h);
+        store.add_delegated(&Url::parse("https://c.test/").unwrap(), &delegation, false, true, None, None, &mut h);
         assert!(h.contains_key("sec-ch-dpr"));
-        // The top origin itself is the Accept-CH path's, not delegation's.
+        // Same-origin requests to the top origin use the Accept-CH path, not delegation's;
+        // cross-origin requests to the top origin (`same_origin_top = false`) receive delegated hints.
         let mut h = HeaderMap::new();
-        store.add_delegated(&top, &delegation, true, None, None, &mut h);
+        store.add_delegated(&top, &delegation, true, true, None, None, &mut h);
         assert!(h.is_empty());
+        store.add_delegated(&top, &delegation, false, true, None, None, &mut h);
+        assert!(h.contains_key("sec-ch-device-memory") && !h.contains_key("sec-ch-dpr"));
     }
 
     #[test]

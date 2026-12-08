@@ -1080,13 +1080,18 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return;
         }
-        let Some(key) = host.owner(node).filter(|k| host.parent_key(*k) == self.page) else { return };
+        let Some((owner_host, key)) = host
+            .owner_in_group(node)
+            .filter(|(h, k)| !Rc::ptr_eq(h, &host) || h.parent_key(*k) == self.page)
+        else {
+            return;
+        };
         // The container's `name` names its child navigable when that is created only: a later
         // change leaves the child's `window.name` as it is (as in Chrome; WPT
         // nested-browsing-contexts/name-attribute).
         if attr != pyro_webapi::IframeAttribute::Name && attr != pyro_webapi::IframeAttribute::Sandbox {
-            if let Some(frame) = host.frame(key) {
-                host.queue_attributes(key, frame.loader_id);
+            if let Some(frame) = owner_host.frame(key) {
+                owner_host.queue_attributes(key, frame.loader_id);
             }
         }
     }
@@ -1096,19 +1101,23 @@ impl PageHooks for Hooks {
         node: pyro_dom::NodeId,
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
         let Some(host) = self.frames.upgrade() else { return Ok(Some(scope.null())) };
-        let Some(key) = host.owner(node) else { return Ok(Some(scope.null())) };
-        if host.container_removed(key) {
+        let Some((owner_host, key)) = host.owner_in_group(node) else { return Ok(Some(scope.null())) };
+        if owner_host.container_removed(key) {
             return Ok(Some(scope.null()));
         }
-        host.document_value(scope, self.page, key).map(Some)
+        if Rc::ptr_eq(&owner_host, &host) {
+            host.document_value(scope, self.page, key).map(Some)
+        } else {
+            owner_host.document_value_across(scope, &host, self.page, key).map(Some)
+        }
     }
     fn frame_page_dom(&self, node: pyro_dom::NodeId) -> Option<Rc<PageDom>> {
         let host = self.frames.upgrade()?;
-        let key = host.owner(node)?;
-        if host.container_removed(key) {
+        let (owner_host, key) = host.owner_in_group(node)?;
+        if owner_host.container_removed(key) {
             return None;
         }
-        host.page_dom(key)
+        owner_host.page_dom(key)
     }
     fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
         let Some(host) = self.frames.upgrade() else { return (None, None) };
@@ -1268,11 +1277,16 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return None;
         }
-        let key = host.owner(node)?;
-        if host.container_removed(key) && !host.page_dom(key).is_some_and(|d| d.in_unload()) {
+        let (owner_host, key) = host.owner_in_group(node)?;
+        if owner_host.container_removed(key) && !owner_host.page_dom(key).is_some_and(|d| d.in_unload()) {
             return None;
         }
-        match host.window_value(scope, self.page, key) {
+        let result = if Rc::ptr_eq(&owner_host, &host) {
+            host.window_value(scope, self.page, key)
+        } else {
+            owner_host.foreign_window(scope, key, (&host, self.page))
+        };
+        match result {
             Ok(v) => Some(v),
             Err(e) => {
                 scope.report_exception(&e);

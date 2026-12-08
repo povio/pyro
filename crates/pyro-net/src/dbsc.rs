@@ -798,6 +798,8 @@ pub(crate) enum Outcome {
     Ok,
     /// No answer, an error, or an answer the session did not survive with.
     Failed,
+    /// HTTP 429 from the refresh endpoint: keeps the session and retries once before backoff.
+    RateLimited,
     /// The server answered well and the bound cookie is still missing from the request.
     NoCookie,
 }
@@ -837,6 +839,30 @@ impl State {
         }))
     }
 
+    /// Session IDs of `url`'s site that are in scope, allow `initiator`, lack a credential cookie,
+    /// and are currently in backoff (`retry_after > now`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn skipped_in_backoff(
+        &self,
+        url: &Url,
+        initiator: &Initiator<'_>,
+        jar: &mut CookieJar,
+        ctx: SiteContext,
+        ancestor: bool,
+        partition: Option<&str>,
+    ) -> Vec<String> {
+        let Some(site) = url.host_str().map(cookies::site_of) else {
+            return Vec::new();
+        };
+        let now = std::time::Instant::now();
+        self.sessions
+            .iter()
+            .filter(|s| s.site == site && s.retry_after.is_some_and(|t| t > now))
+            .filter(|s| s.in_scope(url) && s.allows(initiator) && s.missing_credential(url, jar, ctx, ancestor, partition))
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
     /// A refresh ended: `ok` when the server accepted it. A failure delays the next one, 2 s doubling
     /// to a minute, so a server that never answers costs the requests of that interval nothing.
     pub(crate) fn refreshed(&mut self, site: &str, id: &str, outcome: Outcome) {
@@ -849,7 +875,13 @@ impl State {
                 s.failures = s.failures.saturating_add(1);
                 // A refresh that worked but left the cookie missing is tried once more at once (the
                 // request may have raced another change), then backs off like a failed one.
-                let secs = if outcome == Outcome::NoCookie && s.failures < 2 { 0 } else { 1u64 << s.failures.min(6) };
+                let secs = if (outcome == Outcome::NoCookie && s.failures < 2)
+                    || (outcome == Outcome::RateLimited && s.failures < 3)
+                {
+                    0
+                } else {
+                    1u64 << s.failures.min(6)
+                };
                 s.retry_after = (secs > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(secs.min(60)));
             }
         }

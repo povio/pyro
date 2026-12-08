@@ -366,6 +366,11 @@ pub struct Dom {
     /// Exact UTF-16 code units for `CharacterData` nodes that contain lone
     /// surrogates, keyed by slot; absent when valid UTF-8 suffices.
     pub(crate) char_wtf16: rustc_hash::FxHashMap<u32, Box<[u16]>>,
+    /// Exact UTF-16 code units for element attributes (`(slot, lower_name)`) containing
+    /// lone surrogates; absent when valid UTF-8 suffices.
+    pub(crate) attr_wtf16: rustc_hash::FxHashMap<(u32, String), Box<[u16]>>,
+    /// Exact UTF-16 code units for form control `.value` containing lone surrogates, keyed by slot.
+    pub(crate) value_wtf16: rustc_hash::FxHashMap<u32, Box<[u16]>>,
     /// Effective `class` tokens for elements with an active SMIL `class` animation, keyed by
     /// slot; absent when only the `class` attribute applies.
     pub(crate) smil_classes: rustc_hash::FxHashMap<u32, crate::node::ClassAtoms>,
@@ -589,6 +594,8 @@ impl Dom {
             svg_strings: Default::default(),
             svg_pans: Default::default(),
             char_wtf16: Default::default(),
+            attr_wtf16: Default::default(),
+            value_wtf16: Default::default(),
             smil_classes: Default::default(),
             script_texts: Default::default(),
             aria_explicit_refs: Default::default(),
@@ -5082,6 +5089,30 @@ impl Dom {
         Ok(&self.el(id)?.1.attrs)
     }
 
+    /// `setAttribute(qualifiedName, value)` preserving exact UTF-16 code units when `units` contains lone surrogates.
+    pub fn set_attribute_wtf16(&mut self, id: NodeId, name: &str, units: &[u16]) -> DomResult<()> {
+        let lossy = String::from_utf16_lossy(units);
+        self.set_attribute(id, name, &lossy)?;
+        if String::from_utf16(units).is_err() {
+            if let Ok((i, n)) = self.live(id) {
+                if let Some(el) = n.element() {
+                    let key = self.html_lower(el, n.owner_doc, name).into_owned();
+                    self.attr_wtf16.insert((i, key), units.to_vec().into_boxed_slice());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Exact UTF-16 code units of attribute `name`, if it holds lone surrogates.
+    pub fn get_attribute_wtf16(&self, id: NodeId, name: &str) -> DomResult<Option<&[u16]>> {
+        if self.attr_wtf16.is_empty() {
+            return Ok(None);
+        }
+        let (i, el) = self.el(id)?;
+        let n = self.n(i);
+        let key = self.html_lower(el, n.owner_doc, name);
+        Ok(self.attr_wtf16.get(&(i, key.into_owned())).map(|u| &**u))
+    }
     /// `setAttribute(qualifiedName, value)`.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> DomResult<()> {
         validate_attribute_name(name)?;
@@ -5485,6 +5516,7 @@ impl Dom {
 
     pub(crate) fn change_attr(&mut self, i: u32, k: usize, value: &str) {
         let unchanged = self.svg_strings.is_empty()
+            && self.attr_wtf16.is_empty()
             && self.invoker_targets.is_empty()
             && self.svg_points.is_empty()
             && self.svg_numbers.is_empty()
@@ -5525,6 +5557,9 @@ impl Dom {
             return;
         }
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        if !self.attr_wtf16.is_empty() {
+            self.attr_wtf16.remove(&(i, name.local.to_string()));
+        }
         let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
         if name.ns == ns!() && name.local == local_name!("style") {
             let el = self.n_mut(i).element_mut().unwrap();
@@ -5599,6 +5634,9 @@ impl Dom {
     }
     fn remove_attr_at(&mut self, i: u32, k: usize) {
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        if !self.attr_wtf16.is_empty() {
+            self.attr_wtf16.remove(&(i, name.local.to_string()));
+        }
         let attr = self.edit_attrs(i, &name, |el| {
             if name.ns == ns!() && name.local == local_name!("style") {
                 el.set_semantic_style(None);
@@ -6639,6 +6677,8 @@ impl Dom {
             self.svg_strings.remove(&(i, StringListAttribute::SystemLanguage));
         }
         if !self.char_wtf16.is_empty() { self.char_wtf16.remove(&i); }
+        if !self.attr_wtf16.is_empty() { self.attr_wtf16.retain(|(slot, _), _| *slot != i); }
+        if !self.value_wtf16.is_empty() { self.value_wtf16.remove(&i); }
         if !self.smil_classes.is_empty() { self.smil_classes.remove(&i); }
         if owner == i {
             let doc = self.id_of(i);

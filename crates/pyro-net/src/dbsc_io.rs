@@ -61,17 +61,17 @@ impl Io {
     }
 
     /// §8.5: refreshes the sessions this request is waiting for, one request each, before its
-    /// cookies are chosen. Returns whether any refresh ran (the caller picks the cookies again).
-    pub(super) async fn dbsc_refresh_hop(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> bool {
+    /// cookies are chosen. Returns whether any refresh ran and any `Secure-Session-Skipped` header value.
+    pub(super) async fn dbsc_refresh_hop(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (bool, Option<String>) {
         // A server that does not answer holds the request for `DEFER_TIMEOUT` once; its session is then
         // left alone for a while (`State::refreshed`), so it cannot stall every later request.
         match tokio::time::timeout(DEFER_TIMEOUT, self.dbsc_refresh_sessions(req, origin_url, site)).await {
-            Ok(refreshed) => refreshed,
-            Err(_) => true,
+            Ok(outcome) => outcome,
+            Err(_) => (true, None),
         }
     }
 
-    async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> bool {
+    async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (bool, Option<String>) {
         let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
         let partition = request_cookie_partition(req, &req.url).map(Cow::into_owned);
         // Who started the request: its own origin, or for a navigation the document that started it; the
@@ -89,6 +89,11 @@ impl Io {
             // that names no origin, is an opaque initiator (fail closed).
             req.destination != Destination::Document,
         );
+        let mut skipped: Vec<String> = {
+            let state = self.dbsc_state();
+            let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
+            state.skipped_in_backoff(&req.url, &initiator, &mut jar, ctx, ancestor, partition.as_deref())
+        };
         let mut deferred: Vec<(String, String)> = Vec::new();
         let mut waited = false;
         while deferred.len() < MAX_REFRESHES {
@@ -106,29 +111,42 @@ impl Io {
                     // The refresh another request runs may restore the cookie: the next look finds out.
                 }
                 Some(dbsc::Pick::Refresh(due)) => {
-                    deferred.push((due.site.clone(), due.id.clone()));
+                    let due_id = due.id.clone();
+                    deferred.push((due.site.clone(), due_id.clone()));
                     // Marks the refresh as failed if this future is dropped (the deadline, a cancelled request).
                     let mut guard = RefreshGuard {
                         io: self,
                         site: due.site.clone(),
-                        id: due.id.clone(),
+                        id: due_id.clone(),
                         outcome: dbsc::Outcome::Failed,
                     };
-                    if self.dbsc_refresh(req, origin_url, due).await {
-                        // The server said yes: the cookie it was asked for must be there now, or this
-                        // session is not helping and backs off like a failing one.
-                        let missing = {
-                            let state = self.dbsc_state();
-                            let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
-                            let found = state.still_missing(&guard.site, &guard.id, &req.url, &mut jar, ctx, ancestor, partition.as_deref());
-                            found
-                        };
-                        guard.outcome = if missing { dbsc::Outcome::NoCookie } else { dbsc::Outcome::Ok };
+                    match self.dbsc_refresh(req, origin_url, due).await {
+                        dbsc::Outcome::Ok => {
+                            // The server said yes: the cookie it was asked for must be there now, or this
+                            // session is not helping and backs off like a failing one.
+                            let missing = {
+                                let state = self.dbsc_state();
+                                let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
+                                state.still_missing(&guard.site, &guard.id, &req.url, &mut jar, ctx, ancestor, partition.as_deref())
+                            };
+                            guard.outcome = if missing { dbsc::Outcome::NoCookie } else { dbsc::Outcome::Ok };
+                        }
+                        outcome => guard.outcome = outcome,
+                    }
+                    if guard.outcome != dbsc::Outcome::Ok && !skipped.contains(&due_id) {
+                        skipped.push(due_id);
                     }
                 }
             }
         }
-        waited || !deferred.is_empty()
+        let debug_header = (!skipped.is_empty()).then(|| {
+            skipped
+                .into_iter()
+                .map(|id| format!("server_error;session_identifier=\"{id}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        (waited || !deferred.is_empty(), debug_header)
     }
 
     /// A WebSocket handshake is a request in scope of a session like any other.
@@ -365,7 +383,7 @@ impl Io {
 
     /// §8.8: one refresh of a session, with the challenge it holds and, on a 403 that brings one,
     /// once more with that. The answer's cookies are already stored (`dbsc_post`).
-    async fn dbsc_refresh(&self, req: &Request, origin_url: Option<&Url>, due: dbsc::Due) -> bool {
+    async fn dbsc_refresh(&self, req: &Request, origin_url: Option<&Url>, due: dbsc::Due) -> dbsc::Outcome {
         let mut challenge = due.challenge.clone();
         let mut retried = false;
         loop {
@@ -382,7 +400,7 @@ impl Io {
             });
             let Some(answer) = self.dbsc_post(req, origin_url, &due.refresh_url, Some(due.id.as_str()), proof.as_deref()).await
             else {
-                return false;
+                return dbsc::Outcome::Failed;
             };
             let status = answer.status;
             if status == StatusCode::FORBIDDEN {
@@ -393,7 +411,7 @@ impl Io {
                         retried = true;
                         continue;
                     }
-                    _ => return false,
+                    _ => return dbsc::Outcome::Failed,
                 }
             }
             let mut state = self.dbsc_state();
@@ -420,7 +438,13 @@ impl Io {
                 state.end(&due.site, &due.id);
             }
             self.dbsc_sync(&state);
-            return status.is_success();
+            return if status.is_success() {
+                dbsc::Outcome::Ok
+            } else if status == StatusCode::TOO_MANY_REQUESTS {
+                dbsc::Outcome::RateLimited
+            } else {
+                dbsc::Outcome::Failed
+            };
         }
     }
 

@@ -471,15 +471,26 @@ impl HttpCache {
     }
 
     /// Removes the responses of `url`'s origin (`Clear-Site-Data: "cache"`).
-    pub fn clear_origin(&mut self, url: &Url) {
+    /// Removes the responses of `url`'s origin in `partition` (`Clear-Site-Data: "cache"`
+    /// partitioned by top-level site and ancestor cross-site bit).
+    pub fn clear_origin_in_partition(&mut self, url: &Url, partition: Option<&str>) {
         let origin = url.origin();
         let bytes = &mut self.bytes;
         self.entries.retain(|key, variants| {
-            let keep = Url::parse(key).map_or(true, |k| k.origin() != origin);
-            if !keep {
-                *bytes -= variants.iter().map(|e| e.size).sum::<usize>();
+            if Url::parse(key).is_ok_and(|k| k.origin() == origin) {
+                let mut removed = 0usize;
+                variants.retain(|e| {
+                    let drop_it = e.partition.as_deref() == partition;
+                    if drop_it {
+                        removed += e.size;
+                    }
+                    !drop_it
+                });
+                *bytes -= removed;
+                !variants.is_empty()
+            } else {
+                true
             }
-            keep
         });
         self.prune_nvs();
     }
