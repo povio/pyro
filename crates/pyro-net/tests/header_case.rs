@@ -201,6 +201,7 @@ fn websocket_request(port: u16, extra: http::HeaderMap) -> WebSocketRequest {
         top_level_site: None,
         cross_site_ancestor: false,
         frame_id: Some("F".into()),
+        csp: None,
         defaults,
     }
 }

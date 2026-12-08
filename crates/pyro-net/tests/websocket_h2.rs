@@ -105,6 +105,7 @@ fn request(port: u16, path: &str, protocols: &[&str]) -> WebSocketRequest {
         top_level_site: None,
         cross_site_ancestor: false,
         frame_id: Some("F".into()),
+        csp: None,
         defaults: Default::default(),
     }
 }

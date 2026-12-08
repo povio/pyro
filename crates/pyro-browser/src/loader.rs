@@ -2380,10 +2380,10 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
         ResourceKind::ModuleScript => request.module.map_or(RequestDest::Script, pyro_webapi::csp::module_dest),
         ResourceKind::Stylesheet => RequestDest::Style,
         ResourceKind::Iframe => RequestDest::Frame,
-        ResourceKind::Image | ResourceKind::Icon => RequestDest::Image,
+        ResourceKind::Image | ResourceKind::Icon | ResourceKind::SvgImage => RequestDest::Image,
         ResourceKind::Font => RequestDest::Font,
         ResourceKind::Audio | ResourceKind::Video | ResourceKind::Track => RequestDest::Media,
-        ResourceKind::Object | ResourceKind::SvgImage => RequestDest::Object,
+        ResourceKind::Object => RequestDest::Object,
         ResourceKind::Embed => RequestDest::Embed,
         // `<link rel=preload as=fetch>`: the empty destination, connect-src.
         ResourceKind::Fetch => RequestDest::Empty,

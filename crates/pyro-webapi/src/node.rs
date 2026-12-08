@@ -1588,12 +1588,14 @@ impl JsClass for ShadowRoot {
                 };
                 let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "ShadowRoot innerHTML", true, false, is_xml)?;
                 crate::handlers::drain_inline_before_fragment(n.page());
+                let event_start = n.page().dom.borrow().resource_event_len();
                 {
                     let mut dom = n.page().dom.borrow_mut();
                     let host = dom.fragment_host(n.id).js()?.ok_or(JsError::Type("detached shadow root".into()))?;
                     let frag = pyro_dom::parse::parse_setter_fragment_in_with(&mut dom, host, n.id, &html, options.run_scripts, options.filter).js()?;
                     dom.replace_all(n.id, Some(frag)).js()?;
                 }
+                n.page().note_fragment_image_source_locations(s, event_start);
                 crate::handlers::drain_inline_after_fragment(s, n.page());
                 Ok(())
             },
@@ -1990,7 +1992,9 @@ impl JsClass for Element {
                 let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element innerHTML", true, false, is_xml)?;
                 crate::input::blur_before_removal(n.page(), n.id, true);
                 crate::handlers::drain_inline_before_fragment(n.page());
+                let event_start = n.page().dom.borrow().resource_event_len();
                 pyro_dom::parse::set_inner_html_with(&mut n.page().dom.borrow_mut(), n.id, &html, options.run_scripts, options.filter).js()?;
+                n.page().note_fragment_image_source_locations(s, event_start);
                 crate::handlers::drain_inline_after_fragment(s, n.page());
                 Ok(())
             },
@@ -2013,22 +2017,26 @@ impl JsClass for Element {
                 if has_parent {
                     crate::input::blur_before_removal(n.page(), n.id, false);
                 }
-                let mut dom = n.page().dom.borrow_mut();
-                let Some(parent) = dom.parent(n.id).js()? else { return Ok(()) };
-                if dom.node_type(parent).js()? == NodeType::Document {
-                    return Err(JsError::dom(
-                        "NoModificationAllowedError",
-                        "Cannot set outerHTML on the document element.",
-                    ));
+                let event_start = n.page().dom.borrow().resource_event_len();
+                {
+                    let mut dom = n.page().dom.borrow_mut();
+                    let Some(parent) = dom.parent(n.id).js()? else { return Ok(()) };
+                    if dom.node_type(parent).js()? == NodeType::Document {
+                        return Err(JsError::dom(
+                            "NoModificationAllowedError",
+                            "Cannot set outerHTML on the document element.",
+                        ));
+                    }
+                    let ctx = if dom.node_type(parent).js()? == NodeType::Element {
+                        parent
+                    } else {
+                        let doc = dom.node_document(n.id).js()?;
+                        dom.create_element(doc, "body").js()?
+                    };
+                    let frag = pyro_dom::parse::parse_setter_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
+                    dom.replace_child(parent, frag, n.id).js()?;
                 }
-                let ctx = if dom.node_type(parent).js()? == NodeType::Element {
-                    parent
-                } else {
-                    let doc = dom.node_document(n.id).js()?;
-                    dom.create_element(doc, "body").js()?
-                };
-                let frag = pyro_dom::parse::parse_setter_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
-                dom.replace_child(parent, frag, n.id).js()?;
+                n.page().note_fragment_image_source_locations(s, event_start);
                 Ok(())
             },
         );
@@ -2040,23 +2048,27 @@ impl JsClass for Element {
                 dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
             };
             let (html, options) = crate::trusted_types::legacy_html(s, n.page(), a.get(1), "Element insertAdjacentHTML", false, false, is_xml)?;
-            let mut dom = n.page().dom.borrow_mut();
-            let parent = dom.parent(n.id).js()?;
-            let ctx = match pos.as_str() {
-                "beforebegin" | "afterend" => match parent {
-                    Some(p) if dom.node_type(p).js()? != NodeType::Document => p,
-                    _ => return Err(JsError::dom("NoModificationAllowedError", "An insertion parent other than Document is required.")),
-                },
-                "afterbegin" | "beforeend" => n.id,
-                _ => {
-                    return Err(JsError::dom(
-                        "SyntaxError",
-                        "The value provided is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.",
-                    ));
-                }
-            };
-            let frag = pyro_dom::parse::parse_insertion_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
-            insert_adjacent(&mut dom, n.id, &pos, frag)?;
+            let event_start = n.page().dom.borrow().resource_event_len();
+            {
+                let mut dom = n.page().dom.borrow_mut();
+                let parent = dom.parent(n.id).js()?;
+                let ctx = match pos.as_str() {
+                    "beforebegin" | "afterend" => match parent {
+                        Some(p) if dom.node_type(p).js()? != NodeType::Document => p,
+                        _ => return Err(JsError::dom("NoModificationAllowedError", "An insertion parent other than Document is required.")),
+                    },
+                    "afterbegin" | "beforeend" => n.id,
+                    _ => {
+                        return Err(JsError::dom(
+                            "SyntaxError",
+                            "The value provided is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.",
+                        ));
+                    }
+                };
+                let frag = pyro_dom::parse::parse_insertion_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
+                insert_adjacent(&mut dom, n.id, &pos, frag)?;
+            }
+            n.page().note_fragment_image_source_locations(s, event_start);
             Ok(s.undefined())
         });
         def.method("insertAdjacentElement", 2, |s, n, a| {

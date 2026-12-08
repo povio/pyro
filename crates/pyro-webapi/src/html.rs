@@ -6346,6 +6346,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     }
     let blocked = writes_blocked(page, n.id);
     // What the write makes the parser insert is script-made markup (a Delegate-CH `<meta>` among it is not trusted).
+    let event_start = page.dom.borrow().resource_event_len();
     let was_writing = page.dom.borrow_mut().set_parsing_written(true);
     let Some(step) = with_parser(page, n.id, |p| {
         if blocked {
@@ -6360,6 +6361,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     };
     let result = drive_parser(page, n.id, step);
     page.dom.borrow_mut().set_parsing_written(was_writing);
+    page.note_fragment_image_source_locations(s, event_start);
     // From a script the parser is running, its deferred close waits until the
     // outer write returns.
     if page.script_nesting.get() == 0 && !writes_blocked(page, n.id) && page.script_parser_close.take() {

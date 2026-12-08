@@ -67,6 +67,8 @@ pub struct WebSocketRequest {
     pub cross_site_ancestor: bool,
     /// Frame of the creating document, for CDP routing.
     pub frame_id: Option<String>,
+    /// CSP guard checked for the initial URL and any redirect targets encountered in the handshake.
+    pub csp: Option<std::sync::Arc<crate::csp::RequestCsp>>,
     /// The owner's user agent, language and extra headers.
     pub defaults: RequestDefaults,
 }
@@ -767,6 +769,9 @@ impl Io {
             headers: response.headers().clone(),
             request_headers: headers.clone(),
         });
+        if status.is_redirection() {
+            record_redirect_csp(req, http_url, response.headers());
+        }
         if status != http::StatusCode::SWITCHING_PROTOCOLS {
             return Err(format!("Error during WebSocket handshake: Unexpected response code: {}", status.as_u16()));
         }
@@ -827,7 +832,7 @@ impl Io {
             wall_time: wall_time(),
         });
         let Ok(response) = sender.send_request(request).await else { return H2Attempt::Unavailable };
-        Self::ws_h2_response(response, req, headers, delivery).await
+        Self::ws_h2_response(response, req, http_url, headers, delivery).await
     }
 
     /// The opening handshake as an extended CONNECT on a pooled HTTP/2
@@ -860,7 +865,7 @@ impl Io {
         if !on_session && response.status() != http::StatusCode::OK {
             return H2Attempt::Unavailable;
         }
-        Self::ws_h2_response(response, req, headers, delivery).await
+        Self::ws_h2_response(response, req, http_url, headers, delivery).await
     }
 
     /// The server's answer to an extended CONNECT: 200 with the negotiated subprotocol and extensions, and
@@ -868,6 +873,7 @@ impl Io {
     async fn ws_h2_response(
         response: http::Response<hyper::body::Incoming>,
         req: &WebSocketRequest,
+        http_url: &Url,
         headers: HeaderMap,
         delivery: &Observer,
     ) -> H2Attempt {
@@ -878,6 +884,9 @@ impl Io {
             headers: response.headers().clone(),
             request_headers: headers.clone(),
         });
+        if status.is_redirection() {
+            record_redirect_csp(req, http_url, response.headers());
+        }
         if status != http::StatusCode::OK {
             return H2Attempt::Failed(format!(
                 "Error during WebSocket handshake: Unexpected response code: {}",
@@ -918,6 +927,20 @@ fn is_connection_specific(name: &header::HeaderName) -> bool {
         name.as_str(),
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "host" | "te"
     )
+}
+
+/// Checks CSP `connect-src` against a WebSocket handshake redirect target so
+/// `securitypolicyviolation` still fires before the connection fails.
+fn record_redirect_csp(req: &WebSocketRequest, http_url: &Url, headers: &HeaderMap) {
+    let Some(csp) = req.csp.as_ref() else { return };
+    let Some(loc) = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) else { return };
+    let Ok(mut target) = http_url.join(loc) else { return };
+    if target.scheme() == "https" {
+        let _ = target.set_scheme("wss");
+    } else if target.scheme() == "http" {
+        let _ = target.set_scheme("ws");
+    }
+    let _ = csp.allows_redirect(&target);
 }
 
 /// The subprotocol, `extensions` and deflate state a handshake response

@@ -115,6 +115,8 @@ struct Socket {
     closing: Cell<bool>,
     /// A stream observes its constructor signal only until the handshake ends.
     handshake_abort: RefCell<Option<(crate::abort::AbortRegistration, Persistent)>>,
+    /// CSP guard for reporting any redirect violations seen during handshake.
+    csp: RefCell<Option<std::sync::Arc<pyro_net::csp::RequestCsp>>>,
     /// Bytes written since the last `sent` delivery, and whether one is posted.
     sent: Arc<AtomicUsize>,
     sent_posted: Arc<AtomicBool>,
@@ -238,6 +240,7 @@ fn deliver(key: u64, event: WsEvent) {
             drop(socket.handshake_abort.borrow_mut().take());
             // The handshake's cookies become visible to script now.
             if let Some(page) = socket.page.upgrade() {
+                crate::csp::report_guard(&page, socket.csp.borrow_mut().take().as_ref(), None);
                 // The handshake's cookies of a third party without storage access are not stored.
                 let mut http_url = socket.url.clone();
                 let _ = http_url.set_scheme(if socket.url.scheme() == "wss" { "https" } else { "http" });
@@ -269,6 +272,9 @@ fn deliver(key: u64, event: WsEvent) {
             SOCKETS.with(|sockets| sockets.borrow_mut().remove(&key));
             socket.handle.borrow_mut().take();
             drop(socket.handshake_abort.borrow_mut().take());
+            if let Some(page) = socket.page.upgrade() {
+                crate::csp::report_guard(&page, socket.csp.borrow_mut().take().as_ref(), None);
+            }
             call_deliver(&socket, "close", |s| {
                 Ok([s.boolean(clean), s.number(code as f64), s.string(&reason), s.boolean(failed)])
             });
@@ -353,6 +359,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             stream,
             closing: Cell::new(false),
             handshake_abort: RefCell::default(),
+            csp: RefCell::default(),
             sent: Arc::default(),
             sent_posted: Arc::default(),
         });
@@ -388,7 +395,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         // CSP `connect-src` (the ws:/wss: URL): blocked, the connection fails as one that
         // could not be established (`error`, then `close`), with no exception.
         let csp = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::WebSocket);
-        let csp_blocked = crate::csp::check_request(&page, csp, None).is_err();
+        let csp_result = crate::csp::check_request(&page, csp, None);
+        let csp_blocked = csp_result.is_err();
+        let csp_guard = csp_result.ok().flatten();
+        *socket.csp.borrow_mut() = csp_guard.clone();
         let target_mismatch = target_address_space.is_some_and(|expected| pyro_net::ip_address_space_of(&http_url) != expected);
         let lna_blocked = !crate::fetch::lna_allowed(&page, &url);
         let net = page.net.borrow().clone();
@@ -404,6 +414,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                     top_level_site: socket.top_level_site.clone(),
                     cross_site_ancestor: page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
                     frame_id: page.request_context().frame_id,
+                    csp: csp_guard,
                     defaults: defaults.defaults,
                 };
                 let sink = sink(key, poster, socket.sent.clone(), socket.sent_posted.clone(), stream);

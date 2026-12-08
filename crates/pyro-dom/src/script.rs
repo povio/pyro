@@ -350,6 +350,23 @@ impl Dom {
         self.resources.initiators.get(&node).map(String::as_str)
     }
 
+    /// Current count of queued resource events, used as a checkpoint before fragment/write parsing.
+    pub fn resource_event_len(&self) -> usize {
+        self.resources.events.len()
+    }
+
+    /// Pending image resource nodes queued since `start` (`resource_event_len()`).
+    pub fn pending_image_nodes_since(&self, start: usize) -> Vec<NodeId> {
+        self.resources
+            .events
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|ev| ev.kind == ResourceKind::Img && ev.reason != ResourceReason::Removed)
+            .map(|ev| ev.node)
+            .collect()
+    }
+
     /// Drains pending resource events. Node ids stay valid until the next
     /// `collect_garbage`.
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {

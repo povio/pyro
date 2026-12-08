@@ -602,8 +602,12 @@ impl PolicyList {
                 continue;
             }
             // Chrome reports a redirected subresource/form request by the URL it started with,
-            // and a redirected frame-src navigation by the redirect target URL.
-            let blocked = if request.redirected && request.dest != RequestDest::Frame { &request.original_url } else { url };
+            // and a redirected frame-src navigation or WebSocket handshake by the redirect target URL.
+            let blocked = if request.redirected && !matches!(request.dest, RequestDest::Frame | RequestDest::WebSocket) {
+                &request.original_url
+            } else {
+                url
+            };
             // Chrome reports a blocked WebSocket by its HTTP URL (`ws:` as `http:`, `wss:` as
             // `https:`), as Fetch's "request URL" of the handshake is (WPT securitypolicyviolation/
             // blockeduri-ws-wss-scheme, inside-worker/*-connect-src).

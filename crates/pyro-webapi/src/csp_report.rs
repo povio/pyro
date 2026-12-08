@@ -467,6 +467,27 @@ impl PageDom {
         }
     }
 
+    /// Records the running script's location for all `<img>` nodes queued since `from`
+    /// during `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write`.
+    pub fn note_fragment_image_source_locations(&self, s: &pyro_js::Scope<'_>, from: usize) {
+        if !crate::csp::has_policies(self) {
+            return;
+        }
+        let nodes = self.dom.borrow().pending_image_nodes_since(from);
+        if nodes.is_empty() {
+            return;
+        }
+        let Some(loc) = crate::csp::SourceLocation::running(s) else { return };
+        let mut state = self.csp_reports.borrow_mut();
+        let state = state.for_doc(self.document());
+        for node in nodes {
+            state.image_locations.retain(|(n, _)| *n != node);
+            if state.image_locations.len() < MAX_BLOCKED_IMAGES {
+                state.image_locations.push((node, loc.clone()));
+            }
+        }
+    }
+
     /// Takes the script source location recorded for `node`, if any.
     pub fn take_image_source_location(&self, node: NodeId) -> Option<crate::csp::SourceLocation> {
         let mut state = self.csp_reports.borrow_mut();
