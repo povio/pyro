@@ -227,8 +227,11 @@ fn form_candidates(page: &PageDom, dom: &Dom, form: NodeId, name: &str) -> Vec<N
     if !listed.is_empty() {
         return listed;
     }
-    let images = shared_members(page, dom, form, &CollectionKind::TagName("img".to_owned()));
-    images.iter().copied().filter(|n| dom.element(*n).is_ok_and(|e| e.is_html()) && named(n)).collect()
+    let owned = dom.owned_form_elements(form).unwrap_or_default();
+    owned
+        .into_iter()
+        .filter(|n| dom.element(*n).is_ok_and(|e| e.is_html() && &*e.name.local == "img") && named(n))
+        .collect()
 }
 
 /// `HTMLFormElement`'s named getter: nothing, the one element, or a live
@@ -245,7 +248,7 @@ pub(crate) fn form_named<'s>(s: &Scope<'s>, page: &PageDom, form: NodeId, name: 
             let Some(el) = past else { return Ok(None) };
             let still_in_form = shared_members(page, &dom, form, &CollectionKind::FormElements).contains(&el)
                 || (dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
-                    && shared_members(page, &dom, form, &CollectionKind::TagName("img".to_owned())).contains(&el));
+                    && dom.form_owner(el).ok().flatten() == Some(form));
             if still_in_form {
                 drop(dom);
                 Ok(Some(wrap_node(s, page, el)?.value()))
