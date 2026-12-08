@@ -3666,13 +3666,7 @@ impl FoundAnnotations {
         style: Option<&style::properties::ComputedValues>,
     ) -> bool {
         self.is_ruby_annotation(tag_name, style)
-            || (self.ruby_state.ruby.is_none()
-                && (*tag_name == local_name!("rt")
-                    || *tag_name == local_name!("rtc")
-                    || style.is_some_and(|s| {
-                        let d = s.clone_display();
-                        d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                    })))
+            || (self.ruby_state.ruby.is_none() && is_ruby_annotation_style(tag_name, style))
     }
 
     /// Whether an element of this name or display is a ruby annotation here: an `<rt>` (or an
@@ -3682,13 +3676,7 @@ impl FoundAnnotations {
         tag_name: &markup5ever::LocalName,
         style: Option<&style::properties::ComputedValues>,
     ) -> bool {
-        self.ruby_state.ruby.is_some()
-            && (*tag_name == local_name!("rt")
-                || *tag_name == local_name!("rtc")
-                || style.is_some_and(|s| {
-                    let d = s.clone_display();
-                    d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                }))
+        self.ruby_state.ruby.is_some() && is_ruby_annotation_style(tag_name, style)
     }
 
     /// The annotation `node_id` paired with its corresponding base in the current segment.
@@ -3839,25 +3827,44 @@ enum RubySiblingKind {
     TextContainer,
 }
 
+fn is_ruby_annotation_style(
+    tag_name: &markup5ever::LocalName,
+    style: Option<&style::properties::ComputedValues>,
+) -> bool {
+    match style {
+        Some(s) => {
+            let d = s.clone_display();
+            d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
+        }
+        None => *tag_name == local_name!("rt") || *tag_name == local_name!("rtc"),
+    }
+}
+
 fn ruby_sibling_kind(sib: &crate::Node) -> Option<RubySiblingKind> {
     if let Some(el) = sib.element_data() {
-        if sib.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
-            return None;
-        }
-        if *el.name.local == local_name!("rt")
-            || sib.display_style().is_some_and(|d| d == Display::PyroRubyText)
-        {
-            return Some(RubySiblingKind::DirectAnnotation);
-        }
-        if *el.name.local == local_name!("rtc")
-            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_text_container())
-        {
-            return Some(RubySiblingKind::TextContainer);
-        }
-        if *el.name.local == local_name!("rb")
-            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base())
-        {
-            return Some(RubySiblingKind::ExplicitBase);
+        if let Some(d) = sib.display_style() {
+            if d.is_none() {
+                return None;
+            }
+            if d == Display::PyroRubyText {
+                return Some(RubySiblingKind::DirectAnnotation);
+            }
+            if d.is_pyro_ruby_text_container() {
+                return Some(RubySiblingKind::TextContainer);
+            }
+            if d.is_pyro_ruby_base() {
+                return Some(RubySiblingKind::ExplicitBase);
+            }
+        } else {
+            if *el.name.local == local_name!("rt") {
+                return Some(RubySiblingKind::DirectAnnotation);
+            }
+            if *el.name.local == local_name!("rtc") {
+                return Some(RubySiblingKind::TextContainer);
+            }
+            if *el.name.local == local_name!("rb") {
+                return Some(RubySiblingKind::ExplicitBase);
+            }
         }
         if &*el.name.local == "rbc"
             || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base_container())
