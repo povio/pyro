@@ -2209,7 +2209,10 @@ impl PageNav {
     fn state_value<'s>(nav: &Rc<PageNav>, s: &Scope<'s>) -> JsResult<Value<'s>> {
         const VALUE: &str = "lpHistoryState";
         const VERSION: &str = "lpHistoryStateVersion";
-        let version = nav.state.borrow().state_version as f64;
+        let version = {
+            let st = nav.state.borrow();
+            st.entries.get(st.index).map_or(0, |e| e.id) as f64
+        };
         let history = s.wrap::<History>(nav.clone(), Some(pyro_js::IdentityKey(crate::window::KEY_HISTORY, 0)))?;
         if let (Some(v), Some(cached)) = (s.get_hidden(history, VERSION)?, s.get_hidden(history, VALUE)?) {
             if v.to_number().ok() == Some(version) {

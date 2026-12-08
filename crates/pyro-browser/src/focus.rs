@@ -258,6 +258,21 @@ impl FrameHost {
             }
         }
     }
+
+    /// Resets the host's active focus target to `key` without clearing `key`'s
+    /// document focus (used when parking a document in BFCache).
+    pub fn park_focus(&self, key: FrameKey) {
+        let selected = self.focus.borrow().target;
+        let Some(chain) = self.focus_chain(selected) else { return };
+        if !chain.iter().any(|link| link.key == key) {
+            return;
+        }
+        let mut state = self.focus.borrow_mut();
+        if let Some(token) = state.transition.take() {
+            token.cancel();
+        }
+        state.target = key;
+    }
 }
 
 impl Browser {

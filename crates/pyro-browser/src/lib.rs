@@ -3304,7 +3304,11 @@ impl Browser {
         });
         let host = self.page(page.page).ok_or(JsError::ContextDestroyed)?.frames.clone();
         self.cancel_pending_document(page);
-        host.invalidate_focus(page, false);
+        if bfcache_meta.is_some() {
+            host.park_focus(page);
+        } else {
+            host.invalidate_focus(page, false);
+        }
         host.retire_children(page);
         host.drain_retired();
         if page.child.is_none() {
