@@ -248,6 +248,7 @@ pub struct WideGamutBitmap {
     pub pixmap: crate::Bitmap,
     pub space: DecodedColorSpace,
     pub display_p3: Option<crate::Bitmap>,
+    pub float_pixels: Option<Vec<f32>>,
 }
 
 /// Wraps straight `rgba` bytes (`w` x `h`) into a `Bitmap` charged to `page`.
@@ -302,6 +303,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap,
                 space: DecodedColorSpace::SrgbLinear,
                 display_p3: None,
+                float_pixels: decode_raw_png_float(bytes),
             });
         }
         Some([12, 13, 0, 1]) => {
@@ -309,6 +311,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap,
                 space: DecodedColorSpace::DisplayP3,
                 display_p3: None,
+                float_pixels: decode_raw_png_float(bytes),
             });
         }
         Some([12, 8, 0, 1]) => {
@@ -316,6 +319,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap,
                 space: DecodedColorSpace::DisplayP3Linear,
                 display_p3: None,
+                float_pixels: decode_raw_png_float(bytes),
             });
         }
         _ => {}
@@ -326,6 +330,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap: srgb,
                 space: DecodedColorSpace::Srgb,
                 display_p3: Some(p3),
+                float_pixels: None,
             });
         }
     }
@@ -360,6 +365,7 @@ pub fn decode_wide_gamut_bitmap(
             pixmap: p3_bitmap,
             space: DecodedColorSpace::DisplayP3,
             display_p3: None,
+            float_pixels: None,
         });
     }
     let srgb_bitmap = decode_bitmap(bytes, oriented, page)?;
@@ -367,7 +373,77 @@ pub fn decode_wide_gamut_bitmap(
         pixmap: srgb_bitmap,
         space: DecodedColorSpace::Srgb,
         display_p3: Some(p3_bitmap),
+        float_pixels: None,
     })
+}
+
+/// Decodes a 16-bit PNG into straight RGBA `f32` samples in `[0.0, 1.0]`.
+fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_ignore_text_chunk(true);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.bit_depth != png::BitDepth::Sixteen || !valid_size(info.width, info.height) {
+        return None;
+    }
+    let color = info.color_type;
+    let buf_size = reader.output_buffer_size()?;
+    if buf_size > MAX_DECODE_BYTES as usize {
+        return None;
+    }
+    let mut buf = vec![0u8; buf_size];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    let samples: Vec<f32> = buf[..frame.buffer_size()]
+        .chunks_exact(2)
+        .map(|c| f32::from(u16::from_be_bytes([c[0], c[1]])) / 65535.0)
+        .collect();
+    let pixels = (frame.width as usize) * (frame.height as usize);
+    let mut out = Vec::with_capacity(pixels * 4);
+    match color {
+        png::ColorType::Rgba if samples.len() >= pixels * 4 => out.extend_from_slice(&samples[..pixels * 4]),
+        png::ColorType::Rgb if samples.len() >= pixels * 3 => {
+            for p in samples[..pixels * 3].chunks_exact(3) {
+                out.extend_from_slice(&[p[0], p[1], p[2], 1.0]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha if samples.len() >= pixels * 2 => {
+            for p in samples[..pixels * 2].chunks_exact(2) {
+                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+            }
+        }
+        png::ColorType::Grayscale if samples.len() >= pixels => {
+            for &g in &samples[..pixels] {
+                out.extend_from_slice(&[g, g, g, 1.0]);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Encodes 16-bit RGBA pixels as a PNG with an optional `cICP` chunk.
+pub fn encode_rgba16_png_with_cicp(
+    rgba16: &[u16],
+    width: u32,
+    height: u32,
+    cicp: Option<[u8; 4]>,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Sixteen);
+    enc.set_compression(png::Compression::Fast);
+    let mut w = enc.write_header().ok()?;
+    if let Some(cicp) = cicp {
+        w.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp).ok()?;
+    }
+    let bytes: Vec<u8> = rgba16.iter().flat_map(|v| v.to_be_bytes()).collect();
+    w.write_image_data(&bytes).ok()?;
+    w.finish().ok()?;
+    Some(out)
 }
 
 /// Straight RGBA rows (`width` by `height`) in `encoding`.

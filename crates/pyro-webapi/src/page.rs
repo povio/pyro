@@ -5863,19 +5863,19 @@ impl PageDom {
         &self,
         node: NodeId,
         oriented: bool,
-    ) -> Option<(pyro_canvas::Bitmap, bool, pyro_canvas::codec::DecodedColorSpace, Option<pyro_canvas::Bitmap>)> {
+    ) -> Option<(pyro_canvas::Bitmap, bool, pyro_canvas::codec::DecodedColorSpace, Option<pyro_canvas::Bitmap>, Option<std::sync::Arc<Vec<f32>>>)> {
         let wide = {
             let images = self.image_bytes.borrow();
             let entry = images.get(&node)?;
             let budget = self.raster_budget()?;
             pyro_canvas::codec::decode_wide_gamut_bitmap(entry.bytes.bytes(), oriented, &budget)
-                .map(|w| (w.pixmap, entry.clean, w.space, w.display_p3))
+                .map(|w| (w.pixmap, entry.clean, w.space, w.display_p3, w.float_pixels.map(std::sync::Arc::new)))
         };
         if wide.is_some() {
             return wide;
         }
         self.image_pixmap(node, oriented)
-            .map(|(b, clean)| (b, clean, pyro_canvas::codec::DecodedColorSpace::Srgb, None))
+            .map(|(b, clean)| (b, clean, pyro_canvas::codec::DecodedColorSpace::Srgb, None, None))
     }
     /// Decodes `node`'s image bytes without applying ICC/cICP color-space conversion
     /// (`createImageBitmap` with `colorSpaceConversion: "none"`).

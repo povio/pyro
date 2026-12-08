@@ -345,7 +345,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 if !c.clean.get() {
                     return Err(security_error());
                 }
-                c.surface.borrow_mut().encode(encoding)
+                encode_context_data(&c, encoding)
             }
             None => Surface::new(size_u32(a.get(1).to_number()?), size_u32(a.get(2).to_number()?)).encode(encoding),
         };
@@ -1558,6 +1558,11 @@ fn handle_in(mut handle: ImageHandle, space: Space) -> ImageHandle {
         }
     }
     if handle.space != space {
+        if let Some(ref fp) = handle.float_pixels {
+            let mut converted = (**fp).clone();
+            pyro_dom::canvas_color::convert_float_pixels(&mut converted, handle.space, space);
+            handle.float_pixels = Some(Arc::new(converted));
+        }
         handle.pixmap = handle.pixmap.and_then(|p| convert_bitmap(p, handle.space, space));
         handle.space = space;
     }
@@ -1599,13 +1604,7 @@ fn encode_canvas(
                 return Err(security_error());
             }
             c.sync_size();
-            let cicp = match c.space {
-                Space::Srgb => None,
-                Space::SrgbLinear => Some([1, 8, 0, 1]),
-                Space::DisplayP3 => Some([12, 13, 0, 1]),
-                Space::DisplayP3Linear => Some([12, 8, 0, 1]),
-            };
-            c.surface.borrow_mut().encode_with_cicp(encoding, cicp)
+            encode_context_data(&c, encoding)
         }
         None => {
             let element = node_value(s, page, Some(canvas))?;
@@ -1627,6 +1626,53 @@ fn encode_canvas(
         }
     };
     Ok(bytes.map(|b| (b, mime)))
+}
+
+/// Encodes a 2D canvas context's pixels, preserving 16-bit PNG precision and linear->sRGB gamma
+/// for JPEG when `float16` is active.
+fn encode_context_data(c: &ContextData, encoding: pyro_canvas::Encoding) -> Option<Vec<u8>> {
+    let cicp = match c.space {
+        Space::Srgb => None,
+        Space::SrgbLinear => Some([1, 8, 0, 1]),
+        Space::DisplayP3 => Some([12, 13, 0, 1]),
+        Space::DisplayP3Linear => Some([12, 8, 0, 1]),
+    };
+    if c.float16 {
+        if let Some(ref fp) = *c.float_pixels.borrow() {
+            let surface = c.surface.borrow();
+            let (w, h) = (surface.width(), surface.height());
+            drop(surface);
+            if fp.len() == (w as usize) * (h as usize) * 4 {
+                match encoding {
+                    pyro_canvas::Encoding::Png => {
+                        let rgba16: Vec<u16> = fp
+                            .iter()
+                            .map(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)
+                            .collect();
+                        return pyro_canvas::codec::encode_rgba16_png_with_cicp(&rgba16, w, h, cicp);
+                    }
+                    pyro_canvas::Encoding::Jpeg(_)
+                        if matches!(c.space, Space::SrgbLinear | Space::DisplayP3Linear) =>
+                    {
+                        let rgba8: Vec<u8> = fp
+                            .chunks_exact(4)
+                            .flat_map(|p| {
+                                [
+                                    (pyro_dom::canvas_color::from_linear(p[0].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                                    (pyro_dom::canvas_color::from_linear(p[1].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                                    (pyro_dom::canvas_color::from_linear(p[2].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                                    (p[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                ]
+                            })
+                            .collect();
+                        return pyro_canvas::codec::encode_with_cicp(&rgba8, w, h, encoding, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    c.surface.borrow_mut().encode_with_cicp(encoding, cicp)
 }
 
 fn quality_arg(v: Value<'_>) -> JsResult<Option<f64>> {
@@ -2112,10 +2158,10 @@ fn image_source(
                         svg_bytes: svg_bytes.clone(),
                     }));
                 }
-                Ok(source_page.image_pixmap_with_space(n.id, from_image).map(|(pixmap, clean, decoded_space, display_p3)| {
+                Ok(source_page.image_pixmap_with_space(n.id, from_image).map(|(pixmap, clean, decoded_space, display_p3, float_pixels)| {
                     let space = to_canvas_space(decoded_space);
                     let unoriented = if image_data && !is_svg && !ignore_exif {
-                        source_page.image_pixmap_with_space(n.id, false).map(|(p, _, _, _)| p)
+                        source_page.image_pixmap_with_space(n.id, false).map(|(p, _, _, _, _)| p)
                     } else {
                         None
                     };
@@ -2127,7 +2173,7 @@ fn image_source(
                         space,
                         display_p3,
                         unoriented,
-                        float_pixels: None,
+                        float_pixels,
                         svg_bytes,
                     }
                 }))
@@ -4384,6 +4430,52 @@ impl ContextData {
             let mut path = Path::default();
             Builder { path: &mut path, t }.rect(v[0], v[1], v[2], v[3]);
             with_paint(s, c, true, |surface, paint, state| surface.fill(&path.bez, false, paint, &state.draw_state()))?;
+            if c.float16 {
+                let state = c.state.borrow();
+                if state.transform == Affine::IDENTITY
+                    && state.clip.is_empty()
+                    && state.filter_spec.is_none()
+                    && state.composite == "source-over"
+                {
+                    if let Style::Color(ref css, _) = state.fill_style {
+                        if let Some(parsed) = context_color(c, css) {
+                            let (cw, ch) = {
+                                let surf = c.surface.borrow();
+                                (surf.width() as usize, surf.height() as usize)
+                            };
+                            let mut dst_fp = c.float_pixels.borrow_mut();
+                            let buf = dst_fp.get_or_insert_with(|| vec![0.0f32; cw * ch * 4]);
+                            if buf.len() != cw * ch * 4 {
+                                buf.resize(cw * ch * 4, 0.0);
+                            }
+                            let (x0, x1) = (v[0].min(v[0] + v[2]).floor().max(0.0) as usize, v[0].max(v[0] + v[2]).ceil().min(cw as f64) as usize);
+                            let (y0, y1) = (v[1].min(v[1] + v[3]).floor().max(0.0) as usize, v[1].max(v[1] + v[3]).ceil().min(ch as f64) as usize);
+                            let src_a = (parsed.rgba[3] * (state.global_alpha as f32)).clamp(0.0, 1.0);
+                            let [sr, sg, sb, _] = parsed.rgba;
+                            for py in y0..y1 {
+                                for px in x0..x1 {
+                                    let idx = (py * cw + px) * 4;
+                                    if src_a >= 1.0 {
+                                        buf[idx] = sr;
+                                        buf[idx + 1] = sg;
+                                        buf[idx + 2] = sb;
+                                        buf[idx + 3] = 1.0;
+                                    } else if src_a > 0.0 {
+                                        let dst_a = buf[idx + 3];
+                                        let out_a = src_a + dst_a * (1.0 - src_a);
+                                        if out_a > 0.0 {
+                                            buf[idx] = (sr * src_a + buf[idx] * dst_a * (1.0 - src_a)) / out_a;
+                                            buf[idx + 1] = (sg * src_a + buf[idx + 1] * dst_a * (1.0 - src_a)) / out_a;
+                                            buf[idx + 2] = (sb * src_a + buf[idx + 2] * dst_a * (1.0 - src_a)) / out_a;
+                                        }
+                                        buf[idx + 3] = out_a;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Ok(s.undefined())
         });
         def.method("strokeRect", 4, |s, c, a| {
