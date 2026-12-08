@@ -1721,6 +1721,10 @@ impl Host for EngineHost {
         announced
     }
 
+    fn popup_already_navigated(&self, page: PageKey) -> bool {
+        self.pages.get(&page).is_some_and(|s| self.thread.browser.popup_already_navigated(s.id))
+    }
+
     fn take_prebooted(&mut self) -> Vec<crate::target::PrebootedEntry> {
         std::mem::take(&mut self.prebooted)
     }

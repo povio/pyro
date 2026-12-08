@@ -396,17 +396,34 @@ impl PopupData {
         };
         let parsed = pyro_net::Url::parse(&resolved)
             .map_err(|_| JsError::dom("SyntaxError", format!("'{url}' is not a valid URL.")))?;
-        // A javascript: URL would run the opener's script in the popup's
-        // document, which the popup's origin or CSP may not allow.
+        // A javascript: URL runs in the popup's document if same-origin and allowed by both
+        // initiator and target CSP.
         if parsed.scheme() == "javascript" {
             if !self.popup.is_closed() && self.same_origin() {
                 let initiator = incumbent.as_ref().unwrap_or(&self.page);
-                if crate::csp::NavigationInitiator::of(initiator).allows_javascript_url(&resolved) {
+                let mut allowed = crate::csp::NavigationInitiator::of(initiator).allows_javascript_url(&resolved);
+                if allowed {
                     if let Some(target) = self.popup.page() {
                         if !Rc::ptr_eq(initiator, &target) {
-                            let _ = crate::csp::NavigationInitiator::of(&target).allows_javascript_url(&resolved);
+                            allowed = crate::csp::NavigationInitiator::of(&target).allows_javascript_url(&resolved);
                         }
                     }
+                }
+                if allowed {
+                    self.popup.note_navigator(initiator, &resolved);
+                    let command = document_pip_command(
+                        &self.popup,
+                        PopupCommand::OpenNamed {
+                            url: resolved,
+                            referrer: initiator.client_referrer().map(Into::into),
+                            policy: initiator.referrer_policy(),
+                            initiator: initiator.navigation_initiator_origin(),
+                        },
+                    );
+                    if command == PopupCommand::Close {
+                        self.popup.closed.set(true);
+                    }
+                    self.page.popup_command(self.popup.clone(), command);
                 }
             }
             return Ok(());
@@ -485,8 +502,14 @@ impl PopupData {
                 _ => false,
             };
         }
-        // No document of its own (yet): only a tuple origin can be compared.
+        // No document of its own (yet): an unattached initial about:blank popup shares its
+        // creator's origin unless sandboxed opaque; otherwise only a tuple origin can be compared.
         let url = self.popup.url.borrow();
+        if !self.popup.attached.get()
+            && url.split(['?', '#']).next().is_some_and(|b| b.eq_ignore_ascii_case("about:blank"))
+        {
+            return (self.popup.sandbox.get() & 1) == 0 && !self.page.popups_sandboxed();
+        }
         pyro_net::Url::parse(&url).is_ok_and(|u| {
             let origin = u.origin();
             origin.is_tuple() && self.opener_origin() == Some(origin.ascii_serialization())

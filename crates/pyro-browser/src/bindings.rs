@@ -222,29 +222,35 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return Vec::new();
         }
+        let group = host.cluster_group.get();
         let mut out = Vec::new();
         collect_tree_pages(&host, Some(self.page), &mut out);
         let mut seen = vec![host.page];
         for peer in host.dom_group() {
-            if !seen.contains(&peer.page) {
+            if peer.cluster_group.get() == group && !seen.contains(&peer.page) {
                 seen.push(peer.page);
                 collect_tree_pages(&peer, None, &mut out);
             }
         }
-        let mut cur = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-        while let Some(opener) = cur {
-            if seen.contains(&opener.page) {
-                break;
-            }
-            seen.push(opener.page);
-            collect_tree_pages(&opener, None, &mut out);
-            for peer in opener.dom_group() {
-                if !seen.contains(&peer.page) {
-                    seen.push(peer.page);
-                    collect_tree_pages(&peer, None, &mut out);
+        if !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
+            let mut cur = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+            while let Some(opener) = cur {
+                if opener.cluster_group.get() != group || seen.contains(&opener.page) {
+                    break;
                 }
+                seen.push(opener.page);
+                collect_tree_pages(&opener, None, &mut out);
+                for peer in opener.dom_group() {
+                    if peer.cluster_group.get() == group && !seen.contains(&peer.page) {
+                        seen.push(peer.page);
+                        collect_tree_pages(&peer, None, &mut out);
+                    }
+                }
+                if opener.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
+                    break;
+                }
+                cur = opener.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
             }
-            cur = opener.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         }
         out
     }
@@ -1105,7 +1111,7 @@ impl PageHooks for Hooks {
             return None;
         }
         let key = host.owner(node)?;
-        if host.container_removed(key) {
+        if host.container_removed(key) && !host.page_dom(key).is_some_and(|d| d.in_unload()) {
             return None;
         }
         match host.window_value(scope, self.page, key) {
@@ -1752,18 +1758,23 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
     if opens_context && request.method == "GET" {
         if let Some(source) = javascript_url_source(&request.url) {
             // If targeting an existing named popup, check initiator & target CSP on that popup
-            // instead of opening a new window.
+            // instead of opening a new window, and navigate it when allowed.
             if let Some(name) = request.target.as_deref().filter(|n| !n.eq_ignore_ascii_case("_blank")) {
                 if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
                     if let Some(target_dom) = pyro_webapi::named_popup_page(&dom, name) {
-                        if target_dom.origin_key() == dom.origin_key()
-                            && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url))
-                        {
+                        let same_origin = target_dom.origin_key() == dom.origin_key()
+                            && (target_dom.document_isolation() != 0) == (dom.document_isolation() != 0);
+                        let mut allowed = same_origin
+                            && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url));
+                        if allowed {
                             let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &target_dom));
                             if !same_doc {
-                                let _ = pyro_webapi::csp::NavigationInitiator::of(&target_dom)
+                                allowed = pyro_webapi::csp::NavigationInitiator::of(&target_dom)
                                     .allows_javascript_url(&request.url);
                             }
+                        }
+                        if allowed {
+                            let _ = pyro_webapi::navigate_named_popup(&dom, name, &request.url, request.user_initiated);
                         }
                         return;
                     }
@@ -1771,6 +1782,22 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             }
             // A blocked script does not run; the popup still opens, on about:blank.
             let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url));
+            let source = if allowed {
+                if let Some(init) = initiator.as_ref() {
+                    if let Some(init_realm) = init.page.main_world_realm() {
+                        init_realm
+                            .scope()
+                            .ok()
+                            .and_then(|init_scope| pyro_webapi::trusted_types::javascript_url_script(&init_scope, &init.page, &source))
+                    } else {
+                        Some(source)
+                    }
+                } else {
+                    Some(source)
+                }
+            } else {
+                None
+            };
             let realm = request.popup.as_ref().and_then(|ticket| {
                 let prebuilt = ticket.take_prebuilt()?;
                 let realm = prebuilt.downcast_ref::<crate::frames::PrebuiltPopup>().and_then(|p| {
@@ -1788,7 +1815,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             // window opens on about:blank and the script never runs.
             // One the initiator's CSP blocks runs nowhere either: the
             // popup opens on about:blank.
-            popup_script = realm.filter(|_| allowed).map(|realm| (realm, source));
+            popup_script = realm.zip(source);
             request.url = "about:blank".into();
         }
     }
@@ -1923,16 +1950,14 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 }
             }
             if let Some((realm, source)) = popup_script {
-                if let Ok(scope) = realm.scope() {
-                    // A string result is the popup's document (HTML "navigate to a javascript: URL"); it
-                    // waits for the popup page the embedder is about to make (`Browser::adopt_popup`).
-                    if let (Some(html), Some(ticket)) = (crate::frames::javascript_url_result(&scope, &source), popup_ticket) {
-                        b.popup_documents.retain(|(t, _)| t.strong_count() > 0);
-                        if b.popup_documents.len() >= 64 {
-                            b.popup_documents.remove(0);
-                        }
-                        b.popup_documents.push((Rc::downgrade(&ticket), html));
+                if let Some(ticket) = popup_ticket {
+                    // Defer evaluation until after adopt_popup so window.open("javascript:...")
+                    // runs its script in a queued task (HTML "navigate to a javascript: URL").
+                    b.popup_documents.retain(|(t, _)| t.strong_count() > 0);
+                    if b.popup_documents.len() >= 64 {
+                        b.popup_documents.remove(0);
                     }
+                    b.popup_documents.push((Rc::downgrade(&ticket), (realm, source)));
                 }
             }
         }

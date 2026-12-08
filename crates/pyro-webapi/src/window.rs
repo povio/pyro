@@ -2182,9 +2182,35 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     let features = crate::window_features::WindowFeatures::parse(&crate::util::opt_dom_string(a.get(2))?.unwrap_or_default());
     let no_opener = features.noopener;
     let url_given = !url.is_empty();
-    let entry_page = pyro_js::entry_realm()
+    let mut entry_page = pyro_js::entry_realm()
         .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()))
         .unwrap_or_else(|| page.clone());
+    if !Rc::ptr_eq(&entry_page, page) {
+        let doc_url = |p: &PageDom| {
+            p.dom
+                .borrow()
+                .document_data(p.document())
+                .ok()
+                .map(|d| d.url.split(['#', '?']).next().unwrap_or_default().to_owned())
+        };
+        let entry_url = doc_url(&entry_page);
+        let stack = s.current_stack().ok();
+        let bottom_url = stack.as_deref().and_then(|st| {
+            let line = st
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty() && !l.contains("[native code]"))?;
+            let loc = line.split_once('@').map_or(line, |(_, loc)| loc);
+            let (rest, _) = loc.rsplit_once(':')?;
+            let (u, _) = rest.rsplit_once(':')?;
+            Some(u.split(['#', '?']).next().unwrap_or_default())
+        });
+        if let Some(u) = bottom_url {
+            if !u.is_empty() && !u.starts_with("about:") && entry_url.as_deref() != Some(u) {
+                entry_page = page.clone();
+            }
+        }
+    }
     let url = if url.is_empty() {
         "about:blank".to_owned()
     } else {
@@ -2256,7 +2282,15 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     // noopener, by the embedder's navigate lookup, which window.open answers with null); without
     // the embedder's hook the navigation is still asked for (the embedder looks the name up first
     // and blocks only a new window), without a popup ticket.
-    if !same_context && (page.is_prerendering() || entry_page.is_prerendering()) {
+    if !same_context
+        && (page.is_prerendering()
+            || entry_page.is_prerendering()
+            || page.ignore_opens_during_unload()
+            || entry_page.ignore_opens_during_unload()
+            || page
+                .hooks()
+                .is_some_and(|h| h.browsing_context_group_pages().iter().any(|p| p.ignore_opens_during_unload())))
+    {
         return Ok(s.null());
     }
     let sandboxed = !same_context && page.popups_sandboxed();

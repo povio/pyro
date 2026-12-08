@@ -1548,7 +1548,7 @@ impl PageNav {
     /// (sink "Location href"), or nothing.
     /// `initiator`: the CSP of the document that navigated (its realm's, snapshotted now), which
     /// the URL is checked against; `None` (no realm to name one): this frame's document's.
-    fn run_javascript_url(&self, url: &str, initiator: Option<pyro_webapi::csp::NavigationInitiator>) {
+    pub(crate) fn run_javascript_url(&self, url: &str, initiator: Option<pyro_webapi::csp::NavigationInitiator>) {
         let Some(source) = crate::bindings::javascript_url_source(url) else { return };
         let page = self.page;
         let frame_id = self.frame_id.clone();

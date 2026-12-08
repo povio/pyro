@@ -599,6 +599,7 @@ pub struct Frame {
     pub parent: Option<FrameId>,
     pub owner: Option<pyro_dom::NodeId>,
     pub name: String,
+    pub(crate) names_by_origin: std::collections::HashMap<String, String>,
     pub base_url: String,
     pub(crate) sandbox: frames::Sandbox,
     /// The container's policy for `fullscreen` when the frame's navigation began (HTML takes the
@@ -1146,10 +1147,9 @@ pub struct Browser {
     /// (opener page, URL, the opener's document for its reports), which the popup's first
     /// navigation to that URL takes so each redirect hop is checked against the OPENER's list.
     /// Bounded; `start_document_fetch` takes its entry.
-    /// The string result of a `window.open("javascript:...")` script, which becomes the popup's document
-    /// (HTML "navigate to a javascript: URL"), until the embedder has made the popup page
-    /// ([`Browser::adopt_popup`]). Weak: a popup nobody adopts keeps no ticket alive.
-    pub(crate) popup_documents: Vec<(std::rc::Weak<pyro_webapi::PopupTicket>, String)>,
+    /// The string result or script of a `window.open("javascript:...")` call, which runs once
+    /// the embedder has made the popup page ([`Browser::adopt_popup`]). Weak: a popup nobody adopts keeps no ticket alive.
+    pub(crate) popup_documents: Vec<(std::rc::Weak<pyro_webapi::PopupTicket>, (pyro_js::Realm, String))>,
     pub(crate) popup_allowlist_guards: Vec<(PageId, String, std::rc::Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)>,
     /// Form POST body + content-type for a popup opened by `<form method="POST" target="_blank">`.
     pub(crate) popup_posts: Vec<(PageId, String, (Vec<u8>, String))>,
@@ -2217,6 +2217,7 @@ impl Browser {
             parent: None,
             owner: None,
             name: String::new(),
+            names_by_origin: Default::default(),
             base_url: "about:blank".into(),
             sandbox: Default::default(),
             fullscreen_container: Default::default(),
@@ -2344,6 +2345,14 @@ impl Browser {
     /// commit). False when the page shows another document. A `url` that matches about:blank
     /// with a query or fragment (`window.open("about:blank#foo")`) becomes the document's URL
     /// (HTML "URL and history update steps"), without a new document.
+    pub fn popup_already_navigated(&self, id: PageId) -> bool {
+        self.page(id).is_some_and(|p| {
+            p.pending_loader.is_some()
+                || !p.nav.is_initial_blank()
+                || p.main_frame.page_dom.as_ref().is_some_and(|d| d.navigation_started() > 0)
+        })
+    }
+
     pub fn announce_initial_document(&mut self, id: PageId, url: &str) -> bool {
         let Some(p) = self.page(id) else { return false };
         // Still the popup's initial document when its opener wrote into it (`document.open()` clears
@@ -2438,15 +2447,19 @@ impl Browser {
             }
             return;
         };
-        // `window.open("javascript:...")` whose script returned a string: that string is the popup's
-        // document, which replaces its initial about:blank (with that document's policies, the creator's) once
-        // the page exists, as a task of its own (the embedder is still setting the popup up).
+        // `window.open("javascript:...")`: evaluate the script in the popup's initial about:blank
+        // document in a queued navigation task once the popup page exists.
         if let Some(at) = self.popup_documents.iter().position(|(t, _)| t.upgrade().is_some_and(|t| Rc::ptr_eq(&t, &ticket))) {
-            let (_, html) = self.popup_documents.remove(at);
+            let (_, (realm, source)) = self.popup_documents.remove(at);
             let key = frames::FrameKey::from(page);
             self.scheduler().post(pyro_runtime::TaskSource::Navigation, move |b| {
                 if b.doc(key).is_some_and(|d| d.nav.is_first_blank()) {
-                    let _ = b.begin_javascript_result(key, html);
+                    if let Ok(scope) = realm.scope() {
+                        if let Some(html) = crate::frames::javascript_url_result(&scope, &source) {
+                            drop(scope);
+                            let _ = b.begin_javascript_result(key, html);
+                        }
+                    }
                 }
             });
         }
@@ -2927,6 +2940,63 @@ impl Browser {
         // A prerender's own navigations stay within its initiator's origin until activation.
         if let Some(result) = self.prerender_gate(page, &opts, history) {
             return result;
+        }
+        // HTML "navigate to a javascript: URL": when a popup or frame is navigated to `javascript:`
+        // via `Browser::navigate` (e.g. `popup.location.href = "javascript:..."` or
+        // `window.open("javascript:...", existing_name)`), check same-origin-domain and queue the
+        // script on the target navigable.
+        if crate::bindings::javascript_url_source(&opts.url).is_some() {
+            let initiator_dom = opts.initiator_document.and_then(|id| {
+                self.pages.iter().find_map(|p| {
+                    p.main_frame
+                        .page_dom
+                        .as_ref()
+                        .filter(|d| d.id() == id)
+                        .cloned()
+                        .or_else(|| {
+                            p.frames.children.borrow().values().find_map(|c| {
+                                c.main_frame.page_dom.as_ref().filter(|d| d.id() == id).cloned()
+                            })
+                        })
+                })
+            });
+            let target_dom = self.doc(page).and_then(|d| d.main_frame.page_dom.clone());
+            let same_origin = match (&initiator_dom, &target_dom) {
+                (Some(init), Some(target)) => {
+                    if (init.document_isolation() != 0) != (target.document_isolation() != 0) {
+                        false
+                    } else if init.origin_keyed() || target.origin_keyed() {
+                        init.origin_key() == target.origin_key()
+                    } else {
+                        match (init.document_domain(), target.document_domain()) {
+                            (Some(da), Some(db)) => {
+                                let sa = init.origin_key();
+                                let sb = target.origin_key();
+                                sa.split_once("://").map(|(s, _)| s).is_some_and(|s| sb.split_once("://").map(|(s2, _)| s2) == Some(s))
+                                    && da == db
+                            }
+                            (None, None) => init.origin_key() == target.origin_key(),
+                            _ => false,
+                        }
+                    }
+                }
+                (None, _) => match &opts.initiator_origin {
+                    Some(orig) => {
+                        orig != "null" && self.doc(page).is_some_and(|d| d.main_frame.origin == *orig)
+                    }
+                    None => true,
+                },
+                (Some(_), None) => opts.initiator_origin.as_deref().is_some_and(|orig| {
+                    orig != "null" && self.doc(page).is_some_and(|d| d.main_frame.origin == orig)
+                }),
+            };
+            if same_origin {
+                let initiator = initiator_dom.as_ref().map(pyro_webapi::csp::NavigationInitiator::of);
+                if let Some(doc) = self.doc(page) {
+                    doc.nav.run_javascript_url(&opts.url, initiator);
+                }
+            }
+            return Ok(LoaderId(format!("{:032X}", self.next())));
         }
         // Upgrade Insecure Requests §3.2: upgrade `http:` top-level navigations when the target
         // or initiator document enforces `upgrade-insecure-requests` on the same host.

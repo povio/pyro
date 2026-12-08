@@ -586,6 +586,12 @@ impl JsClass for Window {
                 match key.child {
                     Some(id) => {
                         if let Some(child) = host.children.borrow_mut().get_mut(&id) {
+                            if child.main_frame.origin != "null" {
+                                child
+                                    .main_frame
+                                    .names_by_origin
+                                    .insert(child.main_frame.origin.clone(), name.clone());
+                            }
                             child.main_frame.name = name;
                         }
                     }

@@ -4936,6 +4936,17 @@ impl Browser {
         let prev_top_frame = (page.child.is_none() && !error_document)
             .then(|| self.doc(page).map(|d| (d.main_frame.origin.clone(), d.nav.is_initial_blank())))
             .flatten();
+        let prev_child_frame = (page.child.is_some() && !error_document)
+            .then(|| {
+                self.doc(page).map(|d| {
+                    (
+                        d.main_frame.origin.clone(),
+                        d.main_frame.name.clone(),
+                        d.nav.is_initial_blank(),
+                    )
+                })
+            })
+            .flatten();
         let committed = self.commit_document(page, opts, loader_id.clone(), &origin, history, unreachable);
         if let Some(nav) = &nav {
             nav.set_incoming_fetch(None);
@@ -5029,16 +5040,13 @@ impl Browser {
                     if let Some(p) = self.page_mut(page.page) {
                         p.main_frame.name.clear();
                     }
+                    page_dom.set_window_name("");
                     self.sync_root(page.page);
                 } else if let Some((old_origin, was_initial_blank)) = prev_top_frame {
                     // HTML "commit a navigation" / "reset the browsing context name":
                     // clear window.name on a cross-origin navigation in a top-level
-                    // browsing context without a live opener (not from initial about:blank
-                    // and not to about:blank).
-                    let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some()
-                        && !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
-                    if !has_opener
-                        && !was_initial_blank
+                    // browsing context (not from initial about:blank and not to about:blank).
+                    if !was_initial_blank
                         && resource.url != "about:blank"
                         && (old_origin == "null" || origin == "null" || old_origin != origin)
                     {
@@ -5046,7 +5054,29 @@ impl Browser {
                         if let Some(p) = self.page_mut(page.page) {
                             p.main_frame.name.clear();
                         }
+                        page_dom.set_window_name("");
                         self.sync_root(page.page);
+                    }
+                }
+            }
+        }
+        if let Some((old_origin, old_name, was_initial_blank)) = prev_child_frame {
+            if !was_initial_blank
+                && resource.url != "about:blank"
+                && (old_origin == "null" || origin == "null" || old_origin != origin)
+            {
+                if let Some(mut doc) = self.doc_mut(page) {
+                    if old_origin != "null" {
+                        doc.main_frame.names_by_origin.insert(old_origin, old_name);
+                    }
+                    if origin != "null" {
+                        if let Some(saved) = doc.main_frame.names_by_origin.get(&origin).cloned() {
+                            doc.main_frame.name = saved;
+                        } else {
+                            doc.main_frame.name.clear();
+                        }
+                    } else {
+                        doc.main_frame.name.clear();
                     }
                 }
             }
@@ -6781,13 +6811,14 @@ impl Browser {
     /// open, so a navigation a script queued after it has not started yet.
     pub(crate) fn document_reopened(&mut self, page: FrameKey, sync_leaving: bool) {
         let navigating = sync_leaving
-            || self
-                .doc(page)
-                .is_some_and(|d| d.pending_loader.is_some() || d.nav.leaving_document() || d.refresh.has_immediate());
+            || self.doc(page).is_some_and(|d| {
+                d.pending_script
+                    .as_ref()
+                    .is_some_and(|(id, _)| d.pending_loader() == Some(id))
+                    || d.nav.leaving_document()
+                    || d.refresh.has_immediate()
+            });
         self.stop_script_navigation(page);
-        if navigating {
-            self.cancel_pending_document(page);
-        }
         let Some(mut state) = self.doc_mut(page) else { return };
         let dom = navigating.then(|| state.main_frame.page_dom.clone()).flatten();
         if navigating {
