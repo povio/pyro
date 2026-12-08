@@ -81,6 +81,10 @@
     st.finished.resolve();
   }
   function capture(st) {
+    if (st.scope === st.root && st.scope.ownerDocument && st.scope === st.scope.ownerDocument.documentElement) {
+      skip(st, new DOMException('Transition scope became the document element', 'InvalidStateError'));
+      return false;
+    }
     if (captureValid(st.root, st.phase === 'pending-capture', false, st.scope)) return true;
     skip(st, new DOMException('Cannot capture view transition state', 'InvalidStateError'));
     return false;

@@ -9021,6 +9021,17 @@ impl Layout {
                 return value;
             }
         }
+        // CSS Grid 3: intrinsic auto-repeat (`repeat(auto-fill|auto-fit, <intrinsic>)`) resolves to
+        // `none` when the element is not a `grid-lanes` container.
+        if matches!(name, "grid-template-columns" | "grid-template-rows")
+            && !self
+                .style
+                .computed_display(dom, el)
+                .is_some_and(|display| display.ends_with("grid-lanes"))
+            && self.style.is_intrinsic_auto_repeat_template(dom, el, name)
+        {
+            return "none".into();
+        }
         // pyro: a grid container's template resolves to its used tracks, each listed (css-grid-1 §7.2.6), and a
         // subgrid's to `subgrid` with each of its lines' names (css-grid-2 §7.2.6.2): only its layout knows
         // them (`repeat(auto-fill, …)` counts, implicit tracks, how many tracks a subgrid spans)

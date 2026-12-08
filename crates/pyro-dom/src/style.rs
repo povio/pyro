@@ -2684,6 +2684,27 @@ impl StyleEngine {
         }
     }
 
+    /// Whether `grid-template-columns` or `grid-template-rows` uses an intrinsic auto-repeat
+    /// (`repeat(auto-fill|auto-fit, ...)` with a non-fixed track size), which resolves to `none`
+    /// on non-`grid-lanes` elements (CSS Grid 3).
+    pub fn is_intrinsic_auto_repeat_template(&self, dom: &Dom, el: NodeId, name: &str) -> bool {
+        use style::values::generics::grid::{GenericGridTemplateComponent, TrackListValue};
+        let Some(style) = self.stylo_style(dom, el) else { return false };
+        let pos = style.get_position();
+        let template = match name {
+            "grid-template-columns" => &pos.grid_template_columns,
+            "grid-template-rows" => &pos.grid_template_rows,
+            _ => return false,
+        };
+        let GenericGridTemplateComponent::TrackList(list) = template else { return false };
+        list.auto_repeat_index < list.values.len()
+            && matches!(
+                list.values.get(list.auto_repeat_index),
+                Some(TrackListValue::TrackRepeat(repeat))
+                    if repeat.track_sizes.iter().any(|ts| !ts.is_fixed())
+            )
+    }
+
     /// Computed `color`: direct sRGB formatting for opaque legacy colors
     /// (bypassing `PropertyId` parsing and `stylo::serialize`), falling back to
     /// `stylo::serialize` for translucent or wide-gamut colors.

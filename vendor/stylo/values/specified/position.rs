@@ -2074,6 +2074,26 @@ impl TemplateAreas {
         while parser.try_parse_string(input).is_ok() {}
         parser.finish()
     }
+
+    /// Parse a single row string as a single-row `TemplateAreas`.
+    pub fn parse_single_string(string: &str) -> Result<Self, ()> {
+        let mut parser = TemplateAreasParser::default();
+        parser.parse_string(string)?;
+        parser.finish()
+    }
+
+    /// Parse a single string's tokens as separate 1-column rows (for row-oriented `grid-lanes`).
+    pub fn parse_single_row_as_rows(string: &str) -> Result<Self, ()> {
+        let mut parser = TemplateAreasParser::default();
+        for token in TemplateAreasTokenizer(string) {
+            let row = match token? {
+                Some(name) => name,
+                None => ".",
+            };
+            parser.parse_string(row)?;
+        }
+        parser.finish()
+    }
 }
 
 impl Parse for TemplateAreas {

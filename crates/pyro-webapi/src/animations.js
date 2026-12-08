@@ -3688,6 +3688,27 @@
     return out.map(a => a.self);
   }
 
+  function viewPseudoMatch(effectPseudo, filterPseudo, subtree) {
+    if (effectPseudo === filterPseudo) return true;
+    if (!subtree || !effectPseudo || !filterPseudo) return false;
+    if (filterPseudo === '::view-transition') return /^::view-transition/.test(effectPseudo);
+    const gm = /^::view-transition-group\(([^)]+)\)$/.exec(filterPseudo);
+    if (gm) {
+      const name = gm[1];
+      return effectPseudo === `::view-transition-image-pair(${name})`
+        || effectPseudo === `::view-transition-old(${name})`
+        || effectPseudo === `::view-transition-new(${name})`
+        || effectPseudo === `::view-transition-group-children(${name})`;
+    }
+    const pm = /^::view-transition-image-pair\(([^)]+)\)$/.exec(filterPseudo);
+    if (pm) {
+      const name = pm[1];
+      return effectPseudo === `::view-transition-old(${name})`
+        || effectPseudo === `::view-transition-new(${name})`;
+    }
+    return false;
+  }
+
   function elementAnimations(el, options) {
     let subtree = false;
     let pseudo = undefined;
@@ -3700,7 +3721,7 @@
     if (!isConnected(el)) return [];
     return relevant((target, a) => {
       if (pseudo !== undefined) {
-        if ((a.effect.pseudo ?? null) !== pseudo) return false;
+        if (!viewPseudoMatch(a.effect.pseudo ?? null, pseudo, subtree)) return false;
         return target === el || (subtree && apply(contains, el, [target]));
       }
       if (target === el) return a.effect.pseudo === null || subtree;

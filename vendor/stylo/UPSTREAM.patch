@@ -7359,7 +7359,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-12-07 23:31:39
++++ b/properties/shorthands.rs	2026-12-08 12:03:17
 @@ -229,8 +229,62 @@
              BorderRadius::serialize_rects(widths, heights, dest)
          }
@@ -7423,13 +7423,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod corner_shape {
      pub use crate::properties::generated::shorthands::corner_shape::*;
  
-@@ -265,8 +319,392 @@
-                 self.corner_bottom_left_shape,
-             )
-             .to_css(dest)
-+        }
-+    }
-+}
+@@ -268,7 +322,391 @@
+         }
+     }
+ }
 +
 +pub mod corner {
 +    pub use crate::properties::generated::shorthands::corner::*;
@@ -7470,7 +7467,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            shape.unwrap_or_else(CornerShape::round),
 +        ))
 +    }
-+
+ 
 +    pub(super) fn corners_equal(
 +        a: (&BorderCornerRadius, &CornerShape),
 +        b: (&BorderCornerRadius, &CornerShape),
@@ -7747,7 +7744,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                continue;
 +            }
 +            break;
-         }
++        }
 +        if !any {
 +            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
 +        }
@@ -7759,7 +7756,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +           mask_border_source: source,
 +           mask_border_width: width,
 +        })
-     }
++    }
 +
 +    impl<'a> ToCss for LonghandsToSerialize<'a> {
 +        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
@@ -7813,9 +7810,11 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            Ok(())
 +        }
 +    }
- }
- 
++}
++
  pub mod border_image {
+     pub use crate::properties::generated::shorthands::border_image::*;
+ 
 @@ -542,7 +980,6 @@
      }
  }
@@ -7942,12 +7941,13 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 -#[cfg(feature = "gecko")]
 -pub mod column_rule {
 -    pub use crate::properties::generated::shorthands::column_rule::*;
--
++use crate::values::generics::column::{RuleEntry, RuleList};
++use specified::column::{RuleColor, RuleWidth, RuleStyle};
+ 
 -    use super::*;
 -    use crate::properties::longhands::column_rule_color;
 -    use crate::properties::longhands::{column_rule_style, column_rule_width};
-+use crate::values::generics::column::{RuleEntry, RuleList};
-+use specified::column::{RuleColor, RuleWidth, RuleStyle};
++struct GapRule(specified::BorderSideWidth, specified::BorderStyle, specified::Color);
  
 -    pub fn parse_value(
 -        context: &ParserContext,
@@ -7973,8 +7973,6 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 -            column_rule_style: unwrap_or_initial!(column_rule_style),
 -            column_rule_color: unwrap_or_initial!(column_rule_color),
 -        })
-+struct GapRule(specified::BorderSideWidth, specified::BorderStyle, specified::Color);
-+
 +impl Parse for GapRule {
 +    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 +        parse_border(context, input).map(|(width, style, color)| Self(width, style, color))
@@ -8900,19 +8898,19 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2633,6 +3764,12 @@
-             }
-             if self.font_feature_settings != &font_feature_settings::get_initial_specified_value() {
+@@ -2635,6 +3766,12 @@
                  return Ok(());
-+            }
-+
+             }
+ 
 +            match self.check_system() {
 +                CheckSystemResult::AllSystem(sys) if self.font_variant_caps == &font_variant_caps::get_initial_specified_value() => return sys.to_css(dest),
 +                CheckSystemResult::AllSystem(_) | CheckSystemResult::SomeSystem => return Ok(()),
 +                CheckSystemResult::None => {},
-             }
- 
++            }
++
              let font_width = match self.font_width {
+                 FontWidth::Keyword(kw) => *kw,
+                 FontWidth::Width(percentage) => {
 @@ -2700,7 +3837,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
@@ -8974,17 +8972,19 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3682,18 +4839,8 @@
-                     writer.item(repeat)?;
-                 }
+@@ -3680,20 +4837,10 @@
  
+                 if has_repeat {
+                     writer.item(repeat)?;
+-                }
+-
 -                #[cfg(feature = "gecko")]
 -                {
 -                    if has_origin || (has_clip && *clip != Clip::NoClip) {
 -                        writer.item(origin)?;
 -                    }
--                }
--
+                 }
+ 
 -                #[cfg(feature = "servo")]
 -                {
 -                    if has_origin || has_clip {
@@ -8995,9 +8995,154 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  }
  
                  if has_clip && *clip != From::from(*origin) {
+@@ -4172,3 +5319,144 @@
+         }
+     }
+ }
++
++pub mod grid_lanes {
++    pub use crate::properties::generated::shorthands::grid_lanes::*;
++
++    use super::*;
++    use crate::parser::Parse;
++    use crate::values::specified::position::{
++        GridLanesDirection, GridTemplateAreas, TemplateAreas, TemplateAreasArc,
++    };
++    use crate::values::specified::{GenericGridTemplateComponent, GridTemplateComponent};
++    use servo_arc::Arc;
++
++    pub fn parse_value(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Longhands, ParseError> {
++        if input
++            .try_parse(|i| {
++                i.expect_ident_matching("none")?;
++                if i.is_exhausted() {
++                    Ok(())
++                } else {
++                    Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
++                }
++            })
++            .is_ok()
++        {
++            return Ok(expanded! {
++                grid_template_rows: GenericGridTemplateComponent::None,
++                grid_template_columns: GenericGridTemplateComponent::None,
++                grid_template_areas: GridTemplateAreas::None,
++                grid_lanes_direction: GridLanesDirection::COLUMN,
++            });
++        }
++
++        let (mut area_str, mut tracks, mut direction) = (None, None, None);
++        loop {
++            if area_str.is_none()
++                && let Ok(s) = input.try_parse(|i| i.expect_string().map(|s| s.to_string()))
++            {
++                area_str = Some(s);
++                continue;
++            }
++            if direction.is_none()
++                && let Ok(d) = input.try_parse(|i| GridLanesDirection::parse(context, i))
++            {
++                direction = Some(d);
++                continue;
++            }
++            if tracks.is_none()
++                && let Ok(t) = input.try_parse(|i| {
++                    let t = GridTemplateComponent::parse(context, i)?;
++                    if matches!(t, GenericGridTemplateComponent::None) {
++                        Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
++                    } else {
++                        Ok(t)
++                    }
++                })
++            {
++                tracks = Some(t);
++                continue;
++            }
++            break;
++        }
++
++        if area_str.is_none() && tracks.is_none() && direction.is_none() {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++
++        let direction = direction.unwrap_or(GridLanesDirection::COLUMN);
++        let is_row = direction.contains(GridLanesDirection::ROW);
++        let grid_template_areas = match area_str {
++            None => GridTemplateAreas::None,
++            Some(s) => {
++                let parsed = if is_row {
++                    TemplateAreas::parse_single_row_as_rows(&s)
++                } else {
++                    TemplateAreas::parse_single_string(&s)
++                };
++                let areas = parsed.map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
++                GridTemplateAreas::Areas(TemplateAreasArc(Arc::new(areas)))
++            },
++        };
++        let (grid_template_rows, grid_template_columns) = if is_row {
++            (
++                tracks.unwrap_or(GenericGridTemplateComponent::None),
++                GenericGridTemplateComponent::None,
++            )
++        } else {
++            (
++                GenericGridTemplateComponent::None,
++                tracks.unwrap_or(GenericGridTemplateComponent::None),
++            )
++        };
++
++        Ok(expanded! {
++            grid_template_rows: grid_template_rows,
++            grid_template_columns: grid_template_columns,
++            grid_template_areas: grid_template_areas,
++            grid_lanes_direction: direction,
++        })
++    }
++
++    impl<'a> ToCss for LonghandsToSerialize<'a> {
++        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++        where
++            W: fmt::Write,
++        {
++            let is_row = self.grid_lanes_direction.contains(GridLanesDirection::ROW);
++            if let GridTemplateAreas::Areas(areas) = self.grid_template_areas {
++                if is_row {
++                    if areas.0.width != 1 {
++                        return Ok(());
++                    }
++                } else if areas.0.strings.len() != 1 {
++                    return Ok(());
++                }
++            }
++
++            let mut writer = SequenceWriter::new(dest, " ");
++            if let GridTemplateAreas::Areas(areas) = self.grid_template_areas {
++                if is_row {
++                    let joined = areas.0.strings.iter().map(|s| &**s).collect::<Vec<_>>().join(" ");
++                    writer.raw_item(&format!("\"{joined}\""))?;
++                } else {
++                    writer.item(self.grid_template_areas)?;
++                }
++            }
++            let tracks = if is_row {
++                self.grid_template_rows
++            } else {
++                self.grid_template_columns
++            };
++            if *tracks != GenericGridTemplateComponent::None {
++                writer.item(tracks)?;
++            }
++            writer.item(self.grid_lanes_direction)?;
++            Ok(())
++        }
++    }
++}
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
-+++ b/properties/shorthands.toml	2026-12-07 10:35:28
++++ b/properties/shorthands.toml	2026-12-08 12:03:17
 @@ -1,3 +1,78 @@
 +[column-rule-inset]
 +sub_properties = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"]
@@ -9197,7 +9342,19 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [gap]
  sub_properties = ["row-gap", "column-gap"]
  spec = "https://drafts.csswg.org/css-align-3/#gap-shorthand"
-@@ -345,7 +428,6 @@
+@@ -326,6 +409,11 @@
+ sub_properties = ["grid-template-rows", "grid-template-columns", "grid-template-areas", "grid-auto-rows", "grid-auto-columns", "grid-auto-flow"]
+ spec = "https://drafts.csswg.org/css-grid/#propdef-grid"
+ 
++[grid-lanes]
++sub_properties = ["grid-template-rows", "grid-template-columns", "grid-template-areas", "grid-lanes-direction"]
++servo_pref = "layout.css.display-grid-lanes.enabled"
++spec = "https://drafts.csswg.org/css-grid-3/#propdef-grid-lanes"
++
+ [place-content]
+ sub_properties = ["align-content", "justify-content"]
+ spec = "https://drafts.csswg.org/css-align/#propdef-place-content"
+@@ -345,7 +433,6 @@
  spec = "https://drafts.csswg.org/css-anchor-position-1/#position-try-prop"
  
  [marker]
@@ -9205,7 +9362,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["marker-start", "marker-end", "marker-mid"]
  spec = "https://svgwg.org/svg2-draft/painting.html#MarkerShorthand"
  
-@@ -361,22 +443,40 @@
+@@ -361,23 +448,41 @@
  rule_types_allowed = ["style"]
  
  [scroll-timeline]
@@ -9226,9 +9383,9 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 -engine = "gecko"
  sub_properties = ["animation-range-start", "animation-range-end"]
  spec = "https://drafts.csswg.org/scroll-animations-1/#animation-range"
-+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
 +servo_pref = "layout.css.scroll-driven-animations.enabled"
-+
+ 
 +[timeline-trigger-activation-range]
 +sub_properties = ["timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end"]
 +spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-activation-range"
@@ -9244,12 +9401,13 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 +[timeline-trigger]
 +sub_properties = ["timeline-trigger-name", "timeline-trigger-source", "timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end", "timeline-trigger-active-range-start", "timeline-trigger-active-range-end"]
 +spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger"
- gecko_pref = "layout.css.scroll-driven-animations.enabled"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
 +servo_pref = "layout.css.scroll-driven-animations.enabled"
- 
++
  [list-style]
  sub_properties = ["list-style-position", "list-style-image", "list-style-type"]
-@@ -388,7 +488,7 @@
+ spec = "https://drafts.csswg.org/css-lists/#propdef-list-style"
+@@ -388,7 +493,7 @@
  spec = "https://drafts.csswg.org/css-backgrounds-4/#the-background-position"
  
  [mask]
@@ -9258,11 +9416,10 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  spec = "https://drafts.fxtf.org/css-masking/#propdef-mask"
  extra_prefixes = ["webkit"]
  servo_pref = "layout.css.masking.enabled"
-@@ -403,7 +503,150 @@
- sub_properties = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]
+@@ -404,6 +509,149 @@
  spec = "https://drafts.csswg.org/css-backgrounds/#border-radius"
  extra_prefixes = ["webkit"]
-+
+ 
 +[border-top-radius]
 +sub_properties = ["border-top-left-radius", "border-top-right-radius"]
 +spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-top-radius"
@@ -9309,7 +9466,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 +spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner"
 +gecko_pref = "layout.css.corner-shape.enabled"
 +servo_pref = "layout.css.corner-shape.enabled"
- 
++
 +[corner-top-left]
 +sub_properties = ["border-top-left-radius", "corner-top-left-shape"]
 +spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
@@ -9409,7 +9566,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [corner-shape]
  sub_properties = ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"]
  spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner-shape"
-@@ -471,16 +714,58 @@
+@@ -471,16 +719,58 @@
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
  
  [columns]
@@ -9471,7 +9628,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [text-decoration]
  sub_properties = ["text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration"
-@@ -545,18 +830,25 @@
+@@ -545,18 +835,25 @@
  spec = "https://www.w3.org/TR/css-text-4/#text-wrap"
  
  [white-space]
@@ -30921,7 +31078,7 @@ diff -ruN a/values/specified/percentage.rs b/values/specified/percentage.rs
  impl Parse for Percentage {
 diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 --- a/values/specified/position.rs	2026-11-11 19:55:57
-+++ b/values/specified/position.rs	2026-12-07 11:36:26
++++ b/values/specified/position.rs	2026-12-08 12:03:17
 @@ -45,10 +45,10 @@
  pub type PositionOrAuto = GenericPositionOrAuto<Position>;
  
@@ -30935,10 +31092,12 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  
  /// The specified value of a component of a CSS `<position>`.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
-@@ -85,6 +85,76 @@
+@@ -83,8 +83,78 @@
+ pub enum HorizontalPositionKeyword {
+     Left,
      Right,
- }
- 
++}
++
 +/// A keyword for the X direction of `<position>` / `background-position-x`.
 +#[derive(
 +    Clone,
@@ -30997,8 +31156,8 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +    Bottom,
 +    YStart,
 +    YEnd,
-+}
-+
+ }
+ 
 +impl From<VerticalPositionKeyword> for PositionVerticalKeyword {
 +    #[inline]
 +    fn from(keyword: VerticalPositionKeyword) -> Self {
@@ -31126,12 +31285,10 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
          /// no-overflow
          const NO_OVERFLOW = 1 << 2;
      }
-@@ -1220,6 +1308,27 @@
-             PositionAreaAxis::Horizontal
-         };
+@@ -1222,6 +1310,27 @@
          Self::from_u8(new_track as u8 | ((new_axis as u8) << AXIS_SHIFT)).unwrap()
-+    }
-+
+     }
+ 
 +    /// pyro: the physical axis (`true` for horizontal) and the track, counted from the left or
 +    /// top, that this keyword selects; an inferred axis resolves to `inferred`. None for an
 +    /// axis-less keyword (`center`, `span-all`, `none`), whose axis its partner decides.
@@ -31151,9 +31308,11 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +            _ => return None,
 +        };
 +        Some((horizontal, physical.track()?))
-     }
- 
++    }
++
      fn flip_track(self) -> Self {
+         let Some(old_track) = self.track() else {
+             return self;
 @@ -1451,9 +1560,13 @@
      }
  
@@ -31185,15 +31344,18 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  }
  
  impl Side for HorizontalPositionKeyword {
-@@ -1536,6 +1655,72 @@
-     }
- }
- 
+@@ -1533,9 +1652,75 @@
+     #[inline]
+     fn is_start(&self) -> bool {
+         *self == Self::start()
++    }
++}
++
 +impl Side for PositionHorizontalKeyword {
 +    #[inline]
 +    fn start() -> Self {
 +        PositionHorizontalKeyword::Left
-+    }
+     }
 +
 +    #[inline]
 +    fn is_start(&self) -> bool {
@@ -31220,8 +31382,8 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +            },
 +        }
 +    }
-+}
-+
+ }
+ 
 +impl Side for PositionVerticalKeyword {
 +    #[inline]
 +    fn start() -> Self {
@@ -31258,13 +31420,10 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  /// Controls how the auto-placement algorithm works specifying exactly how auto-placed items
  /// get flowed into the grid: [ row | column ] || dense
  /// https://drafts.csswg.org/css-grid-2/#grid-auto-flow-property
-@@ -1604,7 +1789,76 @@
-         } else {
-             dest.write_str("column")
-         }
-+    }
-+}
-+
+@@ -1607,6 +1792,75 @@
+     }
+ }
+ 
 +/// pyro: the orientation and fill directions of a grid lanes container (css-grid-3):
 +/// `normal | [ row | column ] [ fill-reverse || track-reverse ]?`
 +#[derive(
@@ -31301,7 +31460,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +        const FILL_REVERSE = 1 << 2;
 +        /// `track-reverse`: auto-placement starts at the last track
 +        const TRACK_REVERSE = 1 << 3;
-     }
++    }
 +}
 +
 +impl GridLanesDirection {
@@ -31332,10 +31491,39 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +pub enum GridLanesPack {
 +    Normal,
 +    Dense,
++}
++
+ /// Whether the `balance` value of `flex-wrap` is enabled.
+ #[inline]
+ fn flex_wrap_balance_enabled() -> bool {
+@@ -1820,6 +2074,26 @@
+         while parser.try_parse_string(input).is_ok() {}
+         parser.finish()
+     }
++
++    /// Parse a single row string as a single-row `TemplateAreas`.
++    pub fn parse_single_string(string: &str) -> Result<Self, ()> {
++        let mut parser = TemplateAreasParser::default();
++        parser.parse_string(string)?;
++        parser.finish()
++    }
++
++    /// Parse a single string's tokens as separate 1-column rows (for row-oriented `grid-lanes`).
++    pub fn parse_single_row_as_rows(string: &str) -> Result<Self, ()> {
++        let mut parser = TemplateAreasParser::default();
++        for token in TemplateAreasTokenizer(string) {
++            let row = match token? {
++                Some(name) => name,
++                None => ".",
++            };
++            parser.parse_string(row)?;
++        }
++        parser.finish()
++    }
  }
  
- /// Whether the `balance` value of `flex-wrap` is enabled.
-@@ -2166,7 +2420,9 @@
+ impl Parse for TemplateAreas {
+@@ -2166,7 +2440,9 @@
      BorderBox,
  }
  
@@ -31346,12 +31534,10 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -2186,6 +2442,32 @@
-     ToResolvedValue,
-     ToShmem,
+@@ -2188,10 +2464,113 @@
      ToTyped,
-+)]
-+#[repr(u8)]
+ )]
+ #[repr(u8)]
 +pub enum FrameSizing {
 +    Auto,
 +    ContentWidth,
@@ -31376,10 +31562,11 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +    ToComputedValue,
 +    ToResolvedValue,
 +    ToShmem,
- )]
- #[repr(u8)]
++)]
++#[repr(u8)]
  pub enum ObjectFit {
-@@ -2194,4 +2476,81 @@
+     Fill,
+     Contain,
      Cover,
      None,
      ScaleDown,

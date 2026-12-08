@@ -5319,3 +5319,144 @@ pub mod grid {
         }
     }
 }
+
+pub mod grid_lanes {
+    pub use crate::properties::generated::shorthands::grid_lanes::*;
+
+    use super::*;
+    use crate::parser::Parse;
+    use crate::values::specified::position::{
+        GridLanesDirection, GridTemplateAreas, TemplateAreas, TemplateAreasArc,
+    };
+    use crate::values::specified::{GenericGridTemplateComponent, GridTemplateComponent};
+    use servo_arc::Arc;
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        if input
+            .try_parse(|i| {
+                i.expect_ident_matching("none")?;
+                if i.is_exhausted() {
+                    Ok(())
+                } else {
+                    Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+                }
+            })
+            .is_ok()
+        {
+            return Ok(expanded! {
+                grid_template_rows: GenericGridTemplateComponent::None,
+                grid_template_columns: GenericGridTemplateComponent::None,
+                grid_template_areas: GridTemplateAreas::None,
+                grid_lanes_direction: GridLanesDirection::COLUMN,
+            });
+        }
+
+        let (mut area_str, mut tracks, mut direction) = (None, None, None);
+        loop {
+            if area_str.is_none()
+                && let Ok(s) = input.try_parse(|i| i.expect_string().map(|s| s.to_string()))
+            {
+                area_str = Some(s);
+                continue;
+            }
+            if direction.is_none()
+                && let Ok(d) = input.try_parse(|i| GridLanesDirection::parse(context, i))
+            {
+                direction = Some(d);
+                continue;
+            }
+            if tracks.is_none()
+                && let Ok(t) = input.try_parse(|i| {
+                    let t = GridTemplateComponent::parse(context, i)?;
+                    if matches!(t, GenericGridTemplateComponent::None) {
+                        Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+                    } else {
+                        Ok(t)
+                    }
+                })
+            {
+                tracks = Some(t);
+                continue;
+            }
+            break;
+        }
+
+        if area_str.is_none() && tracks.is_none() && direction.is_none() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+
+        let direction = direction.unwrap_or(GridLanesDirection::COLUMN);
+        let is_row = direction.contains(GridLanesDirection::ROW);
+        let grid_template_areas = match area_str {
+            None => GridTemplateAreas::None,
+            Some(s) => {
+                let parsed = if is_row {
+                    TemplateAreas::parse_single_row_as_rows(&s)
+                } else {
+                    TemplateAreas::parse_single_string(&s)
+                };
+                let areas = parsed.map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
+                GridTemplateAreas::Areas(TemplateAreasArc(Arc::new(areas)))
+            },
+        };
+        let (grid_template_rows, grid_template_columns) = if is_row {
+            (
+                tracks.unwrap_or(GenericGridTemplateComponent::None),
+                GenericGridTemplateComponent::None,
+            )
+        } else {
+            (
+                GenericGridTemplateComponent::None,
+                tracks.unwrap_or(GenericGridTemplateComponent::None),
+            )
+        };
+
+        Ok(expanded! {
+            grid_template_rows: grid_template_rows,
+            grid_template_columns: grid_template_columns,
+            grid_template_areas: grid_template_areas,
+            grid_lanes_direction: direction,
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            let is_row = self.grid_lanes_direction.contains(GridLanesDirection::ROW);
+            if let GridTemplateAreas::Areas(areas) = self.grid_template_areas {
+                if is_row {
+                    if areas.0.width != 1 {
+                        return Ok(());
+                    }
+                } else if areas.0.strings.len() != 1 {
+                    return Ok(());
+                }
+            }
+
+            let mut writer = SequenceWriter::new(dest, " ");
+            if let GridTemplateAreas::Areas(areas) = self.grid_template_areas {
+                if is_row {
+                    let joined = areas.0.strings.iter().map(|s| &**s).collect::<Vec<_>>().join(" ");
+                    writer.raw_item(&format!("\"{joined}\""))?;
+                } else {
+                    writer.item(self.grid_template_areas)?;
+                }
+            }
+            let tracks = if is_row {
+                self.grid_template_rows
+            } else {
+                self.grid_template_columns
+            };
+            if *tracks != GenericGridTemplateComponent::None {
+                writer.item(tracks)?;
+            }
+            writer.item(self.grid_lanes_direction)?;
+            Ok(())
+        }
+    }
+}
