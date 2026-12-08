@@ -1719,6 +1719,16 @@ impl PageNav {
                 initiator_base_url: source.base_url,
                 user_activated: None,
             };
+            // HTML "navigate": an ongoing traversal takes precedence over a non-traversal navigation
+            // (WPT cross-document-traversal-cross-document-nav).
+            if !matches!(history, HistoryHandling::Traverse)
+                && b.doc(page).is_some_and(|d| d.pending_loader().is_some() && d.nav.traversal_pending(d.nav.state.borrow().doc_seq))
+            {
+                if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
+                    dom.take_before_unload_fired();
+                }
+                return;
+            }
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
                 nav.lazy_cancel_limit.set(Some(attributes_queued));
@@ -1770,7 +1780,7 @@ impl PageNav {
     }
 
     pub(crate) fn leaving_document(&self) -> bool {
-        self.queued_navigations.get() > 0 && !self.is_first_blank()
+        self.queued_navigations.get() > 0 && !self.is_initial_blank()
     }
 
     /// The container's referrer policy snapshotted for the current document
@@ -1815,6 +1825,11 @@ impl PageNav {
     fn traversal_pending(&self, doc: u64) -> bool {
         let st = self.state.borrow();
         st.doc_seq == doc && st.entries.get(st.index).is_some_and(|e| e.doc != doc)
+    }
+
+    pub(crate) fn has_pending_traversal(&self) -> bool {
+        let st = self.state.borrow();
+        st.entries.get(st.index).is_some_and(|e| e.doc != st.doc_seq)
     }
 
     /// Counts a history update or navigation of the frame: false when it is
@@ -2032,13 +2047,8 @@ impl PageNav {
         self.sched.post(TaskSource::Navigation, move |b| {
             // The target was computed when the traversal was asked for (HTML: from the original
             // placement): a same-document navigation since does not cancel it, as long as the
-            // target step is still in the history (a push may have pruned it). A traversal
-            // applied since, or one still loading another document, wins: of `go(-3); go(-2)`
-            // (or `back(); forward()`) in one task the first wins, as in Chrome.
+            // target step is still in the history (a push may have pruned it).
             let members = joint.members();
-            if members.iter().any(|m| m.traversal_pending(m.state.borrow().doc_seq)) {
-                return;
-            }
             // A traversal applied since that has no document to load (a same-document one) is over:
             // HTML's session history traversal queue runs this one after it, and its target step
             // is counted from where the history stands then ("target step calculation for the
@@ -2756,12 +2766,9 @@ fn apply_traversal(
     if entry.doc != current_doc && planned_navigation_begun_at(b, page) {
         return false;
     }
-    // While a traversal to another document is under way, later traversals
-    // are ignored, as in Chrome (the active entry already belongs to the next
-    // document).
-    if nav.traversal_pending(current_doc) {
-        return false;
-    }
+    // While a traversal to another document is under way, a later traversal supersedes it
+    // (or returns to the active document without leaving it).
+    let was_pending = nav.traversal_pending(current_doc);
     let mut intercepted = false;
     // A traversal to another document asks the documents it leaves (`beforeunload`) before its
     // `navigate` event fires, as Chrome does (WPT navigate-navigation-back-cross-document): a
@@ -2770,7 +2777,7 @@ fn apply_traversal(
     // (`take_before_unload_fired` in `navigate_frame_with_handling`), and an obsolete traversal
     // below clears the marks.
     let mut asked: Vec<Rc<pyro_webapi::PageDom>> = Vec::new();
-    if entry.doc != current_doc && !nav.navigation_hooks.borrow().is_empty() {
+    if entry.doc != current_doc && !was_pending && !nav.navigation_hooks.borrow().is_empty() {
         if let Some(own) = b.doc(page).and_then(|doc| doc.main_frame.page_dom.clone()) {
             let below = b.page(page.page).map(|p| p.frames.subtree_documents(page)).unwrap_or_default();
             asked.extend(std::iter::once(own.clone()).chain(below.into_iter().filter(|d| !Rc::ptr_eq(&own, d))));
@@ -2821,7 +2828,7 @@ fn apply_traversal(
         // or write an index that is no longer in the history list.
         if state.doc_seq != current_doc
             || state.entries.get(index) != Some(&entry)
-            || state.entries.get(state.index).is_some_and(|e| e.doc != current_doc)
+            || (!was_pending && state.entries.get(state.index).is_some_and(|e| e.doc != current_doc))
         {
             drop(state);
             for document in &asked {
@@ -2829,13 +2836,25 @@ fn apply_traversal(
             }
             return false;
         }
-        if entry.doc != current_doc {
+        if entry.doc != current_doc && !was_pending {
             nav.traversal_from.set(Some((state.index, current_doc, prev_step)));
         }
         state.index = index;
         state.state_version += 1;
     }
     if entry.doc == current_doc {
+        if was_pending {
+            b.cancel_pending_document(page);
+            nav.traversal_from.set(None);
+            if entry.url == nav.url() {
+                return true;
+            }
+        } else {
+            nav.script_navigation.set(nav.script_navigation.get().wrapping_add(1));
+            if b.doc(page).is_some_and(|d| d.pending_loader().is_some()) {
+                b.cancel_pending_document(page);
+            }
+        }
         let old_url = nav.url();
         if intercepted {
             nav.set_url_sync_preserving_target(&entry.url);

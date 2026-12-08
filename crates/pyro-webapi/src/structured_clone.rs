@@ -494,7 +494,12 @@ fn complete_stream_transfer<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>, info: 
 pub(crate) enum MessagePayload {
     Local(Persistent, Option<Persistent>),
     Serialized(WireMessage),
-    ClusterError,
+    ClusterDeferred {
+        sender: pyro_js::WeakRealm,
+        sender_cluster: crate::page::AgentCluster,
+        value: Persistent,
+        ports: Option<Persistent>,
+    },
 }
 
 impl MessagePayload {
@@ -505,10 +510,26 @@ impl MessagePayload {
                 let (value, ports) = decode_with_ports(receiver, &message)?;
                 Ok((Persistent::new(receiver, value), ports.map(|p| Persistent::new(receiver, p.value()))))
             }
-            Self::ClusterError => Err(JsError::dom(
-                "DataCloneError",
-                "Shared memory cannot be delivered across agent clusters.",
-            )),
+            Self::ClusterDeferred { sender, sender_cluster, value, ports } => {
+                let rp = crate::target::page_of(receiver)?;
+                if sender_cluster != rp.agent_cluster() || !rp.is_cross_origin_isolated() {
+                    return Err(JsError::dom(
+                        "DataCloneError",
+                        "Shared memory cannot be delivered across agent clusters.",
+                    ));
+                }
+                let realm = sender.upgrade().ok_or(JsError::ContextDestroyed)?;
+                let ss = realm.scope()?;
+                let options = match ports {
+                    Some(ports) => {
+                        let o = ss.object();
+                        o.set_atom("transfer", ports.get(&ss))?;
+                        o.value()
+                    }
+                    None => ss.undefined(),
+                };
+                clone_into(&ss, receiver, value.get(&ss), options)?.read(receiver)
+            }
         }
     }
 }
@@ -589,7 +610,14 @@ pub(crate) fn clone_into<'s, 'r>(
             (Ok(sp), Ok(rp)) if sp.agent_cluster() == rp.agent_cluster() && rp.is_cross_origin_isolated()
         );
         if !same_cluster {
-            return Ok(MessagePayload::ClusterError);
+            let sender_cluster = crate::target::page_of(s)?.agent_cluster();
+            let has_ports = port_count + stream_count + resource_count > 0;
+            return Ok(MessagePayload::ClusterDeferred {
+                sender: s.realm().downgrade(),
+                sender_cluster,
+                value: Persistent::new(s, copy),
+                ports: has_ports.then(|| Persistent::new(s, ports.value())),
+            });
         }
     }
     let (copy, ports) = from_source(rs.rehome(copy), rs.rehome(options))?;

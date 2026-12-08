@@ -190,7 +190,14 @@ impl PortInner {
         let (local, activation) = match local {
             Some((MessagePayload::Local(data, ports), act)) => (Some((Some(data), ports)), act),
             Some((MessagePayload::Serialized(message), act)) => (self.read_wire(&message), act),
-            Some((MessagePayload::ClusterError, act)) => (Some((None, None)), act),
+            Some((payload @ MessagePayload::ClusterDeferred { .. }, act)) => {
+                let realm = self.realm.upgrade();
+                let res = realm.as_ref().and_then(|r| r.scope().ok()).map(|s| match payload.read(&s) {
+                    Ok((data, ports)) => (Some(data), ports),
+                    Err(_) => (None, None),
+                });
+                (res, act)
+            }
             None => (None, None),
         };
         let Some((data, ports)) = local.or_else(|| self.take_remote()) else { return };
@@ -626,7 +633,25 @@ fn serialize_queue(port: &PortInner) -> Vec<crate::structured_clone::WireMessage
                         continue;
                     }
                     MessagePayload::Local(data, ports) => (data, ports),
-                    MessagePayload::ClusterError => continue,
+                    MessagePayload::ClusterDeferred { sender, value, ports, .. } => {
+                        let realm = sender.upgrade();
+                        if let Some(ss) = realm.as_ref().and_then(|r| r.scope().ok()) {
+                            let options = match ports {
+                                Some(ports) => {
+                                    let o = ss.object();
+                                    if o.set_atom("transfer", ports.get(&ss)).is_err() {
+                                        continue;
+                                    }
+                                    o.value()
+                                }
+                                None => ss.undefined(),
+                            };
+                            if let Ok(message) = crate::structured_clone::encode_message(&ss, value.get(&ss), options) {
+                                out.push(message);
+                            }
+                        }
+                        continue;
+                    }
                 };
                 let options = match ports {
                     Some(ports) => {

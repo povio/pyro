@@ -1097,6 +1097,17 @@ impl PageHooks for Hooks {
         }
     }
 
+    fn named_child_may_exist(&self, hash: u64) -> bool {
+        let Some(host) = self.frames.upgrade() else { return false };
+        if !host.matches(self.page, &self.loader) {
+            return false;
+        }
+        host.document_tree_child_keys(self.page).into_iter().any(|c| {
+            !host.container_removed(c)
+                && host.with_frame(c, |f| !f.name.is_empty() && pyro_dom::window_name_hash(f.name.encode_utf16()) == hash).unwrap_or(false)
+        })
+    }
+
     fn remote_poster(&self) -> Option<RemotePoster> {
         let handle = self.handle.clone();
         let page = self.page;
@@ -2117,7 +2128,7 @@ pub(crate) fn create(
     dom.borrow_mut()
         .set_document_base_url(
             doc,
-            (crate::matches_about_blank(url) || url == "about:srcdoc").then_some(frame.base_url.as_str()),
+            (crate::matches_about_blank(url) || crate::matches_about_srcdoc(url)).then_some(frame.base_url.as_str()),
         )
         .map_err(|e| JsError::type_error(format!("{e:?}")))?;
     let bindings = PageDom::new(dom, doc);
@@ -2277,7 +2288,7 @@ pub(crate) fn create(
     bindings.set_document_domain_sandboxed(frame.sandbox.document_domain_blocked);
     // HTML: `about:blank` / `about:srcdoc` aliases its parent's origin including
     // live `document.domain` mutations (when not sandboxed with an opaque origin).
-    if page.child.is_some() && !frame.sandbox.opaque && (url == "about:blank" || url == "about:srcdoc") {
+    if page.child.is_some() && !frame.sandbox.opaque && (crate::matches_about_blank(url) || crate::matches_about_srcdoc(url)) {
         let parent_key = host.parent_key(page);
         let same_origin = host
             .with_frame(parent_key, |pf| pf.origin == frame.origin && pf.origin != "null")

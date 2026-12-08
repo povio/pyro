@@ -2915,6 +2915,15 @@ impl Browser {
         // A tab a prerender was activated in is named by its old id from outside: the documents
         // it shows are the prerender's (`prerender.rs`).
         let page = self.canonical_key(page);
+        if !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
+            && !matches!(history, HistoryHandling::Traverse)
+        {
+            if let Some(pending) = self.doc(page).and_then(|d| {
+                d.nav.has_pending_traversal().then(|| d.pending_loader().cloned()).flatten()
+            }) {
+                return Ok(pending);
+            }
+        }
         // A prerender's own navigations stay within its initiator's origin until activation.
         if let Some(result) = self.prerender_gate(page, &opts, history) {
             return result;
@@ -3020,7 +3029,7 @@ impl Browser {
         // to it (a srcdoc document's `location.reload()`) loads it again.
         // In a non-srcdoc navigable (e.g. top-level / popup), `about:srcdoc`
         // cannot be navigated directly and commits an error page.
-        let is_srcdoc_url = opts.url.split(['?', '#']).next().is_some_and(|b| b.eq_ignore_ascii_case("about:srcdoc"));
+        let is_srcdoc_url = matches_about_srcdoc(&opts.url);
         if is_srcdoc_url {
             if matches!(history, HistoryHandling::Reload | HistoryHandling::Traverse) {
                 let saved = self.doc(page).and_then(|d| d.nav.current_srcdoc_data());
@@ -3034,6 +3043,7 @@ impl Browser {
                     return self.begin_srcdoc(
                         page,
                         frame_id,
+                        opts.url,
                         html,
                         referrer,
                         opts.initiator_base_url,
@@ -3204,7 +3214,7 @@ impl Browser {
         let (dom, old_origin, realm) = self.doc(frame).and_then(|d| {
             Some((d.main_frame.page_dom.clone()?, d.main_frame.origin.clone(), d.main_frame.main_realm().cloned()?))
         })?;
-        let local = matches!(url, "about:blank" | "about:srcdoc");
+        let local = matches_about_blank(url) || matches_about_srcdoc(url);
         let same_origin = navigation_same_origin(url, &old_origin, origin, cross_redirect);
         let ty = match history {
             HistoryHandling::Push => "push",
@@ -3416,7 +3426,7 @@ impl Browser {
         }
         self.doc_mut(page).ok_or(JsError::ContextDestroyed)?.main_frame.sandbox = sandbox;
         let is_blank = matches_about_blank(&opts.url);
-        let is_srcdoc = opts.url == "about:srcdoc";
+        let is_srcdoc = matches_about_srcdoc(&opts.url);
         let popup_about = if is_blank && page.child.is_none() {
             self.page(page.page)
                 .and_then(|p| p.popup.as_ref().and_then(|t| t.take_navigator_about_base(&opts.url)))
@@ -4137,13 +4147,23 @@ pub(crate) fn matches_about_blank(url: &str) -> bool {
     })
 }
 
+pub(crate) fn matches_about_srcdoc(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "about"
+            && u.path() == "srcdoc"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host().is_none()
+    })
+}
+
 /// Whether a navigation to `url` of origin `origin` is same-origin with the document `old_origin`
 /// it replaces, for `pageswap`'s activation and the outbound view transition: an about:blank or
 /// srcdoc document takes its creator's origin; otherwise the origins match, are not opaque, and no
 /// hop of the redirect chain left the origin (`cross_redirect`; also set when the loader gave no
 /// hops to prove it).
 fn navigation_same_origin(url: &str, old_origin: &str, origin: &str, cross_redirect: bool) -> bool {
-    matches!(url, "about:blank" | "about:srcdoc") || (old_origin != "null" && old_origin == origin && !cross_redirect)
+    matches_about_blank(url) || matches_about_srcdoc(url) || (old_origin != "null" && old_origin == origin && !cross_redirect)
 }
 
 /// Whether the old state of an outbound view transition (of a document of `outbound_origin` and

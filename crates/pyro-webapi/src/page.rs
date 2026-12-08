@@ -1421,6 +1421,10 @@ pub trait PageHooks {
     fn named_child_window<'s>(&self, _scope: &pyro_js::Scope<'s>, _name: &str) -> Option<Option<pyro_js::Value<'s>>> {
         None
     }
+    /// Whether any document-tree child navigable has target name hashing to `hash`.
+    fn named_child_may_exist(&self, _hash: u64) -> bool {
+        false
+    }
     /// A child window of this top-level page by index (`"0"`) or by
     /// document-tree child navigable target name, as the window running in
     /// `scope`, of another page (a popup's opener), sees it: the child's

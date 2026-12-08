@@ -2105,9 +2105,17 @@ impl FrameHost {
         let masked = policy.is_some_and(|p| crate::nav::masks_ancestor_origin(p, &embedder, &frame.origin));
         let mut list = Vec::with_capacity(parent_list.len() + 1);
         if masked {
-            // Every occurrence of the embedder's origin in the parent's list is masked too.
+            // Every contiguous occurrence of the embedder's origin right after it is masked too.
             list.push("null".to_owned());
-            list.extend(parent_list.into_iter().map(|o| if o == embedder { "null".to_owned() } else { o }));
+            let mut prefix = true;
+            list.extend(parent_list.into_iter().map(|o| {
+                if prefix && o == embedder {
+                    "null".to_owned()
+                } else {
+                    prefix = false;
+                    o
+                }
+            }));
         } else {
             list.push(embedder);
             list.extend(parent_list);
@@ -2938,7 +2946,7 @@ impl FrameHost {
             }
         }
         dom.set_cross_origin_isolated(cross_origin_isolated);
-        if cross_origin_isolated {
+        if cluster_isolated {
             if let Some(realm) = self.with_frame(page, |f| f.main_realm().cloned()).flatten() {
                 if let Ok(scope) = realm.scope() {
                     let _ = pyro_webapi::secure_context::expose_shared_array_buffer(&scope);
@@ -3671,7 +3679,7 @@ impl Browser {
                     .page_dom
                     .as_ref()
                     .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
-                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, None, None, NavigationReason::InitialFrameNavigation, handling).map(|_| ())
+                self.begin_srcdoc(key, frame.id.clone(), "about:srcdoc".into(), html, parent.url, about_base, None, None, NavigationReason::InitialFrameNavigation, handling).map(|_| ())
             }
         } else {
             let has_src = src.is_some();
@@ -4108,6 +4116,7 @@ impl Browser {
         &mut self,
         key: FrameKey,
         frame_id: FrameId,
+        url: String,
         html: String,
         referrer: String,
         about_base_url: Option<String>,
@@ -4124,7 +4133,7 @@ impl Browser {
         };
         let opts = NavigateOpts {
             post: None,
-            url: "about:srcdoc".into(),
+            url,
             reason,
             cdp_request_id: None,
             referrer: Some(referrer),

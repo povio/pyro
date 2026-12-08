@@ -729,12 +729,12 @@ pub(crate) fn top_level_origin_keying_secure(host: &crate::frames::FrameHost, ke
     }
     if key.child.is_none() {
         return document_trustworthy(host, key, url)
-            || ((crate::matches_about_blank(url) || url == "about:srcdoc") && host.creator_secure.get() == Some(true));
+            || ((crate::matches_about_blank(url) || crate::matches_about_srcdoc(url)) && host.creator_secure.get() == Some(true));
     }
     let root = crate::frames::FrameKey::from(key.page);
     let Some(nav) = host.nav(root) else { return false };
     let root_url = nav.url();
-    if crate::matches_about_blank(&root_url) || root_url == "about:srcdoc" {
+    if crate::matches_about_blank(&root_url) || crate::matches_about_srcdoc(&root_url) {
         if let Some(secure) = host.creator_secure.get() {
             return secure;
         }
@@ -751,7 +751,7 @@ pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate
         // A popup's about:blank / about:srcdoc document: its creator's state (`FrameHost::creator_secure`),
         // which already covers the creator's ancestors; it ends the walk, for the popup itself and for
         // the frames inside it. Any URL that matches about:blank counts (`about:blank#foo`).
-        if key.child.is_none() && (crate::matches_about_blank(&url) || url == "about:srcdoc") {
+        if key.child.is_none() && (crate::matches_about_blank(&url) || crate::matches_about_srcdoc(&url)) {
             if let Some(secure) = host.creator_secure.get() {
                 return secure;
             }

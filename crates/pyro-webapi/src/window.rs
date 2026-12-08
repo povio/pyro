@@ -26,7 +26,8 @@ impl pyro_js::NamedProperties for WindowNamedProperties {
             pyro_js::NameUnits::Latin1(n) => pyro_dom::window_name_hash(n.iter().map(|&u| u16::from(u))),
             pyro_js::NameUnits::Utf16(n) => pyro_dom::window_name_hash(n.iter().copied()),
         };
-        page.dom.try_borrow().is_ok_and(|dom| dom.window_name_may_exist(page.document(), hash))
+        let dom_hit = page.dom.try_borrow().is_ok_and(|dom| dom.window_name_may_exist(page.document(), hash));
+        dom_hit || page.hooks().is_some_and(|hooks| hooks.named_child_may_exist(hash))
     }
 
     fn resolve<'s>(&self, s: &Scope<'s>, name: &str) -> JsResult<Option<Value<'s>>> {

@@ -5134,7 +5134,7 @@ impl Browser {
         if let Some(inherited) = inherited.filter(|_| !bypass_csp && resource.header_csp.is_none()) {
             inherited.apply(&page_dom);
         }
-        if resource.url == "about:srcdoc" && !matches!(history, HistoryHandling::Traverse) {
+        if resource.url.split('#').next().is_some_and(|b| b == "about:srcdoc") && !matches!(history, HistoryHandling::Traverse) {
             if let Some(d) = self.doc(page) {
                 d.nav.set_current_local_csp(Some(std::sync::Arc::new(pyro_webapi::csp::InheritedCsp::of(&page_dom))));
                 d.nav.set_current_srcdoc_data(Some(String::from_utf8_lossy(&resource.body).into_owned()));
@@ -6820,11 +6820,13 @@ impl Browser {
             .unwrap_or_default();
         for child in children {
             if let Some(state) = self.doc(child) {
-                state.nav.abort_document();
+                if !state.nav.has_pending_traversal() {
+                    state.nav.abort_document();
+                }
             }
             self.stop_loading(child);
         }
-        if self.doc(page).is_some_and(|d| d.pending_loader().is_some()) {
+        if self.doc(page).is_some_and(|d| d.pending_loader().is_some() && !d.nav.has_pending_traversal()) {
             // The cancelled navigation's activation goes with it.
             if let Some(state) = self.doc(page) {
                 state.nav.directive_gesture.set(None);
@@ -6958,7 +6960,7 @@ impl Browser {
         // Chrome. The frame's initial about:blank document is left alone.
         if self
             .doc(page)
-            .is_some_and(|d| !d.nav.is_first_blank() && (d.pending_loader.is_some() || d.nav.leaving_document()))
+            .is_some_and(|d| !d.nav.is_initial_blank() && (d.pending_loader.is_some() || d.nav.leaving_document()))
         {
             return;
         }
