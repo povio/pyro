@@ -1574,11 +1574,11 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                     } else {
                         point
                     };
-                    whitespace::consume_padding_lf(page, &mut dom, host, point);
+                    whitespace::consume_padding_lf(page, &mut dom, host, point, start == end);
                     let point = whitespace::trim_leading_space_for_typing(page, &mut dom, point);
                     let point = whitespace::collapse_spaces_for_typing(page, &mut dom, host, point, part);
                     let inserted_end = insert_at_point_in(Some(page), &mut dom, point, part, true);
-                    consume_trailing_padding_br(page, &mut dom, host, inserted_end, part);
+                    consume_trailing_padding_br(page, &mut dom, host, inserted_end, part, start == end);
                     whitespace::inserted(page, &mut dom, host, inserted_end, part);
                     caret = crate::edit_commands::inline_value::format_typed(
                         page,
@@ -2617,7 +2617,7 @@ fn merge_across_body(
             }))
     };
     if from_in_body {
-        if first != host {
+        if first != body && first != host {
             return None;
         }
         // `<body>` precedes an outside block (e.g. `<div>`): merge the block into `<body>`.
@@ -4713,25 +4713,28 @@ fn preserved_break_at(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point)
 
 /// In a plaintext editor with preserved newlines, typing text at the end of a
 /// trailing newline removes the now-redundant padding `<br>` after the text.
-fn consume_trailing_padding_br(page: &PageDom, dom: &mut Dom, host: NodeId, end: Point, part: &str) {
-    if part.is_empty()
-        || !plaintext_at(dom, host)
-        || !is_text(dom, end.0)
-        || end.1 != len(dom, end.0)
-        || !crate::edit_commands::newlines_significant_in(page, dom, end.0)
-    {
+fn consume_trailing_padding_br(page: &PageDom, dom: &mut Dom, host: NodeId, end: Point, part: &str, collapsed: bool) {
+    if part.is_empty() || !is_text(dom, end.0) || end.1 != len(dom, end.0) {
         return;
     }
-    let prefix_ends_lf = dom.char_data(end.0).ok().is_some_and(|s| {
-        s.strip_suffix(part).is_some_and(|head| {
-            head.ends_with('\n')
-                || (head.is_empty()
-                    && dom.prev_sibling(end.0).ok().flatten().is_some_and(|p| {
-                        is_text(dom, p) && dom.char_data(p).ok().is_some_and(|t| t.ends_with('\n'))
-                    }))
-        })
-    });
-    if !prefix_ends_lf {
+    let plaintext_lf = plaintext_at(dom, host)
+        && crate::edit_commands::newlines_significant_in(page, dom, end.0)
+        && dom.char_data(end.0).ok().is_some_and(|s| {
+            s.strip_suffix(part).is_some_and(|head| {
+                head.ends_with('\n')
+                    || (head.is_empty()
+                        && dom.prev_sibling(end.0).ok().flatten().is_some_and(|p| {
+                            is_text(dom, p) && dom.char_data(p).ok().is_some_and(|t| t.ends_with('\n'))
+                        }))
+            })
+        });
+    let empty_line_br = collapsed
+        && dom.char_data(end.0).ok() == Some(part)
+        && dom.prev_sibling(end.0).ok().flatten().is_none_or(|p| {
+            local(dom, p) == "br"
+                || (is_text(dom, p) && dom.char_data(p).ok().is_some_and(|t| t.ends_with('\n')))
+        });
+    if !plaintext_lf && !empty_line_br {
         return;
     }
     if let Some(br) = next_in_block(dom, host, end.0) {

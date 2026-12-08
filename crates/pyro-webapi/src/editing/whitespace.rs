@@ -130,7 +130,7 @@ pub(super) fn at_line_end(page: &PageDom, dom: &Dom, host: NodeId, (node, offset
 
 /// In a plaintext editor a terminal preserved LF can serve the same purpose
 /// as a padding BR. Typing consumes it only on an otherwise empty last line.
-pub(super) fn consume_padding_lf(page: &PageDom, dom: &mut Dom, host: NodeId, (node, offset): Point) {
+pub(super) fn consume_padding_lf(page: &PageDom, dom: &mut Dom, host: NodeId, (node, offset): Point, collapsed: bool) {
     let Ok(text) = dom.char_data(node) else { return };
     if !text.ends_with('\n') || offset.checked_add(1) != Some(pyro_dom::dom::utf16_len(text)) {
         return;
@@ -143,7 +143,7 @@ pub(super) fn consume_padding_lf(page: &PageDom, dom: &mut Dom, host: NodeId, (n
             }
             Next::Content => false,
         });
-    if !empty_line || !editing::plaintext_at(dom, node) { return; }
+    if !empty_line || (!collapsed && !editing::plaintext_at(dom, node)) { return; }
     // An inline editing host keeps the final separator as inline content.
     let block = editing::block_of(dom, node, host);
     let display = page.layout().computed_style_value(dom, block, "display");
