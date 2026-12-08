@@ -93,6 +93,29 @@ pub(crate) struct FetchJob {
     pub redirect_count: u8,
 }
 
+fn record_buffer_event(buffer: &Arc<Mutex<PreloadBuffer>>, event: &ResponseEvent) -> bool {
+    let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+    match event {
+        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
+        ResponseEvent::Response(head) => {
+            buffer.head = Some(head.clone());
+            false
+        }
+        ResponseEvent::Data(bytes) => {
+            buffer.body.push(bytes.clone());
+            false
+        }
+        ResponseEvent::Finished { .. } => {
+            buffer.done = Some(Ok(()));
+            true
+        }
+        ResponseEvent::Failed(error) => {
+            buffer.done = Some(Err(error.to_string()));
+            true
+        }
+    }
+}
+
 /// What a navigation preload request has delivered so far; the net thread fills it, and the
 /// worker's thread reads it once the request ended (`preload_ready`).
 #[derive(Default)]
@@ -126,38 +149,59 @@ struct RaceInner {
 /// the network, held events included.
 pub(crate) struct Race {
     inner: Mutex<RaceInner>,
+    tee: Arc<Mutex<PreloadBuffer>>,
+    notify: (u64, u64, RemotePoster),
 }
 
 impl Race {
-    fn new(sink: ResponseSink, router_timing: Arc<Mutex<RouterTiming>>) -> Arc<Race> {
-        Arc::new(Race { inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new(), router_timing }) })
+    fn new(
+        sink: ResponseSink,
+        router_timing: Arc<Mutex<RouterTiming>>,
+        version: u64,
+        key: u64,
+        poster: RemotePoster,
+    ) -> (Arc<Race>, Arc<Mutex<PreloadBuffer>>) {
+        let tee = Arc::new(Mutex::new(PreloadBuffer::default()));
+        let race = Arc::new(Race {
+            inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new(), router_timing }),
+            tee: tee.clone(),
+            notify: (version, key, poster),
+        });
+        (race, tee)
     }
 
     /// The sink of the network request.
     fn network_sink(self: &Arc<Self>) -> ResponseSink {
         let race = self.clone();
         Box::new(move |event| {
-            let mut guard = race.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let inner = &mut *guard;
-            match inner.winner {
-                Some(Side::Worker) => {}
-                Some(Side::Network) => (inner.sink)(event),
-                None => {
-                    if matches!(&event, ResponseEvent::Response(head) if head.status.is_success()) {
-                        inner.winner = Some(Side::Network);
-                        {
-                            let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
-                            rt.final_source = Some("network");
-                            rt.suppress_worker_start = true;
+            let finished = record_buffer_event(&race.tee, &event);
+            {
+                let mut guard = race.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let inner = &mut *guard;
+                match inner.winner {
+                    Some(Side::Worker) => {}
+                    Some(Side::Network) => (inner.sink)(event),
+                    None => {
+                        if matches!(&event, ResponseEvent::Response(head) if head.status.is_success()) {
+                            inner.winner = Some(Side::Network);
+                            {
+                                let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                                rt.final_source = Some("network");
+                                rt.suppress_worker_start = true;
+                            }
+                            for held in std::mem::take(&mut inner.held) {
+                                (inner.sink)(held);
+                            }
+                            (inner.sink)(event);
+                        } else {
+                            inner.held.push(event);
                         }
-                        for held in std::mem::take(&mut inner.held) {
-                            (inner.sink)(held);
-                        }
-                        (inner.sink)(event);
-                    } else {
-                        inner.held.push(event);
                     }
                 }
+            }
+            if finished {
+                let (version, key, poster) = (race.notify.0, race.notify.1, &race.notify.2);
+                poster(Box::new(move || deliver(version, SwUp::RaceDone(key))));
             }
         })
     }
@@ -251,6 +295,10 @@ thread_local! {
     static NEXT_KEY: Cell<u64> = const { Cell::new(1) };
     /// Navigation preload requests under way, by the key of the fetch job they belong to.
     static PRELOADS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
+    /// Race-network request buffers available to `fetch(event.request)` inside the handler.
+    static RACE_BUFFERS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
+    /// Keys of race buffers whose handler called `fetch(event.request)` before completion.
+    static RACE_WAITERS: RefCell<std::collections::HashSet<u64>> = RefCell::default();
     /// Queries sent to the browser thread and not answered yet.
     static QUERIES: Cell<usize> = const { Cell::new(0) };
     static UP: RefCell<Option<(u64, RemotePoster)>> = const { RefCell::new(None) };
@@ -306,6 +354,8 @@ pub(crate) fn tear_down() {
     drop(PENDING.with(|p| std::mem::take(&mut *p.borrow_mut())));
     drop(FETCH_SIGNALS.with(|m| std::mem::take(&mut *m.borrow_mut())));
     drop(PRELOADS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_BUFFERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_WAITERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
 }
 
 fn next_key() -> u64 {
@@ -602,14 +652,16 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("setRouterTiming", router_fn.value())?;
-    let race_fn = s.function("startRace", |s, _, a| {
+    let p_race = poster.clone();
+    let race_fn = s.function("startRace", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         PENDING.with(|pending| {
             let mut pending = pending.borrow_mut();
             let Some(job) = pending.get_mut(&key).filter(|job| job.race.is_none()) else { return };
             let Some(request) = job.request.clone() else { return };
             let Some(sink) = job.sink.take() else { return };
-            let race = Race::new(sink, job.router_timing.clone());
+            let (race, tee) = Race::new(sink, job.router_timing.clone(), version, key, p_race.clone());
+            RACE_BUFFERS.with(|rb| rb.borrow_mut().insert(key, tee));
             job.net.fetch_with_id(job.id, request, race.network_sink());
             job.sink = Some(race.worker_sink());
             job.race = Some(race);
@@ -617,6 +669,51 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("startRace", race_fn.value())?;
+    let take_race_fn = s.function("takeRaceResponse", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let ready = RACE_BUFFERS.with(|rb| {
+            let mut rb = rb.borrow_mut();
+            let Some(buffer) = rb.get(&key) else {
+                return Some(Err("No pending race network request for fetch event".to_owned()));
+            };
+            if buffer.lock().unwrap_or_else(PoisonError::into_inner).done.is_some() {
+                let buf = rb.remove(&key).expect("checked");
+                Some(buffer_to_response(s, &buf, "race network"))
+            } else {
+                RACE_WAITERS.with(|rw| {
+                    rw.borrow_mut().insert(key);
+                });
+                None
+            }
+        });
+        match ready {
+            Some(Ok(response)) => {
+                let out = s.object();
+                out.set_atom("ready", s.boolean(true))?;
+                out.set_atom("ok", s.boolean(true))?;
+                out.set_atom("response", response)?;
+                Ok(out.value())
+            }
+            Some(Err(msg)) => {
+                let out = s.object();
+                out.set_atom("ready", s.boolean(true))?;
+                out.set_atom("ok", s.boolean(false))?;
+                out.set_atom("error", s.string(&msg))?;
+                Ok(out.value())
+            }
+            None => Ok(s.null()),
+        }
+    })?;
+    native.set_atom("takeRaceResponse", take_race_fn.value())?;
+    let drop_race_fn = s.function("dropRaceResponse", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let waiting = RACE_WAITERS.with(|rw| rw.borrow().contains(&key));
+        if !waiting {
+            RACE_BUFFERS.with(|rb| rb.borrow_mut().remove(&key));
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("dropRaceResponse", drop_race_fn.value())?;
     let p = poster.clone();
     let start_preload = s.function("startPreload", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
@@ -628,29 +725,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             let buffer = Arc::new(Mutex::new(PreloadBuffer::default()));
             let (sink_buffer, poster) = (buffer.clone(), p.clone());
             let sink: ResponseSink = Box::new(move |event| {
-                let finished = {
-                    let mut buffer = sink_buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                    match event {
-                        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
-                        ResponseEvent::Response(head) => {
-                            buffer.head = Some(head);
-                            false
-                        }
-                        ResponseEvent::Data(bytes) => {
-                            buffer.body.push(bytes);
-                            false
-                        }
-                        ResponseEvent::Finished { .. } => {
-                            buffer.done = Some(Ok(()));
-                            true
-                        }
-                        ResponseEvent::Failed(error) => {
-                            buffer.done = Some(Err(error.to_string()));
-                            true
-                        }
-                    }
-                };
-                if finished {
+                if record_buffer_event(&sink_buffer, &event) {
                     poster(Box::new(move || deliver(version, SwUp::PreloadDone(key))));
                 }
             });
@@ -769,24 +844,20 @@ fn preload_request(navigation: &Request, header: &str) -> Option<Request> {
     Some(request)
 }
 
-/// The navigation preload request of job `key` ended (the browser thread told the worker): its
-/// `Response` (a network error rejects `preloadResponse`) goes to the glue.
-pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
-    let Some(buffer) = PRELOADS.with(|p| p.borrow_mut().remove(&key)) else { return };
+fn buffer_to_response<'s>(
+    s: &Scope<'s>,
+    buffer: &Arc<Mutex<PreloadBuffer>>,
+    label: &str,
+) -> Result<Value<'s>, String> {
     let (head, body, done) = {
         let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
         (buffer.head.take(), std::mem::take(&mut buffer.body), buffer.done.take())
     };
-    let failure = |message: &str| call(s, "preloadFailed", &[s.number(key as f64), s.string(message)]);
-    // Service Worker "handle fetch": `preloadResponse` settles when the response's headers are in; a body
-    // that breaks afterwards (a chunked encoding cut short) fails the reading of the body, never the
-    // promise. The body kept is what arrived before the error.
     let (Some(head), Some(_)) = (head, done.clone()) else {
-        failure(&match done {
-            Some(Err(error)) => format!("The service worker navigation preload request failed with network error: {error}"),
-            _ => "The service worker navigation preload request failed with network error: no response".to_owned(),
+        return Err(match done {
+            Some(Err(error)) => format!("The service worker {label} request failed with network error: {error}"),
+            _ => format!("The service worker {label} request failed with network error: no response"),
         });
-        return;
     };
     let kind = match head.kind {
         ResponseKind::Basic => "basic",
@@ -808,9 +879,8 @@ pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
     };
     let body = (!matches!(head.kind, ResponseKind::OpaqueRedirect) || !body.is_empty()).then_some(body);
     let internal_head = (head.kind == ResponseKind::OpaqueRedirect).then_some((head.status.as_u16(), internal_headers));
-    // The preload response's own Cross-Origin-Resource-Policy travels with it (checked where it is used).
     let corp = head.headers.get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    match crate::response::stored_with_internal_head(
+    crate::response::stored_with_internal_head(
         s,
         corp.as_deref(),
         kind,
@@ -822,9 +892,34 @@ pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
         head.timing.timing_allow_failed,
         body,
         internal_head.as_ref(),
-    ) {
+    )
+    .map_err(|_| format!("The service worker {label} response could not be made"))
+}
+
+/// The navigation preload request of job `key` ended (the browser thread told the worker): its
+/// `Response` (a network error rejects `preloadResponse`) goes to the glue.
+pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
+    let Some(buffer) = PRELOADS.with(|p| p.borrow_mut().remove(&key)) else { return };
+    match buffer_to_response(s, &buffer, "navigation preload") {
         Ok(response) => call(s, "preloadDone", &[s.number(key as f64), response]),
-        Err(_) => failure("The service worker navigation preload response could not be made"),
+        Err(message) => call(s, "preloadFailed", &[s.number(key as f64), s.string(&message)]),
+    }
+}
+
+/// The race network request of job `key` ended: if the handler called `fetch(event.request)`,
+/// settle its promise with the shared network response (otherwise clean up if not waiting).
+pub(crate) fn race_ready(s: &Scope<'_>, key: u64) {
+    let waiting = RACE_WAITERS.with(|rw| rw.borrow_mut().remove(&key));
+    if !waiting {
+        return;
+    }
+    let Some(buffer) = RACE_BUFFERS.with(|p| p.borrow_mut().remove(&key)) else {
+        call(s, "raceFailed", &[s.number(key as f64), s.string("The service worker race network request failed")]);
+        return;
+    };
+    match buffer_to_response(s, &buffer, "race network") {
+        Ok(response) => call(s, "raceDone", &[s.number(key as f64), response]),
+        Err(message) => call(s, "raceFailed", &[s.number(key as f64), s.string(&message)]),
     }
 }
 
@@ -1445,6 +1540,8 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     }
     // Navigation preloads belong to a fetch job; `tear_down` drops them with the job table.
     drop(PRELOADS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_BUFFERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_WAITERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
     NEXT_KEY.set(1);
     None
 }

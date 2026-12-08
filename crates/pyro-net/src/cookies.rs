@@ -963,6 +963,37 @@ impl CookieJar {
         Some(s)
     }
 
+    /// Snapshots the cookie values matching `url` for each name in `names`.
+    pub fn cookie_values_for(
+        &mut self,
+        url: &Url,
+        names: &[String],
+        site: SiteContext,
+        now: f64,
+        partition: Option<&str>,
+        ancestor: bool,
+    ) -> Vec<(String, Option<String>)> {
+        let list = self.matching_partition(url, Access::Http, site, now, partition, ancestor);
+        names
+            .iter()
+            .map(|name| {
+                let mut combined: Option<String> = None;
+                for c in &list {
+                    if c.name == *name {
+                        match &mut combined {
+                            Some(buf) => {
+                                buf.push_str("; ");
+                                buf.push_str(&c.value);
+                            }
+                            None => combined = Some(c.value.clone()),
+                        }
+                    }
+                }
+                (name.clone(), combined)
+            })
+            .collect()
+    }
+
     /// `document.cookie` getter.
     pub fn document_cookie(&mut self, url: &Url, now: f64) -> String {
         self.document_cookie_in(url, now, None, SiteContext::SameSite)

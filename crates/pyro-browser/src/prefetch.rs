@@ -94,12 +94,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pyro_net::http;
 use pyro_net::nvs::NoVarySearch;
 use pyro_net::{DeferredCookies, ReferrerPolicy};
 use url::Url;
 
 use crate::frames::FrameKey;
-use crate::loader::{PrefetchedHead, Purpose, ResourceCancellation};
+use crate::loader::{PrefetchRedirectHop, PrefetchedHead, Purpose, ResourceCancellation};
 use crate::speculation_tags::tag_header;
 use crate::speculation_rules::{Action, Candidate, Eagerness, Requirement, RuleSetId, SpeculationChange};
 use crate::{Browser, ContextId, FetchRequest, NavigateOpts, PageId, Resource, ResourceKind};
@@ -199,8 +200,29 @@ struct Entry {
     url: Url,
     /// The variance responses to `url` are matched under: the rule's hint until the response says.
     nvs: NoVarySearch,
+    /// Recorded redirect hops with optional `Cookie-Indices` snapshots.
+    hops: Vec<PrefetchRedirectHop>,
+    /// `Cookie-Indices` snapshot of the final response, when `Vary: Cookie` + `Cookie-Indices` was sent.
+    cookie_indices: Option<Vec<(String, Option<String>)>>,
     started: Instant,
     state: State,
+}
+
+/// A ready prefetch whose redirect hop `Cookie-Indices` changed and is re-validating the redirect
+/// chain before deciding whether the cached final response can still be served.
+struct PendingRevalidation {
+    id: u64,
+    context: ContextId,
+    entry_url: Url,
+    via_worker: bool,
+    hops_tail: Vec<PrefetchRedirectHop>,
+    cookie_indices: Option<Vec<(String, Option<String>)>>,
+    prefetched: Prefetched,
+    referrer: Option<String>,
+    referrer_policy: pyro_net::ReferrerPolicy,
+    origin: Option<String>,
+    target: Option<Url>,
+    waiter: Option<Waiter>,
 }
 
 /// The prefetched responses of a browser (see the module header).
@@ -215,6 +237,117 @@ pub(crate) struct PrefetchCache {
     /// Claimed responses by the loader id of the navigation that claimed them, until it commits
     /// ([`Browser::prefetch_committed`]); the oldest go when it never does.
     activations: Vec<(String, Activation)>,
+    /// Prefetches re-validating stale `Cookie-Indices` redirect hops while a navigation waits.
+    revalidations: Vec<PendingRevalidation>,
+}
+
+/// Returns true when the response's `Vary` header includes `cookie` (case-insensitive).
+fn vary_includes_cookie(headers: &http::HeaderMap) -> bool {
+    headers.get_all(http::header::VARY).iter().any(|v| {
+        v.to_str()
+            .ok()
+            .is_some_and(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("cookie")))
+    })
+}
+
+/// Parses a `Cookie-Indices` header (RFC 8941 List of Strings) when `Vary: Cookie` is present.
+/// Returns `None` when absent, `Vary: Cookie` is missing, or the syntax is invalid.
+pub(crate) fn parse_cookie_indices(headers: &http::HeaderMap) -> Option<Vec<String>> {
+    if !vary_includes_cookie(headers) {
+        return None;
+    }
+    let raw_values: Vec<&str> = headers.get_all("cookie-indices").iter().filter_map(|v| v.to_str().ok()).collect();
+    if raw_values.is_empty() {
+        return None;
+    }
+    let joined = raw_values.join(", ");
+    let mut names = Vec::new();
+    let bytes = joined.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let mut s = String::new();
+        let mut closed = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return None;
+                    }
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+                b'"' => {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                b => {
+                    if !(0x20..=0x7e).contains(&b) {
+                        return None;
+                    }
+                    s.push(b as char);
+                    i += 1;
+                }
+            }
+        }
+        if !closed {
+            return None;
+        }
+        if !names.contains(&s) {
+            names.push(s);
+        }
+        // Skip optional SFV parameters (up to next comma) and comma.
+        while i < bytes.len() && bytes[i] != b',' {
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    Some(names)
+}
+
+/// Captures cookie values listed by `Cookie-Indices` for a prefetch hop or final response.
+pub(crate) fn snapshot_cookie_indices(
+    net: &pyro_net::NetClient,
+    url: &Url,
+    headers: &http::HeaderMap,
+    cross_site: bool,
+) -> Option<Vec<(String, Option<String>)>> {
+    let names = parse_cookie_indices(headers)?;
+    if cross_site {
+        Some(names.into_iter().map(|n| (n, None)).collect())
+    } else {
+        Some(net.cookie_indices_values(url, &names))
+    }
+}
+
+fn cookie_indices_match(net: &pyro_net::NetClient, url: &Url, recorded: &[(String, Option<String>)]) -> bool {
+    if recorded.is_empty() {
+        return true;
+    }
+    let names: Vec<String> = recorded.iter().map(|(n, _)| n.clone()).collect();
+    net.cookie_indices_values(url, &names) == recorded
 }
 
 /// What a navigation got from the cache.
@@ -514,6 +647,8 @@ impl Browser {
             url: url.clone(),
             nvs,
             started: Instant::now(),
+            hops: Vec::new(),
+            cookie_indices: None,
             state: State::Pending { waiter: None, cancel: None },
         });
         let request = FetchRequest {
@@ -686,7 +821,10 @@ impl Browser {
             .filter(|r| Url::parse(&r.url).is_ok_and(|u| without_fragment(u) == entry.url))
             .and_then(|r| r.no_vary_search.clone())
             .unwrap_or_default();
-        let head = entry.head.take();
+        let head_state = entry.head.take_state();
+        let head = head_state.head;
+        let hops = head_state.hops;
+        let final_cookies = head_state.final_cookies;
         // A response whose head the loader did not keep cannot be reported as the navigation's.
         let resource = result.ok().filter(usable).filter(|r| {
             let final_url = Url::parse(&r.url).ok();
@@ -701,8 +839,20 @@ impl Browser {
             .map(|(resource, head)| Prefetched { resource, head, activation: Activation { context: entry.context, cookies: Vec::new(), beacon } });
         match (waiter, resource) {
             (Some((target, waiter)), resource) => {
+                let cookies_ok = self.context_net(entry.context).is_none_or(|net| {
+                    let final_ok = final_cookies.as_ref().is_none_or(|rec| {
+                        let url = resource
+                            .as_ref()
+                            .and_then(|r| Url::parse(&r.resource.url).ok())
+                            .unwrap_or_else(|| entry.url.clone());
+                        cookie_indices_match(&net, &url, rec)
+                    });
+                    let hops_ok = hops.iter().all(|h| h.cookies.as_ref().is_none_or(|rec| cookie_indices_match(&net, &h.from, rec)));
+                    final_ok && hops_ok
+                });
                 // The navigation joined under the hint: the response may not allow its URL.
-                let resource = resource.filter(|_| nvs.equivalent(&entry.url, &without_fragment(target.clone())));
+                let resource = resource
+                    .filter(|_| cookies_ok && nvs.equivalent(&entry.url, &without_fragment(target.clone())));
                 // The cross-site response's cookies go to the jar when the navigation commits.
                 let resource = resource.map(|mut r| {
                     serve_at(&mut r, &entry.url, target.as_str(), entry.via_worker);
@@ -713,6 +863,8 @@ impl Browser {
             }
             (None, Some(resource)) if self.prefetches.ready_bytes(&entry) + resource.resource.body.len() <= MAX_DOCUMENT_BYTES => {
                 entry.nvs = nvs;
+                entry.hops = hops;
+                entry.cookie_indices = final_cookies;
                 entry.state = State::Ready(resource);
                 self.prefetches.entries.insert(at.min(self.prefetches.entries.len()), entry);
             }
@@ -796,11 +948,52 @@ impl Browser {
         if let State::Pending { .. } = entry.state {
             return Some(Claim::Pending(entry.id, started));
         }
+        // Check `Cookie-Indices` on the final response and any redirect hops.
+        let net = self.context_net(entry.context);
+        let mismatched_hop = if let Some(net) = &net {
+            let final_url = match &entry.state {
+                State::Ready(prefetched) => Url::parse(&prefetched.resource.url).ok().unwrap_or_else(|| entry.url.clone()),
+                State::Pending { .. } => entry.url.clone(),
+            };
+            if entry
+                .cookie_indices
+                .as_ref()
+                .is_some_and(|rec| !cookie_indices_match(net, &final_url, rec))
+            {
+                self.prefetches.entries.remove(at);
+                return None;
+            }
+            entry.hops.iter().position(|h| {
+                h.cookies
+                    .as_ref()
+                    .is_some_and(|rec| !cookie_indices_match(net, &h.from, rec))
+            })
+        } else {
+            None
+        };
         let entry = self.prefetches.entries.remove(at);
         let State::Ready(mut prefetched) = entry.state else { return None };
         // The cookies of a cross-site response wait for the commit of the navigation that uses it
         // (an interrupted or blocked navigation must not store a site's cookies).
         prefetched.activation.cookies = entry.cookies.take();
+        if let Some(idx) = mismatched_hop {
+            let id = entry.id;
+            self.prefetches.revalidations.push(PendingRevalidation {
+                id,
+                context: entry.context,
+                entry_url: entry.url,
+                via_worker: entry.via_worker,
+                hops_tail: entry.hops[idx..].to_vec(),
+                cookie_indices: entry.cookie_indices,
+                prefetched,
+                referrer: opts.referrer.clone(),
+                referrer_policy: opts.referrer_policy.unwrap_or_default(),
+                origin: opts.initiator_origin.clone(),
+                target: None,
+                waiter: None,
+            });
+            return Some(Claim::Pending(id, started));
+        }
         rebase_timing(&mut prefetched.resource, started);
         serve_at(&mut prefetched, &entry.url, &opts.url, entry.via_worker);
         Some(Claim::Ready(prefetched))
@@ -809,6 +1002,12 @@ impl Browser {
     /// Gives the navigation to `target` that claimed the pending prefetch `id` its waiter (it
     /// runs when the prefetch finishes, with the response if it may serve `target`).
     pub(crate) fn prefetch_wait(&mut self, id: u64, target: Url, waiter: Waiter) {
+        if let Some(pos) = self.prefetches.revalidations.iter().position(|r| r.id == id) {
+            self.prefetches.revalidations[pos].target = Some(target);
+            self.prefetches.revalidations[pos].waiter = Some(waiter);
+            self.revalidate_next_hop(id, 0);
+            return;
+        }
         if let Some(at) = self.prefetches.find(id) {
             if let State::Pending { waiter: slot, .. } = &mut self.prefetches.entries[at].state {
                 *slot = Some((target, waiter));
@@ -817,6 +1016,108 @@ impl Browser {
         }
         // It finished or went away in between (not within one task): nothing to wait for.
         self.scheduler().post(pyro_runtime::TaskSource::Networking, move |b| waiter(b, None));
+    }
+
+    fn complete_revalidation(&mut self, id: u64, outcome: Option<Prefetched>) {
+        let Some(pos) = self.prefetches.revalidations.iter().position(|r| r.id == id) else { return };
+        let reval = self.prefetches.revalidations.remove(pos);
+        if let Some(waiter) = reval.waiter {
+            waiter(self, outcome);
+        }
+    }
+
+    fn revalidate_next_hop(&mut self, id: u64, idx: usize) {
+        let Some(pos) = self.prefetches.revalidations.iter().position(|r| r.id == id) else { return };
+        let (context, req_opt, from_url, empty_hops) = {
+            let reval = &self.prefetches.revalidations[pos];
+            if reval.hops_tail.is_empty() {
+                (reval.context, None, None, true)
+            } else if let Some(hop) = reval.hops_tail.get(idx) {
+                let mut req = pyro_net::Request::get(hop.from.clone(), pyro_net::Destination::Document);
+                req.mode = pyro_net::RequestMode::Navigate;
+                req.credentials = pyro_net::Credentials::Include;
+                req.redirect = pyro_net::RedirectMode::Manual;
+                req.origin = reval.origin.clone();
+                req.top_level_site = pyro_net::cookies::partition_key(&hop.from);
+                req.referrer = reval.referrer.as_deref().and_then(|s| Url::parse(s).ok());
+                req.referrer_policy = reval.referrer_policy;
+                (reval.context, Some(req), Some(hop.from.clone()), false)
+            } else {
+                (reval.context, None, None, false)
+            }
+        };
+        if empty_hops {
+            self.complete_revalidation(id, None);
+            return;
+        }
+        let Some(net) = self.context_net(context).cloned() else {
+            self.complete_revalidation(id, None);
+            return;
+        };
+        let Some((req, from_url)) = req_opt.zip(from_url) else {
+            // Reached end of redirect tail: check the final response's `Cookie-Indices`.
+            let mut reval = self.prefetches.revalidations.remove(pos);
+            let final_ok = reval.cookie_indices.as_ref().is_none_or(|rec| {
+                let url = Url::parse(&reval.prefetched.resource.url).unwrap_or_else(|_| reval.entry_url.clone());
+                cookie_indices_match(&net, &url, rec)
+            });
+            let outcome = final_ok.then(|| {
+                if let Some(target) = &reval.target {
+                    serve_at(&mut reval.prefetched, &reval.entry_url, target.as_str(), reval.via_worker);
+                }
+                reval.prefetched
+            });
+            if let Some(waiter) = reval.waiter {
+                waiter(self, outcome);
+            }
+            return;
+        };
+        let handle = self.loop_handle();
+        let head_slot: std::sync::Arc<std::sync::Mutex<Option<pyro_net::ResponseHead>>> = Default::default();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        net.fetch(
+            req,
+            Box::new(move |ev| match ev {
+                pyro_net::ResponseEvent::Response(h) => {
+                    *head_slot.lock().unwrap() = Some(h);
+                }
+                pyro_net::ResponseEvent::Finished { .. } => {
+                    if done.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let redirected_to = head_slot.lock().unwrap().take().and_then(|h| {
+                        let status = h.status.as_u16();
+                        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                            return None;
+                        }
+                        let loc = h.headers.get(http::header::LOCATION)?.to_str().ok()?;
+                        from_url.join(loc).ok()
+                    });
+                    let _ = handle.post(move |b: &mut Browser| {
+                        b.finish_hop_revalidation(id, idx, redirected_to);
+                    });
+                }
+                pyro_net::ResponseEvent::Failed(_) => {
+                    if done.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = handle.post(move |b: &mut Browser| {
+                        b.complete_revalidation(id, None);
+                    });
+                }
+                _ => {}
+            }),
+        );
+    }
+
+    fn finish_hop_revalidation(&mut self, id: u64, idx: usize, redirected_to: Option<Url>) {
+        let Some(pos) = self.prefetches.revalidations.iter().position(|r| r.id == id) else { return };
+        let expected_to = self.prefetches.revalidations[pos].hops_tail.get(idx).map(|h| &h.to);
+        if expected_to.is_some() && redirected_to.as_ref() == expected_to {
+            self.revalidate_next_hop(id, idx + 1);
+        } else {
+            self.complete_revalidation(id, None);
+        }
     }
 }
 
@@ -888,6 +1189,8 @@ mod tests {
                 set: RuleSetId(0),
                 url: Url::parse("https://a.test/x").unwrap(),
                 nvs: NoVarySearch::default(),
+                hops: Vec::new(),
+                cookie_indices: None,
                 started: now,
                 state: State::Pending { waiter: None, cancel: None },
             });
@@ -896,5 +1199,15 @@ mod tests {
         // The oldest were evicted.
         assert_eq!(cache.entries[0].id, 3);
         assert!(cache.entries.iter().all(|e| now.saturating_duration_since(e.started) < TTL));
+    }
+
+    #[test]
+    fn cookie_indices_parses_sfv_list_with_vary_cookie() {
+        let mut h = http::HeaderMap::new();
+        assert_eq!(parse_cookie_indices(&h), None);
+        h.insert("cookie-indices", "\"vary1\", \"vary2\"".parse().unwrap());
+        assert_eq!(parse_cookie_indices(&h), None);
+        h.insert("vary", "Accept-Encoding, Cookie".parse().unwrap());
+        assert_eq!(parse_cookie_indices(&h), Some(vec!["vary1".into(), "vary2".into()]));
     }
 }

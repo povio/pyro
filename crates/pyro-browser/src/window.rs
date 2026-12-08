@@ -617,12 +617,21 @@ impl JsClass for Window {
         // `opener` is writable: assigning (e.g. null to disown) shadows it.
         def.global_accessor(
             "opener",
-            |s, w| match (w.frames.upgrade(), w.frame) {
-                (Some(host), Some(key)) => {
-                    pyro_webapi::note_window_access(&w.target.page, "opener");
-                    host.opener_window(s, key)
+            |s, w| {
+                if w.target.page.is_detached() || w.target.page.is_disposed() {
+                    return Ok(s.null());
                 }
-                _ => Ok(s.null()),
+                match (w.frames.upgrade(), w.frame) {
+                    (Some(host), Some(key))
+                        if host.frame(key).is_some()
+                            && !host.container_removed(key)
+                            && host.page_dom(key).is_some_and(|d| Rc::ptr_eq(&d, &w.target.page)) =>
+                    {
+                        pyro_webapi::note_window_access(&w.target.page, "opener");
+                        host.opener_window(s, key)
+                    }
+                    _ => Ok(s.null()),
+                }
             },
             |s, w, v| {
                 if v.is_null() {
@@ -1082,8 +1091,56 @@ fn schedule_animation_frame(s: &Scope<'_>, w: &WindowData, frame: &mut Animation
     schedule_animation_frame_inner(s, w, frame, false);
 }
 
+fn root_animation_realm(w: &WindowData) -> Option<Realm> {
+    let key = w.frame_key()?;
+    key.child?;
+    let host = w.frame_host()?;
+    let root = crate::FrameKey { page: key.page, child: None };
+    let realm = host.frame(root)?.realms.into_iter().find(|r| r.world.is_none())?.realm;
+    (!realm.is_deferred() && !realm.is_disposed()).then_some(realm)
+}
+
+fn any_child_has_animation_callbacks(w: &WindowData) -> bool {
+    let (Some(host), Some(self_key)) = (w.frame_host(), w.frame_key()) else { return false };
+    let mut stack = vec![self_key];
+    while let Some(key) = stack.pop() {
+        if key != self_key {
+            if let Some(realm) = host.frame(key).and_then(|f| f.realms.into_iter().find(|r| r.world.is_none()).map(|r| r.realm)) {
+                if !realm.is_deferred() && !realm.is_disposed() {
+                    if let Ok(scope) = realm.scope() {
+                        if let Some(cw) = scope.global_data::<Window>() {
+                            if pyro_webapi::lifecycle::reveal_pending(&cw.target.page) {
+                                return true;
+                            }
+                            if let Ok(f) = cw.animation.try_borrow() {
+                                if !f.callbacks.is_empty() || !f.native_callbacks.is_empty() {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stack.extend(host.child_keys(key));
+    }
+    false
+}
+
 fn schedule_animation_frame_inner(s: &Scope<'_>, w: &WindowData, frame: &mut AnimationFrame, geometry_only: bool) {
     frame.rendering_only = false;
+    if let Some(root_realm) = root_animation_realm(w) {
+        if let Ok(root_scope) = root_realm.scope() {
+            if let Some(rw) = root_scope.global_data::<Window>() {
+                if !rw.target.page.is_prerendering() && !rw.target.page.is_disposed() {
+                    if let Ok(mut root_frame) = rw.animation.try_borrow_mut() {
+                        schedule_animation_frame_inner(&root_scope, rw, &mut root_frame, geometry_only);
+                        return;
+                    }
+                }
+            }
+        }
+    }
     if frame.timer.is_none() {
         // Timers must not keep a disposed realm alive: hold it weakly.
         let realm_weak = s.realm().downgrade();
@@ -1177,6 +1234,10 @@ pub(crate) fn request_rendering_frame(realm: &Realm) {
     }
     let Ok(scope) = realm.scope() else { return };
     let Some(w) = scope.global_data::<Window>() else { return };
+    if let Some(root_realm) = root_animation_realm(w) {
+        request_rendering_frame(&root_realm);
+        return;
+    }
     let mut frame = w.animation.borrow_mut();
     if frame.timer.is_some() {
         return;
@@ -1230,6 +1291,7 @@ fn defer_frame_until_unblocked(scope: &Scope<'_>, w: &WindowData) {
         // no callback asks for one: it would stall otherwise.)
         if frame.timer.is_none()
             && (!(frame.callbacks.is_empty() && frame.native_callbacks.is_empty())
+                || any_child_has_animation_callbacks(w)
                 || pyro_webapi::smooth_scroll::running(&w.target.page)
                 || w.target.page.timeline().wants_rendering())
         {
@@ -1306,18 +1368,49 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     }
     // Sync child frame viewports before Step 8 (resize steps) so iframe dimension changes are
     // reflected in resize and Step 10 media query evaluations during this rendering update.
+    // HTML "update the rendering" Step 1: documents are ordered parent-before-child and
+    // containers in DOM tree order (`ordered_document_tree_child_keys` sorts via `compare_document_position`).
     let mut frame_tree_extra = Vec::new();
+    let mut tree_realms: Vec<(crate::FrameKey, Rc<pyro_webapi::PageDom>, Option<Realm>)> = Vec::new();
     if let (Some(host), Some(self_key)) = (w.frame_host(), w.frame_key()) {
-        let mut stack = vec![crate::FrameKey { page: self_key.page, child: None }];
-        while let Some(key) = stack.pop() {
-            if key != self_key {
-                frame_tree_extra.extend(host.page_dom(key));
+        if self_key.child.is_none() {
+            let mut stack = vec![self_key];
+            while let Some(key) = stack.pop() {
+                if key != self_key {
+                    if let Some(dom) = host.page_dom(key) {
+                        frame_tree_extra.push(dom.clone());
+                        let realm = host
+                            .frame(key)
+                            .and_then(|f| f.realms.into_iter().find(|r| r.world.is_none()).map(|r| r.realm))
+                            .filter(|r| !r.is_deferred() && !r.is_disposed());
+                        tree_realms.push((key, dom, realm));
+                    }
+                }
+                let mut children = host.ordered_document_tree_child_keys(key);
+                for all_child in host.child_keys(key) {
+                    if !children.contains(&all_child) {
+                        children.push(all_child);
+                    }
+                }
+                children.reverse();
+                stack.extend(children);
             }
-            stack.extend(host.child_keys(key));
+        }
+    }
+    for (child_key, frame, realm) in &tree_realms {
+        if frame.render_blocked() {
+            continue;
+        }
+        if let Some(cs) = realm.as_ref().and_then(|r| r.scope().ok()) {
+            pyro_webapi::lifecycle::reveal(frame, &cs);
+            if !browser.stylesheets_block_scripts(*child_key) {
+                pyro_webapi::lifecycle::flush_autofocus_candidates(frame);
+            }
         }
     }
     w.target.page.sync_frame_viewport();
     for frame in &frame_tree_extra {
+        frame.set_timeline_time(now_ms);
         frame.sync_frame_viewport();
     }
     // The resize steps: child frames resized since the last update (an autofocus listener may
@@ -1357,10 +1450,19 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // the document before its first animation frame callback runs. One flag and stamp check
     // for a document that neither animates nor transitions, or did not change.
     w.target.page.update_animations_pre_raf();
+    for frame in &frame_tree_extra {
+        frame.update_animations_pre_raf();
+    }
     // HTML "update the rendering" Step 11: update WAAPI animations that finished and drain their
     // promise reactions before Step 14 animation frame callbacks are snapshotted.
     pyro_webapi::animations::flush_due_finished(scope, &w.target.page);
     pyro_webapi::animations::tick_worklet_animations(scope, &w.target.page);
+    for (_, frame, realm) in &tree_realms {
+        if let Some(cs) = realm.as_ref().and_then(|r| r.scope().ok()) {
+            pyro_webapi::animations::flush_due_finished(&cs, frame);
+            pyro_webapi::animations::tick_worklet_animations(&cs, frame);
+        }
+    }
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);
@@ -1369,59 +1471,91 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML video frame callbacks run before the animation frame callbacks, and an animation frame
     // callback they request runs in this same frame (with the same time).
     pyro_webapi::media::run_video_frame_callbacks(&w.target.page, now_ms);
-    let (handles, native): (Vec<u32>, _) = {
+    for frame in &frame_tree_extra {
+        pyro_webapi::media::run_video_frame_callbacks(frame, now_ms);
+    }
+    // Snapshot every document's queued animation frame callbacks before invoking any callback,
+    // so a parent callback requesting a frame on a child schedules for the *next* rendering update.
+    let (root_handles, root_native): (Vec<u32>, _) = {
         let mut frame = w.animation.borrow_mut();
         (frame.callbacks.iter().map(|(h, _, _)| *h).collect(), std::mem::take(&mut frame.native_callbacks))
     };
-    let now = scope.number(now_ms);
-    let mut suppressed = false;
-    let outer_attribution = pyro_runtime::ambient();
-    for handle in handles {
-        // A callback that began a view transition's rendering suppression (the update callback runs
-        // after its old state was captured, at the start of this frame's callbacks): the callbacks
-        // after it stay queued for the first frame after the suppression.
-        if w.target.page.view_transition_suppressed() {
-            suppressed = true;
-            break;
-        }
-        // A callback may cancel a later one of the same frame.
-        let (cb, attribution, initiator_url) = {
-            let mut frame = w.animation.borrow_mut();
-            let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) else { continue };
-            let (_, cb, depth) = frame.callbacks.remove(i);
-            frame.running = Some(depth);
-            let at = frame.attribution.iter().position(|(h, _)| *h == handle);
-            let attribution = match at {
-                Some(at) => frame.attribution.swap_remove(at).1,
-                None => 0,
-            };
-            let init_at = frame.initiator_urls.iter().position(|(h, _)| *h == handle);
-            let initiator_url = init_at.map(|pos| frame.initiator_urls.swap_remove(pos).1);
-            (cb, attribution, initiator_url)
-        };
-        let Some(f) = cb.get(scope).as_object() else { continue };
-        // The callback (and the microtasks its return runs) descends from what requested it.
-        pyro_runtime::set_ambient(attribution);
-        let called = pyro_webapi::resource_timing::with_initiator_url(initiator_url, || {
-            let span = pyro_webapi::perf::script::ScriptSpan::begin(
-                &w.target.page,
-                scope,
-                pyro_webapi::perf::script::ScriptKind::UserCallback,
-                pyro_webapi::perf::script::Invoker::Fixed("FrameRequestCallback"),
-                Some(f),
-            );
-            let called = f.call(None, &[now]);
-            drop(span);
-            called
-        });
-        if let Err(e) = called {
-            report_in_callback_realm(scope, Some(f), &e);
+    let mut child_queues: Vec<(Realm, Vec<u32>, Vec<Rc<Cell<bool>>>)> = Vec::new();
+    for (_, _, realm) in &tree_realms {
+        if let Some(realm) = realm {
+            if let Ok(cs) = realm.scope() {
+                if let Some(cw) = cs.global_data::<Window>() {
+                    clear_frame_timers(cw);
+                    let mut cf = cw.animation.borrow_mut();
+                    let hs: Vec<u32> = cf.callbacks.iter().map(|(h, _, _)| *h).collect();
+                    let nat = std::mem::take(&mut cf.native_callbacks);
+                    if !hs.is_empty() || !nat.is_empty() {
+                        child_queues.push((realm.clone(), hs, nat));
+                    }
+                }
+            }
         }
     }
-    pyro_runtime::set_ambient(outer_attribution);
-    w.animation.borrow_mut().running = None;
-    for ready in native {
-        ready.set(true);
+    let run_window_callbacks = |win_scope: &Scope<'_>, win_data: &WindowData, handles: Vec<u32>, native: Vec<Rc<Cell<bool>>>| -> bool {
+        let now = win_scope.number(now_ms);
+        let mut suppressed = false;
+        let outer_attribution = pyro_runtime::ambient();
+        for handle in handles {
+            // A callback that began a view transition's rendering suppression (the update callback runs
+            // after its old state was captured, at the start of this frame's callbacks): the callbacks
+            // after it stay queued for the first frame after the suppression.
+            if win_data.target.page.view_transition_suppressed() {
+                suppressed = true;
+                break;
+            }
+            // A callback may cancel a later one of the same frame.
+            let (cb, attribution, initiator_url) = {
+                let mut frame = win_data.animation.borrow_mut();
+                let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) else { continue };
+                let (_, cb, depth) = frame.callbacks.remove(i);
+                frame.running = Some(depth);
+                let at = frame.attribution.iter().position(|(h, _)| *h == handle);
+                let attribution = match at {
+                    Some(at) => frame.attribution.swap_remove(at).1,
+                    None => 0,
+                };
+                let init_at = frame.initiator_urls.iter().position(|(h, _)| *h == handle);
+                let initiator_url = init_at.map(|pos| frame.initiator_urls.swap_remove(pos).1);
+                (cb, attribution, initiator_url)
+            };
+            let Some(f) = cb.get(win_scope).as_object() else { continue };
+            // The callback (and the microtasks its return runs) descends from what requested it.
+            pyro_runtime::set_ambient(attribution);
+            let called = pyro_webapi::resource_timing::with_initiator_url(initiator_url, || {
+                let span = pyro_webapi::perf::script::ScriptSpan::begin(
+                    &win_data.target.page,
+                    win_scope,
+                    pyro_webapi::perf::script::ScriptKind::UserCallback,
+                    pyro_webapi::perf::script::Invoker::Fixed("FrameRequestCallback"),
+                    Some(f),
+                );
+                let called = f.call(None, &[now]);
+                drop(span);
+                called
+            });
+            if let Err(e) = called {
+                report_in_callback_realm(win_scope, Some(f), &e);
+            }
+        }
+        pyro_runtime::set_ambient(outer_attribution);
+        win_data.animation.borrow_mut().running = None;
+        for ready in native {
+            ready.set(true);
+        }
+        suppressed
+    };
+    let suppressed = run_window_callbacks(scope, w, root_handles, root_native);
+    for (realm, hs, nat) in child_queues {
+        if let Ok(cs) = realm.scope() {
+            if let Some(cw) = cs.global_data::<Window>() {
+                let _ = run_window_callbacks(&cs, cw, hs, nat);
+            }
+        }
     }
     if suppressed {
         defer_frame_until_unblocked(scope, w);
@@ -1437,6 +1571,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // The frame's style update: what its callbacks changed starts transitions
     // and animations now (the next frame's callbacks see them running).
     w.target.page.update_animations();
+    for frame in &frame_tree_extra {
+        frame.update_animations();
+    }
     if pyro_webapi::perf::FRAME_STAGE_TIMES {
         if let Ok(dom) = w.target.page.dom.try_borrow() {
             if let Some(layout) = w.target.page.try_layout() {

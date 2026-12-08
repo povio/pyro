@@ -3330,8 +3330,8 @@ impl<'s> Scope<'s> {
             return;
         }
         let mut details = error.details(self);
-        if details.url.is_none() {
-            if let Some(u) = url {
+        if let Some(u) = url {
+            if details.url.is_none() || (u.contains('#') && details.url.as_deref() == u.split('#').next()) {
                 details.url = Some(u.to_owned());
             }
         }

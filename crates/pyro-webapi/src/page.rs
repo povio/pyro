@@ -95,6 +95,12 @@ pub struct PageDom {
     pub(crate) cookie_creation_url: std::cell::OnceCell<String>,
     pub dom: DomRef,
     id: u64,
+    /// Stable ID used for `[SameObject]` Window attribute keys (`navigator`, `screen`, ...),
+    /// preserved across initial `about:blank` Window reuse (`adopt_window`).
+    same_object_id: Cell<u64>,
+    /// Set by `adopt_window` so `[SameObject]` wrappers created on the initial `about:blank`
+    /// document forward to the adopting document instead of reading the disposed placeholder.
+    adopted_into: RefCell<std::rc::Weak<PageDom>>,
     disposed: Cell<bool>,
     /// True once this document was replaced in its navigable by another document
     /// (HTML "active document": such a document is no longer active even while lingering).
@@ -1555,6 +1561,8 @@ impl PageDom {
             meta_resize_from: Cell::new(None),
             dom,
             id: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
+            same_object_id: Cell::new(0),
+            adopted_into: RefCell::new(std::rc::Weak::new()),
             disposed: Cell::new(false),
             navigated_away: Cell::new(false),
             use_hosts: RefCell::new(Vec::new()),
@@ -2148,7 +2156,7 @@ impl PageDom {
     pub fn is_image_document_url(&self, url: &str) -> bool {
         self.image_document_url.borrow().as_deref() == Some(url)
     }
-    pub(crate) fn is_window_closed(&self) -> bool {
+    pub fn is_window_closed(&self) -> bool {
         self.window_closed.get()
     }
 
@@ -2534,6 +2542,27 @@ impl PageDom {
     }
     pub fn origin_keyed(&self) -> bool {
         self.origin_keyed.get()
+    }
+    pub fn same_object_id(&self) -> u64 {
+        let id = self.same_object_id.get();
+        if id == 0 { self.id } else { id }
+    }
+    pub fn set_same_object_id(&self, id: u64) {
+        self.same_object_id.set(id);
+    }
+    pub fn set_adopted_into(&self, target: &Rc<PageDom>) {
+        *self.adopted_into.borrow_mut() = Rc::downgrade(target);
+    }
+    pub fn active_page(self: &Rc<Self>) -> Rc<Self> {
+        let mut cur = self.clone();
+        loop {
+            let next = cur.adopted_into.borrow().upgrade();
+            match next {
+                Some(next) if !Rc::ptr_eq(&cur, &next) => cur = next,
+                _ => break,
+            }
+        }
+        cur
     }
     /// Browser-owned sandbox policy: the sandboxed forms browsing context flag.
     pub fn set_storage_access_sandboxed(&self, sandboxed: bool) {

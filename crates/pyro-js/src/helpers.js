@@ -1077,7 +1077,13 @@
           if (k === 'top' || k === 'parent') return reflectGet(standIn, k, standIn);
           if (SELF[k]) return proxy;
           if (w === null) return k in expandos ? expandos[k] : fromStandIn(k);
-          if (k === 'opener') return fromStandIn(k);
+          if (k === 'opener') {
+            if (w !== null && reflectHas(w, k)) {
+              const desc = reflectGOPD(w, k);
+              if (desc && 'value' in desc) return desc.value;
+            }
+            return fromStandIn(k);
+          }
           if (isIndex(k)) {
             const c = child(k);
             if (c !== undefined) {
@@ -1104,6 +1110,18 @@
           }
           if (isIndex(k)) return false;
           // `opener` keeps the stand-in's state too; `location` only while there is no live Window.
+          if (w === null && k === 'opener' && v !== null) {
+            reflectSet(standIn, k, v, standIn);
+            return reflectSet(expandos, k, v, expandos);
+          }
+          if (w !== null && k === 'opener') {
+            if (v === null) {
+              try {
+                reflectSet(standIn, k, v, standIn);
+              } catch (_) {}
+            }
+            return reflectSet(w, k, v, w);
+          }
           if (k === 'opener' || (k === 'location' && w === null)) return reflectSet(standIn, k, v, standIn);
           if (w === null) return reflectSet(expandos, k, v, expandos);
           return reflectSet(w, k, v, w);

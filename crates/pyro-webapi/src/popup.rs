@@ -201,6 +201,14 @@ impl PopupState {
         if self.severed.get() {
             return None;
         }
+        self.page.borrow().upgrade().filter(|p| !p.is_disposed() && !p.is_detached())
+    }
+
+    /// The popup's document while its realm may still be lingering after close.
+    pub(crate) fn lingering_page(&self) -> Option<Rc<PageDom>> {
+        if self.severed.get() {
+            return None;
+        }
         self.page.borrow().upgrade().filter(|p| !p.is_disposed())
     }
 }
@@ -550,7 +558,7 @@ impl PopupData {
     fn forward_any_origin<'s>(&self, s: &Scope<'s>, name: &str) -> JsResult<Option<Value<'s>>> {
         let Some(page) = self.popup.page() else { return Ok(None) };
         let Some(realm) = page.main_world_realm() else { return Ok(None) };
-        let scope = realm.scope()?;
+        let Ok(scope) = realm.scope() else { return Ok(None) };
         let value = scope.global().get(name)?;
         Ok(Some(s.rehome(value)))
     }
@@ -558,7 +566,7 @@ impl PopupData {
     /// A Window member of the popup's real global, brought into `s`'s realm.
     fn forward<'s>(&self, s: &Scope<'s>, name: &str) -> JsResult<Option<Value<'s>>> {
         let Some((_, realm)) = self.reachable_page()? else { return Ok(None) };
-        let scope = realm.scope()?;
+        let Ok(scope) = realm.scope() else { return Ok(None) };
         let value = scope.global().get(name)?;
         Ok(Some(s.rehome(value)))
     }
@@ -699,11 +707,20 @@ pub(crate) fn wrap_popup<'s>(s: &Scope<'s>, page: &Rc<PageDom>, popup: &Rc<Popup
     }
     let data = PopupData::new(page, popup.clone());
     let target = s.function("", move |s, _, _| match data.reachable_page() {
-        Ok(Some((_, realm))) => {
-            let scope = realm.scope()?;
-            Ok(s.rehome(scope.global().value()))
+        Ok(Some((_, realm))) if !realm.is_disposed() => match realm.scope() {
+            Ok(scope) => Ok(s.rehome(scope.global().value())),
+            Err(_) => Ok(s.null()),
+        },
+        Ok(_) => {
+            if let Some(p) = data.popup.lingering_page().filter(|p| p.origin_key() == data.page.origin_key()) {
+                if let Some(realm) = p.main_world_realm() {
+                    if let Ok(scope) = realm.scope() {
+                        return Ok(s.rehome(scope.global().value()));
+                    }
+                }
+            }
+            Ok(s.null())
         }
-        Ok(None) => Ok(s.null()),
         // Cross origin: the popup's origin, which what is handed out is kept by.
         Err(_) => {
             // By origin key: two different opaque origins keep different objects.
@@ -823,13 +840,20 @@ impl JsClass for PopupWindow {
             |_s, d, v| {
                 // Checked before any state changes (the proxy refuses a
                 // cross-origin write before it gets here).
+                if d.popup.is_discarded() || d.popup.is_closed() {
+                    if v.is_null() {
+                        d.popup.opener_cleared.set(true);
+                    }
+                    return Ok(());
+                }
                 let reachable = d.reachable_page()?;
                 if v.is_null() {
                     d.popup.opener_cleared.set(true);
                 }
                 if let Some((_, realm)) = reachable {
-                    let scope = realm.scope()?;
-                    scope.global().set("opener", scope.rehome(v))?;
+                    if let Ok(scope) = realm.scope() {
+                        let _ = scope.global().set("opener", scope.rehome(v));
+                    }
                 }
                 Ok(())
             },

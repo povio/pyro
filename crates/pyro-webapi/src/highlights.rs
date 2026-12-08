@@ -535,6 +535,8 @@ pub(crate) struct PendingFragment {
     fragment: String,
     /// The text directives (what follows `:~:`), when the navigation may invoke them.
     directives: Option<String>,
+    /// Persisted scroll position to restore on reload/traversal when `scrollRestoration === "auto"`.
+    restore_scroll: Option<(i32, i32)>,
     /// DOMContentLoaded has fired: the document's content is there to search (Chrome waits for
     /// it too; the spec's "search timing" lets the UA).
     armed: bool,
@@ -552,7 +554,24 @@ pub fn begin_fragment_scroll(page: &Rc<PageDom>, fragment: Option<&str>, directi
     let fragment = fragment.unwrap_or("");
     let nothing = fragment.is_empty() && directives.is_none();
     *page.pending_fragment.borrow_mut() =
-        (!force_load_at_top && !nothing).then(|| PendingFragment { fragment: fragment.to_owned(), directives, armed: false, failed_at: None });
+        (!force_load_at_top && !nothing).then(|| PendingFragment {
+            fragment: fragment.to_owned(),
+            directives,
+            restore_scroll: None,
+            armed: false,
+            failed_at: None,
+        });
+}
+
+/// Schedules viewport scroll restoration to `position` after the document parses (on reload/traversal).
+pub fn begin_scroll_restoration(page: &Rc<PageDom>, position: (i32, i32)) {
+    *page.pending_fragment.borrow_mut() = Some(PendingFragment {
+        fragment: String::new(),
+        directives: None,
+        restore_scroll: Some(position),
+        armed: false,
+        failed_at: None,
+    });
 }
 
 /// Queues a same-document fragment scroll while the document is still loading (e.g. a script in
@@ -564,7 +583,13 @@ pub fn begin_same_doc_fragment_scroll(page: &Rc<PageDom>, fragment: Option<&str>
     }
     let armed = page.ready_state(page.document()) != "loading";
     *page.pending_fragment.borrow_mut() =
-        Some(PendingFragment { fragment: fragment.to_owned(), directives, armed, failed_at: None });
+        Some(PendingFragment {
+            fragment: fragment.to_owned(),
+            directives,
+            restore_scroll: None,
+            armed,
+            failed_at: None,
+        });
 }
 
 /// One attempt of the pending fragment scroll, at DOMContentLoaded (`arm`), at each rendering
@@ -576,17 +601,25 @@ pub fn try_fragment_scroll(page: &Rc<PageDom>, arm: bool) {
     if page.is_disposed() {
         return;
     }
-    let (fragment, directives, failed_at) = match page.pending_fragment.borrow_mut().as_mut() {
+    let (fragment, directives, restore_scroll, failed_at) = match page.pending_fragment.borrow_mut().as_mut() {
         Some(p) => {
             p.armed |= arm;
             if !p.armed {
                 return;
             }
-            (p.fragment.clone(), p.directives.clone(), p.failed_at)
+            (p.fragment.clone(), p.directives.clone(), p.restore_scroll, p.failed_at)
         }
         None => return,
     };
     let last = page.is_completely_loaded();
+    if let Some(pos) = restore_scroll {
+        crate::layout_api::restore_viewport_scroll(page, pos);
+        let reached = crate::layout_api::viewport_scroll(page) == pos;
+        if last || reached {
+            page.pending_fragment.borrow_mut().take();
+        }
+        return;
+    }
     // The last attempt (the document has loaded) always runs: it falls back and drops the fragment.
     if !last && failed_at.is_some() && failed_at == page.dom.try_borrow().ok().map(|dom| dom.version()) {
         return;

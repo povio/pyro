@@ -2300,7 +2300,7 @@ pub(crate) fn create(
     let frame = host.frame(page).ok_or(JsError::ContextDestroyed)?;
     let settings = host.settings.borrow().clone();
     let dom = host.dom.clone();
-    let doc = if url == "about:blank" {
+    let doc = if crate::matches_about_blank(url) {
         pyro_dom::parse::parse_document(&dom, url, BLANK_MARKUP)
     } else {
         dom.borrow_mut().create_document(pyro_dom::DocumentKind::Html, url)

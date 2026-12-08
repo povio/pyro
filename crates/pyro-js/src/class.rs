@@ -2135,7 +2135,26 @@ unsafe fn popup_proxy_header(scope: &Scope<'_>, this: sys::JSObjectRef) -> Optio
     }
     // SAFETY: `this` is the receiver of the running callback.
     let object = unsafe { Object::from_raw(scope.ctx, this) };
-    let global = scope.accessible_popup_window(object).ok()??;
+    let mut global = scope.accessible_popup_window(object).ok().flatten();
+    if global.is_none() {
+        for other in scope.realm.engine.realms.borrow().values().filter_map(std::rc::Weak::upgrade) {
+            if Rc::ptr_eq(&other, scope.realm) || other.ctx.get().is_null() || other.is_lingering() {
+                continue;
+            }
+            if let Ok(other_ctx) = other.global_ctx() {
+                let other_scope = Scope::new(other_ctx, &other);
+                if other_scope.is_popup_window_proxy(object) {
+                    global = other_scope.accessible_popup_window(object).ok().flatten().map(|g| {
+                        let g = crate::Persistent::new(&other_scope, g.value());
+                        // SAFETY: `g` is a live global object in this VM.
+                        unsafe { Object::from_raw(scope.ctx, g.get(scope).raw as sys::JSObjectRef) }
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    let global = global?;
     // SAFETY: the global of a live realm, on the stack through this call: this realm's own, or
     // another's (a popup's is always another's).
     unsafe { scope.header_of_receiver(global.as_raw()).or_else(|| scope.header_of_foreign_global(global.as_raw())) }

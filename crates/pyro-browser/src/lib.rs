@@ -2967,20 +2967,7 @@ impl Browser {
         // `window.open("javascript:...", existing_name)`), check same-origin-domain and queue the
         // script on the target navigable.
         if crate::bindings::javascript_url_source(&opts.url).is_some() {
-            let initiator_dom = opts.initiator_document.and_then(|id| {
-                self.pages.iter().find_map(|p| {
-                    p.main_frame
-                        .page_dom
-                        .as_ref()
-                        .filter(|d| d.id() == id)
-                        .cloned()
-                        .or_else(|| {
-                            p.frames.children.borrow().values().find_map(|c| {
-                                c.main_frame.page_dom.as_ref().filter(|d| d.id() == id).cloned()
-                            })
-                        })
-                })
-            });
+            let initiator_dom = opts.initiator_document.and_then(|id| self.page_dom_by_id(id));
             let target_dom = self.doc(page).and_then(|d| d.main_frame.page_dom.clone());
             let same_origin = match (&initiator_dom, &target_dom) {
                 (Some(init), Some(target)) => {
@@ -3310,6 +3297,21 @@ impl Browser {
     }
 
     /// Starts an ordinary navigation, adding a session-history entry on commit.
+    pub(crate) fn page_dom_by_id(&self, id: u64) -> Option<Rc<pyro_webapi::PageDom>> {
+        self.pages.iter().find_map(|p| {
+            p.main_frame
+                .page_dom
+                .as_ref()
+                .filter(|d| d.id() == id)
+                .cloned()
+                .or_else(|| {
+                    p.frames.children.borrow().values().find_map(|c| {
+                        c.main_frame.page_dom.as_ref().filter(|d| d.id() == id).cloned()
+                    })
+                })
+        })
+    }
+
     pub fn navigate(&mut self, page: PageId, opts: NavigateOpts) -> Result<LoaderId, JsError> {
         self.navigate_with_history(page, opts, false)
     }
@@ -3437,6 +3439,11 @@ impl Browser {
         let vt_blocked = self.view_transition_blocked_next.take() == Some(page) || cross_redirect;
         let old_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
         let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect, vt_blocked);
+        if history == HistoryHandling::Reload {
+            if let Some(d) = self.doc(page) {
+                d.nav.persist_scroll();
+            }
+        }
         let mut bfcache_park: Option<u64> = None;
         let unload_span = if page.child.is_none() {
             let old_doc_seq = self.doc(page).map(|d| d.nav.current_doc_seq()).unwrap_or(0);
@@ -3484,6 +3491,16 @@ impl Browser {
             host.park_focus(page);
         } else {
             host.invalidate_focus(page, false);
+        }
+        host.clear_pending_child_restores(page);
+        let child_snaps = host.snapshot_children(page);
+        if let Some(d) = self.doc(page) {
+            let same_url_replace = history == HistoryHandling::Push && d.nav.url() == opts.url;
+            if history == HistoryHandling::Replace {
+                d.nav.clear_leaving_child_histories();
+            } else {
+                d.nav.save_leaving_child_histories(child_snaps, history == HistoryHandling::Reload || same_url_replace);
+            }
         }
         host.retire_children(page);
         host.drain_retired();
@@ -3724,6 +3741,16 @@ impl Browser {
                     if let Some(c) = self.contexts.iter_mut().find(|c| c.id == ctx_id) {
                         c.visited_urls.insert(normalized);
                     }
+                }
+            }
+            let restores = if history == HistoryHandling::Traverse {
+                self.doc(page).map(|d| d.nav.target_child_histories()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !restores.is_empty() {
+                if let Some(host) = self.page(page.page).map(|ps| ps.frames.clone()) {
+                    host.set_pending_child_restores(page, restores);
                 }
             }
             let p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
@@ -3968,21 +3995,43 @@ impl Browser {
                 }
             }
         }
+        let mut lingered = activation.is_none() && p.main_frame.page_dom.is_some();
         if let Some(dom) = &p.main_frame.page_dom {
-            dom.dispose();
+            if activation.is_none() {
+                dom.set_window_closed(true);
+                dom.detach();
+            } else {
+                dom.dispose();
+            }
             // The document leaves its DOM store, as a navigated-away or removed frame's does: a
             // popup shares its opener's store (and the opener its popups'), which outlives this page,
             // so its tree is freed by the store's collection rather than with the store.
             let _ = dom.dom.borrow_mut().set_document_active(dom.document(), false);
         }
         for r in &p.document.main_frame.realms {
-            window::cancel_timers(&r.realm);
             let id = r.realm.id();
-            if let Some(dom) = &p.main_frame.page_dom {
-                pyro_webapi::lifecycle::realm_disposed(dom, id);
+            if activation.is_none() {
+                window::release_roots(&r.realm);
+                if let Some(dom) = &p.main_frame.page_dom {
+                    pyro_webapi::lifecycle::realm_detached(dom, id);
+                }
+                if !r.realm.linger() {
+                    lingered = false;
+                    r.realm.dispose();
+                }
+            } else {
+                window::cancel_timers(&r.realm);
+                if let Some(dom) = &p.main_frame.page_dom {
+                    pyro_webapi::lifecycle::realm_disposed(dom, id);
+                }
+                r.realm.dispose();
             }
-            r.realm.dispose();
             self.emit(page, PageEvent::RealmDestroyed { frame_id: p.main_frame.id.clone(), realm: id });
+        }
+        if activation.is_none() && !lingered {
+            if let Some(dom) = &p.main_frame.page_dom {
+                dom.dispose();
+            }
         }
         for entry in std::mem::take(&mut p.bfcache) {
             dispose_bfcache_entry(entry);
@@ -4149,6 +4198,20 @@ impl Browser {
         (eligible, nrr)
     }
 
+    /// Starts loading a restored child session history entry when its container traverses back.
+    pub(crate) fn restore_child_history_entry(&mut self, key: FrameKey, lid: &LoaderId, entry: &nav::Entry) {
+        let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
+        let Some(frame) = host.frame(key) else { return };
+        if &frame.loader_id != lid {
+            return;
+        }
+        let Some(owner) = frame.owner else { return };
+        if !host.dom.borrow().is_connected(owner).unwrap_or(false) {
+            return;
+        }
+        nav::restore_child_entry(self, key, entry);
+    }
+
     /// Restores a top-level document from the back/forward cache if `entry.doc` is parked.
     pub(crate) fn try_restore_bfcache(&mut self, page_id: PageId, index: usize, entry: &nav::Entry) -> bool {
         let cached = {
@@ -4175,6 +4238,9 @@ impl Browser {
         };
         self.cancel_pending_document(page);
         host.invalidate_focus(page, false);
+        host.clear_pending_child_restores(page);
+        let child_snaps = host.snapshot_children(page);
+        nav.save_leaving_child_histories(child_snaps, false);
         host.retire_children(page);
         host.drain_retired();
         let (frame_id, old_realms, old_dom) = {

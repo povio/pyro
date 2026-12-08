@@ -990,6 +990,12 @@ pub struct RequestCanceller {
 }
 
 impl RequestCanceller {
+    /// Upgrades to a [`NetClient`] if the client is still alive (do not store the returned
+    /// handle inside a request sink closure).
+    pub fn upgrade(&self) -> Option<NetClient> {
+        self.inner.upgrade().map(|inner| NetClient { inner })
+    }
+
     /// [`NetClient::cancel`]. Nothing once the client is gone: its requests
     /// failed with `Aborted` then.
     pub fn cancel(&self, id: RequestId) {
@@ -1087,6 +1093,12 @@ impl NetClient {
         let mut jar = self.inner.cookies.lock().unwrap();
         let partition = crate::cookies::partition_key(url);
         jar.header_for_context(url, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false)
+    }
+    /// Snapshots the cookie values for `names` that a same-site navigation to `url` would send now.
+    pub fn cookie_indices_values(&self, url: &Url, names: &[String]) -> Vec<(String, Option<String>)> {
+        let mut jar = self.inner.cookies.lock().unwrap();
+        let partition = crate::cookies::partition_key(url);
+        jar.cookie_values_for(url, names, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false)
     }
     /// Stores the cookies a cross-site prefetch's responses carried (`Request::deferred_cookies`),
     /// as the responses' own hops would have: a navigation uses the prefetch.

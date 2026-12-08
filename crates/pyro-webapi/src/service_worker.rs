@@ -191,6 +191,8 @@ pub(crate) enum SwUp {
     CancelFetch(u64),
     /// The navigation preload request of the worker's job `key` ended.
     PreloadDone(u64),
+    /// The race network request of the worker's job `key` ended.
+    RaceDone(u64),
     /// Non-lifecycle extendable event `waitUntil` activity (+1/-1).
     EventActivity(i32),
     /// A `fetch` event answered with a redirect while `request.redirect == Follow`: dispatch next hop.
@@ -1134,7 +1136,7 @@ fn opaque_origin(page: &PageDom) -> bool {
 
 /// The document's service worker client id (Web Locks' `clientId`), or `None` when it is never a
 /// client (an opaque origin).
-pub(crate) fn client_id(page: &Rc<PageDom>) -> Option<String> {
+pub fn client_id(page: &Rc<PageDom>) -> Option<String> {
     client_of(page).map(|c| c.id.clone())
 }
 
@@ -1763,7 +1765,12 @@ pub fn navigation_route(services: &ContextServices, request: &Request) -> Option
         Some(frame) => registry.reserve(frame, request.url.origin()),
         None => random_id(),
     };
-    Some(LoadRoute { version, client_id: String::new(), resulting_client_id, preload })
+    Some(LoadRoute {
+        version,
+        client_id: request.client_id.clone().unwrap_or_default(),
+        resulting_client_id,
+        preload,
+    })
 }
 
 /// Runs on the browser thread, as a task of its loop.
@@ -1801,6 +1808,7 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
         }
         SwUp::CancelFetch(key) => version.run(move |s, _| crate::service_worker_scope::fetch_cancelled(s, key)),
         SwUp::PreloadDone(key) => version.run(move |s, _| crate::service_worker_scope::preload_ready(s, key)),
+        SwUp::RaceDone(key) => version.run(move |s, _| crate::service_worker_scope::race_ready(s, key)),
         SwUp::FollowRedirect { client_id, resulting_client_id, net, id, request, sink, redirect_count } => {
             if matches!(request.destination, Destination::Worker | Destination::SharedWorker) {
                 if !matches!(request.url.scheme(), "http" | "https") {

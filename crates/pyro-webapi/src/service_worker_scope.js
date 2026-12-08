@@ -909,6 +909,44 @@
     entry.reject(new DOMExceptionC(message, 'NetworkError'));
   }
 
+  // Shared race-network response for `fetch(event.request)` inside a `race-network-and-fetch-handler`
+  // fetch handler so unmodified requests reuse the racing network fetch instead of hitting the server twice.
+  const raceRequests = new WeakMap();
+  const raceWaiters = new Map();
+  function takeRaceResponse(id) {
+    const ready = native.takeRaceResponse(id);
+    if (ready !== null) {
+      return ready.ok ? resolved(ready.response) : rejected(new TypeErrorC(ready.error));
+    }
+    return new PromiseC((resolve, reject) => {
+      raceWaiters.set(id, { resolve, reject });
+    });
+  }
+  function raceDone(id, response) {
+    const entry = raceWaiters.get(id);
+    if (entry === undefined) return;
+    raceWaiters.delete(id);
+    entry.resolve(response);
+  }
+  function raceFailed(id, message) {
+    const entry = raceWaiters.get(id);
+    if (entry === undefined) return;
+    raceWaiters.delete(id);
+    entry.reject(new TypeErrorC(message));
+  }
+  const reflectApply = Reflect.apply;
+  const origFetch = globalThis.fetch;
+  if (typeof origFetch === 'function') {
+    globalThis.fetch = function fetch(input, init) {
+      if (arguments.length === 1 && raceRequests.has(input)) {
+        const id = raceRequests.get(input);
+        raceRequests.delete(input);
+        return takeRaceResponse(id);
+      }
+      return reflectApply(origFetch, this, arguments);
+    };
+  }
+
   // `FetchEvent.handled`: resolved when the event's outcome is known and good, rejected for a
   // network error (a canceled event nobody answered, an invalid or rejected `respondWith` value).
   function handledSettled(d, error) {
@@ -998,8 +1036,15 @@
     }
     // 'race': the network request starts before the handler runs (it may run long); the native
     // side answers with the first good response, and `passthrough` below means "the network's".
-    if (source.type === 'race') native.startRace(job.id);
+    if (source.type === 'race') {
+      native.startRace(job.id);
+      raceRequests.set(job.request, job.id);
+    }
     const d = fire(job, startPreload(job));
+    if (source.type === 'race') {
+      raceRequests.delete(job.request);
+      native.dropRaceResponse(job.id);
+    }
     if (d === null) {
       native.passthrough(job.id);
       return;
@@ -1313,6 +1358,8 @@
     cancelFetch,
     preloadDone,
     preloadFailed,
+    raceDone,
+    raceFailed,
     dispatchMessage,
     dispatchMessageError,
     reply,
