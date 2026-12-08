@@ -773,9 +773,36 @@ fn moved_selection(
         let p = editing::step_rendered(page, &dom, scope, focus, forward);
         return Some((if extend { anchor } else { p }, p));
     }
+    let from = if extend || matches!(gran, Gran::Line | Gran::Paragraph) { focus } else { collapsed_to };
+    if gran == Gran::Line {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        if editing::is_text(&dom, from.0) {
+            if let Some(rect) = layout.text_range_rects(&dom, from.0, from.1, from.1).into_iter().next() {
+                if rect.height > 0.0 {
+                    let target_y = if forward {
+                        rect.y + rect.height + rect.height * 0.5
+                    } else {
+                        rect.y - rect.height * 0.5
+                    };
+                    if let Some((node, off, _)) = layout.caret_from_point(&dom, scope, rect.x as f64, target_y as f64, &|_| true) {
+                        let p = (node, off);
+                        if p != from
+                            && dom.contains(scope, node).unwrap_or(false)
+                            && editing::editing_host(&dom, node) == editing::editing_host(&dom, scope)
+                        {
+                            let cmp = crate::range::compare_boundary_points_dom(&dom, p, from);
+                            if (forward && cmp > 0) || (!forward && cmp < 0) {
+                                return Some((if extend { anchor } else { p }, p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let editable = editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
     let flat = Flat::build_editable(page, scope, editable);
-    let from = if extend || matches!(gran, Gran::Line | Gran::Paragraph) { focus } else { collapsed_to };
     let pos = flat.pos_of(&page.dom.borrow(), from) as usize;
     let t = target(&flat.units, pos, forward, gran) as u32;
     let p = flat.point_at(t, !forward)?;

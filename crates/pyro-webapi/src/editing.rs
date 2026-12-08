@@ -4642,7 +4642,7 @@ fn step_editable(dom: &Dom, host: NodeId, orig: Point, forward: bool) -> Point {
                     }
                     return (parent, after_off);
                 }
-                if local(dom, child) == "br" {
+                if matches!(local(dom, child).as_str(), "br" | "wbr") {
                     if crossed_block {
                         return (parent, child_idx);
                     }
