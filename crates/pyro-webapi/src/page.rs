@@ -545,6 +545,9 @@ pub struct PageDom {
     /// True when the last recorded `pointer` came from compatibility mouse events of a touch tap
     /// (must not re-hit-test newly inserted elements on deferred hover updates).
     pub(crate) pointer_from_touch: Cell<bool>,
+    /// The wheel transaction: the target of the latest wheel input and when it came. Wheel events that follow
+    /// within `input::WHEEL_TRANSACTION_TIMEOUT` keep going to it, wherever the pointer is by then.
+    pub(crate) wheel_latch: Cell<Option<crate::input::WheelLatch>>,
     /// A deferred hover update after the hovered element was removed is
     /// scheduled (`crate::input::update_hover_after_task`).
     pub(crate) hover_update_queued: Cell<bool>,
@@ -1639,6 +1642,7 @@ impl PageDom {
             media: Default::default(),
             pointer: RefCell::new(None),
             pointer_from_touch: Cell::new(false),
+            wheel_latch: Cell::new(None),
             hover_update_queued: Cell::new(false),
             hover_dirty_on_frame: Cell::new(false),
             hover_trail: RefCell::new(Default::default()),

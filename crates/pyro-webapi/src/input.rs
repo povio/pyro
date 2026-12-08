@@ -5246,6 +5246,49 @@ pub fn flush_mouse_capture_lost(page: &Rc<PageDom>, m: &MouseInput) {
     crate::pointer_capture::process_pending_capture(page, m);
 }
 
+/// How long a wheel transaction survives without wheel input (Chromium's wheel latching timeout).
+const WHEEL_TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How far (CSS px) the pointer may stray from where a wheel transaction began before it ends.
+const WHEEL_TRANSACTION_SLOP: f64 = 5.0;
+
+/// A wheel transaction: the element the latest wheel input targeted, which later wheel input keeps targeting
+/// while the pointer stays put, the element stays where it was and rendered, and the input keeps coming.
+#[derive(Clone, Copy)]
+pub(crate) struct WheelLatch {
+    node: NodeId,
+    at: std::time::Instant,
+    point: (f64, f64),
+    parent: Option<NodeId>,
+    prev: Option<NodeId>,
+}
+
+impl WheelLatch {
+    fn new(page: &PageDom, node: NodeId, m: &MouseInput, at: std::time::Instant) -> Self {
+        let dom = page.dom.borrow();
+        WheelLatch {
+            node,
+            at,
+            point: (m.x, m.y),
+            parent: dom.parent(node).ok().flatten(),
+            prev: dom.prev_sibling(node).ok().flatten(),
+        }
+    }
+
+    /// Whether the transaction goes on with the wheel input `m` at `now`.
+    fn holds(&self, page: &PageDom, m: &MouseInput, now: std::time::Instant) -> bool {
+        if now.duration_since(self.at) >= WHEEL_TRANSACTION_TIMEOUT
+            || (m.x - self.point.0).hypot(m.y - self.point.1) > WHEEL_TRANSACTION_SLOP
+        {
+            return false;
+        }
+        let dom = page.dom.borrow();
+        dom.is_connected(self.node).unwrap_or(false)
+            && dom.parent(self.node).ok().flatten() == self.parent
+            && dom.prev_sibling(self.node).ok().flatten() == self.prev
+            && !matches!(page.layout().computed_style_value(&dom, self.node, "display").as_str(), "none" | "contents")
+    }
+}
+
 /// Mouse input; `touch` (the touch's pointer id) makes it the compatibility
 /// mouse events of a tap: no mouse-type pointer events, and a `click` whose
 /// pointerType is "touch", as Chrome's gesture tap.
@@ -5262,8 +5305,20 @@ fn dispatch_mouse_inner(
     // is the frozen one, and no hover or capture applies (`crate::pointer_lock`).
     let locked = if touch.is_none() { crate::pointer_lock::target(page) } else { None };
     // Empty viewport space targets the root element, as Chromium hit-tests it.
+    // A wheel transaction (Chromium's wheel latching): wheel input that follows the previous one closely goes to
+    // the element the transaction began on, even when the scroll or the pointer has left it.
+    let latched = if kind == MouseKind::Wheel && touch.is_none() && locked.is_none() {
+        let now = std::time::Instant::now();
+        let latch = page.wheel_latch.get().filter(|l| l.holds(page, m, now));
+        let node = latch.map(|l| l.node).or_else(|| pointer_target(page, m.x, m.y, true));
+        page.wheel_latch.set(node.map(|n| WheelLatch::new(page, n, m, now)));
+        latch.map(|l| l.node)
+    } else {
+        None
+    };
     let hit = match locked {
         Some((el, _, _)) => el,
+        None if latched.is_some() => latched.unwrap(),
         None => pointer_target(page, m.x, m.y, true)
             .or_else(|| {
                 (touch.is_none()
