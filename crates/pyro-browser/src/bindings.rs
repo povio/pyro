@@ -959,6 +959,14 @@ impl PageHooks for Hooks {
         }
         host.document_value(scope, self.page, key).map(Some)
     }
+    fn frame_page_dom(&self, node: pyro_dom::NodeId) -> Option<Rc<PageDom>> {
+        let host = self.frames.upgrade()?;
+        let key = host.owner(node)?;
+        if host.container_removed(key) {
+            return None;
+        }
+        host.page_dom(key)
+    }
     fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
         let Some(host) = self.frames.upgrade() else { return (None, None) };
         let Some((parent_id, owner)) = host

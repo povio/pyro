@@ -1460,6 +1460,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
             .unwrap_or_default();
         w.target.page.capture_pre_paint_snapshot(&frame_base);
     }
+    for frame in frame_tree_extra.iter().rev() {
+        pyro_webapi::html_in_canvas::run_paint_step(frame);
+    }
     pyro_webapi::html_in_canvas::run_paint_step(&w.target.page);
     if captured_pre_paint {
         w.target.page.finish_pre_paint_snapshot();

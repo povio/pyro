@@ -43,6 +43,10 @@ pub(crate) struct State {
     /// Canvases a `paint` event was fired at since they became drawable:
     /// `drawElementImage` draws only into those.
     ready: Vec<NodeId>,
+    /// Incremented each time this document fires one or more `paint` events.
+    paint_seq: u64,
+    /// Last observed `(page_id, dom_version, paint_seq)` of descendant iframe documents.
+    frame_versions: Vec<(u64, u64, u64)>,
     /// The border box size (CSS px) of each drawable element of a canvas as of
     /// the canvas's last `paint` event: (canvas, element, width, height).
     painted_sizes: Vec<(NodeId, NodeId, f64, f64)>,
@@ -220,11 +224,7 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         // Changes inside the document of a frame (an `<iframe>` in a canvas's subtree) are no node of
         // the canvas's subtree: the frame element stands for them.
         let mut in_frames: Vec<NodeId> = Vec::new();
-        if let Some(list) = touched.as_ref().filter(|list| !list.is_empty() && !state.canvases.is_empty()) {
-            let touched_docs: Vec<NodeId> = list
-                .iter()
-                .filter_map(|(node, _)| dom.owner_document(*node).ok().flatten())
-                .collect();
+        if !state.canvases.is_empty() {
             for canvas in state.canvases.clone() {
                 let frames: Vec<NodeId> = dom
                     .descendants(canvas)
@@ -233,22 +233,32 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                     .filter(|&n| dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe"))
                     .collect();
                 for iframe in frames {
-                    // Walk this iframe's document and any nested descendant iframes (grandchild iframes).
-                    let mut stack = Vec::new();
-                    if let Some(frame_doc) = page.frame_document(iframe) {
-                        stack.push(frame_doc);
+                    // Walk this iframe's PageDom and any nested descendant iframes (grandchild iframes).
+                    let mut stack: Vec<Rc<PageDom>> = Vec::new();
+                    if let Some(fpage) = page.frame_page_dom(iframe) {
+                        stack.push(fpage);
                     }
                     let mut changed = false;
-                    while let Some(fdoc) = stack.pop() {
-                        if touched_docs.contains(&fdoc) {
-                            changed = true;
-                            break;
+                    while let Some(fpage) = stack.pop() {
+                        let pid = fpage.id();
+                        let ver = fpage.dom.borrow().version();
+                        let pseq = fpage.html_in_canvas.borrow().paint_seq;
+                        if let Some(entry) = state.frame_versions.iter_mut().find(|(id, _, _)| *id == pid) {
+                            if entry.1 != ver || entry.2 != pseq {
+                                entry.1 = ver;
+                                entry.2 = pseq;
+                                changed = true;
+                            }
+                        } else {
+                            state.frame_versions.push((pid, ver, pseq));
                         }
-                        if let Ok(desc) = dom.descendants(fdoc) {
-                            for n in desc {
-                                if dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
-                                    if let Some(child_doc) = page.frame_document(n) {
-                                        stack.push(child_doc);
+                        if let Ok(fdom) = fpage.dom.try_borrow() {
+                            if let Ok(desc) = fdom.descendants(fpage.document()) {
+                                for n in desc {
+                                    if fdom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
+                                        if let Some(child_page) = fpage.frame_page_dom(n) {
+                                            stack.push(child_page);
+                                        }
                                     }
                                 }
                             }
@@ -367,6 +377,9 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                 let rect = layout.bounding_client_rect(&dom, el);
                 state.painted_sizes.push((canvas, el, rect.width, rect.height));
             }
+        }
+        if !events.is_empty() {
+            state.paint_seq = state.paint_seq.wrapping_add(1);
         }
         events
     };

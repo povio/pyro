@@ -1956,6 +1956,30 @@ pub(crate) fn check_shape_detection_source(s: &Scope<'_>, page: &Rc<PageDom>, va
     }
 }
 
+/// Extracts `(width, height)` from an SVG root's `viewBox` attribute when present and positive.
+fn svg_viewbox_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(4096)]).ok()?;
+    let lower = head.to_ascii_lowercase();
+    let svg_start = lower.find("<svg")?;
+    let tag_end = lower[svg_start..].find('>')? + svg_start;
+    let tag = &head[svg_start..tag_end];
+    let vb_idx = lower[svg_start..tag_end].find("viewbox")? + svg_start;
+    let after = tag[vb_idx - svg_start + 7..].trim_start();
+    let after = after.strip_prefix('=')?.trim_start();
+    let quote = after.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let val = after[1..].split(quote).next()?;
+    let nums: Vec<f64> = val
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2].is_finite() && nums[3].is_finite() && nums[2] > 0.0 && nums[3] > 0.0 {
+        Some((nums[2], nums[3]))
+    } else {
+        None
+    }
+}
+
 /// An image argument's pixels: `Ok(None)` when it has none to give yet
 /// (an image still loading, a video), errors as HTML specifies.
 fn image_source(
@@ -2012,20 +2036,23 @@ fn image_source(
                 if !has_source {
                     return Ok(None);
                 }
-                let natural = source_page.dom.borrow().natural_size(n.id);
-                match natural {
-                    Some((w, h)) if w > 0.0 && h > 0.0 => {}
-                    Some(_) => return Ok(None),
-                    None => {
-                        return Err(JsError::dom(
-                            "InvalidStateError",
-                            "The HTMLImageElement provided is in the 'broken' state.",
-                        ));
-                    }
-                }
                 // An image that loaded before the document used a canvas API kept no bytes of its
                 // own: the list of available images has them.
                 source_page.adopt_available_image_bytes(n.id);
+                let natural = source_page.dom.borrow().natural_size(n.id);
+                let svg_no_size = natural.is_none() && image_data && source_page.image_is_svg(n.id);
+                if !svg_no_size {
+                    match natural {
+                        Some((w, h)) if w > 0.0 && h > 0.0 => {}
+                        Some(_) => return Ok(None),
+                        None => {
+                            return Err(JsError::dom(
+                                "InvalidStateError",
+                                "The HTMLImageElement provided is in the 'broken' state.",
+                            ));
+                        }
+                    }
+                }
                 // pyro: drawn as the image element's `image-orientation` shows it (Blink; the
                 // source of the preference is not specified, w3c/csswg-drafts#4666).
                 // createImageBitmap (`image_data`) takes the image's own media, as its EXIF
@@ -2060,7 +2087,15 @@ fn image_source(
                             .natural_size(n.id)
                             .filter(|(w, h)| *w >= 1.0 && *h >= 1.0)
                     })
-                    .flatten();
+                    .flatten()
+                    .or_else(|| {
+                        svg_no_size.then(|| {
+                            source_page
+                                .image_svg_lease(n.id)
+                                .and_then(|b| svg_viewbox_size(b.bytes()))
+                                .unwrap_or((300.0, 150.0))
+                        })
+                    });
                 let svg_bytes = (image_data && is_svg)
                     .then(|| source_page.image_svg_lease(n.id).map(SvgBytes::Lease))
                     .flatten();
@@ -2470,7 +2505,7 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     }
     let whole = crop == Rect::new(0.0, 0.0, f64::from(source.width), f64::from(source.height));
     let passthrough = whole && (w, h) == (source.width, source.height) && !flip;
-    let svg_sized = if !passthrough && (w, h) != (source.width, source.height) {
+    let svg_sized = if !passthrough && ((w, h) != (source.width, source.height) || !whole) {
         source.svg_bytes.as_ref().and_then(|svg| {
             let budget = page.raster_budget()?;
             if whole {

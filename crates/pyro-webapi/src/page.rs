@@ -1376,6 +1376,9 @@ pub trait PageHooks {
     fn frame_document(&self, _iframe: NodeId) -> Option<NodeId> {
         None
     }
+    fn frame_page_dom(&self, _iframe: NodeId) -> Option<Rc<PageDom>> {
+        None
+    }
     /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
     fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
         (None, None)
@@ -4647,6 +4650,9 @@ impl PageDom {
     }
     pub(crate) fn frame_document(&self, iframe: NodeId) -> Option<NodeId> {
         self.hooks().and_then(|h| h.frame_document(iframe))
+    }
+    pub(crate) fn frame_page_dom(&self, iframe: NodeId) -> Option<Rc<PageDom>> {
+        self.hooks().and_then(|h| h.frame_page_dom(iframe))
     }
     pub(crate) fn sibling_realms(&self, s: &pyro_js::Scope<'_>) -> Vec<pyro_js::Realm> {
         self.hooks().map(|h| h.sibling_realms(s)).unwrap_or_default()
