@@ -3599,6 +3599,9 @@ pub mod font {
                 font_style: font_style::SpecifiedValue::system_font(sys),
                 font_width: font_width::SpecifiedValue::system_font(sys),
                 font_weight: font_weight::SpecifiedValue::system_font(sys),
+                #[cfg(feature = "servo")]
+                line_height: LineHeight::system_font(sys),
+                #[cfg(not(feature = "servo"))]
                 line_height: LineHeight::normal(),
                 font_kerning: font_kerning::get_initial_specified_value(),
                 font_language_override: font_language_override::get_initial_specified_value(),
@@ -3856,6 +3859,9 @@ pub mod font {
                 self.font_weight
             );
 
+            #[cfg(feature = "servo")]
+            check!(self.line_height);
+            #[cfg(not(feature = "servo"))]
             if self.line_height != &LineHeight::normal() {
                 all = false
             }

@@ -1966,6 +1966,9 @@ fn build_inline_layout_with(
         };
         let tag_name = &element_data.name.local;
         let style = node.primary_styles();
+        bidi_scan.relative |= style
+            .as_deref()
+            .is_some_and(|s| matches!(s.clone_position(), PositionProperty::Relative | PositionProperty::Sticky));
         if annotations.ruby_state.ruby.is_none() {
             annotations.ruby_state.ruby = Some(node.parent.unwrap_or(node_id));
             annotations.ruby_state.anon_ruby = true;
@@ -4031,6 +4034,7 @@ fn ruby_inline_room(
     let mut out: Vec<(usize, f32, f32, f32)> = Vec::new();
     let mut empty_lead: Vec<(usize, f32)> = Vec::new();
     let mut post_tab_trail: Vec<(usize, f32)> = Vec::new();
+    let mut atom_used: Vec<f32> = vec![0.0; atoms.len()];
     for (annotation, holder, base_idx, base_node) in built {
         let TextAnnotationKind::Ruby { base } = &annotation.kind else {
             continue;
@@ -4167,20 +4171,23 @@ fn ruby_inline_room(
                 if matches!(ch, '\u{2060}' | '\u{2061}') {
                     continue;
                 }
+                let avail = (*adv - atom_used[i]).max(0.0);
                 if is_ruby_overhang_space(ch) {
-                    overhang += *adv;
+                    overhang += avail;
                     continue;
                 }
                 if is_fullwidth_closing_punct(ch) {
-                    overhang += if base_font_size > 0.0 {
+                    let step = if base_font_size > 0.0 {
                         if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
                     } else {
                         *adv * 0.5
                     };
+                    overhang += step.min(avail);
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    let step = if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    overhang += step.min(avail);
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-                    overhang += (0.5 * rt_font_size).min(*adv);
+                    overhang += (0.5 * rt_font_size).min(*adv).min(avail);
                 }
                 break;
             }
@@ -4216,6 +4223,8 @@ fn ruby_inline_room(
                     } else {
                         *adv
                     };
+                    let used = eff_adv.min((trail - overhang).max(0.0));
+                    atom_used[i] += used;
                     overhang += eff_adv;
                     x_pos += eff_adv;
                     if ch == '\t' {
@@ -4224,17 +4233,21 @@ fn ruby_inline_room(
                     i += 1;
                     continue;
                 }
-                if is_fullwidth_opening_punct(ch) {
-                    overhang += if base_font_size > 0.0 {
+                let step = if is_fullwidth_opening_punct(ch) {
+                    if base_font_size > 0.0 {
                         if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
                     } else {
                         *adv * 0.5
-                    };
+                    }
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 }
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-                    overhang += (0.5 * rt_font_size).min(*adv);
-                }
+                    (0.5 * rt_font_size).min(*adv)
+                } else {
+                    0.0
+                };
+                atom_used[i] += step.min((trail - overhang).max(0.0));
+                overhang += step;
                 break;
             }
             if overhang < trail && let Some((tab_byte, _)) = last_tab {

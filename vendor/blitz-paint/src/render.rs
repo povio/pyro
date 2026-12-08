@@ -1520,6 +1520,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(Color::BLACK),
                         None,
                         None,
+                        Some(node.id),
                         None,
                     );
                 }
@@ -6409,6 +6410,7 @@ impl ElementCx<'_, '_> {
                         None,
                         cut,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(self.node.id),
                         Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
@@ -6871,6 +6873,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(self.node.id),
                         Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
@@ -7360,6 +7363,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -7569,6 +7573,7 @@ impl ElementCx<'_, '_> {
                         transform,
                         self.scale,
                         recording,
+                        None,
                         None,
                         None,
                         None,

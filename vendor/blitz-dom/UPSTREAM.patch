@@ -24254,7 +24254,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
          ));
      }
  
-@@ -59,71 +1234,892 @@
+@@ -59,71 +1234,895 @@
          .map(|s| CaseTransform::from_style(s))
          .unwrap_or(CaseTransform::NONE);
  
@@ -25023,6 +25023,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +        };
 +        let tag_name = &element_data.name.local;
 +        let style = node.primary_styles();
++        bidi_scan.relative |= style
++            .as_deref()
++            .is_some_and(|s| matches!(s.clone_position(), PositionProperty::Relative | PositionProperty::Sticky));
 +        if annotations.ruby_state.ruby.is_none() {
 +            annotations.ruby_state.ruby = Some(node.parent.unwrap_or(node_id));
 +            annotations.ruby_state.anon_ruby = true;
@@ -25180,7 +25183,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      ) {
          let node = &nodes[node_id];
  
-@@ -143,11 +2139,68 @@
+@@ -143,11 +2142,68 @@
                      }
                  }
  
@@ -25249,7 +25252,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                  let box_kind = if position.is_absolutely_positioned() {
                      InlineBoxKind::OutOfFlow
                  } else if float.is_floating() {
-@@ -161,41 +2214,44 @@
+@@ -161,41 +2217,44 @@
                          // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                      }
                      (DisplayOutside::None, DisplayInside::Contents) => {
@@ -25316,7 +25319,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                              }
                              builder.push_inline_box(InlineBox {
                                  id: node_id.as_u64(),
-@@ -210,66 +2266,594 @@
+@@ -210,66 +2269,594 @@
                                      .primary_styles()
                                      .map(|s| stylo_to_parley::vertical_align(&s))
                                      .unwrap_or_default(),
@@ -25932,7 +25935,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                          }
                          builder.push_inline_box(InlineBox {
                              id: node_id.as_u64(),
-@@ -284,22 +2868,1745 @@
+@@ -284,22 +2871,1755 @@
                                  .primary_styles()
                                  .map(|s| stylo_to_parley::vertical_align(&s))
                                  .unwrap_or_default(),
@@ -27109,6 +27112,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    let mut out: Vec<(usize, f32, f32, f32)> = Vec::new();
 +    let mut empty_lead: Vec<(usize, f32)> = Vec::new();
 +    let mut post_tab_trail: Vec<(usize, f32)> = Vec::new();
++    let mut atom_used: Vec<f32> = vec![0.0; atoms.len()];
 +    for (annotation, holder, base_idx, base_node) in built {
 +        let TextAnnotationKind::Ruby { base } = &annotation.kind else {
 +            continue;
@@ -27245,20 +27249,23 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                if matches!(ch, '\u{2060}' | '\u{2061}') {
 +                    continue;
 +                }
++                let avail = (*adv - atom_used[i]).max(0.0);
 +                if is_ruby_overhang_space(ch) {
-+                    overhang += *adv;
++                    overhang += avail;
 +                    continue;
 +                }
 +                if is_fullwidth_closing_punct(ch) {
-+                    overhang += if base_font_size > 0.0 {
++                    let step = if base_font_size > 0.0 {
 +                        if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
 +                    } else {
 +                        *adv * 0.5
 +                    };
++                    overhang += step.min(avail);
 +                } else if is_fullwidth_middle_dot(ch) {
-+                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
++                    let step = if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
++                    overhang += step.min(avail);
 +                } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-+                    overhang += (0.5 * rt_font_size).min(*adv);
++                    overhang += (0.5 * rt_font_size).min(*adv).min(avail);
 +                }
 +                break;
 +            }
@@ -27294,6 +27301,8 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                    } else {
 +                        *adv
 +                    };
++                    let used = eff_adv.min((trail - overhang).max(0.0));
++                    atom_used[i] += used;
 +                    overhang += eff_adv;
 +                    x_pos += eff_adv;
 +                    if ch == '\t' {
@@ -27302,17 +27311,21 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                    i += 1;
 +                    continue;
 +                }
-+                if is_fullwidth_opening_punct(ch) {
-+                    overhang += if base_font_size > 0.0 {
++                let step = if is_fullwidth_opening_punct(ch) {
++                    if base_font_size > 0.0 {
 +                        if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
 +                    } else {
 +                        *adv * 0.5
-+                    };
++                    }
 +                } else if is_fullwidth_middle_dot(ch) {
-+                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
++                    if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 }
 +                } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-+                    overhang += (0.5 * rt_font_size).min(*adv);
-+                }
++                    (0.5 * rt_font_size).min(*adv)
++                } else {
++                    0.0
++                };
++                atom_used[i] += step.min((trail - overhang).max(0.0));
++                overhang += step;
 +                break;
 +            }
 +            if overhang < trail && let Some((tab_byte, _)) = last_tab {

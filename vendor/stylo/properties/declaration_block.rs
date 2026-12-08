@@ -244,6 +244,21 @@ pub struct PropertyDeclarationBlock {
     /// Optional mixin call context when expanded from `@apply`.
     #[ignore_malloc_size_of = "Arc"]
     pub(crate) mixin_call: Option<servo_arc::Arc<crate::stylesheets::MixinCallSpec>>,
+
+    /// Bitmask of `ShorthandId::Font` longhands set by a `font: <system-font>` shorthand.
+    #[cfg(feature = "servo")]
+    system_font_longhands: u32,
+}
+
+#[cfg(feature = "servo")]
+fn font_longhand_bit(id: PropertyDeclarationId) -> Option<u32> {
+    let PropertyDeclarationId::Longhand(id) = id else { return None };
+    ShorthandId::Font.longhands().position(|l| l == id).map(|i| 1u32 << i)
+}
+
+#[cfg(feature = "servo")]
+fn all_font_system_bits() -> u32 {
+    ShorthandId::Font.longhands().enumerate().fold(0u32, |m, (i, _)| m | (1u32 << i))
 }
 
 impl to_shmem::ToShmem for PropertyDeclarationBlock {
@@ -260,6 +275,8 @@ impl to_shmem::ToShmem for PropertyDeclarationBlock {
             property_ids: ManuallyDrop::into_inner(property_ids),
             immutable,
             mixin_call: self.mixin_call.clone(),
+            #[cfg(feature = "servo")]
+            system_font_longhands: self.system_font_longhands,
         }))
     }
 }
@@ -272,6 +289,8 @@ impl Clone for PropertyDeclarationBlock {
             property_ids: self.property_ids.clone(),
             immutable: AtomicBool::new(false),
             mixin_call: self.mixin_call.clone(),
+            #[cfg(feature = "servo")]
+            system_font_longhands: self.system_font_longhands,
         }
     }
 }
@@ -426,6 +445,8 @@ impl PropertyDeclarationBlock {
             property_ids: PropertyDeclarationIdSet::default(),
             immutable: AtomicBool::new(false),
             mixin_call: None,
+            #[cfg(feature = "servo")]
+            system_font_longhands: 0,
         }
     }
 
@@ -441,6 +462,8 @@ impl PropertyDeclarationBlock {
             property_ids,
             immutable: AtomicBool::new(false),
             mixin_call: None,
+            #[cfg(feature = "servo")]
+            system_font_longhands: 0,
         }
     }
 
@@ -581,6 +604,13 @@ impl PropertyDeclarationBlock {
         match shorthand.get_shorthand_appendable_value(&list) {
             Some(appendable_value) => {
                 #[cfg(feature = "servo")]
+                if shorthand == ShorthandId::Font
+                    && self.has_system_font()
+                    && self.system_font_longhands != all_font_system_bits()
+                {
+                    return Ok(());
+                }
+                #[cfg(feature = "servo")]
                 if shorthand == ShorthandId::FontVariant && self.has_system_font() {
                     let mut s = CssString::new();
                     append_declaration_value(&mut s, appendable_value)?;
@@ -622,14 +652,9 @@ impl PropertyDeclarationBlock {
                 return std::fmt::Write::write_str(dest, &s);
             }
             #[cfg(feature = "servo")]
-            if let PropertyDeclarationId::Longhand(id) = longhand_or_custom {
-                if ShorthandId::FontVariant.longhands().any(|l| l == id) && self.has_system_font() {
-                    let mut s = String::new();
-                    value.to_css(&mut s)?;
-                    if s == "normal" {
-                        return Ok(());
-                    }
-                    return std::fmt::Write::write_str(dest, &s);
+            if let Some(bit) = font_longhand_bit(longhand_or_custom) {
+                if (self.system_font_longhands & bit) != 0 {
+                    return Ok(());
                 }
             }
             value.to_css(dest)
@@ -710,8 +735,28 @@ impl PropertyDeclarationBlock {
         self.declarations.reserve(push_calls_count);
 
         let mut changed = false;
+        #[cfg(feature = "servo")]
+        let (mut is_system_font, mut font_mask) = (false, 0u32);
         for decl in &mut drain.declarations {
-            changed |= self.push(decl, importance);
+            #[cfg(feature = "servo")]
+            let (font_bit, decl_system) = (font_longhand_bit(decl.id()), decl.get_system().is_some());
+            let pushed = self.push(decl, importance);
+            #[cfg(feature = "servo")]
+            if pushed {
+                is_system_font |= decl_system;
+                if let Some(bit) = font_bit {
+                    font_mask |= bit;
+                }
+            }
+            changed |= pushed;
+        }
+        #[cfg(feature = "servo")]
+        if font_mask != 0 {
+            if is_system_font {
+                self.system_font_longhands |= font_mask;
+            } else {
+                self.system_font_longhands &= !font_mask;
+            }
         }
         drain
             .all_shorthand
@@ -728,6 +773,8 @@ impl PropertyDeclarationBlock {
     /// This is only used for parsing and internal use.
     pub fn push(&mut self, declaration: PropertyDeclaration, importance: Importance) -> bool {
         let id = declaration.id();
+        #[cfg(feature = "servo")]
+        let font_bit = font_longhand_bit(id);
         if !self.property_ids.insert(id) {
             let mut index_to_remove = None;
             for (i, slot) in self.declarations.iter_mut().enumerate() {
@@ -752,12 +799,20 @@ impl PropertyDeclarationBlock {
                 self.declarations_importance.remove(index);
                 self.declarations.push(declaration);
                 self.declarations_importance.push(importance.important());
+                #[cfg(feature = "servo")]
+                if let Some(bit) = font_bit {
+                    self.system_font_longhands &= !bit;
+                }
                 return true;
             }
         }
 
         self.declarations.push(declaration);
         self.declarations_importance.push(importance.important());
+        #[cfg(feature = "servo")]
+        if let Some(bit) = font_bit {
+            self.system_font_longhands &= !bit;
+        }
         true
     }
 
@@ -795,6 +850,8 @@ impl PropertyDeclarationBlock {
         let new_count = &mut updates.new_count;
         let any_removal = &mut updates.any_removal;
         let updates = &mut updates.updates;
+        #[cfg(feature = "servo")]
+        let is_system_font = source_declarations.declarations.iter().any(|d| d.get_system().is_some());
         updates.extend(
             source_declarations
                 .declarations
@@ -838,7 +895,12 @@ impl PropertyDeclarationBlock {
                         .find(|&(_, decl)| decl.id() == declaration.id())
                         .map_or(DeclarationUpdate::Append, |(pos, decl)| {
                             let important = self.declarations_importance[pos];
-                            if decl == declaration && important == importance.important() {
+                            #[cfg(feature = "servo")]
+                            let sys_mismatch = font_longhand_bit(declaration.id())
+                                .is_some_and(|b| ((self.system_font_longhands & b) != 0) != is_system_font);
+                            #[cfg(not(feature = "servo"))]
+                            let sys_mismatch = false;
+                            if decl == declaration && important == importance.important() && !sys_mismatch {
                                 DeclarationUpdate::None
                             } else {
                                 DeclarationUpdate::UpdateInPlace { pos }
@@ -874,6 +936,10 @@ impl PropertyDeclarationBlock {
         let important = importance.important();
         if !matches!(drain.all_shorthand, AllShorthand::NotSet) {
             debug_assert!(updates.updates.is_empty());
+            #[cfg(feature = "servo")]
+            {
+                self.system_font_longhands = 0;
+            }
             for decl in drain.all_shorthand.declarations() {
                 let id = decl.id();
                 if self.property_ids.insert(id) {
@@ -941,7 +1007,12 @@ impl PropertyDeclarationBlock {
             }
         }
         // Execute updates and appends.
+        #[cfg(feature = "servo")]
+        let (mut is_system_font, mut font_mask) = (false, 0u32);
         for (decl, update) in drain.declarations.zip_eq(updates.updates.iter()) {
+            #[cfg(feature = "servo")]
+            let (font_bit, decl_system) = (font_longhand_bit(decl.id()), decl.get_system().is_some());
+            let updated = !matches!(*update, DeclarationUpdate::None);
             match *update {
                 DeclarationUpdate::None => {},
                 DeclarationUpdate::Append | DeclarationUpdate::AppendAndRemove { .. } => {
@@ -953,6 +1024,21 @@ impl PropertyDeclarationBlock {
                     self.declarations[pos] = decl;
                     self.declarations_importance.set(pos, important);
                 },
+            }
+            #[cfg(feature = "servo")]
+            if updated {
+                is_system_font |= decl_system;
+                if let Some(bit) = font_bit {
+                    font_mask |= bit;
+                }
+            }
+        }
+        #[cfg(feature = "servo")]
+        if font_mask != 0 {
+            if is_system_font {
+                self.system_font_longhands |= font_mask;
+            } else {
+                self.system_font_longhands &= !font_mask;
             }
         }
         updates.updates.clear();
@@ -976,7 +1062,12 @@ impl PropertyDeclarationBlock {
     /// Removes a given declaration at a given index.
     #[inline]
     fn remove_declaration_at(&mut self, i: usize) {
-        self.property_ids.remove(self.declarations[i].id());
+        let id = self.declarations[i].id();
+        #[cfg(feature = "servo")]
+        if let Some(bit) = font_longhand_bit(id) {
+            self.system_font_longhands &= !bit;
+        }
+        self.property_ids.remove(id);
         self.declarations_importance.remove(i);
         self.declarations.remove(i);
     }
@@ -987,6 +1078,10 @@ impl PropertyDeclarationBlock {
         self.declarations_importance.clear();
         self.declarations.clear();
         self.property_ids.clear();
+        #[cfg(feature = "servo")]
+        {
+            self.system_font_longhands = 0;
+        }
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty>
@@ -1111,6 +1206,8 @@ impl PropertyDeclarationBlock {
             declarations_importance: SmallBitVec::from_elem(len, false),
             immutable: AtomicBool::new(false),
             mixin_call: None,
+            #[cfg(feature = "servo")]
+            system_font_longhands: 0,
         }
     }
 
@@ -1211,7 +1308,13 @@ impl PropertyDeclarationBlock {
             result?;
             if saw_signed_zero { signed.insert(id); }
         }
-        if signed.is_empty() && !has_legacy_var && uncollapsed_var_shorthands.is_empty() {
+        #[cfg(feature = "servo")]
+        let has_partial_system_font = self.system_font_longhands != 0
+            && self.system_font_longhands != all_font_system_bits()
+            && self.has_system_font();
+        #[cfg(not(feature = "servo"))]
+        let has_partial_system_font = false;
+        if signed.is_empty() && !has_legacy_var && uncollapsed_var_shorthands.is_empty() && !has_partial_system_font {
             return Ok(None);
         }
         scratch.clear();
@@ -1252,15 +1355,28 @@ impl PropertyDeclarationBlock {
         let mut already_serialized = NonCustomPropertyIdSet::new();
 
         #[cfg(feature = "servo")]
-        if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
-            let mut shorthand = CssString::new();
-            self.shorthand_to_css(ShorthandId::Font, &mut shorthand)?;
-            if shorthand.is_empty() && ShorthandId::Font.longhands().all(|id| self.get(PropertyDeclarationId::Longhand(id)).is_some_and(|(_, level)| !importance.important() || level.important())) {
+        if self.system_font_longhands == all_font_system_bits() {
+            if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
+                let mut shorthand = CssString::new();
+                self.shorthand_to_css(ShorthandId::Font, &mut shorthand)?;
+                if !shorthand.is_empty() && ShorthandId::Font.longhands().all(|id| self.get(PropertyDeclarationId::Longhand(id)).is_some_and(|(_, level)| !importance.important() || level.important())) {
+                    let keyword = role.to_css_string();
+                    append_serialization(dest, &ShorthandId::Font, AppendableValue::Css(&keyword), importance, &mut is_first_serialization)?;
+                    already_serialized.insert(ShorthandId::Font.into());
+                    for declaration in self.declarations() {
+                        if font_longhand_bit(declaration.id()).is_some() {
+                            if let PropertyDeclarationId::Longhand(id) = declaration.id() { already_serialized.insert(id.into()); }
+                        }
+                    }
+                }
+            }
+        } else if signed.is_some() && self.system_font_longhands != 0 {
+            if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
                 let keyword = role.to_css_string();
                 append_serialization(dest, &ShorthandId::Font, AppendableValue::Css(&keyword), importance, &mut is_first_serialization)?;
                 already_serialized.insert(ShorthandId::Font.into());
                 for declaration in self.declarations() {
-                    if declaration.get_system() == Some(role) {
+                    if font_longhand_bit(declaration.id()).is_some_and(|b| (self.system_font_longhands & b) != 0) {
                         if let PropertyDeclarationId::Longhand(id) = declaration.id() { already_serialized.insert(id.into()); }
                     }
                 }

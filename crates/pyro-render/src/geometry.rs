@@ -2070,6 +2070,20 @@ impl Geometry {
                             own_rect: scaled(span_edge_box(doc, &item, r, scale)),
                         });
                     }
+                    if !text.annotations.is_empty() {
+                        for (ann_id, r) in blitz_paint::ruby_annotation_rects(&line, &text.annotations, &text.text, doc, scale) {
+                            let scaled = Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale);
+                            let slot = items.len() as u32;
+                            by_element.push((ann_id, slot));
+                            items.push(IndexedItem {
+                                start: Some(ann_id),
+                                origin: inline_item_origin(doc, root_id, Some(ann_id), text, t, origin),
+                                line: index,
+                                rect: scaled,
+                                own_rect: scaled,
+                            });
+                        }
+                    }
                 }
                 by_element.sort_by_key(|&(n, _)| n.as_u64());
                 INLINE_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
@@ -2126,6 +2140,14 @@ impl Geometry {
                     f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
                 }
             }
+            if !text.annotations.is_empty() {
+                for (ann_id, r) in blitz_paint::ruby_annotation_rects(&line, &text.annotations, &text.text, doc, scale) {
+                    if ann_id == id {
+                        let origin = inline_item_origin(doc, root_id, Some(ann_id), text, t, origin);
+                        f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                    }
+                }
+            }
             // pyro: a `<br>` has the rect of its line's end: no inline size, the content area's block
             // size, where the line's content ends in the paragraph's direction (CSSOM View
             // `getClientRects`; Chromium: `200,100,0x19` for a `<br>` alone in a 200px `direction:
@@ -2159,6 +2181,14 @@ impl Geometry {
                         (origin, Rect::new(x, m.block_min_coord as f64, x, m.block_max_coord as f64))
                     });
                     f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                }
+            }
+            if !text.annotations.is_empty() {
+                for (ann_id, r) in blitz_paint::ruby_annotation_rects(&line, &text.annotations, &text.text, doc, scale) {
+                    if ann_id == id {
+                        let origin = inline_item_origin(doc, root_id, Some(ann_id), text, t, origin);
+                        f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                    }
                 }
             }
         }

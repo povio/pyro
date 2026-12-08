@@ -1255,6 +1255,8 @@ impl PropertyDeclaration {
                     prop.get_system()
                 }
             % endfor
+            #[cfg(feature = "servo")]
+            PropertyDeclaration::LineHeight(ref prop) => prop.get_system(),
             _ => None,
         }
     }

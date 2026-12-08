@@ -5007,8 +5007,8 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "text-emphasis-position",
 diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 --- a/properties/declaration_block.rs	2026-11-11 19:55:57
-+++ b/properties/declaration_block.rs	2026-12-08 13:34:53
-@@ -240,6 +240,10 @@
++++ b/properties/declaration_block.rs	2026-12-08 16:46:50
+@@ -240,8 +240,27 @@
      /// Set when a declaration is shared across elements and needs to be copied, even when not in
      /// the rule tree, e.g. via the style attribute or the XUL prototype caches.
      pub immutable: AtomicBool,
@@ -5016,42 +5016,67 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +    /// Optional mixin call context when expanded from `@apply`.
 +    #[ignore_malloc_size_of = "Arc"]
 +    pub(crate) mixin_call: Option<servo_arc::Arc<crate::stylesheets::MixinCallSpec>>,
++
++    /// Bitmask of `ShorthandId::Font` longhands set by a `font: <system-font>` shorthand.
++    #[cfg(feature = "servo")]
++    system_font_longhands: u32,
++}
++
++#[cfg(feature = "servo")]
++fn font_longhand_bit(id: PropertyDeclarationId) -> Option<u32> {
++    let PropertyDeclarationId::Longhand(id) = id else { return None };
++    ShorthandId::Font.longhands().position(|l| l == id).map(|i| 1u32 << i)
  }
  
++#[cfg(feature = "servo")]
++fn all_font_system_bits() -> u32 {
++    ShorthandId::Font.longhands().enumerate().fold(0u32, |m, (i, _)| m | (1u32 << i))
++}
++
  impl to_shmem::ToShmem for PropertyDeclarationBlock {
-@@ -255,6 +259,7 @@
+     fn to_shmem(&self, builder: &mut to_shmem::SharedMemoryBuilder) -> to_shmem::Result<Self> {
+         use std::mem::ManuallyDrop;
+@@ -255,6 +274,9 @@
              declarations_importance: ManuallyDrop::into_inner(declarations_importance),
              property_ids: ManuallyDrop::into_inner(property_ids),
              immutable,
 +            mixin_call: self.mixin_call.clone(),
++            #[cfg(feature = "servo")]
++            system_font_longhands: self.system_font_longhands,
          }))
      }
  }
-@@ -266,6 +271,7 @@
+@@ -266,6 +288,9 @@
              declarations_importance: self.declarations_importance.clone(),
              property_ids: self.property_ids.clone(),
              immutable: AtomicBool::new(false),
 +            mixin_call: self.mixin_call.clone(),
++            #[cfg(feature = "servo")]
++            system_font_longhands: self.system_font_longhands,
          }
      }
  }
-@@ -419,6 +425,7 @@
+@@ -419,6 +444,9 @@
              declarations_importance: SmallBitVec::new(),
              property_ids: PropertyDeclarationIdSet::default(),
              immutable: AtomicBool::new(false),
 +            mixin_call: None,
++            #[cfg(feature = "servo")]
++            system_font_longhands: 0,
          }
      }
  
-@@ -433,6 +440,7 @@
+@@ -433,6 +461,9 @@
              declarations_importance: SmallBitVec::from_elem(1, importance.important()),
              property_ids,
              immutable: AtomicBool::new(false),
 +            mixin_call: None,
++            #[cfg(feature = "servo")]
++            system_font_longhands: 0,
          }
      }
  
-@@ -526,6 +534,12 @@
+@@ -526,6 +557,12 @@
              .find(|(declaration, _)| declaration.id() == property)
      }
  
@@ -5064,12 +5089,19 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
      /// Tries to serialize a given shorthand from the declarations in this
      /// block.
      pub fn shorthand_to_css(
-@@ -565,7 +579,18 @@
+@@ -565,7 +602,25 @@
          // We don't print !important when serializing individual properties,
          // so we treat this as a normal-importance property
          match shorthand.get_shorthand_appendable_value(&list) {
 -            Some(appendable_value) => append_declaration_value(dest, appendable_value),
 +            Some(appendable_value) => {
++                #[cfg(feature = "servo")]
++                if shorthand == ShorthandId::Font
++                    && self.has_system_font()
++                    && self.system_font_longhands != all_font_system_bits()
++                {
++                    return Ok(());
++                }
 +                #[cfg(feature = "servo")]
 +                if shorthand == ShorthandId::FontVariant && self.has_system_font() {
 +                    let mut s = CssString::new();
@@ -5084,7 +5116,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              None => Ok(()),
          }
      }
-@@ -588,6 +613,25 @@
+@@ -588,6 +643,20 @@
  
          if let Some((value, _importance)) = self.get(longhand_or_custom) {
              // Step 2
@@ -5097,20 +5129,170 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +                return std::fmt::Write::write_str(dest, &s);
 +            }
 +            #[cfg(feature = "servo")]
-+            if let PropertyDeclarationId::Longhand(id) = longhand_or_custom {
-+                if ShorthandId::FontVariant.longhands().any(|l| l == id) && self.has_system_font() {
-+                    let mut s = String::new();
-+                    value.to_css(&mut s)?;
-+                    if s == "normal" {
-+                        return Ok(());
-+                    }
-+                    return std::fmt::Write::write_str(dest, &s);
++            if let Some(bit) = font_longhand_bit(longhand_or_custom) {
++                if (self.system_font_longhands & bit) != 0 {
++                    return Ok(());
 +                }
 +            }
              value.to_css(dest)
          } else {
              // Step 3
-@@ -1032,17 +1076,20 @@
+@@ -666,8 +735,28 @@
+         self.declarations.reserve(push_calls_count);
+ 
+         let mut changed = false;
++        #[cfg(feature = "servo")]
++        let (mut is_system_font, mut font_mask) = (false, 0u32);
+         for decl in &mut drain.declarations {
+-            changed |= self.push(decl, importance);
++            #[cfg(feature = "servo")]
++            let (font_bit, decl_system) = (font_longhand_bit(decl.id()), decl.get_system().is_some());
++            let pushed = self.push(decl, importance);
++            #[cfg(feature = "servo")]
++            if pushed {
++                is_system_font |= decl_system;
++                if let Some(bit) = font_bit {
++                    font_mask |= bit;
++                }
++            }
++            changed |= pushed;
++        }
++        #[cfg(feature = "servo")]
++        if font_mask != 0 {
++            if is_system_font {
++                self.system_font_longhands |= font_mask;
++            } else {
++                self.system_font_longhands &= !font_mask;
++            }
+         }
+         drain
+             .all_shorthand
+@@ -684,6 +773,8 @@
+     /// This is only used for parsing and internal use.
+     pub fn push(&mut self, declaration: PropertyDeclaration, importance: Importance) -> bool {
+         let id = declaration.id();
++        #[cfg(feature = "servo")]
++        let font_bit = font_longhand_bit(id);
+         if !self.property_ids.insert(id) {
+             let mut index_to_remove = None;
+             for (i, slot) in self.declarations.iter_mut().enumerate() {
+@@ -708,12 +799,20 @@
+                 self.declarations_importance.remove(index);
+                 self.declarations.push(declaration);
+                 self.declarations_importance.push(importance.important());
++                #[cfg(feature = "servo")]
++                if let Some(bit) = font_bit {
++                    self.system_font_longhands &= !bit;
++                }
+                 return true;
+             }
+         }
+ 
+         self.declarations.push(declaration);
+         self.declarations_importance.push(importance.important());
++        #[cfg(feature = "servo")]
++        if let Some(bit) = font_bit {
++            self.system_font_longhands &= !bit;
++        }
+         true
+     }
+ 
+@@ -751,6 +850,8 @@
+         let new_count = &mut updates.new_count;
+         let any_removal = &mut updates.any_removal;
+         let updates = &mut updates.updates;
++        #[cfg(feature = "servo")]
++        let is_system_font = source_declarations.declarations.iter().any(|d| d.get_system().is_some());
+         updates.extend(
+             source_declarations
+                 .declarations
+@@ -794,7 +895,12 @@
+                         .find(|&(_, decl)| decl.id() == declaration.id())
+                         .map_or(DeclarationUpdate::Append, |(pos, decl)| {
+                             let important = self.declarations_importance[pos];
+-                            if decl == declaration && important == importance.important() {
++                            #[cfg(feature = "servo")]
++                            let sys_mismatch = font_longhand_bit(declaration.id())
++                                .is_some_and(|b| ((self.system_font_longhands & b) != 0) != is_system_font);
++                            #[cfg(not(feature = "servo"))]
++                            let sys_mismatch = false;
++                            if decl == declaration && important == importance.important() && !sys_mismatch {
+                                 DeclarationUpdate::None
+                             } else {
+                                 DeclarationUpdate::UpdateInPlace { pos }
+@@ -830,6 +936,10 @@
+         let important = importance.important();
+         if !matches!(drain.all_shorthand, AllShorthand::NotSet) {
+             debug_assert!(updates.updates.is_empty());
++            #[cfg(feature = "servo")]
++            {
++                self.system_font_longhands = 0;
++            }
+             for decl in drain.all_shorthand.declarations() {
+                 let id = decl.id();
+                 if self.property_ids.insert(id) {
+@@ -897,7 +1007,12 @@
+             }
+         }
+         // Execute updates and appends.
++        #[cfg(feature = "servo")]
++        let (mut is_system_font, mut font_mask) = (false, 0u32);
+         for (decl, update) in drain.declarations.zip_eq(updates.updates.iter()) {
++            #[cfg(feature = "servo")]
++            let (font_bit, decl_system) = (font_longhand_bit(decl.id()), decl.get_system().is_some());
++            let updated = !matches!(*update, DeclarationUpdate::None);
+             match *update {
+                 DeclarationUpdate::None => {},
+                 DeclarationUpdate::Append | DeclarationUpdate::AppendAndRemove { .. } => {
+@@ -910,7 +1025,22 @@
+                     self.declarations_importance.set(pos, important);
+                 },
+             }
++            #[cfg(feature = "servo")]
++            if updated {
++                is_system_font |= decl_system;
++                if let Some(bit) = font_bit {
++                    font_mask |= bit;
++                }
++            }
+         }
++        #[cfg(feature = "servo")]
++        if font_mask != 0 {
++            if is_system_font {
++                self.system_font_longhands |= font_mask;
++            } else {
++                self.system_font_longhands &= !font_mask;
++            }
++        }
+         updates.updates.clear();
+     }
+ 
+@@ -932,7 +1062,12 @@
+     /// Removes a given declaration at a given index.
+     #[inline]
+     fn remove_declaration_at(&mut self, i: usize) {
+-        self.property_ids.remove(self.declarations[i].id());
++        let id = self.declarations[i].id();
++        #[cfg(feature = "servo")]
++        if let Some(bit) = font_longhand_bit(id) {
++            self.system_font_longhands &= !bit;
++        }
++        self.property_ids.remove(id);
+         self.declarations_importance.remove(i);
+         self.declarations.remove(i);
+     }
+@@ -943,6 +1078,10 @@
+         self.declarations_importance.clear();
+         self.declarations.clear();
+         self.property_ids.clear();
++        #[cfg(feature = "servo")]
++        {
++            self.system_font_longhands = 0;
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty>
+@@ -1032,17 +1171,20 @@
              // getKeyframes() implementation for CSS animations, if
              // |computed_values| is supplied, we use it to expand such variable
              // declarations. This will be fixed properly in Gecko bug 1391537.
@@ -5142,15 +5324,17 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              (d, _) => d.to_css(dest),
          }
      }
-@@ -1063,6 +1110,7 @@
+@@ -1063,6 +1205,9 @@
              property_ids,
              declarations_importance: SmallBitVec::from_elem(len, false),
              immutable: AtomicBool::new(false),
 +            mixin_call: None,
++            #[cfg(feature = "servo")]
++            system_font_longhands: 0,
          }
      }
  
-@@ -1099,6 +1147,97 @@
+@@ -1099,6 +1244,103 @@
      ///
      /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
      pub fn to_css(&self, dest: &mut CssStringWriter) -> fmt::Result {
@@ -5218,7 +5402,13 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +            result?;
 +            if saw_signed_zero { signed.insert(id); }
 +        }
-+        if signed.is_empty() && !has_legacy_var && uncollapsed_var_shorthands.is_empty() {
++        #[cfg(feature = "servo")]
++        let has_partial_system_font = self.system_font_longhands != 0
++            && self.system_font_longhands != all_font_system_bits()
++            && self.has_system_font();
++        #[cfg(not(feature = "servo"))]
++        let has_partial_system_font = false;
++        if signed.is_empty() && !has_legacy_var && uncollapsed_var_shorthands.is_empty() && !has_partial_system_font {
 +            return Ok(None);
 +        }
 +        scratch.clear();
@@ -5248,20 +5438,33 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          let mut is_first_serialization = true; // trailing serializations should have a prepended space
  
          // Step 1 -> dest = result list
-@@ -1112,6 +1251,22 @@
+@@ -1112,6 +1354,35 @@
          // attempted to serialize appear here.
          let mut already_serialized = NonCustomPropertyIdSet::new();
  
 +        #[cfg(feature = "servo")]
-+        if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
-+            let mut shorthand = CssString::new();
-+            self.shorthand_to_css(ShorthandId::Font, &mut shorthand)?;
-+            if shorthand.is_empty() && ShorthandId::Font.longhands().all(|id| self.get(PropertyDeclarationId::Longhand(id)).is_some_and(|(_, level)| !importance.important() || level.important())) {
++        if self.system_font_longhands == all_font_system_bits() {
++            if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
++                let mut shorthand = CssString::new();
++                self.shorthand_to_css(ShorthandId::Font, &mut shorthand)?;
++                if !shorthand.is_empty() && ShorthandId::Font.longhands().all(|id| self.get(PropertyDeclarationId::Longhand(id)).is_some_and(|(_, level)| !importance.important() || level.important())) {
++                    let keyword = role.to_css_string();
++                    append_serialization(dest, &ShorthandId::Font, AppendableValue::Css(&keyword), importance, &mut is_first_serialization)?;
++                    already_serialized.insert(ShorthandId::Font.into());
++                    for declaration in self.declarations() {
++                        if font_longhand_bit(declaration.id()).is_some() {
++                            if let PropertyDeclarationId::Longhand(id) = declaration.id() { already_serialized.insert(id.into()); }
++                        }
++                    }
++                }
++            }
++        } else if signed.is_some() && self.system_font_longhands != 0 {
++            if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
 +                let keyword = role.to_css_string();
 +                append_serialization(dest, &ShorthandId::Font, AppendableValue::Css(&keyword), importance, &mut is_first_serialization)?;
 +                already_serialized.insert(ShorthandId::Font.into());
 +                for declaration in self.declarations() {
-+                    if declaration.get_system() == Some(role) {
++                    if font_longhand_bit(declaration.id()).is_some_and(|b| (self.system_font_longhands & b) != 0) {
 +                        if let PropertyDeclarationId::Longhand(id) = declaration.id() { already_serialized.insert(id.into()); }
 +                    }
 +                }
@@ -5271,7 +5474,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          // Step 3
          'declaration_loop: for (declaration, importance) in self.declaration_importance_iter() {
              // Step 3.1
-@@ -1134,6 +1289,12 @@
+@@ -1134,6 +1405,12 @@
                  },
              };
  
@@ -5284,7 +5487,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              // Step 3.2
              if already_serialized.contains(longhand_id.into()) {
                  continue;
-@@ -1141,15 +1302,33 @@
+@@ -1141,15 +1418,33 @@
  
              // Steps 3.3 & 3.4
              for shorthand in longhand_id.shorthands() {
@@ -5318,7 +5521,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
                  {
                      // TODO(Bug 1540681): Remove when shipping line-clamp.
                      continue;
-@@ -1784,7 +1963,25 @@
+@@ -1784,7 +2079,25 @@
          state: &mut state,
      };
      let mut iter = RuleBodyParser::new(input, &mut parser);
@@ -7830,7 +8033,7 @@ diff -ruN a/properties/mod.rs b/properties/mod.rs
  }
 diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
 --- a/properties/properties.mako.rs	2026-11-11 19:55:57
-+++ b/properties/properties.mako.rs	2026-12-07 06:51:07
++++ b/properties/properties.mako.rs	2026-12-08 16:29:36
 @@ -401,6 +401,18 @@
      /// Returns whether a given rule allows a given property.
      #[inline]
@@ -7862,7 +8065,16 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      /// Returns an iterator over all the shorthands that include this longhand.
      pub fn shorthands(self) -> NonCustomPropertyIterator<ShorthandId> {
          // first generate longhand to shorthands lookup map
-@@ -1557,7 +1574,8 @@
+@@ -1238,6 +1255,8 @@
+                     prop.get_system()
+                 }
+             % endfor
++            #[cfg(feature = "servo")]
++            PropertyDeclaration::LineHeight(ref prop) => prop.get_system(),
+             _ => None,
+         }
+     }
+@@ -1557,7 +1576,8 @@
              /// Whether this is a multicol style.
              #[cfg(feature = "servo")]
              pub fn is_multicol(&self) -> bool {
@@ -7872,7 +8084,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              }
          % endif
      }
-@@ -1621,6 +1639,12 @@
+@@ -1621,6 +1641,12 @@
      /// relevant link for this element. A element's "relevant link" is the
      /// element being matched if it is a link or the nearest ancestor link.
      visited_style: Option<Arc<ComputedValues>>,
@@ -7885,16 +8097,16 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  }
  
  /// The struct that Servo uses to represent computed values.
-@@ -1642,20 +1666,59 @@
+@@ -1642,20 +1668,59 @@
      inner: ComputedValuesInner,
  
      /// The pseudo-element that we're using.
 -    pseudo: Option<PseudoElement>,
 +    pseudo: Option<Box<PseudoElement>>,
- }
- 
++}
++
 +#[cfg(feature = "servo")]
- impl ComputedValues {
++impl ComputedValues {
 +    /// pyro: whether every inherited style struct and every other inherited
 +    /// input (flags, zoom, writing mode) of `self` equals `other`'s: what a
 +    /// child inherits but custom properties.
@@ -7930,9 +8142,9 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
 +    pub fn has_visited_or_attr_references(&self) -> bool {
 +        self.inner.visited_style.is_some() || self.inner.attribute_references.is_some()
 +    }
-+}
-+
-+impl ComputedValues {
+ }
+ 
+ impl ComputedValues {
      /// Returns the pseudo-element that this style represents.
      #[cfg(feature = "servo")]
      pub fn pseudo(&self) -> Option<PseudoElement> {
@@ -7948,7 +8160,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      }
  
      /// Returns whether this style's display value is equal to contents.
-@@ -1883,14 +1946,28 @@
+@@ -1883,14 +1948,28 @@
                  writing_mode,
                  rules,
                  visited_style,
@@ -7978,7 +8190,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      }
  
      /// Get the initial computed values.
-@@ -1923,6 +2000,7 @@
+@@ -1923,6 +2002,7 @@
                  writing_mode: WritingMode::empty(),
                  rules: None,
                  visited_style: None,
@@ -7986,7 +8198,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
                  effective_zoom: crate::values::computed::Zoom::ONE,
                  flags: ComputedValueFlags::empty(),
              },
-@@ -1970,10 +2048,21 @@
+@@ -1970,10 +2050,21 @@
                      for_property: PropertyId::Custom(name.clone()),
                      current_longhand: None,
                  };
@@ -8010,7 +8222,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              }
          }
      }
-@@ -2013,13 +2102,14 @@
+@@ -2013,13 +2104,14 @@
                  writing_mode: self.writing_mode.clone(),
                  rules: self.rules.clone(),
                  visited_style: self.visited_style.clone(),
@@ -8026,7 +8238,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
          })
      }
  
-@@ -2028,6 +2118,7 @@
+@@ -2028,6 +2120,7 @@
          self.visited_style.as_deref()
      }
  
@@ -8034,7 +8246,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      % for style_struct in data.active_style_structs():
          /// Clone the ${style_struct.name} struct.
          #[inline]
-@@ -2212,6 +2303,9 @@
+@@ -2212,6 +2305,9 @@
      /// Whether this is the style for the root element.
      pub is_root_element: bool,
  
@@ -8044,7 +8256,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      /// The writing mode flags.
      ///
      /// TODO(emilio): Make private.
-@@ -2234,6 +2328,8 @@
+@@ -2234,6 +2330,8 @@
      /// for this element.  A element's "relevant link" is the element being
      /// matched if it is a link or the nearest ancestor link.
      pub visited_style: Option<Arc<ComputedValues>>,
@@ -8053,7 +8265,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      % for style_struct in data.active_style_structs():
          ${style_struct.ident}: StyleStructRef<'a, style_structs::${style_struct.name}>,
      % endfor
-@@ -2262,6 +2358,7 @@
+@@ -2262,6 +2360,7 @@
              rules,
              modified_reset: false,
              is_root_element,
@@ -8061,7 +8273,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              substitution_functions: crate::custom_properties::ComputedSubstitutionFunctions::default(),
              attribute_references: crate::dom::AttributeReferences::default(),
              invalid_non_custom_properties: LonghandIdSet::default(),
-@@ -2271,6 +2368,7 @@
+@@ -2271,6 +2370,7 @@
              color_scheme: inherited_style.get_inherited_ui().color_scheme_bits(),
              flags: Cell::new(flags),
              visited_style: None,
@@ -8069,7 +8281,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              % for style_struct in data.active_style_structs():
              % if style_struct.inherited:
              ${style_struct.ident}: StyleStructRef::Borrowed(inherited_style.get_${style_struct.name_lower}()),
-@@ -2307,6 +2405,7 @@
+@@ -2307,6 +2407,7 @@
              pseudo: None,
              modified_reset: false,
              is_root_element: false,
@@ -8077,7 +8289,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              rules: None,
              attribute_references: crate::dom::AttributeReferences::default(),
              substitution_functions: map,
-@@ -2317,6 +2416,7 @@
+@@ -2317,6 +2418,7 @@
              color_scheme: style_to_derive_from.get_inherited_ui().color_scheme_bits(),
              flags: Cell::new(style_to_derive_from.flags),
              visited_style: None,
@@ -8085,7 +8297,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              % for style_struct in data.active_style_structs():
              ${style_struct.ident}: StyleStructRef::Borrowed(
                  style_to_derive_from.get_${style_struct.name_lower}()
-@@ -2325,6 +2425,50 @@
+@@ -2325,6 +2427,50 @@
          }
      }
  
@@ -8136,7 +8348,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      /// Copy the reset properties from `style`.
      pub fn copy_reset_from(&mut self, style: &'a ComputedValues) {
          % for style_struct in data.active_style_structs():
-@@ -2550,7 +2694,8 @@
+@@ -2550,7 +2696,8 @@
  
      /// Turns this `StyleBuilder` into a proper `ComputedValues` instance.
      pub fn build(self) -> Arc<ComputedValues> {
@@ -8146,7 +8358,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
              self.pseudo,
              self.substitution_functions.custom_properties,
              self.attribute_references,
-@@ -2562,7 +2707,13 @@
+@@ -2562,7 +2709,13 @@
              % for style_struct in data.active_style_structs():
              self.${style_struct.ident}.build(),
              % endfor
@@ -8161,7 +8373,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
      }
  
      /// Get the substitution function maps if necessary.
-@@ -2769,7 +2920,8 @@
+@@ -2769,7 +2922,8 @@
  #[cfg(feature = "gecko")]
  size_of_test!(ComputedValues, 248);
  #[cfg(feature = "servo")]
@@ -8173,7 +8385,7 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-12-08 12:03:17
++++ b/properties/shorthands.rs	2026-12-08 16:29:36
 @@ -229,8 +229,62 @@
              BorderRadius::serialize_rects(widths, heights, dest)
          }
@@ -8237,10 +8449,13 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod corner_shape {
      pub use crate::properties::generated::shorthands::corner_shape::*;
  
-@@ -268,7 +322,391 @@
-         }
-     }
- }
+@@ -265,6 +319,390 @@
+                 self.corner_bottom_left_shape,
+             )
+             .to_css(dest)
++        }
++    }
++}
 +
 +pub mod corner {
 +    pub use crate::properties::generated::shorthands::corner::*;
@@ -8281,7 +8496,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            shape.unwrap_or_else(CornerShape::round),
 +        ))
 +    }
- 
++
 +    pub(super) fn corners_equal(
 +        a: (&BorderCornerRadius, &CornerShape),
 +        b: (&BorderCornerRadius, &CornerShape),
@@ -8622,13 +8837,9 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                self.mask_border_mode.to_css(dest)?;
 +            }
 +            Ok(())
-+        }
-+    }
-+}
-+
- pub mod border_image {
-     pub use crate::properties::generated::shorthands::border_image::*;
- 
+         }
+     }
+ }
 @@ -542,7 +980,6 @@
      }
  }
@@ -8720,7 +8931,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      }
  
      impl<'a> ToCss for LonghandsToSerialize<'a> {
-@@ -797,54 +1250,66 @@
+@@ -797,52 +1250,64 @@
          where
              W: fmt::Write,
          {
@@ -8790,9 +9001,9 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +impl Parse for GapRule {
 +    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 +        parse_border(context, input).map(|(width, style, color)| Self(width, style, color))
-     }
- }
- 
++    }
++}
++
 +impl ToCss for GapRule {
 +    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {
 +        serialize_directional_border(dest, &self.0, &self.1, &self.2)
@@ -8815,13 +9026,11 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +            _ => return Ok(()),
 +        });
-+    }
+     }
 +    RuleList(rules.into_boxed_slice()).to_css(dest)
-+}
-+
- pub mod text_wrap {
-     pub use crate::properties::generated::shorthands::text_wrap::*;
+ }
  
+ pub mod text_wrap {
 @@ -900,7 +1365,7 @@
      pub use crate::properties::generated::shorthands::white_space::*;
  
@@ -9211,17 +9420,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod animation_range {
      pub use crate::properties::generated::shorthands::animation_range::*;
  
-@@ -1868,7 +2586,410 @@
-                 if !can_omit_end {
-                     dest.write_char(' ')?;
-                     end.to_css(dest)?;
-+                }
-+            }
-+            Ok(())
-+        }
-+    }
-+}
-+
+@@ -1875,6 +2593,409 @@
+     }
+ }
+ 
 +// pyro: helper for `timeline-trigger-*-range` shorthands: a simplified pure-percentage `calc()`
 +// equal to 0% (start) or 100% (end) is omitted just like a bare percentage.
 +fn trigger_range_lp_equals_percentage(
@@ -9556,7 +9758,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            for i in 0..len {
 +                if i != 0 {
 +                    dest.write_str(", ")?;
-                 }
++                }
 +                let name = &names[i];
 +                let source = &sources[i];
 +                let activation_start = &activation_starts[i];
@@ -9619,9 +9821,15 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                        active_end.to_css(dest)?;
 +                    }
 +                }
-             }
-             Ok(())
-         }
++            }
++            Ok(())
++        }
++    }
++}
++
+ pub mod transition {
+     pub use crate::properties::generated::shorthands::transition::*;
+ 
 @@ -2092,7 +3213,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
@@ -9690,7 +9898,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  {
                      writer.item(self.background_color)?;
                  }
-@@ -2455,7 +3592,7 @@
+@@ -2455,13 +3592,16 @@
          let mut variant_caps = None;
          let mut weight = None;
          let mut width = None;
@@ -9699,7 +9907,16 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              return Ok(Longhands {
                  font_family: font_family::SpecifiedValue::system_font(sys),
                  font_size: font_size::SpecifiedValue::system_font(sys),
-@@ -2555,12 +3692,6 @@
+                 font_style: font_style::SpecifiedValue::system_font(sys),
+                 font_width: font_width::SpecifiedValue::system_font(sys),
+                 font_weight: font_weight::SpecifiedValue::system_font(sys),
++                #[cfg(feature = "servo")]
++                line_height: LineHeight::system_font(sys),
++                #[cfg(not(feature = "servo"))]
+                 line_height: LineHeight::normal(),
+                 font_kerning: font_kerning::get_initial_specified_value(),
+                 font_language_override: font_language_override::get_initial_specified_value(),
+@@ -2555,12 +3695,6 @@
          where
              W: fmt::Write,
          {
@@ -9712,7 +9929,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2635,6 +3766,12 @@
+@@ -2635,6 +3769,12 @@
                  return Ok(());
              }
  
@@ -9725,7 +9942,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              let font_width = match self.font_width {
                  FontWidth::Keyword(kw) => *kw,
                  FontWidth::Width(percentage) => {
-@@ -2700,7 +3837,7 @@
+@@ -2700,7 +3840,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
                          Some(s) => {
@@ -9734,7 +9951,17 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                              sys = Some(s);
                          },
                          None => {
-@@ -3399,8 +4536,9 @@
+@@ -2719,6 +3859,9 @@
+                 self.font_weight
+             );
+ 
++            #[cfg(feature = "servo")]
++            check!(self.line_height);
++            #[cfg(not(feature = "servo"))]
+             if self.line_height != &LineHeight::normal() {
+                 all = false
+             }
+@@ -3399,8 +4542,9 @@
                      dest.write_str(", ")?;
                  }
  
@@ -9746,7 +9973,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  let has_timing_function = !self.animation_timing_function.0[i].is_ease();
                  let has_delay = !self.animation_delay.0[i].is_zero();
                  let has_iteration_count = !self.animation_iteration_count.0[i].is_one();
-@@ -3455,6 +4593,10 @@
+@@ -3455,6 +4599,10 @@
      pub use crate::properties::generated::shorthands::mask::*;
  
      use super::*;
@@ -9757,7 +9984,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      use crate::parser::Parse;
      use crate::properties::longhands::{
          mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
-@@ -3581,6 +4723,12 @@
+@@ -3581,6 +4729,12 @@
             mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
             mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
             mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
@@ -9770,7 +9997,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -3594,6 +4742,15 @@
+@@ -3594,6 +4748,15 @@
              use style_traits::values::SequenceWriter;
  
              let len = self.mask_image.0.len();
@@ -9786,7 +10013,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3680,20 +4837,10 @@
+@@ -3680,20 +4843,10 @@
  
                  if has_repeat {
                      writer.item(repeat)?;
@@ -9809,10 +10036,14 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  }
  
                  if has_clip && *clip != From::from(*origin) {
-@@ -4172,3 +5319,144 @@
-         }
-     }
- }
+@@ -4168,6 +5321,147 @@
+ 
+             dest.write_str(" / ")?;
+             self.grid_template_columns.to_css(dest)?;
++            Ok(())
++        }
++    }
++}
 +
 +pub mod grid_lanes {
 +    pub use crate::properties::generated::shorthands::grid_lanes::*;
@@ -9950,10 +10181,9 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                writer.item(tracks)?;
 +            }
 +            writer.item(self.grid_lanes_direction)?;
-+            Ok(())
-+        }
-+    }
-+}
+             Ok(())
+         }
+     }
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
 +++ b/properties/shorthands.toml	2026-12-08 12:03:17
@@ -33404,7 +33634,7 @@ diff -ruN a/values/specified/effects.rs b/values/specified/effects.rs
 +}
 diff -ruN a/values/specified/font.rs b/values/specified/font.rs
 --- a/values/specified/font.rs	2026-11-11 19:55:57
-+++ b/values/specified/font.rs	2026-12-08 16:20:44
++++ b/values/specified/font.rs	2026-12-08 17:22:34
 @@ -20,6 +20,7 @@
  use crate::values::specified::calc::{Leaf, PercentageContext};
  use crate::values::specified::length::{FontBaseSize, LengthUnit, LineHeightBase, PX_PER_PT};
@@ -33530,23 +33760,22 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
      Math,
      #[css(skip)]
      None,
-@@ -529,16 +528,9 @@
+@@ -529,15 +528,8 @@
      }
  
      /// Returns true if the font size is the math keyword
 -    #[cfg(feature = "gecko")]
      pub fn is_math(self) -> bool {
          matches!(self, Self::Math)
-     }
+-    }
 -
 -    /// Returns true if the font size is the math keyword
 -    #[cfg(feature = "servo")]
 -    pub fn is_math(self) -> bool {
 -        false
--    }
+     }
  }
  
- #[derive(
 @@ -673,6 +665,7 @@
                  families: list.clone(),
                  is_system_font: false,
@@ -33588,13 +33817,21 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
  /// Allows authors to choose a palette from those supported by a color font
  /// (and potentially @font-palette-values overrides).
 -pub struct FontPalette(Atom);
+-
+-#[allow(missing_docs)]
+-impl FontPalette {
+-    pub fn normal() -> Self {
+-        Self(atom!("normal"))
+-    }
+-    pub fn light() -> Self {
+-        Self(atom!("light"))
 +pub enum GenericFontPalette<P> {
 +    /// `normal`, `light`, `dark` or a `<dashed-ident>`.
 +    Named(Atom),
 +    /// `palette-mix()` mixes the entries of one or more palettes.
 +    Mix(Box<FontPaletteMix<P>>),
 +}
- 
++
 +/// A specified palette retains percentage expressions until the element is styled.
 +pub type FontPalette = GenericFontPalette<crate::values::specified::Percentage>;
 +
@@ -33616,10 +33853,7 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
 +}
 +
 +#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize, ToShmem)]
- #[allow(missing_docs)]
--impl FontPalette {
--    pub fn normal() -> Self {
--        Self(atom!("normal"))
++#[allow(missing_docs)]
 +pub struct PaletteMixItem<P> {
 +    pub palette: GenericFontPalette<P>,
 +    pub weight: Option<P>,
@@ -33640,18 +33874,19 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
 +            ],
 +        })))
      }
--    pub fn light() -> Self {
--        Self(atom!("light"))
+-    pub fn dark() -> Self {
+-        Self(atom!("dark"))
 +}
 +
 +impl crate::values::distance::ComputeSquaredDistance for computed::FontPalette {
 +    fn compute_squared_distance(&self, other: &Self) -> Result<crate::values::distance::SquaredDistance, ()> {
 +        if self == other { Ok(crate::values::distance::SquaredDistance::from_sqrt(0.0)) } else { Err(()) }
      }
--    pub fn dark() -> Self {
--        Self(atom!("dark"))
-+}
-+
+ }
+ 
+-impl Parse for FontPalette {
+-    /// normal | light | dark | dashed-ident
+-    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<FontPalette, ParseError> {
 +impl crate::values::animated::ToAnimatedZero for computed::FontPalette {
 +    fn to_animated_zero(&self) -> Result<Self, ()> { Err(()) }
 +}
@@ -33661,16 +33896,13 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
 +
 +    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
 +        self.map_weights(&|weight| weight.to_computed_value(context))
-     }
++    }
 +
 +    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
 +        computed.map_weights(&crate::values::specified::Percentage::from_computed_value)
 +    }
- }
- 
--impl Parse for FontPalette {
--    /// normal | light | dark | dashed-ident
--    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<FontPalette, ParseError> {
++}
++
 +impl crate::values::resolved::ToResolvedValue for computed::FontPalette {
 +    type ResolvedValue = Self;
 +
@@ -33814,6 +34046,97 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
      }
  }
  
+@@ -1968,8 +2131,33 @@
+ }
+ 
+ /// A specified value for the `line-height` property.
+-pub type LineHeight = GenericLineHeight<NonNegativeNumber, NonNegativeLengthPercentage>;
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
++#[repr(C, u8)]
++#[typed(todo_derive_fields)]
++pub enum LineHeight {
++    /// `normal`
++    Normal,
++    /// `<number>`
++    Number(NonNegativeNumber),
++    /// `<length-percentage>`
++    Length(NonNegativeLengthPercentage),
++    /// A system font's line-height (`normal` at computed time).
++    #[cfg(feature = "servo")]
++    #[css(skip)]
++    System(SystemFont),
++}
+ 
++impl LineHeight {
++    /// Returns `normal`.
++    #[inline]
++    pub fn normal() -> Self {
++        Self::Normal
++    }
++
++    #[cfg(feature = "servo")]
++    system_font_methods!(LineHeight);
++}
++
+ /// Parses a line height <number> value. Percentages in <number>-typed calc expressions
+ /// are allowed in the `line-height` property, relative to the computed value of 1em.
+ /// https://drafts.csswg.org/css-inline/#line-height-property
+@@ -1989,14 +2177,14 @@
+ impl Parse for LineHeight {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         if let Ok(v) = input.try_parse(|input| parse_line_height_number(context, input)) {
+-            return Ok(GenericLineHeight::Number(v));
++            return Ok(LineHeight::Number(v));
+         }
+         if let Ok(v) = input.try_parse(|input| NonNegativeLengthPercentage::parse(context, input)) {
+-            return Ok(GenericLineHeight::Length(v));
++            return Ok(LineHeight::Length(v));
+         }
+         let ident = input.expect_ident()?;
+         match_ignore_ascii_case! { &ident,
+-            "normal" => Ok(GenericLineHeight::Normal),
++            "normal" => Ok(LineHeight::Normal),
+             _ => Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
+         }
+     }
+@@ -2036,8 +2224,10 @@
+     #[inline]
+     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+         match self {
+-            GenericLineHeight::Normal => GenericLineHeight::Normal,
+-            GenericLineHeight::Number(number) => {
++            LineHeight::Normal => GenericLineHeight::Normal,
++            #[cfg(feature = "servo")]
++            LineHeight::System(..) => GenericLineHeight::Normal,
++            LineHeight::Number(number) => {
+                 let value = match number.as_calc() {
+                     None => number.to_computed_value(context).0,
+                     Some(calc) => {
+@@ -2061,7 +2251,7 @@
+                 };
+                 GenericLineHeight::Number(NonNegative(value))
+             },
+-            GenericLineHeight::Length(non_negative_lp) => {
++            LineHeight::Length(non_negative_lp) => {
+                 let result = match non_negative_lp.0 {
+                     LengthPercentage::Length(ref length) => {
+                         resolve_line_height_length(context, *length)
+@@ -2085,12 +2275,12 @@
+     #[inline]
+     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+         match *computed {
+-            GenericLineHeight::Normal => GenericLineHeight::Normal,
++            GenericLineHeight::Normal => LineHeight::Normal,
+             GenericLineHeight::Number(ref number) => {
+-                GenericLineHeight::Number(NonNegativeNumber::from_computed_value(number))
++                LineHeight::Number(NonNegativeNumber::from_computed_value(number))
+             },
+             GenericLineHeight::Length(ref length) => {
+-                GenericLineHeight::Length(NoCalcLength::from_computed_value(&length.0).into())
++                LineHeight::Length(NoCalcLength::from_computed_value(&length.0).into())
+             },
+         }
+     }
 diff -ruN a/values/specified/grid.rs b/values/specified/grid.rs
 --- a/values/specified/grid.rs	2026-11-11 19:55:57
 +++ b/values/specified/grid.rs	2026-12-03 16:26:12
