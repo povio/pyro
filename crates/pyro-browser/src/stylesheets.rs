@@ -182,8 +182,10 @@ impl Browser {
             let dom = bindings.dom.borrow();
             let attr = |name| dom.get_attribute(node, name).ok().flatten();
             let enabled = dom.is_connected(node).unwrap_or(false)
-                && attr("rel")
-                    .is_some_and(|r| r.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case("stylesheet")))
+                && attr("rel").is_some_and(|r| {
+                    let has = |tok: &str| r.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case(tok));
+                    has("stylesheet") && (!has("alternate") || attr("title").is_some_and(|t| !t.is_empty()))
+                })
                 && !dom.has_attribute(node, "disabled").unwrap_or(false)
                 && attr("type").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css"));
             enabled
