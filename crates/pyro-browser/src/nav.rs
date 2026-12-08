@@ -431,6 +431,60 @@ pub struct PageNav {
     /// The current document's ancestor origins list, made when it committed
     /// (`FrameHost::store_ancestor_origins`): `location.ancestorOrigins`.
     ancestor_origins: RefCell<Vec<String>>,
+    /// WICG Speculation Measurement (`performance.getSpeculations()`): preconnects, preloads,
+    /// enacted speculation-rule navigations, and same-origin `navigationDestinationURL`.
+    speculations: RefCell<Speculations>,
+}
+
+#[derive(Clone, Default)]
+struct Speculations {
+    navigation_destination_url: Option<String>,
+    navigations: Vec<SpeculationNavEntry>,
+    preconnects: Vec<SpeculationPreconnectEntry>,
+    preloads: Vec<SpeculationPreloadEntry>,
+    next_preload_id: u64,
+}
+
+#[derive(Clone)]
+struct SpeculationNavEntry {
+    kind: &'static str,
+    url: String,
+    eagerness: &'static str,
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
+struct SpeculationPreconnectEntry {
+    origin: String,
+    crossorigin: &'static str,
+    earlyhint: bool,
+}
+
+#[derive(Clone)]
+struct SpeculationPreloadEntry {
+    id: u64,
+    url: String,
+    as_attr: String,
+    crossorigin: &'static str,
+    earlyhint: bool,
+    used: Option<f64>,
+}
+
+pub(crate) fn crossorigin_mode(attr: Option<&str>) -> &'static str {
+    match attr {
+        None => "none",
+        Some(s) if s.trim().eq_ignore_ascii_case("use-credentials") => "use-credentials",
+        Some(_) => "anonymous",
+    }
+}
+
+pub(crate) fn eagerness_name(e: crate::speculation_rules::Eagerness) -> &'static str {
+    match e {
+        crate::speculation_rules::Eagerness::Immediate => "immediate",
+        crate::speculation_rules::Eagerness::Eager => "eager",
+        crate::speculation_rules::Eagerness::Moderate => "moderate",
+        crate::speculation_rules::Eagerness::Conservative => "conservative",
+    }
 }
 
 /// What the listeners of a Navigation API `navigate` event decided.
@@ -552,6 +606,7 @@ impl PageNav {
             container_policy_pending: Cell::new(None),
             container_policy: Cell::new(None),
             ancestor_origins: RefCell::new(Vec::new()),
+            speculations: RefCell::new(Speculations::default()),
         });
         nav.joint.members.borrow_mut().push(Rc::downgrade(&nav));
         nav
@@ -987,6 +1042,7 @@ impl PageNav {
         let traversal_from = self.traversal_from.take();
         self.container_policy.set(self.container_policy_pending.take());
         self.ancestor_origins.borrow_mut().clear();
+        *self.speculations.borrow_mut() = Speculations::default();
         // The document this navigation leaves is still the frame's: what its entries need later.
         let leaving = self.page_dom.borrow().upgrade().filter(|p| p.dom.try_borrow().is_ok()).map(|p| {
             let origin = Some(p.origin_key()).filter(|k| !k.starts_with("opaque"));
@@ -1386,6 +1442,147 @@ impl PageNav {
 
     pub(crate) fn set_document(&self, document: Option<(DomRef, NodeId)>) {
         *self.document.borrow_mut() = document;
+    }
+
+    /// Records a `<link rel=preconnect>` or HTTP `Link: ...; rel=preconnect` for `performance.getSpeculations()`.
+    pub(crate) fn record_preconnect(&self, url: &str, crossorigin: Option<&str>, earlyhint: bool) {
+        let Ok(parsed) = url::Url::parse(url) else { return };
+        if !parsed.origin().is_tuple() {
+            return;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        let crossorigin = crossorigin_mode(crossorigin);
+        let mut spec = self.speculations.borrow_mut();
+        if spec.preconnects.iter().any(|p| p.origin == origin && p.crossorigin == crossorigin) {
+            return;
+        }
+        spec.preconnects.push(SpeculationPreconnectEntry { origin, crossorigin, earlyhint });
+    }
+
+    /// Records a `rel=preload` entry (pre-redirect URL) and returns its internal ID.
+    pub(crate) fn record_preload(
+        &self,
+        url: String,
+        as_attr: String,
+        crossorigin: Option<&str>,
+        earlyhint: bool,
+    ) -> u64 {
+        let crossorigin = crossorigin_mode(crossorigin);
+        let mut spec = self.speculations.borrow_mut();
+        if let Some(existing) = spec
+            .preloads
+            .iter()
+            .find(|p| p.url == url && p.as_attr == as_attr && p.crossorigin == crossorigin && p.earlyhint == earlyhint)
+        {
+            return existing.id;
+        }
+        spec.next_preload_id += 1;
+        let id = spec.next_preload_id;
+        spec.preloads.push(SpeculationPreloadEntry {
+            id,
+            url,
+            as_attr,
+            crossorigin,
+            earlyhint,
+            used: None,
+        });
+        id
+    }
+
+    /// Marks the recorded preload `id` as consumed at `performance.now()`.
+    pub(crate) fn mark_preload_used(&self, id: u64) {
+        let now = self.now_ms();
+        let mut spec = self.speculations.borrow_mut();
+        if let Some(entry) = spec.preloads.iter_mut().find(|p| p.id == id && p.used.is_none()) {
+            entry.used = Some(now);
+        }
+    }
+
+    /// Records an enacted speculation-rule navigation (`"prefetch"` or `"prerender"`).
+    pub(crate) fn record_navigation(
+        &self,
+        kind: &'static str,
+        url: String,
+        eagerness: crate::speculation_rules::Eagerness,
+        tags: Option<Vec<String>>,
+    ) {
+        let mut spec = self.speculations.borrow_mut();
+        if spec.navigations.iter().any(|n| n.kind == kind && n.url == url) {
+            return;
+        }
+        spec.navigations.push(SpeculationNavEntry {
+            kind,
+            url,
+            eagerness: eagerness_name(eagerness),
+            tags: tags.filter(|t| !t.is_empty()),
+        });
+    }
+
+    /// Sets `navigationDestinationURL` right before unloading for a committing cross-document navigation.
+    pub(crate) fn set_navigation_destination_url(&self, url: Option<String>) {
+        self.speculations.borrow_mut().navigation_destination_url = url;
+    }
+
+    /// Builds a fresh plain JS object snapshot for `performance.getSpeculations()`.
+    pub(crate) fn speculations_js<'s>(&self, s: &Scope<'s>) -> JsResult<Value<'s>> {
+        let spec = self.speculations.borrow().clone();
+        let root = s.object();
+        let dest = match spec.navigation_destination_url {
+            Some(ref u) => s.string(u),
+            None => s.null(),
+        };
+        root.set_atom("navigationDestinationURL", dest)?;
+
+        let nav_vals: Vec<Value<'s>> = spec
+            .navigations
+            .iter()
+            .map(|n| {
+                let obj = s.object();
+                obj.set_atom("eagerness", s.string(n.eagerness))?;
+                let tags_val = match &n.tags {
+                    Some(tags) => {
+                        let items: Vec<Value<'s>> = tags.iter().map(|t| s.string(t)).collect();
+                        s.array(&items)?.value()
+                    }
+                    None => s.null(),
+                };
+                obj.set_atom("tags", tags_val)?;
+                obj.set_atom("type", s.string(n.kind))?;
+                obj.set_atom("url", s.string(&n.url))?;
+                Ok(obj.value())
+            })
+            .collect::<JsResult<Vec<_>>>()?;
+        root.set_atom("navigations", s.array(&nav_vals)?.value())?;
+
+        let preconnect_vals: Vec<Value<'s>> = spec
+            .preconnects
+            .iter()
+            .map(|p| {
+                let obj = s.object();
+                obj.set_atom("crossorigin", s.string(p.crossorigin))?;
+                obj.set_atom("earlyhint", s.boolean(p.earlyhint))?;
+                obj.set_atom("origin", s.string(&p.origin))?;
+                Ok(obj.value())
+            })
+            .collect::<JsResult<Vec<_>>>()?;
+        root.set_atom("preconnects", s.array(&preconnect_vals)?.value())?;
+
+        let preload_vals: Vec<Value<'s>> = spec
+            .preloads
+            .iter()
+            .map(|p| {
+                let obj = s.object();
+                obj.set_atom("as", s.string(&p.as_attr))?;
+                obj.set_atom("crossorigin", s.string(p.crossorigin))?;
+                obj.set_atom("earlyhint", s.boolean(p.earlyhint))?;
+                obj.set_atom("url", s.string(&p.url))?;
+                obj.set_atom("used", p.used.map_or_else(|| s.null(), |ms| s.number(ms)))?;
+                Ok(obj.value())
+            })
+            .collect::<JsResult<Vec<_>>>()?;
+        root.set_atom("preloads", s.array(&preload_vals)?.value())?;
+
+        Ok(root.value())
     }
 
     pub(crate) fn set_current_local_required_csp(&self, policy: Option<String>) {
@@ -4282,6 +4479,7 @@ impl JsClass for Performance {
             resolve.call(Some(promise), &[result.value()])
         });
         def.method("bind", 1, |s, p, a| pyro_webapi::performance::bind_callback(s, &p.target.page, &a));
+        def.method("getSpeculations", 0, |s, p, _a| p.nav.speculations_js(s));
     }
 }
 

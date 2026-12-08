@@ -651,6 +651,15 @@ impl Browser {
             cookie_indices: None,
             state: State::Pending { waiter: None, cancel: None },
         });
+        let nav_tags: Vec<String> = candidate.tags().into_iter().flatten().collect();
+        if let Some(d) = self.doc(page) {
+            d.nav.record_navigation(
+                "prefetch",
+                candidate.url.to_string(),
+                candidate.declared_eagerness,
+                (!nav_tags.is_empty()).then_some(nav_tags),
+            );
+        }
         let request = FetchRequest {
             accept_signature: None,
             ch_width: None,

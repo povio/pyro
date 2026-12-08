@@ -466,6 +466,7 @@ impl Dom {
                         .any(|t| {
                             t.eq_ignore_ascii_case("modulepreload")
                                 || t.eq_ignore_ascii_case("preload")
+                                || t.eq_ignore_ascii_case("preconnect")
                                 || t.eq_ignore_ascii_case("prefetch")
                                 || t.eq_ignore_ascii_case("manifest")
                                 || t.eq_ignore_ascii_case("icon")

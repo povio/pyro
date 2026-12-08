@@ -3439,6 +3439,11 @@ impl Browser {
         let vt_blocked = self.view_transition_blocked_next.take() == Some(page) || cross_redirect;
         let old_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
         let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect, vt_blocked);
+        let same_origin_dest = (unreachable.is_none() && origin != "null")
+            && self.doc(page).is_some_and(|d| d.main_frame.origin == origin);
+        if let Some(d) = self.doc(page) {
+            d.nav.set_navigation_destination_url(same_origin_dest.then(|| opts.url.clone()));
+        }
         if history == HistoryHandling::Reload {
             if let Some(d) = self.doc(page) {
                 d.nav.persist_scroll();
@@ -4289,6 +4294,7 @@ impl Browser {
             self.emit(page_id, PageEvent::RealmDestroyed { frame_id: frame_id.clone(), realm: id });
         }
         nav.restore_from_bfcache(index, entry, leaving_entry.as_ref(), cached.nav_hooks, cached.nav_modules);
+        nav.set_navigation_destination_url(None);
         nav.set_document(Some((cached.dom, cached.document)));
         nav.set_page_dom(&cached.page_dom);
         self.sync_root(page_id);

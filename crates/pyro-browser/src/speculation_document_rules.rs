@@ -175,6 +175,58 @@ fn in_flat_tree(dom: &Dom, node: NodeId) -> bool {
     false
 }
 
+/// Whether `node` has any rendered descendant when it has `display: contents`.
+fn has_rendered_descendant(dom: &Dom, layout: &pyro_dom::layout::Layout, root: NodeId, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
+    let children: Vec<NodeId> = if dom.element(root).is_ok_and(|e| e.is_html() && &*e.name.local == "slot") {
+        let slotted = dom.assigned_nodes(root, true).unwrap_or_default();
+        if slotted.is_empty() {
+            dom.children(root).map(|it| it.collect()).unwrap_or_default()
+        } else {
+            slotted
+        }
+    } else if let Some(shadow) = dom.shadow_root(root).ok().flatten() {
+        dom.children(shadow).map(|it| it.collect()).unwrap_or_default()
+    } else {
+        dom.children(root).map(|it| it.collect()).unwrap_or_default()
+    };
+    for child in children {
+        if dom
+            .node(child)
+            .is_ok_and(|n| matches!(&n.kind, pyro_dom::NodeKind::Text(t) if !t.is_empty()))
+        {
+            return true;
+        }
+        if dom.element(child).is_err() {
+            continue;
+        }
+        if !in_flat_tree(dom, child)
+            || !layout.check_visibility(dom, child, Default::default())
+            || layout.in_display_locked_contents(dom, child)
+        {
+            continue;
+        }
+        if !layout.is_display_contents(dom, child) || has_rendered_descendant(dom, layout, child, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `node` (an `<a>` or `<area>`) is rendered: visible, not display-locked, and if
+/// `display: contents`, has at least one rendered descendant in the flat tree.
+fn link_is_rendered(dom: &Dom, layout: &pyro_dom::layout::Layout, node: NodeId) -> bool {
+    if !layout.check_visibility(dom, node, Default::default()) || layout.in_display_locked_contents(dom, node) {
+        return false;
+    }
+    if layout.is_display_contents(dom, node) {
+        return has_rendered_descendant(dom, layout, node, 0);
+    }
+    true
+}
+
 /// The `<a>` / `<area>` elements with an `href` under `root`, shadow trees included, in tree order.
 fn collect_link_nodes(dom: &Dom, root: NodeId, out: &mut Vec<NodeId>) {
     let Ok(nodes) = dom.descendants(root) else { return };
@@ -211,9 +263,9 @@ fn document_links(dom: &Dom, layout: &pyro_dom::layout::Layout, root: NodeId, do
         if !in_flat_tree(dom, node) {
             continue;
         }
-        // Without a box (display: none, up the flat tree) or in skipped contents: not a link
-        // anyone can follow.
-        if !layout.check_visibility(dom, node, Default::default()) || layout.in_display_locked_contents(dom, node) {
+        // Without a box (display: none, up the flat tree, or empty/all-hidden display: contents)
+        // or in skipped contents: not a link anyone can follow.
+        if !link_is_rendered(dom, layout, node) {
             continue;
         }
         let referrer_policy = if rel_has(rel, "noreferrer") {
@@ -299,7 +351,8 @@ impl Browser {
         };
         for candidate in self.speculation_candidates(page) {
             if candidate.eagerness != Eagerness::Immediate && reached(candidate.eagerness, &candidate.url) {
-                out.push(Candidate { eagerness: Eagerness::Immediate, ..candidate });
+                let declared_eagerness = candidate.declared_eagerness;
+                out.push(Candidate { eagerness: Eagerness::Immediate, declared_eagerness, ..candidate });
             }
         }
         let rules = self.speculation_document_rules(page);
@@ -351,6 +404,7 @@ impl Browser {
                     action: document_rule.action,
                     url: link.url.clone(),
                     eagerness: Eagerness::Immediate,
+                    declared_eagerness: rule.eagerness,
                     referrer_policy: rule.referrer_policy.or(link.referrer_policy),
                     tag: document_rule.tag.clone(),
                     set_tag: document_rule.set_tag.clone(),

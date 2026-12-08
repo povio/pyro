@@ -609,6 +609,8 @@ pub struct Candidate {
     pub action: Action,
     pub url: Url,
     pub eagerness: Eagerness,
+    /// Declared rule eagerness (kept even when document-rules marks an interacted link `Immediate`).
+    pub declared_eagerness: Eagerness,
     pub referrer_policy: Option<ReferrerPolicy>,
     /// The rule's `tag`, else the set's.
     pub tag: Option<String>,
@@ -688,6 +690,7 @@ fn candidates_of(entries: &[RuleSetEntry]) -> Vec<Candidate> {
                         action,
                         url: url.clone(),
                         eagerness: rule.eagerness,
+                        declared_eagerness: rule.eagerness,
                         referrer_policy: rule.referrer_policy,
                         tag: tag.clone(),
                         set_tag: entry.set.tag.clone(),

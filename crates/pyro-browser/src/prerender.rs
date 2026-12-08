@@ -484,6 +484,15 @@ impl Browser {
             activation_beacon: None,
             accept_ch: None,
         });
+        let nav_tags: Vec<String> = candidate.tags().into_iter().flatten().collect();
+        if let Some(d) = self.doc(page) {
+            d.nav.record_navigation(
+                "prerender",
+                candidate.url.to_string(),
+                candidate.declared_eagerness,
+                (!nav_tags.is_empty()).then_some(nav_tags),
+            );
+        }
         let opts = NavigateOpts {
             post: None,
             url: url.to_string(),
@@ -943,6 +952,13 @@ impl Browser {
             }
         }
         // The documents the tab shows leave: `pagehide`, `visibilitychange`, `unload`.
+        let same_origin_dest = self.page(p).is_some_and(|pre| {
+            pre.main_frame.origin != "null"
+                && self.doc(page).is_some_and(|d| d.main_frame.origin == pre.main_frame.origin)
+        });
+        if let Some(d) = self.doc(page) {
+            d.nav.set_navigation_destination_url(same_origin_dest.then(|| opts.url.clone()));
+        }
         self.unload_documents(page);
         // The names the tab has: those that meant it, and what the embedder calls it.
         let sources = self.take_aliases_to(tab);

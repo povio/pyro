@@ -1562,6 +1562,11 @@ impl Layout {
         !self.style.is_hidden(dom, el, opts)
     }
 
+    /// Whether `el` has computed `display: contents`.
+    pub fn is_display_contents(&self, dom: &Dom, el: NodeId) -> bool {
+        self.computed(dom, el).display_contents
+    }
+
     /// `Element.checkVisibility()` as script asks it (CSSOM View, CSS Contain 2 § 4.1):
     /// [`Self::check_visibility`] and: an element with no box (`display: contents`) is not
     /// visible; nor is one in the skipped contents of a `content-visibility: hidden` ancestor (the

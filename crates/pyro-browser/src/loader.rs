@@ -1301,8 +1301,8 @@ impl ResourceLoader for NetLoader {
                             &h.url,
                         );
                         // Fetch / HTML: Link headers on subresources ignore `referrerpolicy` and use
-                        // `no-referrer` (and do not trigger prefetch).
-                        links.retain(|l| l.kind != ResourceKind::Prefetch);
+                        // `no-referrer` (and do not trigger prefetch or document preconnect tracking).
+                        links.retain(|l| l.kind != ResourceKind::Prefetch && !l.is_preconnect);
                         for l in &mut links {
                             l.referrer_policy = Some(pyro_net::ReferrerPolicy::NoReferrer);
                         }
