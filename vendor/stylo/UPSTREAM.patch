@@ -4828,12 +4828,15 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  }
 diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
 --- a/properties/helpers.mako.rs	2026-11-11 19:55:57
-+++ b/properties/helpers.mako.rs	2026-11-27 22:59:03
-@@ -55,6 +55,23 @@
++++ b/properties/helpers.mako.rs	2026-12-08 07:35:40
+@@ -55,6 +55,26 @@
                      CSSWideKeyword::Initial => {
                          % if not property.style_struct.inherited:
                              declaration.debug_crash("Unexpected initial or unset for non-inherited property");
-+                        % elif engine == "servo" and property.name in ("font-size", "stroke-width"):
++                        % elif engine == "servo" and property.name == "font-size":
++                            let value = get_initial_specified_value().to_computed_value(context);
++                            context.builder.set_${property.ident}(value);
++                        % elif engine == "servo" and property.name == "stroke-width":
 +                            if context.builder.effective_zoom.is_one() {
 +                                context.builder.reset_${property.ident}();
 +                            } else {
@@ -4853,7 +4856,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                          % else:
                              context.builder.reset_${property.ident}();
                          % endif
-@@ -64,7 +81,17 @@
+@@ -64,7 +84,17 @@
                      % endif
                      CSSWideKeyword::Inherit => {
                          % if not property.style_struct.inherited:
@@ -4871,7 +4874,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                          % endif
                          % if property.is_zoom_dependent():
                              if !context.builder.effective_zoom_for_inheritance.is_one() {
-@@ -111,6 +138,9 @@
+@@ -111,6 +141,9 @@
          }
          % endif
  
@@ -4881,7 +4884,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
          % if property.vector and not property.vector.simple_bindings and engine == "gecko":
              // In the case of a vector property we want to pass down an
              // iterator so that this can be computed without allocation.
-@@ -133,9 +163,12 @@
+@@ -133,9 +166,12 @@
              % else:
              let computed = specified_value.to_computed_value(context);
              % endif
@@ -4895,7 +4898,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
      }
  
      pub fn parse_declared(
-@@ -613,7 +646,13 @@
+@@ -613,7 +649,13 @@
          % if shorthand.kind == "four_sides":
          ${self.four_sides_shorthand(shorthand)}
          % endif
@@ -4910,15 +4913,10 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
          ${self.single_border_shorthand(shorthand)}
          % endif
          % if "IS_LEGACY_SHORTHAND" in shorthand.flags:
-@@ -650,6 +689,48 @@
-                 dest.write_char(' ')?;
-                 second.to_css(dest)?;
-             }
-+            Ok(())
-+        }
-+    }
-+</%def>
-+
+@@ -655,6 +697,48 @@
+     }
+ </%def>
+ 
 +<%def name="gap_inset_shorthand(shorthand)">
 +    <% count = {"inset_single": 1, "inset_pair": 2, "inset_quad": 4}[shorthand.kind] %>
 +    type Inset = crate::values::specified::length::RuleInset;
@@ -4956,10 +4954,15 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
 +            self.${prop.ident}.to_css(dest)?;
 +            % endfor
 +            % endif
-             Ok(())
-         }
-     }
-@@ -692,13 +773,37 @@
++            Ok(())
++        }
++    }
++</%def>
++
+ <%def name="four_sides_shorthand(shorthand)">
+     use crate::values::generics::rect::Rect;
+ 
+@@ -692,13 +776,37 @@
      }
  </%def>
  
@@ -4998,7 +5001,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
              ${shorthand.sub_properties[0].ident}: width,
              ${shorthand.sub_properties[1].ident}: style,
              ${shorthand.sub_properties[2].ident}: color,
-@@ -707,7 +812,12 @@
+@@ -707,7 +815,12 @@
  
      impl<'a> ToCss for LonghandsToSerialize<'a>  {
          fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result where W: fmt::Write {
@@ -24881,6 +24884,108 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
          if !self.sink.is_zero() {
              dest.write_char(' ')?;
              self.sink.to_css(dest)?;
+diff -ruN a/values/generics/transform.rs b/values/generics/transform.rs
+--- a/values/generics/transform.rs	2026-11-11 19:55:57
++++ b/values/generics/transform.rs	2026-12-08 07:36:08
+@@ -678,14 +678,35 @@
+     fn to_f64(&self) -> Result<f64, ()> {
+         Ok(*self as f64)
+     }
++}
++
++/// Convert an integer type into an accumulation count.
++pub trait ToCount {
++    /// Return the count as a `u64`.
++    fn to_count(&self) -> Result<u64, ()>;
+ }
+ 
++impl ToCount for crate::values::specified::Integer {
++    #[inline]
++    fn to_count(&self) -> Result<u64, ()> {
++        self.get().map(|v| v.max(0) as u64).ok_or(())
++    }
++}
++
++impl ToCount for computed::Integer {
++    #[inline]
++    fn to_count(&self) -> Result<u64, ()> {
++        Ok((*self).max(0) as u64)
++    }
++}
++
+ impl<Angle, Number, Length, Integer, LoP> ToMatrix
+     for TransformOperation<Angle, Number, Length, Integer, LoP>
+ where
+     Angle: Zero + ToRadians + Clone,
+     Number: PartialEq + Clone + ToFloat + ToFloat,
+     Length: ToAbsoluteLength,
++    Integer: ToCount,
+     LoP: Zero + ToAbsoluteLength + ZeroNoPercent,
+ {
+     #[inline]
+@@ -694,6 +715,16 @@
+         match *self {
+             Translate3D(..) | TranslateZ(..) | Rotate3D(..) | RotateX(..) | RotateY(..)
+             | RotateZ(..) | Scale3D(..) | ScaleZ(..) | Perspective(..) | Matrix3D(..) => true,
++            InterpolateMatrix {
++                ref from_list,
++                ref to_list,
++                ..
++            }
++            | AccumulateMatrix {
++                ref from_list,
++                ref to_list,
++                ..
++            } => from_list.0.iter().any(|op| op.is_3d()) || to_list.0.iter().any(|op| op.is_3d()),
+             _ => false,
+         }
+     }
+@@ -786,14 +817,37 @@
+             ),
+             Matrix3D(ref m) => m.clone().try_into()?,
+             Matrix(ref m) => m.clone().try_into()?,
+-            InterpolateMatrix { .. } | AccumulateMatrix { .. } => {
+-                // TODO: Convert InterpolateMatrix/AccumulateMatrix into a valid Transform3D by
+-                // the reference box and do interpolation on these two Transform3D matrices.
+-                // Both Gecko and Servo don't support this for computing distance, and Servo
+-                // doesn't support animations on InterpolateMatrix/AccumulateMatrix, so
+-                // return an identity matrix.
+-                // Note: DOMMatrix doesn't go into this arm.
+-                Transform3D::identity()
++            InterpolateMatrix {
++                ref from_list,
++                ref to_list,
++                progress,
++            } => {
++                use crate::values::computed::transform::Matrix3D as AnimatedMatrix3D;
++                use crate::values::animated::{Animate, Procedure};
++                let (m1, _) = from_list.to_transform_3d_matrix_f64(reference_box)?;
++                let (m2, _) = to_list.to_transform_3d_matrix_f64(reference_box)?;
++                let a1: AnimatedMatrix3D = m1.cast::<f32>().into();
++                let a2: AnimatedMatrix3D = m2.cast::<f32>().into();
++                let res = a1
++                    .animate(&a2, Procedure::Interpolate { progress: progress.0 as f64 })
++                    .unwrap_or(if progress.0 < 0.5 { a1 } else { a2 });
++                res.try_into()?
++            },
++            AccumulateMatrix {
++                ref from_list,
++                ref to_list,
++                ref count,
++            } => {
++                use crate::values::computed::transform::Matrix3D as AnimatedMatrix3D;
++                use crate::values::animated::{Animate, Procedure};
++                let (m1, _) = from_list.to_transform_3d_matrix_f64(reference_box)?;
++                let (m2, _) = to_list.to_transform_3d_matrix_f64(reference_box)?;
++                let a1: AnimatedMatrix3D = m1.cast::<f32>().into();
++                let a2: AnimatedMatrix3D = m2.cast::<f32>().into();
++                let res = a1
++                    .animate(&a2, Procedure::Accumulate { count: count.to_count()? })
++                    .unwrap_or(a1);
++                res.try_into()?
+             },
+         };
+         Ok(matrix)
 diff -ruN a/values/mod.rs b/values/mod.rs
 --- a/values/mod.rs	2026-11-11 19:55:57
 +++ b/values/mod.rs	2026-12-03 21:11:00
