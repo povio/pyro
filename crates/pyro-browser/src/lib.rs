@@ -733,6 +733,9 @@ pub struct DocumentState {
     /// so without `allow-same-origin` it is opaque and the initial about:blank Window is not
     /// reused.
     pub(crate) committing_csp_sandbox: Option<frames::Sandbox>,
+    /// True when the navigation about to commit renders an inline plugin document (e.g. PDF)
+    /// that must have an opaque origin per HTML § 7.6.8 without inheriting sandbox flags.
+    pub(crate) committing_opaque_plugin: bool,
     /// Container `sandbox` attribute snapshotted when the committing iframe navigation began
     /// (HTML "beginning navigation": mutating `iframe.sandbox` while a load is in flight does not
     /// retroactively alter that load's sandboxing flags).
@@ -2312,6 +2315,7 @@ impl Browser {
                 required_csp: None,
                 committing_required_csp: None,
                 committing_csp_sandbox: None,
+                committing_opaque_plugin: false,
                 committing_sandbox: None,
                 csp_sandbox: None,
                 enforce_required_csp: None,
@@ -2541,6 +2545,9 @@ impl Browser {
                 }
                 if let Some(dom) = &p.main_frame.page_dom {
                     dom.set_document_isolation(opener_isolation);
+                    if ticket.explicit_blank() {
+                        dom.note_blank_requested();
+                    }
                     let opener_key = p.frames.opener_frame.get().unwrap_or_else(|| crate::frames::FrameKey::from(opener));
                     if !p.main_frame.sandbox.opaque && origin.0 != "null" {
                         if let Some(creator) = p.frames.opener.borrow().as_ref().and_then(|w| w.upgrade()).and_then(|h| h.page_dom(opener_key)) {
@@ -3444,6 +3451,7 @@ impl Browser {
         let required_csp = self.doc_mut(page).and_then(|mut p| p.committing_required_csp.take());
         let required_dp = self.doc_mut(page).and_then(|mut p| p.committing_required_document_policy.take());
         let csp_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_csp_sandbox.take());
+        let plugin_opaque = self.doc_mut(page).is_some_and(|mut p| std::mem::take(&mut p.committing_opaque_plugin));
         let queued_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_sandbox.take());
         // `pageswap` at the document being replaced, then it (and its frames) unloads.
         let cross_redirect = self.cross_origin_redirect_next.take() == Some(page);
@@ -3561,23 +3569,30 @@ impl Browser {
         };
         // Attribute changes do not alter the active document's policy. Apply
         // the owner and ancestor restrictions when the next document commits.
+        let is_blank = matches_about_blank(&opts.url);
+        let is_srcdoc = matches_about_srcdoc(&opts.url);
         let mut sandbox = if let Some(owner) = self.doc(page).and_then(|d| d.main_frame.owner) {
             let mut flags = queued_sandbox
                 .unwrap_or_else(|| frames::Sandbox::parse(host.dom.borrow().get_attribute(owner, "sandbox").ok().flatten()));
+            if is_blank || is_srcdoc {
+                let (csp_attr, is_iframe) = {
+                    let dom = host.dom.borrow();
+                    let is_iframe = dom.element(owner).is_ok_and(|el| el.is_html() && &*el.name.local == "iframe");
+                    (dom.get_attribute(owner, "csp").ok().flatten().map(str::to_owned), is_iframe)
+                };
+                if is_iframe {
+                    let parent_key = host.parent_key(page);
+                    let parent_req = self.doc(parent_key).and_then(|d| d.required_csp.clone());
+                    let parent_url = inherited.as_ref().map_or("about:blank", |f| f.url.as_str());
+                    if let Some(req) = crate::csp_embedded::required_policy(csp_attr.as_deref(), parent_req.as_deref(), parent_url) {
+                        if let Some(csp_flags) = frames::Sandbox::from_csp(&req) {
+                            flags.merge(csp_flags);
+                        }
+                    }
+                }
+            }
             if let Some(parent) = &inherited {
-                flags.opaque |= parent.sandbox.opaque;
-                flags.scripts_disabled |= parent.sandbox.scripts_disabled;
-                flags.automatic_features_blocked |= parent.sandbox.automatic_features_blocked;
-                flags.popups_blocked |= parent.sandbox.popups_blocked;
-                flags.navigation_blocked |= parent.sandbox.navigation_blocked;
-                flags.top_navigation_blocked |= parent.sandbox.top_navigation_blocked;
-                flags.top_navigation_needs_activation |= parent.sandbox.top_navigation_needs_activation;
-                flags.document_domain_blocked |= parent.sandbox.document_domain_blocked;
-                flags.forms_blocked |= parent.sandbox.forms_blocked;
-                flags.propagates_to_popups |= parent.sandbox.propagates_to_popups;
-                flags.downloads_blocked |= parent.sandbox.downloads_blocked;
-                flags.storage_access_blocked |= parent.sandbox.storage_access_blocked;
-                flags.presentation_blocked |= parent.sandbox.presentation_blocked;
+                flags.merge(parent.sandbox);
             }
             flags
         } else {
@@ -3595,8 +3610,6 @@ impl Browser {
             sandbox.opaque |= flags.opaque;
         }
         self.doc_mut(page).ok_or(JsError::ContextDestroyed)?.main_frame.sandbox = sandbox;
-        let is_blank = matches_about_blank(&opts.url);
-        let is_srcdoc = matches_about_srcdoc(&opts.url);
         let popup_about = if is_blank && page.child.is_none() {
             self.page(page.page)
                 .and_then(|p| p.popup.as_ref().and_then(|t| t.take_navigator_about_base(&opts.url)))
@@ -3605,7 +3618,7 @@ impl Browser {
         };
         let traverse_origin = self.traverse_local_origin.remove(&page).filter(|_| history == HistoryHandling::Traverse);
         let inherit_url = (is_blank || is_srcdoc) && inherit_from.is_some();
-        let actual_origin = if sandbox.opaque {
+        let actual_origin = if sandbox.opaque || plugin_opaque {
             "null".to_string()
         } else if let Some((ref nav_origin, _)) = popup_about {
             nav_origin.clone()
@@ -3624,7 +3637,7 @@ impl Browser {
             origin.to_string()
         };
         let token =
-            if inherit_url && !sandbox.opaque { inherit_from.as_ref().expect("creator").1 } else { self.next() };
+            if inherit_url && !sandbox.opaque && !plugin_opaque { inherit_from.as_ref().expect("creator").1 } else { self.next() };
         let base_url = if let Some((_, nav_base)) = popup_about {
             nav_base
         } else if (is_blank || is_srcdoc) && opts.initiator_base_url.is_some() {
@@ -3643,6 +3656,9 @@ impl Browser {
         }
         self.sync_root(page.page);
         let page_dom = self.create_document_bindings(page, &opts.url, &loader_id)?;
+        if plugin_opaque {
+            page_dom.set_opaque_origin(true);
+        }
         if page.child.is_none() && self.page(page.page).is_some_and(|p| p.script_closable) {
             page_dom.set_script_closable(true);
         }
@@ -3682,7 +3698,8 @@ impl Browser {
             p.main_frame.network_idle = NetworkIdle::default();
             // HTML Window reuse: the initial about:blank document of a frame,
             // replaced by a document of its own origin.
-            let blank_loaded = p.main_frame.loaded && p.main_frame.page_dom.as_ref().is_some_and(|d| d.blank_requested());
+            let blank_loaded = (p.main_frame.loaded || page.child.is_none())
+                && p.main_frame.page_dom.as_ref().is_some_and(|d| d.blank_requested());
             let initial_same_origin = !blank_loaded
                 && p.main_frame.page_dom.as_ref().map_or(0, |d| d.document_isolation()) == new_isolation
                 && p.nav.is_initial_blank()

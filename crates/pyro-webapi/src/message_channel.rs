@@ -895,21 +895,40 @@ impl Drop for ChannelInner {
     }
 }
 
+struct ClusterPayload {
+    sender: WeakRealm,
+    cluster: crate::page::AgentCluster,
+    snapshot: Persistent,
+}
+
 impl ChannelInner {
     fn page(&self) -> &Rc<PageDom> {
         &self.target.page
     }
 
     /// Delivers `message` (already queued as a task on this page).
-    fn deliver(&self, message: &crate::structured_clone::WireMessage, origin: &str) {
+    fn deliver(&self, message: &crate::structured_clone::WireMessage, shared: Option<&ClusterPayload>, origin: &str) {
         if self.closed.get() || channel_inactive(self.page()) {
             return;
         }
         let Some(realm) = self.realm.upgrade() else { return };
         let Ok(scope) = realm.scope() else { return };
-        let (ty, data) = match crate::structured_clone::decode_message(&scope, message) {
-            Ok(value) => ("message", Some(Persistent::new(&scope, value))),
-            Err(_) => ("messageerror", None),
+        let (ty, data) = if crate::structured_clone::has_shared_memory_denied(message) {
+            if let Some(payload) = shared.filter(|p| p.cluster == self.page().agent_cluster() && self.page().is_cross_origin_isolated()) {
+                match payload.sender.upgrade().ok_or(JsError::ContextDestroyed).and_then(|sr| {
+                    crate::structured_clone::deliver_cluster_message(&sr, &scope, &payload.snapshot)
+                }) {
+                    Ok(v) => ("message", Some(v)),
+                    Err(_) => ("messageerror", None),
+                }
+            } else {
+                ("messageerror", None)
+            }
+        } else {
+            match crate::structured_clone::decode_message(&scope, message) {
+                Ok(value) => ("message", Some(Persistent::new(&scope, value))),
+                Err(_) => ("messageerror", None),
+            }
         };
         let ev = EventCore::trusted(self.page(), EventInterface::MessageEvent, ty, false, false);
         {
@@ -1028,6 +1047,17 @@ impl JsClass for BroadcastChannel {
                 a.get(0),
                 s.undefined(),
             )?));
+            let shared = if crate::structured_clone::has_shared_memory_denied(
+                &message.lock().unwrap_or_else(|e| e.into_inner()),
+            ) {
+                Some(Rc::new(ClusterPayload {
+                    sender: s.realm().downgrade(),
+                    cluster: d.0.page().agent_cluster(),
+                    snapshot: crate::structured_clone::snapshot_for_cluster_channel(s, a.get(0))?,
+                }))
+            } else {
+                None
+            };
             // A detached document's channel sends nothing (its message is still serialized: errors
             // are reported regardless).
             if channel_inactive(d.0.page()) {
@@ -1054,10 +1084,11 @@ impl JsClass for BroadcastChannel {
                         continue;
                     }
                     let weak = Rc::downgrade(&receiver);
+                    let shared = shared.clone();
                     receiver.page().post_task(Box::new(move || {
                         if let Some(receiver) = weak.upgrade() {
                             let message = message.lock().unwrap_or_else(|e| e.into_inner());
-                            receiver.deliver(&message, &origin);
+                            receiver.deliver(&message, shared.as_deref(), &origin);
                         }
                     }));
                 } else if let Some(poster) = &peer.poster {
@@ -1065,7 +1096,7 @@ impl JsClass for BroadcastChannel {
                     poster(Box::new(move || {
                         if let Some(receiver) = local_channel(id) {
                             let message = message.lock().unwrap_or_else(|e| e.into_inner());
-                            receiver.deliver(&message, &origin);
+                            receiver.deliver(&message, None, &origin);
                         }
                     }));
                 }

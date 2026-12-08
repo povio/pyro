@@ -1625,6 +1625,9 @@ impl Hooks {
                             if !request.url.is_empty() && !request.url.eq_ignore_ascii_case("about:blank") {
                                 dom.mark_before_unload_fired(true);
                             }
+                            if ticket.explicit_blank() {
+                                dom.note_blank_requested();
+                            }
                             ticket.attach_page(dom);
                         }
                         ticket.set_prebuilt(Box::new(prebuilt));

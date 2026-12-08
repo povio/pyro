@@ -610,6 +610,10 @@ pub(crate) struct RespondInfo {
     /// `Timing-Allow-Origin` check (Resource Timing: a redirect chain where an earlier hop lacked
     /// TAO stays tainted even if the final hop carries `Timing-Allow-Origin: *`).
     pub timing_allow_failed: bool,
+    /// Whether an opaque response was fetched without credentials (or by a credentialless /
+    /// require-corp service worker) so a `COEP: credentialless` or `DIP: isolate-and-credentialless`
+    /// client may accept it without a `Cross-Origin-Resource-Policy` header.
+    pub credentialless_opaque: bool,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -642,6 +646,8 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         redirected: redirected_of(&d),
         internal_mime: d.native_headers.then(|| (d.head.mime.clone(), d.head.charset.clone())),
         timing_allow_failed: d.head.timing.timing_allow_failed,
+        credentialless_opaque: d.credentials == Credentials::Omit
+            || crate::target::page_of(s).is_ok_and(|p| p.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone),
         internal_headers: d.native_headers.then(|| {
             d.head
                 .headers

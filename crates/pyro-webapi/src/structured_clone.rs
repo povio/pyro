@@ -462,7 +462,10 @@ fn prepare_stream_transfer<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsRe
 /// cross-realm clone. That realm's structured_clone.js reads it with its own accessors, which throw for
 /// an object that is not a real DOMException.
 fn dom_exception_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
-    let source = CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
+    let source = value
+        .as_object()
+        .and_then(|object| s.object_realm(object))
+        .or_else(|| CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())));
     let Some(source) = source.filter(|r| r.id() != s.realm_id()) else { return Ok(s.undefined()) };
     let ss = source.scope()?;
     let Some(read) = realm_clone(&ss)?.get_atom("domParts")?.as_object() else { return Ok(s.undefined()) };
@@ -1214,6 +1217,32 @@ fn encode<'s>(
 /// StructuredDeserialize into `s`'s realm.
 pub fn decode_message<'s>(s: &Scope<'s>, message: &WireMessage) -> JsResult<pyro_js::Value<'s>> {
     decode_with_ports(s, message).map(|(value, _)| value)
+}
+
+/// Whether `message` encoded a `SharedArrayBuffer` marker that requires an
+/// in-process agent-cluster transfer rather than wire serialization.
+pub(crate) fn has_shared_memory_denied(message: &WireMessage) -> bool {
+    message.codecs.iter().any(|r| matches!(r, CodecResource::SharedMemoryDenied))
+}
+
+/// Captures a structured clone in `s`'s realm (preserving `SharedArrayBuffer`
+/// references while snapshotting non-shared data) for same-thread
+/// `BroadcastChannel` delivery inside the same agent cluster.
+pub(crate) fn snapshot_for_cluster_channel<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<Persistent> {
+    let copy = clone_value(s, value, s.undefined())?;
+    Ok(Persistent::new(s, copy))
+}
+
+/// Completes a same-thread `BroadcastChannel` clone carrying a `SharedArrayBuffer`
+/// from `sender` into `receiver`.
+pub(crate) fn deliver_cluster_message<'s>(
+    sender: &pyro_js::Realm,
+    receiver: &Scope<'s>,
+    snapshot: &Persistent,
+) -> JsResult<Persistent> {
+    let ss = sender.scope()?;
+    let options = ss.undefined();
+    clone_into(&ss, receiver, snapshot.get(&ss), options)?.read(receiver).map(|(v, _)| v)
 }
 
 /// [`decode_message`] that also returns the new ports of the MessagePorts

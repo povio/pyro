@@ -1361,9 +1361,18 @@ impl FrameHost {
                     }
                 }
             }
+            let mut sandbox = Sandbox::parse(dom.get_attribute(node, "sandbox").ok().flatten());
+            let is_iframe = dom.element(node).is_ok_and(|el| el.is_html() && &*el.name.local == "iframe");
+            if is_iframe {
+                if let Some(req) = crate::csp_embedded::required_policy(dom.get_attribute(node, "csp").ok().flatten(), None, &ancestor.url) {
+                    if let Some(flags) = Sandbox::from_csp(&req) {
+                        sandbox.merge(flags);
+                    }
+                }
+            }
             (
                 dom.get_attribute(node, "name").ok().flatten().unwrap_or("").to_owned(),
-                Sandbox::parse(dom.get_attribute(node, "sandbox").ok().flatten()),
+                sandbox,
             )
         };
         sandbox.opaque |= ancestor.sandbox.opaque;
@@ -1468,6 +1477,7 @@ impl FrameHost {
                 required_csp: None,
                 committing_required_csp: None,
                 committing_csp_sandbox: None,
+                committing_opaque_plugin: false,
                 committing_sandbox: None,
                 csp_sandbox: None,
                 enforce_required_csp: None,
@@ -2116,6 +2126,23 @@ impl Sandbox {
             storage_access_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-storage-access-by-user-activation")),
             presentation_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-presentation")),
         }
+    }
+
+    /// Merges every sandbox restriction from `other` into `self` (`|=`).
+    pub fn merge(&mut self, other: Self) {
+        self.opaque |= other.opaque;
+        self.scripts_disabled |= other.scripts_disabled;
+        self.automatic_features_blocked |= other.automatic_features_blocked;
+        self.popups_blocked |= other.popups_blocked;
+        self.navigation_blocked |= other.navigation_blocked;
+        self.top_navigation_blocked |= other.top_navigation_blocked;
+        self.top_navigation_needs_activation |= other.top_navigation_needs_activation;
+        self.document_domain_blocked |= other.document_domain_blocked;
+        self.forms_blocked |= other.forms_blocked;
+        self.propagates_to_popups |= other.propagates_to_popups;
+        self.downloads_blocked |= other.downloads_blocked;
+        self.storage_access_blocked |= other.storage_access_blocked;
+        self.presentation_blocked |= other.presentation_blocked;
     }
 
     /// The flags as `PopupTicket` sandbox bits (0: nothing sandboxed).
@@ -4673,6 +4700,9 @@ impl Browser {
         self.csp_inherit_next = None;
         self.csp_sandbox_next = None;
         begun?;
+        if self.current_loader(key).as_ref() == Some(&loader) {
+            self.continue_parsing(key);
+        }
         Ok(loader)
     }
 

@@ -149,6 +149,8 @@ pub struct PopupState {
     /// Cached BarProp objects of the popup's last attached document so they stay reachable with
     /// `visible === false` after the popup is closed and discarded.
     bar_props: RefCell<Option<Rc<RefCell<[Option<pyro_js::Persistent>; 6]>>>>,
+    /// True when `window.open("about:blank")` explicitly requested an `about:blank` navigation.
+    explicit_blank: Cell<bool>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -235,6 +237,7 @@ impl PopupTicket {
             navigator_csp: RefCell::new(None),
             navigator_about_base: RefCell::new(None),
             bar_props: RefCell::new(None),
+            explicit_blank: Cell::new(false),
         });
         (Rc::new(Self(state.clone())), state)
     }
@@ -246,6 +249,14 @@ impl PopupTicket {
     /// The popup committed `url`.
     pub fn set_url(&self, url: &str) {
         *self.0.url.borrow_mut() = url.to_owned();
+    }
+
+    pub fn note_explicit_blank(&self) {
+        self.0.explicit_blank.set(true);
+    }
+
+    pub fn explicit_blank(&self) -> bool {
+        self.0.explicit_blank.get()
     }
 
     /// The browsing context name the popup was opened with ("" for `_blank`).

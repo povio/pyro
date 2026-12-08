@@ -25,6 +25,9 @@
   const reflectGOPD = Reflect.getOwnPropertyDescriptor;
   const reflectDefine = Reflect.defineProperty;
   const reflectDelete = Reflect.deleteProperty;
+  const reflectGetPrototypeOf = Reflect.getPrototypeOf;
+  const reflectSetPrototypeOf = Reflect.setPrototypeOf;
+  const reflectIsExtensible = Reflect.isExtensible;
   const ProxyC = Proxy;
   const reflectPreventExtensions = Reflect.preventExtensions;
   const reflectConstruct = Reflect.construct;
@@ -980,6 +983,12 @@
         return f;
       });
       // The cross-origin Location: `href` to set, `replace()`, nothing else.
+      // When the proxy dynamically becomes same-origin-domain (`document.domain`),
+      // forward to the target window's real `Location`.
+      const realLoc = () => {
+        const w = window();
+        return w === null ? null : reflectGet(w, 'location', w);
+      };
       const crossLocation = (origin) => crossKept(origin, 'location', () => {
         let locProxy;
         const location = () => reflectGet(standIn, 'location', standIn);
@@ -1000,17 +1009,68 @@
         };
         locProxy = new ProxyC(objectCreate(null), {
           __proto__: null,
-          get(t, k) { const d = describe(k); if ('value' in d) return d.value; return deny(k); },
-          set(t, k, v, receiver) { if (k === 'href') { apply(setHref, receiver, [v]); return true; } return deny(k); },
-          has(t, k) { describe(k); return true; },
-          deleteProperty(t, k) { return deny(k); },
-          defineProperty(t, k) { return deny(k); },
-          getOwnPropertyDescriptor(t, k) { return describe(k); },
-          ownKeys() { return keys(); },
-          getPrototypeOf() { return null; },
-          setPrototypeOf(t, v) { return v === null; },
-          isExtensible() { return true; },
-          preventExtensions() { return false; },
+          get(t, k, r) {
+            const l = realLoc();
+            if (l !== null) {
+              const v = reflectGet(l, k, r === locProxy ? l : r);
+              return typeof v === 'function' ? new ProxyC(v, { __proto__: null, apply: (f, ta, args) => apply(f, ta === locProxy ? l : ta, args) }) : v;
+            }
+            const d = describe(k);
+            if ('value' in d) return d.value;
+            return deny(k);
+          },
+          set(t, k, v, receiver) {
+            const l = realLoc();
+            if (l !== null) return reflectSet(l, k, v, receiver === locProxy ? l : receiver);
+            if (k === 'href') { apply(setHref, receiver, [v]); return true; }
+            return deny(k);
+          },
+          has(t, k) {
+            const l = realLoc();
+            if (l !== null) return reflectHas(l, k);
+            describe(k);
+            return true;
+          },
+          deleteProperty(t, k) {
+            const l = realLoc();
+            if (l !== null) return reflectDelete(l, k);
+            return deny(k);
+          },
+          defineProperty(t, k, d) {
+            const l = realLoc();
+            if (l !== null) return reflectDefine(l, k, d);
+            return deny(k);
+          },
+          getOwnPropertyDescriptor(t, k) {
+            const l = realLoc();
+            if (l !== null) {
+              const d = reflectGOPD(l, k);
+              if (d !== undefined && !d.configurable) d.configurable = true;
+              return d;
+            }
+            return describe(k);
+          },
+          ownKeys() {
+            const l = realLoc();
+            if (l !== null) return reflectOwnKeys(l);
+            return keys();
+          },
+          getPrototypeOf() {
+            const l = realLoc();
+            return l !== null ? reflectGetPrototypeOf(l) : null;
+          },
+          setPrototypeOf(t, v) {
+            const l = realLoc();
+            return l !== null ? reflectSetPrototypeOf(l, v) : v === null;
+          },
+          isExtensible() {
+            const l = realLoc();
+            return l !== null ? reflectIsExtensible(l) : true;
+          },
+          preventExtensions() {
+            const l = realLoc();
+            return l !== null ? reflectPreventExtensions(l) : false;
+          },
         });
         return locProxy;
       });

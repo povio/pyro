@@ -852,8 +852,12 @@ fn set_timer<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>, repeat: bool) -> Js
         let sink = if repeat { "Window setInterval" } else { "Window setTimeout" };
         match pyro_webapi::trusted_types::timer_handler_source(s, &w.target.page, handler, sink)? {
             Some(source) => {
+                // HTML "timer initialization steps" compiles a string handler as a fresh classic
+                // script of this Window's realm (never muting uncaught errors, even when scheduled
+                // from a cross-origin classic script).
                 let url = pyro_webapi::csp::running_script_location(s)
                     .map(|(url, _, _)| url)
+                    .filter(|url| !w.target.page.script_errors_muted(url))
                     .or_else(|| {
                         w.target
                             .page

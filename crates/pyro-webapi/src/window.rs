@@ -2365,6 +2365,11 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     } else {
         let name = if named { target.clone() } else { String::new() };
         let (ticket, popup) = crate::popup::PopupTicket::new(name, copy_session_storage(s, page));
+        let is_about_blank = url.eq_ignore_ascii_case("about:blank")
+            || url.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("about:blank?") || p.eq_ignore_ascii_case("about:blank#"));
+        if url_given && is_about_blank {
+            ticket.note_explicit_blank();
+        }
         page.note_kept_opener_popup();
         (Some(ticket), Some(popup))
     };

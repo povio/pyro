@@ -4145,8 +4145,9 @@ impl Browser {
                     Ok(resource) if matches!(resource.status, 204 | 205) => {
                         // HTML "process a navigate response": a 204 or 205 response is not a navigation, whatever its `Content-Disposition` (Chrome starts no download). The
                         // frame keeps the document it shows (an iframe its initial about:blank one, Window
-                        // object included), as Chrome does, which reports net::ERR_ABORTED to Page.navigate.
-                        b.navigation_failed(page, &opts, loader_id, "net::ERR_ABORTED".into());
+                        // object included), as Chrome does, which reports net::ERR_ABORTED to Page.navigate
+                        // without firing a Navigation API `navigateerror`.
+                        b.navigation_aborted_no_commit(page, &opts, loader_id, "net::ERR_ABORTED".into());
                     }
                     Ok(resource)
                         if (200..300).contains(&resource.status)
@@ -4710,6 +4711,27 @@ impl Browser {
         loader_id: LoaderId,
         error: String,
     ) {
+        self.navigation_ended(page, opts, loader_id, error, true);
+    }
+
+    pub(crate) fn navigation_aborted_no_commit(
+        &mut self,
+        page: FrameKey,
+        opts: &NavigateOpts,
+        loader_id: LoaderId,
+        error: String,
+    ) {
+        self.navigation_ended(page, opts, loader_id, error, false);
+    }
+
+    fn navigation_ended(
+        &mut self,
+        page: FrameKey,
+        opts: &NavigateOpts,
+        loader_id: LoaderId,
+        error: String,
+        abort_hooks: bool,
+    ) {
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };
         pyro_webapi::fail_client_navigate(&frame_id.0);
         // The activation this navigation carried dies with it: no later commit may take it.
@@ -4722,7 +4744,9 @@ impl Browser {
                 state.pending_post_dropped = None;
             }
             state.nav.directive_gesture.set(None);
-            state.nav.navigation_stopped();
+            if abort_hooks {
+                state.nav.navigation_stopped();
+            }
         }
         self.forget_network_activity(page, &loader_id);
         // A popup's navigator note was for this navigation, which commits nothing.
@@ -5070,12 +5094,17 @@ impl Browser {
             .as_deref()
             .filter(|_| !self.page(page.page).is_some_and(|p| p.bypass_csp))
             .and_then(|csp| crate::frames::Sandbox::from_csp(csp.split_once('\n').map_or(csp, |(enforce, _)| enforce)));
-        let csp_sandbox = match (csp_sandbox, inherited_sandbox) {
-            (Some(a), Some(b)) => Some(crate::frames::Sandbox::from_bits(a.to_bits() | b.to_bits())),
-            (a, b) => a.or(b),
-        };
+        let required_sandbox = enforce_required
+            .as_deref()
+            .filter(|_| !self.page(page.page).is_some_and(|p| p.bypass_csp))
+            .and_then(|csp| crate::frames::Sandbox::from_csp(csp.split_once('\n').map_or(csp, |(enforce, _)| enforce)));
+        let csp_sandbox = [csp_sandbox, inherited_sandbox, required_sandbox].into_iter().flatten().reduce(|mut a, b| {
+            a.merge(b);
+            a
+        });
         if let Some(mut state) = self.doc_mut(page) {
             state.committing_csp_sandbox = csp_sandbox;
+            state.committing_opaque_plugin = unreachable.is_none() && resource.mime.eq_ignore_ascii_case("application/pdf");
         }
         let error_document = unreachable.is_some();
         // Bounce Tracking Mitigations: the sites this response's redirect chain went through.
@@ -5636,7 +5665,7 @@ impl Browser {
     }
 
     /// Runs the parser until it blocks on a script or finishes.
-    fn continue_parsing(&mut self, page: FrameKey) {
+    pub(crate) fn continue_parsing(&mut self, page: FrameKey) {
         loop {
             if self.document_aborted(page) {
                 self.abort_document_load(page);

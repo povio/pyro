@@ -1225,7 +1225,19 @@ fn respond_head(
             sink(ResponseEvent::Failed(NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into())));
             return false;
         }
-        if let Err(error) = pyro_net::client::corp_check(&request, url, &headers) {
+        // HTML COEP/DIP `credentialless`: an opaque response loaded with credentials (e.g. by an
+        // `unsafe-none` service worker) must still satisfy `Cross-Origin-Resource-Policy`.
+        let corp_request = if kind == ResponseKind::Opaque
+            && !info.credentialless_opaque
+            && request.defaults.embedder_policy == pyro_net::EmbedderPolicy::Credentialless
+        {
+            let mut strict = request.clone();
+            strict.defaults.embedder_policy = pyro_net::EmbedderPolicy::RequireCorp;
+            Some(strict)
+        } else {
+            None
+        };
+        if let Err(error) = pyro_net::client::corp_check(corp_request.as_ref().unwrap_or(&request), url, &headers) {
             sink(ResponseEvent::Failed(error));
             return false;
         }
