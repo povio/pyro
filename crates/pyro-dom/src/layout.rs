@@ -73,6 +73,7 @@ struct ListHit {
     key: Rc<[PaintEntry]>,
     el: NodeId,
     chain: Vec<NodeId>,
+    is_pseudo: bool,
     /// The plane's 3D rendering context and depth at the point ([`HitPlane::depth`]).
     depth: Option<(u64, f64)>,
 }
@@ -1947,8 +1948,10 @@ impl Layout {
                 source.force_own_hidden_contents(crate::snapshot::render_key(el));
             }
         }
-        let text = self.text_control_scroll_size(dom, el, axis);
         let text_input_vertical = self.text_input_vertical(dom, el);
+        let opposite_bidi_plaintext =
+            text_input_vertical.is_some() && self.is_opposite_bidi_plaintext(dom, el);
+        let text = if opposite_bidi_plaintext { None } else { self.text_control_scroll_size(dom, el, axis) };
         self.layout_box(dom, el).map_or(0.0, |b| {
             if let Some(vertical) = text_input_vertical {
                 let is_inline = (axis == Axis::Width) != vertical;
@@ -1958,6 +1961,9 @@ impl Layout {
                         Axis::Height => (b.scroll_height, b.client_height, b.padding[TOP] + b.padding[BOTTOM]),
                     };
                     let content_client = (client - pad).max(0.0);
+                    if opposite_bidi_plaintext {
+                        return content_client;
+                    }
                     let content_scroll = (scroll - pad).max(0.0);
                     return content_scroll.max(content_client).max(text.unwrap_or(0.0));
                 }
@@ -1979,6 +1985,19 @@ impl Layout {
         })
     }
 
+    fn is_opposite_bidi_plaintext(&self, dom: &Dom, el: NodeId) -> bool {
+        let Ok(value) = dom.value(el) else { return false };
+        if value.is_empty() {
+            return false;
+        }
+        let Some(style) = self.style.stylo_style(dom, el) else { return false };
+        if style.get_text().unicode_bidi != style::computed_values::unicode_bidi::T::Plaintext {
+            return false;
+        }
+        crate::direction::text_direction(&value)
+            .is_some_and(|dir| (dir == crate::direction::Direction::Ltr) != style.writing_mode.is_bidi_ltr())
+    }
+
     /// The scrollable inline size of a single-line text `<input>`: its value's
     /// inline extent (excluding inline padding, per CSSWG #13502). The value sits
     /// in an inner editor that scrolls along its inline axis whatever the input's
@@ -1990,12 +2009,11 @@ impl Layout {
             return None;
         }
         let value = dom.value(el).ok().filter(|v| !v.is_empty())?;
+        let stylo_style = self.style.stylo_style(dom, el);
         let size = self.style.computed_font_size(dom, Some(el));
         // A fractional weight (`350.5`) reads as the default, as its
         // serialization did not parse as an integer.
-        let weight = self
-            .style
-            .stylo_style(dom, el)
+        let weight = stylo_style
             .map(|s| s.get_font().font_weight.value())
             .filter(|w| w.fract() == 0.0)
             .map_or(400, |w| w as u16);
@@ -4251,9 +4269,19 @@ impl Layout {
             Some(index) => self.hit_test_indexed(dom, &index, x, y, Some(&mut hits)),
             None => self.hit_test_descent(dom, x, y, false, Some(&mut hits)),
         };
-        let mut out: Vec<NodeId> = hits.into_iter().flat_map(|hit| hit.chain).collect();
+        let mut out = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
-        out.retain(|&el| seen.insert(el));
+        for hit in hits {
+            for el in hit.chain {
+                // Pseudo-elements resolve to their originating element and can
+                // reappear across z-index boundaries (e.g. ::before above an
+                // intervening sibling), while distinct DOM hit boxes shouldn't
+                // duplicate the same SVG/CSS element.
+                if (hit.is_pseudo || seen.insert(el)) && out.last() != Some(&el) {
+                    out.push(el);
+                }
+            }
+        }
         // pyro: a `::scroll-button()` or `::scroll-marker` painted on top: its originating element comes first.
         if let Some(owner) = self.scroll_button_owner_at(dom, x, y) {
             out.retain(|&el| el != owner);
@@ -4849,7 +4877,7 @@ impl Layout {
                                     && (key >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
                             })
                             .unwrap_or(list.len());
-                        list.insert(at, ListHit { key: key.clone(), el, chain, depth: plane_depth });
+                        list.insert(at, ListHit { key: key.clone(), el, chain, is_pseudo: false, depth: plane_depth });
                     }
                 }
                 if let Some(target) = target.or_else(|| self_hit.then_some(el)) {
@@ -4884,7 +4912,7 @@ impl Layout {
                                         && (pkey >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
                                 })
                                 .unwrap_or(list.len());
-                            list.insert(at, ListHit { key: pkey.clone(), el, chain: vec![el], depth: plane_depth });
+                            list.insert(at, ListHit { key: pkey.clone(), el, chain: vec![el], is_pseudo: true, depth: plane_depth });
                         } else {
                             let wins = match &best {
                                 None => true,
@@ -4925,7 +4953,7 @@ impl Layout {
         });
         if let (Some(list), Some(modal)) = (all, hit) {
             if list.is_empty() {
-                list.push(ListHit { key: Rc::from(Vec::<PaintEntry>::new()), el: modal, chain: vec![modal], depth: None });
+                list.push(ListHit { key: Rc::from(Vec::<PaintEntry>::new()), el: modal, chain: vec![modal], is_pseudo: false, depth: None });
             }
         }
         hit
@@ -7402,6 +7430,15 @@ impl Layout {
         (axes.x && c.x) || (axes.y && c.y)
     }
 
+    /// Whether the viewport's root element has `overscroll-behavior: contain | none`
+    /// on any axis in `axes` (CSS Overscroll Behavior Level 1 § 2).
+    pub fn viewport_contains_overscroll(&self, dom: &Dom, axes: ScrollAxes) -> bool {
+        dom.document_element(self.document())
+            .ok()
+            .flatten()
+            .is_some_and(|root| self.contains_overscroll(dom, root, axes))
+    }
+
     /// The scroll part of a wheel over `target` (frame/user_input.zig:571-615):
     /// each axis' whole delta latches to the nearest container that can still
     /// move, else the viewport. Returns the scrollers that moved. Dispatching
@@ -7417,6 +7454,20 @@ impl Layout {
         delta_x: f64,
         delta_y: f64,
     ) -> Vec<ScrollTarget> {
+        self.wheel_scroll_at_status(dom, target, point, delta_x, delta_y).0
+    }
+
+    /// Like [`Self::wheel_scroll_at`], also returning unconsumed `(delta_x, delta_y)` when an
+    /// axis neither moved a scroll target nor hit `overscroll-behavior: contain | none`, so
+    /// an ancestor frame can chain the scroll.
+    pub fn wheel_scroll_at_status(
+        &mut self,
+        dom: &Dom,
+        target: NodeId,
+        point: (f64, f64),
+        delta_x: f64,
+        delta_y: f64,
+    ) -> (Vec<ScrollTarget>, f64, f64) {
         let (mut dx, mut dy) = (delta_to_scroll(delta_x), delta_to_scroll(delta_y));
         let mut pseudo_moved = false;
         if let Some(source) = self.synced_geometry_source(dom).cloned() {
@@ -7464,29 +7515,63 @@ impl Layout {
         }
         // (A pseudo-element's scroll events go to its originating element, as Chromium sends them.)
         let mut moved = if pseudo_moved { vec![ScrollTarget::Container(target)] } else { Vec::new() };
-        for (axis, d) in [(Axis::Width, dx), (Axis::Height, dy)] {
-            if let Some(t) = self.scroll_axis(dom, target, axis, d) {
+        let (rem_x, rem_y) = self.wheel_scroll_axes(dom, target, dx, dy, delta_x, delta_y, &mut moved);
+        (moved, rem_x, rem_y)
+    }
+
+    pub fn wheel_scroll(&mut self, dom: &Dom, target: NodeId, delta_x: f64, delta_y: f64) -> Vec<ScrollTarget> {
+        self.wheel_scroll_status(dom, target, delta_x, delta_y).0
+    }
+
+    /// Like [`Self::wheel_scroll`], returning moved targets and unconsumed `(delta_x, delta_y)`
+    /// for cross-frame scroll chaining.
+    pub fn wheel_scroll_status(
+        &mut self,
+        dom: &Dom,
+        target: NodeId,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> (Vec<ScrollTarget>, f64, f64) {
+        let mut moved = Vec::new();
+        let (dx, dy) = (delta_to_scroll(delta_x), delta_to_scroll(delta_y));
+        let (rem_x, rem_y) = self.wheel_scroll_axes(dom, target, dx, dy, delta_x, delta_y, &mut moved);
+        (moved, rem_x, rem_y)
+    }
+
+    fn wheel_scroll_axes(
+        &mut self,
+        dom: &Dom,
+        target: NodeId,
+        dx: i32,
+        dy: i32,
+        delta_x: f64,
+        delta_y: f64,
+        moved: &mut Vec<ScrollTarget>,
+    ) -> (f64, f64) {
+        let mut unconsumed = [0.0, 0.0];
+        for (idx, (axis, d, raw)) in [
+            (Axis::Width, dx, delta_x),
+            (Axis::Height, dy, delta_y),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (hit, rem) = self.scroll_axis(dom, target, axis, d);
+            if let Some(t) = hit {
                 if !moved.contains(&t) {
                     moved.push(t);
                 }
             }
-        }
-        moved
-    }
-
-    pub fn wheel_scroll(&mut self, dom: &Dom, target: NodeId, delta_x: f64, delta_y: f64) -> Vec<ScrollTarget> {
-        let mut moved = Vec::new();
-        for (axis, d) in [(Axis::Width, delta_x), (Axis::Height, delta_y)] {
-            if let Some(t) = self.scroll_axis(dom, target, axis, delta_to_scroll(d)) {
-                moved.push(t);
+            if rem != 0 {
+                unconsumed[idx] = raw;
             }
         }
-        moved
+        (unconsumed[0], unconsumed[1])
     }
 
-    fn scroll_axis(&mut self, dom: &Dom, target: NodeId, axis: Axis, delta: i32) -> Option<ScrollTarget> {
+    fn scroll_axis(&mut self, dom: &Dom, target: NodeId, axis: Axis, delta: i32) -> (Option<ScrollTarget>, i32) {
         if delta == 0 {
-            return None;
+            return (None, 0);
         }
         let axes = match axis {
             Axis::Width => ScrollAxes { x: true, y: false },
@@ -7499,10 +7584,10 @@ impl Layout {
                 ScrollTarget::Viewport => break,
             };
             if self.scroll_by_axis(dom, container, axis, delta) {
-                return Some(ScrollTarget::Container(container));
+                return (Some(ScrollTarget::Container(container)), 0);
             }
             if self.contains_overscroll(dom, container, axes) {
-                return None;
+                return (None, 0);
             }
             cur = dom.parent_element(container).ok().flatten();
         }
@@ -7510,7 +7595,13 @@ impl Layout {
             Axis::Width => self.window_scroll_by(dom, Some(delta), None),
             Axis::Height => self.window_scroll_by(dom, None, Some(delta)),
         };
-        moved.then_some(ScrollTarget::Viewport)
+        if moved {
+            (Some(ScrollTarget::Viewport), 0)
+        } else if self.viewport_contains_overscroll(dom, axes) {
+            (None, 0)
+        } else {
+            (None, delta)
+        }
     }
 
     /// Reveal a clipped target inside overflow ancestors, innermost

@@ -5321,11 +5321,44 @@ pub fn dispatch_mouse_intercepting_drags(
     if kind == MouseKind::Pressed {
         page.notify_input_activation();
     }
-    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None, false)
+    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None, false, None)
+}
+
+pub fn dispatch_wheel_with_remainder(
+    page: &Rc<PageDom>,
+    m: &MouseInput,
+) -> Result<(f64, f64), String> {
+    let mut rem = (0.0, 0.0);
+    let _ = dispatch_mouse_inner(page, MouseKind::Wheel, m, false, None, None, false, Some(&mut rem))?;
+    Ok(rem)
+}
+
+/// Continues scrolling along an ancestor document's scroll chain starting from a child frame's
+/// `<iframe>` owner element when the child frame left unconsumed wheel deltas.
+pub fn chain_wheel_from_element(
+    page: &Rc<PageDom>,
+    owner: NodeId,
+    delta_x: f64,
+    delta_y: f64,
+) -> (f64, f64) {
+    let (moved, rem_x, rem_y) =
+        page.layout.borrow_mut().wheel_scroll_status(&page.dom.borrow(), owner, delta_x, delta_y);
+    fire_wheel_scrolls(page, moved);
+    (rem_x, rem_y)
+}
+
+fn fire_wheel_scrolls(page: &Rc<PageDom>, moved: Vec<pyro_dom::layout::ScrollTarget>) {
+    for scrolled in moved {
+        let node = match scrolled {
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
+        };
+        crate::layout_api::fire_scroll(page, node);
+    }
 }
 
 pub fn dispatch_mouse_skip_raw(page: &Rc<PageDom>, m: &MouseInput) -> Result<(), String> {
-    dispatch_mouse_inner(page, MouseKind::Moved, m, false, None, None, true).map(|_| ())
+    dispatch_mouse_inner(page, MouseKind::Moved, m, false, None, None, true, None).map(|_| ())
 }
 
 pub fn mouse_has_capture(page: &PageDom) -> bool {
@@ -5394,6 +5427,7 @@ fn dispatch_mouse_inner(
     touch: Option<i32>,
     touch_capture: Option<NodeId>,
     skip_raw: bool,
+    wheel_remainder: Option<&mut (f64, f64)>,
 ) -> Result<Option<DragData>, String> {
     // Pointer Lock: while an element holds the lock, it is the target of every mouse event, the position they report
     // is the frozen one, and no hover or capture applies (`crate::pointer_lock`).
@@ -5990,14 +6024,11 @@ fn dispatch_mouse_inner(
             {
                 return Ok(None);
             }
-            let moved =
-                page.layout.borrow_mut().wheel_scroll_at(&page.dom.borrow(), target, (m.x, m.y), m.delta_x, m.delta_y);
-            for scrolled in moved {
-                let node = match scrolled {
-                    pyro_dom::layout::ScrollTarget::Viewport => None,
-                    pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
-                };
-                crate::layout_api::fire_scroll(page, node);
+            let (moved, rem_x, rem_y) =
+                page.layout.borrow_mut().wheel_scroll_at_status(&page.dom.borrow(), target, (m.x, m.y), m.delta_x, m.delta_y);
+            fire_wheel_scrolls(page, moved);
+            if let Some(rem) = wheel_remainder {
+                *rem = (rem_x, rem_y);
             }
         }
     }
@@ -6618,7 +6649,7 @@ fn touch_fling_velocity(pan: &TouchPan, now: std::time::Instant) -> Option<(f64,
 /// The end of a touch pan (touchend, touchcancel): a release with velocity flings (the content
 /// goes on by `FLING_SECONDS` of it, snapped ahead like a relative scroll), any other release
 /// snaps where it stopped; each box the gesture moved (or the end moved) then gets `scrollend`.
-fn finish_touch_pan(page: &Rc<PageDom>, pan: TouchPan, fling: bool) {
+fn finish_touch_pan(page: &Rc<PageDom>, pan: TouchPan, chain: &[(NodeId, u8)], fling: bool) {
     use pyro_dom::layout::ScrollTarget;
     let velocity = if fling { touch_fling_velocity(&pan, std::time::Instant::now()) } else { None };
     let mut ended: Vec<ScrollTarget> = Vec::new();
@@ -6632,9 +6663,12 @@ fn finish_touch_pan(page: &Rc<PageDom>, pan: TouchPan, fling: bool) {
             let mut layout = page.layout.borrow_mut();
             let _moved = match velocity {
                 Some((vx, vy)) => {
-                    // Only the axes that latched to this box continue.
+                    // Only the axes that latched to this box and are permitted by `touch-action` continue.
                     let by = |axis: usize, v: f64| {
-                        (pan.latch[axis] == Some(Some(t))).then(|| (-v * FLING_SECONDS).round().clamp(i32::MIN as f64 + 1.0, i32::MAX as f64) as i32)
+                        let allowed = chain.is_empty()
+                            || (touch_pan_denied(chain, node) & touch_pan_direction(axis, v)) == 0;
+                        (pan.latch[axis] == Some(Some(t)) && allowed)
+                            .then(|| (-v * FLING_SECONDS).round().clamp(i32::MIN as f64 + 1.0, i32::MAX as f64) as i32)
                     };
                     let (l, tp) = (by(0, vx), by(1, vy));
                     match node {
@@ -6883,7 +6917,7 @@ pub fn dispatch_touch(
         // (a cancel stops where it is).
         if let Some(pan) = seq.pan.take() {
             if !page.is_disposed() && seq.doc == Some(page.document()) {
-                finish_touch_pan(page, pan, kind == TouchKind::End);
+                finish_touch_pan(page, pan, &seq.pan_chain, kind == TouchKind::End);
             }
         }
         seq.reset();
@@ -6902,10 +6936,10 @@ pub fn dispatch_touch(
                 page.set_press_target(pointer_target(page, x, y, true));
                 page.compat_mouse_suppressed.set(true);
             } else {
-                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None, false);
-                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None, false);
+                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None, false, None);
+                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None, false, None);
             }
-            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up, false);
+            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up, false, None);
         }
     }
     Ok(())

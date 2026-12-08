@@ -502,6 +502,23 @@ impl EngineHost {
                 // Without interception a drag that starts is still started, and driven here.
                 let dragged = match started {
                     Some(data) => Some(data),
+                    None if kind == MouseKind::Wheel && frames_buf.len() > 1 => {
+                        let (mut rem_x, mut rem_y) =
+                            input::dispatch_wheel_with_remainder(&page, &mouse).map_err(CdpError::server)?;
+                        if rem_x != 0.0 || rem_y != 0.0 {
+                            for (parent_doc, _, _, owner) in frames_buf[..frames_buf.len() - 1].iter().rev() {
+                                if parent_doc.is_disposed() {
+                                    break;
+                                }
+                                let Some(owner_el) = *owner else { break };
+                                (rem_x, rem_y) = input::chain_wheel_from_element(parent_doc, owner_el, rem_x, rem_y);
+                                if rem_x == 0.0 && rem_y == 0.0 {
+                                    break;
+                                }
+                            }
+                        }
+                        None
+                    }
                     None => input::dispatch_mouse_intercepting_drags(&page, kind, &mouse, true).map_err(CdpError::server)?,
                 };
                 let moved_frame_gone = kind == MouseKind::Moved

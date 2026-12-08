@@ -77,8 +77,26 @@
   function point(el) {
     if (!(el instanceof Element) && !(el && el.nodeType === 1)) throw new Error('testdriver: not an element');
     if (!el.isConnected) throw new Error('testdriver: element is not attached');
-    el.scrollIntoView({ block: 'end', inline: 'nearest' });
     const w = el.ownerDocument.defaultView ?? window;
+    const de = el.ownerDocument.documentElement;
+    const vw = (de && de.clientWidth) || w.innerWidth;
+    const vh = (de && de.clientHeight) || w.innerHeight;
+    const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+    const axisInView = (start, end, limit) => (start >= 0 && end <= limit) || (start <= 0 && end >= limit);
+    let needsScroll = !((r0.width > 0 || r0.height > 0) && axisInView(r0.left, r0.right, vw) && axisInView(r0.top, r0.bottom, vh));
+    if (!needsScroll) {
+      for (let p = el.parentElement; p && p !== de; p = p.parentElement) {
+        const ov = w.getComputedStyle(p);
+        if (/(auto|scroll|hidden)/.test(ov.overflowX + ' ' + ov.overflowY)) {
+          const pr = p.getBoundingClientRect();
+          if (r0.bottom <= pr.top || r0.top >= pr.bottom || r0.right <= pr.left || r0.left >= pr.right) {
+            needsScroll = true;
+            break;
+          }
+        }
+      }
+    }
+    if (needsScroll) el.scrollIntoView({ block: 'end', inline: 'nearest' });
     const rect = el.getClientRects()[0] ?? el.getBoundingClientRect();
     const left = Math.max(0, rect.left), right = Math.min(w.innerWidth, rect.right);
     const top = Math.max(0, rect.top), bottom = Math.min(w.innerHeight, rect.bottom);

@@ -1419,6 +1419,58 @@ fn svg_shape_alpha(tree: &anyrender_svg::usvg::Tree, width: u32, height: u32, pa
     Some(rgba.chunks_exact(4).map(|px| px[3]).collect())
 }
 
+fn memchr_foreign_object(bytes: &[u8]) -> bool {
+    bytes.windows(14).any(|w| {
+        w == b"foreignObject "
+            || w == b"foreignObject>"
+            || w == b"foreignObject\n"
+            || w == b"foreignObject\r"
+            || w == b"foreignObject\t"
+    })
+}
+
+fn render_svg_document_scene(
+    scene: &mut Scene,
+    svg: &str,
+    width: f32,
+    height: f32,
+    page: &pyro_raster::PageRasters,
+) -> bool {
+    use blitz_dom::HtmlParserProvider as _;
+    let vp_w = width.ceil().max(1.0) as u32;
+    let vp_h = height.ceil().max(1.0) as u32;
+    let mut config = DocumentConfig {
+        viewport: Some(blitz_traits::shell::Viewport::new(
+            vp_w,
+            vp_h,
+            1.0,
+            blitz_traits::shell::ColorScheme::Light,
+        )),
+        base_url: None,
+        document_url: None,
+        font_ctx: Some(process_fonts()),
+        xml_document: true,
+        raster_budget: page.clone(),
+        html_parser_provider: Some(Arc::new(SvgImageParser)),
+        frames: std::sync::Arc::new(blitz_dom::FrameTableData {
+            nonce: blitz_dom::REJECT_ALL_NONCE.to_owned(),
+            entries: Default::default(),
+        }),
+        ..DocumentConfig::default()
+    };
+    config.ua_stylesheets.push(NO_TRANSITIONS.clone());
+    config.ua_stylesheets.push(FILE_INPUT.clone());
+    let Some(mut document) = SvgImageParser.parse_svg_document(svg, config) else {
+        return false;
+    };
+    let mut base = document.inner_mut();
+    base.resolve(0.0);
+    // SVG images drawn onto a canvas must never paint `:visited` link styles.
+    let _unvisited = blitz_dom::node::UnvisitedPaint::enter();
+    blitz_paint::paint_scene_recording_text(scene, &mut base, 1.0, vp_w, vp_h, 0, 0, true);
+    true
+}
+
 /// pyro-canvas's SVG images (`drawImage` of an `<img>` showing an SVG): the image at its natural
 /// size (a dimension it lacks from its `viewBox` ratio, else 300 by 150), or at `target` size
 /// when `createImageBitmap` requests resizing.
@@ -1477,12 +1529,19 @@ fn render_svg_canvas_image(
     let viewport = kurbo::Affine::new([viewport.sx, viewport.ky, viewport.kx, viewport.sy, viewport.tx, viewport.ty].map(f64::from));
     // Recorded, then replayed as a page is (the replay applies filter graphs and backdrops).
     let mut scene = Scene::new();
-    if let Some(c) = svg.intrinsic_dimensions.root_background {
-        let color = peniko::Color::from_rgba8(c.red, c.green, c.blue, c.alpha);
-        let rect = kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
-        anyrender::PaintScene::fill(&mut scene, peniko::Fill::NonZero, kurbo::Affine::IDENTITY, color, None, &rect);
+    let rendered_foreign = bytes.len() <= (256 << 10)
+        && memchr_foreign_object(bytes)
+        && std::str::from_utf8(bytes)
+            .ok()
+            .is_some_and(|text| render_svg_document_scene(&mut scene, text, width, height, page));
+    if !rendered_foreign {
+        if let Some(c) = svg.intrinsic_dimensions.root_background {
+            let color = peniko::Color::from_rgba8(c.red, c.green, c.blue, c.alpha);
+            let rect = kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+            anyrender::PaintScene::fill(&mut scene, peniko::Fill::NonZero, kurbo::Affine::IDENTITY, color, None, &rect);
+        }
+        anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
     }
-    anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
     let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     let fit = kurbo::Affine::scale_non_uniform(f64::from(w) / f64::from(width), f64::from(h) / f64::from(height));
@@ -9667,6 +9726,28 @@ mod svg_shape_alpha_tests {
         assert!(super::parse_css_canvas_filter("url(#my-filter)").is_none());
         assert!(super::parse_css_canvas_filter("none").is_none());
         assert!(super::parse_css_canvas_filter("drop-shadow(2px 2px 4px rgb(0, 0, 0))").is_none());
+    }
+
+    #[test]
+    fn svg_canvas_image_draws_mathml_link_in_foreign_object_unvisited() {
+        super::register_hooks();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50">
+          <foreignObject width="100%" height="100%">
+            <div xmlns="http://www.w3.org/1999/xhtml">
+              <style>
+                a:any-link > mspace { background: rgb(0, 255, 0); }
+                a:visited > mspace { background: rgb(255, 0, 0); }
+              </style>
+              <math xmlns="http://www.w3.org/1998/Math/MathML">
+                <a href=""><mspace width="200px" height="50px"/></a>
+              </math>
+            </div>
+          </foreignObject>
+        </svg>"#;
+        let (rgba, w, h, _charge) = super::svg_canvas_image(svg.as_bytes(), &Default::default()).expect("svg");
+        assert_eq!((w, h), (200, 50));
+        let idx = (25 * w as usize + 100) * 4;
+        assert_eq!(&rgba[idx..idx + 4], &[0, 255, 0, 255]);
     }
 
     #[test]

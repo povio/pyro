@@ -89,15 +89,17 @@ pub struct StickyBox {
 fn layout_placement(doc: &BaseDocument, node: &blitz_dom::Node) -> Affine {
     let location = doc.physical_unrounded_layout(node.id).location;
     // Blitz lays out an SVG `<foreignObject>` as a root (ignoring SVG `x`/`y` and applying CSS
-    // margin to `location`); its placement in its `<svg>` container is its SVG `(x, y)` only.
-    let (base_x, base_y) = if is_svg_foreign_object(node) {
+    // margin to `location`); its placement in its `<svg>` container is its SVG `(x, y)` inside
+    // any intermediate SVG transforms/viewBoxes.
+    let delta = node.anchor_scroll_offset();
+    if is_svg_foreign_object(node) {
         let attr_px = |name: &str| {
             node.element_data()
                 .and_then(|e| e.attr(blitz_dom::LocalName::from(name)))
                 .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
                 .unwrap_or(0.0)
         };
-        node.primary_styles().map_or_else(
+        let (base_x, base_y) = node.primary_styles().map_or_else(
             || (attr_px("x"), attr_px("y")),
             |s| {
                 let svg = s.get_svg();
@@ -106,12 +108,11 @@ fn layout_placement(doc: &BaseDocument, node: &blitz_dom::Node) -> Affine {
                     svg.y.to_pixel_length(Default::default()).px() as f64,
                 )
             },
-        )
-    } else {
-        (location.x as f64, location.y as f64)
-    };
-    let delta = node.anchor_scroll_offset();
-    Affine::translate((base_x + delta.x, base_y + delta.y))
+        );
+        return doc.foreign_object_svg_transform(node.id)
+            * Affine::translate((base_x + delta.x, base_y + delta.y));
+    }
+    Affine::translate((location.x as f64 + delta.x, location.y as f64 + delta.y))
 }
 
 fn own_transform(node: &blitz_dom::Node, scale: f64) -> Affine {

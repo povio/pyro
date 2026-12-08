@@ -93635,7 +93635,7 @@ diff --git a/packages/blitz-dom/src/scroll_timeline.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/scroll_timeline.rs
-@@ -0,0 +1,1323 @@
+@@ -0,0 +1,1408 @@
 +//! pyro: scroll-driven animations (CSS Scroll-driven Animations 1). An animation whose
 +//! `animation-timeline` is `scroll()`, `view()` or a timeline name takes its progress from a scroll
 +//! position, not from time: this module resolves the timeline (its scroll container, axis and, for a
@@ -94858,6 +94858,91 @@ new file mode 100644
 +        None => 0.0,
 +    };
 +    kurbo::Affine::translate((ax - vb.x * s, ay - vb.y * s)) * kurbo::Affine::scale(s)
++}
++
++impl crate::BaseDocument {
++    /// pyro: transform from an inline `<svg>`'s border box to a descendant `<foreignObject>`'s
++    /// user coordinate space (including `<svg>` border/padding, `viewBox`, and any intermediate
++    /// `<g>` / `<a>` / nested `<svg>` transforms).
++    pub fn foreign_object_svg_transform(&self, fo_id: NodeId) -> kurbo::Affine {
++        let Some(fo) = self.get_node(fo_id) else {
++            return kurbo::Affine::IDENTITY;
++        };
++        let Some(outer_svg_id) = fo.layout_parent.get() else {
++            return kurbo::Affine::IDENTITY;
++        };
++        let mut chain = Vec::new();
++        let mut cur = fo.parent;
++        let mut reached = false;
++        while let Some(id) = cur {
++            let Some(n) = self.get_node(id) else { break };
++            if !is_svg_element(n) {
++                break;
++            }
++            chain.push(id);
++            if id == outer_svg_id {
++                reached = true;
++                break;
++            }
++            cur = n.parent;
++        }
++        if !reached || chain.is_empty() {
++            return kurbo::Affine::IDENTITY;
++        }
++        chain.reverse();
++        let Some(outer) = self.get_node(outer_svg_id) else {
++            return kurbo::Affine::IDENTITY;
++        };
++        let l = self.physical_unrounded_layout(outer.id);
++        let ox = (l.border.left + l.padding.left) as f64;
++        let oy = (l.border.top + l.padding.top) as f64;
++        let ow = (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right).max(0.0) as f64;
++        let oh = (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom).max(0.0) as f64;
++        let mut vp = (ow, oh);
++        let mut ctm = kurbo::Affine::translate((ox, oy));
++        for (idx, &id) in chain.iter().enumerate() {
++            let Some(n) = self.get_node(id) else { break };
++            let Some(el) = n.element_data() else { continue };
++            let tag: &str = el.name.local.as_ref();
++            if idx > 0 {
++                if let Some(t) = el
++                    .attr(markup5ever::local_name!("transform"))
++                    .and_then(|v| v.parse::<svgtypes::Transform>().ok())
++                {
++                    ctm *= kurbo::Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
++                }
++            }
++            if tag == "svg" {
++                if idx > 0 {
++                    let x = svg_attr_len(el, "x", vp.0, 0.0);
++                    let y = svg_attr_len(el, "y", vp.1, 0.0);
++                    let w = svg_attr_len(el, "width", vp.0, vp.0);
++                    let h = svg_attr_len(el, "height", vp.1, vp.1);
++                    ctm *= kurbo::Affine::translate((x, y));
++                    vp = (w, h);
++                }
++                if vp.0 > 0.0 && vp.1 > 0.0 {
++                    if let Some(vb) = el
++                        .attr(markup5ever::local_name!("viewBox"))
++                        .and_then(|s| s.parse::<svgtypes::ViewBox>().ok())
++                        .filter(|vb| vb.w > 0.0 && vb.h > 0.0)
++                    {
++                        let par = el
++                            .attr(markup5ever::local_name!("preserveAspectRatio"))
++                            .and_then(|s| s.parse::<svgtypes::AspectRatio>().ok())
++                            .unwrap_or(svgtypes::AspectRatio {
++                                defer: false,
++                                align: svgtypes::Align::XMidYMid,
++                                slice: false,
++                            });
++                        ctm *= svg_view_box_affine(vb, par, vp.0, vp.1);
++                        vp = (vb.w, vb.h);
++                    }
++                }
++            }
++        }
++        ctm
++    }
 +}
 +
 +fn svg_transform_rect(ctm: kurbo::Affine, rect: kurbo::Rect) -> kurbo::Rect {
