@@ -487,14 +487,29 @@ impl BlitzFontMetricsProvider {
             metrics_of(&mut query, text_char, font_size.px(), &variations, size_adjust)
                 .unwrap_or((0.0, None, None));
 
+        let (script_percent_scale_down, script_script_percent_scale_down) = (|| {
+            use crate::layout::math::{MathConstant, read_math_constants};
+            let font = find_font_for(&mut query, text_char)?;
+            let font_ref = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+            let math_data = font_ref.table_data(skrifa::Tag::new(b"MATH"))?;
+            let constants = read_math_constants(math_data.as_bytes())?;
+            let s1 = constants[MathConstant::ScriptPercentScaleDown as usize];
+            let s2 = constants[MathConstant::ScriptScriptPercentScaleDown as usize];
+            Some((
+                (s1 > 0).then(|| f32::from(s1) / 100.0),
+                (s2 > 0).then(|| f32::from(s2) / 100.0),
+            ))
+        })()
+        .unwrap_or((None, None));
+
         FontMetrics {
             ascent: CSSPixelLength::new(ascent),
             x_height: x_height.filter(|xh| *xh != 0.0).map(CSSPixelLength::new),
             cap_height: cap_height.map(CSSPixelLength::new),
             zero_advance_measure: zero_advance.map(CSSPixelLength::new),
             ic_width: ic_advance.map(CSSPixelLength::new),
-            script_percent_scale_down: None,
-            script_script_percent_scale_down: None,
+            script_percent_scale_down,
+            script_script_percent_scale_down,
         }
     }
 }

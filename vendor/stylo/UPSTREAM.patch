@@ -25858,7 +25858,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +}
 diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 --- a/values/computed/mod.rs	2026-11-11 19:55:57
-+++ b/values/computed/mod.rs	2026-12-08 15:12:57
++++ b/values/computed/mod.rs	2026-12-08 16:38:08
 @@ -51,7 +51,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -26058,10 +26058,12 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
      }
  
-@@ -439,6 +461,17 @@
+@@ -437,6 +459,17 @@
+     /// Whether the style is for the root element.
+     pub fn is_root_element(&self) -> bool {
          self.builder.is_root_element
-     }
- 
++    }
++
 +    /// Collect viewport dependencies for one computation while retaining the element-wide flags.
 +    pub(crate) fn track_viewport_use<T>(&self, compute: impl FnOnce() -> T) -> (T, bool) {
 +        let flag = ComputedValueFlags::USES_VIEWPORT_UNITS;
@@ -26071,15 +26073,25 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +        let used = self.builder.flags().contains(flag);
 +        self.builder.add_flags(previous);
 +        (value, used)
-+    }
-+
-     /// Queries font metrics.
-     pub fn query_font_metrics(
-         &self,
-@@ -528,6 +561,43 @@
-         self.resolve_tree_counting_result().sibling_index
      }
  
+     /// Queries font metrics.
+@@ -485,6 +518,9 @@
+     ) -> default::Size2D<Au> {
+         self.builder
+             .add_flags(ComputedValueFlags::USES_VIEWPORT_UNITS);
++        if self.in_media_query {
++            return self.builder.device.au_viewport_size();
++        }
+         self.builder
+             .device
+             .au_viewport_size_for_viewport_unit_resolution(variant)
+@@ -526,6 +562,43 @@
+             .add_flags(ComputedValueFlags::USES_SIBLING_INDEX);
+         self.rule_cache_conditions.borrow_mut().set_uncacheable();
+         self.resolve_tree_counting_result().sibling_index
++    }
++
 +    pub(crate) fn lookup_function(&self, stylist: &Stylist, name: &crate::Atom, scope_skip: usize)
 +        -> Option<(Arc<crate::stylesheets::FunctionRule>, usize)> {
 +        self.element_context.lookup_function(stylist, self.current_scope(), name, scope_skip)
@@ -26115,12 +26127,10 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +            self.quirks_mode,
 +            &mut crate::stylesheets::CustomMediaEvaluator::none(),
 +        )
-+    }
-+
+     }
+ 
      /// Returns the random base value for the given random cache key. This constructs a
-     /// PRNG seed by hashing the components of the key's specified random cache name,
-     /// and then generating a random value from the seed. This ensures that the same
-@@ -546,6 +616,7 @@
+@@ -546,6 +619,7 @@
                  .add_flags(ComputedValueFlags::USES_ELEMENT_SCOPED_RANDOM);
              self.rule_cache_conditions.borrow_mut().set_uncacheable();
              self.element_context.random_seed().hash(&mut hasher);
@@ -26128,7 +26138,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
  
          // Returns a float in the range [0, 1).
-@@ -902,6 +973,18 @@
+@@ -902,6 +976,18 @@
              specified::AngleOrPercentage::Angle(angle) => {
                  AngleOrPercentage::Angle(angle.to_computed_value(context))
              },

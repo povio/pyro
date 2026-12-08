@@ -518,6 +518,9 @@ impl<'a> Context<'a> {
     ) -> default::Size2D<Au> {
         self.builder
             .add_flags(ComputedValueFlags::USES_VIEWPORT_UNITS);
+        if self.in_media_query {
+            return self.builder.device.au_viewport_size();
+        }
         self.builder
             .device
             .au_viewport_size_for_viewport_unit_resolution(variant)
