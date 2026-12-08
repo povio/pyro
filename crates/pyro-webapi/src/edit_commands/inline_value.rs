@@ -899,6 +899,31 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
         let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
         coalesce_family_wrappers(page, &mut dom, host, &nodes, &fmt, css);
     }
+    if kind == Kind::Foreground {
+        if let Some(prev) = previous {
+            if let Ok(Some(next)) = dom.next_sibling(prev) {
+                if editing::local(&dom, prev) == "span"
+                    && editing::local(&dom, next) == "span"
+                    && dom.attributes(next).is_ok_and(|a| a.len() == 1)
+                    && dom.get_attribute(next, "style").ok().flatten().is_some_and(|s| {
+                        matches!(crate::css::parse_declarations(s).as_slice(), [d] if d.name == "color"
+                            && pyro_dom::color_well::editing_color(&d.value).is_some_and(|(c, _)| c == fmt.css))
+                    })
+                {
+                    while let Ok(Some(child)) = dom.first_child(next) {
+                        if dom.insert_before(prev, child, None).is_err() {
+                            break;
+                        }
+                    }
+                    if dom.child_count(next).ok() == Some(0) {
+                        if let Ok(Some(p)) = dom.parent(next) {
+                            let _ = dom.remove_child(p, next);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Preserve element-offset endpoints when their container survives.
     // Moving a selected child into a wrapper must not anchor the selection
     // in a text node which a later innerHTML assignment will remove.

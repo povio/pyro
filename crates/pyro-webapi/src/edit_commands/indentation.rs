@@ -406,7 +406,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     };
     let mut left_ws = Vec::new();
     let mut prev = dom.prev_sibling(first).ok()?;
-    while list(dom, parent) && prev.is_some_and(&is_ws) {
+    while prev.is_some_and(&is_ws) {
         let n = prev?;
         left_ws.push(n);
         prev = dom.prev_sibling(n).ok()?;
@@ -415,7 +415,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     let left = prev.filter(|&n| simple(n));
     let mut right_ws = Vec::new();
     let mut next = dom.next_sibling(last).ok()?;
-    while list(dom, parent) && next.is_some_and(&is_ws) {
+    while next.is_some_and(&is_ws) {
         let n = next?;
         right_ws.push(n);
         next = dom.next_sibling(n).ok()?;
@@ -453,7 +453,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     let sep_left = left.is_some()
         && tag == "blockquote"
         && dom.last_child(wrapper).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
-        && move_nodes.first().is_some_and(|&n| inline_leaf(dom, n));
+        && nodes.first().is_some_and(|&n| inline_leaf(dom, n));
     if sep_left {
         if let Ok(br) = dom.create_element(dom.node_document(wrapper).ok()?, "br") {
             let _ = dom.append_child(wrapper, br);
@@ -463,7 +463,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     let sep_right = right == Some(wrapper)
         && tag == "blockquote"
         && before.is_some_and(|n| inline_leaf(dom, n))
-        && move_nodes.last().is_some_and(|&n| inline_leaf(dom, n));
+        && nodes.last().is_some_and(|&n| inline_leaf(dom, n));
     for &n in &move_nodes {
         dom.insert_before(wrapper, n, before).ok()?;
     }
@@ -493,7 +493,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     if left.is_some() {
         if let Some(next) = right {
             if tag == "blockquote"
-                && dom.last_child(wrapper).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
+                && nodes.last().is_some_and(|&n| inline_leaf(dom, n))
                 && dom.first_child(next).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
             {
                 let doc = dom.node_document(wrapper).ok()?;
