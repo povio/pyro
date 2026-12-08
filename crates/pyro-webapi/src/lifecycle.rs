@@ -430,7 +430,7 @@ pub fn restore_from_bfcache(page: &Rc<PageDom>) {
 /// event or set `returnValue`). There is nobody to answer one, and Chrome
 /// shows none without a user gesture, so the embedder navigates either way.
 pub fn before_unload(page: &Rc<PageDom>) -> bool {
-    if page.is_disposed() || page.scripting_disabled() {
+    if page.is_disposed() || page.scripting_disabled() || page.is_document_pip() {
         return false;
     }
     let Some(window) = page.window_target() else { return false };

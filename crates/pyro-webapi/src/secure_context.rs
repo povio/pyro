@@ -55,6 +55,7 @@ const GLOBALS: &[&str] = &[
     "HIDInputReportEvent",
     "NavigatorManagedData",
     "PushManager",
+    "pushManager",
     "PushSubscription",
     "PushSubscriptionOptions",
     "PaymentManager",
