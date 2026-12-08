@@ -2646,6 +2646,10 @@ fn interrupted_value(
     let au_per_dev_px = style.app_units_per_device_pixel();
     match pyro_dom::animation::transition_value(longhand, from, to, portion, false, Some("linear"), au_per_dev_px)? {
         pyro_dom::animation::TransitionValue::Style(sample) => Some((Some(known.id), sample)),
+        _ if longhand.starts_with("--") => {
+            pyro_dom::animation::custom_transition_sample(longhand, from, to, portion)
+                .map(|sample| (Some(known.id), sample))
+        },
         _ => None,
     }
 }

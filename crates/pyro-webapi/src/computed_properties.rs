@@ -497,6 +497,7 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "line-break",
     "line-gap-override",
     "line-height",
+    "link-parameters",
     "list-style",
     "list-style-image",
     "list-style-position",

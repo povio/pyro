@@ -1690,6 +1690,11 @@ pub fn end_value_differs(end: &StyleSnapshot, now: &StyleSnapshot, longhand: &st
         {
             return true;
         }
+        if style::properties::animated_properties::AnimationValue::from_computed_values(physical, end)
+            != style::properties::animated_properties::AnimationValue::from_computed_values(physical, now)
+        {
+            return true;
+        }
     }
     crate::animation::transition_endpoint_css(physical, end) != crate::animation::transition_endpoint_css(physical, now)
 }

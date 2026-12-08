@@ -561,7 +561,17 @@ impl AnimationValue {
             AnimationValue::${prop.camel_case}(..) => unreachable!(),
             % endif
             % endfor
-            AnimationValue::Custom(..) => {},
+            AnimationValue::Custom(CustomAnimatedValue { name, value }) => {
+                let map = if style.custom_properties.inherited.get(name).is_some() {
+                    &mut style.custom_properties.inherited
+                } else {
+                    &mut style.custom_properties.non_inherited
+                };
+                match value {
+                    Some(value) => map.insert(name, value.clone()),
+                    None => map.remove(name),
+                }
+            },
         }
     }
 }

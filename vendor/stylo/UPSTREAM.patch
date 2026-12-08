@@ -5613,7 +5613,7 @@ diff -ruN a/properties/font_face_descriptors.toml b/properties/font_face_descrip
  [font-display]
 diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
 --- a/properties/helpers/animated_properties.mako.rs	2026-11-11 19:55:57
-+++ b/properties/helpers/animated_properties.mako.rs	2026-12-08 08:41:56
++++ b/properties/helpers/animated_properties.mako.rs	2026-12-08 19:09:43
 @@ -12,7 +12,9 @@
  #[cfg(feature = "gecko")] use crate::gecko_bindings::structs::NonCustomCSSPropertyId;
  use crate::properties::{
@@ -5668,7 +5668,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
              ${" |\n".join("PropertyDeclaration::{}(ref value)".format(prop.camel_case) for prop in props)} => {
                  let decl_repr = unsafe {
                      &*(decl as *const _ as *const PropertyDeclarationVariantRepr<${specified_ty}>)
-@@ -291,10 +307,16 @@
+@@ -291,11 +307,17 @@
                      gecko::system_font::resolve_system_font(sf, context)
                  }
                  % endif
@@ -5679,12 +5679,13 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
                  let value = (**value).to_computed_value(context);
                  % else:
                  let value = value.to_computed_value(context);
-+                % endif
+                 % endif
 +                % if font_affecting:
 +                context.for_font_affecting_property = previous_font_basis;
-                 % endif
++                % endif
                  % if to_animated:
                  let value = value.to_animated_value(&crate::values::animated::Context { style });
+                 % endif
 @@ -373,6 +395,10 @@
              },
              PropertyDeclaration::WithVariables(ref declaration) => {
@@ -5717,10 +5718,16 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
              }
          };
  
-@@ -510,6 +541,31 @@
-     }
- }
- 
+@@ -504,6 +535,41 @@
+                 match value {
+                     Some(value) => style.custom_properties.insert(registration, name, value.clone()),
+                     None => style.custom_properties.remove(registration, name),
++                }
++            },
++        }
++    }
++}
++
 +impl AnimationValue {
 +    /// pyro: [`Self::set_in_style_for_servo`] for longhands, without a style context (a custom
 +    /// property's value is left as it is): `getComputedStyle` of a transitioning element.
@@ -5741,15 +5748,19 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
 +            AnimationValue::${prop.camel_case}(..) => unreachable!(),
 +            % endif
 +            % endfor
-+            AnimationValue::Custom(..) => {},
-+        }
-+    }
-+}
-+
- fn animate_discrete<T: Clone>(this: &T, other: &T, procedure: Procedure) -> Result<T, ()> {
-     if let Procedure::Interpolate { progress } = procedure {
-         Ok(if progress < 0.5 { this.clone() } else { other.clone() })
-@@ -689,21 +745,23 @@
++            AnimationValue::Custom(CustomAnimatedValue { name, value }) => {
++                let map = if style.custom_properties.inherited.get(name).is_some() {
++                    &mut style.custom_properties.inherited
++                } else {
++                    &mut style.custom_properties.non_inherited
++                };
++                match value {
++                    Some(value) => map.insert(name, value.clone()),
++                    None => map.remove(name),
+                 }
+             },
+         }
+@@ -689,21 +755,23 @@
  }
  
  /// <https://drafts.csswg.org/css-contain-3/#content-visibility-animation>
@@ -5776,7 +5787,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
                  }
              },
              _ => Err(()),
-@@ -711,7 +769,6 @@
+@@ -711,7 +779,6 @@
      }
  }
  
@@ -5784,7 +5795,7 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  impl ComputeSquaredDistance for ContentVisibility {
      #[inline]
      fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
-@@ -719,7 +776,6 @@
+@@ -719,7 +786,6 @@
      }
  }
  
@@ -5792,46 +5803,15 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  impl ToAnimatedZero for ContentVisibility {
      #[inline]
      fn to_animated_zero(&self) -> Result<Self, ()> {
-@@ -727,29 +783,49 @@
+@@ -727,29 +793,49 @@
      }
  }
  
+-/// <https://drafts.csswg.org/css-transitions/#animtype-rect>
+-impl Animate for ClipRect {
 +/// <https://drafts.csswg.org/css-position-4/#overlay>
 +/// Discrete, with `auto` active throughout `(0, 1)` when the other end is `none`.
 +impl Animate for TopLayer {
-+    #[inline]
-+    fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
-+        match procedure {
-+            Procedure::Interpolate { progress } => {
-+                let (this_weight, other_weight) = procedure.weights();
-+                match (*self, *other) {
-+                    (TopLayer::None, TopLayer::None) => Ok(*self),
-+                    (TopLayer::None, _) => Ok(if other_weight > 0.0 { *other } else { *self }),
-+                    (_, TopLayer::None) => Ok(if this_weight > 0.0 { *self } else { *other }),
-+                    _ => Ok(if progress < 0.5 { *self } else { *other }),
-+                }
-+            },
-+            _ => Err(()),
-+        }
-+    }
-+}
-+
-+impl ComputeSquaredDistance for TopLayer {
-+    #[inline]
-+    fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
-+        Ok(SquaredDistance::from_sqrt(if *self == *other { 0. } else { 1. }))
-+    }
-+}
-+
-+impl ToAnimatedZero for TopLayer {
-+    #[inline]
-+    fn to_animated_zero(&self) -> Result<Self, ()> {
-+        Err(())
-+    }
-+}
-+
- /// <https://drafts.csswg.org/css-transitions/#animtype-rect>
- impl Animate for ClipRect {
      #[inline]
      fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
 -        use crate::values::computed::LengthOrAuto;
@@ -5847,7 +5827,39 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
 -            }
 -            Ok(result)
 -        };
--
++        match procedure {
++            Procedure::Interpolate { progress } => {
++                let (this_weight, other_weight) = procedure.weights();
++                match (*self, *other) {
++                    (TopLayer::None, TopLayer::None) => Ok(*self),
++                    (TopLayer::None, _) => Ok(if other_weight > 0.0 { *other } else { *self }),
++                    (_, TopLayer::None) => Ok(if this_weight > 0.0 { *self } else { *other }),
++                    _ => Ok(if progress < 0.5 { *self } else { *other }),
++                }
++            },
++            _ => Err(()),
++        }
++    }
++}
+ 
++impl ComputeSquaredDistance for TopLayer {
++    #[inline]
++    fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
++        Ok(SquaredDistance::from_sqrt(if *self == *other { 0. } else { 1. }))
++    }
++}
++
++impl ToAnimatedZero for TopLayer {
++    #[inline]
++    fn to_animated_zero(&self) -> Result<Self, ()> {
++        Err(())
++    }
++}
++
++/// <https://drafts.csswg.org/css-transitions/#animtype-rect>
++impl Animate for ClipRect {
++    #[inline]
++    fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
          Ok(ClipRect {
 -            top: animate_component(&self.top, &other.top)?,
 -            right: animate_component(&self.right, &other.right)?,
@@ -36663,7 +36675,7 @@ diff -ruN a/values/specified/number.rs b/values/specified/number.rs
          match self.0.unpack_mut() {
 diff -ruN a/values/specified/param.rs b/values/specified/param.rs
 --- a/values/specified/param.rs	2026-11-11 19:55:57
-+++ b/values/specified/param.rs	2026-12-04 21:21:01
++++ b/values/specified/param.rs	2026-12-08 19:11:57
 @@ -6,10 +6,16 @@
  
  use crate::custom_properties::VariableValue;
@@ -36768,7 +36780,7 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
  impl LinkParameters {
      /// Returns the `none` value.
      pub fn none() -> Self {
-@@ -81,25 +129,133 @@
+@@ -81,25 +129,158 @@
      }
  }
  
@@ -36834,27 +36846,52 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
 +    context: &ParserContext,
 +    input: &mut Parser,
 +) -> Result<Option<LinkParam>, ParseError> {
-+    let name = DashedIdent::parse(context, input)?;
++    let name = if let Ok(ident) = input.try_parse(|i| DashedIdent::parse(context, i)) {
++        ident
++    } else {
++        let ident = input.expect_ident()?;
++        if ident.eq_ignore_ascii_case("color") {
++            DashedIdent(crate::Atom::from("color"))
++        } else if ident.eq_ignore_ascii_case("accent-color") {
++            DashedIdent(crate::Atom::from("accent-color"))
++        } else {
++            return Err(ParseError::custom(style_traits::StyleParseErrorKind::UnspecifiedError));
++        }
++    };
 +    let mut syntax = None;
-+    if input.try_parse(|i| i.expect_colon()).is_err()
-+        && input.try_parse(|i| i.expect_comma()).is_err()
-+    {
++    if input.try_parse(|i| i.expect_colon()).is_err() {
 +        let start = input.position();
 +        loop {
 +            match input.next() {
-+                Ok(Token::Colon) | Ok(Token::Comma) => break,
++                Ok(Token::Colon) => break,
 +                Ok(_) => continue,
 +                Err(e) => return Err(e.into()),
 +            }
 +        }
-+        // `slice_from(start)` includes the trailing `:` or `,` token; strip the last byte.
++        // `slice_from(start)` includes the trailing `:` token; strip the last byte.
 +        let raw = input.slice_from(start);
 +        let syntax_slice = raw[..raw.len().saturating_sub(1)].trim();
-+        let descriptor = Descriptor::from_str(syntax_slice, false).map_err(|err| {
++        let (is_type_fn, descriptor_str) = if syntax_slice.len() >= 6
++            && syntax_slice[..5].eq_ignore_ascii_case("type(")
++            && syntax_slice.ends_with(')')
++        {
++            (true, syntax_slice[5..syntax_slice.len() - 1].trim())
++        } else {
++            (false, syntax_slice)
++        };
++        let descriptor = Descriptor::from_str(descriptor_str, false).map_err(|err| {
 +            ParseError::custom(style_traits::StyleParseErrorKind::PropertySyntaxField(err))
 +        })?;
-+        if !descriptor.is_universal() && !syntax_slice.is_empty() {
-+            syntax = Some((descriptor, OwnedStr::from(syntax_slice.to_string())));
++        if !is_type_fn && descriptor.components.len() > 1 {
++            return Err(ParseError::custom(style_traits::StyleParseErrorKind::UnspecifiedError));
++        }
++        if !descriptor.is_universal() && !descriptor_str.is_empty() {
++            let serialized = if is_type_fn && descriptor.components.len() > 1 {
++                format!("type({descriptor_str})")
++            } else {
++                descriptor_str.to_string()
++            };
++            syntax = Some((descriptor, OwnedStr::from(serialized)));
 +        }
 +    }
 +
@@ -36915,7 +36952,7 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
          Ok(Self(crate::ArcSlice::from_iter(params.into_iter())))
      }
  }
-@@ -111,7 +267,11 @@
+@@ -111,7 +292,11 @@
      {
          dest.write_str("param(")?;
          self.name.to_css(dest)?;

@@ -545,6 +545,27 @@ pub fn with_longhand_of(
     style::servo_arc::Arc::new(style)
 }
 
+/// Interpolated `after` style for an interrupted custom-property transition at `progress`.
+pub fn custom_transition_sample(
+    longhand: &str,
+    before: &crate::timing::StyleSnapshot,
+    after: &crate::timing::StyleSnapshot,
+    progress: f64,
+) -> Option<crate::timing::StyleSnapshot> {
+    use style::properties::animated_properties::AnimationValue;
+    use style::values::animated::Procedure;
+    let id = crate::stylo::property_id(longhand)?;
+    let id = id.as_shorthand().err()?;
+    let from = AnimationValue::from_computed_values(id, before)?;
+    let to = AnimationValue::from_computed_values(id, after)?;
+    let value = from
+        .animate_with_size_policy(&to, Procedure::Interpolate { progress }, false)
+        .unwrap_or_else(|_| if progress < 0.5 { from } else { to });
+    let mut style = (**after).clone();
+    value.set_longhand_in_style(&mut style);
+    Some(style::servo_arc::Arc::new(style))
+}
+
 /// Whether `longhand` has the same computed value in the styles `a` and `b`.
 pub fn same_computed_value(longhand: &str, a: &crate::timing::StyleSnapshot, b: &crate::timing::StyleSnapshot) -> bool {
     let Some(id) = crate::stylo::property_id(longhand) else { return false };
