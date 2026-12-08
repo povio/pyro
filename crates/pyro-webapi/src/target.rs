@@ -669,39 +669,16 @@ fn is_revoked_proxy(s: &Scope<'_>, value: Value<'_>) -> bool {
 
 impl ListenerInvoker for Invoker<'_> {
     fn invoke(&mut self, callback: ListenerHandle, current: TargetKey, _target: TargetKey) {
-        // HTML "check if we can run script": for a DOM node, its node document's global determines
-        // whether it is fully active (an adopted node follows its new document, not its creation realm).
-        let active = match current {
-            TargetKey::Node(_) => {
-                let doc = {
-                    let dom = self.page.dom.borrow();
-                    dom.key_node(current).and_then(|id| dom.node_document(id).ok())
-                };
-                match doc {
-                    Some(doc) if doc != self.page.document() => {
-                        if let Some(doc_page) = crate::custom::sibling_document_page(self.page, doc) {
-                            doc_page.is_fully_active()
-                        } else {
-                            self.page.is_fully_active()
-                        }
-                    }
-                    _ => self.page.is_fully_active(),
-                }
-            }
-            _ => self.page.is_fully_active(),
-        };
-        if !active {
-            return;
-        }
         // The relatedTarget as this invocation target sees it (DOM "invoke").
         self.event.fields.borrow_mut().related_target = self.event.state.borrow().related_target;
         let realm_id = RealmId((callback.0 >> 32) as u32);
         let is_handler = callback.0 as u32 & HANDLER_SLOT != 0;
         let slot = callback.0 as u32 & !HANDLER_SLOT;
         let Some(realm) = self.page.listener_realm(realm_id) else { return };
-        if realm.is_disposed() {
-            return;
-        }
+        // A lingering realm (e.g. an iframe that navigated away) still keeps its
+        // wrappers alive so a cross-realm listener owned by an active parent can run;
+        // `realm.scope()` rejects truly destroyed realms, and `cannot_run` below
+        // checks `is_fully_active()` on the callback's own realm.
         // An uncaught exception's `error` event is the throwing world's
         // affair (`lifecycle::report_exception`).
         if let Some((event, world)) = self.page.error_event_world.get() {
@@ -737,11 +714,13 @@ impl ListenerInvoker for Invoker<'_> {
         // current event and reports the exception.
         let cs = callback_scope.as_ref().unwrap_or(&s);
         // HTML "check if we can run script" for the callback's realm: a listener or handler
-        // function its embedder added to a document sandboxed without `allow-scripts` still
-        // runs (it is the embedder's script, not the document's).
-        let scripting_disabled =
-            page_of(cs).map_or_else(|_| self.page.scripting_disabled(), |p| p.scripting_disabled());
-        if scripting_disabled {
+        // function its embedder added to a document sandboxed without `allow-scripts` or to an
+        // inactive child document still runs if the callback's own document is fully active.
+        let cannot_run = page_of(cs).map_or_else(
+            |_| !self.page.is_fully_active() || self.page.scripting_disabled(),
+            |p| !p.is_fully_active() || p.scripting_disabled(),
+        );
+        if cannot_run {
             return;
         }
         // DOM "inner invoke": the callback's global (a Window) exposes the

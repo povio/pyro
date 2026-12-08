@@ -4549,9 +4549,6 @@ impl PageDom {
     /// A realm that may hold listeners of a target of this page: its own, or a
     /// sibling document's when the target's wrapper was made there.
     pub(crate) fn listener_realm(&self, id: pyro_js::RealmId) -> Option<pyro_js::Realm> {
-        if self.is_disposed() {
-            return None;
-        }
         self.realms.borrow().get(&id).and_then(|w| w.upgrade()).or_else(|| pyro_js::Realm::by_id(id))
     }
     pub(crate) fn frame_document_value<'s>(
