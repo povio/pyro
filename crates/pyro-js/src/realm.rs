@@ -132,6 +132,11 @@ pub trait ModuleFetcher {
         false
     }
 
+    /// Monotonic count of network/fetch failures observed by this fetcher.
+    fn failed_fetches(&self) -> u64 {
+        0
+    }
+
     /// A fetcher for a worklet's module graph ("fetch a worklet script graph"): every module of the
     /// graph is fetched with `credentials` ("omit", "same-origin" or "include"), outside the
     /// document's module map, and recorded in the worklet's module map `modules` as fetched by graph

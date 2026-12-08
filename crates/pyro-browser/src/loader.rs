@@ -3261,6 +3261,7 @@ impl Drop for WorkletEntry {
 #[derive(Default)]
 struct ModuleFetches {
     in_flight: std::cell::Cell<usize>,
+    failed: std::cell::Cell<u64>,
     idle: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 
@@ -3305,6 +3306,10 @@ impl ModuleFetcher for PageModuleFetcher {
 
     fn busy(&self) -> bool {
         self.fetches.in_flight.get() > 0
+    }
+
+    fn failed_fetches(&self) -> u64 {
+        self.fetches.failed.get()
     }
 
     fn for_worklet_graph(
@@ -3387,6 +3392,7 @@ impl ModuleFetcher for PageModuleFetcher {
         let worklet_entry = self.worklet_modules.clone().map(|(modules, graph)| WorkletEntry::new(modules, &url, graph));
         module_trace!("requested {url} (referrer {referrer_key:?})");
         let request = RefCell::new(Some(request));
+        let fetches = self.fetches.clone();
         let in_flight = InFlight::new(&self.fetches);
         self.sched.post(TaskSource::Networking, move |b| {
             let Some(request) = request.borrow_mut().take() else {
@@ -3406,6 +3412,9 @@ impl ModuleFetcher for PageModuleFetcher {
                 let _in_flight = in_flight;
                 let joined = take_joined();
                 let fetched = res.is_ok();
+                if !fetched {
+                    fetches.failed.set(fetches.failed.get() + 1);
+                }
                 match &res {
                     Ok(text) => module_trace!("loaded {traced} ({} bytes)", text.len()),
                     Err(e) => module_trace!("failed {traced}: {e}"),
@@ -8121,6 +8130,9 @@ impl Browser {
             })
         };
         let ran = external.then_some(true);
+        let fetcher = realm.module_fetcher();
+        let fail_gen = fetcher.as_ref().map_or(0, |f| f.failed_fetches());
+        let realm_weak = realm.downgrade();
         let started = match scope.load_module_graph(text, url) {
             Ok(Some(loaded)) => {
                 let (fetched, failed) = (finish.clone(), finish.clone());
@@ -8163,10 +8175,36 @@ impl Browser {
                     move |s, e| {
                         // A graph that does not parse still runs: running it
                         // reports the error; one a fetch failed has no result.
+                        // HTML "fetch the descendants of a module script": a network
+                        // error has higher priority than a parse error, so wait for
+                        // any in-flight descendant fetches to settle before reporting.
                         if module_graph_has_script(s, e) {
-                            s.report_module_exception(&JsError::thrown(Persistent::new(s, e)), &url_for_err);
-                            fire_parse_error();
-                            failed(ran);
+                            let finish_parse_error = {
+                                let realm_weak = realm_weak.clone();
+                                let url_for_err = url_for_err.clone();
+                                let fire_parse_error = fire_parse_error.clone();
+                                let failed = failed.clone();
+                                let err = Persistent::new(s, e);
+                                let fetcher = fetcher.clone();
+                                move || {
+                                    if fetcher.as_ref().is_some_and(|f| f.failed_fetches() != fail_gen) {
+                                        failed(Some(false));
+                                        return;
+                                    }
+                                    if let Some(r) = realm_weak.upgrade().filter(|r| !r.is_disposed()) {
+                                        if let Ok(sc) = r.scope() {
+                                            sc.report_module_exception(&JsError::thrown(err), &url_for_err);
+                                        }
+                                    }
+                                    fire_parse_error();
+                                    failed(ran);
+                                }
+                            };
+                            if let Some(f) = fetcher.as_ref().filter(|f| f.busy() && f.failed_fetches() == fail_gen) {
+                                f.when_idle(Box::new(finish_parse_error));
+                            } else {
+                                finish_parse_error();
+                            }
                         } else {
                             failed(Some(false));
                         }
