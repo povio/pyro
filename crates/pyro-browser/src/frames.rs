@@ -1388,6 +1388,7 @@ impl FrameHost {
                 sandbox,
             )
         };
+        let own_opaque = sandbox.opaque;
         sandbox.opaque |= ancestor.sandbox.opaque;
         sandbox.scripts_disabled |= ancestor.sandbox.scripts_disabled;
         sandbox.automatic_features_blocked |= ancestor.sandbox.automatic_features_blocked;
@@ -1430,7 +1431,7 @@ impl FrameHost {
             crate::matches_about_blank(entry.url()).then(|| entry.clone())
         });
         let origin = if sandbox.opaque { "null".into() } else { ancestor.origin.clone() };
-        let opaque_origin = if sandbox.opaque { self.next() } else { ancestor.opaque_origin };
+        let opaque_origin = if own_opaque { self.next() } else { ancestor.opaque_origin };
         let (base_url, initial_frame_url) = if let Some(ref entry) = sync_blank_restore {
             let base_url = entry.about_base_url().map(str::to_owned).unwrap_or_else(|| ancestor.base_url.clone());
             (base_url, entry.url().to_owned())

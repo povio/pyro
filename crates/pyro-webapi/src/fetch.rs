@@ -1400,14 +1400,21 @@ fn fetch_call<'s>(
                     .origin
                     .as_deref()
                     .is_some_and(|o| o != "null" && o == request.url.origin().ascii_serialization());
+                let crossorigin = match request.mode {
+                    RequestMode::Cors => Some(
+                        if request.credentials == Credentials::Include {
+                            "use-credentials"
+                        } else {
+                            "anonymous"
+                        }
+                        .to_owned(),
+                    ),
+                    RequestMode::SameOrigin | RequestMode::NoCors | _ => None,
+                };
                 let claim_req = crate::page::PreloadClaimRequest {
                     url: request.url.to_string(),
                     destination: pyro_net::csp::RequestDest::Empty,
-                    crossorigin: match (request.mode, request.credentials) {
-                        (RequestMode::NoCors, _) => None,
-                        (_, Credentials::Include) => Some("use-credentials".to_owned()),
-                        _ => Some("anonymous".to_owned()),
-                    },
+                    crossorigin,
                     credentials: request.credentials,
                     referrer: request.referrer.as_ref().map(|u| u.to_string()),
                     referrer_policy: request.referrer_policy,
@@ -1431,7 +1438,7 @@ fn fetch_call<'s>(
                         match claimed {
                             None => start_fetch(page, net, request, wire, poster, keepalive, claimed_initiator),
                             Some(Ok(resp)) => {
-                                if request.mode != pyro_net::RequestMode::NoCors
+                                if request.mode != RequestMode::NoCors
                                     && (resp.opaque || (!same_origin && !resp.cors_same_origin))
                                 {
                                     keepalive.take();
@@ -1469,7 +1476,7 @@ fn fetch_call<'s>(
                                     redirected: resp.url != request.url.as_str(),
                                     from_cache: true,
                                     from_prefetch_cache: false,
-                                    kind: if request.mode == pyro_net::RequestMode::NoCors && !same_origin {
+                                    kind: if request.mode == RequestMode::NoCors && (!same_origin || resp.opaque) {
                                         pyro_net::ResponseKind::Opaque
                                     } else if resp.cors_same_origin {
                                         pyro_net::ResponseKind::Cors

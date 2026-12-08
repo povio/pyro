@@ -3667,7 +3667,7 @@ fn blob_body(browser: &Browser, request: &FetchRequest, url: &str) -> Option<pyr
 /// The document that made the object `url` names, from the context's blob URL store (which records the
 /// creating document's id), whichever page of the context it is in (a `noopener` popup has no opener to
 /// ask): its frame host and frame. `None` for a worker's, a revoked or unknown URL.
-fn blob_creator(browser: &Browser, page: PageId, url: &str) -> Option<(Rc<crate::frames::FrameHost>, FrameKey)> {
+pub(crate) fn blob_creator(browser: &Browser, page: PageId, url: &str) -> Option<(Rc<crate::frames::FrameHost>, FrameKey)> {
     let host = browser.page(page)?.frames.clone();
     let asking = host.page_dom(FrameKey { page, child: None }).or_else(|| browser.page(page)?.main_frame.page_dom.clone())?;
     let owner = asking.blob_url_owner(url)?;

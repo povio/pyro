@@ -2168,10 +2168,29 @@ impl Browser {
         if kind == ResourceKind::Image {
             if let Some(cancel) = self.dispatch_image(frame, &resource_loader, request, completion, true) { cancel.disarm(); }
         } else if kind == ResourceKind::Font {
-            // A `<link rel=preload as=font>` of the same shape (URL, CORS mode, credentials) answers it.
+            // A `<link rel=preload as=font>` of the same shape (URL, CORS mode, credentials) answers it;
+            // a same-origin font also matches a same-origin no-CORS preload.
+            let retry_same_origin = request.crossorigin.as_deref() == Some("anonymous")
+                && request.effective_credentials() == pyro_net::Credentials::SameOrigin
+                && self.doc(frame).is_some_and(|d| {
+                    d.main_frame.origin != "null" && d.main_frame.origin == crate::loader::origin_of(&request.url)
+                });
+            let mut request = request;
             match self.claim_preload(frame, &request, completion) {
                 Ok(cancel) => {
                     if let Some(cancel) = cancel { cancel.disarm(); }
+                }
+                Err(completion) if retry_same_origin => {
+                    let saved = request.crossorigin.take();
+                    match self.claim_preload(frame, &request, completion) {
+                        Ok(cancel) => {
+                            if let Some(cancel) = cancel { cancel.disarm(); }
+                        }
+                        Err(completion) => {
+                            request.crossorigin = saved;
+                            resource_loader.fetch(self, request, completion);
+                        }
+                    }
                 }
                 Err(completion) => resource_loader.fetch(self, request, completion),
             }
@@ -3627,7 +3646,7 @@ impl Browser {
         // the owner and ancestor restrictions when the next document commits.
         let is_blank = matches_about_blank(&opts.url);
         let is_srcdoc = matches_about_srcdoc(&opts.url);
-        let mut sandbox = if let Some(owner) = self.doc(page).and_then(|d| d.main_frame.owner) {
+        let (mut sandbox, own_sandbox_opaque) = if let Some(owner) = self.doc(page).and_then(|d| d.main_frame.owner) {
             let mut flags = queued_sandbox
                 .unwrap_or_else(|| frames::Sandbox::parse(host.dom.borrow().get_attribute(owner, "sandbox").ok().flatten()));
             if is_blank || is_srcdoc {
@@ -3647,10 +3666,11 @@ impl Browser {
                     }
                 }
             }
+            let own_opaque = flags.opaque;
             if let Some(parent) = &inherited {
                 flags.merge(parent.sandbox);
             }
-            flags
+            (flags, own_opaque)
         } else {
             // A top-level document: the page's script switch, which its
             // frames inherit like a sandbox without `allow-scripts`, and a popup's sandboxing
@@ -3658,7 +3678,8 @@ impl Browser {
             let disabled = self.page(page.page).is_some_and(|p| p.script_execution_disabled);
             let mut flags = self.page(page.page).and_then(|p| p.popup_sandbox).unwrap_or_default();
             flags.scripts_disabled |= disabled;
-            flags
+            let own_opaque = flags.opaque;
+            (flags, own_opaque)
         };
         // The response's CSP `sandbox` directive: its other flags join when the document is made
         // (`Browser::begin_document`), its opaque origin now.
@@ -3692,8 +3713,21 @@ impl Browser {
         } else {
             origin.to_string()
         };
-        let token =
-            if inherit_url && !sandbox.opaque && !plugin_opaque { inherit_from.as_ref().expect("creator").1 } else { self.next() };
+        let blob_creator_token = if opts.url.starts_with("blob:") && actual_origin == "null" && !own_sandbox_opaque {
+            loader::blob_creator(self, page.page, &opts.url)
+                .and_then(|(creator_host, creator_key)| creator_host.frame(creator_key))
+                .filter(|f| f.origin == "null")
+                .map(|f| f.opaque_origin)
+        } else {
+            None
+        };
+        let token = if let Some(t) = blob_creator_token {
+            t
+        } else if inherit_url && !own_sandbox_opaque && !plugin_opaque && !csp_sandbox.is_some_and(|f| f.opaque) {
+            inherit_from.as_ref().expect("creator").1
+        } else {
+            self.next()
+        };
         let base_url = if let Some((_, nav_base)) = popup_about {
             nav_base
         } else if (is_blank || is_srcdoc) && opts.initiator_base_url.is_some() {

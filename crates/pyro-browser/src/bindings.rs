@@ -684,15 +684,27 @@ impl PageHooks for Hooks {
                     }
                 })
             };
-            let retry_anonymous = kind == crate::ResourceKind::Fetch
-                && fetch_req.crossorigin.is_none()
-                && request.credentials == pyro_net::Credentials::SameOrigin;
+            let same_origin = frame.origin != "null" && crate::loader::origin_of(&fetch_req.url) == frame.origin;
+            let retry_crossorigin = if kind == crate::ResourceKind::Fetch
+                && same_origin
+                && request.credentials == pyro_net::Credentials::SameOrigin
+            {
+                if fetch_req.crossorigin.as_deref() == Some("anonymous") {
+                    Some(None)
+                } else if fetch_req.crossorigin.is_none() {
+                    Some(Some("anonymous".to_owned()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             match b.claim_preload(page, &fetch_req, make_completion()) {
                 Ok(Some(cancel)) => cancel.disarm(),
                 Ok(None) => {}
-                Err(_) if retry_anonymous => {
-                    let anon_req = crate::FetchRequest { crossorigin: Some("anonymous".to_owned()), ..fetch_req };
-                    match b.claim_preload(page, &anon_req, make_completion()) {
+                Err(_) if retry_crossorigin.is_some() => {
+                    let retry_req = crate::FetchRequest { crossorigin: retry_crossorigin.unwrap(), ..fetch_req };
+                    match b.claim_preload(page, &retry_req, make_completion()) {
                         Ok(Some(cancel)) => cancel.disarm(),
                         Ok(None) => {}
                         Err(_) => {

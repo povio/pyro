@@ -127,7 +127,7 @@ pub(super) fn receive(
     }
 }
 
-fn pump(page_id: u64, id: RequestId) {
+pub(super) fn pump(page_id: u64, id: RequestId) {
     let Some(page) = PAGES.with(|p| p.borrow().get(&page_id).and_then(Weak::upgrade)) else { return };
     let Some(job) = page.xhr_state.jobs.borrow().get(&id).cloned() else { return };
     let xhr = &job.xhr;
