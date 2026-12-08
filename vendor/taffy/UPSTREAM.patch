@@ -7894,10 +7894,10 @@ index 037a2d1c..aab051a4 100644
      tracks.last_mut().unwrap().collapse();
 diff --git a/src/compute/grid/masonry.rs b/src/compute/grid/masonry.rs
 new file mode 100644
-index 00000000..f7d86d1f
+index 00000000..73664f62
 --- /dev/null
 +++ b/src/compute/grid/masonry.rs
-@@ -0,0 +1,1952 @@
+@@ -0,0 +1,2080 @@
 +//! pyro: grid lanes layout (css-grid-3, "masonry"; <https://drafts.csswg.org/css-grid-3/>).
 +//!
 +//! A grid lanes container has tracks in one axis (the grid axis), which are sized as a grid's are, but with
@@ -8335,61 +8335,18 @@ index 00000000..f7d86d1f
 +                    Size { width: true, height: true },
 +                );
 +            } else {
-+                let span = lane_item.span as usize;
-+                let init_lines = Line { start: OriginZeroLine(0), end: OriginZeroLine(span as i16) };
-+                let init_area = match gaxis {
-+                    AbsoluteAxis::Horizontal => InBothAbsAxis { horizontal: init_lines, vertical: stacking_line },
-+                    AbsoluteAxis::Vertical => InBothAbsAxis { horizontal: stacking_line, vertical: init_lines },
-+                };
-+                let mut context = subgrid::child_context(tree, lane_item.item.node, axes, init_area, &subgrid_parent, maps);
-+                // Auto-placed subgrids don't inherit line names from their parent grid (§3.2)
-+                if let Some(sub) = context.axis_mut(maps.get(gaxis).own).as_mut() {
-+                    for names in sub.line_names.iter_mut() {
-+                        names.clear();
-+                    }
-+                }
-+                tree.set_subgrid_context(lane_item.item.node, Some(context.clone()));
-+                subgrid::stretch_subgrid_item(&mut lane_item.item, axes);
-+                if track_count > 0 {
-+                    let mut collected = Vec::new();
-+                    subgrid::collect_virtual_items(
-+                        tree,
-+                        lane_item.item.node,
-+                        &context,
-+                        init_area,
-+                        axes,
-+                        Rect::ZERO,
-+                        &subgrid_parent,
-+                        maps,
-+                        &mut collected,
-+                        Size { width: true, height: true },
-+                    );
-+                    // An auto-placed subgrid's virtual items contribute at every valid position in the
-+                    // grid-lanes container (css-grid-3 §3.4.1, csswg-drafts#10926).
-+                    for vitem in collected {
-+                        if vitem.excluded.get_abs(gaxis) {
-+                            virtual_items.push(vitem);
-+                            continue;
-+                        }
-+                        let v_span = match gaxis {
-+                            AbsoluteAxis::Horizontal => vitem.column.span(),
-+                            AbsoluteAxis::Vertical => vitem.row.span(),
-+                        }
-+                        .max(1) as usize;
-+                        for start in 0..=(track_count.saturating_sub(v_span)) {
-+                            if (start..start + v_span).any(|track| collapsed(&g_tracks, track)) {
-+                                continue;
-+                            }
-+                            let mut copy = vitem.clone();
-+                            let lines = Line {
-+                                start: OriginZeroLine((start as i32 + min_line) as i16),
-+                                end: OriginZeroLine((start as i32 + v_span as i32 + min_line) as i16),
-+                            };
-+                            set_lines(&mut copy, lines);
-+                            virtual_items.push(copy);
-+                        }
-+                    }
-+                }
++                collect_auto_placed_subgrid_virtual_items(
++                    tree,
++                    &mut lane_item.item,
++                    lane_item.span as usize,
++                    gaxis,
++                    stacking_line,
++                    track_count,
++                    min_line,
++                    &g_tracks,
++                    &subgrid_parent,
++                    &mut virtual_items,
++                );
 +            }
 +            for mut vitem in virtual_items {
 +                match gaxis {
@@ -8451,47 +8408,17 @@ index 00000000..f7d86d1f
 +                standalone_buf.push(owner);
 +            }
 +        }
-+        let owner_count = standalone_buf.len();
-+        if owner_count > 0 {
-+            resolve_item_track_indexes(&mut standalone_buf, col_counts, row_counts);
-+            standalone_buf.extend(sizing_items.iter().cloned());
-+            match gaxis {
-+                AbsoluteAxis::Horizontal => subgrid::resolve_standalone_heights(tree, &mut standalone_buf, owner_count, &s_tracks),
-+                AbsoluteAxis::Vertical => {
-+                    if let Some(s_width) = inner_node_size.width {
-+                        let mut max_w = s_width;
-+                        for item in standalone_buf[..owner_count].iter() {
-+                            if item.subgrid.height {
-+                                let min_w = tree.measure_child_size(
-+                                    item.node,
-+                                    Size::NONE,
-+                                    Size::NONE,
-+                                    Size { width: AvailableSpace::MinContent, height: AvailableSpace::MaxContent },
-+                                    SizingMode::InherentSize,
-+                                    AbsoluteAxis::Horizontal,
-+                                    Line::FALSE,
-+                                );
-+                                let calc = |val, basis| tree.calc(val, basis);
-+                                let m = tree
-+                                    .get_grid_child_style(item.node)
-+                                    .margin()
-+                                    .map(|m| m.resolve_or_zero(Some(s_width), calc))
-+                                    .horizontal_axis_sum();
-+                                max_w = max_w.max(min_w + m);
-+                            }
-+                        }
-+                        s_tracks[1].base_size = max_w;
-+                        subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, Some(&s_tracks), &subgrid_parent);
-+                        s_tracks[1].base_size = 0.0;
-+                    } else {
-+                        subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, None, &subgrid_parent);
-+                    }
-+                }
-+            }
-+            for (dst, src) in sizing_items.iter_mut().zip(standalone_buf.into_iter().skip(owner_count)) {
-+                dst.standalone_size = src.standalone_size;
-+            }
-+        }
++        resolve_subgrid_standalone_sizes(
++            tree,
++            gaxis,
++            col_counts,
++            row_counts,
++            &mut s_tracks,
++            inner_node_size,
++            &subgrid_parent,
++            standalone_buf,
++            &mut sizing_items,
++        );
 +    }
 +    let has_baseline_aligned_item = sizing_items
 +        .iter()
@@ -9660,6 +9587,140 @@ index 00000000..f7d86d1f
 +    size + stacking_margins
 +}
 +
++/// Collects the virtual items of an auto-placed subgrid item and places each non-excluded virtual
++/// item at every uncollapsed position in the grid axis (`0..=(track_count - v_span)`).
++#[allow(clippy::too_many_arguments)]
++fn collect_auto_placed_subgrid_virtual_items<Tree: LayoutGridContainer>(
++    tree: &mut Tree,
++    item: &mut GridItem,
++    span: usize,
++    gaxis: AbsoluteAxis,
++    stacking_line: Line<OriginZeroLine>,
++    track_count: usize,
++    min_line: i32,
++    g_tracks: &[GridTrack],
++    subgrid_parent: &subgrid::SubgridParent<'_, Tree::CustomIdent>,
++    out: &mut Vec<GridItem>,
++) {
++    let axes = with_abs(Size { width: false, height: false }, gaxis, true);
++    let maps = subgrid::axis_maps(&tree.get_grid_child_style(item.node));
++    let init_lines = Line { start: OriginZeroLine(0), end: OriginZeroLine(span as i16) };
++    let init_area = match gaxis {
++        AbsoluteAxis::Horizontal => InBothAbsAxis { horizontal: init_lines, vertical: stacking_line },
++        AbsoluteAxis::Vertical => InBothAbsAxis { horizontal: stacking_line, vertical: init_lines },
++    };
++    let mut context = subgrid::child_context(tree, item.node, axes, init_area, subgrid_parent, maps);
++    // Auto-placed subgrids don't inherit line names from their parent grid (§3.2)
++    if let Some(sub) = context.axis_mut(maps.get(gaxis).own).as_mut() {
++        for names in sub.line_names.iter_mut() {
++            names.clear();
++        }
++    }
++    tree.set_subgrid_context(item.node, Some(context.clone()));
++    subgrid::stretch_subgrid_item(item, axes);
++    if track_count == 0 {
++        return;
++    }
++    let mut collected = Vec::new();
++    subgrid::collect_virtual_items(
++        tree,
++        item.node,
++        &context,
++        init_area,
++        axes,
++        Rect::ZERO,
++        subgrid_parent,
++        maps,
++        &mut collected,
++        Size { width: true, height: true },
++    );
++    // An auto-placed subgrid's virtual items contribute at every valid position in the
++    // grid-lanes container (css-grid-3 §3.4.1, csswg-drafts#10926).
++    for vitem in collected {
++        if vitem.excluded.get_abs(gaxis) {
++            out.push(vitem);
++            continue;
++        }
++        let v_span = match gaxis {
++            AbsoluteAxis::Horizontal => vitem.column.span(),
++            AbsoluteAxis::Vertical => vitem.row.span(),
++        }
++        .max(1) as usize;
++        for start in 0..=(track_count.saturating_sub(v_span)) {
++            if !g_tracks.is_empty() && (start..start + v_span).any(|track| g_tracks[2 * track + 1].is_collapsed) {
++                continue;
++            }
++            let mut copy = vitem.clone();
++            let lines = Line {
++                start: OriginZeroLine((start as i32 + min_line) as i16),
++                end: OriginZeroLine((start as i32 + v_span as i32 + min_line) as i16),
++            };
++            match gaxis {
++                AbsoluteAxis::Horizontal => copy.column = lines,
++                AbsoluteAxis::Vertical => copy.row = lines,
++            }
++            out.push(copy);
++        }
++    }
++}
++
++/// Resolves standalone sizes for virtual subgrid items whose owner only subgrids in `gaxis`.
++#[allow(clippy::too_many_arguments)]
++fn resolve_subgrid_standalone_sizes<Tree: LayoutGridContainer>(
++    tree: &mut Tree,
++    gaxis: AbsoluteAxis,
++    col_counts: TrackCounts,
++    row_counts: TrackCounts,
++    s_tracks: &mut GridTrackVec<GridTrack>,
++    inner_node_size: Size<Option<f32>>,
++    subgrid_parent: &subgrid::SubgridParent<'_, Tree::CustomIdent>,
++    mut standalone_buf: Vec<GridItem>,
++    sizing_items: &mut [GridItem],
++) {
++    let owner_count = standalone_buf.len();
++    if owner_count == 0 {
++        return;
++    }
++    resolve_item_track_indexes(&mut standalone_buf, col_counts, row_counts);
++    standalone_buf.extend(sizing_items.iter().cloned());
++    match gaxis {
++        AbsoluteAxis::Horizontal => subgrid::resolve_standalone_heights(tree, &mut standalone_buf, owner_count, s_tracks),
++        AbsoluteAxis::Vertical => {
++            if let Some(s_width) = inner_node_size.width {
++                let mut max_w = s_width;
++                for item in standalone_buf[..owner_count].iter() {
++                    if item.subgrid.height {
++                        let min_w = tree.measure_child_size(
++                            item.node,
++                            Size::NONE,
++                            Size::NONE,
++                            Size { width: AvailableSpace::MinContent, height: AvailableSpace::MaxContent },
++                            SizingMode::InherentSize,
++                            AbsoluteAxis::Horizontal,
++                            Line::FALSE,
++                        );
++                        let calc = |val, basis| tree.calc(val, basis);
++                        let m = tree
++                            .get_grid_child_style(item.node)
++                            .margin()
++                            .map(|m| m.resolve_or_zero(Some(s_width), calc))
++                            .horizontal_axis_sum();
++                        max_w = max_w.max(min_w + m);
++                    }
++                }
++                s_tracks[1].base_size = max_w;
++                subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, Some(s_tracks), subgrid_parent);
++                s_tracks[1].base_size = 0.0;
++            } else {
++                subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, None, subgrid_parent);
++            }
++        }
++    }
++    for (dst, src) in sizing_items.iter_mut().zip(standalone_buf.into_iter().skip(owner_count)) {
++        dst.standalone_size = src.standalone_size;
++    }
++}
++
 +/// What the hypothetical track sizing of `intrinsic_auto_repetitions` takes from the container
 +#[derive(Clone, Copy)]
 +struct IntrinsicSizingInputs {
@@ -9708,6 +9769,8 @@ index 00000000..f7d86d1f
 +        return None;
 +    }
 +    let gap = style.gap().get_abs(gaxis);
++    let own_gap = style.gap().resolve_or_zero(inputs.inner_node_size, |val, basis| tree.calc(val, basis));
++    let direction = style.direction();
 +
 +    // The items' spans (their placement is ignored)
 +    let (col_repetitions, row_repetitions) = match gaxis {
@@ -9738,7 +9801,7 @@ index 00000000..f7d86d1f
 +            AbsoluteAxis::Horizontal => Size { width: explicit_one, height: 1 },
 +            AbsoluteAxis::Vertical => Size { width: 1, height: explicit_one },
 +        };
-+        let (placement, _) = super::subgrid::child_placement(&*tree, child_node, &child_style, &names, explicit);
++        let (placement, child_subgrid) = super::subgrid::child_placement(&*tree, child_node, &child_style, &names, explicit);
 +        let grid_placement = placement.get(gaxis);
 +        let span = if grid_placement.is_definite() {
 +            let lines = grid_placement.resolve_definite_grid_lines();
@@ -9746,7 +9809,8 @@ index 00000000..f7d86d1f
 +        } else {
 +            grid_placement.indefinite_span().max(1) as usize
 +        };
-+        let item = GridItem::new_with_style_and_order(child_node, child_style, align_items, justify_items, index as u16);
++        let mut item = GridItem::new_with_style_and_order(child_node, child_style, align_items, justify_items, index as u16);
++        item.subgrid = child_subgrid;
 +        items.push((item, span));
 +    }
 +    let largest_span = items.iter().map(|(_, span)| *span).max().unwrap_or(1);
@@ -9763,10 +9827,42 @@ index 00000000..f7d86d1f
 +    stacking.push(GridTrack::new(MinTrackSizingFunction::AUTO, MaxTrackSizingFunction::AUTO));
 +    stacking.push(GridTrack::gutter(LengthPercentage::ZERO));
 +
++    let saxis = gaxis.other_axis();
++    let subgrid_parent = subgrid::SubgridParent {
++        names: &names,
++        gap: own_gap,
++        direction,
++        percent_basis: inputs.inner_node_size.width,
++    };
 +    let stacking_line = Line { start: OriginZeroLine(0), end: OriginZeroLine(1) };
++    let mut has_subgrid_items = false;
 +    let mut sizing_items: Vec<GridItem> = Vec::with_capacity(items.len());
-+    for (item, span) in items.iter() {
++    for (item, span) in items.iter_mut() {
 +        let span = (*span).min(track_count.max(1));
++        if item.subgrid.get_abs(gaxis) {
++            has_subgrid_items = true;
++            let mut virtual_items = Vec::new();
++            collect_auto_placed_subgrid_virtual_items(
++                tree,
++                item,
++                span,
++                gaxis,
++                stacking_line,
++                track_count,
++                0,
++                &[],
++                &subgrid_parent,
++                &mut virtual_items,
++            );
++            for mut vitem in virtual_items {
++                match gaxis {
++                    AbsoluteAxis::Horizontal => vitem.row = stacking_line,
++                    AbsoluteAxis::Vertical => vitem.column = stacking_line,
++                }
++                sizing_items.push(vitem);
++            }
++            continue;
++        }
 +        for start in 0..=(track_count.saturating_sub(span)) {
 +            let mut copy = item.clone();
 +            let lines = Line { start: OriginZeroLine(start as i16), end: OriginZeroLine((start + span) as i16) };
@@ -9795,6 +9891,38 @@ index 00000000..f7d86d1f
 +            AbsoluteAxis::Vertical => (&stacking, &tracks),
 +        };
 +        determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut sizing_items, columns, rows, None);
++    }
++    if has_subgrid_items {
++        let mut standalone_buf: Vec<GridItem> = Vec::new();
++        for (item, span) in items.iter() {
++            if item.subgrid.get_abs(gaxis) && !item.subgrid.get_abs(saxis) {
++                let mut owner = item.clone();
++                owner.excluded = with_abs(Size { width: false, height: false }, gaxis, true);
++                let g_lines = Line { start: OriginZeroLine(0), end: OriginZeroLine((*span).min(track_count.max(1)) as i16) };
++                match gaxis {
++                    AbsoluteAxis::Horizontal => {
++                        owner.column = g_lines;
++                        owner.row = stacking_line;
++                    }
++                    AbsoluteAxis::Vertical => {
++                        owner.row = g_lines;
++                        owner.column = stacking_line;
++                    }
++                }
++                standalone_buf.push(owner);
++            }
++        }
++        resolve_subgrid_standalone_sizes(
++            tree,
++            gaxis,
++            col_counts,
++            row_counts,
++            &mut stacking,
++            inputs.inner_node_size,
++            &subgrid_parent,
++            standalone_buf,
++            &mut sizing_items,
++        );
 +    }
 +    let g_abstract = abstract_axis(gaxis);
 +    let hypothetical_available = with_abs(inputs.available_grid_space, gaxis, AvailableSpace::MaxContent);

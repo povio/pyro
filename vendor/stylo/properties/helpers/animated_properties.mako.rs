@@ -395,6 +395,10 @@ impl AnimationValue {
             },
             PropertyDeclaration::WithVariables(ref declaration) => {
                 let mut cache = Default::default();
+                let next_font_basis =
+                    context.for_font_affecting_property || declaration.id.uses_parent_font_metrics();
+                let previous_font_basis =
+                    std::mem::replace(&mut context.for_font_affecting_property, next_font_basis);
                 let substituted = {
                     let substitution_functions = &context.style().substitution_functions();
 
@@ -411,6 +415,7 @@ impl AnimationValue {
                         attribute_tracker,
                     )
                 };
+                context.for_font_affecting_property = previous_font_basis;
                 return AnimationValue::from_declaration(
                     &substituted,
                     context,

@@ -460,9 +460,10 @@ impl Haystack {
 
 /// Finds the text of a fragment's directives (`directives`: what follows `:~:`) and makes them
 /// the document's target text, painted as `::target-text`. Directives that match nothing are
-/// ignored. Returns the text node the first matching directive (in URL order, as the spec's
-/// "invoke text directives" scrolls to it) starts in, which the caller scrolls into view.
-pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<NodeId> {
+/// ignored. Returns the start and end nodes of the first matching directive (in URL order, as the
+/// spec's "invoke text directives" scrolls to its start and sets `:target` on the range's common
+/// ancestor element).
+pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<(NodeId, NodeId)> {
     let parsed = parse_directives(directives);
     crate::animation_events::layout_flush(page, page.document());
     let found: Vec<_> = {
@@ -490,7 +491,7 @@ pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<
         crate::layout_api::reveal_ancestors(page, start);
         crate::layout_api::reveal_ancestors(page, end);
     }
-    let first = found.first().map(|&((start, _), _)| start);
+    let first = found.first().map(|&((start, _), (end, _))| (start, end));
     let mut ranges = Vec::new();
     for (start, end) in found {
         if let Ok(owner) = RangeOwner::new(page, start, end) {
@@ -507,22 +508,23 @@ pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<
 /// makes it the sequential focus navigation starting point (a Tab moves on from the text). False
 /// when no directive matched: the caller falls back to the element the fragment names.
 pub fn invoke_text_directives(page: &Rc<PageDom>, directives: &str) -> bool {
-    let Some(node) = apply_fragment_directive(page, directives) else {
+    let Some((start, end)) = apply_fragment_directive(page, directives) else {
         let _ = page.dom.borrow_mut().set_text_target(page.document(), None);
         return false;
     };
     let target_el = {
         let dom = page.dom.borrow();
-        if dom.node_type(node).ok() == Some(pyro_dom::NodeType::Element) {
-            Some(node)
+        let common = crate::range::common_ancestor(&dom, start, end).unwrap_or(start);
+        if dom.node_type(common).ok() == Some(pyro_dom::NodeType::Element) {
+            Some(common)
         } else {
-            dom.parent_element(node).ok().flatten()
+            dom.parent_element(common).ok().flatten()
         }
     };
     let _ = page.dom.borrow_mut().set_text_target(page.document(), target_el);
-    crate::layout_api::scroll_to_text_match(page, node);
+    crate::layout_api::scroll_to_text_match(page, start);
     // (The element holding the text: the starting point is an element.)
-    page.sequential_start.set(target_el.or(Some(node)));
+    page.sequential_start.set(target_el.or(Some(start)));
     true
 }
 

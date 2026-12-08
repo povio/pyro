@@ -1068,17 +1068,20 @@ impl PropertyDeclarationBlock {
             // getKeyframes() implementation for CSS animations, if
             // |computed_values| is supplied, we use it to expand such variable
             // declarations. This will be fixed properly in Gecko bug 1391537.
-            (PropertyDeclaration::WithVariables(declaration), Some(_)) => declaration
-                .value
-                .substitute_variables(
-                    declaration.id,
-                    &context.builder.substitution_functions,
-                    stylist,
-                    &context,
-                    &mut Default::default(),
-                    &mut AttributeTracker::new_dummy(),
-                )
-                .to_css(dest),
+            (PropertyDeclaration::WithVariables(declaration), Some(_)) => {
+                context.for_font_affecting_property |= declaration.id.uses_parent_font_metrics();
+                declaration
+                    .value
+                    .substitute_variables(
+                        declaration.id,
+                        &context.builder.substitution_functions,
+                        stylist,
+                        &context,
+                        &mut Default::default(),
+                        &mut AttributeTracker::new_dummy(),
+                    )
+                    .to_css(dest)
+            },
             (d, _) => d.to_css(dest),
         }
     }

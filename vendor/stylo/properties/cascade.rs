@@ -979,14 +979,20 @@ impl<'a> Cascade<'a> {
             context.builder.stylist.is_some(),
             "Need a Stylist to substitute variables!"
         );
-        declaration.value.substitute_variables(
+        let next_font_basis =
+            context.for_font_affecting_property || declaration.id.uses_parent_font_metrics();
+        let previous_font_basis =
+            std::mem::replace(&mut context.for_font_affecting_property, next_font_basis);
+        let substituted = declaration.value.substitute_variables(
             declaration.id,
             context.builder.substitution_functions(),
             context.builder.stylist.unwrap(),
             context,
             shorthand_cache,
             attribute_tracker,
-        )
+        );
+        context.for_font_affecting_property = previous_font_basis;
+        substituted
     }
 
     fn apply_one_prioritary_property(
