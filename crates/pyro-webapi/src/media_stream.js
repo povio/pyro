@@ -833,7 +833,7 @@
     }
     getSettings() {
       const st = trackOf(this, 'getSettings');
-      if (st.source && st.source.extra && st.source.extra.canvas && st.source.settings) {
+      if (st.source && st.source.extra && (st.source.extra.canvas || st.source.extra.dynamicSettings) && st.source.settings) {
         return O.assign({}, st.settings, st.source.settings());
       }
       return O.assign({}, st.settings);

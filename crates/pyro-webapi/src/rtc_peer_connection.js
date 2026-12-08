@@ -1612,12 +1612,18 @@
     const obj = new RTCRtpReceiver(token);
     const source = {
       kind, label: '', tracks: new Set(),
+      extra: { dynamicSettings: true },
       senderTrack: null, senderEnc: null, senderCodec: null,
       capabilities: () => ({}),
       settings: () => {
         if (!source.senderTrack) return {};
         const s = source.senderTrack.getSettings ? source.senderTrack.getSettings() : {};
-        if (kind !== 'video') return s;
+        if (kind === 'audio') {
+          if (source.senderCodec && source.senderCodec.name && source.senderCodec.name.toLowerCase() === 'opus') {
+            return O.assign({}, s, { channelCount: source.senderCodec.channels || 2 });
+          }
+          return s;
+        }
         const [w, h] = scaledDims(s.width || 640, s.height || 480, source.senderEnc, source.senderCodec);
         return O.assign({}, s, { width: w, height: h });
       },
@@ -2233,7 +2239,7 @@
         if (c.closingPending && c.state === 'closing') finishDcClose(dcObj);
         return;
       }
-      const maxBatch = c.queue.length > 8 ? 32 : 1;
+      const maxBatch = 1;
       const batch = [];
       while (c.queue.length && batch.length < maxBatch) {
         const item = c.queue[0];
@@ -2814,20 +2820,28 @@
         if (e.T && e.T.dtls) usedDtls.add(e.T.dtls);
         else if (e.data && P.dataDtls) usedDtls.add(P.dataDtls);
       }
+      const unusedTransports = [];
       for (const [mid, t] of Array.from(P.transports.entries())) {
         if (!usedDtls.has(t.dtls)) {
           P.transports.delete(mid);
-          const dtls = dtlsTransports.get(t.dtls);
-          const ice = iceTransports.get(t.ice);
-          if (dtls.state !== 'closed') {
-            dtls.state = 'closed';
-            fire(t.dtls, new EventC('statechange'));
-          }
-          if (ice.state !== 'closed') {
-            ice.state = 'closed';
-            fire(t.ice, new EventC('statechange'));
-          }
+          unusedTransports.push(t);
         }
+      }
+      if (unusedTransports.length > 0) {
+        deferCommit(P, () => task(() => {
+          for (const t of unusedTransports) {
+            const dtls = dtlsTransports.get(t.dtls);
+            const ice = iceTransports.get(t.ice);
+            if (dtls.state !== 'closed') {
+              dtls.state = 'closed';
+              fire(t.dtls, new EventC('statechange'));
+            }
+            if (ice.state !== 'closed') {
+              ice.state = 'closed';
+              fire(t.ice, new EventC('statechange'));
+            }
+          }
+        }));
       }
     }
   };
@@ -3269,14 +3283,30 @@
           if (!sending) continue;
           if (!T.sender.ssrcs || T.sender.ssrcs.length !== T.sender.encodings.length) {
             T.sender.ssrcs = T.sender.encodings.map(() => nextSsrc++);
-            T.sender.encStats = T.sender.encodings.map(() => ({ packets: 0, bytes: 0, frames: 0, keyFrames: 0 }));
+            T.sender.encStats = T.sender.encodings.map(() => ({ packets: 0, bytes: 0, frames: 0, keyFrames: 0, lastFrameAt: 0, frameAcc: 0 }));
           }
+          const frameNow = Date.now();
           for (let i = 0; i < T.sender.encodings.length; i++) {
-            if (T.sender.encodings[i].active === false) continue;
+            const enc = T.sender.encodings[i];
+            if (enc.active === false) continue;
             const st = T.sender.encStats[i];
             const pkts = T.kind === 'video' ? 3 : 2;
             const bytes = T.kind === 'video' ? 3600 : 320;
-            const frames = T.kind === 'video' ? 2 : 0;
+            let frames = T.kind === 'video' ? 2 : 0;
+            if (T.kind === 'video' && typeof enc.maxFramerate === 'number') {
+              if (enc.maxFramerate <= 0) {
+                frames = 0;
+              } else {
+                const dtSec = st.lastFrameAt ? Math.max(0, (frameNow - st.lastFrameAt) / 1000) : 0.04;
+                st.frameAcc = (st.frameAcc || 0) + dtSec * Math.min(30, enc.maxFramerate);
+                frames = Math.floor(st.frameAcc);
+                st.frameAcc -= frames;
+              }
+              st.lastFrameAt = frameNow;
+            } else {
+              st.lastFrameAt = frameNow;
+              st.frameAcc = 0;
+            }
             st.packets += pkts;
             st.bytes += bytes;
             st.frames += frames;
@@ -3366,13 +3396,20 @@
     }
   };
   const tryConnect = (P) => {
-    if (P.closed || P.config.iceTransportPolicy === 'relay') return;
+    if (P.closed) return;
+    if (P.config.iceTransportPolicy === 'relay') {
+      P.connectGen++;
+      P.connected = false;
+      P.connecting = false;
+      return;
+    }
     if (!P.transports.size) return;
     if (!P.currentLocal || !P.currentRemote) return;
     if (P.connected && P.peer) {
       const pRemCheck = extractRemoteCreds(P);
-      const peerChanged = P.peer.closed || !pRemCheck || pRemCheck.ufrag !== P.peer.ufrag || pRemCheck.pwd !== P.peer.pwd;
+      const peerChanged = P.peer.closed || (P.connectedUfrag && P.ufrag !== P.connectedUfrag) || !pRemCheck || pRemCheck.ufrag !== P.peer.ufrag || pRemCheck.pwd !== P.peer.pwd;
       if (peerChanged) {
+        P.connectGen++;
         P.connected = false;
         P.connecting = false;
         P.peer = null;
@@ -3519,12 +3556,18 @@
       }
       return;
     }
-    // Require at least one side to have received a remote candidate (trickled or embedded in SDP).
+    // Wait until both peers have started gathering local candidates and at least one received a remote candidate.
+    if (!P.localCandidates.length || !Q.localCandidates.length) return;
     if (!P.remoteCandidates.length && !Q.remoteCandidates.length) return;
     if (P.connecting) return;
-    const fpOk = (!pMatched.fp || (Q.cert && pMatched.fp === Q.cert.fingerprint.toUpperCase()))
-      && (!qMatched.fp || (P.cert && qMatched.fp === P.cert.fingerprint.toUpperCase()));
-    const bringUp = (A, B) => bringUpPeer(A, B, fpOk);
+    if (P.chain.length || Q.chain.length) {
+      deferCommit(P, () => deferCommit(Q, () => task(() => tryConnect(P))));
+      return;
+    }
+    const pRemFpOk = !pMatched.fp || (Q.cert && pMatched.fp === Q.cert.fingerprint.toUpperCase());
+    const qRemFpOk = !qMatched.fp || (P.cert && qMatched.fp === P.cert.fingerprint.toUpperCase());
+    const fpOk = pRemFpOk && qRemFpOk;
+    const bringUp = (A, B, localFpOk) => bringUpPeer(A, B, fpOk, localFpOk);
     if (Q.connecting || Q.connected) {
       // Split-bundle peer: Q is already connected to another PeerConnection for a different m-section.
       if (Q.peer === P || (Q.extraPeers && Q.extraPeers.includes(P))) return;
@@ -3533,7 +3576,7 @@
       if (!Q.extraPeers) Q.extraPeers = [];
       Q.extraPeers.push(P);
       task(() => {
-        bringUp(P, Q);
+        bringUp(P, Q, pRemFpOk);
         syncMediaTracks(Q);
       });
       return;
@@ -3543,35 +3586,36 @@
     P.peer = Q;
     Q.peer = P;
     task(() => {
-      bringUp(P, Q);
-      if (Q.bringUpSelf) Q.bringUpSelf(P, fpOk);
-      else bringUp(Q, P);
+      bringUp(P, Q, pRemFpOk);
+      if (Q.bringUpSelf) Q.bringUpSelf(P, fpOk, qRemFpOk);
+      else bringUp(Q, P, qRemFpOk);
     });
   };
-  const bringUpPeer = (A, B, fpOk) => {
+  const bringUpPeer = (A, B, fpOk, localFpOk = true) => {
     if (A.closed) return;
+    const cg = ++A.connectGen;
     for (const [mid, t] of A.transports) {
       const ice = iceTransports.get(t.ice);
-      if (ice.state === 'new') {
+      if (ice.state === 'new' || ice.state === 'failed' || ice.state === 'disconnected') {
         ice.state = 'checking';
         fire(t.ice, new EventC('statechange'));
       }
     }
-    if (A.iceConnectionState === 'new') {
+    if (A.iceConnectionState === 'new' || A.iceConnectionState === 'failed' || A.iceConnectionState === 'disconnected') {
       A.iceConnectionState = 'checking';
       fire(A.obj, new EventC('iceconnectionstatechange'));
     }
-    if (A.connectionState === 'new') {
+    if (A.connectionState === 'new' || A.connectionState === 'failed') {
       A.connectionState = 'connecting';
       fire(A.obj, new EventC('connectionstatechange'));
     }
     task(() => {
-      if (A.closed) return;
+      if (A.closed || cg !== A.connectGen) return;
       for (const [mid, t] of A.transports) {
         const ice = iceTransports.get(t.ice);
         const dtls = dtlsTransports.get(t.dtls);
         const lCand = ice.localCandidates[0] || new RTCIceCandidate({
-          candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${A.port} typ host generation 0 ufrag ${A.ufrag}`,
+          candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${A.port} typ host generation 0 ufrag ${A.ufrag} network-cost 999`,
           sdpMid: mid, sdpMLineIndex: 0, usernameFragment: A.ufrag,
         });
         if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
@@ -3579,16 +3623,19 @@
         const rCand = ice.remoteCandidates[0] || (rType === 'prflx'
           ? makePrflxCandidate(mid, 0, B.ufrag, B.port)
           : new RTCIceCandidate({
-            candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ host generation 0 ufrag ${B.ufrag}`,
+            candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ host generation 0 ufrag ${B.ufrag} network-cost 999`,
             sdpMid: mid, sdpMLineIndex: 0, usernameFragment: B.ufrag,
           }));
-        if (!ice.remoteCandidates.length) ice.remoteCandidates.push(rCand);
+        if (!ice.remoteCandidates.length && rType !== 'prflx') ice.remoteCandidates.push(rCand);
         ice.selectedPair = { local: lCand, remote: rCand };
         ice.pairChanges++;
         fire(t.ice, new EventC('selectedcandidatepairchange'));
         ice.state = 'connected';
         fire(t.ice, new EventC('statechange'));
         if (!fpOk) {
+          fire(t.dtls, new RTCErrorEvent('error', {
+            error: rtcError(localFpOk ? 'dtls-failure' : 'fingerprint-failure', localFpOk ? 'DTLS handshake failed' : 'DTLS fingerprint mismatch'),
+          }));
           dtls.state = 'failed';
           fire(t.dtls, new EventC('statechange'));
           continue;
@@ -3599,6 +3646,7 @@
         }
       }
       if (!fpOk) {
+        A.connecting = false;
         A.connectionState = 'failed';
         fire(A.obj, new EventC('connectionstatechange'));
         return;
@@ -3608,7 +3656,7 @@
         fire(A.obj, new EventC('iceconnectionstatechange'));
       }
       task(() => {
-        if (A.closed) return;
+        if (A.closed || cg !== A.connectGen) return;
         for (const [, t] of A.transports) {
           const dtls = dtlsTransports.get(t.dtls);
           if (B.cert) dtls.remoteCerts = [hexToArrayBuffer(B.cert.der)];
@@ -3617,7 +3665,9 @@
             fire(t.dtls, new EventC('statechange'));
           }
         }
+        A.connecting = false;
         A.connected = true;
+        A.connectedUfrag = A.ufrag;
         A.connectionState = 'connected';
         fire(A.obj, new EventC('connectionstatechange'));
         if (A.sctp) {
@@ -3638,7 +3688,13 @@
   // without a TURN server) and the peer said it has no more candidates.
   const checkIceFailed = (P) => {
     if (P.closed || P.iceFailed || P.connected || P.connecting || P.gathering !== 'complete' || !P.remoteEnd || !P.transports.size) return;
-    if (P.localCandidates.length > 0 && P.remoteCandidates.length > 0) return;
+    const hasLocal = P.localCandidates.some((c) => c.usernameFragment === P.ufrag);
+    const pRem = extractRemoteCreds(P);
+    const hasRemote = pRem && P.remoteCandidates.some((c) => {
+      const p = parseCandidate(c.candidate, true);
+      return !p || !p.ufrag || p.ufrag === pRem.ufrag;
+    });
+    if (hasLocal && hasRemote) return;
     if (!(P.currentLocal || P.pendingLocal) || !(P.currentRemote || P.pendingRemote)) return;
     P.iceFailed = true;
     task(() => {
@@ -3701,6 +3757,18 @@
           }
         }
         const emptyTargets = gatheredMids.length ? gatheredMids : firstLive ? [firstLive] : [];
+        if (P.config.iceServers.length > 0 && firstLive) {
+          for (const srv of P.config.iceServers) {
+            for (const rawUrl of srv.urls) {
+              const url = /^turns:/i.test(rawUrl) && !/[?&]transport=/i.test(rawUrl)
+                ? `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}transport=tcp`
+                : rawUrl;
+              fire(P.obj, new RTCPeerConnectionIceErrorEvent('icecandidateerror', {
+                address: null, port: 0, url, errorCode: 701, errorText: 'Server unreachable',
+              }));
+            }
+          }
+        }
         task(() => {
           if (P.closed || gen !== P.gatherGen) return;
           for (const m of emptyTargets) {
@@ -3957,16 +4025,21 @@
           ? balancedGroups(plan)
           : null;
       bindTransports(P, plan, offerGroups, false);
-      setIceRole(P, 'controlling');
       P.pendingLocal = { type, sdp: desc.sdp, parsed, plan };
       if (last.restart) {
         P.restartedCreds = true;
         P.restartPending = false;
+        P.iceFailed = false;
+        P.remoteEnd = false;
+        P.connectGen++;
+        P.connected = false;
+        P.connecting = false;
       }
     } else {
       // answer or pranswer: the negotiated directions and codecs take effect now.
       const remote = P.pendingRemote;
       bindTransports(P, plan, bundleOf(parsed) ? [bundleOf(parsed)] : null, true);
+      if (P.iceRole === 'unknown') setIceRole(P, 'controlled');
       const own = parsed.sections.find((x) => x.port !== 0);
       if (own && (own.setup || parsed.session.setup)) P.dtlsRole = (own.setup || parsed.session.setup) === 'active' ? 'client' : 'server';
       for (const e of plan) {
@@ -3997,6 +4070,10 @@
         if (last.fullRestart) {
           P.restartedCreds = true;
           P.restartPending = false;
+          P.iceFailed = false;
+          P.connectGen++;
+          P.connected = false;
+          P.connecting = false;
         } else if (!hadCurrentLocalBefore) {
           P.restartPending = false;
         }
@@ -4010,6 +4087,27 @@
         P.pendingRemote = null;
         P.snap = null;
         finishNegotiation(P);
+        if (P.transports.size === 0 && P.peer && !P.peer.closed) {
+          const Q = P.peer;
+          P.peer = null;
+          setTimeout(() => {
+            if (Q.closed || Q.peer !== P) return;
+            Q.connected = false;
+            Q.connecting = false;
+            Q.peer = null;
+            for (const t of Q.transports.values()) {
+              const ice = iceTransports.get(t.ice);
+              if (ice.state === 'connected' || ice.state === 'completed') {
+                ice.state = 'disconnected';
+                fire(t.ice, new EventC('statechange'));
+              }
+            }
+            if (Q.iceConnectionState === 'connected' || Q.iceConnectionState === 'completed') {
+              Q.iceConnectionState = 'disconnected';
+              fire(Q.obj, new EventC('iceconnectionstatechange'));
+            }
+          }, 15);
+        }
       } else {
         P.pendingLocal = { type, sdp: desc.sdp, parsed, plan };
       }
@@ -4159,7 +4257,6 @@
     const desc = { type, sdp: init.sdp, parsed };
     if (type === 'offer') {
       P.pendingRemote = desc;
-      setIceRole(P, 'controlled');
       P.mlines = associateRemote(P, parsed, type, []);
       parsed.sections.forEach((s, i) => {
         const e = P.mlines[i];
@@ -4191,10 +4288,18 @@
       P.answerRestartMids = restartedMids;
       P.answerRestart = restartedMids.size > 0;
       P.answerFullRestart = activeSecs.length > 0 && restartedMids.size === activeSecs.length;
+      if (P.answerFullRestart) {
+        P.iceFailed = false;
+        P.remoteEnd = false;
+        P.connectGen++;
+        P.connected = false;
+        P.connecting = false;
+      }
     } else {
       P.pendingRemote = desc;
       const plan = P.pendingLocal.plan;
       bindTransports(P, plan, bundleOf(parsed) ? [bundleOf(parsed)] : null, true);
+      if (P.iceRole === 'unknown') setIceRole(P, 'controlling');
       const theirs = parsed.sections.find((x) => x.port !== 0);
       if (theirs && (theirs.setup || parsed.session.setup)) P.dtlsRole = (theirs.setup || parsed.session.setup) === 'active' ? 'server' : 'client';
       parsed.sections.forEach((s, i) => {
@@ -4459,7 +4564,7 @@
         bytesSent: t.bytesSent || 0, bytesReceived: t.bytesReceived || 0,
         packetsSent: t.packetsSent || 0, packetsReceived: t.packetsReceived || 0,
         ccfbMessagesSent: 0, ccfbMessagesReceived: 0,
-        iceRole: ice.role, iceLocalUsernameFragment: P.ufrag, dtlsState: dtls.state, iceState: ice.state,
+        iceRole: ice.role !== 'unknown' ? ice.role : (P.pendingLocal && P.pendingLocal.type === 'offer' ? 'controlling' : P.pendingRemote && P.pendingRemote.type === 'offer' ? 'controlled' : 'unknown'), iceLocalUsernameFragment: P.ufrag, dtlsState: dtls.state, iceState: ice.state,
         selectedCandidatePairChanges: ice.pairChanges || 0, dtlsRole: P.dtlsRole,
       };
       if (certId) o.localCertificateId = certId;
@@ -4712,11 +4817,11 @@
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
         cname: randomToken(16), sessId: String(parseInt(randomHex(6), 16) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
         restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), iceFailed: false, remoteEnd: false, dataDtls: null, answerRestart: false, dcClosed: 0, dcOpened: 0, dcNextEven: 0, dcNextOdd: 1, iceRole: 'unknown', dtlsRole: 'unknown',
-        port: nextLoopbackPort++, peer: null, localCandidates: [], connected: false, connecting: false, mediaTimer: null,
+        port: nextLoopbackPort++, peer: null, localCandidates: [], connected: false, connecting: false, connectGen: 0, mediaTimer: null,
       };
       P.remoteMids = () => remoteMidsOf(P);
       P.recyclable = (i) => recyclable(P, i);
-      P.bringUpSelf = (B, fpOk) => bringUpPeer(P, B, fpOk);
+      P.bringUpSelf = (B, fpOk, localFpOk = true) => bringUpPeer(P, B, fpOk, localFpOk);
       P.syncMediaSelf = () => syncMediaTracks(P);
       if (!blockedByAllowlist) loopbackPeers.add(P);
       pcs.set(this, P);
@@ -5071,6 +5176,7 @@
       }
       if (configuration && configuration.iceServers === undefined) next.iceServers = dflt.iceServers;
       if (configuration && configuration.iceTransportPolicy === undefined) next.iceTransportPolicy = dflt.iceTransportPolicy;
+      if (next.iceTransportPolicy !== P.config.iceTransportPolicy) P.restartPending = true;
       P.config = next;
     }
     static generateCertificate(keygenAlgorithm) {
@@ -5263,6 +5369,11 @@
         task(() => {
           if (Q.closed) return;
           for (const t of Q.transports.values()) {
+            const ice = iceTransports.get(t.ice);
+            if (ice.state === 'connected' || ice.state === 'completed') {
+              ice.state = 'disconnected';
+              fire(t.ice, new EventC('statechange'));
+            }
             const dtls = dtlsTransports.get(t.dtls);
             if (dtls.state === 'connected' || dtls.state === 'connecting') {
               dtls.state = 'closed';
@@ -5285,6 +5396,10 @@
           if (Q.connectionState === 'connected' || Q.connectionState === 'connecting') {
             Q.connectionState = 'closed';
             fire(Q.obj, new EventC('connectionstatechange'));
+          }
+          if (Q.iceConnectionState === 'connected' || Q.iceConnectionState === 'completed') {
+            Q.iceConnectionState = 'disconnected';
+            fire(Q.obj, new EventC('iceconnectionstatechange'));
           }
           for (const T of Q.transceivers) {
             if (T.receiver && T.receiver.track && !T.receiver.track.muted && T.receiver.track.readyState === 'live') {
