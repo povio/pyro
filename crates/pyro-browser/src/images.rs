@@ -1792,7 +1792,9 @@ impl Browser {
                 if href.is_empty() || href.starts_with('#') {
                     Target::Local
                 } else {
-                    match url::Url::parse(&base).ok().and_then(|b| b.join(href).ok()) {
+                    // HTML "encoding-parse a URL": the query in the document's encoding.
+                    let href_resolved = pyro_webapi::html::resolve_url(&dom, node, href);
+                    match url::Url::parse(&href_resolved).ok().filter(|_| !href_resolved.is_empty()) {
                         Some(mut resolved) => {
                             if !matches!(resolved.scheme(), "http" | "https") {
                                 Target::Error(href.to_owned())

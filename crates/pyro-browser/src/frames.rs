@@ -1418,6 +1418,10 @@ impl FrameHost {
             let dom = bindings::create(self, key, "about:blank", &lid)?;
             if let Some(creator) = &ancestor.page_dom {
                 dom.inherit_initial_referrer(creator);
+                // HTML "initialise the Document object": the initial about:blank document of a
+                // child navigable has its parent document's character encoding.
+                let charset = creator.dom.borrow().charset(creator.document());
+                let _ = dom.dom.borrow_mut().set_charset(dom.document(), charset);
                 // CSP: the initial about:blank document has its parent's policies (a page that
                 // bypasses CSP has none to give).
                 pyro_webapi::csp::InheritedCsp::of(creator).apply(&dom);

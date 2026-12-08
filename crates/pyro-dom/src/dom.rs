@@ -2144,7 +2144,15 @@ impl Dom {
             (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "href").ok().flatten().map(|href| (id, href)))?
         })?;
         let fallback = url::Url::parse(self.document_fallback_base_url(doc).ok()?).ok();
-        let url = url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?;
+        // HTML "set the frozen base URL": "encoding-parse a URL", the query in the document's encoding.
+        let encoder = Self::url_query_encoder(self.charset(doc));
+        let url = match encoder.as_ref() {
+            Some(encode) => {
+                let encode: &dyn Fn(&str) -> std::borrow::Cow<'_, [u8]> = &|q| std::borrow::Cow::Owned(encode(q));
+                url::Url::options().base_url(fallback.as_ref()).encoding_override(Some(encode)).parse(href).ok()?
+            }
+            None => url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?,
+        };
         (!matches!(url.scheme(), "data" | "javascript")).then_some((el, url))
     }
     fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {
@@ -2185,6 +2193,16 @@ impl Dom {
         }
         self.bump();
         self.bump_style_text();
+        Ok(())
+    }
+
+    /// Sets only the document's character encoding label (an initial `about:blank` document takes
+    /// its creator's, HTML "initialise the Document object").
+    pub fn set_charset(&mut self, doc: NodeId, charset: &'static str) -> DomResult<()> {
+        let i = self.check(doc)?;
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            d.charset = charset;
+        }
         Ok(())
     }
 
