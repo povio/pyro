@@ -1042,7 +1042,7 @@ pub fn clear_document_focus(page: &PageDom) {
     if let Some(token) = page.focus_transition.take() {
         token.cancel();
     }
-    let _ = page.dom.borrow_mut().set_focused(page.document(), None);
+    let _ = page.dom.borrow_mut().clear_focused_on_teardown(page.document());
     page.focus_values.borrow_mut().clear();
     page.editing_target.set(None);
     page.space_target.set(None);

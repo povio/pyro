@@ -37,8 +37,25 @@ impl TargetOrigin {
     }
 }
 
+/// Parsed arguments of `Window.postMessage`.
+pub struct PostMessageCall<'s> {
+    pub message: Value<'s>,
+    pub target_origin: TargetOrigin,
+    pub options: Value<'s>,
+    pub delegate: Option<String>,
+}
+
+/// Consumes the sender's transient user activation when initiating capability delegation.
+pub fn consume_delegated_activation(s: &Scope<'_>, delegate: Option<&str>) {
+    if delegate.is_some() {
+        if let Ok(sender) = crate::target::page_of(s) {
+            sender.consume_transient_activation();
+        }
+    }
+}
+
 /// `postMessage(message, targetOrigin, transfer)` or
-/// `postMessage(message, {targetOrigin, transfer})`: the target origin
+/// `postMessage(message, {targetOrigin, transfer, delegate})`: the target origin
 /// (`"/"` is `incumbent`, the source's serialized origin) and the options
 /// for the structured clone. SyntaxError for a target origin that is not
 /// `"*"`, `"/"` or an absolute URL.
@@ -46,12 +63,13 @@ pub fn post_message_args<'s>(
     s: &Scope<'s>,
     a: &Args<'s>,
     incumbent: &str,
-) -> JsResult<(Value<'s>, TargetOrigin, Value<'s>)> {
+) -> JsResult<PostMessageCall<'s>> {
     a.require(1, "Window.postMessage")?;
     // WebIDL overload resolution: three arguments are (message, targetOrigin,
     // transfer); otherwise an object (an array too) or a nullish second
     // argument is the options dictionary, anything else the target origin.
     let second = a.get(1);
+    let mut delegate = None;
     let (text, options) = if a.len() >= 3 {
         let transfer = a.get(2);
         let options = if transfer.is_undefined() {
@@ -67,6 +85,7 @@ pub fn post_message_args<'s>(
     } else if let Some(o) = second.as_object() {
         let t = o.get_atom("targetOrigin")?;
         let d = o.get_atom("delegate")?;
+        let target_text = if t.is_undefined() { "/".to_owned() } else { crate::util::dom_string(t)? };
         if !d.is_undefined() {
             let cap = crate::util::dom_string(d)?;
             if !matches!(cap.as_str(), "fullscreen" | "payment" | "display-capture") {
@@ -75,8 +94,22 @@ pub fn post_message_args<'s>(
                     format!("Capability '{cap}' is not supported for delegation."),
                 ));
             }
+            if target_text == "*" {
+                return Err(JsError::dom(
+                    "NotAllowedError",
+                    "Capability delegation is not allowed when targetOrigin is '*'.",
+                ));
+            }
+            let active = crate::target::page_of(s).is_ok_and(|p| p.has_transient_activation());
+            if !active {
+                return Err(JsError::dom(
+                    "NotAllowedError",
+                    "Capability delegation requires transient user activation.",
+                ));
+            }
+            delegate = Some(cap);
         }
-        (if t.is_undefined() { "/".to_owned() } else { crate::util::dom_string(t)? }, second)
+        (target_text, second)
     } else {
         (crate::util::dom_string(second)?, s.undefined())
     };
@@ -95,7 +128,7 @@ pub fn post_message_args<'s>(
             }
         }
     };
-    Ok((a.get(0), origin, options))
+    Ok(PostMessageCall { message: a.get(0), target_origin: origin, options, delegate })
 }
 
 /// Serializes `message` with `options` (`{transfer}`) into `realm`, the
@@ -136,6 +169,7 @@ pub fn send_window_message<'s>(
     origin_key: Option<String>,
     source: Option<MessageSource>,
     deliver: bool,
+    delegate: Option<String>,
 ) -> JsResult<()> {
     let rs = realm.scope()?;
     let payload = if message.as_object().is_none() && options.is_nullish() {
@@ -143,6 +177,7 @@ pub fn send_window_message<'s>(
     } else {
         crate::structured_clone::clone_into(s, &rs, message, options)?
     };
+    consume_delegated_activation(s, delegate.as_deref());
     if !deliver {
         return Ok(());
     }
@@ -164,6 +199,9 @@ pub fn send_window_message<'s>(
             Err(JsError::Terminated) => return,
             Err(_) => ("messageerror", None, None),
         };
+        if ty == "message" && delegate.as_deref() == Some("fullscreen") {
+            page.grant_delegated_fullscreen();
+        }
         let ev = EventCore::trusted(&page, EventInterface::MessageEvent, ty, false, false);
         {
             let mut f = ev.fields.borrow_mut();

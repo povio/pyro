@@ -837,6 +837,18 @@ pub(crate) fn selection_modify(page: &Rc<PageDom>, alter: &str, direction: &str,
     };
     let Some(gran) = Gran::parse(granularity) else { return };
     let Some((anchor, focus)) = editing::selection(page) else { return };
+    // When focus is inside an editing host, Selection.modify must not move or extend a
+    // selection whose focus lies outside that editing host.
+    {
+        let dom = page.dom.borrow();
+        if let Some(focused) = dom.focused(page.document()).ok().flatten() {
+            if let Some(focused_host) = editing::editing_host(&dom, focused) {
+                if editing::editing_host(&dom, focus.0) != Some(focused_host) {
+                    return;
+                }
+            }
+        }
+    }
     let Some(scope) = scope_of(page, focus.0) else { return };
     if visual && gran == Gran::Character {
         if let Some((start, end)) = editing::selection_range(page) {

@@ -344,14 +344,21 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRe
 }
 
 fn request_inner(page: &Rc<PageDom>, el: NodeId, waiter: Option<(WeakRealm, pyro_js::Deferred)>) {
-    // The request is denied unless the element is ready and the window (or its already-fullscreen
-    // top-level ancestor, e.g. transitioning from one fullscreen iframe to a sibling iframe) has
-    // transient activation, which a granted request consumes.
+    // The request is denied unless the element is ready and either the window (or its
+    // already-fullscreen top-level ancestor) has transient activation, the "fullscreen"
+    // permission (allowWithoutGesture) is granted, or fullscreen capability was delegated.
+    let perm_granted = crate::navigator_extras::permission_state(page, "fullscreen")
+        == crate::navigator_extras::PermissionSetting::Granted;
+    let delegated = page.has_delegated_fullscreen();
     let activated = page.has_transient_activation()
         || ancestors(page).last().is_some_and(|(top, _)| element(top).is_some() && top.has_transient_activation());
-    let granted = ready(page, el) && activated;
+    let granted = ready(page, el) && (activated || perm_granted || delegated);
     if granted {
-        page.consume_transient_activation();
+        if activated {
+            page.consume_transient_activation();
+        } else if delegated {
+            page.consume_delegated_fullscreen();
+        }
     }
     let weak = Rc::downgrade(page);
     post_fullscreen_task(page, Box::new(move || {

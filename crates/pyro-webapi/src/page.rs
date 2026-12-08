@@ -683,6 +683,8 @@ pub struct PageDom {
     completely_loaded: Cell<bool>,
     /// When trusted input last reached the document (transient activation).
     input_activation: Cell<Option<std::time::Instant>>,
+    /// WICG Capability Delegation: transient fullscreen token granted by a `postMessage`.
+    delegated_fullscreen: Cell<Option<std::time::Instant>>,
     debugger_gesture: Cell<bool>,
     /// Fullscreen API: the document's fullscreen elements, the topmost last (`crate::fullscreen`).
     pub(crate) fullscreen_stack: RefCell<Vec<NodeId>>,
@@ -1711,6 +1713,7 @@ impl PageDom {
             web_tasks: Default::default(),
             completely_loaded: Cell::new(false),
             input_activation: Cell::new(None),
+            delegated_fullscreen: Cell::new(None),
             debugger_gesture: Cell::new(false),
             fullscreen_stack: RefCell::new(Vec::new()),
             fullscreen_exit_pending: Cell::new(false),
@@ -2665,6 +2668,18 @@ impl PageDom {
     /// HTML "transient activation": trusted input within the last five seconds.
     pub fn has_transient_activation(&self) -> bool {
         self.input_activation.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
+    }
+    /// Grants a short-lived delegated fullscreen capability token received via `postMessage`.
+    pub fn grant_delegated_fullscreen(&self) {
+        self.delegated_fullscreen.set(Some(std::time::Instant::now()));
+    }
+    /// Whether a delegated fullscreen capability token is currently active (1s TTL).
+    pub fn has_delegated_fullscreen(&self) -> bool {
+        self.delegated_fullscreen.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+    }
+    /// Consumes the delegated fullscreen capability token.
+    pub fn consume_delegated_fullscreen(&self) {
+        self.delegated_fullscreen.set(None);
     }
     /// HTML "consume user activation": the transient activation ends (sticky activation stays), in
     /// every document of the top-level frame tree ([`PageHooks::frame_tree`]), so that another

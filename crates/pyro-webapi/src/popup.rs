@@ -599,21 +599,27 @@ impl PopupData {
         let sender = self.page.origin_key();
         // Matched by origin key: an opaque opener's "/" reaches only a popup of that same opaque
         // origin (its initial about:blank), not one that navigated to another opaque origin.
-        let (message, wanted, options) = crate::window_message::post_message_args(s, a, &sender)?;
+        let call = crate::window_message::post_message_args(s, a, &sender)?;
         // Clone even when the message will be dropped (errors are reported
         // regardless of the target).
-        let message = crate::structured_clone::encode_message(s, message, options)?;
+        let message = crate::structured_clone::encode_message(s, call.message, call.options)?;
+        crate::window_message::consume_delegated_activation(s, call.delegate.as_deref());
         let Some(page) = self.popup.page() else { return Ok(()) };
-        if !wanted.allows(&page.origin_key()) {
+        if !call.target_origin.allows(&page.origin_key()) {
             return Ok(());
         }
-        deliver_message(&page, message, sender);
+        deliver_message(&page, message, sender, call.delegate);
         Ok(())
     }
 }
 
 /// Fires a `message` event with `message` at `page`'s window, as a task.
-pub(crate) fn deliver_message(page: &Rc<PageDom>, message: crate::structured_clone::WireMessage, origin: String) {
+pub(crate) fn deliver_message(
+    page: &Rc<PageDom>,
+    message: crate::structured_clone::WireMessage,
+    origin: String,
+    delegate: Option<String>,
+) {
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
         let Some(page) = weak.upgrade() else { return };
@@ -622,6 +628,9 @@ pub(crate) fn deliver_message(page: &Rc<PageDom>, message: crate::structured_clo
         }
         let (Some(window), Some(realm)) = (page.window_target(), page.main_world_realm()) else { return };
         let Ok(scope) = realm.scope() else { return };
+        if delegate.as_deref() == Some("fullscreen") {
+            page.grant_delegated_fullscreen();
+        }
         // HTML "window post message steps": `source` is the poster's WindowProxy as the popup sees
         // it, i.e. the popup's `window.opener` (null once the opener is gone or was cleared).
         let popup = Rc::downgrade(&page);

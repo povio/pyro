@@ -219,6 +219,35 @@ fn points(r: &RangeData) -> (NodeId, u32, NodeId, u32) {
     (s.0, s.1, e.0, e.1)
 }
 
+/// Sets both endpoints of a range atomically; when it backs the active selection,
+/// clears cross-tree state and syncs the composed selection range within its single tree.
+fn set_range_endpoints(r: &RangeData, start: Point, end: Point) -> JsResult<()> {
+    let (is_selected, in_shadow, in_doc) = {
+        let dom = r.page.dom.borrow();
+        let is_selected = r.page.selection.borrow().as_ref().is_some_and(|sel| Rc::ptr_eq(&sel.range, &r.owner));
+        let in_shadow = dom.root_node(start.0, false).js()? != r.page.document();
+        let in_doc = dom.is_connected(start.0).unwrap_or(false) && dom.node_document(start.0).ok() == Some(r.page.document());
+        (is_selected, in_shadow, in_doc)
+    };
+    if is_selected && in_doc {
+        let mut slot = r.page.selection.borrow_mut();
+        if let Some(sel) = slot.as_mut() {
+            sel.cross_tree = false;
+            if in_shadow {
+                if let Some(composed) = sel.composed.as_ref() {
+                    r.page.dom.borrow_mut().set_live_range(&composed.live, start, end).js()?;
+                } else if let Ok(composed) = RangeOwner::new(&r.page, start, end) {
+                    composed.live.track_shadow_host_removal();
+                    sel.composed = Some(composed);
+                }
+            } else {
+                sel.composed = None;
+            }
+        }
+    }
+    r.page.dom.borrow_mut().set_live_range(&r.live, start, end).js()
+}
+
 fn before_after(r: &RangeData, s: &Scope<'_>, a: &Args<'_>, start: bool, after: bool) -> JsResult<()> {
     a.require(1, "Range")?;
     let node = boundary_node(s, &r.page, a.get(0), "Range")?;
@@ -649,8 +678,15 @@ impl JsClass for Range {
         def.method("setEndBefore", 1, |s, r, a| before_after(r, s, &a, false, false).map(|_| s.undefined()));
         def.method("setEndAfter", 1, |s, r, a| before_after(r, s, &a, false, true).map(|_| s.undefined()));
         def.method("selectNode", 1, |s, r, a| {
-            before_after(r, s, &a, true, false)?;
-            before_after(r, s, &a, false, true)?;
+            a.require(1, "Range.selectNode")?;
+            let node = boundary_node(s, &r.page, a.get(0), "Range.selectNode")?;
+            let (parent, idx) = {
+                let dom = r.page.dom.borrow();
+                let p =
+                    dom.parent(node).js()?.ok_or_else(|| JsError::dom("InvalidNodeTypeError", "The node has no parent."))?;
+                (p, dom.index_in_parent(node).js()?)
+            };
+            set_range_endpoints(r, (parent, idx), (parent, idx + 1))?;
             Ok(s.undefined())
         });
         def.method("selectNodeContents", 1, |s, r, a| {
@@ -660,13 +696,13 @@ impl JsClass for Range {
                 return Err(JsError::dom("InvalidNodeTypeError", "The node provided is a doctype."));
             }
             let len = node_length(&r.page, node)?;
-            r.page.dom.borrow_mut().set_live_range(&r.live, (node, 0), (node, len)).js()?;
+            set_range_endpoints(r, (node, 0), (node, len))?;
             Ok(s.undefined())
         });
         def.method("collapse", 0, |s, r, a| {
             let (start, end) = (r.live.start(), r.live.end());
             let p = if a.get(0).to_bool() { start } else { end };
-            r.page.dom.borrow_mut().set_live_range(&r.live, p, p).js()?;
+            set_range_endpoints(r, p, p)?;
             Ok(s.undefined())
         });
         def.method("cloneRange", 0, |s, r, _a| {

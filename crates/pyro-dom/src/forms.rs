@@ -2535,6 +2535,17 @@ impl Dom {
     /// Sets the focused element. Event dispatch (blur/focusout/focus/focusin)
     /// is the caller's responsibility; returns the previously focused node.
     pub fn set_focused(&mut self, doc: NodeId, el: Option<NodeId>) -> DomResult<Option<NodeId>> {
+        self.set_focused_inner(doc, el, true)
+    }
+
+    /// Non-event teardown for a detached/navigated document: clears `doc`'s
+    /// focused element and removes only `doc` from `focus_reset` so sibling or
+    /// parent documents sharing this `Dom` keep their queued `focusreset`.
+    pub fn clear_focused_on_teardown(&mut self, doc: NodeId) -> DomResult<Option<NodeId>> {
+        self.set_focused_inner(doc, None, false)
+    }
+
+    fn set_focused_inner(&mut self, doc: NodeId, el: Option<NodeId>, explicit: bool) -> DomResult<Option<NodeId>> {
         let d = self.check(doc)?;
         let new = match el {
             Some(e) => self.check(e)?,
@@ -2553,7 +2564,11 @@ impl Dom {
         }
         // An explicit focus update (focus(), blur(), a click) cancels the `focusreset` the removal
         // of a focused element queued, in every document: the focus was set deliberately since.
-        self.focus_reset.clear();
+        if explicit {
+            self.focus_reset.clear();
+        } else {
+            self.focus_reset.retain(|&x| x != d);
+        }
         // :focus / :focus-within participate in style matching (the style
         // cache compares the focused elements).
         self.bump();

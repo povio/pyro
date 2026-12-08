@@ -2838,14 +2838,14 @@ pub(crate) fn post_message<'s>(
     // frame shows now: a script of a document the frame left sends as that document.
     let sender = pyro_js::entry_realm().unwrap_or_else(|| s.realm());
     let incumbent_key = realm_origin_key(&sender).or_else(|| source_host.with_frame(source, frame_origin_key));
-    let (message, target_origin, options) = pyro_webapi::window_message::post_message_args(s, a, incumbent_key.as_deref().unwrap_or("opaque:gone"))?;
+    let call = pyro_webapi::window_message::post_message_args(s, a, incumbent_key.as_deref().unwrap_or("opaque:gone"))?;
     let found = host.with_frame(target, |f| Some((f.page_dom.clone()?, f.main_realm()?.clone(), frame_origin_key(f))));
     // A window whose document is gone receives nothing.
     let Some((page, realm, origin_key)) = found.flatten() else { return Ok(()) };
-    let deliver = target_origin.allows(&origin_key);
+    let deliver = call.target_origin.allows(&origin_key);
     let window = (!Rc::ptr_eq(&source_host, host) || source != target)
         .then(|| message_source(host, target, &source_host, source));
-    pyro_webapi::window_message::send_window_message(s, message, options, &page, &realm, incumbent_key, window, deliver)
+    pyro_webapi::window_message::send_window_message(s, call.message, call.options, &page, &realm, incumbent_key, window, deliver, call.delegate)
 }
 
 /// The origin key of the document whose script runs in `realm`: its frame's present one while the realm is
