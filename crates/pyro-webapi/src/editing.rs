@@ -1007,6 +1007,8 @@ fn delete_range_with_merging_in(
             .into_iter()
             .filter(|&n| {
                 n != host
+                    && is_editable(dom, n)
+                    && editing_host(dom, n) == Some(host)
                     && crate::range::compare_boundary_points_dom(dom, (n, 0), start) > 0
                     && crate::range::compare_boundary_points_dom(dom, (n, len(dom, n)), end) < 0
                     && !dom.contains(n, start.0).unwrap_or(false)
@@ -1017,15 +1019,15 @@ fn delete_range_with_merging_in(
             })
             .collect();
         let start_at_block_begin = start == editable_edge(dom, (start_block, 0), true);
-        if is_text(dom, start.0) {
+        if is_text(dom, start.0) && is_editable(dom, start.0) {
             let _ = dom.replace_data(start.0, start.1, u32::MAX, "");
         }
-        if is_text(dom, end.0) {
+        if is_text(dom, end.0) && is_editable(dom, end.0) {
             let _ = dom.replace_data(end.0, 0, end.1, "");
         }
         // Prune empty inline wrappers left behind when end.0 (e.g. a single space inside
         // `<span style="white-space:pre;"> </span>` or trailing link/font span) was emptied.
-        if is_text(dom, end.0) && len(dom, end.0) == 0 {
+        if is_text(dom, end.0) && is_editable(dom, end.0) && len(dom, end.0) == 0 {
             let prune_block = if start_block == end_block { start_block } else { end_block };
             if prune_empty_inline(dom, host, prune_block, end.0).is_none() && !merge_blocks {
                 if let Ok(Some(p)) = dom.parent(end.0) {

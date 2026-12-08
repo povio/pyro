@@ -2464,6 +2464,13 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                     }
                     continue;
                 }
+                let unit = if unit == t {
+                    let skip = if href.is_some() { &["a"][..] } else { carriers };
+                    let allow = &["span", "b", "strong", "i", "em", "u", "s", "strike", "sub", "sup"];
+                    contained_inline_unit(page, &dom, host, unit, start, end, allow, skip)
+                } else {
+                    unit
+                };
                 let Ok(Some(parent)) = dom.parent(unit) else {
                     continue;
                 };
@@ -2541,6 +2548,46 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
             select_texts(page, &texts, reversed);
         }
     });
+}
+
+/// Climb from a leaf to an enclosing single-child attributeless inline HTML element
+/// (such as `<span>bar</span>` or `<i>def</i>`) when that element lies wholly inside `[start, end]`.
+pub(super) fn contained_inline_unit(
+    page: &PageDom,
+    dom: &Dom,
+    host: NodeId,
+    mut node: NodeId,
+    start: Point,
+    end: Point,
+    allow: &[&str],
+    skip: &[&str],
+) -> NodeId {
+    loop {
+        let Ok(Some(parent)) = dom.parent_element(node) else { break };
+        let name = editing::local(dom, parent);
+        if parent == host
+            || !dom.element(parent).is_ok_and(|e| e.is_html())
+            || !allow.contains(&name.as_str())
+            || skip.contains(&name.as_str())
+            || !rich_node(dom, parent)
+            || editing::editing_host(dom, parent) != Some(host)
+            || dom.child_count(parent).ok() != Some(1)
+            || !dom.attributes(parent).is_ok_and(|attrs| attrs.is_empty())
+            || page.layout().computed_style_value(dom, parent, "display") != "inline"
+        {
+            break;
+        }
+        let (Ok(Some(gp)), Ok(idx)) = (dom.parent(parent), dom.index_in_parent(parent)) else {
+            break;
+        };
+        if crate::range::compare_boundary_points_dom(dom, (gp, idx), start) < 0
+            || crate::range::compare_boundary_points_dom(dom, (gp, idx + 1), end) > 0
+        {
+            break;
+        }
+        node = parent;
+    }
+    node
 }
 
 fn ancestor_named(dom: &Dom, node: NodeId, host: NodeId, names: &[&str]) -> Option<NodeId> {
@@ -2721,7 +2768,7 @@ fn distribute_block_font(page: &PageDom, dom: &mut Dom, font: FontToggle, block:
         if !before && !after { continue; }
         // The trailing run can use the legacy bold tag when it reproduces
         // the authored weight. Numeric weights such as 600 or 900 need CSS.
-        let legacy = (after || container != block) && !css && !important && font.legacy_reproduces(&authored, &inherited);
+        let legacy = !css && !important && font.legacy_reproduces(&authored, &inherited);
         let span = dom.create_element(doc, if legacy { font.tag() } else { "span" }).ok()?;
         if !legacy {
             let mut retained = DeclarationBlock::parse("");
@@ -3037,12 +3084,12 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     let keep_attrs = input_type == "formatStrikeThrough"
                         && matches!(editing::local(&dom, a).as_str(), "s" | "strike")
                         && dom.attributes(a).is_ok_and(|attrs| !attrs.is_empty());
-                    // RemoveFormat on a <span> with non-style attributes (e.g. id, contenteditable)
-                    // clears its inline style instead of removing the element itself.
+                    // RemoveFormat preserves spans with `contenteditable` attributes by clearing
+                    // only their inline style instead of removing the element itself.
                     let keep_span_clear_style = input_type == "formatRemove"
                         && editing::local(&dom, a) == "span"
                         && dom.attributes(a).is_ok_and(|attrs| attrs.iter().any(|attr| {
-                            !(attr.name.ns.is_empty() && attr.name.local == markup5ever::local_name!("style"))
+                            attr.name.ns.is_empty() && attr.name.local == markup5ever::local_name!("contenteditable")
                         }));
                     if whole && keep_span_clear_style {
                         let _ = dom.set_attribute(a, "style", "");
@@ -3058,6 +3105,47 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                         if dom.child_count(a).ok() == Some(0) {
                             let _ = dom.remove_child(parent, a);
                         }
+                    } else if let Some(font) = (!keep_attrs && matches!(editing::local(&dom, a).as_str(), "b" | "strong" | "i" | "em"))
+                        .then(|| if matches!(editing::local(&dom, a).as_str(), "b" | "strong") { FontToggle::Bold } else { FontToggle::Italic })
+                        .filter(|_| {
+                            let blk = editing::block_of(&dom, t, owner);
+                            blk != owner && dom.contains(a, blk).unwrap_or(false)
+                        })
+                    {
+                        let Some(parent) = dom.parent(a).ok().flatten() else { break };
+                        let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+                        let children: Vec<NodeId> = dom.children(a).into_iter().flatten().collect();
+                        while let Ok(Some(child)) = dom.first_child(a) {
+                            if dom.insert_before(parent, child, Some(a)).is_err() { break; }
+                        }
+                        if dom.child_count(a).ok() == Some(0) {
+                            let _ = dom.remove_child(parent, a);
+                        }
+                        let doc = page.document();
+                        for child in children {
+                            if editing::is_block(&dom, child) {
+                                if !font.active(&page.layout().computed_style_value(&dom, child, font.property())) {
+                                    let block_children: Vec<NodeId> = dom.children(child).into_iter().flatten().collect();
+                                    for gc in block_children {
+                                        let Ok(w) = dom.create_element(doc, if css { "span" } else { font.tag() }) else { continue };
+                                        if css {
+                                            let (p, v) = inline_css(font.tag()).unwrap();
+                                            let _ = dom.set_attribute(w, "style", &format!("{p}: {v};"));
+                                        }
+                                        let _ = dom.insert_before(child, w, Some(gc));
+                                        let _ = dom.append_child(w, gc);
+                                    }
+                                }
+                            } else if let Ok(w) = dom.create_element(doc, if css { "span" } else { font.tag() }) {
+                                if css {
+                                    let (p, v) = inline_css(font.tag()).unwrap();
+                                    let _ = dom.set_attribute(w, "style", &format!("{p}: {v};"));
+                                }
+                                let _ = dom.insert_before(parent, w, Some(child));
+                                let _ = dom.append_child(w, child);
+                            }
+                        }
+                        continue;
                     } else {
                         let neutral = if keep_attrs {
                             let Ok(doc) = dom.node_document(a) else { break };
@@ -3194,6 +3282,13 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                         }
                     }
                     clear_remaining_font(page, &mut dom, font, owner, t, first, last);
+                } else if input_type == "formatRemove" && rich_node(&dom, t) {
+                    if let Some(parent) = dom.parent_element(t).ok().flatten() {
+                        let block = editing::block_of(&dom, t, owner);
+                        if block != owner {
+                            distribute_block_font(page, &mut dom, FontToggle::Bold, block, parent, first, last);
+                        }
+                    }
                 }
             }
             texts

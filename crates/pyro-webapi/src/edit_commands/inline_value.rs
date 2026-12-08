@@ -483,7 +483,9 @@ fn wrap(dom: &mut Dom, node: NodeId, fmt: &Format) -> Option<NodeId> {
     let legacy = fmt.legacy(dom.document_data(doc).ok()?.style_with_css);
     let tag = if legacy.is_some() { "font" } else { "span" };
     let parent = dom.parent_element(node).ok()??;
-    if parent != host && editing::local(dom, parent) == tag && dom.child_count(parent).ok()? == 1 {
+    if parent != host && editing::local(dom, parent) == tag && dom.child_count(parent).ok()? == 1
+        && (tag != "span" || dom.has_attribute(parent, "style").unwrap_or(false))
+    {
         apply_to(dom, parent, fmt, legacy);
         return Some(parent);
     }
@@ -535,7 +537,8 @@ fn format_selected(page: &PageDom, dom: &mut Dom, host: NodeId, node: NodeId, ra
             if inherited { return Some(()); }
         }
     }
-    wrap(dom, node, fmt).map(|_| ())
+    let target = super::contained_inline_unit(page, dom, host, node, range.0, range.1, &["span"], &[]);
+    wrap(dom, target, fmt).map(|_| ())
 }
 
 fn inherited_format(page: &PageDom, dom: &Dom, fmt: &Format, node: NodeId) -> bool {
@@ -602,7 +605,7 @@ fn inline_paint_scope(page: &PageDom, dom: &Dom, host: NodeId, text: NodeId) -> 
     true
 }
 
-fn format_run(page: &PageDom, dom: &mut Dom, host: NodeId, text: NodeId, fmt: &Format, previous: Option<NodeId>, single: bool) -> Option<NodeId> {
+fn format_run(page: &PageDom, dom: &mut Dom, host: NodeId, text: NodeId, range: (Point, Point), fmt: &Format, previous: Option<NodeId>, single: bool) -> Option<NodeId> {
     let doc = dom.node_document(text).ok()?;
     let legacy = fmt.legacy(dom.document_data(doc).ok()?.style_with_css);
     let mut run = text;
@@ -674,6 +677,10 @@ fn format_run(page: &PageDom, dom: &mut Dom, host: NodeId, text: NodeId, fmt: &F
         && run != text && editing::local(dom, run) == "span" {
         run = text;
     }
+    let split_carrier = run != text;
+    if run == text {
+        run = super::contained_inline_unit(page, dom, host, run, range.0, range.1, &["span"], &[]);
+    }
     let parent = dom.parent_element(run).ok()??;
     if let Some(prev) = previous {
         if dom.next_sibling(prev).ok()? == Some(run) {
@@ -689,7 +696,7 @@ fn format_run(page: &PageDom, dom: &mut Dom, host: NodeId, text: NodeId, fmt: &F
         apply_to(dom, parent, fmt, legacy);
         return Some(parent);
     }
-    if single && run != text && (legacy.is_none() || editing::local(dom, run) == "font") {
+    if single && split_carrier && (legacy.is_none() || editing::local(dom, run) == "font") {
         apply_to(dom, run, fmt, legacy);
         // A carrier with other attributes belongs only to its original text.
         return None;
@@ -834,7 +841,7 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
             apply_to(&mut dom, el, &fmt, None);
             changed = true;
         } else if rewrite_runs {
-            previous = format_run(page, &mut dom, host, n, &fmt, previous, nodes.len() == 1);
+            previous = format_run(page, &mut dom, host, n, (start, end), &fmt, previous, nodes.len() == 1);
             changed = true;
         } else if needs_format {
             if kind == Kind::Background && pyro_dom::color_well::is_fully_transparent(&fmt.css) {
