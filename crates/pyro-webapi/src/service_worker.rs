@@ -3184,8 +3184,9 @@ fn install_fetched_script(
         )
     };
     // The worker's own embedder policy is its script response's (HTML "run a worker"): its fetches
-    // and the `Cache` it reads are subject to it.
-    let embedder = crate::coep_report::obtain_embedder(&head.headers, &head.url);
+    // and the `Cache` it reads are subject to it. Document-Isolation-Policy does not apply to a
+    // service worker (only its Cross-Origin-Embedder-Policy).
+    let embedder = crate::coep_report::obtain_coep(&head.headers, &head.url);
     // ... and so is its CSP list (CSP3 §4.2.2): `eval`, `importScripts`, `fetch` and WebAssembly in the
     // worker follow it, and a service worker inherits nothing from the page that registered it.
     let csp = crate::csp::response_policies(&head.headers);

@@ -2497,6 +2497,17 @@ impl Browser {
                     }
                     dom.set_origin_keyed(p.frames.origin_keyed(&p.main_frame.origin));
                     dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::agent_cluster_key(&p.frames, &p.main_frame, opener_isolation));
+                    let coop_coep_isolated = dom.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
+                        && p.frames.coop_value() == crate::loader::CoopValue::SameOriginPlusCoep;
+                    let secure = crate::window::frame_chain_secure(&p.frames, p.frames.page.into(), "about:blank");
+                    p.frames.apply_document_isolation(
+                        p.frames.page.into(),
+                        dom,
+                        opener_isolation,
+                        coop_coep_isolated,
+                        secure,
+                        secure,
+                    );
                     dom.set_base_url(&origin.2);
                     let site = pyro_net::Url::parse(&origin.0).ok().and_then(|url| pyro_net::cookies::partition_key(&url));
                     let context = if site.is_some() { pyro_net::cookies::SiteContext::SameSite } else { pyro_net::cookies::SiteContext::CrossSite };
@@ -3086,6 +3097,8 @@ impl Browser {
             let initial_blank = self.page(page.page).map(|p| p.frames.clone()).is_some_and(|h| h.coop_initial_blank_now());
             (self.coop_of_blank_navigation(initiator), initial_blank)
         });
+        let isolation = self.creator_isolation(page).unwrap_or(0);
+        self.isolation_next = Some((page, isolation));
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
         let blank_policy = opts
             .referrer_policy
@@ -3115,6 +3128,12 @@ impl Browser {
                 dom.set_embedder_policy(policy);
                 dom.set_embedder_reporting(reporting);
             }
+        }
+        if let (Some(p), Some(dom)) = (self.page(page.page), self.doc(page).and_then(|d| d.main_frame.page_dom.clone())) {
+            let coop_coep_isolated = dom.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
+                && p.frames.coop_value() == crate::loader::CoopValue::SameOriginPlusCoep;
+            let secure = crate::window::frame_chain_secure(&p.frames, page, &opts.url);
+            p.frames.apply_document_isolation(page, &dom, isolation, coop_coep_isolated, secure, secure);
         }
         // CSP3 § 4.2.1 "initialize a Document's CSP list": the new empty document's policies are a copy
         // of its policy container's (a page that bypasses CSP records none).

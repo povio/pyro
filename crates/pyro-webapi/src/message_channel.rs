@@ -190,6 +190,7 @@ impl PortInner {
         let (local, activation) = match local {
             Some((MessagePayload::Local(data, ports), act)) => (Some((Some(data), ports)), act),
             Some((MessagePayload::Serialized(message), act)) => (self.read_wire(&message), act),
+            Some((MessagePayload::ClusterError, act)) => (Some((None, None)), act),
             None => (None, None),
         };
         let Some((data, ports)) = local.or_else(|| self.take_remote()) else { return };
@@ -625,6 +626,7 @@ fn serialize_queue(port: &PortInner) -> Vec<crate::structured_clone::WireMessage
                         continue;
                     }
                     MessagePayload::Local(data, ports) => (data, ports),
+                    MessagePayload::ClusterError => continue,
                 };
                 let options = match ports {
                     Some(ports) => {

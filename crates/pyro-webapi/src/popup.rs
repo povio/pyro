@@ -460,7 +460,7 @@ impl PopupData {
             // Same origin-domain AND the same Document-Isolation-Policy: documents of one origin
             // with different isolation are different agent clusters and never reach into each other
             // (matching `frames_same_origin_domain`).
-            if page.document_isolation() != self.page.document_isolation() {
+            if (page.document_isolation() != 0) != (self.page.document_isolation() != 0) {
                 return false;
             }
             if page.origin_keyed() || self.page.origin_keyed() {

@@ -458,7 +458,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
         if options.lazy || !apply { viewport } else { options::expand(viewport, &options.scroll_margin) }
     };
     let same_origin_domain = |a: &PageDom, b: &PageDom| -> bool {
-        if a.document_isolation() != b.document_isolation() {
+        if (a.document_isolation() != 0) != (b.document_isolation() != 0) {
             return false;
         }
         match (a.document_domain(), b.document_domain()) {

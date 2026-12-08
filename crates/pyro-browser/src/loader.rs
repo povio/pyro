@@ -4923,8 +4923,9 @@ impl Browser {
         }
         // HTML "obtain a similar-origin window agent": the first document of a (tuple) origin in the
         // browsing context group decides whether its agent cluster is origin-keyed
-        // (`window.originAgentCluster`); a sandboxed document's origin is opaque, so it decides nothing.
-        if origin != "null" && !page_dom.has_opaque_origin() {
+        // (`window.originAgentCluster`); a sandboxed document's origin is opaque, and a document with
+        // a Document-Isolation-Policy uses its own isolated cluster without altering the group's map.
+        if isolation == 0 && origin != "null" && !page_dom.has_opaque_origin() {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
                 let requested = resource.origin_agent_cluster
                     && crate::window::top_level_origin_keying_secure(&host, page, &resource.url);
@@ -4950,7 +4951,7 @@ impl Browser {
                             // The new document is in a new browsing context group, so in a new agent cluster:
                             // `bindings.rs` keyed it before the COOP decision, with the old group.
                             host.enter_new_browsing_context_group();
-                            if origin != "null" && !page_dom.has_opaque_origin() {
+                            if isolation == 0 && origin != "null" && !page_dom.has_opaque_origin() {
                                 let requested = resource.origin_agent_cluster
                                     && crate::window::top_level_origin_keying_secure(&host, page, &resource.url);
                                 host.record_origin_keying(&origin, requested);
@@ -5191,26 +5192,17 @@ impl Browser {
         // The document's declared permissions policy (`Permissions-Policy`, and report-only); its
         // inherited one was set when the document was made (`bindings::create`).
         page_dom.set_permissions_policy_headers(resource.permissions_policy.as_deref());
-        let coi_allowed = pyro_webapi::permissions_policy::feature_allowed(&page_dom, "cross-origin-isolated");
-        let coop_coep_isolated = embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
-            && self.page(page.page).is_some_and(|p| p.frames.coop_value() == CoopValue::SameOriginPlusCoep);
-        let cluster_isolated = secure && (coop_coep_isolated || isolation != 0);
-        let cross_origin_isolated = coi_allowed && cluster_isolated;
-        if cluster_isolated {
-            page_dom.set_origin_keyed(true);
-            if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(&host, f, isolation)) {
-                    page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
-                }
-            }
-        }
-        page_dom.set_cross_origin_isolated(cross_origin_isolated);
-        if cross_origin_isolated {
-            if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
-                if let Ok(scope) = realm.scope() {
-                    let _ = pyro_webapi::secure_context::expose_shared_array_buffer(&scope);
-                }
-            }
+        if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
+            let dip_secure = secure
+                || (isolation != 0
+                    && resource.url.starts_with("data:")
+                    && page.child.is_some()
+                    && host
+                        .nav(host.parent_key(page))
+                        .is_some_and(|nav| crate::window::frame_chain_secure(&host, host.parent_key(page), &nav.url())));
+            let coop_coep_isolated = embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
+                && host.coop_value() == CoopValue::SameOriginPlusCoep;
+            host.apply_document_isolation(page, &page_dom, isolation, coop_coep_isolated, secure, dip_secure);
         }
         // `bindings::create` parses every `about:blank` document from the blank markup (html,
         // head, body). A document made from a body at that URL (a `javascript:` URL's string

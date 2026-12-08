@@ -218,7 +218,7 @@ const MAX_KEPT_PROXIES: usize = 8;
 /// origin) and its Document-Isolation-Policy, which makes same-origin documents unable to script each
 /// other (`frames_same_origin`).
 fn proxy_key(f: &Frame) -> String {
-    format!("{}|{}", frame_origin_key(f), isolation_of(f))
+    format!("{}|{}", frame_origin_key(f), isolation_of(f) != 0)
 }
 
 /// The global of a realm that stands behind a frame's shielded WindowProxy. It has nothing of the frame:
@@ -672,6 +672,18 @@ impl FrameHost {
         let from_top = opener.child.is_none() || self.with_frame(FrameKey::from(self.page), |top| top.origin == from.origin).unwrap_or(false);
         let coop_origin = if from_top { from.origin.clone() } else { "null".to_owned() };
         host.set_coop(self.coop_for_popup(coop_origin));
+        if let Some(creator) = self.page_dom(opener) {
+            let coop_coep_isolated = creator.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
+                && host.coop_value() == crate::loader::CoopValue::SameOriginPlusCoep;
+            host.apply_document_isolation(
+                key,
+                &dom,
+                creator.document_isolation(),
+                coop_coep_isolated,
+                creator_secure,
+                creator_secure,
+            );
+        }
         // Nothing loads into it: it is complete as made (as in browsers).
         dom.set_ready_state(dom.document(), "complete");
         nav.commit_document("about:blank", HistoryHandling::Replace, Some((host.dom.clone(), dom.document())));
@@ -1425,7 +1437,17 @@ impl FrameHost {
                 // CSP: the initial about:blank document has its parent's policies (a page that
                 // bypasses CSP has none to give).
                 pyro_webapi::csp::InheritedCsp::of(creator).apply(&dom);
-                dom.set_document_isolation(creator.document_isolation());
+                let coop_coep_isolated = creator.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
+                    && self.coop_value() == crate::loader::CoopValue::SameOriginPlusCoep;
+                let secure = crate::window::frame_chain_secure(self, key, "about:blank");
+                self.apply_document_isolation(
+                    key,
+                    &dom,
+                    creator.document_isolation(),
+                    coop_coep_isolated,
+                    secure,
+                    secure,
+                );
             }
             // The initial empty Document is already complete, including during
             // the interval before a non-blank src commits.
@@ -2540,9 +2562,9 @@ impl FrameHost {
 /// realm), as frame `from` (the popup's top-level frame) sees it.
 /// Whether frames `a` and `b` (of any pages) are same origin.
 pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
-    // Same-origin documents of different Document-Isolation-Policies are in different agent clusters:
+    // Documents with vs without Document-Isolation-Policy isolation are in different agent clusters:
     // they cannot script each other synchronously, which is what this answers for.
-    if isolation_of(a) != isolation_of(b) {
+    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
         return false;
     }
     if a.origin == "null" || b.origin == "null" {
@@ -2556,7 +2578,7 @@ pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
 /// both must have set it to the same value and share the same scheme; otherwise
 /// falls back to `frames_same_origin`.
 pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
-    if isolation_of(a) != isolation_of(b) {
+    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
         return false;
     }
     if a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
@@ -2580,7 +2602,7 @@ pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
 /// Whether two cross-origin frames could become same origin-domain via `document.domain`:
 /// neither is opaque or origin-keyed, and they share a scheme and registrable domain.
 fn frames_can_relax_domain(a: &Frame, b: &Frame) -> bool {
-    if isolation_of(a) != isolation_of(b)
+    if (isolation_of(a) != 0) != (isolation_of(b) != 0)
         || a.origin == "null"
         || b.origin == "null"
         || a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
@@ -2869,12 +2891,47 @@ pub(crate) fn isolation_of(f: &Frame) -> u8 {
     f.page_dom.as_ref().map_or(0, |dom| dom.document_isolation())
 }
 
+impl FrameHost {
+    /// Applies Document-Isolation-Policy, agent-cluster keying, `crossOriginIsolated`, and
+    /// `SharedArrayBuffer` exposure to `dom` on document creation or commit.
+    pub(crate) fn apply_document_isolation(
+        &self,
+        page: FrameKey,
+        dom: &pyro_webapi::PageDom,
+        isolation: u8,
+        coop_coep_isolated: bool,
+        secure: bool,
+        dip_secure: bool,
+    ) {
+        dom.set_document_isolation(isolation);
+        let coi_allowed = pyro_webapi::permissions_policy::feature_allowed(dom, "cross-origin-isolated");
+        let cluster_isolated = (secure && coop_coep_isolated) || (dip_secure && isolation != 0);
+        let cross_origin_isolated = (dip_secure && isolation != 0) || (secure && coi_allowed && coop_coep_isolated);
+        if isolation != 0 || cluster_isolated {
+            if cluster_isolated {
+                dom.set_origin_keyed(true);
+            }
+            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation)) {
+                dom.set_window_agent_cluster(self.cluster_group.get(), key);
+            }
+        }
+        dom.set_cross_origin_isolated(cross_origin_isolated);
+        if cross_origin_isolated {
+            if let Some(realm) = self.with_frame(page, |f| f.main_realm().cloned()).flatten() {
+                if let Ok(scope) = realm.scope() {
+                    let _ = pyro_webapi::secure_context::expose_shared_array_buffer(&scope);
+                }
+            }
+        }
+    }
+}
+
 /// A frame's origin key (`PageDom::origin_key`'s): its tuple origin, or `opaque:<token>`.
 /// The key of a document's agent cluster within its browsing context group: its origin when
 /// origin-keyed or cross-origin isolated (`isolation != 0`), else its site (`scheme://registrable-domain`).
 pub(crate) fn agent_cluster_key(host: &FrameHost, f: &Frame, isolation: u8) -> String {
     if isolation != 0 {
-        format!("{}#isolation{isolation}", frame_origin_key(f))
+        format!("{}#isolated", frame_origin_key(f))
     } else if f.origin == "null" || host.origin_keyed(&f.origin) || f.page_dom.as_ref().is_some_and(|p| p.origin_keyed()) {
         frame_origin_key(f)
     } else {

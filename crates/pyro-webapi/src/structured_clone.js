@@ -283,6 +283,7 @@
                 if (kind === '[object SharedArrayBuffer]') {
                     if (!globalThis.crossOriginIsolated)
                         fail('SharedArrayBuffer cannot be cloned without cross-origin isolation');
+                    if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 1, true);
                     return remember(source, source);
                 }
                 // A WebAssembly.Module is serializable within its agent cluster (HTML "serializable

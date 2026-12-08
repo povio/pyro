@@ -494,6 +494,7 @@ fn complete_stream_transfer<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>, info: 
 pub(crate) enum MessagePayload {
     Local(Persistent, Option<Persistent>),
     Serialized(WireMessage),
+    ClusterError,
 }
 
 impl MessagePayload {
@@ -504,6 +505,10 @@ impl MessagePayload {
                 let (value, ports) = decode_with_ports(receiver, &message)?;
                 Ok((Persistent::new(receiver, value), ports.map(|p| Persistent::new(receiver, p.value()))))
             }
+            Self::ClusterError => Err(JsError::dom(
+                "DataCloneError",
+                "Shared memory cannot be delivered across agent clusters.",
+            )),
         }
     }
 }
@@ -548,12 +553,13 @@ pub(crate) fn clone_into<'s, 'r>(
         return local(copy, ports);
     };
     let (ports, streams, resources) = (s.array(&[])?, s.array(&[])?, s.array(&[])?);
-    let cluster_bound = s.array(&[s.boolean(false)])?;
+    let cluster_bound = s.array(&[s.boolean(false), s.boolean(false)])?;
     let copy = clone.call(None, &[
         value, options, ports.value(), s.undefined(), streams.value(), resources.value(), s.boolean(false), cluster_bound.value(),
     ])?;
     let must_serialize = cluster_bound.get_index(0)?.to_bool();
-    if !must_serialize && s.realm_id() == rs.realm_id() {
+    let has_shared_memory = cluster_bound.get_index(1)?.to_bool();
+    if !must_serialize && !has_shared_memory && s.realm_id() == rs.realm_id() {
         return local(rs.rehome(copy), rs.rehome_object(ports));
     }
     // The second pass transfers what the first one made: ports, streams,
@@ -576,6 +582,15 @@ pub(crate) fn clone_into<'s, 'r>(
     };
     if must_serialize {
         return encode_message(s, copy, options).map(MessagePayload::Serialized);
+    }
+    if has_shared_memory {
+        let same_cluster = matches!(
+            (crate::target::page_of(s), crate::target::page_of(rs)),
+            (Ok(sp), Ok(rp)) if sp.agent_cluster() == rp.agent_cluster() && rp.is_cross_origin_isolated()
+        );
+        if !same_cluster {
+            return Ok(MessagePayload::ClusterError);
+        }
     }
     let (copy, ports) = from_source(rs.rehome(copy), rs.rehome(options))?;
     local(copy, ports)

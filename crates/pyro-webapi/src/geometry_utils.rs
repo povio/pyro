@@ -94,7 +94,9 @@ fn describe<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Target>> {
 /// of one origin under different Document-Isolation-Policies cannot, as `frames_same_origin`
 /// answers for frame access).
 pub(crate) fn same_origin(a: &PageDom, b: &PageDom) -> bool {
-    a.origin_key() == b.origin_key() && a.agent_cluster() == b.agent_cluster() && a.document_isolation() == b.document_isolation()
+    a.origin_key() == b.origin_key()
+        && a.agent_cluster() == b.agent_cluster()
+        && (a.document_isolation() != 0) == (b.document_isolation() != 0)
 }
 
 /// A map from a document's client coordinates to its parent's: `(u, v)` is placed at
