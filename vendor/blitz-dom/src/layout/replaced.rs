@@ -476,7 +476,11 @@ pub fn compute_replaced_layout(
     let inherent_size = match (intrinsic.width, intrinsic.height) {
         (Some(w), Some(h)) => Size {
             width: w,
-            height: h,
+            height: if h == 0.0 {
+                intrinsic_ratio.map_or(0.0, |r| w / r)
+            } else {
+                h
+            },
         },
         (Some(w), None) => Size {
             width: w,

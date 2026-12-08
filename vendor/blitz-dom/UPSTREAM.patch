@@ -54553,7 +54553,20 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Concrete object size per the CSS default sizing algorithm with no
      // specified size (https://drafts.csswg.org/css-images/#default-sizing):
-@@ -187,10 +493,23 @@
+@@ -170,7 +476,11 @@
+     let inherent_size = match (intrinsic.width, intrinsic.height) {
+         (Some(w), Some(h)) => Size {
+             width: w,
+-            height: h,
++            height: if h == 0.0 {
++                intrinsic_ratio.map_or(0.0, |r| w / r)
++            } else {
++                h
++            },
+         },
+         (Some(w), None) => Size {
+             width: w,
+@@ -187,10 +497,23 @@
                  // A ratio-only replaced element stretches to fit the width it is laid out
                  // in: the available width if definite, else (under a max-content constraint)
                  // its containing block, per CSS2 §10.3.2.
@@ -54579,7 +54592,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  };
                  if let Some(width) = stretch_fit_width {
                      Size {
-@@ -198,12 +517,7 @@
+@@ -198,12 +521,7 @@
                          height: width / ratio,
                      }
                  } else {
@@ -54593,7 +54606,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  }
              }
              None => default_size,
-@@ -212,14 +526,57 @@
+@@ -212,14 +530,57 @@
      // The `aspect-ratio` property coerces the natural height to match the natural width, in the
      // box-sizing box (https://github.com/w3c/csswg-drafts/issues/11236).
      let inherent_size = match style_aspect_ratio {
@@ -54657,7 +54670,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Percentages are only resolved against zero in the inline axis.
      // See https://www.w3.org/TR/css-sizing-3/#replaced-percentage-min-contribution
-@@ -251,9 +608,15 @@
+@@ -251,9 +612,15 @@
  
      // Resolve sizes
      let size_style = style.size();
@@ -54676,7 +54689,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
      let style_size = Size {
          width: if size_style.width.is_stretch() {
              stretch_size.width
-@@ -266,15 +629,63 @@
+@@ -266,15 +633,63 @@
              style_size.height
          },
      };
@@ -54749,7 +54762,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // For ContentSize mode, ignore preferred/min size styles in the axis being measured: the
      // parent layout algorithm applies them itself, and content-based measurement should return
-@@ -286,6 +697,13 @@
+@@ -286,6 +701,13 @@
              RequestedAxis::Horizontal => {
                  style_size.width = None;
                  min_size.width = None;
@@ -54763,7 +54776,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
              }
              RequestedAxis::Vertical => {
                  style_size.height = None;
-@@ -295,22 +713,29 @@
+@@ -295,22 +717,29 @@
          }
      }
  
@@ -54801,7 +54814,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
          // Known axes are authoritative (already resolved by the parent); only the axis
          // derived via aspect-ratio transfer (or falling back to the intrinsic size) is
-@@ -322,16 +747,14 @@
+@@ -322,16 +751,14 @@
          return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
      }
  
@@ -54824,7 +54837,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Violations
      let width_violation = if size.width < min_size.width.unwrap_or(0.0) {
-@@ -355,7 +778,13 @@
+@@ -355,7 +782,13 @@
          let size = size.maybe_clamp(min_size, max_size);
          return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
      };
@@ -54839,7 +54852,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Clamp following rules in table at
      // https://www.w3.org/TR/CSS22/visudet.html#min-max-widths
-@@ -367,7 +796,7 @@
+@@ -367,7 +800,7 @@
              let max_width = max_size.width.unwrap();
              Size {
                  width: max_width,
@@ -54848,7 +54861,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
              }
          }
          // w < min-width
-@@ -375,14 +804,14 @@
+@@ -375,14 +808,14 @@
              let min_width = min_size.width.unwrap();
              Size {
                  width: min_width,
@@ -54865,7 +54878,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  height: max_height,
              }
          }
-@@ -390,7 +819,7 @@
+@@ -390,7 +823,7 @@
          (Violation::None, Violation::Min) => {
              let min_height = min_size.height.unwrap();
              Size {
@@ -54874,7 +54887,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  height: min_height,
              }
          }
-@@ -398,14 +827,16 @@
+@@ -398,14 +831,16 @@
          (Violation::Max, Violation::Max) => {
              let max_width = max_size.width.unwrap();
              let max_height = max_size.height.unwrap();
@@ -54894,7 +54907,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                      height: max_height,
                  }
              }
-@@ -414,15 +845,17 @@
+@@ -414,15 +849,17 @@
          (Violation::Min, Violation::Min) => {
              let min_width = min_size.width.unwrap();
              let min_height = min_size.height.unwrap();
@@ -54915,7 +54928,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  }
              }
          }
-@@ -445,6 +878,8 @@
+@@ -445,6 +882,8 @@
              }
          }
      };
@@ -54924,7 +54937,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size))
  }
-@@ -456,4 +891,7 @@
+@@ -456,4 +895,7 @@
          || *tag_name == local_name!("input")
          || *tag_name == local_name!("textarea")
          || *tag_name == local_name!("button")

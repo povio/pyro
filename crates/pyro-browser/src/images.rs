@@ -456,6 +456,7 @@ fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
     let d = if density > 0.0 { density } else { 1.0 };
     let intrinsic = width.is_some() || height.is_some();
     Some((match (width, height, ratio) {
+        (Some(w), Some(h), Some(r)) if h == 0.0 => (w / d, w / r / d),
         (Some(w), Some(h), _) => (w / d, h / d),
         (Some(w), None, Some(r)) => (w / d, w / r / d),
         (Some(w), None, None) => (w / d, 150.0),
