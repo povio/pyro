@@ -698,6 +698,24 @@ fn outdent(page: &PageDom, dom: &mut Dom, nodes: &[NodeId], host: NodeId, points
             .iter()
             .flat_map(|&li| dom.children(li).into_iter().flatten())
             .collect();
+        let parent = if parent != host
+            && editing::local(dom, parent) == "div"
+            && dom.attributes(parent).ok()?.is_empty()
+            && dom.child_count(parent).ok() == Some(1)
+            && dom.parent_element(parent).ok()?.is_some_and(|li| {
+                editing::local(dom, li) == "li"
+                    && dom
+                        .parent_element(li)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|ol| list(dom, ol) && editing::editing_host(dom, ol) == Some(host))
+            }) {
+            let li = dom.parent_element(parent).ok()??;
+            unwrap(dom, parent, points)?;
+            li
+        } else {
+            parent
+        };
         if parent != host
             && editing::local(dom, parent) == "li"
             && dom

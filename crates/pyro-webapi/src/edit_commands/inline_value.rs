@@ -349,8 +349,8 @@ fn formattable_nodes(page: &PageDom, dom: &Dom, scope: NodeId, start: Point, end
 fn selected_values(page: &PageDom, kind: Kind) -> Vec<String> {
     let Some((start, end)) = editing::selection_range(page) else { return Vec::new() };
     let dom = page.dom.borrow();
-    let mut nodes =
-        editing::editing_host(&dom, start.0).map(|h| formattable_nodes(page, &dom, h, start, end)).unwrap_or_default();
+    let host = editing::editing_host(&dom, start.0).or_else(|| editing::editing_host(&dom, end.0));
+    let mut nodes = host.map(|h| formattable_nodes(page, &dom, h, start, end)).unwrap_or_default();
     if nodes.is_empty() {
         nodes.push(start.0);
     }
@@ -398,7 +398,7 @@ pub(super) fn mixed(page: &PageDom, kind: Kind) -> bool {
     if kind == Kind::Background {
         if let Some((a, b)) = editing::selection_range(page).filter(|(a,b)| a != b) {
             let dom = page.dom.borrow();
-            if let Some(host) = editing::editing_host(&dom, a.0) {
+            if let Some(host) = editing::editing_host(&dom, a.0).or_else(|| editing::editing_host(&dom, b.0)) {
                 let nodes = formattable_nodes(page, &dom, host, a, b);
                 let paint_owner = |n| {
                     let mut el = dom.parent_element(n).ok()?;
