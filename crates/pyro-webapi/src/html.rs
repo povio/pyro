@@ -461,6 +461,7 @@ const COLOR_SPACE: EnumAttr =
     EnumAttr { keywords: &["limited-srgb", "display-p3"], missing: "limited-srgb", invalid: "limited-srgb" };
 const FORM_AUTOCOMPLETE: EnumAttr = EnumAttr { keywords: &["on", "off"], missing: "on", invalid: "on" };
 const CELL_SCOPE: EnumAttr = EnumAttr { keywords: &["row", "col", "rowgroup", "colgroup"], missing: "", invalid: "" };
+const CAPTURE: EnumAttr = EnumAttr { keywords: &["user", "environment"], missing: "", invalid: "" };
 const LINK_AS: EnumAttr = EnumAttr {
     keywords: &[
         "fetch",
@@ -3155,6 +3156,7 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_str!(def, "step", "step");
     reflect_str!(def, "pattern", "pattern");
     reflect_str!(def, "accept", "accept");
+    reflect_enum!(def, "capture", "capture", CAPTURE);
     reflect_str!(def, "alt", "alt");
     define_autocomplete(def);
     reflect_str!(def, "dirName", "dirname");
