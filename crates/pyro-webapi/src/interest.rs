@@ -79,6 +79,43 @@ pub(crate) fn pointer_focus<R>(page: &Rc<PageDom>, f: impl FnOnce(&Rc<PageDom>) 
 
 /// The element `el`'s `interestfor` names, when `el` is an interest invoker now: a button that is
 /// not disabled, or a link or area with an `href` (SVG `a` too), connected.
+fn implicit_submenu_target(dom: &Dom, el: NodeId) -> Option<NodeId> {
+    let e = dom.element(el).ok()?;
+    if !e.is_html() || &*e.name.local != "menuitem" || dom.is_disabled(el).unwrap_or(true) {
+        return None;
+    }
+    let submenu = dom.parent_element(el).ok().flatten().filter(|&p| {
+        dom.element(p).is_ok_and(|pe| pe.is_html() && &*pe.name.local == "submenu")
+    })?;
+    dom.children(submenu).ok()?.find(|&c| {
+        dom.element(c).is_ok_and(|ce| ce.is_html() && &*ce.name.local == "menulist")
+    })
+}
+
+fn menubar_allows_implicit_hover(dom: &Dom, el: NodeId) -> bool {
+    if has_attr(dom, el) {
+        return true;
+    }
+    let Some(submenu) = dom.parent_element(el).ok().flatten() else { return false };
+    let Some(parent) = dom.parent_element(submenu).ok().flatten() else { return false };
+    if !dom.element(parent).is_ok_and(|pe| pe.is_html() && &*pe.name.local == "menubar") {
+        return true;
+    }
+    // Directly under a `<menubar>`, implicit hover only opens a submenu when another submenu
+    // in that `<menubar>` is already showing.
+    dom.children(parent).ok().is_some_and(|mut ch| {
+        ch.any(|c| {
+            dom.element(c).is_ok_and(|ce| ce.is_html() && &*ce.name.local == "submenu")
+                && dom.children(c).ok().is_some_and(|mut sc| {
+                    sc.any(|m| {
+                        dom.element(m).is_ok_and(|me| me.is_html() && &*me.name.local == "menulist")
+                            && dom.is_popover_showing(m)
+                    })
+                })
+        })
+    })
+}
+
 fn invoker_target(dom: &Dom, el: NodeId) -> Option<NodeId> {
     let e = dom.element(el).ok()?;
     let valid = if e.is_html() {
@@ -93,13 +130,19 @@ fn invoker_target(dom: &Dom, el: NodeId) -> Option<NodeId> {
     if !valid || !dom.is_connected(el).unwrap_or(false) {
         return None;
     }
-    let target = dom.interest_for_element(el).ok().flatten()?;
-    let target = dom.resolve_reference_target(target).ok().flatten()?;
-    (target != el).then_some(target)
+    if let Some(target) = dom.interest_for_element(el).ok().flatten() {
+        let target = dom.resolve_reference_target(target).ok().flatten()?;
+        return (target != el).then_some(target);
+    }
+    implicit_submenu_target(dom, el)
 }
 
 fn has_attr(dom: &Dom, el: NodeId) -> bool {
     dom.element(el).ok().is_some_and(|e| e.attr("interestfor").is_some())
+}
+
+fn is_candidate_invoker(dom: &Dom, el: NodeId) -> bool {
+    has_attr(dom, el) || implicit_submenu_target(dom, el).is_some()
 }
 
 /// `n` and its flat-tree ancestor elements, innermost first.
@@ -220,7 +263,7 @@ fn show(page: &Rc<PageDom>, invoker: NodeId, trigger: Trigger) {
     // Listeners may have changed the invoker or its target.
     let (still, popover) = {
         let dom = page.dom.borrow();
-        let popover = dom.get_attribute(target, "popover").ok().flatten().is_some() && !dom.is_popover_showing(target);
+        let popover = crate::popover::is_popover(&dom, target) && !dom.is_popover_showing(target);
         (invoker_target(&dom, invoker) == Some(target), popover)
     };
     if !still {
@@ -283,7 +326,7 @@ pub(crate) fn touch_tap_interest_button(page: &Rc<PageDom>, invoker: NodeId) {
         }
         let _ = page.dom.borrow_mut().set_interest(invoker, Some(target));
     }
-    let is_popover = page.dom.borrow().get_attribute(target, "popover").ok().flatten().is_some();
+    let is_popover = crate::popover::is_popover(&page.dom.borrow(), target);
     if is_popover {
         if !page.dom.borrow().is_popover_showing(target) {
             let _ = crate::popover::show_popover(page, target, false, Some(invoker));
@@ -440,7 +483,12 @@ pub(crate) fn hover_changed(page: &Rc<PageDom>, entered: &[NodeId], now: Option<
     reevaluate(page, Trigger::Hover, now);
     let gains: Vec<NodeId> = {
         let dom = page.dom.borrow();
-        entered.iter().rev().copied().filter(|&n| has_attr(&dom, n) && invoker_target(&dom, n).is_some()).collect()
+        entered
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&n| is_candidate_invoker(&dom, n) && menubar_allows_implicit_hover(&dom, n) && invoker_target(&dom, n).is_some())
+            .collect()
     };
     for invoker in gains {
         gain(page, invoker, Trigger::Hover);
@@ -464,7 +512,7 @@ pub(crate) fn focus_changed(page: &Rc<PageDom>, prev: Option<NodeId>, now: Optio
             }
         }
         if !page.interest.borrow().pointer_focus {
-            let candidates: Vec<NodeId> = now_chain.iter().copied().filter(|&n| has_attr(&dom, n)).collect();
+            let candidates: Vec<NodeId> = now_chain.iter().copied().filter(|&n| is_candidate_invoker(&dom, n)).collect();
             if !candidates.is_empty() {
                 let prev_chain = prev.map(|p| flat_chain(&dom, p)).unwrap_or_default();
                 gains = candidates

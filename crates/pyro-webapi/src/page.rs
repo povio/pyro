@@ -5493,6 +5493,9 @@ impl PageDom {
             self.pressed_pseudo.set(None);
         }
     }
+    pub(crate) fn button_press_target(&self, button: crate::input::MouseButton) -> Option<NodeId> {
+        self.press_targets.get()[Self::button_slot(button)].filter(|&p| self.dom.borrow().is_alive(p))
+    }
     pub(crate) fn take_button_press_target(&self, button: crate::input::MouseButton) -> Option<NodeId> {
         let mut slots = self.press_targets.get();
         let taken = slots[Self::button_slot(button)].take();

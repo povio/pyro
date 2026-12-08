@@ -973,6 +973,63 @@ impl Dom {
         self.html_local(idx).is_some_and(|l| &**l == "menuitemradio")
     }
 
+    /// Content-model violation check across a connected menu tree (`<menubar>`, `<menulist>`,
+    /// `<submenu>`, `<fieldset>`). Any invalid direct child element or non-whitespace text inside
+    /// a `<menubar>`, `<menulist>`, `<submenu>`, or `<fieldset>` forces the entire menu tree into
+    /// violation mode.
+    pub fn is_menu_tree_violating(&self, id: NodeId) -> bool {
+        let mut root_menu = None;
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            let local = self.element(n).ok().filter(|e| e.is_html()).map(|e| &*e.name.local);
+            match local {
+                Some("menubar" | "menulist") => root_menu = Some(n),
+                Some("submenu" | "fieldset") => {}
+                _ => {
+                    if cur != Some(id) {
+                        break;
+                    }
+                }
+            }
+            cur = self.parent_element(n).ok().flatten();
+        }
+        let Some(root) = root_menu else { return false };
+
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let tag = self.element(node).ok().filter(|e| e.is_html()).map(|e| e.name.local.clone());
+            let Ok(children) = self.children(node) else { continue };
+            for child in children {
+                if self.node_type(child) == Ok(crate::node::NodeType::Text) {
+                    if self.text_content_ref(child).ok().flatten().is_some_and(|t| !t.trim().is_empty()) {
+                        return true;
+                    }
+                    continue;
+                }
+                let Ok(e) = self.element(child) else { continue };
+                if !e.is_html() {
+                    return true;
+                }
+                let in_fieldset = tag.as_deref() == Some("fieldset");
+                let in_submenu = tag.as_deref() == Some("submenu");
+                match &*e.name.local {
+                    "menubar" | "menulist" => stack.push(child),
+                    "submenu" => {
+                        if in_fieldset {
+                            return true;
+                        }
+                        stack.push(child);
+                    }
+                    "fieldset" if !in_fieldset && !in_submenu => stack.push(child),
+                    "legend" if in_fieldset => {}
+                    "menuitem" | "menuitemcheckbox" | "menuitemradio" | "hr" | "script" | "template" => {}
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn checkedness_idx(&self, idx: u32) -> bool {
         if !((self.is_input(idx) && matches!(self.input_type_idx(idx), InputType::Checkbox | InputType::Radio))
             || self.is_menu_checkable_idx(idx))

@@ -7795,7 +7795,7 @@ impl Layout {
             dom.parent_element(el).ok().flatten()
         };
         while let Some(node) = parent {
-            if self.is_root_container(dom, node) || fixed_to_viewport == Some(node) {
+            if self.is_root_container(dom, node) {
                 break;
             }
             // pyro: an `overflow: hidden` axis too (Chromium's focus scrolls it; WPT css-contain
@@ -7852,6 +7852,9 @@ impl Layout {
                 if self.element_scroll_to(dom, node, left, top) {
                     moved.push(ScrollTarget::Container(node));
                 }
+            }
+            if fixed_to_viewport == Some(node) {
+                break;
             }
             parent = dom.parent_element(node).ok().flatten();
         }

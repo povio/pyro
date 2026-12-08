@@ -1538,7 +1538,13 @@ fn run_activation_behavior(
                 _ => handled = false,
             }
             if !disabled && matches!(ty, InputType::Submit | InputType::Image | InputType::Reset | InputType::Button) {
-                crate::popover::popover_target_activation(page, el, target);
+                crate::popover::popover_target_activation(
+                    page,
+                    el,
+                    target,
+                    ev.state.borrow().is_trusted,
+                    ev.fields.borrow().pointer_id == -1,
+                );
             }
             handled
         }
@@ -1573,7 +1579,8 @@ fn run_activation_behavior(
             }
             // `commandfor`, else `popovertarget`; a link around the button is followed too.
             let trusted = ev.state.borrow().is_trusted;
-            crate::popover::button_activation(page, el, target, trusted);
+            let from_keyboard = ev.fields.borrow().pointer_id == -1;
+            crate::popover::button_activation(page, el, target, trusted, from_keyboard);
             false
         }
         "menuitem" => {
@@ -1581,6 +1588,7 @@ fn run_activation_behavior(
                 return true;
             }
             let trusted = ev.state.borrow().is_trusted;
+            let from_keyboard = ev.fields.borrow().pointer_id == -1;
             let submenu_menulist = {
                 let dom = page.dom.borrow();
                 dom.parent(el)
@@ -1594,12 +1602,24 @@ fn run_activation_behavior(
                     })
             };
             if let Some(menulist) = submenu_menulist {
-                let showing = page.dom.borrow().is_popover_showing(menulist);
-                if showing {
-                    let _ = crate::popover::hide_popover(page, menulist, true, true, false, Some(el));
+                let (showing, focused_on_invoker) = {
+                    let dom = page.dom.borrow();
+                    (
+                        dom.is_popover_showing(menulist),
+                        dom.focused(page.document()).ok().flatten() == Some(el),
+                    )
+                };
+                if showing && from_keyboard && trusted && focused_on_invoker {
+                    crate::popover::focus_menulist_edge_item(page, menulist, trusted, true, false);
+                } else if showing {
+                    if take_menu_opened_on_down(el) {
+                        // Opened on mousedown of this same press; keep open on mouseup click.
+                    } else {
+                        let _ = crate::popover::hide_popover(page, menulist, true, true, false, Some(el));
+                    }
                 } else if crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false) {
                     let _ = crate::popover::show_popover(page, menulist, false, Some(el));
-                    crate::popover::focus_menulist_first_item(page, menulist, trusted);
+                    crate::popover::focus_menulist_edge_item(page, menulist, trusted, from_keyboard, false);
                 }
                 true
             } else if page.dom.borrow().has_attribute(el, "commandfor").unwrap_or(false) {
@@ -1614,7 +1634,7 @@ fn run_activation_behavior(
                 if !target_is_menulist {
                     crate::popover::dismiss_ancestor_menulists(page, el);
                 }
-                crate::popover::button_activation(page, el, target, trusted);
+                crate::popover::button_activation(page, el, target, trusted, from_keyboard);
                 true
             } else {
                 crate::popover::dismiss_ancestor_menulists(page, el);
@@ -2317,7 +2337,7 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             // key carries (`moveRight`, ...) are run: those only act in editable content, which
             // keeps its keys (`is_directional_input_handler`).
             if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
-                && focusgroup_key_action(page, target, &k.key)
+                && (focusgroup_key_action(page, target, &k.key) || menu_key_action(page, target, &k.key))
             {
                 return;
             }
@@ -2424,7 +2444,10 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         enter_key(page, target);
     } else if is_multifield_input(&page.dom.borrow(), target) {
         return;
-    } else if !select_typeahead(page, target, &k.text) && !(k.key == " " && space_scrolls(page, target) && keyboard_scroll(page, k)) {
+    } else if !select_typeahead(page, target, &k.text)
+        && !menu_typeahead(page, target, &k.text)
+        && !(k.key == " " && space_scrolls(page, target) && keyboard_scroll(page, k))
+    {
         // (Space that activates nothing and is no text scrolls by a page: Chrome's
         // `DefaultSpaceEventHandler`, a keypress default action.)
         insert_text_at(page, target, &k.text);
@@ -2548,7 +2571,7 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         return;
     }
     if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
-        && focusgroup_key_action(page, target, &k.key)
+        && (focusgroup_key_action(page, target, &k.key) || menu_key_action(page, target, &k.key))
     {
         return;
     }
@@ -2912,6 +2935,400 @@ fn focusgroup_key_action(page: &Rc<PageDom>, target: NodeId, key: &str) -> bool 
         }
         None => false,
     }
+}
+
+fn is_menu_item(dom: &Dom, id: NodeId) -> bool {
+    matches!(local(dom, id).as_deref(), Some("menuitem" | "menuitemcheckbox" | "menuitemradio"))
+}
+
+fn owning_menu_container(dom: &Dom, item: NodeId) -> Option<(NodeId, bool)> {
+    let mut cur = dom.parent_element(item).ok().flatten();
+    while let Some(n) = cur {
+        match local(dom, n).as_deref() {
+            Some("menubar") => return Some((n, true)),
+            Some("menulist") => return Some((n, false)),
+            Some("submenu" | "fieldset") => cur = dom.parent_element(n).ok().flatten(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn submenu_menulist_of(dom: &Dom, item: NodeId) -> Option<NodeId> {
+    if local(dom, item).as_deref() != Some("menuitem") {
+        return None;
+    }
+    let submenu = dom.parent_element(item).ok().flatten().filter(|&p| local(dom, p).as_deref() == Some("submenu"))?;
+    dom.children(submenu).ok()?.find(|&c| local(dom, c).as_deref() == Some("menulist"))
+}
+
+fn menu_items_in(dom: &Dom, layout: &pyro_dom::layout::Layout, container: NodeId) -> Vec<NodeId> {
+    let mut items = Vec::new();
+    let mut stack = dom
+        .children(container)
+        .map(|c| {
+            let mut v: Vec<_> = c.collect();
+            v.reverse();
+            v
+        })
+        .unwrap_or_default();
+    while let Some(n) = stack.pop() {
+        if is_menu_item(dom, n) {
+            if !dom.is_disabled(n).unwrap_or(true)
+                && dom.is_focusable(n).unwrap_or(false)
+                && layout.computed_style_value(dom, n, "display") != "none"
+            {
+                items.push(n);
+            }
+            continue;
+        }
+        if matches!(local(dom, n).as_deref(), Some("menulist" | "menubar")) {
+            continue;
+        }
+        if let Ok(ch) = dom.children(n) {
+            let v: Vec<_> = ch.collect();
+            for c in v.into_iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+    items
+}
+
+fn ancestor_menubar_chain(dom: &Dom, mut menulist: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
+    // Returns (menubar, top_menubar_item, outermost_menulist)
+    let mut outermost = menulist;
+    for _ in 0..32 {
+        let Some(invoker) = dom.popover_invoker(menulist).or_else(|| {
+            dom.parent_element(menulist)
+                .ok()
+                .flatten()
+                .filter(|&p| local(dom, p).as_deref() == Some("submenu"))
+                .and_then(|s| dom.children(s).ok().and_then(|mut ch| ch.find(|&c| local(dom, c).as_deref() == Some("menuitem"))))
+        }) else {
+            return None;
+        };
+        let Some((container, is_menubar)) = owning_menu_container(dom, invoker) else {
+            return None;
+        };
+        if is_menubar {
+            return Some((container, invoker, outermost));
+        }
+        menulist = container;
+        outermost = container;
+    }
+    None
+}
+
+fn menu_key_action(page: &Rc<PageDom>, target: NodeId, key: &str) -> bool {
+    if !matches!(key, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp" | "PageDown") {
+        return false;
+    }
+    enum MenuAction {
+        Focus(NodeId),
+        OpenSubmenu { menulist: NodeId, invoker: NodeId, focus_last: bool },
+        CloseSubmenu { menulist: NodeId, return_to: NodeId },
+        StepMenubar { close_menulist: Option<NodeId>, next_item: NodeId, open_submenu: Option<NodeId> },
+    }
+    let action = {
+        let layout = page.layout();
+        let dom = page.dom.borrow();
+        if !is_menu_item(&dom, target) {
+            return false;
+        }
+        let Some((container, is_menubar)) = owning_menu_container(&dom, target) else {
+            return false;
+        };
+        if dom.is_menu_tree_violating(container) {
+            return false;
+        }
+        let items = menu_items_in(&dom, &layout, container);
+        let pos = items.iter().position(|&n| n == target);
+        if is_menubar {
+            match key {
+                "ArrowRight" | "ArrowLeft" => {
+                    let Some(at) = pos else { return false };
+                    if items.len() <= 1 {
+                        return true;
+                    }
+                    let next_idx = if key == "ArrowRight" { (at + 1) % items.len() } else { (at + items.len() - 1) % items.len() };
+                    let next_item = items[next_idx];
+                    let current_open = submenu_menulist_of(&dom, target).filter(|&m| dom.is_popover_showing(m));
+                    let open_submenu = current_open.and_then(|_| submenu_menulist_of(&dom, next_item));
+                    Some(MenuAction::StepMenubar { close_menulist: current_open, next_item, open_submenu })
+                }
+                "ArrowDown" | "ArrowUp" => {
+                    submenu_menulist_of(&dom, target).map(|menulist| MenuAction::OpenSubmenu {
+                        menulist,
+                        invoker: target,
+                        focus_last: key == "ArrowUp",
+                    })
+                }
+                "Home" | "End" => {
+                    let edge = if key == "Home" { items.first() } else { items.last() }.copied();
+                    edge.filter(|&n| n != target).map(MenuAction::Focus)
+                }
+                _ => None,
+            }
+        } else {
+            match key {
+                "ArrowDown" | "ArrowUp" => {
+                    let Some(at) = pos else { return false };
+                    if items.is_empty() {
+                        return true;
+                    }
+                    let next_idx = if key == "ArrowDown" { (at + 1) % items.len() } else { (at + items.len() - 1) % items.len() };
+                    Some(MenuAction::Focus(items[next_idx]))
+                }
+                "Home" | "End" => {
+                    let edge = if key == "Home" { items.first() } else { items.last() }.copied();
+                    edge.filter(|&n| n != target).map(MenuAction::Focus)
+                }
+                "PageDown" | "PageUp" => {
+                    let Some(at) = pos else { return false };
+                    let last = items.len().saturating_sub(1);
+                    let list_rect = layout.bounding_client_rect(&dom, container);
+                    let visible: Vec<usize> = items
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &o)| {
+                            let r = layout.bounding_client_rect(&dom, o);
+                            let mid = r.y + r.height / 2.0;
+                            r.height > 0.0 && mid >= list_rect.y && mid <= list_rect.y + list_rect.height
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    let (first_visible, last_visible) = match (visible.first(), visible.last()) {
+                        (Some(&f), Some(&l)) => (f, l),
+                        _ => (0, last),
+                    };
+                    let page_len = (last_visible - first_visible).max(1);
+                    let next_idx = if key == "PageDown" {
+                        if at < last_visible { last_visible } else { (at + page_len).min(last) }
+                    } else if at > first_visible {
+                        first_visible
+                    } else {
+                        at.saturating_sub(page_len)
+                    };
+                    (next_idx != at).then_some(MenuAction::Focus(items[next_idx]))
+                }
+                "ArrowRight" => {
+                    if let Some(sub) = submenu_menulist_of(&dom, target) {
+                        Some(MenuAction::OpenSubmenu { menulist: sub, invoker: target, focus_last: false })
+                    } else if let Some((menubar, mb_item, outermost)) = ancestor_menubar_chain(&dom, container) {
+                        let mb_items = menu_items_in(&dom, &layout, menubar);
+                        let Some(at) = mb_items.iter().position(|&n| n == mb_item) else { return true };
+                        if mb_items.len() <= 1 {
+                            return true;
+                        }
+                        let next_item = mb_items[(at + 1) % mb_items.len()];
+                        let open_submenu = submenu_menulist_of(&dom, next_item);
+                        Some(MenuAction::StepMenubar { close_menulist: Some(outermost), next_item, open_submenu })
+                    } else {
+                        return true;
+                    }
+                }
+                "ArrowLeft" => {
+                    let invoker_in_menulist = dom.popover_invoker(container).and_then(|inv| {
+                        owning_menu_container(&dom, inv).filter(|&(_, is_mb)| !is_mb).map(|_| inv)
+                    });
+                    if let Some(inv) = invoker_in_menulist {
+                        Some(MenuAction::CloseSubmenu { menulist: container, return_to: inv })
+                    } else if let Some((menubar, mb_item, outermost)) = ancestor_menubar_chain(&dom, container) {
+                        let mb_items = menu_items_in(&dom, &layout, menubar);
+                        let Some(at) = mb_items.iter().position(|&n| n == mb_item) else { return true };
+                        if mb_items.len() <= 1 {
+                            return true;
+                        }
+                        let prev_item = mb_items[(at + mb_items.len() - 1) % mb_items.len()];
+                        let open_submenu = submenu_menulist_of(&dom, prev_item);
+                        Some(MenuAction::StepMenubar { close_menulist: Some(outermost), next_item: prev_item, open_submenu })
+                    } else {
+                        return true;
+                    }
+                }
+                _ => None,
+            }
+        }
+    };
+    let Some(action) = action else { return false };
+    match action {
+        MenuAction::Focus(n) => focus_element(page, n),
+        MenuAction::OpenSubmenu { menulist, invoker, focus_last } => {
+            if !page.dom.borrow().is_popover_showing(menulist)
+                && crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false)
+            {
+                let _ = crate::popover::show_popover(page, menulist, false, Some(invoker));
+            }
+            crate::popover::focus_menulist_edge_item(page, menulist, true, true, focus_last);
+        }
+        MenuAction::CloseSubmenu { menulist, return_to } => {
+            let _ = crate::popover::hide_popover(page, menulist, true, true, false, None);
+            focus_element(page, return_to);
+        }
+        MenuAction::StepMenubar { close_menulist, next_item, open_submenu } => {
+            if let Some(m) = close_menulist {
+                let _ = crate::popover::hide_popover(page, m, false, true, false, None);
+            }
+            focus_element(page, next_item);
+            if let Some(sub) = open_submenu {
+                if !page.dom.borrow().is_popover_showing(sub)
+                    && crate::popover::check_popover_validity(page, sub, false, false).unwrap_or(false)
+                {
+                    let _ = crate::popover::show_popover(page, sub, false, Some(next_item));
+                }
+            }
+        }
+    }
+    true
+}
+
+fn ancestor_menu_item(dom: &Dom, id: NodeId) -> Option<NodeId> {
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if is_menu_item(dom, n) {
+            return Some(n);
+        }
+        cur = dom.parent_element(n).ok().flatten();
+    }
+    None
+}
+
+thread_local! {
+    static MENU_OPENED_ON_DOWN: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
+}
+
+fn take_menu_opened_on_down(el: NodeId) -> bool {
+    MENU_OPENED_ON_DOWN.with(|c| {
+        if c.get() == Some(el) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn clear_menu_opened_on_down() {
+    MENU_OPENED_ON_DOWN.with(|c| c.set(None));
+}
+
+fn menu_open_on_press(page: &Rc<PageDom>, target: NodeId) {
+    clear_menu_opened_on_down();
+    let open = {
+        let dom = page.dom.borrow();
+        let Some(item) = ancestor_menu_item(&dom, target) else { return };
+        if dom.is_disabled(item).unwrap_or(false) {
+            return;
+        }
+        submenu_menulist_of(&dom, item).map(|m| (item, m, dom.is_popover_showing(m)))
+    };
+    if let Some((item, menulist, false)) = open {
+        if crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false) {
+            let _ = crate::popover::show_popover(page, menulist, false, Some(item));
+            if page.dom.borrow().is_popover_showing(menulist) {
+                MENU_OPENED_ON_DOWN.with(|c| c.set(Some(item)));
+            }
+        }
+    }
+}
+
+fn menu_drag_move(page: &Rc<PageDom>, target: NodeId) {
+    let pressed = page.button_press_target(MouseButton::Left);
+    let action = {
+        let dom = page.dom.borrow();
+        let Some(p) = pressed.and_then(|n| ancestor_menu_item(&dom, n)) else { return };
+        let Some(cur_item) = ancestor_menu_item(&dom, target) else { return };
+        if p == cur_item || dom.is_disabled(cur_item).unwrap_or(true) {
+            return;
+        }
+        let sub = submenu_menulist_of(&dom, cur_item);
+        let close_menubar_sub = owning_menu_container(&dom, cur_item)
+            .filter(|&(_, is_mb)| is_mb)
+            .and_then(|(mb, _)| {
+                dom.children(mb).ok()?.find_map(|c| {
+                    if local(&dom, c).as_deref() == Some("submenu") {
+                        dom.children(c).ok()?.find(|&m| {
+                            local(&dom, m).as_deref() == Some("menulist")
+                                && dom.is_popover_showing(m)
+                                && Some(m) != sub
+                        })
+                    } else {
+                        None
+                    }
+                })
+            });
+        Some((cur_item, sub, close_menubar_sub))
+    };
+    let Some((cur_item, sub, close_menubar_sub)) = action else { return };
+    if let Some(m) = close_menubar_sub {
+        let _ = crate::popover::hide_popover(page, m, false, true, false, None);
+    }
+    if let Some(menulist) = sub {
+        if !page.dom.borrow().is_popover_showing(menulist)
+            && crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false)
+        {
+            let _ = crate::popover::show_popover(page, menulist, false, Some(cur_item));
+            if page.dom.borrow().is_popover_showing(menulist) {
+                MENU_OPENED_ON_DOWN.with(|c| c.set(Some(cur_item)));
+            }
+        }
+    }
+}
+
+fn menu_drag_pick_target(dom: &Dom, pressed: Option<NodeId>, target: NodeId) -> Option<NodeId> {
+    let p_item = ancestor_menu_item(dom, pressed?)?;
+    let r_item = ancestor_menu_item(dom, target)?;
+    (p_item != r_item && !dom.is_disabled(r_item).unwrap_or(true)).then_some(r_item)
+}
+
+fn menu_typeahead(page: &Rc<PageDom>, item: NodeId, text: &str) -> bool {
+    let container = {
+        let dom = page.dom.borrow();
+        if !is_menu_item(&dom, item) {
+            return false;
+        }
+        let Some((c, _)) = owning_menu_container(&dom, item) else { return false };
+        if dom.is_menu_tree_violating(c) {
+            return false;
+        }
+        c
+    };
+    let typed = text.to_lowercase();
+    if typed.trim().is_empty() {
+        return true;
+    }
+    let now = crate::event::page_now_ms(page);
+    let search = {
+        let mut state = page.option_typeahead.borrow_mut();
+        if state.0 != Some(container) || now - state.2 > 1000.0 {
+            state.0 = Some(container);
+            state.1.clear();
+        }
+        state.1.push_str(&typed);
+        state.2 = now;
+        state.1.clone()
+    };
+    let first = search.chars().next().unwrap_or(' ');
+    let needle = if search.chars().all(|c| c == first) { first.to_string() } else { search };
+    let found = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        let items = menu_items_in(&dom, &layout, container);
+        let start = items.iter().position(|&o| o == item).map_or(0, |p| p + 1);
+        (0..items.len())
+            .map(|k| items[(start + k) % items.len()])
+            .find(|&o| {
+                dom.text_content(o)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.trim().to_lowercase().starts_with(&needle))
+            })
+    };
+    if let Some(next) = found {
+        focus_element(page, next);
+    }
+    true
 }
 
 /// The value-changing keys of form controls (Chrome's default handlers):
@@ -4068,6 +4485,26 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
     if let Some(select) = open_picker.filter(|&s| page.dom.borrow().is_select_picker_open(s)) {
         crate::popover::hide_select_picker(page, select, false);
     }
+    // Tab or Shift+Tab inside an open non-violating `<menulist>` closes it and steps from its invoker.
+    let menu_tab_invoker = {
+        let dom = page.dom.borrow();
+        let focused = dom.focused(page.document()).ok().flatten();
+        focused.and_then(|f| {
+            let mut outermost = None;
+            let mut cur = Some(f);
+            while let Some(n) = cur {
+                if local(&dom, n).as_deref() == Some("menulist") && dom.is_popover_showing(n) {
+                    outermost = Some(n);
+                }
+                cur = dom.parent_element(n).ok().flatten();
+            }
+            let outer = outermost.filter(|&m| !dom.is_menu_tree_violating(m))?;
+            Some((outer, dom.popover_invoker(outer)))
+        })
+    };
+    if let Some((outer, _)) = menu_tab_invoker {
+        crate::popover::dismiss_ancestor_menulists_with_focus(page, outer, false);
+    }
     // Moving focus with Tab ends the `:active` state of a button or checkable input, or of the
     // label pressed for one, whose pointer is still down.
     {
@@ -4095,7 +4532,8 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
         let start_tabindex = page.sequential_start_tabindex.take().filter(|_| start.is_some());
         let focused = dom.focused(doc).ok().flatten();
-        (focused.or(start), if focused.is_some() { None } else { start_tabindex })
+        let effective = menu_tab_invoker.and_then(|(_, inv)| inv).or(focused);
+        (effective.or(start), if focused.is_some() { None } else { start_tabindex })
     };
     if !focus_next_from_with(page, current, start_tabindex, backward) {
         // Past the last (or first) focusable area focus moves to the
@@ -4134,7 +4572,17 @@ fn focus_next_from_with(page: &Rc<PageDom>, current: Option<NodeId>, start_tabin
             )
         };
         let start_col = page.sequential_start_column.take().filter(|&(n, _)| dom.is_connected(n).unwrap_or(false));
-        let owner_of = |n: NodeId| dom.focusgroup_owner_of(n).map(|(o, _)| o);
+        let owner_of = |n: NodeId| {
+            dom.focusgroup_owner_of(n).map(|(o, _)| o).or_else(|| {
+                is_menu_item(&dom, n)
+                    .then(|| {
+                        owning_menu_container(&dom, n)
+                            .filter(|&(c, is_mb)| is_mb && !dom.is_menu_tree_violating(c))
+                            .map(|(c, _)| c)
+                    })
+                    .flatten()
+            })
+        };
         let leaving = current.and_then(owner_of);
         // Tab out of the end of a popover its invoker opened continues after the invoker, whose
         // focusgroup is one tab stop: the rest of that group's items are passed over too
@@ -5692,6 +6140,7 @@ fn dispatch_mouse_inner(
                 fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo);
             }
             if m.buttons & 1 != 0 && locked.is_none() {
+                menu_drag_move(page, target);
                 if !resize_drag_move(page, m) {
                     control_select_move(page, m);
                     text_select_move(page, target, m);
@@ -5785,6 +6234,9 @@ fn dispatch_mouse_inner(
             remember_press(page, target);
             page.pressed_pseudo.set(pseudo);
             note_buttons(page, m);
+            if m.button == MouseButton::Left && pd && md {
+                menu_open_on_press(page, target);
+            }
             // pyro: a press on a `::scroll-marker` or `::scroll-button()` (the mousedown went to its
             // originating element) takes the focus by its own rules and selects no text; a marker
             // clears the selection.
@@ -6061,11 +6513,23 @@ fn dispatch_mouse_inner(
             // click targets the common ancestor of press and release targets;
             // under capture, the capture target (as in Chrome).
             let click_cap = captured.or(touch_capture);
-            let click_target = match pressed {
-                Some(_) if click_cap.is_some() => click_cap,
-                Some(p) if p == target => Some(target),
-                Some(p) => common_ancestor(&page.dom.borrow(), p, target),
-                None => None,
+            let menu_drag_target = if click_cap.is_none() && mouseup_ok && m.button == MouseButton::Left {
+                menu_drag_pick_target(&page.dom.borrow(), pressed, target)
+            } else {
+                None
+            };
+            if menu_drag_target.is_none() && pressed.is_some_and(|p| p != target) {
+                clear_menu_opened_on_down();
+            }
+            let click_target = if let Some(mt) = menu_drag_target {
+                Some(mt)
+            } else {
+                match pressed {
+                    Some(_) if click_cap.is_some() => click_cap,
+                    Some(p) if p == target => Some(target),
+                    Some(p) => common_ancestor(&page.dom.borrow(), p, target),
+                    None => None,
+                }
             };
             // No click (nor dblclick) at a disabled form control; one inside it stops below the
             // control (`dispatch_click`, `fire_mouse`). An auxclick (another button) goes to it.

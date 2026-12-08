@@ -99,6 +99,11 @@ fn is_html(dom: &Dom, el: NodeId, local: &str) -> bool {
 
 /// The `popover` attribute's state: missing is none, empty or `auto` is
 /// auto, an invalid value is manual.
+/// Whether `el` is a popover (explicit `popover` attribute or implicit `<menulist>`).
+pub(crate) fn is_popover(dom: &Dom, el: NodeId) -> bool {
+    popover_type(dom, el).is_some()
+}
+
 fn popover_type(dom: &Dom, el: NodeId) -> Option<PopoverType> {
     dom.get_attribute(el, "popover")
         .ok()
@@ -1619,7 +1624,13 @@ fn popover_target_of(page: &PageDom, node: NodeId) -> Option<NodeId> {
 
 /// HTML "popover target attribute activation behavior" of `node` for a
 /// click whose target is `event_target`.
-pub(crate) fn popover_target_activation(page: &Rc<PageDom>, node: NodeId, event_target: NodeId) {
+pub(crate) fn popover_target_activation(
+    page: &Rc<PageDom>,
+    node: NodeId,
+    event_target: NodeId,
+    trusted: bool,
+    from_keyboard: bool,
+) {
     let Some(popover) = popover_target_of(page, node) else { return };
     let (showing, action) = {
         let dom = page.dom.borrow();
@@ -1643,6 +1654,9 @@ pub(crate) fn popover_target_activation(page: &Rc<PageDom>, node: NodeId, event_
         _ => {
             if check_popover_validity(page, popover, false, false).unwrap_or(false) {
                 let _ = show_popover(page, popover, false, Some(node));
+                if is_html(&page.dom.borrow(), popover, "menulist") {
+                    focus_menulist_edge_item(page, popover, trusted, from_keyboard, false);
+                }
             }
         }
     }
@@ -1717,13 +1731,13 @@ fn command_state(v: &str) -> Option<Command> {
 
 /// The `button` activation behavior after its form steps: the
 /// `commandfor` command, else the `popovertarget` action.
-pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target: NodeId, trusted: bool) {
+pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target: NodeId, trusted: bool, from_keyboard: bool) {
     let target = {
         let dom = page.dom.borrow();
         command_for_element(&dom, button)
     };
     let Some(target) = target else {
-        popover_target_activation(page, button, event_target);
+        popover_target_activation(page, button, event_target, trusted, from_keyboard);
         return;
     };
     let (raw, command, target_allowed, is_dialog, is_details) = {
@@ -1790,7 +1804,7 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
             if check_popover_validity(page, target, false, false).unwrap_or(false) {
                 let _ = show_popover(page, target, false, Some(button));
                 if is_html(&page.dom.borrow(), target, "menulist") {
-                    focus_menulist_first_item(page, target, trusted);
+                    focus_menulist_edge_item(page, target, trusted, from_keyboard, false);
                 }
             }
         }
@@ -1843,18 +1857,24 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
     }
 }
 
-/// Focuses the first focusable menuitem inside an invoked `<menulist>` popover when allowed by
-/// user activation / permissions policy.
-pub(crate) fn focus_menulist_first_item(page: &Rc<PageDom>, menulist: NodeId, trusted: bool) {
-    if !trusted && !crate::permissions_policy::feature_allowed(page, "focus-without-user-activation") {
+/// Focuses the first (or last when `last`) focusable menuitem inside an invoked `<menulist>`
+/// popover when activated from keyboard and allowed by user activation / permissions policy.
+pub(crate) fn focus_menulist_edge_item(
+    page: &Rc<PageDom>,
+    menulist: NodeId,
+    trusted: bool,
+    from_keyboard: bool,
+    last: bool,
+) {
+    if !from_keyboard || (!trusted && !crate::permissions_policy::feature_allowed(page, "focus-without-user-activation")) {
         return;
     }
-    let first_item = {
+    let item = {
         let dom = page.dom.borrow();
         if !dom.is_popover_showing(menulist) || dom.focused(page.document()).ok().flatten().is_some_and(|f| dom.contains(menulist, f).unwrap_or(false)) {
             return;
         }
-        let mut found = None;
+        let mut items = Vec::new();
         let mut stack = dom
             .children(menulist)
             .map(|c| {
@@ -1869,8 +1889,7 @@ pub(crate) fn focus_menulist_first_item(page: &Rc<PageDom>, menulist: NodeId, tr
                 || is_html(&dom, n, "menuitemradio");
             if is_item {
                 if dom.is_focusable(n).unwrap_or(false) {
-                    found = Some(n);
-                    break;
+                    items.push(n);
                 }
                 continue;
             }
@@ -1884,9 +1903,9 @@ pub(crate) fn focus_menulist_first_item(page: &Rc<PageDom>, menulist: NodeId, tr
                 }
             }
         }
-        found
+        if last { items.pop() } else { items.into_iter().next() }
     };
-    if let Some(item) = first_item {
+    if let Some(item) = item {
         crate::input::focus_element(page, item);
     }
 }
@@ -1894,6 +1913,10 @@ pub(crate) fn focus_menulist_first_item(page: &Rc<PageDom>, menulist: NodeId, tr
 /// Hides the outermost showing `<menulist>` popover containing `el` (and any nested submenu
 /// `<menulist>` popovers inside it) when a menu item is activated.
 pub(crate) fn dismiss_ancestor_menulists(page: &Rc<PageDom>, el: NodeId) {
+    dismiss_ancestor_menulists_with_focus(page, el, true);
+}
+
+pub(crate) fn dismiss_ancestor_menulists_with_focus(page: &Rc<PageDom>, el: NodeId, focus_previous: bool) {
     let outermost = {
         let dom = page.dom.borrow();
         let mut found = None;
@@ -1907,7 +1930,7 @@ pub(crate) fn dismiss_ancestor_menulists(page: &Rc<PageDom>, el: NodeId) {
         found
     };
     if let Some(menulist) = outermost {
-        let _ = hide_popover(page, menulist, true, true, false, None);
+        let _ = hide_popover(page, menulist, focus_previous, true, false, None);
     }
 }
 
