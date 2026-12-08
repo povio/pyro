@@ -609,7 +609,7 @@ fn outdent_from_indent(
     }
 }
 
-fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]) -> Option<()> {
+fn outdent(page: &PageDom, dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]) -> Option<()> {
     let first = *nodes.first()?;
     let last = *nodes.last()?;
     let outer = wrapper_for(dom, first, host)?;
@@ -694,6 +694,10 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
     }
     if list(dom, middle) {
         let items: Vec<_> = dom.children(middle).ok()?.collect();
+        let item_kids: Vec<_> = items
+            .iter()
+            .flat_map(|&li| dom.children(li).into_iter().flatten())
+            .collect();
         if parent != host
             && editing::local(dom, parent) == "li"
             && dom
@@ -701,6 +705,7 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
                 .ok()?
                 .is_some_and(|n| list(dom, n) && editing::editing_host(dom, n) == Some(host))
         {
+            let saved = editing::paragraph_join::snapshot_styles(page, dom, &item_kids);
             let outer_list = dom.parent_element(parent).ok()??;
             let before = dom.next_sibling(parent).ok()?;
             let at = dom.index_in_parent(parent).ok()? + 1;
@@ -745,7 +750,9 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
                     dom.insert_before(outer_list, tail_li, before).ok()?;
                 }
             }
-            return unwrap(dom, middle, points);
+            let res = unwrap(dom, middle, points);
+            editing::paragraph_join::apply_preserved_styles(page, dom, saved);
+            return res;
         }
         if !list(dom, parent) {
             for attr in ["reversed", "start", "type"] {
@@ -761,8 +768,12 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
                 rename(dom, middle, "div", points)?;
                 return Some(());
             }
+            return unwrap(dom, middle, points);
         }
-        unwrap(dom, middle, points)
+        let saved = editing::paragraph_join::snapshot_styles(page, dom, &item_kids);
+        let res = unwrap(dom, middle, points);
+        editing::paragraph_join::apply_preserved_styles(page, dom, saved);
+        res
     } else {
         None
     }
@@ -896,7 +907,7 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
         changed |= if increase {
             indent(&mut dom, &target_nodes, owner, &mut points)
         } else {
-            outdent(&mut dom, &target_nodes, owner, &mut points)
+            outdent(page, &mut dom, &target_nodes, owner, &mut points)
         }
         .is_some();
     }

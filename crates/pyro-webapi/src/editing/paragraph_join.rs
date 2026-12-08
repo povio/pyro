@@ -548,7 +548,7 @@ pub(super) fn text_style(page: &PageDom, dom: &Dom, node: NodeId) -> Option<Vec<
 }
 
 /// Snapshot pre-move computed styles for a list of sibling nodes and their descendants.
-pub(super) fn snapshot_styles(page: &PageDom, dom: &Dom, nodes: &[NodeId]) -> Vec<(NodeId, Vec<String>)> {
+pub(crate) fn snapshot_styles(page: &PageDom, dom: &Dom, nodes: &[NodeId]) -> Vec<(NodeId, Vec<String>)> {
     let mut out = Vec::new();
     for &root in nodes {
         let Ok(descendants) = dom.descendants(root) else { continue };
@@ -562,7 +562,7 @@ pub(super) fn snapshot_styles(page: &PageDom, dom: &Dom, nodes: &[NodeId]) -> Ve
 }
 
 /// Re-apply snapshotted inline styles that changed after moving nodes between blocks.
-pub(super) fn apply_preserved_styles(page: &PageDom, dom: &mut Dom, saved: Vec<(NodeId, Vec<String>)>) {
+pub(crate) fn apply_preserved_styles(page: &PageDom, dom: &mut Dom, saved: Vec<(NodeId, Vec<String>)>) {
     for (n, values) in saved {
         if dom.is_connected(n).unwrap_or(false) {
             let _ = preserve_style(page, dom, n, &values);

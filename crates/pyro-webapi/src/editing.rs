@@ -11,7 +11,7 @@
 
 mod character;
 mod child_line;
-mod paragraph_join;
+pub(crate) mod paragraph_join;
 mod target_range;
 pub(crate) use target_range::rendered;
 mod whitespace;
@@ -1112,8 +1112,13 @@ fn delete_range_with_merging_in(
                     .children(start_block)
                     .ok()
                     .is_some_and(|mut cs| cs.all(|c| is_text(dom, c) && len(dom, c) == 0));
+                let end_emptied = dom
+                    .children(end_block)
+                    .ok()
+                    .is_some_and(|mut cs| cs.all(|c| is_text(dom, c) && len(dom, c) == 0));
                 let keep_end_item = !dom.contains(start_block, end_block).unwrap_or(false)
                     && start_emptied
+                    && !end_emptied
                     && local(dom, start_block) == "li"
                     && local(dom, end_block) == "li"
                     && list_depth(dom, host, end_block) > list_depth(dom, host, start_block);
