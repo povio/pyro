@@ -1303,6 +1303,13 @@ impl PropertyDeclarationBlock {
                 }
             }
             let PropertyDeclarationId::Longhand(id) = declaration.id() else { continue };
+            if matches!(
+                declaration,
+                PropertyDeclaration::FontWidth(w)
+                    if matches!(*w, crate::values::specified::FontWidth::Width(_))
+            ) {
+                signed.insert(id);
+            }
             scratch.clear();
             let (result, saw_signed_zero) = crate::values::serialize_for_reparse(|| declaration.to_css(&mut scratch));
             result?;

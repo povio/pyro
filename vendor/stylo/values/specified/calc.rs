@@ -121,6 +121,8 @@ pub enum Leaf {
     Time(NoCalcTime),
     /// `<resolution>`
     Resolution(NoCalcResolution),
+    /// `<flex>`
+    Flex(crate::values::generics::grid::Flex),
     /// A component of a color.
     ColorComponent(ChannelKeyword),
     /// `<percentage>`
@@ -142,6 +144,7 @@ impl ToTyped for Leaf {
             Self::Percentage(ref p) => p.to_typed(dest),
             Self::Angle(ref a) => a.to_typed(dest),
             Self::Time(t) => t.to_typed(dest),
+            Self::Flex(f) => f.to_typed(dest),
             _ => Err(()),
         }
     }
@@ -190,6 +193,7 @@ impl Leaf {
             Self::Angle(..)
             | Self::Time(..)
             | Self::Resolution(..)
+            | Self::Flex(..)
             | Self::Percentage(..)
             | Self::Number(..) => self.clone(),
         })
@@ -385,6 +389,7 @@ impl generic::CalcNodeLeaf for Leaf {
             Leaf::Angle(_) => NumericType::angle(),
             Leaf::Time(_) => NumericType::time(),
             Leaf::Resolution(_) => NumericType::resolution(),
+            Leaf::Flex(_) => NumericType::flex(),
             Leaf::Percentage(p) => p.numeric_type(),
             Leaf::ColorComponent(_)
             | Leaf::Number(_)
@@ -399,6 +404,7 @@ impl generic::CalcNodeLeaf for Leaf {
             Self::Percentage(ref p) => p.get(),
             Self::Number(ref n) => n.value(),
             Self::Resolution(ref r) => r.dppx(),
+            Self::Flex(ref f) => f.0,
             Self::Angle(ref a) => a.degrees(),
             Self::Time(ref t) => t.seconds(),
             Self::RandomKey(ref k) => {
@@ -423,6 +429,7 @@ impl generic::CalcNodeLeaf for Leaf {
             },
             Self::Number(ref n) => n.value(),
             Self::Resolution(ref r) => r.dppx(),
+            Self::Flex(ref f) => f.0,
             Self::Angle(ref a) => a.degrees(),
             Self::Time(ref t) => t.seconds(),
             Self::RandomKey(ref k) => {
@@ -450,6 +457,7 @@ impl generic::CalcNodeLeaf for Leaf {
             (ColorComponent(_), ColorComponent(_))
             | (Percentage(_), Percentage(_))
             | (Number(_), Number(_))
+            | (Flex(_), Flex(_))
             | (TreeCountingFunction(_), TreeCountingFunction(_))
             | (RandomKey(_), RandomKey(_)) => true,
             _ => {
@@ -460,6 +468,7 @@ impl generic::CalcNodeLeaf for Leaf {
                     | Time(..)
                     | Resolution(..)
                     | Length(..)
+                    | Flex(..)
                     | ColorComponent(..)
                     | TreeCountingFunction(..)
                     | RandomKey(..) => {},
@@ -503,6 +512,7 @@ impl generic::CalcNodeLeaf for Leaf {
             CalcType::Angle => Self::Angle(NoCalcAngle::from_degrees(value)),
             CalcType::Time => Self::Time(NoCalcTime::from_seconds(value)),
             CalcType::Resolution => Self::Resolution(NoCalcResolution::from_dppx(value)),
+            CalcType::Flex => Self::Flex(crate::values::generics::grid::Flex(value)),
             CalcType::Percentage => Self::Percentage(CalcPercentageLeaf::new(value, percent_hint)),
         })
     }
@@ -545,6 +555,7 @@ impl generic::CalcNodeLeaf for Leaf {
             (Angle(one), Angle(other)) => one.degrees().partial_cmp(&other.degrees()),
             (Time(one), Time(other)) => one.seconds().partial_cmp(&other.seconds()),
             (Resolution(one), Resolution(other)) => one.dppx().partial_cmp(&other.dppx()),
+            (Flex(one), Flex(other)) => one.0.partial_cmp(&other.0),
             (Number(one), Number(other)) => one.partial_cmp(other),
             (ColorComponent(one), ColorComponent(other)) => one.partial_cmp(other),
             (TreeCountingFunction(one), TreeCountingFunction(other)) => one.partial_cmp(other),
@@ -557,6 +568,7 @@ impl generic::CalcNodeLeaf for Leaf {
                     | Time(..)
                     | Number(..)
                     | Resolution(..)
+                    | Flex(..)
                     | ColorComponent(..)
                     | TreeCountingFunction(..)
                     | RandomKey(..) => {},
@@ -574,6 +586,7 @@ impl generic::CalcNodeLeaf for Leaf {
             | Leaf::Angle(_)
             | Leaf::Time(_)
             | Leaf::Resolution(_)
+            | Leaf::Flex(_)
             | Leaf::Percentage(_)
             | Leaf::ColorComponent(_)
             | Leaf::TreeCountingFunction(_)
@@ -588,6 +601,7 @@ impl generic::CalcNodeLeaf for Leaf {
             Self::Percentage(..) => SortKey::Percentage,
             Self::Time(..) => SortKey::S,
             Self::Resolution(..) => SortKey::Dppx,
+            Self::Flex(..) => SortKey::Fr,
             Self::Angle(..) => SortKey::Deg,
             Self::Length(ref l) => l.sort_key(),
             Self::ColorComponent(..) => SortKey::ColorComponent,
@@ -648,6 +662,9 @@ impl generic::CalcNodeLeaf for Leaf {
             (&mut Resolution(ref mut one), Resolution(other)) => {
                 *one = NoCalcResolution::from_dppx(one.dppx() + other.dppx());
             },
+            (&mut Flex(ref mut one), Flex(other)) => {
+                one.0 += other.0;
+            },
             (&mut Length(ref mut one), Length(other)) => {
                 *one = one.try_op(other, std::ops::Add::add)?;
             },
@@ -671,6 +688,7 @@ impl generic::CalcNodeLeaf for Leaf {
                     | Time(..)
                     | Resolution(..)
                     | Length(..)
+                    | Flex(..)
                     | ColorComponent(..)
                     | TreeCountingFunction(..)
                     | RandomKey(..) => {},
@@ -738,6 +756,9 @@ impl generic::CalcNodeLeaf for Leaf {
             (Resolution(one), Resolution(other)) => Ok(Leaf::Resolution(
                 NoCalcResolution::from_dppx(op(one.dppx(), other.dppx())),
             )),
+            (Flex(one), Flex(other)) => Ok(Leaf::Flex(crate::values::generics::grid::Flex(op(
+                one.0, other.0,
+            )))),
             (Time(one), Time(other)) => Ok(Leaf::Time(NoCalcTime::from_seconds(op(
                 one.seconds(),
                 other.seconds(),
@@ -754,6 +775,7 @@ impl generic::CalcNodeLeaf for Leaf {
                     | Time(..)
                     | Length(..)
                     | Resolution(..)
+                    | Flex(..)
                     | ColorComponent(..)
                     | TreeCountingFunction(..)
                     | RandomKey(..) => {},
@@ -771,6 +793,7 @@ impl generic::CalcNodeLeaf for Leaf {
             Leaf::Angle(one) => *one = NoCalcAngle::from_degrees(op(one.degrees())),
             Leaf::Time(one) => *one = NoCalcTime::from_seconds(op(one.seconds())),
             Leaf::Resolution(one) => *one = NoCalcResolution::from_dppx(op(one.dppx())),
+            Leaf::Flex(one) => one.0 = op(one.0),
             Leaf::Percentage(one) => *one = one.scaled(op(one.get())),
             Leaf::Number(one) => *one = NoCalcNumber::new(op(one.value())),
             Leaf::ColorComponent(..) | Leaf::TreeCountingFunction(..) | Leaf::RandomKey(..) => {
@@ -786,6 +809,7 @@ impl generic::CalcNodeLeaf for Leaf {
             | Leaf::Angle(_)
             | Leaf::Time(_)
             | Leaf::Resolution(_)
+            | Leaf::Flex(_)
             | Leaf::ColorComponent(_)
             | Leaf::Percentage(_)
             | Leaf::Number(_) => true,
@@ -945,6 +969,11 @@ impl CalcNode {
                 }
                 if let Ok(t) = NoCalcResolution::parse_dimension(value, unit) {
                     return Ok(CalcNode::Leaf(Leaf::Resolution(t)));
+                }
+                if crate::values::generics::grid::FlexUnit::matches(unit) {
+                    return Ok(CalcNode::Leaf(Leaf::Flex(
+                        crate::values::generics::grid::Flex(value),
+                    )));
                 }
                 Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
             },
@@ -1606,6 +1635,20 @@ impl CalcNode {
         })
     }
 
+    /// Tries to simplify this expression into a `<flex>` value.
+    fn into_flex(mut self) -> Result<CalcNumeric, ()> {
+        self.simplify_and_sort();
+
+        if self.numeric_type_as_calc_type()? != CalcType::Flex {
+            return Err(());
+        }
+
+        Ok(CalcNumeric {
+            clamping_mode: AllowedNumericType::NonNegative,
+            node: self,
+        })
+    }
+
     /// Tries to simplify this expression into a `CalcNumeric` value.
     fn into_angle(mut self, clamping_mode: AllowedNumericType) -> Result<CalcNumeric, ()> {
         self.simplify_and_sort();
@@ -1828,6 +1871,22 @@ impl CalcNode {
             CalcParseFlags::new(percentage_context),
         )?
         .into_resolution()
+        .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+    }
+
+    /// Convenience parsing function for `<flex>`.
+    pub fn parse_flex(
+        context: &ParserContext,
+        input: &mut Parser,
+        function: MathFunction,
+    ) -> Result<CalcNumeric, ParseError> {
+        Self::parse(
+            context,
+            input,
+            function,
+            CalcParseFlags::new(PercentageContext::NotAllowed),
+        )?
+        .into_flex()
         .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
     }
 }

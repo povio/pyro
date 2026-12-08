@@ -271,7 +271,10 @@ impl LengthPercentage {
                     );
                     Self::new_length(Length::new(number))
                 },
-                ComputedLeaf::Angle(..) | ComputedLeaf::Time(..) | ComputedLeaf::Resolution(..) => {
+                ComputedLeaf::Angle(..)
+                | ComputedLeaf::Time(..)
+                | ComputedLeaf::Resolution(..)
+                | ComputedLeaf::Flex(..) => {
                     debug_assert!(
                         false,
                         "The final result of a <length-percentage> should never be an angle, time, or resolution"
@@ -932,6 +935,7 @@ impl specified::CalcLengthPercentage {
             Leaf::Resolution(r) => {
                 ComputedLeaf::Resolution(specified::Resolution::new(r).to_computed_value(context))
             },
+            Leaf::Flex(f) => ComputedLeaf::Flex(f),
             Leaf::ColorComponent(..) => unreachable!("Shouldn't have parsed"),
             Leaf::TreeCountingFunction(t) => {
                 ComputedLeaf::Number(t.to_computed_value(context) as f32)
@@ -1050,6 +1054,7 @@ impl specified::CalcLengthPercentage {
                 ComputedLeaf::Resolution(r) => {
                     Leaf::Resolution(NoCalcResolution::from_dppx(r.dppx()))
                 },
+                ComputedLeaf::Flex(f) => Leaf::Flex(*f),
             }),
         })
     }

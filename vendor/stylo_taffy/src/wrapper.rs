@@ -13,7 +13,7 @@ use taffy::ResolveOrZero;
 #[cfg(feature = "grid")]
 use style::values::{
     computed::{GridTemplateAreas, LengthPercentage},
-    generics::grid::{TrackListValue, TrackRepeat, TrackSize},
+    generics::grid::{Flex, TrackListValue, TrackRepeat, TrackSize},
     specified::position::NamedArea,
 };
 
@@ -1155,13 +1155,13 @@ impl<'a> taffy::TemplateLineNames<'a, Atom> for StyloLineNameIter<'a> {
         Self: 'b;
 }
 #[cfg(feature = "grid")]
-pub struct RepetitionWrapper<'a>(&'a TrackRepeat<LengthPercentage, i32>);
+pub struct RepetitionWrapper<'a>(&'a TrackRepeat<LengthPercentage, i32, Flex>);
 #[cfg(feature = "grid")]
 impl taffy::GenericRepetition for RepetitionWrapper<'_> {
     type CustomIdent = Atom;
 
     type RepetitionTrackList<'a>
-        = SliceMapIter<'a, stylo::TrackSize<LengthPercentage>, taffy::TrackSizingFunction>
+        = SliceMapIter<'a, stylo::TrackSize<LengthPercentage, Flex>, taffy::TrackSizingFunction>
     where
         Self: 'a;
 
@@ -1188,7 +1188,7 @@ impl taffy::GenericRepetition for RepetitionWrapper<'_> {
 #[cfg(feature = "grid")]
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     #[inline]
-    fn template_rows_source(&self) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32> {
+    fn template_rows_source(&self) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32, Flex> {
         let position_styles = self.style.get_position();
         &position_styles.grid_template_rows
     }
@@ -1196,7 +1196,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     #[inline]
     fn template_columns_source(
         &self,
-    ) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32> {
+    ) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32, Flex> {
         let position_styles = self.style.get_position();
         &position_styles.grid_template_columns
     }
@@ -1241,16 +1241,16 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     type TemplateTrackList<'a>
         = core::iter::Map<
-        core::slice::Iter<'a, TrackListValue<LengthPercentage, i32>>,
+        core::slice::Iter<'a, TrackListValue<LengthPercentage, i32, Flex>>,
         fn(
-            &'a TrackListValue<LengthPercentage, i32>,
+            &'a TrackListValue<LengthPercentage, i32, Flex>,
         ) -> taffy::GenericGridTemplateComponent<Atom, RepetitionWrapper<'a>>,
     >
     where
         Self: 'a;
 
     type AutoTrackList<'a>
-        = SliceMapIter<'a, TrackSize<LengthPercentage>, taffy::TrackSizingFunction>
+        = SliceMapIter<'a, TrackSize<LengthPercentage, Flex>, taffy::TrackSizingFunction>
     where
         Self: 'a;
 

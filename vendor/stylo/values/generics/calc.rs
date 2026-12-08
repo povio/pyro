@@ -217,6 +217,7 @@ pub enum SortKey {
     Dvw,
     Em,
     Ex,
+    Fr,
     Ic,
     Lh,
     Lvb,
@@ -503,6 +504,8 @@ pub enum CalcType {
     Time,
     /// <resolution>
     Resolution,
+    /// <flex>
+    Flex,
     /// <number>
     Number,
 }

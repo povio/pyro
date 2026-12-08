@@ -1592,7 +1592,7 @@
       }
       // A value of the right type outside the property's range is kept, in calc() (which clamps).
       // (Only below the range: its absolute value must be valid, so a non-integer stays invalid for an integer.)
-      const below = v.value < 0 ? parse(name, unitText(-v.value, v.unit)) !== null : v.unit === 'number' && parse(name, '1') !== null && (Number.isInteger(v.value) || parse(name, '1.5') !== null)
+      const below = v.value < 0 ? v.unit !== 'fr' && parse(name, unitText(-v.value, v.unit)) !== null : v.unit === 'number' && parse(name, '1') !== null && (Number.isInteger(v.value) || parse(name, '1.5') !== null)
         // A grid line's 0 is no range violation: it is not a line at all.
         && !/^grid-(row|column)-(start|end)$/.test(name);
       if (isUnit(v) && below) {

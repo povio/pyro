@@ -5,6 +5,7 @@
 //! Computed-value calc() leaf types.
 
 use super::{Angle, Length, Number, Resolution, Time};
+use crate::values::generics::grid::Flex;
 use crate::Zero;
 use crate::derives::*;
 use crate::typed_om::{NumericBaseType, NumericType};
@@ -37,6 +38,7 @@ pub enum ComputedLeaf {
     Angle(Angle),
     Time(Time),
     Resolution(Resolution),
+    Flex(Flex),
 }
 
 impl ComputedLeaf {
@@ -47,7 +49,8 @@ impl ComputedLeaf {
             | Self::Number(..)
             | Self::Angle(..)
             | Self::Time(..)
-            | Self::Resolution(..) => false,
+            | Self::Resolution(..)
+            | Self::Flex(..) => false,
         }
     }
 }
@@ -61,6 +64,7 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             Self::Angle(_) => NumericType::angle(),
             Self::Time(_) => NumericType::time(),
             Self::Resolution(_) => NumericType::resolution(),
+            Self::Flex(_) => NumericType::flex(),
         }
     }
 
@@ -72,6 +76,7 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             Self::Angle(ref a) => a.degrees(),
             Self::Time(ref t) => t.seconds(),
             Self::Resolution(ref r) => r.dppx(),
+            Self::Flex(ref f) => f.0,
         })
     }
 
@@ -89,6 +94,7 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             Self::Angle(ref a) => a.degrees(),
             Self::Time(ref t) => t.seconds(),
             Self::Resolution(ref r) => r.dppx(),
+            Self::Flex(ref f) => f.0,
         })
     }
 
@@ -102,7 +108,8 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             | Self::Percentage(_)
             | Self::Angle(_)
             | Self::Time(_)
-            | Self::Resolution(_) => None,
+            | Self::Resolution(_)
+            | Self::Flex(_) => None,
             Self::Number(value) => Some(value),
         }
     }
@@ -134,6 +141,7 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             CalcType::Angle => Self::Angle(Angle::from_degrees(value)),
             CalcType::Time => Self::Time(Time::from_seconds(value)),
             CalcType::Resolution => Self::Resolution(Resolution::from_dppx(value)),
+            CalcType::Flex => Self::Flex(Flex(value)),
             CalcType::Percentage => Self::Percentage(CalcPercentageLeaf::new(value, percent_hint)),
         })
     }
@@ -185,10 +193,11 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             (Angle(one), Angle(other)) => one.partial_cmp(other),
             (Time(one), Time(other)) => one.partial_cmp(other),
             (Resolution(one), Resolution(other)) => one.partial_cmp(other),
+            (Flex(one), Flex(other)) => one.0.partial_cmp(&other.0),
             _ => unsafe {
                 match *self {
                     Length(..) | Percentage(..) | Number(..) | Angle(..) | Time(..)
-                    | Resolution(..) => {},
+                    | Resolution(..) | Flex(..) => {},
                 }
                 debug_unreachable!("Forgot to handle unit in compare()")
             },
@@ -232,10 +241,13 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             (&mut Resolution(ref mut one), Resolution(other)) => {
                 *one += *other;
             },
+            (&mut Flex(ref mut one), Flex(other)) => {
+                one.0 += other.0;
+            },
             _ => unsafe {
                 match *other {
                     Length(..) | Percentage(..) | Number(..) | Angle(..) | Time(..)
-                    | Resolution(..) => {},
+                    | Resolution(..) | Flex(..) => {},
                 }
                 debug_unreachable!("Forgot to handle unit in try_sum_in_place()")
             },
@@ -296,10 +308,13 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             (Resolution(one), Resolution(other)) => {
                 Self::Resolution(super::Resolution::from_dppx(op(one.dppx(), other.dppx())))
             },
+            (Flex(one), Flex(other)) => {
+                Self::Flex(super::super::generics::grid::Flex(op(one.0, other.0)))
+            },
             _ => unsafe {
                 match *self {
                     Length(..) | Percentage(..) | Number(..) | Angle(..) | Time(..)
-                    | Resolution(..) => {},
+                    | Resolution(..) | Flex(..) => {},
                 }
                 debug_unreachable!("Forgot to handle unit in try_op()")
             },
@@ -326,6 +341,9 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             Self::Resolution(value) => {
                 *value = Resolution::from_dppx(op(value.dppx()));
             },
+            Self::Flex(value) => {
+                value.0 = op(value.0);
+            },
         };
         Ok(())
     }
@@ -342,6 +360,7 @@ impl calc::CalcNodeLeaf for ComputedLeaf {
             Self::Angle(..) => calc::SortKey::Deg,
             Self::Time(..) => calc::SortKey::S,
             Self::Resolution(..) => calc::SortKey::Dppx,
+            Self::Flex(..) => calc::SortKey::Fr,
         }
     }
 }

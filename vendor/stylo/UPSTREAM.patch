@@ -5043,7 +5043,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "text-emphasis-position",
 diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 --- a/properties/declaration_block.rs	2026-11-11 19:55:57
-+++ b/properties/declaration_block.rs	2026-12-08 16:46:50
++++ b/properties/declaration_block.rs	2026-12-08 18:28:10
 @@ -240,8 +240,27 @@
      /// Set when a declaration is shared across elements and needs to be copied, even when not in
      /// the rule tree, e.g. via the style attribute or the XUL prototype caches.
@@ -5112,19 +5112,19 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          }
      }
  
-@@ -526,6 +557,12 @@
+@@ -524,6 +555,12 @@
+         }
+         self.declaration_importance_iter()
              .find(|(declaration, _)| declaration.id() == property)
-     }
- 
++    }
++
 +    #[cfg(feature = "servo")]
 +    #[inline]
 +    fn has_system_font(&self) -> bool {
 +        self.declarations().iter().any(|d| d.get_system().is_some())
-+    }
-+
+     }
+ 
      /// Tries to serialize a given shorthand from the declarations in this
-     /// block.
-     pub fn shorthand_to_css(
 @@ -565,7 +602,25 @@
          // We don't print !important when serializing individual properties,
          // so we treat this as a normal-importance property
@@ -5370,7 +5370,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          }
      }
  
-@@ -1099,6 +1244,103 @@
+@@ -1099,6 +1244,110 @@
      ///
      /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
      pub fn to_css(&self, dest: &mut CssStringWriter) -> fmt::Result {
@@ -5433,6 +5433,13 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +                }
 +            }
 +            let PropertyDeclarationId::Longhand(id) = declaration.id() else { continue };
++            if matches!(
++                declaration,
++                PropertyDeclaration::FontWidth(w)
++                    if matches!(*w, crate::values::specified::FontWidth::Width(_))
++            ) {
++                signed.insert(id);
++            }
 +            scratch.clear();
 +            let (result, saw_signed_zero) = crate::values::serialize_for_reparse(|| declaration.to_css(&mut scratch));
 +            result?;
@@ -5474,7 +5481,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          let mut is_first_serialization = true; // trailing serializations should have a prepended space
  
          // Step 1 -> dest = result list
-@@ -1112,6 +1354,35 @@
+@@ -1112,6 +1361,35 @@
          // attempted to serialize appear here.
          let mut already_serialized = NonCustomPropertyIdSet::new();
  
@@ -5510,7 +5517,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          // Step 3
          'declaration_loop: for (declaration, importance) in self.declaration_importance_iter() {
              // Step 3.1
-@@ -1134,6 +1405,12 @@
+@@ -1134,6 +1412,12 @@
                  },
              };
  
@@ -5523,7 +5530,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              // Step 3.2
              if already_serialized.contains(longhand_id.into()) {
                  continue;
-@@ -1141,15 +1418,33 @@
+@@ -1141,15 +1425,33 @@
  
              // Steps 3.3 & 3.4
              for shorthand in longhand_id.shorthands() {
@@ -5557,7 +5564,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
                  {
                      // TODO(Bug 1540681): Remove when shipping line-clamp.
                      continue;
-@@ -1784,7 +2079,25 @@
+@@ -1784,7 +2086,25 @@
          state: &mut state,
      };
      let mut iter = RuleBodyParser::new(input, &mut parser);
@@ -24532,6 +24539,20 @@ diff -ruN a/traversal.rs b/traversal.rs
          CascadeOnly => {
              // Skipping full matching, load cascade inputs from previous values.
              let cascade_inputs = ElementCascadeInputs::new_from_element_data(data);
+diff -ruN a/typed_om/numeric_type.rs b/typed_om/numeric_type.rs
+--- a/typed_om/numeric_type.rs	2026-11-11 19:55:57
++++ b/typed_om/numeric_type.rs	2026-12-08 18:34:15
+@@ -629,8 +629,9 @@
+                 NumericBaseType::Angle => CalcType::Angle,
+                 NumericBaseType::Time => CalcType::Time,
+                 NumericBaseType::Resolution => CalcType::Resolution,
++                NumericBaseType::Flex => CalcType::Flex,
+                 NumericBaseType::Percent => CalcType::Percentage,
+-                NumericBaseType::Frequency | NumericBaseType::Flex => return Err(()),
++                NumericBaseType::Frequency => return Err(()),
+             });
+         }
+ 
 diff -ruN a/url/mod.rs b/url/mod.rs
 --- a/url/mod.rs	2026-11-11 19:55:57
 +++ b/url/mod.rs	2026-12-04 21:00:36
@@ -25130,6 +25151,18 @@ diff -ruN a/values/animated/effects.rs b/values/animated/effects.rs
 -/// An animated value for a single `filter`.
 -#[cfg(not(feature = "gecko"))]
 -pub type AnimatedFilter = GenericFilter<Angle, Number, Length, AnimatedSimpleShadow, Impossible>;
+diff -ruN a/values/animated/grid.rs b/values/animated/grid.rs
+--- a/values/animated/grid.rs	2026-11-11 19:55:57
++++ b/values/animated/grid.rs	2026-12-08 18:38:26
+@@ -69,7 +69,7 @@
+     }
+ }
+ 
+-impl Animate for generics::TrackRepeat<LengthPercentage, Integer> {
++impl Animate for generics::TrackRepeat<LengthPercentage, Integer, generics::Flex> {
+     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+         // If the keyword, auto-fit/fill, is the same it can result in different
+         // number of tracks. For both auto-fit/fill, the number of columns isn't
 diff -ruN a/values/animated/mod.rs b/values/animated/mod.rs
 --- a/values/animated/mod.rs	2026-11-11 19:55:57
 +++ b/values/animated/mod.rs	2026-12-07 02:23:52
@@ -25593,8 +25626,65 @@ diff -ruN a/values/computed/box.rs b/values/computed/box.rs
  
 diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
 --- a/values/computed/calc.rs	2026-11-11 19:55:57
-+++ b/values/computed/calc.rs	2026-12-07 00:56:08
-@@ -107,9 +107,9 @@
++++ b/values/computed/calc.rs	2026-12-08 18:38:26
+@@ -5,6 +5,7 @@
+ //! Computed-value calc() leaf types.
+ 
+ use super::{Angle, Length, Number, Resolution, Time};
++use crate::values::generics::grid::Flex;
+ use crate::Zero;
+ use crate::derives::*;
+ use crate::typed_om::{NumericBaseType, NumericType};
+@@ -37,6 +38,7 @@
+     Angle(Angle),
+     Time(Time),
+     Resolution(Resolution),
++    Flex(Flex),
+ }
+ 
+ impl ComputedLeaf {
+@@ -47,7 +49,8 @@
+             | Self::Number(..)
+             | Self::Angle(..)
+             | Self::Time(..)
+-            | Self::Resolution(..) => false,
++            | Self::Resolution(..)
++            | Self::Flex(..) => false,
+         }
+     }
+ }
+@@ -61,6 +64,7 @@
+             Self::Angle(_) => NumericType::angle(),
+             Self::Time(_) => NumericType::time(),
+             Self::Resolution(_) => NumericType::resolution(),
++            Self::Flex(_) => NumericType::flex(),
+         }
+     }
+ 
+@@ -72,6 +76,7 @@
+             Self::Angle(ref a) => a.degrees(),
+             Self::Time(ref t) => t.seconds(),
+             Self::Resolution(ref r) => r.dppx(),
++            Self::Flex(ref f) => f.0,
+         })
+     }
+ 
+@@ -89,6 +94,7 @@
+             Self::Angle(ref a) => a.degrees(),
+             Self::Time(ref t) => t.seconds(),
+             Self::Resolution(ref r) => r.dppx(),
++            Self::Flex(ref f) => f.0,
+         })
+     }
+ 
+@@ -102,14 +108,15 @@
+             | Self::Percentage(_)
+             | Self::Angle(_)
+             | Self::Time(_)
+-            | Self::Resolution(_) => None,
++            | Self::Resolution(_)
++            | Self::Flex(_) => None,
+             Self::Number(value) => Some(value),
          }
      }
  
@@ -25606,12 +25696,15 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
              _ => None,
          }
      }
-@@ -136,6 +136,21 @@
+@@ -134,10 +141,26 @@
+             CalcType::Angle => Self::Angle(Angle::from_degrees(value)),
+             CalcType::Time => Self::Time(Time::from_seconds(value)),
              CalcType::Resolution => Self::Resolution(Resolution::from_dppx(value)),
++            CalcType::Flex => Self::Flex(Flex(value)),
              CalcType::Percentage => Self::Percentage(CalcPercentageLeaf::new(value, percent_hint)),
          })
-+    }
-+
+     }
+ 
 +    fn clamp_out_of_range_mix_weights() -> bool {
 +        true
 +    }
@@ -25625,10 +25718,25 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
 +
 +    fn new_percentage(value: f32, hint: Optional<NumericBaseType>) -> Option<Self> {
 +        Some(Self::Percentage(CalcPercentageLeaf::new(value, hint)))
-     }
- 
++    }
++
      fn compare(&self, other: &Self) -> Option<std::cmp::Ordering> {
-@@ -202,7 +217,8 @@
+         use self::ComputedLeaf::*;
+         if std::mem::discriminant(self) != std::mem::discriminant(other) {
+@@ -170,10 +193,11 @@
+             (Angle(one), Angle(other)) => one.partial_cmp(other),
+             (Time(one), Time(other)) => one.partial_cmp(other),
+             (Resolution(one), Resolution(other)) => one.partial_cmp(other),
++            (Flex(one), Flex(other)) => one.0.partial_cmp(&other.0),
+             _ => unsafe {
+                 match *self {
+                     Length(..) | Percentage(..) | Number(..) | Angle(..) | Time(..)
+-                    | Resolution(..) => {},
++                    | Resolution(..) | Flex(..) => {},
+                 }
+                 debug_unreachable!("Forgot to handle unit in compare()")
+             },
+@@ -202,7 +226,8 @@
                  *one += *other;
              },
              (&mut Percentage(ref mut one), Percentage(other)) => {
@@ -25638,7 +25746,22 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
              },
              (&mut Number(ref mut one), Number(other)) => {
                  *one += *other;
-@@ -264,10 +280,10 @@
+@@ -216,10 +241,13 @@
+             (&mut Resolution(ref mut one), Resolution(other)) => {
+                 *one += *other;
+             },
++            (&mut Flex(ref mut one), Flex(other)) => {
++                one.0 += other.0;
++            },
+             _ => unsafe {
+                 match *other {
+                     Length(..) | Percentage(..) | Number(..) | Angle(..) | Time(..)
+-                    | Resolution(..) => {},
++                    | Resolution(..) | Flex(..) => {},
+                 }
+                 debug_unreachable!("Forgot to handle unit in try_sum_in_place()")
+             },
+@@ -264,10 +292,10 @@
          }
          Ok(match (self, other) {
              (Length(one), Length(other)) => Length(super::Length::new(op(one.px(), other.px()))),
@@ -25653,7 +25776,22 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
              (&Number(one), &Number(other)) => Self::Number(op(one, other)),
              (Angle(one), Angle(other)) => Self::Angle(super::Angle::from_degrees(op(
                  one.degrees(),
-@@ -296,7 +312,7 @@
+@@ -280,10 +308,13 @@
+             (Resolution(one), Resolution(other)) => {
+                 Self::Resolution(super::Resolution::from_dppx(op(one.dppx(), other.dppx())))
+             },
++            (Flex(one), Flex(other)) => {
++                Self::Flex(super::super::generics::grid::Flex(op(one.0, other.0)))
++            },
+             _ => unsafe {
+                 match *self {
+                     Length(..) | Percentage(..) | Number(..) | Angle(..) | Time(..)
+-                    | Resolution(..) => {},
++                    | Resolution(..) | Flex(..) => {},
+                 }
+                 debug_unreachable!("Forgot to handle unit in try_op()")
+             },
+@@ -296,7 +327,7 @@
                  *value = Length::new(op(value.px()));
              },
              Self::Percentage(p) => {
@@ -25662,6 +25800,24 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
              },
              Self::Number(value) => {
                  *value = op(*value);
+@@ -310,6 +341,9 @@
+             Self::Resolution(value) => {
+                 *value = Resolution::from_dppx(op(value.dppx()));
+             },
++            Self::Flex(value) => {
++                value.0 = op(value.0);
++            },
+         };
+         Ok(())
+     }
+@@ -326,6 +360,7 @@
+             Self::Angle(..) => calc::SortKey::Deg,
+             Self::Time(..) => calc::SortKey::S,
+             Self::Resolution(..) => calc::SortKey::Dppx,
++            Self::Flex(..) => calc::SortKey::Fr,
+         }
+     }
+ }
 diff -ruN a/values/computed/color.rs b/values/computed/color.rs
 --- a/values/computed/color.rs	2026-11-11 19:55:57
 +++ b/values/computed/color.rs	2026-12-06 23:21:08
@@ -26630,7 +26786,7 @@ diff -ruN a/values/computed/length.rs b/values/computed/length.rs
          }
 diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percentage.rs
 --- a/values/computed/length_percentage.rs	2026-11-11 19:55:57
-+++ b/values/computed/length_percentage.rs	2026-12-08 09:47:31
++++ b/values/computed/length_percentage.rs	2026-12-08 18:37:11
 @@ -149,6 +149,10 @@
          Self::new_percent(Percentage::hundred())
      }
@@ -26642,12 +26798,10 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
      fn to_calc_node(&self) -> CalcNode {
          match self.unpack() {
              Unpacked::Length(l) => CalcNode::Leaf(ComputedLeaf::Length(l)),
-@@ -157,6 +161,21 @@
-             )),
-             Unpacked::Calc(p) => p.node.clone(),
+@@ -159,6 +163,21 @@
          }
-+    }
-+
+     }
+ 
 +    pub(crate) fn substitute_size(&self, basis: &Self) -> Self {
 +        let mut result = self.to_calc_node();
 +        result.visit_depth_first(|node| {
@@ -26661,9 +26815,11 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +            }
 +        });
 +        Self::new_calc(result, AllowedNumericType::All)
-     }
- 
++    }
++
      fn map_lengths(&self, mut map_fn: impl FnMut(Length) -> Length) -> Self {
+         match self.unpack() {
+             Unpacked::Length(l) => Self::new_length(map_fn(l)),
 @@ -234,6 +253,9 @@
      pub fn new_calc(mut node: CalcNode, clamping_mode: AllowedNumericType) -> Self {
          node.simplify_and_sort();
@@ -26674,12 +26830,22 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
          match node {
              CalcNode::Leaf(l) => match l {
                  ComputedLeaf::Length(l) => {
-@@ -268,9 +290,30 @@
-     /// checking.
-     fn new_calc_unchecked(calc: Box<CalcLengthPercentage>) -> Self {
+@@ -249,7 +271,10 @@
+                     );
+                     Self::new_length(Length::new(number))
+                 },
+-                ComputedLeaf::Angle(..) | ComputedLeaf::Time(..) | ComputedLeaf::Resolution(..) => {
++                ComputedLeaf::Angle(..)
++                | ComputedLeaf::Time(..)
++                | ComputedLeaf::Resolution(..)
++                | ComputedLeaf::Flex(..) => {
+                     debug_assert!(
+                         false,
+                         "The final result of a <length-percentage> should never be an angle, time, or resolution"
+@@ -270,7 +295,28 @@
          Self(NumericUnion::boxed(calc))
-+    }
-+
+     }
+ 
 +    /// Constructs an unsimplified `calc(<px>)` length (for permission element
 +    /// bounded sizes, matching Blink's `calc(...)` serialization).
 +    #[cfg(feature = "servo")]
@@ -26688,8 +26854,8 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +            clamping_mode: AllowedNumericType::NonNegative,
 +            node: CalcNode::Leaf(ComputedLeaf::Length(Length::new(px))),
 +        }))
-     }
- 
++    }
++
 +    /// Returns the pixel length if this is an unsimplified single-length `calc(<px>)`.
      #[inline]
 +    pub fn calc_length(&self) -> Option<Length> {
@@ -26705,7 +26871,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
      fn unpack_mut<'a>(&'a mut self) -> UnpackedMut<'a> {
          match self.0.unpack_mut() {
              tagged::UnpackedMut::Boxed(calc) => UnpackedMut::Calc(calc),
-@@ -317,13 +360,36 @@
+@@ -317,10 +363,33 @@
      /// Resolves the percentage.
      #[inline]
      pub fn resolve(&self, basis: Length) -> Length {
@@ -26720,9 +26886,9 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 -            Unpacked::Calc(c) => c.resolve(basis),
 +            Unpacked::Percentage(p) => (basis * p.0).finite(),
 +            Unpacked::Calc(c) => c.resolve_size(size, basis),
-         }
-     }
- 
++        }
++    }
++
 +    /// Resolves an intrinsic calculation without assuming an indefinite percentage basis is zero.
 +    pub fn resolve_size_with_optional_basis(&self, size: Length, basis: Option<Length>) -> Option<Length> {
 +        if let Some(basis) = basis { return Some(self.resolve_size(size, basis)); }
@@ -26738,13 +26904,10 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +                let ComputedLeaf::Length(length) = value else { return None };
 +                Some(Length::new(calc.clamping_mode.clamp(length.px())).normalized())
 +            }
-+        }
-+    }
-+
-     /// Resolves the percentage. Just an alias of resolve().
-     #[inline]
-     pub fn percentage_relative_to(&self, basis: Length) -> Length {
-@@ -640,22 +706,49 @@
+         }
+     }
+ 
+@@ -640,22 +709,49 @@
  }
  
  impl CalcLengthPercentage {
@@ -26796,7 +26959,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
          } else {
              unreachable!(
                  "resolve_map should turn percentages to lengths, and parsing should ensure that we don't end up with a number"
-@@ -820,7 +913,7 @@
+@@ -820,7 +916,7 @@
  
          let node = self.0.node.map_leaves(|leaf| match *leaf {
              Leaf::Percentage(p) => {
@@ -26805,10 +26968,29 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
              },
              Leaf::Length(l) => ComputedLeaf::Length({
                  let result =
-@@ -987,14 +1080,41 @@
+@@ -839,6 +935,7 @@
+             Leaf::Resolution(r) => {
+                 ComputedLeaf::Resolution(specified::Resolution::new(r).to_computed_value(context))
+             },
++            Leaf::Flex(f) => ComputedLeaf::Flex(f),
+             Leaf::ColorComponent(..) => unreachable!("Shouldn't have parsed"),
+             Leaf::TreeCountingFunction(t) => {
+                 ComputedLeaf::Number(t.to_computed_value(context) as f32)
+@@ -957,6 +1054,7 @@
+                 ComputedLeaf::Resolution(r) => {
+                     Leaf::Resolution(NoCalcResolution::from_dppx(r.dppx()))
+                 },
++                ComputedLeaf::Flex(f) => Leaf::Flex(*f),
+             }),
+         })
+     }
+@@ -987,14 +1085,41 @@
                      }
                  }
  
+-                let (l, r) = procedure.weights();
+-                let one = product_with(self.to_calc_node(), l as f32);
+-                let other = product_with(other.to_calc_node(), r as f32);
 +                // pyro: a zero length term of the mix drops out (`12.5%`, not `calc(12.5% + 0px)`;
 +                // Chrome, WPT css/motion offset-path-interpolation-006).
 +                fn without_zero_length(mut node: CalcNode) -> LengthPercentage {
@@ -26823,10 +27005,12 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +                    }
 +                    LengthPercentage::new_calc(node, AllowedNumericType::All)
 +                }
-+
-                 let (l, r) = procedure.weights();
--                let one = product_with(self.to_calc_node(), l as f32);
--                let other = product_with(other.to_calc_node(), r as f32);
+ 
+-                Self::new_calc(
+-                    CalcNode::Sum(vec![one, other].into()),
+-                    AllowedNumericType::All,
+-                )
++                let (l, r) = procedure.weights();
 +                let one = self.to_calc_node();
 +                let other = other.to_calc_node();
 +                if let (CalcNode::Sum(left), CalcNode::Sum(right)) = (&one, &other) {
@@ -26844,16 +27028,12 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +                }
 +                let one = product_with(one, l as f32);
 +                let other = product_with(other, r as f32);
- 
--                Self::new_calc(
--                    CalcNode::Sum(vec![one, other].into()),
--                    AllowedNumericType::All,
--                )
++
 +                without_zero_length(CalcNode::Sum(vec![one, other].into()))
              },
          })
      }
-@@ -1003,6 +1123,12 @@
+@@ -1003,6 +1128,12 @@
  /// A wrapper of LengthPercentage, whose value must be >= 0.
  pub type NonNegativeLengthPercentage = NonNegative<LengthPercentage>;
  
@@ -26866,7 +27046,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
  impl NonNegativeLengthPercentage {
      /// Returns the used value.
      #[inline]
-@@ -1050,3 +1176,98 @@
+@@ -1050,3 +1181,98 @@
          });
      }
  }
@@ -26967,8 +27147,20 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +}
 diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 --- a/values/computed/mod.rs	2026-11-11 19:55:57
-+++ b/values/computed/mod.rs	2026-12-08 17:06:20
-@@ -51,7 +51,8 @@
++++ b/values/computed/mod.rs	2026-12-08 18:38:26
+@@ -8,8 +8,9 @@
+ use super::animated::ToAnimatedValue;
+ use super::generics::grid::GridTemplateComponent as GenericGridTemplateComponent;
+ use super::generics::grid::ImplicitGridTracks as GenericImplicitGridTracks;
+-use super::generics::grid::{GenericGridLine, GenericTrackBreadth};
+-use super::generics::grid::{GenericTrackSize, TrackList as GenericTrackList};
++use super::generics::grid::{
++    Flex, GenericGridLine, GenericTrackBreadth, GenericTrackList, GenericTrackSize,
++};
+ use super::generics::transform::IsParallelTo;
+ use super::generics::{self, GreaterThanOrEqualToOne, NonNegative, ZeroToOne};
+ use super::specified;
+@@ -51,7 +52,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
      AnimationIterationCount, AnimationName, AnimationPlayState, AnimationRangeEnd,
@@ -26978,7 +27170,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
      TransitionProperty, ViewTimelineInset, ViewTransitionClass, ViewTransitionName,
  };
  pub use self::background::{
-@@ -59,28 +60,30 @@
+@@ -59,28 +61,30 @@
  };
  pub use self::basic_shape::FillRule;
  pub use self::border::{
@@ -27015,7 +27207,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
  pub use self::flex::FlexBasis;
  pub use self::font::{
      FontFamily, FontKerning, FontLanguageOverride, FontOpticalSizing, FontPalette, FontSmoothing,
-@@ -94,7 +97,7 @@
+@@ -94,7 +98,7 @@
  pub use self::font::{FontVariantAlternates, FontWeight};
  pub use self::font::{FontVariantEastAsian, FontVariationSettings};
  pub use self::font::{MathDepth, MozScriptMinSize, MozScriptSizeMultiplier, XLang, XTextScale};
@@ -27024,7 +27216,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
  pub use self::length::{CSSPixelLength, NonNegativeLength};
  pub use self::length::{Length, LengthOrNumber, LengthPercentage, NonNegativeLengthOrNumber};
  pub use self::length::{LengthOrAuto, LengthPercentageOrAuto, Margin, MaxSize, Size};
-@@ -105,31 +108,34 @@
+@@ -105,31 +109,34 @@
  pub use self::page::{PageName, PageOrientation, PageSize, PageSizeOrientation, PaperSize};
  pub use self::param::LinkParameters;
  pub use self::percentage::{NonNegativePercentage, Percentage};
@@ -27067,7 +27259,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
  pub use self::text::{TextBoxEdge, TextBoxTrim};
  pub use self::text::{
      TextDecorationInset, TextDecorationLength, TextDecorationSkipInk, TextJustify,
-@@ -141,7 +147,7 @@
+@@ -141,7 +148,7 @@
  #[cfg(feature = "gecko")]
  pub use self::ui::CursorImage;
  pub use self::ui::{
@@ -27076,7 +27268,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
      ScrollbarColor, ScrollbarWidth, UserFocus, UserSelect, WindowDragging, WindowShadow,
  };
  pub use super::specified::TextTransform;
-@@ -232,6 +238,9 @@
+@@ -232,6 +239,9 @@
      /// at all (e.g. in a media query evaluation).
      pub for_non_inherited_property: bool,
  
@@ -27086,7 +27278,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
      /// The conditions to cache a rule node on the rule cache.
      ///
      /// FIXME(emilio): Drop the refcell.
-@@ -255,9 +264,21 @@
+@@ -255,9 +265,21 @@
  
      /// Caches for evaluation of tree-counting functions.
      pub tree_counting_caches: RefCell<&'a mut TreeCountingCaches>,
@@ -27108,7 +27300,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
      /// Lazily evaluate the container size query, returning the result.
      pub fn get_container_size_query(&self) -> ContainerSizeQueryResult {
          let mut resolved = self.container_size_query.borrow_mut();
-@@ -282,12 +303,14 @@
+@@ -282,12 +304,14 @@
              for_smil_animation: false,
              container_info: None,
              for_non_inherited_property: false,
@@ -27123,7 +27315,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          };
          f(&context)
      }
-@@ -324,12 +347,14 @@
+@@ -324,12 +348,14 @@
              for_smil_animation: false,
              container_info,
              for_non_inherited_property: false,
@@ -27138,7 +27330,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          };
  
          f(&context)
-@@ -360,12 +385,14 @@
+@@ -360,12 +386,14 @@
              container_info: None,
              for_smil_animation: false,
              for_non_inherited_property: false,
@@ -27153,7 +27345,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
      }
  
-@@ -388,12 +415,14 @@
+@@ -388,12 +416,14 @@
              container_info: None,
              for_smil_animation,
              for_non_inherited_property: false,
@@ -27168,7 +27360,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
      }
  
-@@ -415,12 +444,14 @@
+@@ -415,12 +445,14 @@
              container_info: None,
              for_smil_animation: false,
              for_non_inherited_property: false,
@@ -27183,10 +27375,12 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
      }
  
-@@ -439,6 +470,17 @@
+@@ -437,6 +469,17 @@
+     /// Whether the style is for the root element.
+     pub fn is_root_element(&self) -> bool {
          self.builder.is_root_element
-     }
- 
++    }
++
 +    /// Collect viewport dependencies for one computation while retaining the element-wide flags.
 +    pub(crate) fn track_viewport_use<T>(&self, compute: impl FnOnce() -> T) -> (T, bool) {
 +        let flag = ComputedValueFlags::USES_VIEWPORT_UNITS;
@@ -27196,12 +27390,10 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +        let used = self.builder.flags().contains(flag);
 +        self.builder.add_flags(previous);
 +        (value, used)
-+    }
-+
+     }
+ 
      /// Queries font metrics.
-     pub fn query_font_metrics(
-         &self,
-@@ -485,6 +527,9 @@
+@@ -485,6 +528,9 @@
      ) -> default::Size2D<Au> {
          self.builder
              .add_flags(ComputedValueFlags::USES_VIEWPORT_UNITS);
@@ -27211,7 +27403,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          self.builder
              .device
              .au_viewport_size_for_viewport_unit_resolution(variant)
-@@ -526,8 +571,45 @@
+@@ -526,6 +572,43 @@
              .add_flags(ComputedValueFlags::USES_SIBLING_INDEX);
          self.rule_cache_conditions.borrow_mut().set_uncacheable();
          self.resolve_tree_counting_result().sibling_index
@@ -27238,8 +27430,8 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +            self.rule_cache_conditions.borrow_mut().set_uncacheable();
 +        }
 +        matched
-     }
- 
++    }
++
 +    pub(crate) fn matches_function_media(
 +        &self,
 +        stylist: &Stylist,
@@ -27252,12 +27444,10 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +            self.quirks_mode,
 +            &mut crate::stylesheets::CustomMediaEvaluator::none(),
 +        )
-+    }
-+
+     }
+ 
      /// Returns the random base value for the given random cache key. This constructs a
-     /// PRNG seed by hashing the components of the key's specified random cache name,
-     /// and then generating a random value from the seed. This ensures that the same
-@@ -546,6 +628,7 @@
+@@ -546,6 +629,7 @@
                  .add_flags(ComputedValueFlags::USES_ELEMENT_SCOPED_RANDOM);
              self.rule_cache_conditions.borrow_mut().set_uncacheable();
              self.element_context.random_seed().hash(&mut hasher);
@@ -27265,10 +27455,12 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
  
          // Returns a float in the range [0, 1).
-@@ -902,6 +985,18 @@
-             specified::AngleOrPercentage::Angle(angle) => {
-                 AngleOrPercentage::Angle(angle.to_computed_value(context))
+@@ -900,6 +984,18 @@
+                 AngleOrPercentage::Percentage(percentage.to_computed_value(context))
              },
+             specified::AngleOrPercentage::Angle(angle) => {
++                AngleOrPercentage::Angle(angle.to_computed_value(context))
++            },
 +            specified::AngleOrPercentage::Calc(calc) => {
 +                use specified::calc::Leaf;
 +                let node = calc.node.map_leaves(|leaf| match leaf {
@@ -27279,11 +27471,37 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +                    node,
 +                    clamping_mode: calc.clamping_mode,
 +                }));
-+                AngleOrPercentage::Angle(angle.to_computed_value(context))
-+            },
+                 AngleOrPercentage::Angle(angle.to_computed_value(context))
+             },
          }
-     }
-     #[inline]
+@@ -1135,23 +1231,23 @@
+ pub type ClipRectOrAuto = generics::GenericClipRectOrAuto<ClipRect>;
+ 
+ /// The computed value of a grid `<track-breadth>`
+-pub type TrackBreadth = GenericTrackBreadth<LengthPercentage>;
++pub type TrackBreadth = GenericTrackBreadth<LengthPercentage, Flex>;
+ 
+ /// The computed value of a grid `<track-size>`
+-pub type TrackSize = GenericTrackSize<LengthPercentage>;
++pub type TrackSize = GenericTrackSize<LengthPercentage, Flex>;
+ 
+ /// The computed value of a grid `<track-size>+`
+ pub type ImplicitGridTracks = GenericImplicitGridTracks<TrackSize>;
+ 
+ /// The computed value of a grid `<track-list>`
+ /// (could also be `<auto-track-list>` or `<explicit-track-list>`)
+-pub type TrackList = GenericTrackList<LengthPercentage, Integer>;
++pub type TrackList = GenericTrackList<LengthPercentage, Integer, Flex>;
+ 
+ /// The computed value of a `<grid-line>`.
+ pub type GridLine = GenericGridLine<Integer>;
+ 
+ /// `<grid-template-rows> | <grid-template-columns>`
+-pub type GridTemplateComponent = GenericGridTemplateComponent<LengthPercentage, Integer>;
++pub type GridTemplateComponent = GenericGridTemplateComponent<LengthPercentage, Integer, Flex>;
+ 
+ impl ClipRect {
+     /// Given a border box, resolves the clip rect against the border box
 diff -ruN a/values/computed/position.rs b/values/computed/position.rs
 --- a/values/computed/position.rs	2026-11-11 19:55:57
 +++ b/values/computed/position.rs	2026-12-03 16:05:58
@@ -28165,11 +28383,12 @@ diff -ruN a/values/generics/box.rs b/values/generics/box.rs
      Animate,
 diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 --- a/values/generics/calc.rs	2026-11-11 19:55:57
-+++ b/values/generics/calc.rs	2026-12-07 08:39:55
-@@ -27,6 +27,30 @@
++++ b/values/generics/calc.rs	2026-12-08 18:34:15
+@@ -26,6 +26,30 @@
+ use style_traits::{CssWriter, ToCss};
  
  use thin_vec::ThinVec;
- 
++
 +// CSS Values 4 specifies the exceptional results before ordinary exponentiation.
 +fn css_pow(base: f32, exponent: f32) -> f32 {
 +    if base.is_nan() || exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
@@ -28193,14 +28412,23 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 +    }
 +    value.log(base)
 +}
-+
+ 
  /// Whether we're a `min` or `max` function.
  #[derive(
-     Clone,
-@@ -312,6 +336,29 @@
+@@ -193,6 +217,7 @@
+     Dvw,
+     Em,
+     Ex,
++    Fr,
+     Ic,
+     Lh,
+     Lvb,
+@@ -310,6 +335,29 @@
+     pub max: GenericCalcNode<L>,
+     /// The optional step value.
      pub step: Optional<GenericCalcNode<L>>,
- }
- 
++}
++
 +/// An item in a `calc-mix()` calculation: `<calc-sum> <percentage [0,1]>?`.
 +#[derive(
 +    Clone,
@@ -28222,12 +28450,10 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 +    /// with a `calc(...)` wrapper when preserved.
 +    #[animation(constant)]
 +    pub weight_is_calc: bool,
-+}
-+
+ }
+ 
  /// A generic node in a calc expression.
- ///
- /// FIXME: This would be much more elegant if we used `Self` in the types below,
-@@ -423,6 +470,8 @@
+@@ -423,6 +471,8 @@
      Anchor(Box<GenericCalcAnchorFunction<L>>),
      /// An `anchor-size()` function.
      AnchorSize(Box<GenericCalcAnchorSizeFunction<L>>),
@@ -28236,7 +28462,16 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
  }
  
  pub use self::GenericCalcNode as CalcNode;
-@@ -475,6 +524,11 @@
+@@ -454,6 +504,8 @@
+     Time,
+     /// <resolution>
+     Resolution,
++    /// <flex>
++    Flex,
+     /// <number>
+     Number,
+ }
+@@ -475,6 +527,11 @@
  )]
  #[repr(C)]
  pub struct CalcPercentageLeaf {
@@ -28248,7 +28483,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
      /// The percentage value.
      pub value: NoCalcPercentage,
      /// The base type the percentage resolves against, or None if there is
-@@ -488,11 +542,16 @@
+@@ -488,11 +545,16 @@
      /// Builds a percentage leaf with the given percent hint.
      pub fn new(value: f32, hint: Optional<NumericBaseType>) -> Self {
          Self {
@@ -28265,7 +28500,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
      /// Returns the percentage value as a float.
      pub fn get(&self) -> f32 {
          self.value.get()
-@@ -551,7 +610,7 @@
+@@ -551,7 +613,7 @@
      fn unitless_value(&self) -> Option<f32>;
  
      /// Returns the value and percent hint if this leaf is a percentage.
@@ -28274,10 +28509,11 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
  
      /// Returns the canonical value of this leaf in the type's canonical unit,
      /// if there is enough information to determine its numeric value.
-@@ -652,6 +711,22 @@
+@@ -651,6 +713,22 @@
+     /// if this node is the root of the calculation tree.
      fn should_serialize_with_root_calc_wrapper(&self) -> bool {
          true
-     }
++    }
 +
 +    /// Whether out-of-range resolved weights inside `calc-mix()` should be clamped to `[0, 1]`
 +    /// during simplification (false at specified-value time, true at computed-value time).
@@ -28293,26 +28529,25 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 +    /// Constructs a percentage leaf with the given value and percent hint, if supported.
 +    fn new_percentage(_value: f32, _hint: Optional<NumericBaseType>) -> Option<Self> {
 +        None
-+    }
+     }
  }
  
- /// The level of any argument being serialized in `to_css_impl`.
-@@ -850,6 +925,14 @@
-                 }
-                 ty
-             },
+@@ -847,6 +925,14 @@
+                 if let Some(step) = random.step.as_ref() {
+                     let step_ty = step.numeric_type()?;
+                     ty = NumericType::add_two_types(&ty, &step_ty)?;
++                }
++                ty
++            },
 +            CalcNode::CalcMix(items) => {
 +                let mut ty = items.first().ok_or(())?.value.numeric_type()?;
 +                for item in items.iter().skip(1) {
 +                    let item_ty = item.value.numeric_type()?;
 +                    ty = NumericType::add_two_types(&ty, &item_ty)?;
-+                }
-+                ty
-+            },
-         })
-     }
- 
-@@ -965,6 +1048,7 @@
+                 }
+                 ty
+             },
+@@ -965,6 +1051,7 @@
              | CalcNode::Hypot(..)
              | CalcNode::Progress { .. }
              | CalcNode::Random(..)
@@ -28320,7 +28555,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              | CalcNode::Anchor(..)
              | CalcNode::AnchorSize(..) => {
                  wrap_self_in_negate(self);
-@@ -1108,7 +1192,8 @@
+@@ -1108,7 +1195,8 @@
                  | CalcNode::Log(..)
                  | CalcNode::Exp(_)
                  | CalcNode::Progress { .. }
@@ -28330,7 +28565,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              }
          }
  
-@@ -1271,6 +1356,20 @@
+@@ -1271,6 +1359,20 @@
                      })
                      .into(),
              })),
@@ -28351,7 +28586,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
      }
  
-@@ -1404,7 +1503,7 @@
+@@ -1404,7 +1506,7 @@
                  // TODO(emilio): Seems like at least a few of these
                  // special-cases could be removed if we do the math in a
                  // particular order.
@@ -28360,7 +28595,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      value = f32::NAN;
                  } else if value.is_infinite() {
                      if step.is_infinite() {
-@@ -1534,7 +1633,7 @@
+@@ -1534,7 +1636,7 @@
                  if !a_ty.is_number() || !b_ty.is_number() {
                      return Err(());
                  }
@@ -28369,7 +28604,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              },
              Self::Sqrt(c) => {
                  let (value, ty) = c.resolve_internal(leaf_to_output_fn)?;
-@@ -1566,7 +1665,7 @@
+@@ -1566,7 +1668,7 @@
                          if !b_ty.is_number() {
                              return Err(());
                          }
@@ -28378,7 +28613,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      },
                      Optional::None => a.ln(),
                  };
-@@ -1626,6 +1725,26 @@
+@@ -1626,6 +1728,26 @@
  
                  let value = calc_random(base, min, max, step);
                  Ok((value, ty))
@@ -28405,7 +28640,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              },
              Self::Anchor(_) | Self::AnchorSize(_) => Err(()),
          }
-@@ -1716,6 +1835,14 @@
+@@ -1716,6 +1838,14 @@
                      step.map_node_internal(mapping_fn)?;
                  }
              },
@@ -28420,22 +28655,22 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          };
          Ok(())
      }
-@@ -1840,6 +1967,14 @@
+@@ -1838,6 +1968,14 @@
+                 random.max.visit_depth_first_internal(f);
+                 if let Some(step) = random.step.as_mut() {
                      step.visit_depth_first_internal(f);
-                 }
-             },
++                }
++            },
 +            Self::CalcMix(ref mut items) => {
 +                for item in items.iter_mut() {
 +                    item.value.visit_depth_first_internal(f);
 +                    if let Optional::Some(ref mut w) = item.weight {
 +                        w.visit_depth_first_internal(f);
 +                    }
-+                }
-+            },
+                 }
+             },
              Self::Leaf(..) | Self::Anchor(..) | Self::AnchorSize(..) => {},
-         }
-         f(self);
-@@ -1878,6 +2013,19 @@
+@@ -1878,6 +2016,19 @@
                  ref mut center,
                  ref mut max,
              } => {
@@ -28455,7 +28690,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                  // NOTE: clamp() is max(min, min(center, max))
                  let min_cmp_center = match min.compare(center) {
                      Some(o) => o,
-@@ -1923,7 +2071,10 @@
+@@ -1923,7 +2074,10 @@
                  ref mut value,
                  ref mut step,
              } => {
@@ -28467,7 +28702,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      value_or_stop!(value.coerce_to_value(f32::NAN));
                      replace_self_with!(&mut **value);
                      return SimplificationResult::Simplified;
-@@ -2333,7 +2484,7 @@
+@@ -2333,7 +2487,7 @@
                  if let (CalcNode::Leaf(la), CalcNode::Leaf(lb)) = (&**a, &**b)
                      && let (Some(a_val), Some(b_val)) = (la.as_number(), lb.as_number())
                  {
@@ -28476,7 +28711,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      replace_self_with!(&mut result);
                      return SimplificationResult::Simplified;
                  }
-@@ -2369,7 +2520,7 @@
+@@ -2369,7 +2523,7 @@
                      let folded = match b {
                          &mut Optional::Some(ref b) => {
                              if let CalcNode::Leaf(ref lb) = **b {
@@ -28485,7 +28720,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                              } else {
                                  None
                              }
-@@ -2540,6 +2691,14 @@
+@@ -2540,6 +2694,14 @@
                  }
                  SimplificationResult::Unchanged
              },
@@ -28500,7 +28735,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
      }
  
-@@ -2554,10 +2713,30 @@
+@@ -2554,10 +2716,30 @@
          res
      }
  
@@ -28532,7 +28767,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          let write_closing_paren = match self {
              Self::MinMax(_, op) => {
                  dest.write_str(match op {
-@@ -2652,6 +2831,10 @@
+@@ -2652,6 +2834,10 @@
                  dest.write_str("random(")?;
                  true
              },
@@ -28543,7 +28778,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              Self::Negate(_) => {
                  // We never generate a [`Negate`] node as the root of a calculation, only inside
                  // [`Sum`] nodes as a child. Because negate nodes are handled by the [`Sum`] node
-@@ -2703,11 +2886,11 @@
+@@ -2703,11 +2889,11 @@
                          dest.write_str(", ")?;
                      }
                      first = false;
@@ -28557,7 +28792,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              },
              Self::Sum(ref children) => {
                  let mut first = true;
-@@ -2721,24 +2904,24 @@
+@@ -2721,24 +2907,24 @@
                                      // We can unwrap here, because we already
                                      // checked if the value inside is negative.
                                      negated.map(std::ops::Neg::neg).unwrap();
@@ -28587,7 +28822,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      }
                  }
              },
-@@ -2749,16 +2932,16 @@
+@@ -2749,16 +2935,16 @@
                          match child {
                              Self::Invert(n) => {
                                  dest.write_str(" / ")?;
@@ -28607,7 +28842,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
                      }
                  }
              },
-@@ -2767,58 +2950,58 @@
+@@ -2767,58 +2953,58 @@
                  ref center,
                  ref max,
              } => {
@@ -28682,7 +28917,7 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
              },
              Self::Progress {
                  clamping_mode,
-@@ -2830,30 +3013,49 @@
+@@ -2830,30 +3016,49 @@
                      clamping_mode.to_css(dest)?;
                      dest.write_char(' ')?;
                  }
@@ -28740,10 +28975,12 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
  
          if write_closing_paren {
-@@ -3110,3 +3312,189 @@
+@@ -3108,5 +3313,191 @@
+ impl<'a, L: CalcNodeLeaf> ToTyped for CalcNodeWithLevel<'a, L> {
+     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
          self.node.to_typed_impl(dest, self.level.clone())
-     }
- }
++    }
++}
 +
 +fn pure_percentage_hint<L: CalcNodeLeaf>(node: &CalcNode<L>) -> Option<Optional<NumericBaseType>> {
 +    match node {
@@ -28788,8 +29025,8 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
 +        },
 +        CalcNode::CalcMix(items) => pure_percentage_hint(&items.first()?.value),
 +        _ => None,
-+    }
-+}
+     }
+ }
 +
 +fn calc_mix_zero_leaf<L: CalcNodeLeaf>(node: &CalcNode<L>) -> Option<L> {
 +    if let Some(hint) = pure_percentage_hint(node)
@@ -29367,13 +29604,82 @@ diff -ruN a/values/generics/easing.rs b/values/generics/easing.rs
      *position == StepPosition::JumpEnd || *position == StepPosition::End
 diff -ruN a/values/generics/grid.rs b/values/generics/grid.rs
 --- a/values/generics/grid.rs	2026-11-11 19:55:57
-+++ b/values/generics/grid.rs	2026-12-03 16:26:12
-@@ -364,6 +364,18 @@
-     /// Returns true if `self` is the initial value.
-     pub fn is_initial(&self) -> bool {
++++ b/values/generics/grid.rs	2026-12-08 18:38:26
+@@ -236,10 +236,13 @@
+     Clone,
+     Copy,
+     Debug,
++    Deserialize,
+     MallocSizeOf,
+     PartialEq,
++    Serialize,
+     SpecifiedValueInfo,
+     ToAnimatedValue,
++    ToAnimatedZero,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+@@ -290,11 +293,11 @@
+     ToTyped,
+ )]
+ #[repr(C, u8)]
+-pub enum GenericTrackBreadth<L> {
++pub enum GenericTrackBreadth<L, F> {
+     /// The generic type is almost always a non-negative `<length-percentage>`
+     Breadth(L),
+     /// A flex fraction specified in `fr` units.
+-    Flex(Flex),
++    Flex(F),
+     /// `auto`
+     Auto,
+     /// `min-content`
+@@ -305,7 +308,7 @@
+ 
+ pub use self::GenericTrackBreadth as TrackBreadth;
+ 
+-impl<L> TrackBreadth<L> {
++impl<L, F> TrackBreadth<L, F> {
+     /// Check whether this is a `<fixed-breadth>` (i.e., it only has `<length-percentage>`)
+     ///
+     /// <https://drafts.csswg.org/css-grid/#typedef-fixed-breadth>
+@@ -331,15 +334,15 @@
+     ToShmem,
+ )]
+ #[repr(C, u8)]
+-pub enum GenericTrackSize<L> {
++pub enum GenericTrackSize<L, F> {
+     /// A flexible `<track-breadth>`
+-    Breadth(GenericTrackBreadth<L>),
++    Breadth(GenericTrackBreadth<L, F>),
+     /// A `minmax` function for a range over an inflexible `<track-breadth>`
+     /// and a flexible `<track-breadth>`
+     ///
+     /// <https://drafts.csswg.org/css-grid/#valdef-grid-template-columns-minmax>
+     #[css(function)]
+-    Minmax(GenericTrackBreadth<L>, GenericTrackBreadth<L>),
++    Minmax(GenericTrackBreadth<L, F>, GenericTrackBreadth<L, F>),
+     /// A `fit-content` function.
+     ///
+     /// This stores a TrackBreadth<L> for convenience, but it can only be a
+@@ -347,12 +350,12 @@
+     ///
+     /// <https://drafts.csswg.org/css-grid/#valdef-grid-template-columns-fit-content>
+     #[css(function)]
+-    FitContent(GenericTrackBreadth<L>),
++    FitContent(GenericTrackBreadth<L, F>),
+ }
+ 
+ pub use self::GenericTrackSize as TrackSize;
+ 
+-impl<L> TrackSize<L> {
++impl<L, F> TrackSize<L, F> {
+     /// The initial value.
+     const INITIAL_VALUE: Self = TrackSize::Breadth(TrackBreadth::Auto);
+ 
+@@ -366,6 +369,18 @@
          matches!(*self, TrackSize::Breadth(TrackBreadth::Auto)) // FIXME: can't use Self::INITIAL_VALUE here yet: https://github.com/rust-lang/rust/issues/66585
-+    }
-+
+     }
+ 
 +    /// Whether this is an `<intrinsic-or-fixed-size>`, the sizes css-grid-3 allows inside
 +    /// `repeat(auto-fill | auto-fit, ...)`: anything except a flexible (`fr`) minimum.
 +    ///
@@ -29384,9 +29690,169 @@ diff -ruN a/values/generics/grid.rs b/values/generics/grid.rs
 +            TrackSize::Minmax(ref min, _) => !matches!(*min, TrackBreadth::Flex(_)),
 +            TrackSize::FitContent(_) => true,
 +        }
-     }
- 
++    }
++
      /// Check whether this is a `<fixed-size>`
+     ///
+     /// <https://drafts.csswg.org/css-grid/#typedef-fixed-size>
+@@ -391,13 +406,13 @@
+     }
+ }
+ 
+-impl<L> Default for TrackSize<L> {
++impl<L, F> Default for TrackSize<L, F> {
+     fn default() -> Self {
+         Self::initial_value()
+     }
+ }
+ 
+-impl<L: ToCss> ToCss for TrackSize<L> {
++impl<L: ToCss, F: ToCss> ToCss for TrackSize<L, F> {
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+@@ -428,7 +443,7 @@
+     }
+ }
+ 
+-impl<L: ToTyped> ToTyped for TrackSize<L> {
++impl<L: ToTyped, F: ToTyped> ToTyped for TrackSize<L, F> {
+     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+         match *self {
+             TrackSize::Breadth(ref breadth) => breadth.to_typed(dest),
+@@ -549,7 +564,7 @@
+ )]
+ #[css(function = "repeat")]
+ #[repr(C)]
+-pub struct GenericTrackRepeat<L, I> {
++pub struct GenericTrackRepeat<L, I, F> {
+     /// The number of times for the value to be repeated (could also be `auto-fit` or `auto-fill`)
+     pub count: RepeatCount<I>,
+     /// `<line-names>` accompanying `<track_size>` values.
+@@ -559,12 +574,12 @@
+     /// length is always one value more than that of the `<track-size>`.
+     pub line_names: crate::OwnedSlice<crate::OwnedSlice<CustomIdent>>,
+     /// `<track-size>` values.
+-    pub track_sizes: crate::OwnedSlice<GenericTrackSize<L>>,
++    pub track_sizes: crate::OwnedSlice<GenericTrackSize<L, F>>,
+ }
+ 
+ pub use self::GenericTrackRepeat as TrackRepeat;
+ 
+-impl<L: ToCss, I: ToCss> ToCss for TrackRepeat<L, I> {
++impl<L: ToCss, I: ToCss, F: ToCss> ToCss for TrackRepeat<L, I, F> {
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+@@ -614,17 +629,17 @@
+     ToTyped,
+ )]
+ #[repr(C, u8)]
+-pub enum GenericTrackListValue<LengthPercentage, Integer> {
++pub enum GenericTrackListValue<LengthPercentage, Integer, F> {
+     /// A <track-size> value.
+-    TrackSize(#[animation(field_bound)] GenericTrackSize<LengthPercentage>),
++    TrackSize(#[animation(field_bound)] GenericTrackSize<LengthPercentage, F>),
+     /// A <track-repeat> value.
+     #[typed(skip)]
+-    TrackRepeat(#[animation(field_bound)] GenericTrackRepeat<LengthPercentage, Integer>),
++    TrackRepeat(#[animation(field_bound)] GenericTrackRepeat<LengthPercentage, Integer, F>),
+ }
+ 
+ pub use self::GenericTrackListValue as TrackListValue;
+ 
+-impl<L, I> TrackListValue<L, I> {
++impl<L, I, F> TrackListValue<L, I, F> {
+     // FIXME: can't use TrackSize::initial_value() here b/c rustc error "is not yet stable as a const fn"
+     const INITIAL_VALUE: Self = TrackListValue::TrackSize(TrackSize::Breadth(TrackBreadth::Auto));
+ 
+@@ -641,7 +656,7 @@
+     }
+ }
+ 
+-impl<L, I> Default for TrackListValue<L, I> {
++impl<L, I, F> Default for TrackListValue<L, I, F> {
+     #[inline]
+     fn default() -> Self {
+         Self::INITIAL_VALUE
+@@ -663,12 +678,12 @@
+     ToShmem,
+ )]
+ #[repr(C)]
+-pub struct GenericTrackList<LengthPercentage, Integer> {
++pub struct GenericTrackList<LengthPercentage, Integer, F> {
+     /// The index in `values` where our `<auto-repeat>` value is, if in bounds.
+     #[css(skip)]
+     pub auto_repeat_index: usize,
+     /// A vector of `<track-size> | <track-repeat>` values.
+-    pub values: crate::OwnedSlice<GenericTrackListValue<LengthPercentage, Integer>>,
++    pub values: crate::OwnedSlice<GenericTrackListValue<LengthPercentage, Integer, F>>,
+     /// `<line-names>` accompanying `<track-size> | <track-repeat>` values.
+     ///
+     /// If there's no `<line-names>`, then it's represented by an empty vector.
+@@ -679,7 +694,7 @@
+ 
+ pub use self::GenericTrackList as TrackList;
+ 
+-impl<L, I> TrackList<L, I> {
++impl<L, I, F> TrackList<L, I, F> {
+     /// Whether this track list is an explicit track list (that is, doesn't have
+     /// any repeat values).
+     pub fn is_explicit(&self) -> bool {
+@@ -692,7 +707,7 @@
+     }
+ }
+ 
+-impl<L: ToCss, I: ToCss> ToCss for TrackList<L, I> {
++impl<L: ToCss, I: ToCss, F: ToCss> ToCss for TrackList<L, I, F> {
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+@@ -727,7 +742,7 @@
+     }
+ }
+ 
+-impl<L: ToTyped, I: ToTyped> ToTyped for TrackList<L, I> {
++impl<L: ToTyped, I: ToTyped, F: ToTyped> ToTyped for TrackList<L, I, F> {
+     // Note: The specification does not currently define how grid track lists
+     // should be reified into Typed OM. The current behavior follows existing
+     // WPT coverage (grid-template-columns-rows.html). Syncing spec with UA/WPT
+@@ -912,7 +927,7 @@
+ )]
+ #[value_info(other_values = "subgrid")]
+ #[repr(C, u8)]
+-pub enum GenericGridTemplateComponent<L, I> {
++pub enum GenericGridTemplateComponent<L, I, F> {
+     /// `none` value.
+     None,
+     /// The grid `<track-list>`
+@@ -921,7 +936,7 @@
+         #[compute(field_bound)]
+         #[resolve(field_bound)]
+         #[shmem(field_bound)]
+-        Box<GenericTrackList<L, I>>,
++        Box<GenericTrackList<L, I, F>>,
+     ),
+     /// A `subgrid <line-name-list>?`
+     /// TODO: Support animations for this after subgrid is addressed in [grid-2] spec.
+@@ -932,7 +947,7 @@
+ 
+ pub use self::GenericGridTemplateComponent as GridTemplateComponent;
+ 
+-impl<L, I> GridTemplateComponent<L, I> {
++impl<L, I, F> GridTemplateComponent<L, I, F> {
+     /// The initial value.
+     const INITIAL_VALUE: Self = Self::None;
+ 
+@@ -950,7 +965,7 @@
+     }
+ }
+ 
+-impl<L, I> Default for GridTemplateComponent<L, I> {
++impl<L, I, F> Default for GridTemplateComponent<L, I, F> {
+     #[inline]
+     fn default() -> Self {
+         Self::INITIAL_VALUE
 diff -ruN a/values/generics/image.rs b/values/generics/image.rs
 --- a/values/generics/image.rs	2026-11-11 19:55:57
 +++ b/values/generics/image.rs	2026-12-03 21:16:55
@@ -30228,7 +30694,7 @@ diff -ruN a/values/generics/transform.rs b/values/generics/transform.rs
          Ok(matrix)
 diff -ruN a/values/mod.rs b/values/mod.rs
 --- a/values/mod.rs	2026-11-11 19:55:57
-+++ b/values/mod.rs	2026-12-03 21:11:00
++++ b/values/mod.rs	2026-12-08 18:26:05
 @@ -174,6 +174,14 @@
  /// A CSS integer value.
  pub type CSSInteger = i32;
@@ -30271,8 +30737,8 @@ diff -ruN a/values/mod.rs b/values/mod.rs
 +        IN_EASING.with(|depth| depth.set(depth.get() + 1));
 +        Self
 +    }
-+}
-+
+ }
+ 
 +impl Drop for EasingSerialization {
 +    fn drop(&mut self) {
 +        IN_EASING.with(|depth| depth.set(depth.get().saturating_sub(1)));
@@ -30312,8 +30778,8 @@ diff -ruN a/values/mod.rs b/values/mod.rs
 +        return true;
 +    }
 +    std::str::from_utf8(&buf.bytes[..buf.len]).ok().and_then(|s| s.parse::<f32>().ok()) == Some(v)
- }
- 
++}
++
 +pub(crate) fn serialize_for_reparse<T>(f: impl FnOnce() -> T) -> (T, bool) {
 +    struct Restore<'a>(&'a std::cell::Cell<Option<bool>>, Option<bool>);
 +    impl Drop for Restore<'_> {
@@ -30341,7 +30807,7 @@ diff -ruN a/values/mod.rs b/values/mod.rs
  /// Serialize a specified dimension with unit, calc, and NaN/infinity handling (if enabled)
  pub fn serialize_specified_dimension<W>(
      v: f32,
-@@ -257,6 +353,22 @@
+@@ -257,6 +353,23 @@
          if !unit.is_empty() {
              dest.write_str(" * 1")?;
          }
@@ -30349,10 +30815,11 @@ diff -ruN a/values/mod.rs b/values/mod.rs
 +        if mode.get().is_some() { mode.set(Some(true)); true } else { false }
 +    }) {
 +        dest.write_str("-0")?;
-+    } else if unit.is_empty()
-+        && REPARSE_SIGNED_ZERO.with(|mode| mode.get().is_some())
++    } else if ((unit.is_empty()
 +        && IN_EASING.with(|depth| depth.get() > 0)
-+        && IN_CALCULATION.with(|depth| depth.get() == 0)
++        && IN_CALCULATION.with(|depth| depth.get() == 0))
++        || unit == "dppx")
++        && REPARSE_SIGNED_ZERO.with(|mode| mode.get().is_some())
 +        && !six_digits_give_back(v)
 +    {
 +        // pyro: for reparsing, a `cubic-bezier()` number at full precision where six significant
@@ -32974,7 +33441,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +}
 diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
 --- a/values/specified/calc.rs	2026-11-11 19:55:57
-+++ b/values/specified/calc.rs	2026-12-07 00:56:08
++++ b/values/specified/calc.rs	2026-12-08 18:37:11
 @@ -15,8 +15,9 @@
  use crate::values::computed::{self, ToComputedValue};
  use crate::values::generics::Optional;
@@ -32997,7 +33464,32 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
  }
  
  impl MathFunction {
-@@ -305,6 +309,9 @@
+@@ -117,6 +121,8 @@
+     Time(NoCalcTime),
+     /// `<resolution>`
+     Resolution(NoCalcResolution),
++    /// `<flex>`
++    Flex(crate::values::generics::grid::Flex),
+     /// A component of a color.
+     ColorComponent(ChannelKeyword),
+     /// `<percentage>`
+@@ -138,6 +144,7 @@
+             Self::Percentage(ref p) => p.to_typed(dest),
+             Self::Angle(ref a) => a.to_typed(dest),
+             Self::Time(t) => t.to_typed(dest),
++            Self::Flex(f) => f.to_typed(dest),
+             _ => Err(()),
+         }
+     }
+@@ -186,6 +193,7 @@
+             Self::Angle(..)
+             | Self::Time(..)
+             | Self::Resolution(..)
++            | Self::Flex(..)
+             | Self::Percentage(..)
+             | Self::Number(..) => self.clone(),
+         })
+@@ -305,6 +313,9 @@
          const ANCHOR = 1 << 0;
          /// `anchor-size()` function.
          const ANCHOR_SIZE = 1 << 1;
@@ -33007,7 +33499,47 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
      }
  }
  
-@@ -464,9 +471,9 @@
+@@ -378,6 +389,7 @@
+             Leaf::Angle(_) => NumericType::angle(),
+             Leaf::Time(_) => NumericType::time(),
+             Leaf::Resolution(_) => NumericType::resolution(),
++            Leaf::Flex(_) => NumericType::flex(),
+             Leaf::Percentage(p) => p.numeric_type(),
+             Leaf::ColorComponent(_)
+             | Leaf::Number(_)
+@@ -392,6 +404,7 @@
+             Self::Percentage(ref p) => p.get(),
+             Self::Number(ref n) => n.value(),
+             Self::Resolution(ref r) => r.dppx(),
++            Self::Flex(ref f) => f.0,
+             Self::Angle(ref a) => a.degrees(),
+             Self::Time(ref t) => t.seconds(),
+             Self::RandomKey(ref k) => {
+@@ -416,6 +429,7 @@
+             },
+             Self::Number(ref n) => n.value(),
+             Self::Resolution(ref r) => r.dppx(),
++            Self::Flex(ref f) => f.0,
+             Self::Angle(ref a) => a.degrees(),
+             Self::Time(ref t) => t.seconds(),
+             Self::RandomKey(ref k) => {
+@@ -443,6 +457,7 @@
+             (ColorComponent(_), ColorComponent(_))
+             | (Percentage(_), Percentage(_))
+             | (Number(_), Number(_))
++            | (Flex(_), Flex(_))
+             | (TreeCountingFunction(_), TreeCountingFunction(_))
+             | (RandomKey(_), RandomKey(_)) => true,
+             _ => {
+@@ -453,6 +468,7 @@
+                     | Time(..)
+                     | Resolution(..)
+                     | Length(..)
++                    | Flex(..)
+                     | ColorComponent(..)
+                     | TreeCountingFunction(..)
+                     | RandomKey(..) => {},
+@@ -464,9 +480,9 @@
          }
      }
  
@@ -33019,7 +33551,12 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
              _ => None,
          }
      }
-@@ -500,6 +507,17 @@
+@@ -496,10 +512,22 @@
+             CalcType::Angle => Self::Angle(NoCalcAngle::from_degrees(value)),
+             CalcType::Time => Self::Time(NoCalcTime::from_seconds(value)),
+             CalcType::Resolution => Self::Resolution(NoCalcResolution::from_dppx(value)),
++            CalcType::Flex => Self::Flex(crate::values::generics::grid::Flex(value)),
+             CalcType::Percentage => Self::Percentage(CalcPercentageLeaf::new(value, percent_hint)),
          })
      }
  
@@ -33037,7 +33574,39 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
      fn compare(&self, other: &Self) -> Option<cmp::Ordering> {
          use self::Leaf::*;
  
-@@ -618,7 +636,8 @@
+@@ -527,6 +555,7 @@
+             (Angle(one), Angle(other)) => one.degrees().partial_cmp(&other.degrees()),
+             (Time(one), Time(other)) => one.seconds().partial_cmp(&other.seconds()),
+             (Resolution(one), Resolution(other)) => one.dppx().partial_cmp(&other.dppx()),
++            (Flex(one), Flex(other)) => one.0.partial_cmp(&other.0),
+             (Number(one), Number(other)) => one.partial_cmp(other),
+             (ColorComponent(one), ColorComponent(other)) => one.partial_cmp(other),
+             (TreeCountingFunction(one), TreeCountingFunction(other)) => one.partial_cmp(other),
+@@ -539,6 +568,7 @@
+                     | Time(..)
+                     | Number(..)
+                     | Resolution(..)
++                    | Flex(..)
+                     | ColorComponent(..)
+                     | TreeCountingFunction(..)
+                     | RandomKey(..) => {},
+@@ -556,6 +586,7 @@
+             | Leaf::Angle(_)
+             | Leaf::Time(_)
+             | Leaf::Resolution(_)
++            | Leaf::Flex(_)
+             | Leaf::Percentage(_)
+             | Leaf::ColorComponent(_)
+             | Leaf::TreeCountingFunction(_)
+@@ -570,6 +601,7 @@
+             Self::Percentage(..) => SortKey::Percentage,
+             Self::Time(..) => SortKey::S,
+             Self::Resolution(..) => SortKey::Dppx,
++            Self::Flex(..) => SortKey::Fr,
+             Self::Angle(..) => SortKey::Deg,
+             Self::Length(ref l) => l.sort_key(),
+             Self::ColorComponent(..) => SortKey::ColorComponent,
+@@ -618,7 +650,8 @@
                  *one = NoCalcNumber::new(one.value() + other.value());
              },
              (&mut Percentage(ref mut one), Percentage(other)) => {
@@ -33047,7 +33616,25 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
              },
              (&mut Angle(ref mut one), Angle(other)) => {
                  *one = NoCalcAngle::from_degrees(one.degrees() + other.degrees());
-@@ -708,10 +727,10 @@
+@@ -628,6 +661,9 @@
+             },
+             (&mut Resolution(ref mut one), Resolution(other)) => {
+                 *one = NoCalcResolution::from_dppx(one.dppx() + other.dppx());
++            },
++            (&mut Flex(ref mut one), Flex(other)) => {
++                one.0 += other.0;
+             },
+             (&mut Length(ref mut one), Length(other)) => {
+                 *one = one.try_op(other, std::ops::Add::add)?;
+@@ -652,6 +688,7 @@
+                     | Time(..)
+                     | Resolution(..)
+                     | Length(..)
++                    | Flex(..)
+                     | ColorComponent(..)
+                     | TreeCountingFunction(..)
+                     | RandomKey(..) => {},
+@@ -708,10 +745,10 @@
                  one.value(),
                  other.value(),
              )))),
@@ -33062,29 +33649,68 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
              (Angle(one), Angle(other)) => Ok(Leaf::Angle(NoCalcAngle::from_degrees(op(
                  one.degrees(),
                  other.degrees(),
-@@ -752,7 +771,7 @@
+@@ -719,6 +756,9 @@
+             (Resolution(one), Resolution(other)) => Ok(Leaf::Resolution(
+                 NoCalcResolution::from_dppx(op(one.dppx(), other.dppx())),
+             )),
++            (Flex(one), Flex(other)) => Ok(Leaf::Flex(crate::values::generics::grid::Flex(op(
++                one.0, other.0,
++            )))),
+             (Time(one), Time(other)) => Ok(Leaf::Time(NoCalcTime::from_seconds(op(
+                 one.seconds(),
+                 other.seconds(),
+@@ -735,6 +775,7 @@
+                     | Time(..)
+                     | Length(..)
+                     | Resolution(..)
++                    | Flex(..)
+                     | ColorComponent(..)
+                     | TreeCountingFunction(..)
+                     | RandomKey(..) => {},
+@@ -752,7 +793,8 @@
              Leaf::Angle(one) => *one = NoCalcAngle::from_degrees(op(one.degrees())),
              Leaf::Time(one) => *one = NoCalcTime::from_seconds(op(one.seconds())),
              Leaf::Resolution(one) => *one = NoCalcResolution::from_dppx(op(one.dppx())),
 -            Leaf::Percentage(one) => *one = CalcPercentageLeaf::new(op(one.get()), one.hint),
++            Leaf::Flex(one) => one.0 = op(one.0),
 +            Leaf::Percentage(one) => *one = one.scaled(op(one.get())),
              Leaf::Number(one) => *one = NoCalcNumber::new(op(one.value())),
              Leaf::ColorComponent(..) | Leaf::TreeCountingFunction(..) | Leaf::RandomKey(..) => {
                  return Err(());
-@@ -970,6 +989,12 @@
+@@ -767,6 +809,7 @@
+             | Leaf::Angle(_)
+             | Leaf::Time(_)
+             | Leaf::Resolution(_)
++            | Leaf::Flex(_)
+             | Leaf::ColorComponent(_)
+             | Leaf::Percentage(_)
+             | Leaf::Number(_) => true,
+@@ -927,6 +970,11 @@
+                 if let Ok(t) = NoCalcResolution::parse_dimension(value, unit) {
+                     return Ok(CalcNode::Leaf(Leaf::Resolution(t)));
+                 }
++                if crate::values::generics::grid::FlexUnit::matches(unit) {
++                    return Ok(CalcNode::Leaf(Leaf::Flex(
++                        crate::values::generics::grid::Flex(value),
++                    )));
++                }
+                 Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+             },
+             &Token::Percentage { unit_value, .. } => {
+@@ -969,6 +1017,12 @@
+             Token::Function(name) => {
                  let function = CalcNode::math_function(context, name)?;
                  CalcNode::parse(context, input, function, flags)
-             },
++            },
 +            Token::Ident(ident)
 +                if flags.additional_functions.intersects(AdditionalFunctions::CALC_SIZE)
 +                    && ident.eq_ignore_ascii_case("size") =>
 +            {
 +                Ok(CalcNode::Leaf(Leaf::Percentage(CalcPercentageLeaf { size_basis: true, ..CalcPercentageLeaf::new(1.0, Optional::Some(NumericBaseType::Length)) })))
-+            },
+             },
              Token::Ident(ident) => {
                  let leaf = match_ignore_ascii_case! { &**ident,
-                     "e" => Leaf::Number(NoCalcNumber::new(std::f32::consts::E)),
-@@ -1248,7 +1273,10 @@
+@@ -1248,7 +1302,10 @@
                      })
                  },
                  MathFunction::Random => {
@@ -33096,7 +33722,7 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
                          return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
                      }
  
-@@ -1256,7 +1284,7 @@
+@@ -1256,7 +1313,7 @@
                      // random keys construct the correct random cache name when parsed.
                      context
                          .property_declaration_context
@@ -33105,10 +33731,11 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
  
                      let key = match input.try_parse(|input| RandomKey::parse(context, input)) {
                          Ok(key) => {
-@@ -1299,6 +1327,38 @@
+@@ -1298,6 +1355,38 @@
+                         MathFunction::SiblingIndex => TreeCountingFunction::SiblingIndex,
                          _ => unsafe { debug_unreachable!("We just checked!") },
                      })))
-                 },
++                },
 +                MathFunction::CalcMix => {
 +                    use crate::values::specified::Percentage;
 +                    let items = input.parse_comma_separated(|input| {
@@ -33140,18 +33767,34 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
 +                    }
 +                    let _ = ty.as_calc_type().map_err(|()| err())?;
 +                    Ok(Self::CalcMix(items.into()))
-+                },
+                 },
              }
          })
+@@ -1546,6 +1635,20 @@
+         })
      }
-@@ -1627,6 +1687,23 @@
-             ..Default::default()
-         };
-         Self::parse(context, input, function, flags)?
-+            .into_length_or_percentage(clamping_mode)
-+            .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+ 
++    /// Tries to simplify this expression into a `<flex>` value.
++    fn into_flex(mut self) -> Result<CalcNumeric, ()> {
++        self.simplify_and_sort();
++
++        if self.numeric_type_as_calc_type()? != CalcType::Flex {
++            return Err(());
++        }
++
++        Ok(CalcNumeric {
++            clamping_mode: AllowedNumericType::NonNegative,
++            node: self,
++        })
 +    }
 +
+     /// Tries to simplify this expression into a `CalcNumeric` value.
+     fn into_angle(mut self, clamping_mode: AllowedNumericType) -> Result<CalcNumeric, ()> {
+         self.simplify_and_sort();
+@@ -1631,6 +1734,23 @@
+             .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+     }
+ 
 +    /// pyro: the calculation of a `calc-size()`, its `size` keyword as `100%`.
 +    pub fn parse_calc_size_calculation(
 +        context: &ParserContext,
@@ -33165,10 +33808,14 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
 +            ..Default::default()
 +        };
 +        Self::parse_argument(context, input, flags)?
-             .into_length_or_percentage(clamping_mode)
-             .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
-     }
-@@ -1703,6 +1780,22 @@
++            .into_length_or_percentage(clamping_mode)
++            .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
++    }
++
+     /// Convenience parsing function for percentages.
+     pub fn parse_percentage(
+         context: &ParserContext,
+@@ -1703,6 +1823,22 @@
          .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
      }
  
@@ -33191,6 +33838,27 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
      /// Convenience parsing function for `<time>`.
      pub fn parse_time(
          context: &ParserContext,
+@@ -1737,4 +1873,20 @@
+         .into_resolution()
+         .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+     }
++
++    /// Convenience parsing function for `<flex>`.
++    pub fn parse_flex(
++        context: &ParserContext,
++        input: &mut Parser,
++        function: MathFunction,
++    ) -> Result<CalcNumeric, ParseError> {
++        Self::parse(
++            context,
++            input,
++            function,
++            CalcParseFlags::new(PercentageContext::NotAllowed),
++        )?
++        .into_flex()
++        .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
++    }
+ }
 diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 --- a/values/specified/color.rs	2026-11-11 19:55:57
 +++ b/values/specified/color.rs	2026-12-08 12:17:14
@@ -34871,8 +35539,135 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
      }
 diff -ruN a/values/specified/grid.rs b/values/specified/grid.rs
 --- a/values/specified/grid.rs	2026-11-11 19:55:57
-+++ b/values/specified/grid.rs	2026-12-03 16:26:12
-@@ -162,13 +162,13 @@
++++ b/values/specified/grid.rs	2026-12-08 18:39:04
+@@ -9,27 +9,72 @@
+ use crate::parser::{Parse, ParserContext};
+ use crate::values::CustomIdent;
+ use crate::values::generics::grid::{
+-    Flex, FlexUnit, GridTemplateComponent, ImplicitGridTracks, RepeatCount,
++    Flex, FlexUnit, ImplicitGridTracks, LineNameList, LineNameListValue, NameRepeat, RepeatCount,
++    TrackListValue as GenericTrackListValue, TrackRepeat as GenericTrackRepeat,
+ };
+-use crate::values::generics::grid::{LineNameList, LineNameListValue, NameRepeat, TrackBreadth};
+-use crate::values::generics::grid::{TrackList, TrackListValue, TrackRepeat, TrackSize};
+-use crate::values::specified::{Integer, LengthPercentage};
++use crate::values::specified::{
++    GridTemplateComponent, Integer, LengthPercentage, TrackBreadth, TrackList, TrackSize,
++};
++
++type TrackListValue = GenericTrackListValue<LengthPercentage, Integer, SpecifiedFlex>;
++type TrackRepeat = GenericTrackRepeat<LengthPercentage, Integer, SpecifiedFlex>;
++use crate::values::computed::{Context, ToComputedValue};
++use crate::values::specified::calc::{CalcNode, CalcNumeric, Leaf, MathFunction};
+ use cssparser::{Parser, Token};
+ use style_traits::{ParseError, StyleParseErrorKind};
+ 
+-impl Flex {
+-    /// Parse a single flexible length.
+-    fn parse(input: &mut Parser) -> Result<Self, ParseError> {
++/// A specified `<flex>` value, either a plain `fr` dimension or a `calc()` expression.
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
++pub enum SpecifiedFlex {
++    /// A plain `<flex>` dimension.
++    Number(Flex),
++    /// A `calc()` expression resolving to `<flex>`.
++    Calc(Box<CalcNumeric>),
++}
++
++impl SpecifiedFlex {
++    /// Parse a single flexible length, including `calc()` expressions.
++    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         match *input.next()? {
+             Token::Dimension {
+                 value, ref unit, ..
+-            } if FlexUnit::matches(unit) && value.is_sign_positive() => Ok(Self(value)),
++            } if FlexUnit::matches(unit) && value.is_sign_positive() => {
++                Ok(Self::Number(Flex(value)))
++            },
++            Token::Function(ref name) => {
++                let func = MathFunction::from_ident(name)
++                    .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
++                CalcNode::parse_flex(context, input, func).map(|c| Self::Calc(Box::new(c)))
++            },
+             _ => Err(ParseError::unexpected_token()),
+         }
+     }
+ }
+ 
+-impl<L> TrackBreadth<L> {
++impl ToComputedValue for SpecifiedFlex {
++    type ComputedValue = Flex;
++
++    #[inline]
++    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
++        match *self {
++            Self::Number(f) => f,
++            Self::Calc(ref calc) => {
++                let v = calc.resolve(context, |result| match result {
++                    Ok(Leaf::Flex(f)) => f.0.max(0.0),
++                    _ => 0.0,
++                });
++                Flex(crate::values::normalize(v))
++            },
++        }
++    }
++
++    #[inline]
++    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
++        Self::Number(*computed)
++    }
++}
++
++impl TrackBreadth {
+     fn parse_keyword(input: &mut Parser) -> Result<Self, ParseError> {
+         #[derive(Parse)]
+         enum TrackKeyword {
+@@ -46,7 +91,7 @@
+     }
+ }
+ 
+-impl Parse for TrackBreadth<LengthPercentage> {
++impl Parse for TrackBreadth {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         // FIXME: This and other callers in this file should use
+         // NonNegativeLengthPercentage instead.
+@@ -56,7 +101,7 @@
+             return Ok(TrackBreadth::Breadth(lp));
+         }
+ 
+-        if let Ok(f) = input.try_parse(Flex::parse) {
++        if let Ok(f) = input.try_parse(|i| SpecifiedFlex::parse(context, i)) {
+             return Ok(TrackBreadth::Flex(f));
+         }
+ 
+@@ -64,7 +109,7 @@
+     }
+ }
+ 
+-impl Parse for TrackSize<LengthPercentage> {
++impl Parse for TrackSize {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         if let Ok(b) = input.try_parse(|i| TrackBreadth::parse(context, i)) {
+             return Ok(TrackSize::Breadth(b));
+@@ -95,7 +140,7 @@
+     }
+ }
+ 
+-impl Parse for ImplicitGridTracks<TrackSize<LengthPercentage>> {
++impl Parse for ImplicitGridTracks<TrackSize> {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         use style_traits::{Separator, Space};
+         let track_sizes = Space::parse(input, |i| TrackSize::parse(context, i))?;
+@@ -135,7 +180,7 @@
+     Fixed,
+ }
+ 
+-impl TrackRepeat<LengthPercentage, Integer> {
++impl TrackRepeat {
+     fn parse_with_repeat_type(
+         context: &ParserContext,
+         input: &mut Parser,
+@@ -162,13 +207,13 @@
                      loop {
                          current_names = input.try_parse(parse_line_names).unwrap_or_default();
                          if let Ok(track_size) = input.try_parse(|i| TrackSize::parse(context, i)) {
@@ -34892,6 +35687,33 @@ diff -ruN a/values/specified/grid.rs b/values/specified/grid.rs
  
                                  if repeat_type == RepeatType::Fixed {
                                      repeat_type = RepeatType::Normal // <track-size> for sure
+@@ -199,7 +244,7 @@
+     }
+ }
+ 
+-impl Parse for TrackList<LengthPercentage, Integer> {
++impl Parse for TrackList {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         let mut current_names = vec![];
+         let mut names = vec![];
+@@ -274,7 +319,7 @@
+     )
+ }
+ 
+-impl Parse for GridTemplateComponent<LengthPercentage, Integer> {
++impl Parse for GridTemplateComponent {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+             return Ok(GridTemplateComponent::None);
+@@ -284,7 +329,7 @@
+     }
+ }
+ 
+-impl GridTemplateComponent<LengthPercentage, Integer> {
++impl GridTemplateComponent {
+     /// Parses a `GridTemplateComponent<LengthPercentage>` except `none` keyword.
+     pub fn parse_without_none(
+         context: &ParserContext,
 diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 --- a/values/specified/image.rs	2026-11-11 19:55:57
 +++ b/values/specified/image.rs	2026-12-08 01:52:49
@@ -35594,7 +36416,7 @@ diff -ruN a/values/specified/list.rs b/values/specified/list.rs
              .try_parse(|input| input.expect_ident_matching("none"))
 diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
 --- a/values/specified/mod.rs	2026-11-11 19:55:57
-+++ b/values/specified/mod.rs	2026-12-08 16:38:15
++++ b/values/specified/mod.rs	2026-12-08 18:35:16
 @@ -30,7 +30,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -35727,6 +36549,38 @@ diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
      }
  
      /// Allow unitless angles, used for conic-gradients as specified by the spec.
+@@ -378,24 +389,27 @@
+     }
+ }
+ 
++pub use self::grid::SpecifiedFlex;
++
+ /// The specified value of a grid `<track-breadth>`
+-pub type TrackBreadth = GenericTrackBreadth<LengthPercentage>;
++pub type TrackBreadth = GenericTrackBreadth<LengthPercentage, SpecifiedFlex>;
+ 
+ /// The specified value of a grid `<track-size>`
+-pub type TrackSize = GenericTrackSize<LengthPercentage>;
++pub type TrackSize = GenericTrackSize<LengthPercentage, SpecifiedFlex>;
+ 
+ /// The specified value of a grid `<track-size>+`
+ pub type ImplicitGridTracks = GenericImplicitGridTracks<TrackSize>;
+ 
+ /// The specified value of a grid `<track-list>`
+ /// (could also be `<auto-track-list>` or `<explicit-track-list>`)
+-pub type TrackList = GenericTrackList<LengthPercentage, Integer>;
++pub type TrackList = GenericTrackList<LengthPercentage, Integer, SpecifiedFlex>;
+ 
+ /// The specified value of a `<grid-line>`.
+ pub type GridLine = GenericGridLine<Integer>;
+ 
+ /// `<grid-template-rows> | <grid-template-columns>`
+-pub type GridTemplateComponent = GenericGridTemplateComponent<LengthPercentage, Integer>;
++pub type GridTemplateComponent =
++    GenericGridTemplateComponent<LengthPercentage, Integer, SpecifiedFlex>;
+ 
+ /// rect(...)
+ pub type ClipRect = generics::GenericClipRect<LengthOrAuto>;
 diff -ruN a/values/specified/number.rs b/values/specified/number.rs
 --- a/values/specified/number.rs	2026-11-11 19:55:57
 +++ b/values/specified/number.rs	2026-12-02 02:18:47

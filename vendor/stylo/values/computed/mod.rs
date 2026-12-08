@@ -8,8 +8,9 @@ use self::transform::DirectionVector;
 use super::animated::ToAnimatedValue;
 use super::generics::grid::GridTemplateComponent as GenericGridTemplateComponent;
 use super::generics::grid::ImplicitGridTracks as GenericImplicitGridTracks;
-use super::generics::grid::{GenericGridLine, GenericTrackBreadth};
-use super::generics::grid::{GenericTrackSize, TrackList as GenericTrackList};
+use super::generics::grid::{
+    Flex, GenericGridLine, GenericTrackBreadth, GenericTrackList, GenericTrackSize,
+};
 use super::generics::transform::IsParallelTo;
 use super::generics::{self, GreaterThanOrEqualToOne, NonNegative, ZeroToOne};
 use super::specified;
@@ -1230,23 +1231,23 @@ pub type ClipRect = generics::GenericClipRect<LengthOrAuto>;
 pub type ClipRectOrAuto = generics::GenericClipRectOrAuto<ClipRect>;
 
 /// The computed value of a grid `<track-breadth>`
-pub type TrackBreadth = GenericTrackBreadth<LengthPercentage>;
+pub type TrackBreadth = GenericTrackBreadth<LengthPercentage, Flex>;
 
 /// The computed value of a grid `<track-size>`
-pub type TrackSize = GenericTrackSize<LengthPercentage>;
+pub type TrackSize = GenericTrackSize<LengthPercentage, Flex>;
 
 /// The computed value of a grid `<track-size>+`
 pub type ImplicitGridTracks = GenericImplicitGridTracks<TrackSize>;
 
 /// The computed value of a grid `<track-list>`
 /// (could also be `<auto-track-list>` or `<explicit-track-list>`)
-pub type TrackList = GenericTrackList<LengthPercentage, Integer>;
+pub type TrackList = GenericTrackList<LengthPercentage, Integer, Flex>;
 
 /// The computed value of a `<grid-line>`.
 pub type GridLine = GenericGridLine<Integer>;
 
 /// `<grid-template-rows> | <grid-template-columns>`
-pub type GridTemplateComponent = GenericGridTemplateComponent<LengthPercentage, Integer>;
+pub type GridTemplateComponent = GenericGridTemplateComponent<LengthPercentage, Integer, Flex>;
 
 impl ClipRect {
     /// Given a border box, resolves the clip rect against the border box
