@@ -1409,6 +1409,10 @@ pub trait GeometrySource {
     ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// Byte length of `key`'s first laid-out inline line, if it has inline layout.
+    fn first_line_text_len(&self, _key: u64) -> Option<usize> {
+        None
+    }
     /// The alternative text (after the `/` of `content`) of `key`'s `::before`
     /// (`before`) or `::after` when it reads a counter, which the style's
     /// strings cannot hold: `None` when there is none.

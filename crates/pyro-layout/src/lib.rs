@@ -1906,6 +1906,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_pseudo_style(self.page, key, pseudo, generated_only))
     }
 
+    fn first_line_text_len(&self, key: u64) -> Option<usize> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.first_line_text_len(self.page, key))
+    }
+
     fn generated_alt_text(&self, key: u64, before: bool) -> Option<String> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.generated_alt_text(self.page, key, before))
     }

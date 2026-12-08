@@ -1755,7 +1755,12 @@ pub(crate) fn inner_text<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>>
     let page = n.page();
     let dom = page.dom.borrow();
     let layout = page.layout();
-    if layout.style().has_content_visibility_auto() {
+    if layout.style().has_content_visibility_auto()
+        || layout
+            .style()
+            .pseudo_text_transform(&dom, n.id, pyro_dom::style::PseudoElement::FirstLine)
+            .is_some()
+    {
         let _ = layout.synced_geometry_source(&dom);
     }
     let t = dom.inner_text(layout.style(), n.id).js()?;

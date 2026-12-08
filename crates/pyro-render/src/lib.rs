@@ -5193,6 +5193,15 @@ impl Renderer {
         m.doc.pseudo_element_style(origin, pseudo, generated_only)
     }
 
+    /// Byte length of `key`'s first laid-out inline line, if it has inline layout.
+    pub fn first_line_text_len(&self, page: u64, key: u64) -> Option<usize> {
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        let node = m.doc.get_node(id)?;
+        let inline = node.element_data()?.inline_layout_data.as_ref()?;
+        inline.layout.lines().next().map(|l| l.text_range().end)
+    }
+
     /// The alternative text of `key`'s `::before` (`before`) or `::after` when it reads a
     /// counter (`content: "" / counter(x)`), as of the last sync.
     pub fn generated_alt_text(&self, page: u64, key: u64, before: bool) -> Option<String> {

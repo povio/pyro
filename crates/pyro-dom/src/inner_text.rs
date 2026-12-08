@@ -543,7 +543,9 @@ impl Dom {
         } else {
             None
         };
+        let start_len = state.out.len();
         self.collect_inner_text(idx, &mut state, saw_row_arg);
+        self.apply_first_line_and_letter_transforms(el, &mut state, start_len);
         Ok(state.out)
     }
 
@@ -955,8 +957,10 @@ impl Dom {
                 if !self_hidden {
                     state.require_breaks(1);
                 }
+                let start_len = state.out.len();
                 let mut child_saw_row = false;
                 self.collect_inner_text(idx, state, is_table.then_some(&mut child_saw_row));
+                self.apply_first_line_and_letter_transforms(id, state, start_len);
                 if !self_hidden {
                     state.require_breaks(1);
                 }
@@ -1083,6 +1087,52 @@ impl Dom {
                 if clip.contains_key(&d) {
                     state.range_started = true;
                     state.left = state.left.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn apply_first_line_and_letter_transforms(&self, el: NodeId, state: &mut State<'_>, start_len: usize) {
+        if state.detached || state.discard || state.out.len() <= start_len {
+            return;
+        }
+        let content_start = start_len + state.out[start_len..].bytes().take_while(|&b| b == b'\n').count();
+        if content_start >= state.out.len() {
+            return;
+        }
+        if let Some(tt) = state.style.pseudo_text_transform(self, el, crate::style::PseudoElement::FirstLine) {
+            if tt != TextTransform::None && tt != state.transform {
+                let line_limit = state.style.first_line_text_len(self, el).unwrap_or(usize::MAX);
+                let newline_limit = state.out[content_start..].find('\n').unwrap_or(usize::MAX);
+                let len = line_limit.min(newline_limit).min(state.out.len() - content_start);
+                if len > 0 {
+                    let mut end = content_start + len;
+                    while !state.out.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let mut in_word = false;
+                    let mapped =
+                        apply_text_transform(&state.out[content_start..end], tt, state.white_space, &mut in_word, state.turkish);
+                    state.out.replace_range(content_start..end, &mapped);
+                }
+            }
+        }
+        if let Some(tt) = state.style.pseudo_text_transform(self, el, crate::style::PseudoElement::FirstLetter) {
+            if tt != TextTransform::None && tt != state.transform {
+                let slice = &state.out[content_start..];
+                let mut end_rel = 0;
+                for (i, ch) in slice.char_indices() {
+                    if !ch.is_whitespace() && !ch.is_ascii_punctuation() {
+                        end_rel = i + ch.len_utf8();
+                        break;
+                    }
+                }
+                if end_rel > 0 {
+                    let end = content_start + end_rel;
+                    let mut in_word = false;
+                    let mapped =
+                        apply_text_transform(&state.out[content_start..end], tt, state.white_space, &mut in_word, state.turkish);
+                    state.out.replace_range(content_start..end, &mapped);
                 }
             }
         }

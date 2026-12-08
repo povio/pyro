@@ -1501,6 +1501,46 @@ impl StyleEngine {
         })
     }
 
+    /// Byte length of `el`'s first laid-out inline line, if it has inline layout.
+    pub fn first_line_text_len(&self, dom: &Dom, el: NodeId) -> Option<usize> {
+        self.owns(dom, el)?;
+        let external = self.external.borrow();
+        external.as_ref()?.0.first_line_text_len(crate::snapshot::render_key(el))
+    }
+
+    fn text_transform_from_computed(style: &style::properties::ComputedValues) -> TextTransform {
+        let tt = style.get_inherited_text().text_transform;
+        if tt.is_empty() {
+            TextTransform::None
+        } else {
+            use style::values::specified::text::TextTransformCase as StyloCase;
+            let case = match tt.case() {
+                StyloCase::None => TextTransformCase::None,
+                StyloCase::Capitalize => TextTransformCase::Capitalize,
+                StyloCase::Uppercase => TextTransformCase::Uppercase,
+                StyloCase::Lowercase => TextTransformCase::Lowercase,
+                StyloCase::MathAuto => TextTransformCase::MathAuto,
+            };
+            TextTransform {
+                inherit: false,
+                case,
+                full_width: tt.contains(style::values::computed::TextTransform::FULL_WIDTH),
+                full_size_kana: tt.contains(style::values::computed::TextTransform::FULL_SIZE_KANA),
+            }
+        }
+    }
+
+    /// `text-transform` declared on `el`'s `::first-line` or `::first-letter` pseudo-element.
+    pub fn pseudo_text_transform(&self, dom: &Dom, el: NodeId, pseudo: PseudoElement) -> Option<TextTransform> {
+        let stylo_pseudo = match pseudo {
+            PseudoElement::FirstLetter => style::selector_parser::PseudoElement::FirstLetter,
+            PseudoElement::FirstLine => style::selector_parser::PseudoElement::FirstLine,
+            _ => return None,
+        };
+        let style = self.stylo_pseudo_style(dom, el, &stylo_pseudo, false)?;
+        Some(Self::text_transform_from_computed(&style))
+    }
+
     pub fn stylo_unforced_style(
         &self,
         dom: &Dom,
@@ -3134,27 +3174,7 @@ fn derive_computed(
         width: size(&position.width, "width"),
         height: size(&position.height, "height"),
         pan_denied,
-        text_transform: {
-            let tt = style.get_inherited_text().text_transform;
-            if tt.is_empty() {
-                TextTransform::None
-            } else {
-                use style::values::specified::text::TextTransformCase as StyloCase;
-                let case = match tt.case() {
-                    StyloCase::None => TextTransformCase::None,
-                    StyloCase::Capitalize => TextTransformCase::Capitalize,
-                    StyloCase::Uppercase => TextTransformCase::Uppercase,
-                    StyloCase::Lowercase => TextTransformCase::Lowercase,
-                    StyloCase::MathAuto => TextTransformCase::MathAuto,
-                };
-                TextTransform {
-                    inherit: false,
-                    case,
-                    full_width: tt.contains(style::values::computed::TextTransform::FULL_WIDTH),
-                    full_size_kana: tt.contains(style::values::computed::TextTransform::FULL_SIZE_KANA),
-                }
-            }
-        },
+        text_transform: StyleEngine::text_transform_from_computed(style),
         white_space: match style.get_inherited_text().slow_clone_white_space_collapse() {
             style::computed_values::white_space_collapse::T::Collapse => WhiteSpace::Collapse,
             style::computed_values::white_space_collapse::T::PreserveBreaks => WhiteSpace::PreserveBreaks,
