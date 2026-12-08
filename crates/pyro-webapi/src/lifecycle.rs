@@ -383,6 +383,7 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
         crate::input::fire_simple(page, doc, "visibilitychange", true, false);
     }
     crate::fetch_later::flush(page);
+    crate::webtransport::close_for_bfcache(page);
 }
 
 /// HTML "reactivate" when restoring a document from BFCache: transitions visibility to `"visible"`
@@ -568,6 +569,7 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool, pagehide_already_fired
     // The document is no longer fully active: its deferred fetches go out now, those its
     // `pagehide` and `unload` listeners queued included (Fetch "process deferred fetches").
     crate::fetch_later::flush(page);
+    crate::webtransport::close_for_bfcache(page);
 }
 
 fn window_key(page: &PageDom, _doc: NodeId) -> Option<pyro_dom::events::TargetKey> {

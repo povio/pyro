@@ -637,6 +637,28 @@ pub(crate) fn dispose(page: &PageDom) {
     }
 }
 
+/// Terminates open sessions of `page` when entering BFCache, rejecting `.closed` with `source: "session"`.
+pub(crate) fn close_for_bfcache(page: &PageDom) {
+    let ended: Vec<Rc<Session>> = SESSIONS.with(|sessions| {
+        let mut sessions = sessions.borrow_mut();
+        if sessions.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<u64> = sessions
+            .iter()
+            .filter(|(_, s)| s.page.upgrade().is_some_and(|p| std::ptr::eq(&*p, page)))
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter().filter_map(|k| sessions.remove(&k)).collect()
+    });
+    for session in ended {
+        session.handle.borrow_mut().take();
+        call_deliver(&session, "closed", |s| {
+            Ok([s.boolean(false), s.number(0.0), s.string(""), s.undefined()])
+        });
+    }
+}
+
 /// Open sessions of this thread (diagnostics, tests).
 pub fn open_webtransports() -> usize {
     SESSIONS.with(|sessions| sessions.borrow().len())
