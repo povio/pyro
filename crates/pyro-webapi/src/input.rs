@@ -7560,7 +7560,29 @@ fn accesskey_action(page: &Rc<PageDom>, doc: NodeId, k: &KeyInput) -> bool {
         f.pointer_type = String::new();
     }
     ev.state.borrow_mut().composed = true;
-    dispatch_with_activation(page, el, &ev);
+    if dispatch_with_activation(page, el, &ev) {
+        let option_select = {
+            let dom = page.dom.borrow();
+            (local(&dom, el).as_deref() == Some("option"))
+                .then(|| dom.option_nearest_select(el).ok().flatten())
+                .flatten()
+                .filter(|&s| !dom.is_disabled(el).unwrap_or(true) && !dom.is_disabled(s).unwrap_or(true))
+        };
+        if let Some(select) = option_select {
+            let (multiple, was_selected) = {
+                let dom = page.dom.borrow();
+                (
+                    dom.has_attribute(select, "multiple").unwrap_or(false),
+                    dom.option_selected(el).unwrap_or(false),
+                )
+            };
+            let next = if multiple { !was_selected } else { true };
+            let _ = page.dom.borrow_mut().set_option_selected(el, next);
+            if next != was_selected {
+                fire_control_change(page, select);
+            }
+        }
+    }
     true
 }
 
