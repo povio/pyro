@@ -1087,7 +1087,7 @@ impl JsClass for Navigator {
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
-            let url = crate::html::resolve_url(&p.dom.borrow(), p.document(), &url);
+            let url = crate::html::resolve_url_utf8(&p.dom.borrow(), p.document(), &url);
             let Some(url) = pyro_net::Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else {
                 return Err(JsError::Type(format!("Failed to execute 'sendBeacon': invalid URL '{url}'.").into()));
             };

@@ -1035,15 +1035,11 @@ impl Xhr {
         if let Some(page) = self.page.upgrade() {
             crate::csp::report_guard(&page, self.csp.take().as_ref(), None);
         }
-        let generation = self.generation.get();
         let _keep = self.stop();
         self.head.take();
         self.text.take();
         self.ready.set(4);
         self.fire("readystatechange", false, 0);
-        if self.generation.get() != generation {
-            return;
-        }
         // XHR "request error steps": the upload object hears the same error
         // first, with 0 and 0. Calling `open()` inside an error/abort handler
         // does not suppress the remaining progress/loadend events.
