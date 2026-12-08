@@ -395,11 +395,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let Some(geometry) = layout.synced_geometry_source(&dom) else { return Ok(s.null()) };
             let key = |id: pyro_dom::NodeId| pyro_dom::snapshot::render_key(id);
             let state = geometry.timeline_state(source.map(key), subject.map(key), pseudo, axis, inset);
-            state.map(|(offset, start, end, src, contain, size)| {
-                (offset, start, end, src.and_then(|k| pyro_dom::geometry::node_of(&dom, k)), contain, size)
+            state.map(|(offset, start, end, src, contain, size, max)| {
+                (offset, start, end, src.and_then(|k| pyro_dom::geometry::node_of(&dom, k)), contain, size, max)
             })
         };
-        let Some((offset, start, end, src, contain, size)) = state else { return Ok(s.null()) };
+        let Some((offset, start, end, src, contain, size, max)) = state else { return Ok(s.null()) };
         let src = crate::node::node_value(s, &page, src)?;
         Ok(s.array(&[
             s.number(offset),
@@ -409,6 +409,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             s.number(contain.0),
             s.number(contain.1),
             s.number(size),
+            s.number(max),
         ])?
         .value())
     })?;

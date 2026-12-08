@@ -4774,7 +4774,7 @@ impl Renderer {
         pseudo: u8,
         axis: u8,
         inset: [(u8, f64); 2],
-    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64)> {
+    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64, f64)> {
         use blitz_dom::scroll_timeline::InsetValue;
         use style::values::specified::animation::ScrollAxis;
         let m = self.mirrors.get(&page)?;
@@ -4820,7 +4820,7 @@ impl Renderer {
             Some(id) => Some(m.key_of(id)?),
             None => None,
         };
-        Some((r.offset, r.start, r.end, src, r.contain, r.subject_size))
+        Some((r.offset, r.start, r.end, src, r.contain, r.subject_size, r.scroll_max))
     }
 
     pub fn named_timeline(

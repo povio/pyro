@@ -155,17 +155,18 @@ pub(crate) fn progress_bounded(timing: &Timing, local: f64, rate: f64, (at_start
     let backwards = rate < 0.0;
     let before_active = timing.delay.min(end).max(0.0);
     let active_after = (timing.delay + active).min(end).max(0.0);
-    let at = |a: f64, b: f64| if at_start || at_end { (a - b).abs() < 1e-9 } else { a == b };
-    let phase_before = local < before_active || (backwards && at(local, before_active) && !at_start);
-    let phase_after =
-        !phase_before && (local > active_after || (!backwards && at(local, active_after) && !at_end));
+    let at = |a: f64, b: f64| if at_start || at_end { (a - b).abs() < 1e-5 } else { a == b };
+    let at_start_hit = at_start && at(local, before_active);
+    let at_end_hit = at_end && at(local, active_after);
+    let phase_before = (local < before_active && !at_start_hit) || (backwards && at(local, before_active) && !at_start);
+    let phase_after = !phase_before && ((local > active_after && !at_end_hit) || (!backwards && at(local, active_after) && !at_end));
     let active_time = if phase_before {
         match timing.fill {
             Fill::Backwards | Fill::Both => (local - timing.delay).max(0.0),
             _ => return None,
         }
     } else if !phase_after {
-        local - timing.delay
+        (local - timing.delay).min(active).max(0.0)
     } else {
         match timing.fill {
             Fill::Forwards | Fill::Both => (local - timing.delay).min(active).max(0.0),
@@ -269,7 +270,7 @@ fn scroll_time(page: &PageDom, r: &ScrollRef) -> Option<f64> {
         return None;
     }
     let layout = page.try_layout()?;
-    let (offset, start, end) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset)?;
+    let (offset, start, end, _) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset)?;
     if end > start {
         Some((offset - start) / (end - start) * 100.0)
     } else if r.subject.is_some() {
@@ -281,15 +282,22 @@ fn scroll_time(page: &PageDom, r: &ScrollRef) -> Option<f64> {
 
 /// Whether the scroll position of `r`'s timeline is at the start or the end of its scroll range
 /// (a view progress timeline's end is not known here: false).
-fn scroll_bounds(page: &PageDom, r: &ScrollRef) -> (bool, bool) {
+fn scroll_bounds(page: &PageDom, r: &ScrollRef, s: &Scripted) -> (bool, bool) {
     if r.inactive {
         return (false, false);
     }
     let Some(layout) = page.try_layout() else { return (false, false) };
-    let Some((offset, _, end)) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset) else {
+    let Some((offset, _, _, scroll_max)) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset) else {
         return (false, false);
     };
-    (offset <= 0.0, r.subject.is_none() && offset >= end)
+    let duration = s.timing.duration.max(0.0);
+    let active = if duration == 0.0 || s.timing.iterations == 0.0 { 0.0 } else { duration * s.timing.iterations };
+    let end = (s.timing.delay + active + s.timing.end_delay).max(0.0);
+    let active_after = (s.timing.delay + active).min(end).max(0.0);
+    let unclamped = scroll_time(page, r).and_then(|tt| Some((tt - s.start?) * s.rate));
+    let at_start = offset <= 0.0 || (s.rate == -1.0 && offset >= scroll_max);
+    let at_end = offset >= scroll_max && unclamped.is_none_or(|u| u <= active_after + 1e-5);
+    (at_start, at_end)
 }
 
 impl Scripted {
@@ -1033,7 +1041,10 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             None => (t.local_ms(now), 1.0, own_timing, t.is_paused()),
         };
         let Some(local) = clock.local(&timing, local, rate) else { continue };
-        let bounds = overrides.get(&t.id()).and_then(|s| s.scroll.as_ref()).map_or((false, false), |r| scroll_bounds(page, r));
+        let bounds = overrides
+            .get(&t.id())
+            .and_then(|s| s.scroll.as_ref().map(|r| scroll_bounds(page, r, s)))
+            .unwrap_or((false, false));
         let Some((p, level)) = in_effect_or_current_bounded(&timing, local, rate, settled, bounds) else { continue };
         let moves = p.moving && !held;
         motion.add(moves, remaining_ms(&timing, local, rate), || match overrides.get(&t.id()) {
@@ -1096,7 +1107,7 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         let Some(el) = s.el else { continue };
         let Some(local) = s.current_on(page, now) else { continue };
         let Some(local) = clock.local(&s.timing, local, s.rate) else { continue };
-        let bounds = s.scroll.as_ref().map_or((false, false), |r| scroll_bounds(page, r));
+        let bounds = s.scroll.as_ref().map_or((false, false), |r| scroll_bounds(page, r, s));
         let Some((p, level)) = in_effect_or_current_bounded(&s.timing, local, s.rate, settled, bounds) else { continue };
         // (One on a progress-based timeline moves with scrolling: the stamp follows the scroll.)
         let moves = p.moving && s.hold.is_none() && s.rate != 0.0 && s.scroll.is_none();

@@ -334,15 +334,17 @@
     const beforeActive = Math.max(Math.min(t.delay, end), 0);
     const activeAfter = Math.max(Math.min(t.delay + active, end), 0);
     const [atStart, atEnd] = bounds || [false, false];
-    const at = (a, b) => (atStart || atEnd ? Math.abs(a - b) < 1e-9 : a === b);
-    if (localTime < beforeActive || (backwards && at(localTime, beforeActive) && !atStart)) out.phase = 'before';
-    else if (localTime > activeAfter || (!backwards && at(localTime, activeAfter) && !atEnd)) out.phase = 'after';
+    const at = (a, b) => (atStart || atEnd ? Math.abs(a - b) < 1e-5 : a === b);
+    const atStartHit = atStart && at(localTime, beforeActive);
+    const atEndHit = atEnd && at(localTime, activeAfter);
+    if ((localTime < beforeActive && !atStartHit) || (backwards && at(localTime, beforeActive) && !atStart)) out.phase = 'before';
+    else if ((localTime > activeAfter && !atEndHit) || (!backwards && at(localTime, activeAfter) && !atEnd)) out.phase = 'after';
     else out.phase = 'active';
     let activeTime = null;
     if (out.phase === 'before') {
       if (fill === 'backwards' || fill === 'both') activeTime = Math.max(localTime - t.delay, 0);
     } else if (out.phase === 'active') {
-      activeTime = localTime - t.delay;
+      activeTime = Math.max(Math.min(localTime - t.delay, active), 0);
     } else if (fill === 'forwards' || fill === 'both') {
       activeTime = Math.max(Math.min(localTime - t.delay, active), 0);
     }
@@ -999,7 +1001,7 @@
     const at = (r, dflt) => {
       if (r === 'normal') return dflt;
       const [lo, hi] = r.rangeName === null || st.subject === null ? [start, end] : named[r.rangeName];
-      const px = r.offset[1] === 'percent' ? lo + (hi - lo) * r.offset[0] / 100
+      const px = r.offset[1] === 'percent' ? (r.offset[0] === 0 ? lo : r.offset[0] === 100 ? hi : lo + (hi - lo) * r.offset[0] / 100)
         : r.offset[1] === 'calc' ? lo + (hi - lo) * r.offset[0] / 100 + r.offset[2]
         : lo + r.offset[0];
       return (px - start) / length * 100;
@@ -1306,7 +1308,15 @@
     if (anim && progressBased(anim)) {
       const st = timelines.get(anim.timeline);
       const state = stateOf(st);
-      if (state) bounds = [state[0] <= 0 || (rate === -1 && state[0] >= state[2]), st.subject === null && state[0] >= state[2]];
+      if (state) {
+        const t = timingOn(effect);
+        const activeAfter = Math.max(Math.min(t.delay + activeDuration(t), endTime(t)), 0);
+        const tt = timelineTime(anim.timeline);
+        const unclamped = tt !== null && anim.startTime !== null ? (tt - anim.startTime) * rate : localTime;
+        const atStart = state[0] <= 0 || (rate === -1 && state[0] >= state[7]);
+        const atEnd = state[0] >= state[7] && (unclamped === null || unclamped <= activeAfter + 1e-5);
+        bounds = [atStart, atEnd];
+      }
     }
     const c = computeTiming(timingOn(effect), localTime, rate, bounds);
     c.localTime = localTime;

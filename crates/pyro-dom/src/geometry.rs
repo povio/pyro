@@ -1335,7 +1335,7 @@ pub trait GeometrySource {
         _pseudo: u8,
         _axis: u8,
         _inset: [(u8, f64); 2],
-    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64)> {
+    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64, f64)> {
         None
     }
     fn named_timeline(
