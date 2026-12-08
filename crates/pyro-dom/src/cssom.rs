@@ -720,6 +720,7 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
             maps[4].set(entry.name.to_string(), std::iter::once(entry.value.0).chain(entry.value.1).collect());
         }
         for entry in rule.styleset { maps[5].set(entry.name.to_string(), entry.value.0); }
+        for entry in rule.historical_forms { maps[6].set(entry.name.to_string(), vec![entry.value.0]); }
         return Some(ParsedRule::Features(FeatureRule {
             family: rule.family_names.to_css_string(), display: rule.font_display.map(|v| v.to_css_string()), maps,
         }));

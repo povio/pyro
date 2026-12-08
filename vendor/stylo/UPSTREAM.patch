@@ -2039,7 +2039,7 @@ diff -ruN a/error_reporting.rs b/error_reporting.rs
                  parse_error_to_str(err, f)
 diff -ruN a/font_face.rs b/font_face.rs
 --- a/font_face.rs	2026-11-11 19:55:57
-+++ b/font_face.rs	2026-11-23 06:58:46
++++ b/font_face.rs	2026-12-08 03:51:34
 @@ -118,6 +118,14 @@
  }
  
@@ -2055,12 +2055,10 @@ diff -ruN a/font_face.rs b/font_face.rs
      /// Parse a single font-technology keyword and return its flag.
      pub fn parse_one(input: &mut Parser) -> Result<Self, ParseError> {
          Ok(try_match_ident_ignore_ascii_case! { input,
-@@ -297,6 +305,32 @@
-     Swap,
-     Fallback,
+@@ -299,6 +307,32 @@
      Optional,
-+}
-+
+ }
+ 
 +#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToCss, ToShmem)]
 +#[allow(missing_docs)]
 +pub enum FaceRange<T> {
@@ -2085,9 +2083,23 @@ diff -ruN a/font_face.rs b/font_face.rs
 +            Self::Explicit(range) => Some(range),
 +        }
 +    }
- }
- 
++}
++
  macro_rules! impl_range {
+     ($range:ident, $component:ident) => {
+         impl Parse for $range {
+@@ -440,7 +474,10 @@
+             Self::Oblique(ref first, ref second) => {
+                 // Not first.is_zero() because we don't want to serialize
+                 // `oblique calc(0deg)` as `normal`.
+-                if *first == Angle::zero() && first == second {
++                // pyro: a literal zero in any unit (`0rad`) is `normal` too, not a `calc()`
++                // (`as_no_calc()` is `None` for it): WPT css-fonts `variations/at-font-face-descriptors`.
++                let literal = |a: &Angle| a.as_no_calc().map(|a| a.degrees());
++                if literal(first) == Some(0.0) && literal(first) == literal(second) {
+                     return dest.write_str("normal");
+                 }
+                 dest.write_str("oblique")?;
 diff -ruN a/gecko/wrapper.rs b/gecko/wrapper.rs
 --- a/gecko/wrapper.rs	2026-11-11 19:55:57
 +++ b/gecko/wrapper.rs	2026-11-23 06:58:46
@@ -14174,7 +14186,7 @@ diff -ruN a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
          if !style
 diff -ruN a/stylesheets/font_feature_values_rule.rs b/stylesheets/font_feature_values_rule.rs
 --- a/stylesheets/font_feature_values_rule.rs	2026-11-11 19:55:57
-+++ b/stylesheets/font_feature_values_rule.rs	2026-11-23 06:58:46
++++ b/stylesheets/font_feature_values_rule.rs	2026-12-08 03:50:58
 @@ -234,6 +234,8 @@
              /// Family names cannot contain generic families. FamilyName
              /// also accepts only non-generic names.
@@ -14243,6 +14255,17 @@ diff -ruN a/stylesheets/font_feature_values_rule.rs b/stylesheets/font_feature_v
              fn parse_qualified(&self) -> bool { true }
          }
      }
+@@ -477,5 +493,10 @@
+                  Specifies a feature name that will work with the character-variant() \
+                  functional notation of font-variant-alternates. The value can be a list."]
+         "styleset" styleset / Styleset / NS_FONT_VARIANT_ALTERNATES_STYLESET: VectorValues,
++
++        #[doc = "A @historical-forms block. \
++                 Specifies a feature name that will work with the historical-forms \
++                 value of font-variant-alternates. It serializes last."]
++        "historical-forms" historical_forms / HistoricalForms / NS_FONT_VARIANT_ALTERNATES_HISTORICAL_FORMS: SingleValue,
+     ]
+ }
 diff -ruN a/stylesheets/font_palette_values_rule.rs b/stylesheets/font_palette_values_rule.rs
 --- a/stylesheets/font_palette_values_rule.rs	2026-11-11 19:55:57
 +++ b/stylesheets/font_palette_values_rule.rs	2026-11-16 15:05:29

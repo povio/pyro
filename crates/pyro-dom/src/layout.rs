@@ -5604,7 +5604,21 @@ impl Layout {
                     (!(align.is_empty() || align == "none")).then_some((b, pseudo, align))
                 })
                 .collect::<Vec<_>>();
-            if !element_area && pseudo_boxes.is_empty() {
+            // pyro: the `::column` boxes of a multi-column scroll container below this scroller:
+            // each of its axes that does not scroll (`overflow: auto clip`) hands them to the
+            // scroller above on that axis (CSS Scroll Snap 2 "single-axis scroll containers";
+            // WPT css-scroll-snap `single-axis-003`, `-008`).
+            let mut columns: Vec<[f64; 4]> = Vec::new();
+            if !is_scroller
+                && (snap_x || snap_y)
+                && (!matches!(value(id, "column-count").as_str(), "auto" | "")
+                    || !matches!(value(id, "column-width").as_str(), "auto" | ""))
+            {
+                if let Some(source) = source {
+                    columns = source.column_boxes(crate::snapshot::render_key(id));
+                }
+            }
+            if !element_area && pseudo_boxes.is_empty() && columns.is_empty() {
                 continue;
             }
             // Which axes of this scroller own the area. Each axis has its own scroll container: the
@@ -5650,6 +5664,19 @@ impl Layout {
             let own = if is_scroller { [true, true] } else { [owns_axis("overflow-x"), owns_axis("overflow-y")] };
             if !own[0] && !own[1] {
                 continue;
+            }
+            if !columns.is_empty() {
+                let column_own = ["overflow-x", "overflow-y"]
+                    .map(|overflow| matches!(value(id, overflow).as_str(), "" | "visible" | "clip"));
+                let column_own = [own[0] && column_own[0], own[1] && column_own[1]];
+                let align = self.computed_pseudo_style_value(dom, id, &style::selector_parser::PseudoElement::Column, "scroll-snap-align");
+                if (column_own[0] || column_own[1]) && !align.is_empty() && align != "none" {
+                    let r = self.bounding_client_rect(dom, id);
+                    for (index, [cx, cy, cw, ch]) in columns.iter().copied().enumerate() {
+                        let rect = Rect { x: r.x + cx, y: r.y + cy, width: cw, height: ch };
+                        push_area((id, Some(index)), rect, [0.0; 4], &align, false, column_own);
+                    }
+                }
             }
             if element_area {
                 let r = self.bounding_client_rect(dom, id);
