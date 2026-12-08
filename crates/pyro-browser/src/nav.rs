@@ -67,6 +67,8 @@ struct DocFacts {
     /// Snapshotted blob body stored when a `blob:` URL entry is committed, so reloading or
     /// traversing back to that entry still succeeds after `URL.revokeObjectURL`.
     blob_body: Option<(std::sync::Arc<Vec<u8>>, String)>,
+    /// Form submission body and Content-Type for POST navigations (`reload` / `history.go`).
+    post_body: Option<(Vec<u8>, String)>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -816,7 +818,8 @@ impl PageNav {
                 let about_base_url = e.facts.about_base_url.take();
                 let local_csp = e.facts.local_csp.take();
                 let blob_body = e.facts.blob_body.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body };
+                let post_body = e.facts.post_body.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -1078,7 +1081,8 @@ impl PageNav {
                     let about_base_url = e.facts.about_base_url.take();
                     let local_csp = e.facts.local_csp.take();
                     let blob_body = e.facts.blob_body.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body };
+                    let post_body = e.facts.post_body.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1227,6 +1231,19 @@ impl PageNav {
         if let Some(entry) = st.entries.get_mut(idx) {
             entry.facts.blob_body = body;
         }
+    }
+
+    pub(crate) fn set_current_post_body(&self, body: Option<(Vec<u8>, String)>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.post_body = body;
+        }
+    }
+
+    pub(crate) fn current_post_body(&self) -> Option<(Vec<u8>, String)> {
+        let st = self.state.borrow();
+        st.entries.get(st.index).and_then(|e| e.facts.post_body.clone())
     }
 
     pub(crate) fn blob_body_for_url(&self, url: &str) -> Option<(bytes::Bytes, String)> {
@@ -1643,8 +1660,13 @@ impl PageNav {
             {
                 return;
             }
+            let post = if history == HistoryHandling::Reload {
+                b.doc(page).and_then(|d| d.nav.current_post_body())
+            } else {
+                None
+            };
             let opts = NavigateOpts {
-                post: None,
+                post,
                 url,
                 reason: NavigationReason::Script,
                 cdp_request_id: None,
@@ -2805,7 +2827,7 @@ fn apply_traversal(
             return true;
         }
         let opts = NavigateOpts {
-            post: None,
+            post: entry.facts.post_body.clone(),
             url: entry.url.clone(),
             reason: NavigationReason::History,
             cdp_request_id: None,

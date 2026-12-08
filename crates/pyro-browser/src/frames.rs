@@ -1411,6 +1411,7 @@ impl FrameHost {
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,
+                pending_post_dropped: None,
                 load: None,
                 stylesheets: Default::default(),
                 images: Default::default(),

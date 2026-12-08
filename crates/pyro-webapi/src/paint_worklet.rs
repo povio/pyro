@@ -534,6 +534,7 @@ impl Settle {
                 "TypeError" => Some(pyro_js::JsError::Type(msg.into()).to_value(&cs)),
                 "RangeError" => Some(pyro_js::JsError::Range(msg.into()).to_value(&cs)),
                 "ReferenceError" => Some(pyro_js::JsError::Reference(msg.into()).to_value(&cs)),
+                "AbortError" => Some(pyro_js::JsError::dom("AbortError", &msg).to_value(&cs)),
                 _ => None,
             }
         });

@@ -701,6 +701,8 @@ pub struct DocumentState {
     /// it committed does not take its place (Chrome: `f.submit();
     /// history.back()` submits, as `history.back(); f.submit()` does).
     pub(crate) pending_planned: Option<LoaderId>,
+    /// Loader id whose POST body was rewritten to GET by a 301/302/303 redirect.
+    pub(crate) pending_post_dropped: Option<LoaderId>,
     pub(crate) load: Option<loader::DocumentLoad>,
     /// HTML "list of scripts that will execute in order as soon as possible".
     pub(crate) in_order_scripts: loader::InOrderScripts,
@@ -2271,6 +2273,7 @@ impl Browser {
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,
+                pending_post_dropped: None,
                 nav,
                 load: None,
                 stylesheets: Default::default(),

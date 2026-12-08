@@ -431,8 +431,11 @@ impl crate::navigator_extras::ContextServices {
         for registration in doomed.iter().chain(&pending) {
             release_clients(self, registration);
         }
-        let mut count = doomed.iter().filter(|r| unregister(r)).count();
-        for registration in &pending {
+        let mut count = 0;
+        for registration in doomed.iter().chain(&pending) {
+            if !registration.uninstalling.replace(true) {
+                self.service_workers.remove(registration);
+            }
             registration.clear_and_notify();
             count += 1;
         }
@@ -1198,19 +1201,7 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
         set_controller(&client, inherited);
     }
     if let Some(frame_id) = page.request_context().frame_id {
-        let matched: Vec<PendingNavigate> = PENDING_NAVIGATES.with(|list| {
-            let mut list = list.borrow_mut();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < list.len() {
-                if list[i].frame_id == frame_id {
-                    out.push(list.remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            out
-        });
+        let matched = take_pending_navigates(&frame_id);
         for nav in matched {
             if let Some(version) = VERSIONS.with(|v| v.borrow().get(&nav.version_id).and_then(Weak::upgrade)) {
                 let json = if client.origin == nav.sw_origin { client_json(&client) } else { "null".to_owned() };
@@ -1329,6 +1320,35 @@ pub fn drop_reserved(services: &crate::navigator_extras::ContextServices, frame:
     });
     for id in dropped {
         drop(take_pending_client_messages(&id));
+    }
+    fail_client_navigate(frame);
+}
+
+fn take_pending_navigates(frame_id: &str) -> Vec<PendingNavigate> {
+    PENDING_NAVIGATES.with(|list| {
+        let mut list = list.borrow_mut();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < list.len() {
+            if list[i].frame_id == frame_id {
+                out.push(list.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    })
+}
+
+/// Settles any pending `WindowClient.navigate()` on `frame_id` as failed (`TypeError`)
+/// when its navigation fails or is detached before committing.
+pub fn fail_client_navigate(frame_id: &str) {
+    for nav in take_pending_navigates(frame_id) {
+        if let Some(version) = VERSIONS.with(|v| v.borrow().get(&nav.version_id).and_then(Weak::upgrade)) {
+            version.run(move |s, _| {
+                crate::service_worker_scope::reply(s, nav.query_id, Err(("TypeError".into(), "Navigation failed.".into())))
+            });
+        }
     }
 }
 

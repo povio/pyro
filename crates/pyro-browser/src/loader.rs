@@ -1375,8 +1375,13 @@ impl ResourceLoader for NetLoader {
                     }
                 }
             }
-            pyro_net::ResponseEvent::Redirect { from, to, headers, .. } => {
+            pyro_net::ResponseEvent::Redirect { from, to, status, headers } => {
                 if document {
+                    if matches!(status.as_u16(), 301..=303) {
+                        if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
+                            let _ = handle.post(move |b: &mut Browser| b.drop_pending_post(eh_page, &fid, &lid));
+                        }
+                    }
                     if from.origin() != to.origin() {
                         early_hints_seen = false;
                         if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
@@ -3152,6 +3157,7 @@ impl ModuleFetcher for PageModuleFetcher {
         let worklet_credentials = self.worklet_credentials;
         let worklet_referrer_policy = self.worklet_referrer_policy;
         // Recorded in the worklet's module map as being fetched from now on.
+        let is_worklet = self.worklet_modules.is_some();
         let worklet_entry = self.worklet_modules.clone().map(|(modules, graph)| WorkletEntry::new(modules, &url, graph));
         module_trace!("requested {url} (referrer {referrer_key:?})");
         let request = RefCell::new(Some(request));
@@ -3195,6 +3201,10 @@ impl ModuleFetcher for PageModuleFetcher {
                     .unwrap_or_else(|| traced.clone());
                 let settle = |request: ModuleRequest| match &res {
                     Ok(text) => pyro_webapi::module_script::complete_with_base(&scope, request, text, Some(&response_base)),
+                    Err(e) if is_worklet => request.reject(
+                        &scope,
+                        &JsError::dom("AbortError", format!("Failed to fetch worklet module: {traced} ({e})")),
+                    ),
                     Err(e) => request.reject(
                         &scope,
                         &JsError::type_error(format!("Failed to fetch dynamically imported module: {traced} ({e})")),
@@ -3712,10 +3722,20 @@ impl Browser {
         let cancel = state.pending_cancel.take();
         state.pending_script = None;
         state.pending_planned = None;
+        state.pending_post_dropped = None;
         drop(state);
         drop(cancel);
         if let Some(loader) = pending {
             self.forget_network_activity(page, &loader);
+        }
+    }
+
+    pub(crate) fn drop_pending_post(&mut self, page_id: crate::PageId, frame_id: &str, loader_id: &str) {
+        let Some(frame_key) = self.page(page_id).and_then(|p| p.frames.key_of(frame_id)) else { return };
+        if let Some(mut doc) = self.doc_mut(frame_key) {
+            if doc.pending_loader.as_ref().is_some_and(|l| l.0 == loader_id) {
+                doc.pending_post_dropped = Some(LoaderId(loader_id.to_owned()));
+            }
         }
     }
 
@@ -3863,6 +3883,13 @@ impl Browser {
             .map(|(_, dom, guard)| (dom, guard))
             .or(nav_guard);
         let delayed_prerender = self.delayed_prerender_frames.remove(&page);
+        let mut opts = opts;
+        if opts.post.is_none() {
+            opts.post = self.take_popup_post(page, &opts.url);
+        }
+        if let Some(mut p) = self.doc_mut(page) {
+            p.pending_post_dropped = None;
+        }
         let req = FetchRequest {
             csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
             required_csp: requirement.as_ref().map(|r| r.policy.clone()),
@@ -3885,7 +3912,7 @@ impl Browser {
             parser_priority: false,
             render_blocking: false,
             credentials: None,
-            post: opts.post.clone().or_else(|| self.take_popup_post(page, &opts.url)),
+            post: opts.post.clone(),
             url: opts.url.clone(),
             kind: if page.child.is_some() { ResourceKind::Iframe } else { ResourceKind::Document },
             page: page.page,
@@ -4034,6 +4061,9 @@ impl Browser {
                     Ok(resource) if (200..300).contains(&resource.status) || resource.status == 0 => {
                         b.note_requested_popup_url(page, &opts);
                         let mut opts = opts;
+                        if b.doc_mut(page).is_some_and(|mut p| p.pending_post_dropped.take().as_ref() == Some(&loader_id)) {
+                            opts.post = None;
+                        }
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
                         match b.begin_document(page, &opts, loader_id.clone(), resource, history) {
@@ -4045,6 +4075,9 @@ impl Browser {
                         // Error pages still commit in browsers; keep their body.
                         b.note_requested_popup_url(page, &opts);
                         let mut opts = opts;
+                        if b.doc_mut(page).is_some_and(|mut p| p.pending_post_dropped.take().as_ref() == Some(&loader_id)) {
+                            opts.post = None;
+                        }
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
                         if let Err(e) = b.begin_document(page, &opts, loader_id.clone(), resource, history) {
@@ -4419,6 +4452,7 @@ impl Browser {
         history: HistoryHandling,
     ) {
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };
+        pyro_webapi::fail_client_navigate(&frame_id.0);
         self.forget_network_activity(page, &loader_id);
         self.emit(
             page.page,
@@ -4502,6 +4536,7 @@ impl Browser {
         error: String,
     ) {
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };
+        pyro_webapi::fail_client_navigate(&frame_id.0);
         // The activation this navigation carried dies with it: no later commit may take it.
         if let Some(state) = self.doc(page) {
             state.nav.directive_gesture.set(None);
@@ -5108,6 +5143,9 @@ impl Browser {
             if let Some(d) = self.doc(page) {
                 d.nav.set_current_blob_body(Some((resource.body.clone(), resource.mime.clone())));
             }
+        }
+        if let Some(d) = self.doc(page) {
+            d.nav.set_current_post_body(if !error_document { opts.post.clone() } else { None });
         }
         // The document's own `Connection-Allowlist` (a local-scheme document's, inherited just above,
         // stands: its resource carries none).

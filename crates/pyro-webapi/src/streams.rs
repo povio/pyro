@@ -38,6 +38,9 @@ const SLOTS: &str = r"(() => {
   const maps = new Map();
   const isObject = (o) => (typeof o === 'object' && o !== null) || typeof o === 'function';
   return (origin, name) => {
+    if (name === null) {
+      return typeof origin === 'string' && maps.has(origin + ' ReadableStream.s');
+    }
     let map;
     if (typeof origin === 'string') {
       const key = origin + ' ' + name;
@@ -186,6 +189,14 @@ fn existing<'s>(s: &Scope<'s>, page: &Rc<PageDom>, value: Value<'s>) -> JsResult
     Ok(None)
 }
 
+/// Whether any realm of `page`'s origin has loaded its streams module (and thus may have
+/// created a `ReadableStream` that another realm's `fetch()` receives).
+fn origin_has_streams(s: &Scope<'_>, page: &PageDom) -> JsResult<bool> {
+    let Some(origin) = crate::storage::document_origin(page) else { return Ok(false) };
+    let slots = s.agent_value("streams.slot", SLOTS)?.as_object().ok_or_else(unavailable)?;
+    Ok(slots.call(None, &[s.string(&origin), s.null()])?.to_bool())
+}
+
 /// Calls module helper `name`.
 pub(crate) fn helper<'s>(s: &Scope<'s>, page: &Rc<PageDom>, name: &str, args: &[Value<'s>]) -> JsResult<Value<'s>> {
     let module = module(s, page)?;
@@ -199,7 +210,7 @@ pub(crate) fn helper<'s>(s: &Scope<'s>, page: &Rc<PageDom>, name: &str, args: &[
 /// run twice), so they do not take a stream of another window as a streaming body.
 pub(crate) fn fetch_stream_body<'s>(s: &Scope<'s>, input: Value<'s>, init: Value<'s>) -> JsResult<Option<Value<'s>>> {
     let page = crate::target::page_of(s)?;
-    if existing(s, &page, s.undefined())?.is_none() {
+    if existing(s, &page, s.undefined())?.is_none() && !origin_has_streams(s, &page)? {
         return Ok(None);
     }
     let body = match init.as_object() {
