@@ -6779,9 +6779,23 @@ impl Browser {
     /// is cancelled (HTML "stop loading"), as Chrome cancels one; one an
     /// automation client started commits. Runs as a task queued by the
     /// open, so a navigation a script queued after it has not started yet.
-    pub(crate) fn document_reopened(&mut self, page: FrameKey) {
+    pub(crate) fn document_reopened(&mut self, page: FrameKey, sync_leaving: bool) {
+        let navigating = sync_leaving
+            || self
+                .doc(page)
+                .is_some_and(|d| d.pending_loader.is_some() || d.nav.leaving_document() || d.refresh.has_immediate());
         self.stop_script_navigation(page);
+        if navigating {
+            self.cancel_pending_document(page);
+        }
         let Some(mut state) = self.doc_mut(page) else { return };
+        let dom = navigating.then(|| state.main_frame.page_dom.clone()).flatten();
+        if navigating {
+            state.images.abort_pending();
+            if state.refresh.has_immediate() {
+                state.refresh.cancel();
+            }
+        }
         state.main_frame.dom_content_loaded = false;
         state.main_frame.loaded = false;
         if let Some(load) = &mut state.load {
@@ -6794,6 +6808,9 @@ impl Browser {
             load.deferred.clear();
         }
         drop(state);
+        if let Some(dom) = dom {
+            pyro_webapi::lifecycle::stop_document_loads(&dom);
+        }
         self.sync_root(page.page);
     }
 

@@ -1010,7 +1010,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         secure
             && url.scheme() != "data"
             && page.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
-            && (start.service.is_some() || (!start.shared_worker && start.creator_cross_origin_isolated)),
+            && (start.service.is_some() || start.shared_worker || start.creator_cross_origin_isolated),
     );
     let step = if page.is_cross_origin_isolated() { 0.0078125 } else { 0.125 };
     let origin_wall_ms = (origin_wall_ms / step).floor() * step;

@@ -137,6 +137,17 @@ impl Hooks {
     }
 }
 
+/// Collects every active `PageDom` in `host`'s frame tree (optionally excluding `exclude`).
+fn collect_tree_pages(host: &crate::frames::FrameHost, exclude: Option<FrameKey>, out: &mut Vec<Rc<pyro_webapi::PageDom>>) {
+    let mut stack = vec![FrameKey { page: host.page, child: None }];
+    while let Some(key) = stack.pop() {
+        if Some(key) != exclude {
+            out.extend(host.page_dom(key));
+        }
+        stack.extend(host.child_keys(key));
+    }
+}
+
 impl PageHooks for Hooks {
     fn container(&self) -> pyro_webapi::FrameContainer {
         use pyro_webapi::FrameContainer;
@@ -202,14 +213,38 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return Vec::new();
         }
-        let top = FrameKey { page: self.page.page, child: None };
         let mut out = Vec::new();
-        let mut stack = vec![top];
-        while let Some(key) = stack.pop() {
-            if key != self.page {
-                out.extend(host.page_dom(key));
+        collect_tree_pages(&host, Some(self.page), &mut out);
+        out
+    }
+    fn browsing_context_group_pages(&self) -> Vec<Rc<pyro_webapi::PageDom>> {
+        let Some(host) = self.frames.upgrade() else { return Vec::new() };
+        if !host.matches(self.page, &self.loader) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        collect_tree_pages(&host, Some(self.page), &mut out);
+        let mut seen = vec![host.page];
+        for peer in host.dom_group() {
+            if !seen.contains(&peer.page) {
+                seen.push(peer.page);
+                collect_tree_pages(&peer, None, &mut out);
             }
-            stack.extend(host.child_keys(key));
+        }
+        let mut cur = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+        while let Some(opener) = cur {
+            if seen.contains(&opener.page) {
+                break;
+            }
+            seen.push(opener.page);
+            collect_tree_pages(&opener, None, &mut out);
+            for peer in opener.dom_group() {
+                if !seen.contains(&peer.page) {
+                    seen.push(peer.page);
+                    collect_tree_pages(&peer, None, &mut out);
+                }
+            }
+            cur = opener.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
         }
         out
     }
@@ -697,11 +732,15 @@ impl PageHooks for Hooks {
                 child.main_frame.loaded = false;
             }
         }
+        let sync_leaving = host
+            .as_ref()
+            .and_then(|host| host.nav(self.page))
+            .is_some_and(|nav| nav.leaving_document());
         let page = self.page;
         let loader = self.loader.clone();
         self.sched.post(TaskSource::DomManipulation, move |b| {
             if b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) {
-                b.document_reopened(page);
+                b.document_reopened(page, sync_leaving);
             }
         });
     }

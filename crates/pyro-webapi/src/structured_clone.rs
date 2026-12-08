@@ -657,6 +657,9 @@ enum CodecResource {
     },
     /// A transferred `MediaStreamTrack` (Window <-> DedicatedWorker).
     MediaStreamTrack(crate::media_stream::TransferredTrack),
+    /// A `SharedArrayBuffer` serialized for `postMessage` / `BroadcastChannel` where
+    /// cross-VM shared backing memory is not supported (always fails on delivery with `DataCloneError` -> `messageerror`).
+    SharedMemoryDenied,
 }
 
 /// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
@@ -733,6 +736,7 @@ impl CodecResource {
             Self::Module { bytes, .. } => crate::encoding::uint8_array(s, bytes),
             Self::MediaSourceHandle { bridge, .. } => crate::media_source::make_handle(s, bridge.clone()),
             Self::MediaStreamTrack(track) => track.wrap(s),
+            Self::SharedMemoryDenied => Err(JsError::dom("DataCloneError", "Shared memory cannot cross agent clusters.")),
         }
     }
 
@@ -744,6 +748,7 @@ impl CodecResource {
             Self::Module { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaSourceHandle { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaStreamTrack(track) => track.readable_in(page),
+            Self::SharedMemoryDenied => false,
         }
     }
 
@@ -755,12 +760,16 @@ impl CodecResource {
             Self::Module { bytes, .. } => bytes.len(),
             Self::MediaSourceHandle { .. } => 0,
             Self::MediaStreamTrack(_) => 0,
+            Self::SharedMemoryDenied => 0,
         }
     }
 
     /// Whether deserializing it needs WebCodecs exposed in the receiving realm.
     fn needs_webcodecs(&self) -> bool {
-        !matches!(self, Self::Module { .. } | Self::MediaSourceHandle { .. } | Self::MediaStreamTrack(_))
+        !matches!(
+            self,
+            Self::Module { .. } | Self::MediaSourceHandle { .. } | Self::MediaStreamTrack(_) | Self::SharedMemoryDenied
+        )
     }
 }
 
@@ -1045,6 +1054,14 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             };
             let index = WIRE_CODECS.with_borrow_mut(|codecs| {
                 codecs.push(CodecResource::MediaStreamTrack(track));
+                codecs.len() - 1
+            });
+            Ok(s.number(index as f64))
+        }
+        // A SharedArrayBuffer marker for cross-VM postMessage/BroadcastChannel delivery (`messageerror`).
+        32 => {
+            let index = WIRE_CODECS.with_borrow_mut(|codecs| {
+                codecs.push(CodecResource::SharedMemoryDenied);
                 codecs.len() - 1
             });
             Ok(s.number(index as f64))

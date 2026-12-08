@@ -93,6 +93,9 @@ pub struct PageDom {
     pub dom: DomRef,
     id: u64,
     disposed: Cell<bool>,
+    /// True once this document was replaced in its navigable by another document
+    /// (HTML "active document": such a document is no longer active even while lingering).
+    navigated_away: Cell<bool>,
     /// SVG `<use>` elements with an instance, and a fingerprint of what each
     /// mirrors (`svg_use`).
     pub(crate) use_hosts: RefCell<Vec<(NodeId, u64)>>,
@@ -257,6 +260,9 @@ pub struct PageDom {
     /// Window event-target keys (document -> window parent in event paths).
     /// (document, Window event-target key) pairs.
     pub(crate) window_keys: RefCell<Vec<(NodeId, TargetKey)>>,
+    /// Window event-target keys retained after `detach()` so `document.open()`
+    /// on an active-but-not-fully-active document can still clear Window listeners.
+    retired_window_keys: RefCell<Vec<(NodeId, TargetKey)>>,
     /// Per-realm plain object holding Window listeners (page realms use the
     /// default JSC global, which cannot carry private properties).
     pub(crate) window_holders: RefCell<FxHashMap<RealmId, Persistent>>,
@@ -1082,6 +1088,11 @@ pub trait PageHooks {
     fn frame_tree(&self) -> Vec<Rc<PageDom>> {
         Vec::new()
     }
+    /// Every other live document in this document's browsing context group (same top-level
+    /// frame tree, opener chain, and open popups), for cross-frame/popup target-name lookup.
+    fn browsing_context_group_pages(&self) -> Vec<Rc<PageDom>> {
+        self.frame_tree()
+    }
     /// The serialized origin of the top-level document of this document's frame tree (the
     /// embedding origin of the Storage Access API); `None` when the embedder cannot tell.
     fn top_level_origin(&self) -> Option<String> {
@@ -1481,6 +1492,7 @@ impl PageDom {
             dom,
             id: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
             disposed: Cell::new(false),
+            navigated_away: Cell::new(false),
             use_hosts: RefCell::new(Vec::new()),
             form_past_names: RefCell::default(),
             detached: Cell::new(false),
@@ -1548,6 +1560,7 @@ impl PageDom {
             node_wrappers: RefCell::new(Vec::new()),
             new_property_pins: RefCell::new(Vec::new()),
             window_keys: RefCell::new(Vec::new()),
+            retired_window_keys: RefCell::new(Vec::new()),
             window_holders: RefCell::new(FxHashMap::default()),
             same_objects: RefCell::new(FxHashMap::default()),
             viewport_targets: RefCell::new(Vec::new()),
@@ -2127,6 +2140,17 @@ impl PageDom {
         self.sequential_start_column.set(None);
     }
 
+    /// Whether this document is still its navigable's active document (not disposed and not
+    /// replaced by a committed navigation).
+    pub fn is_active_document(&self) -> bool {
+        !self.disposed.get() && !self.navigated_away.get()
+    }
+
+    /// Marks this document as replaced by a navigation in its navigable.
+    pub fn set_navigated_away(&self) {
+        self.navigated_away.set(true);
+    }
+
     /// HTML "fully active", as far as script of the document can tell: the
     /// document was not replaced by a navigation and its frame was not
     /// removed. Callbacks of a document that is not fully active do not run
@@ -2335,6 +2359,7 @@ impl PageDom {
         drop(self.reflected_url_base.take());
         crate::custom::release_document(self);
         let windows = self.window_keys.take();
+        self.retired_window_keys.borrow_mut().extend(windows.iter().copied());
         let mut dom = self.dom.borrow_mut();
         for (doc, key) in windows {
             dom.set_document_window(doc, None);
@@ -3949,6 +3974,17 @@ impl PageDom {
     pub fn window_target(&self) -> Option<TargetKey> {
         let doc = self.document();
         self.window_keys.borrow().iter().find(|(d, _)| *d == doc).map(|(_, k)| *k)
+    }
+
+    /// All Window event-target keys ever bound for `doc`, including after `detach()`.
+    pub(crate) fn window_keys_for(&self, doc: NodeId) -> Vec<TargetKey> {
+        self.window_keys
+            .borrow()
+            .iter()
+            .chain(self.retired_window_keys.borrow().iter())
+            .filter(|(d, _)| *d == doc)
+            .map(|(_, k)| *k)
+            .collect()
     }
 
     pub(crate) fn is_window_key(&self, key: TargetKey) -> bool {

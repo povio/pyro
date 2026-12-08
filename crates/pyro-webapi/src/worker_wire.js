@@ -236,6 +236,10 @@
                     if (moduleBytes === undefined) fail('Object type is not supported');
                     return '["M",' + host(moduleBytes, 23) + ']';
                 }
+                case '[object SharedArrayBuffer]': {
+                    if (forStorage) fail('SharedArrayBuffer cannot be serialized for storage');
+                    return '["B",' + host(source, 32) + ']';
+                }
                 case '[object DOMPoint]': case '[object DOMPointReadOnly]':
                 case '[object DOMRect]': case '[object DOMRectReadOnly]':
                 case '[object DOMMatrix]': case '[object DOMMatrixReadOnly]': case '[object DOMQuad]': {
@@ -445,6 +449,7 @@
                     if (wasmModules === undefined) fail('Object type is not supported');
                     return remember(id, wasmModules.make(host(tree[1], 12)));
                 }
+                case 'B': return remember(id, host(tree[1], 12));
                 case 'I': return remember(id, host(tree, 14, node(tree[4])));
                 case 'S': {
                     const streamPorts = [ports[tree[2]]];

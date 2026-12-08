@@ -6174,6 +6174,9 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
+    if n.id == page.document() && !page.is_active_document() {
+        return Ok(s.undefined());
+    }
     check_same_origin_for_open(page)?;
     let document = this.value();
     // From a script the active parser is running, or after an active parser was aborted: no-op.
@@ -6185,8 +6188,8 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     {
         return Ok(document);
     }
-    // HTML document open steps step 6: ignore opens during unload.
-    if n.id == page.document() && page.ignore_opens_during_unload() {
+    // HTML document open steps step 5-6: ignore opens on non-active documents or during unload.
+    if n.id == page.document() && (!page.is_active_document() || page.ignore_opens_during_unload()) {
         return Ok(document);
     }
     open_document(page, n.id)?;
@@ -6236,10 +6239,11 @@ fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
         let dom = page.dom.borrow();
         dom.shadow_including_nodes(doc).js()?.into_iter().filter_map(|id| dom.node_key(id)).collect()
     };
-    // An inactive document has no associated Window. Its creator's
-    // listeners belong to the displayed document.
+    // An inactive document has no associated Window, while an active-but-not-fully-active
+    // document keeps its detached Window key (`window_keys_for`). Its creator's listeners belong
+    // to the displayed document.
     if doc == page.document() {
-        keys.extend(page.window_target());
+        keys.extend(page.window_keys_for(doc));
     }
     {
         let mut dom = page.dom.borrow_mut();
@@ -6323,6 +6327,9 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
+    if n.id == page.document() && !page.is_active_document() {
+        return Ok(s.undefined());
+    }
     if ln {
         text.push('\n');
     }
@@ -6363,6 +6370,9 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     let page = n.page();
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
+    if n.id == page.document() && !page.is_active_document() {
+        return Ok(s.undefined());
+    }
     if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }

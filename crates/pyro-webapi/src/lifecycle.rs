@@ -418,6 +418,14 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
     canceled || asked
 }
 
+/// Aborts active document-owned network loads (`EventSource`, `XMLHttpRequest`, `fetch()`),
+/// used by `window.stop()` and by `document.open()` when an ongoing navigation is aborted.
+pub fn stop_document_loads(page: &Rc<PageDom>) {
+    crate::event_source::stop_document(page);
+    crate::xhr::stop_document(page);
+    crate::fetch::stop_document(page);
+}
+
 /// HTML "unload" of a document being navigated away from or closed, as
 /// Chrome runs it (no back/forward cache): `pagehide` (persisted false) at
 /// the Window, the visibility state becomes "hidden" with
@@ -425,7 +433,7 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
 /// `unload` at the Window (`pagehide` and `unload` with the document as
 /// their target). Runs once per document. Documents without listeners for
 /// any of them only get the flag set: no event is made.
-/// The embedder calls it for a navigable's descendants first, and keeps
+/// The embedder calls it for a navigable before its descendants, and keeps
 /// the network running afterwards, so keepalive requests made by the
 /// listeners (`sendBeacon`, `fetch(.., {keepalive})`) go out.
 pub fn unload(page: &Rc<PageDom>) {

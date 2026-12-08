@@ -1004,6 +1004,14 @@ pub(crate) fn document_pip_command(popup: &PopupState, command: PopupCommand) ->
 pub(crate) fn find_named_popup(page: &Rc<PageDom>, name: &str) -> Option<(Rc<PageDom>, Rc<PopupState>)> {
     let mut visited = vec![page.id()];
     let mut queue = std::collections::VecDeque::from([page.clone()]);
+    if let Some(hooks) = page.hooks() {
+        for peer in hooks.browsing_context_group_pages() {
+            if !visited.contains(&peer.id()) {
+                visited.push(peer.id());
+                queue.push_back(peer);
+            }
+        }
+    }
     while let Some(current) = queue.pop_front() {
         let entries: Vec<(String, Rc<PopupState>)> = current.popups.borrow().clone();
         for (initial_name, popup) in entries {

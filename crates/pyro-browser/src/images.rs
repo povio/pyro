@@ -203,6 +203,26 @@ impl Images {
     pub(crate) fn blocking_load(&self) -> usize {
         self.entries.values().filter(|i| i.pending && i.blocks_load).count()
     }
+
+    /// Cancels all in-flight and deferred image fetches (HTML "abort a document" / `document.open()`).
+    pub(crate) fn abort_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.deferred.clear();
+        self.approved.clear();
+        for image in self.entries.values_mut() {
+            if image.pending {
+                image.pending = false;
+                image.blocks_load = false;
+                image.generation = image.generation.wrapping_add(1);
+                drop(image.cancel.take());
+                image._node.take();
+            }
+        }
+        let mut flights = self.flights.borrow_mut();
+        for (_, flight) in flights.drain() {
+            drop(flight.borrow_mut().cancel.take());
+        }
+    }
 }
 
 #[derive(Default)]

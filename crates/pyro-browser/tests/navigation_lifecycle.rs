@@ -150,8 +150,8 @@ fn a_child_frame_unloads_with_its_parent() {
     settle(&mut t);
     eval(&t, page, "location = '/other'");
     settle(&mut t);
-    // The child's document unloads before its parent's.
-    assert_eq!(eval(&t, page, "sessionStorage.order"), "child,parent,");
+    // The parent's document unloads before its child's (HTML "unload a document and its descendants").
+    assert_eq!(eval(&t, page, "sessionStorage.order"), "parent,child,");
 }
 
 #[test]

@@ -2291,6 +2291,16 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
         drop(job);
     }
 }
+/// Aborts in-flight non-keepalive fetches belonging to `page` (HTML "abort a document" / `document.open()`).
+pub(crate) fn stop_document(page: &PageDom) {
+    let bodies: Vec<_> = page.fetch_state.bodies.borrow().values().filter_map(Weak::upgrade).collect();
+    for body in bodies {
+        if !body.keepalive {
+            body.abort();
+        }
+    }
+}
+
 pub(crate) fn dispose(page: &PageDom) {
     // A discarded document sends its deferred fetches (Fetch "process deferred fetches").
     crate::fetch_later::flush(page);

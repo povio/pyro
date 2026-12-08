@@ -3258,7 +3258,7 @@ impl Browser {
 
     /// HTML "unload a document and its descendants" for the active document
     /// Runs the `unload` step on `frame` and its descendant frames' documents:
-    /// child frames' documents first, then `frame`'s own document
+    /// `frame`'s own document first, then its descendant frames' documents
     /// (`pyro_webapi::lifecycle::unload`). Returns `(start, end)` of `frame`'s
     /// own document unload (for Navigation Timing `unloadEventStart`/`End`).
     fn unload_documents(&mut self, frame: FrameKey) -> Option<(Instant, Instant)> {
@@ -3687,6 +3687,7 @@ impl Browser {
         // disposes them after a collection finds them dead.
         let linger = page.child.is_some() && old_dom.is_some();
         if let Some(dom) = &old_dom {
+            dom.set_navigated_away();
             if linger {
                 dom.detach();
             } else {
