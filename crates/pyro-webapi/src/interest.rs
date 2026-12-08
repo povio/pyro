@@ -195,9 +195,13 @@ fn delay_of(page: &Rc<PageDom>, invoker: NodeId, start: bool) -> Duration {
     Duration::from_micros((ms.max(0.0) * 1000.0) as u64)
 }
 
-/// Fires the trusted, cancelable, composed, non-bubbling `InterestEvent` `ty` at `target` with
+/// Fires the trusted, composed, non-bubbling `InterestEvent` `ty` at `target` with
 /// `source` the invoker. False when a listener canceled it.
 fn fire_interest(page: &Rc<PageDom>, ty: &str, target: NodeId, source: NodeId) -> bool {
+    fire_interest_with(page, ty, target, source, true)
+}
+
+fn fire_interest_with(page: &Rc<PageDom>, ty: &str, target: NodeId, source: NodeId, cancelable: bool) -> bool {
     if crate::target::unheard(page, ty) {
         return true;
     }
@@ -206,10 +210,10 @@ fn fire_interest(page: &Rc<PageDom>, ty: &str, target: NodeId, source: NodeId) -
         (dom.node_key(target), dom.node_key(source))
     };
     let Some(key) = key else { return true };
-    let ev = EventCore::trusted(page, EventInterface::InterestEvent, ty, false, true);
+    let ev = EventCore::trusted(page, EventInterface::InterestEvent, ty, false, cancelable);
     ev.state.borrow_mut().composed = true;
     ev.fields.borrow_mut().submitter = source;
-    crate::target::fire(page, key, &ev)
+    crate::target::fire(page, key, &ev) || !cancelable
 }
 
 /// Drops the interest records of `el`'s invoker whose element left the document.
@@ -350,10 +354,14 @@ pub(crate) fn touch_tap_interest_button(page: &Rc<PageDom>, invoker: NodeId) {
 /// The invoker loses interest: `loseinterest` at the target (a listener canceling it keeps the
 /// interest; false then), then the state, then the popover the interest opened.
 fn lose(page: &Rc<PageDom>, invoker: NodeId, focus_previous: bool) -> bool {
+    lose_with(page, invoker, focus_previous, true)
+}
+
+fn lose_with(page: &Rc<PageDom>, invoker: NodeId, focus_previous: bool, cancelable: bool) -> bool {
     let found = page.interest.borrow().active.iter().find(|a| a.invoker == invoker).cloned();
     let Some(a) = found else { return true };
     let valid = invoker_target(&page.dom.borrow(), invoker) == Some(a.target);
-    if valid && !fire_interest(page, "loseinterest", a.target, invoker) {
+    if valid && !fire_interest_with(page, "loseinterest", a.target, invoker, cancelable) {
         return false;
     }
     let a = {
@@ -575,8 +583,8 @@ pub(crate) fn lose_interest_hotkey(page: &Rc<PageDom>) -> bool {
         let all: Vec<NodeId> = st.active.iter().map(|a| a.invoker).collect();
         all
     };
-    for invoker in invokers {
-        lose(page, invoker, true);
+    for invoker in invokers.into_iter().rev() {
+        lose_with(page, invoker, true, false);
     }
     true
 }
