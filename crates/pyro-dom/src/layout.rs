@@ -5780,11 +5780,11 @@ impl Layout {
         let nodes = flat_tree_nodes(dom, scroller.unwrap_or(doc));
         // One snap area: its box `r` (client coordinates) grown by its `scroll-margin`s `margins`
         // (top, right, bottom, left) and aligned as `align` says.
-        let mut push_area = |id: SnapBox, r: Rect, margins: [f64; 4], align: &str, always: bool, own: [bool; 2]| {
+        let mut push_area = |id: SnapBox, r: Rect, margins: [f64; 4], align: &str, align_mode: style::logical_geometry::WritingMode, always: bool, own: [bool; 2]| {
             let [margin_top, margin_right, margin_bottom, margin_left] = margins;
             let (top, bottom) = ((r.y - origin_y) / sy - margin_top, (r.y + r.height - origin_y) / sy + margin_bottom);
             let (left, right) = ((r.x - origin_x) / sx - margin_left, (r.x + r.width - origin_x) / sx + margin_right);
-            let [align_x, align_y] = snap_alignment(align, mode);
+            let [align_x, align_y] = snap_alignment(align, align_mode);
             let position = |a: &str, start: f64, end: f64, pad_start: f64, pad_end: f64, size: f64| match a {
                 "start" => Some(start - pad_start),
                 "end" => Some(end - (size - pad_end)),
@@ -5889,6 +5889,40 @@ impl Layout {
             if !own[0] && !own[1] {
                 continue;
             }
+            // pyro: CSS Scroll Snap 2 ("single-axis scroll containers"; WPT `single-axis-008`):
+            // when a snap area propagates through a single-axis scroll container's clipped axis,
+            // resolve logical `scroll-snap-align` against the inner scroll container's writing mode.
+            let align_mode = if is_scroller {
+                mode
+            } else {
+                let mut cur = flat_parent_element(dom, id);
+                let mut skipping = matches!(out_of_flow, Position::Absolute | Position::Fixed);
+                let mut found = None;
+                while let Some(p) = cur {
+                    if skipping {
+                        let c = self.computed(dom, p);
+                        if if out_of_flow == Position::Fixed { c.contains_fixed } else { c.contains_absolute } {
+                            skipping = false;
+                        } else {
+                            cur = flat_parent_element(dom, p);
+                            continue;
+                        }
+                    }
+                    if Some(p) == scroller {
+                        break;
+                    }
+                    if !matches!(value(p, "overflow-x").as_str(), "" | "visible" | "clip")
+                        || !matches!(value(p, "overflow-y").as_str(), "" | "visible" | "clip")
+                    {
+                        found = Some(p);
+                        break;
+                    }
+                    cur = flat_parent_element(dom, p);
+                }
+                found
+                    .and_then(|ns| self.style.stylo_style(dom, ns))
+                    .map_or(mode, |s| s.writing_mode)
+            };
             if !columns.is_empty() {
                 let column_own = ["overflow-x", "overflow-y"]
                     .map(|overflow| matches!(value(id, overflow).as_str(), "" | "visible" | "clip"));
@@ -5898,7 +5932,7 @@ impl Layout {
                     let r = self.bounding_client_rect(dom, id);
                     for (index, [cx, cy, cw, ch]) in columns.iter().copied().enumerate() {
                         let rect = Rect { x: r.x + cx, y: r.y + cy, width: cw, height: ch };
-                        push_area((id, Some(index)), rect, [0.0; 4], &align, false, column_own);
+                        push_area((id, Some(index)), rect, [0.0; 4], &align, align_mode, false, column_own);
                     }
                 }
             }
@@ -5907,7 +5941,7 @@ impl Layout {
                 let zoom = zoom_of(id);
                 let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && value(id, "scroll-snap-stop") == "always";
-                push_area((id, None), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
+                push_area((id, None), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, align_mode, always, own);
             }
             for (b, pseudo, align) in pseudo_boxes {
                 let (dx, dy) = self.ancestor_scroll_offset(dom, id);
@@ -5918,7 +5952,7 @@ impl Layout {
                 let zoom = zoom_of(id);
                 let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
-                push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
+                push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, align_mode, always, own);
             }
         }
         for &(sb, candidates, covering, spans, bounds, align, always) in &areas {
@@ -6679,6 +6713,19 @@ impl Layout {
         let [left, right] = [&padding.scroll_padding_left, &padding.scroll_padding_right]
             .map(|value| value.to_used_value(basis).map_or(0.0, Au::to_f64_px));
         (left, right)
+    }
+
+    /// Total used `scroll-padding` along `axis` for `el` (`None`: the root element) against
+    /// scrollport size `extent` (CSS px).
+    pub fn scroll_padding_sum(&self, dom: &Dom, el: Option<NodeId>, axis: Axis, extent: f64) -> f64 {
+        let Some(styled) = el.or_else(|| dom.document_element(self.document()).ok().flatten()) else {
+            return 0.0;
+        };
+        let (start, end) = match axis {
+            Axis::Width => self.scroll_padding_horizontal(dom, styled, extent),
+            Axis::Height => self.scroll_padding_vertical(dom, styled, extent),
+        };
+        (start + end).max(0.0)
     }
 
     /// Whether `el` (laid out as `b`) is a containing block for absolutely positioned

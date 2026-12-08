@@ -2707,7 +2707,7 @@ fn keyboard_scroll_write(
     };
     // Scrolls a box by `dir`, `size` being its scrollport on each axis: whether it moved.
     let scroll = |layout: &mut pyro_dom::layout::Layout, el: Option<NodeId>, dir: (i32, i32), size: (f64, f64)| -> bool {
-        let amount = |d: i32, extent: f64| -> Option<i32> {
+        let amount = |d: i32, extent: f64, axis: pyro_dom::layout::Axis| -> Option<i32> {
             if d == 0 {
                 return None;
             }
@@ -2721,11 +2721,17 @@ fn keyboard_scroll_write(
                     }
                 }
                 KeyScrollStep::Line => 40 * d,
-                // Chromium pages by 87.5% of the scrollport along the axis (at least 1px).
-                KeyScrollStep::Page => d * (extent * 0.875).round().max(1.0).min(i32::MAX as f64) as i32,
+                // Chromium pages by 87.5% of the scrollport along the axis less `scroll-padding` (at least 1px).
+                KeyScrollStep::Page => {
+                    let pad = layout.scroll_padding_sum(dom, el, axis, extent);
+                    d * ((extent * 0.875).round() - pad).max(1.0).min(i32::MAX as f64) as i32
+                }
             })
         };
-        let (l, t) = (amount(dir.0, size.0), amount(dir.1, size.1));
+        let (l, t) = (
+            amount(dir.0, size.0, pyro_dom::layout::Axis::Width),
+            amount(dir.1, size.1, pyro_dom::layout::Axis::Height),
+        );
         let edge = step == KeyScrollStep::Edge;
         match el {
             Some(el) if edge => layout.element_scroll_to(dom, el, l, t),
