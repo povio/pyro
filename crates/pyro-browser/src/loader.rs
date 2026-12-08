@@ -3701,12 +3701,12 @@ const BLOCKED_BY_RESPONSE: &str = "net::ERR_BLOCKED_BY_RESPONSE";
 
 /// Whether a document request that failed with `error` (a loader error)
 /// shows Chrome's error document: any network error (`net::ERR_...`) but an
-/// aborted navigation (a download, a cancel) and the URLs Chrome hands
+/// aborted navigation (a download, a cancel), mixed-content blocks, and the URLs Chrome hands
 /// elsewhere or never navigates to (an unknown scheme, an invalid URL).
 fn shows_error_document(error: &str) -> bool {
     let Some(code) = error.strip_prefix("net::ERR_") else { return false };
     let code = &code[..code.bytes().take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_').count()];
-    !code.is_empty() && !matches!(code, "ABORTED" | "UNKNOWN_URL_SCHEME" | "INVALID_URL")
+    !code.is_empty() && !matches!(code, "ABORTED" | "UNKNOWN_URL_SCHEME" | "INVALID_URL" | "BLOCKED_BY_MIXED_CONTENT")
 }
 
 impl Browser {
@@ -4538,8 +4538,16 @@ impl Browser {
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };
         pyro_webapi::fail_client_navigate(&frame_id.0);
         // The activation this navigation carried dies with it: no later commit may take it.
-        if let Some(state) = self.doc(page) {
+        if let Some(mut state) = self.doc_mut(page) {
+            if state.pending_loader.as_ref() == Some(&loader_id) {
+                state.pending_loader = None;
+                state.pending_cancel = None;
+                state.pending_script = None;
+                state.pending_planned = None;
+                state.pending_post_dropped = None;
+            }
             state.nav.directive_gesture.set(None);
+            state.nav.navigation_stopped();
         }
         self.forget_network_activity(page, &loader_id);
         // A popup's navigator note was for this navigation, which commits nothing.
@@ -5377,6 +5385,7 @@ impl Browser {
         }
         let stops = p.nav.stop_count();
         let aborts = p.nav.abort_count();
+        let parse_loader = loader_id.clone();
         p.load = Some(DocumentLoad {
             stops,
             aborts,
@@ -5404,7 +5413,11 @@ impl Browser {
         if let Some(sid) = stream_id {
             self.streaming_docs.insert(sid, page);
         }
-        self.scheduler().post(TaskSource::Networking, move |b| b.continue_parsing(page));
+        self.scheduler().post(TaskSource::Networking, move |b| {
+            if b.current_loader(page).as_ref() == Some(&parse_loader) {
+                b.continue_parsing(page);
+            }
+        });
         Ok(())
     }
 
@@ -6713,11 +6726,14 @@ impl Browser {
             return;
         }
         if self.doc(page).is_some_and(|d| d.load.as_ref().is_some_and(|l| !l.dcl_queued && !l.dcl_fired)) {
+            let loader_id = self.current_loader(page);
             if let Some(mut load) = self.load_mut(page) {
                 load.dcl_queued = true;
             }
             self.sched.post(pyro_runtime::TaskSource::DomManipulation, move |b| {
-                b.fire_dom_content_loaded(page);
+                if b.current_loader(page) == loader_id {
+                    b.fire_dom_content_loaded(page);
+                }
             });
         }
     }

@@ -1186,6 +1186,10 @@ pub struct Browser {
     delayed_prerender_frames: std::collections::HashSet<frames::FrameKey>,
     /// Required CSP restored from a local-scheme session history entry during traversal.
     traverse_local_required_csp: std::collections::HashMap<frames::FrameKey, String>,
+    /// Origin restored from an `about:blank` session history entry during traversal.
+    traverse_local_origin: std::collections::HashMap<frames::FrameKey, String>,
+    /// `srcdoc` HTML restored from an `about:srcdoc` session history entry during traversal.
+    traverse_local_srcdoc: std::collections::HashMap<frames::FrameKey, String>,
     /// `(P, E)`: the page `P` a prerender was made as is the tab `E` now (`prerender.rs`): every
     /// lookup of `P` (the closures and tasks of its documents) finds `E`'s page.
     aliases: Vec<(PageId, PageId)>,
@@ -1589,6 +1593,8 @@ impl BrowserThread {
             early_hints: std::collections::HashMap::new(),
             delayed_prerender_frames: std::collections::HashSet::new(),
             traverse_local_required_csp: std::collections::HashMap::new(),
+            traverse_local_origin: std::collections::HashMap::new(),
+            traverse_local_srcdoc: std::collections::HashMap::new(),
             aliases: Vec::new(),
             pageswap_fired: None,
         };
@@ -3097,12 +3103,13 @@ impl Browser {
         }
         // `about:srcdoc` is the iframe's `srcdoc`, never fetched: navigating
         // to it (a srcdoc document's `location.reload()`) loads it again.
+        let saved_srcdoc = self.traverse_local_srcdoc.remove(&page).filter(|_| history == HistoryHandling::Traverse);
         // In a non-srcdoc navigable (e.g. top-level / popup), `about:srcdoc`
         // cannot be navigated directly and commits an error page.
         let is_srcdoc_url = matches_about_srcdoc(&opts.url);
         if is_srcdoc_url {
             if matches!(history, HistoryHandling::Reload | HistoryHandling::Traverse) {
-                let saved = self.doc(page).and_then(|d| d.nav.current_srcdoc_data());
+                let saved = saved_srcdoc.or_else(|| self.doc(page).and_then(|d| d.nav.current_srcdoc_data()));
                 let target = match (self.doc(page).map(|d| d.main_frame.id.clone()), saved) {
                     (Some(fid), Some(html)) => Some((fid, html)),
                     _ => self.srcdoc_of(page),
@@ -3503,11 +3510,16 @@ impl Browser {
         } else {
             None
         };
+        let traverse_origin = self.traverse_local_origin.remove(&page).filter(|_| history == HistoryHandling::Traverse);
         let inherit_url = (is_blank || is_srcdoc) && inherit_from.is_some();
         let actual_origin = if sandbox.opaque {
             "null".to_string()
         } else if let Some((ref nav_origin, _)) = popup_about {
             nav_origin.clone()
+        } else if (is_blank || is_srcdoc) && history == HistoryHandling::Traverse {
+            traverse_origin
+                .or_else(|| inherit_from.as_ref().map(|c| c.0.clone()))
+                .unwrap_or_else(|| origin.to_string())
         } else if is_blank && opts.initiator_base_url.is_some() {
             opts.initiator_origin
                 .clone()

@@ -265,6 +265,17 @@ pub(crate) fn record_imported_script(url: String, bytes: Bytes, is_module: bool)
     });
 }
 
+/// Balances the `active_events` hold taken when a message task is queued to a worker thread,
+/// emitted after `message()` has posted any synchronous client replies to the upward channel.
+pub(crate) fn finish_queued_message() {
+    UP.with(|up| {
+        if let Some((version, poster)) = up.borrow().as_ref() {
+            let version = *version;
+            poster(Box::new(move || deliver(version, SwUp::EventActivity(-1))));
+        }
+    });
+}
+
 /// Queries (`clients.get`, `matchAll`, ...) a worker may have unanswered.
 const MAX_PENDING_QUERIES: usize = 4096;
 

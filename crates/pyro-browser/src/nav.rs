@@ -1270,7 +1270,6 @@ impl PageNav {
         let st = self.state.borrow();
         st.entries.get(st.index).and_then(|e| e.facts.srcdoc_data.clone())
     }
-
     pub(crate) fn blob_body_for_url(&self, url: &str) -> Option<(bytes::Bytes, String)> {
         let bare = url.split('#').next().unwrap_or(url);
         let st = self.state.borrow();
@@ -2911,7 +2910,18 @@ fn apply_traversal(
         if let Some(policy) = entry.facts.local_required_csp.clone() {
             b.set_traverse_local_required_csp(page, policy);
         }
+        if let Some(origin) = entry.facts.origin.as_ref() {
+            let origin = if origin.starts_with("opaque") { "null".to_owned() } else { origin.clone() };
+            b.traverse_local_origin.insert(page, origin);
+        }
+        if crate::matches_about_srcdoc(&entry.url) {
+            if let Some(html) = entry.facts.srcdoc_data.clone() {
+                b.traverse_local_srcdoc.insert(page, html);
+            }
+        }
         if let Err(e) = b.navigate_frame_with_handling(page, opts, HistoryHandling::Traverse) {
+            b.traverse_local_origin.remove(&page);
+            b.traverse_local_srcdoc.remove(&page);
             nav.abandon_traversal();
             b.report_navigation_error(page, &e);
         }

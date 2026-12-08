@@ -197,11 +197,23 @@ pub fn send_window_message<'s>(
     if !deliver {
         return Ok(());
     }
-    // The sending document's `load` waits until this message is delivered (or dropped).
-    let pending = PendingMessage::new(crate::target::page_of(s).ok());
+    // Only a message to the sender's own document delays that document's `load` (HTML queues
+    // same-document `load` after its `postMessage` tasks). When a nested frame that is still
+    // loading posts to another window (e.g. `window.parent.postMessage('done')` during parse),
+    // defer delivery by one task turn so the sender's `DOMContentLoaded` and container `load`
+    // (`with_iframe`) run first as in Blink, without delaying parent-to-child initial messages.
+    let sender = pyro_js::entry_realm()
+        .and_then(|realm| realm.scope().ok().and_then(|es| crate::target::page_of(&es).ok()))
+        .or_else(|| crate::target::page_of(s).ok());
+    let same_doc = sender.as_ref().is_some_and(|sp| Rc::ptr_eq(sp, page));
+    let defer_cross_doc = !same_doc
+        && sender
+            .as_ref()
+            .is_some_and(|sp| sp.is_nested_frame() && !sp.is_completely_loaded());
+    let pending = PendingMessage::new(sender.filter(|_| same_doc));
     let weak = Rc::downgrade(page);
     let realm = realm.downgrade();
-    page.post_task(Box::new(move || {
+    let deliver_task: Box<dyn FnOnce()> = Box::new(move || {
         let _pending = pending;
         let Some(page) = weak.upgrade() else { return };
         if page.is_disposed() {
@@ -243,6 +255,16 @@ pub fn send_window_message<'s>(
             }
         }
         crate::target::fire(&page, window, &ev);
-    }));
+    });
+    if !defer_cross_doc {
+        page.post_task(deliver_task);
+    } else {
+        let weak_hop = Rc::downgrade(page);
+        page.post_task(Box::new(move || {
+            if let Some(target) = weak_hop.upgrade().filter(|p| !p.is_disposed()) {
+                target.post_task(deliver_task);
+            }
+        }));
+    }
     Ok(())
 }

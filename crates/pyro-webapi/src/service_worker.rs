@@ -865,6 +865,19 @@ impl Version {
         self.post(move |state| state.service(f));
     }
 
+    /// Queues a `message` task while holding `active_events` so an immediate `unregister()`
+    /// waits for both delivery and any synchronous replies posted back through `UP`.
+    fn enqueue_message(&self, f: impl FnOnce(&Scope<'_>, &Rc<PageDom>) + Send + 'static) {
+        if self.thread.borrow().is_none() || self.shared.closing.load(Ordering::Acquire) {
+            return;
+        }
+        self.active_events.set(self.active_events.get().saturating_add(1));
+        self.run(move |s, page| {
+            f(s, page);
+            crate::service_worker_scope::finish_queued_message();
+        });
+    }
+
     fn stop(&self) {
         crate::worker::stop_thread(&self.shared);
         if let Some(thread) = self.thread.take() {
@@ -924,6 +937,13 @@ impl Version {
 }
 
 impl Registration {
+    fn is_busy(&self) -> bool {
+        [&self.evaluating, &self.installing, &self.waiting, &self.active]
+            .iter()
+            .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0))
+            || self.evaluating.borrow().is_some()
+    }
+
     fn shares_storage(&self, client: &ClientInner) -> bool {
         self.origin == client.origin && self.partition == client.partition && self.site == client.site
     }
@@ -1361,12 +1381,8 @@ pub(crate) fn client_gone(page: &PageDom) {
     let controller = client.controller.take();
     drop(client);
     let Some(registration) = controller.and_then(|v| v.registration.upgrade()) else { return };
-    let controls = [&registration.evaluating, &registration.installing, &registration.waiting, &registration.active]
-        .iter()
-        .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0))
-        || registration.evaluating.borrow().is_some();
     if registration.uninstalling.get() {
-        if !controls {
+        if !registration.is_busy() {
             registration.clear();
         }
     } else if registration.waiting.borrow().is_some() {
@@ -1833,10 +1849,7 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
             if next == 0 {
                 if let Some(registration) = version.registration.upgrade() {
                     if registration.uninstalling.get() {
-                        let busy = [&registration.installing, &registration.waiting, &registration.active]
-                            .iter()
-                            .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0));
-                        if !busy {
+                        if !registration.is_busy() {
                             registration.clear_and_notify();
                         }
                     } else if registration.waiting.borrow().is_some() {
@@ -2322,7 +2335,7 @@ fn post_to_version(
         return;
     }
     let (source, origin_key) = (format!("{{\"worker\":{}}}", from.json()), origin_key.to_owned());
-    target.run(move |s, _page| {
+    target.enqueue_message(move |s, _page| {
         drop(queued);
         crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
     });
@@ -2468,11 +2481,7 @@ fn unregister(registration: &Rc<Registration>) -> bool {
     }
     let Some(context) = registration.context.upgrade() else { return false };
     context.service_workers.remove(registration);
-    let controls = [&registration.evaluating, &registration.installing, &registration.waiting, &registration.active]
-        .iter()
-        .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0))
-        || registration.evaluating.borrow().is_some();
-    if !controls {
+    if !registration.is_busy() {
         registration.clear_and_notify();
     } else {
         context.service_workers.uninstalling.borrow_mut().push(registration.clone());
@@ -3664,14 +3673,14 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let (source, origin_key, counter) = (client_json(&client), page.origin_key(), version.queued.clone());
         if page.is_prerendering() {
             let _ = page.when_activated(Box::new(move || {
-                version.run(move |s, _page| {
+                version.enqueue_message(move |s, _page| {
                     counter.fetch_sub(size, Ordering::AcqRel);
                     crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
                 });
             }));
             return Ok(s.undefined());
         }
-        version.run(move |s, _page| {
+        version.enqueue_message(move |s, _page| {
             counter.fetch_sub(size, Ordering::AcqRel);
             crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
         });
