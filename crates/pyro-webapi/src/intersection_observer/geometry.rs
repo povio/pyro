@@ -229,7 +229,8 @@ fn is_visible(page: &PageDom, target: NodeId, intersection: Rect, frames: &[Fram
     {
         let dom = page.dom.borrow();
         let layout = page.layout();
-        if has_visual_effects(&dom, &layout, target)
+        if crate::html_in_canvas::owner_canvas(&dom, target).is_some()
+            || has_visual_effects(&dom, &layout, target)
             || covered(&dom, &layout, intersection, target)
             || shadowed(page, &dom, &layout, target, intersection)
         {

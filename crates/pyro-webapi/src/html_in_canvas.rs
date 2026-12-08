@@ -83,7 +83,7 @@ fn parent(dom: &Dom, n: NodeId) -> Option<NodeId> {
 }
 
 /// The nearest drawable canvas above `el`.
-fn owner_canvas(dom: &Dom, el: NodeId) -> Option<NodeId> {
+pub(crate) fn owner_canvas(dom: &Dom, el: NodeId) -> Option<NodeId> {
     let mut cur = parent(dom, el);
     while let Some(a) = cur {
         if is_drawable_canvas(dom, a) {
