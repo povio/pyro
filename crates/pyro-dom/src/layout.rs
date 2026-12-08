@@ -7812,7 +7812,7 @@ impl Layout {
                 // pyro: the target's `scroll-margin` grows it and the scroller's `scroll-padding`
                 // shrinks the part of the scrollport that counts as visible (CSS Scroll Snap 1 § 3, § 4;
                 // WPT css-scroll-snap `scroll-margin-focus`, `scroll-padding-focus`).
-                let mut target = self.scroll_margin_rect(dom, el);
+                let mut target = self.unshifted_sticky_scroll_margin_rect(dom, el);
                 // pyro: focusing a `<textarea>` with a non-zero selection reveals the caret line
                 // (not just the top of the textarea) in ancestor scroll containers.
                 if dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea") {
@@ -7868,7 +7868,7 @@ impl Layout {
             (true, true)
         };
         if scroll_vp_x || scroll_vp_y {
-            let target = self.scroll_margin_rect(dom, el);
+            let target = self.unshifted_sticky_scroll_margin_rect(dom, el);
             let root = dom.document_element(self.document()).ok().flatten();
             let alignment = RevealAlignment::logical(ScrollAlign::Nearest, ScrollAlign::Nearest);
             let [pad_left, pad_top, pad_right, pad_bottom] =
@@ -8372,6 +8372,18 @@ impl Layout {
     /// "scroll an element into view" aligns).
     fn scroll_margin_rect(&self, dom: &Dom, el: NodeId) -> Rect {
         self.scroll_margin_rect_clipped(dom, el, None)
+    }
+
+    fn unshifted_sticky_scroll_margin_rect(&self, dom: &Dom, el: NodeId) -> Rect {
+        let mut r = self.scroll_margin_rect(dom, el);
+        // CSS Position 3 § 3.1: focusing a sticky element reveals its unshifted (normal-flow) position.
+        let sticky = self.sticky_map(dom);
+        if !sticky.is_empty() {
+            let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
+            r.x -= kx;
+            r.y -= ky;
+        }
+        r
     }
 
     fn scroll_margin_rect_clipped(&self, dom: &Dom, el: NodeId, clip: Option<Rect>) -> Rect {
