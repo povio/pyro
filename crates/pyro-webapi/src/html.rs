@@ -740,6 +740,7 @@ pub enum ElClass {
     TableCaption,
     TableCol,
     IFrame,
+    FencedFrame,
     Template,
     Slot,
     SelectedContent,
@@ -982,6 +983,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "caption" => TableCaption,
         "col" | "colgroup" => TableCol,
         "iframe" => IFrame,
+        "fencedframe" => FencedFrame,
         "template" => Template,
         "slot" => Slot,
         "selectedcontent" => SelectedContent,
@@ -1077,6 +1079,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         TableCaption => s.wrap::<HtmlTableCaptionElement>(d, k),
         TableCol => s.wrap::<HtmlTableColElement>(d, k),
         IFrame => s.wrap::<HtmlIFrameElement>(d, k),
+        FencedFrame => s.wrap::<HtmlFencedFrameElement>(d, k),
         Template => s.wrap::<HtmlTemplateElement>(d, k),
         Slot => s.wrap::<HtmlSlotElement>(d, k),
         SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
@@ -1310,6 +1313,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         TableCaption => HtmlTableCaptionElement::NAME,
         TableCol => HtmlTableColElement::NAME,
         IFrame => HtmlIFrameElement::NAME,
+        FencedFrame => HtmlFencedFrameElement::NAME,
         Template => HtmlTemplateElement::NAME,
         Slot => HtmlSlotElement::NAME,
         SelectedContent => HtmlSelectedContentElement::NAME,
@@ -1484,6 +1488,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         TableCaption => crate::node::wrap_new_node::<HtmlTableCaptionElement>(s, page, el, new_target),
         TableCol => crate::node::wrap_new_node::<HtmlTableColElement>(s, page, el, new_target),
         IFrame => crate::node::wrap_new_node::<HtmlIFrameElement>(s, page, el, new_target),
+        FencedFrame => crate::node::wrap_new_node::<HtmlFencedFrameElement>(s, page, el, new_target),
         Template => crate::node::wrap_new_node::<HtmlTemplateElement>(s, page, el, new_target),
         Slot => crate::node::wrap_new_node::<HtmlSlotElement>(s, page, el, new_target),
         SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
@@ -4201,6 +4206,21 @@ simple_class!(HtmlSlotElement, "HTMLSlotElement", HtmlElement, |def| {
     });
 });
 simple_class!(HtmlSelectedContentElement, "HTMLSelectedContentElement", HtmlElement, |_def| {});
+simple_class!(HtmlFencedFrameElement, "HTMLFencedFrameElement", HtmlElement, |def| {
+    reflect_str!(def, "width", "width");
+    reflect_str!(def, "height", "height");
+    reflect_str!(def, "allow", "allow");
+    def.accessor(
+        "config",
+        |s, _n| Ok(s.null()),
+        |s, _n, v| {
+            if !v.is_null() && !v.is_undefined() && s.unwrap::<crate::window::FencedFrameConfig>(v).is_none() {
+                return Err(JsError::Type("Failed to set the 'config' property on 'HTMLFencedFrameElement': Failed to convert value to 'FencedFrameConfig'.".into()));
+            }
+            Ok(())
+        },
+    );
+});
 simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
     // HTML-in-Canvas: a paint event in the next frame, and its handler.
     def.method("requestPaint", 0, |s, n, _a| {
@@ -6960,6 +6980,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlTableCaptionElement>();
     engine.register::<HtmlTableColElement>();
     engine.register::<HtmlIFrameElement>();
+    engine.register::<HtmlFencedFrameElement>();
     engine.register::<HtmlTemplateElement>();
     engine.register::<HtmlSlotElement>();
     engine.register::<HtmlSelectedContentElement>();

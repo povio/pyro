@@ -586,6 +586,7 @@ where
     def.method("atob", 1, |s, _w, a| Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "Window.atob")?)?)));
     def.method("btoa", 1, |s, _w, a| Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "Window.btoa")?)?)));
     def.global_getter("frameElement", |s, _w| Ok(s.null()));
+    def.global_getter("fence", |s, _w| Ok(s.null()));
     def.global_getter("opener", |s, _w| Ok(s.null()));
     def.global_getter("closed", |s, w| Ok(s.boolean(w.page().is_window_closed())));
     // `status`: the empty string until a script sets it (no status bar shows it); a set value
@@ -2069,6 +2070,31 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     Ok(o.value())
 }
 
+/// `FencedFrameConfig` (Fenced Frames stub; non-constructible).
+pub struct FencedFrameConfig;
+impl JsClass for FencedFrameConfig {
+    const NAME: &'static str = "FencedFrameConfig";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
+    }
+}
+
+/// `Fence` (`window.fence` interface stub; non-constructible).
+pub struct Fence;
+impl JsClass for Fence {
+    const NAME: &'static str = "Fence";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
+        def.method("reportEvent", 1, |s, _, _| Ok(s.undefined()));
+        def.method("setReportEventDataForAutomaticBeacons", 1, |s, _, _| Ok(s.undefined()));
+        def.method("getNestedConfigs", 0, |s, _, _| Ok(s.array(&[])?.value()));
+    }
+}
+
 /// `window.external` (HTML obsolete `External`): its search provider methods do nothing.
 pub struct External;
 impl JsClass for External {
@@ -2216,6 +2242,8 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<PluginArray>();
     engine.register::<Plugin>();
     engine.register::<External>();
+    engine.register::<FencedFrameConfig>();
+    engine.register::<Fence>();
     engine.register::<MimeTypeArray>();
     engine.register::<MimeType>();
     engine.register::<crate::user_activation::UserActivation>();
