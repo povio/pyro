@@ -4236,7 +4236,7 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     let mut ancestor = Some(caret.0);
     while let Some(node) = ancestor {
         if matches!(local(dom, node).as_str(), "address" | "listing" | "pre" | "button" | "caption" | "legend") {
-            return line_break_at(dom, host, caret);
+            return line_break_at(dom, host, caret, true);
         }
         if node == host || is_block(dom, node) { break; }
         ancestor = dom.parent(node).ok().flatten();
@@ -4256,7 +4256,7 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
             return if crate::edit_commands::newlines_significant_in(page, dom, caret.0) {
                 preserved_break_at(page, dom, host, caret)
             } else {
-                line_break_at(dom, host, caret)
+                line_break_at(dom, host, caret, true)
             };
         }
         if anonymous {
@@ -5401,7 +5401,7 @@ pub(crate) fn insert_html(page: &Rc<PageDom>, host: NodeId, html: &str, input_ty
             let mut caret = if start != end { delete_range(&mut dom, host, start, end, false) } else { start };
             for (index, line) in text.split('\n').enumerate() {
                 if index != 0 {
-                    caret = if newline { insert_at(&mut dom, caret, "\n") } else { line_break_at(&mut dom, host, caret) };
+                    caret = if newline { insert_at(&mut dom, caret, "\n") } else { line_break_at(&mut dom, host, caret, false) };
                 }
                 if !line.is_empty() {
                     caret = insert_at(&mut dom, caret, line);
@@ -5508,7 +5508,7 @@ pub(crate) fn insert_pasted(
                     let mut caret = caret;
                     for (i, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
                         if i > 0 {
-                            caret = line_break_at(&mut dom, host, caret);
+                            caret = line_break_at(&mut dom, host, caret, false);
                         }
                         if !line.is_empty() {
                             caret = insert_at(&mut dom, caret, line);
@@ -5546,34 +5546,118 @@ fn br_between(dom: &Dom, within: NodeId, a: NodeId, b: NodeId) -> bool {
 /// its line so the new line shows, as Chromium does.
 pub fn insert_line_break(page: &Rc<PageDom>, host: NodeId) {
     let (start, end) = host_range(page, host);
-    let newline = crate::edit_commands::newlines_significant(page, start.0)
-        || in_text_only_element(&page.dom.borrow(), start.0);
+    {
+        let dom = page.dom.borrow();
+        if in_text_only_element(&dom, start.0) && host != start.0 && local(&dom, host) != "html" {
+            return;
+        }
+    }
+    let newline = {
+        let dom = page.dom.borrow();
+        let pre_or_listing = !plaintext_at(&dom, start.0) && {
+            let mut cur = Some(start.0);
+            let mut found = false;
+            while let Some(n) = cur {
+                if matches!(local(&dom, n).as_str(), "pre" | "listing") {
+                    found = true;
+                    break;
+                }
+                if n == host {
+                    break;
+                }
+                cur = dom.parent(n).ok().flatten();
+            }
+            found
+        };
+        (!pre_or_listing && crate::edit_commands::newlines_significant(page, start.0))
+            || in_text_only_element(&dom, start.0)
+    };
     edit(page, host, "insertLineBreak", None, |page| {
         let caret = {
             let mut dom = page.dom.borrow_mut();
-            let delete_start = if start != end && !is_text(&dom, start.0) {
-                let forward = deep_forward(&dom, start);
-                let blk = block_of(&dom, start.0, host);
-                if is_text(&dom, forward.0)
-                    && dom.parent(start.0).ok().flatten() == Some(blk)
-                    && dom.parent_element(forward.0).ok().flatten() == Some(start.0)
-                    && local(&dom, start.0) == "span"
-                    && dom.has_attribute(start.0, "style").unwrap_or(false)
+            let whole_styled_span = if start != end {
+                let is_styled_span = |dom: &Dom, sp: NodeId| {
+                    local(dom, sp) == "span"
+                        && dom.has_attribute(sp, "style").unwrap_or(false)
+                        && is_editable(dom, sp)
+                        && editing_host(dom, sp) == Some(host)
+                };
+                if start.0 == end.0
+                    && !is_text(&dom, start.0)
+                    && end.1 == start.1 + 1
+                    && dom.child_at(start.0, start.1).ok().flatten().is_some_and(|c| is_styled_span(&dom, c))
                 {
-                    forward
+                    dom.child_at(start.0, start.1).ok().flatten()
+                } else if start.0 == end.0
+                    && !is_text(&dom, start.0)
+                    && start.1 == 0
+                    && end.1 == len(&dom, start.0)
+                    && is_styled_span(&dom, start.0)
+                {
+                    Some(start.0)
+                } else if start.0 == end.0
+                    && is_text(&dom, start.0)
+                    && start.1 == 0
+                    && end.1 == len(&dom, start.0)
+                {
+                    dom.parent_element(start.0)
+                        .ok()
+                        .flatten()
+                        .filter(|&p| dom.child_count(p).ok() == Some(1) && is_styled_span(&dom, p))
                 } else {
-                    start
+                    None
                 }
+            } else {
+                None
+            };
+            let whole_table = start != end
+                && start.0 == end.0
+                && !is_text(&dom, start.0)
+                && end.1 == start.1 + 1
+                && dom.child_at(start.0, start.1).ok().flatten().is_some_and(|t| {
+                    local(&dom, t) == "table" && dom.element(t).is_ok_and(|e| e.is_html()) && is_editable(&dom, t)
+                });
+            let table_structure_range = start != end
+                && !is_text(&dom, start.0)
+                && matches!(local(&dom, start.0).as_str(), "tbody" | "thead" | "tfoot" | "tr");
+            let caret = if let Some(sp) = whole_styled_span {
+                let kids: Vec<NodeId> = dom.children(sp).map(|c| c.collect()).unwrap_or_default();
+                for k in kids {
+                    let _ = dom.remove_child(sp, k);
+                }
+                (sp, 0)
+            } else if whole_table {
+                if let Ok(Some(t)) = dom.child_at(start.0, start.1) {
+                    let _ = dom.remove_child(start.0, t);
+                }
+                start
+            } else if start != end {
+                let c = delete_range(&mut dom, host, start, end, true);
+                if table_structure_range { start } else { c }
             } else {
                 start
             };
-            let caret = if start != end { delete_range(&mut dom, host, delete_start, end, true) } else { start };
             let split_text = is_text(&dom, caret.0) && caret.1 > 0 && caret.1 < len(&dom, caret.0);
             let after = if newline {
                 preserved_break_at(page, &mut dom, host, caret)
+            } else if table_structure_range
+                || (!is_text(&dom, caret.0)
+                    && matches!(local(&dom, caret.0).as_str(), "table" | "tbody" | "thead" | "tfoot" | "tr"))
+            {
+                caret
             } else {
                 let caret = whitespace::prepare_line_break(page, &mut dom, host, caret);
-                line_break_at(&mut dom, host, caret)
+                let keep_point = whole_styled_span.is_some()
+                    || (!is_text(&dom, caret.0)
+                        && ((start != end && caret.0 == host)
+                            || (caret.1 > 0
+                                && dom.child_at(caret.0, caret.1 - 1).ok().flatten().is_some_and(|c| !is_block(&dom, c))
+                                && dom.child_at(caret.0, caret.1).ok().flatten().is_some_and(|c| !is_block(&dom, c)))));
+                if keep_point {
+                    line_break_at_exact(&mut dom, host, caret, false)
+                } else {
+                    line_break_at(&mut dom, host, caret, false)
+                }
             };
             whitespace::after_line_break(page, &mut dom, host, after, split_text);
             after
@@ -5699,19 +5783,31 @@ fn next_in_block(dom: &Dom, host: NodeId, node: NodeId) -> Option<NodeId> {
     }
 }
 
-fn line_break_at(dom: &mut Dom, host: NodeId, caret: Point) -> Point {
+fn line_break_at(dom: &mut Dom, host: NodeId, caret: Point, for_paragraph: bool) -> Point {
     let Some(caret) = paragraph_point(dom, host, caret) else { return caret };
+    line_break_at_exact(dom, host, caret, for_paragraph)
+}
+
+fn line_break_at_exact(dom: &mut Dom, host: NodeId, caret: Point, for_paragraph: bool) -> Point {
     let Ok(doc) = dom.node_document(host) else { return caret };
     let Ok(br) = dom.create_element(doc, "br") else { return caret };
     let Some(parent) = insert_break_node(dom, host, caret, br) else { return caret };
     // Nothing follows on the line inside its block: a placeholder <br> keeps
     // the new line visible.
-    let next = next_in_block(dom, host, br);
-    let pre_trailing_lf = local(dom, parent) == "pre"
+    let mut next = next_in_block(dom, host, br);
+    while let Some(n) = next {
+        if dom.node_type(n).ok() == Some(NodeType::Comment) {
+            next = next_in_block(dom, host, n);
+        } else {
+            break;
+        }
+    }
+    let pre_trailing_lf = for_paragraph
+        && local(dom, parent) == "pre"
         && is_text(dom, caret.0)
         && caret.1 == len(dom, caret.0)
         && dom.char_data(caret.0).is_ok_and(|s| s.ends_with('\n'));
-    if next.is_none_or(|n| is_block(dom, n)) && !pre_trailing_lf {
+    if next.is_none_or(|n| is_block(dom, n) || local(dom, n) == "table") && !pre_trailing_lf {
         if let Ok(extra) = dom.create_element(doc, "br") {
             let after = dom.next_sibling(br).ok().flatten();
             let _ = dom.insert_before(parent, extra, after);
