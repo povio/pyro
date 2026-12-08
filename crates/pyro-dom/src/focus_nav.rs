@@ -644,6 +644,13 @@ impl<'a> FocusNavigation<'a> {
             let items = self.scope_items_ordered(owner, !negative);
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {
+                if let Some(invoker) = self.invoked_popover(cur) {
+                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) {
+                        if let Some(r) = self.last_in(invoker, area) {
+                            return Some(self.id_of(r));
+                        }
+                    }
+                }
                 (0..pos).rev().find_map(|idx| self.enter_backward_in_scope(&items, idx, area))
             } else {
                 let mut start = pos + 1;
