@@ -572,8 +572,8 @@ table:-moz-table-border-nonzero>th {
     border-style: inset;
 }
 
-/* collapse only if rules are really specified */
-table[rules]:not([rules="none" i], [rules=""]) {
+/* HTML §15.3.9 tables: collapse borders whenever rules attribute is present and non-empty */
+table[rules]:not([rules=""]) {
     border-collapse: collapse;
 }
 

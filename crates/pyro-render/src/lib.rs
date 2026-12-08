@@ -1075,11 +1075,11 @@ pub(crate) static ISO_8859_8_BIDI: std::sync::LazyLock<blitz_dom::UserAgentStyle
         blitz_dom::UserAgentStylesheet::parse(concat!(
             "@namespace url(http://www.w3.org/1999/xhtml);\n",
             ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
-            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "legend, listing, main, p, plaintext, pre, search, summary, xmp, article, aside, h1, h2, h3, ",
             "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
             "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li), ",
             ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
-            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "legend, listing, main, p, plaintext, pre, search, summary, xmp, article, aside, h1, h2, h3, ",
             "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
             "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li)[dir] { unicode-bidi: bidi-override; }\n",
             "textarea, textarea[dir], ",

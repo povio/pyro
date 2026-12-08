@@ -8154,13 +8154,27 @@ impl Layout {
     pub fn in_hidden_contents(&self, dom: &Dom, el: NodeId) -> bool {
         use style::values::specified::box_::ContentVisibility;
         let no_sheets = self.style.has_no_author_sheets(dom);
+        let mut child = el;
         let mut cur = flat_parent_element(dom, el);
         while let Some(node) = cur {
+            if crate::style::is_closed_details_hidden_child(dom, node, child) {
+                if no_sheets {
+                    return true;
+                }
+                let hidden = self
+                    .style
+                    .stylo_pseudo_style(dom, node, &style::selector_parser::PseudoElement::DetailsContent, false)
+                    .map_or(true, |s| s.get_box().slow_clone_content_visibility() == ContentVisibility::Hidden);
+                if hidden {
+                    return true;
+                }
+            }
             if no_sheets {
                 let maybe_hidden = dom
                     .element(node)
                     .is_ok_and(|e| e.attr("style").is_some() || e.attr("hidden").is_some());
                 if !maybe_hidden {
+                    child = node;
                     cur = flat_parent_element(dom, node);
                     continue;
                 }
@@ -8172,6 +8186,7 @@ impl Layout {
             {
                 return true;
             }
+            child = node;
             cur = flat_parent_element(dom, node);
         }
         false

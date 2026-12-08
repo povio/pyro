@@ -1125,7 +1125,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  
  /* collapse only if rules are really specified */
 -table[rules]:not([rules="none"], [rules=""]) {
-+table:is([rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
      border-collapse: collapse;
  }
  

@@ -905,7 +905,7 @@ impl Dom {
             kind,
             src: src.map(str::to_owned),
             async_: e.attr_local(&local_name!("async")).is_some(),
-            defer: !svg && e.attr_local(&local_name!("defer")).is_some(),
+            defer: e.attr_local(&local_name!("defer")).is_some(),
             nomodule: !svg && (e.attr_local(&local_name!("nomodule")).is_some() || !for_window_onload(e)),
             parser_inserted: e.flags & element_flags::PARSER_INSERTED != 0,
             already_started: e.flags & element_flags::SCRIPT_ALREADY_STARTED != 0,
