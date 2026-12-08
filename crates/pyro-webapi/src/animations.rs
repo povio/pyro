@@ -694,7 +694,7 @@ fn collect_sibling_animations<'s>(
         if other.is_disposed() || other.origin_key() != page.origin_key() {
             continue;
         }
-        let Ok(Some(sib_mod)) = existing(&ss, &other) else { continue };
+        let Ok(Some(sib_mod)) = with_css_runs(&ss, &other) else { continue };
         let sib_args: Vec<Value<'_>> = held_args.iter().map(|p| p.get(&ss)).collect();
         let Ok(res) = call(sib_mod, method, &sib_args) else { continue };
         let Some(arr) = res.as_object() else { continue };

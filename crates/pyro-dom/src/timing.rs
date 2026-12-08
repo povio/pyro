@@ -2054,6 +2054,16 @@ fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>>
             PropertyDeclaration::TransitionDelay(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::TransitionDuration(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::AnimationName(list) => Value::List(list.0.iter().map(style_traits::ToCss::to_css_string).collect()),
+            PropertyDeclaration::AnimationIterationCount(list) => time_list(list.0.iter().map(|count| {
+                use style::values::specified::AnimationIterationCount;
+                use style_traits::ToCss;
+                match count {
+                    AnimationIterationCount::Infinite => Some("infinite".to_owned()),
+                    AnimationIterationCount::Number(n) => {
+                        n.0.resolve().map(|v| style::values::computed::AnimationIterationCount(v).to_css_string())
+                    }
+                }
+            })),
             PropertyDeclaration::AnimationTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
             PropertyDeclaration::TransitionTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
             other => {
