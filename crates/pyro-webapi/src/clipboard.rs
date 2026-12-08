@@ -36,11 +36,25 @@ enum Source {
     Document,
 }
 
-fn source(page: &PageDom) -> Source {
+fn source(page: &PageDom, allow_document_fallback: bool) -> Source {
     let dom = page.dom.borrow();
     let focused = dom.focused(page.document()).ok().flatten();
     if let Some(f) = focused {
         if editing::is_text_entry_control(&dom, f) {
+            let empty_control = dom.selection(f).is_ok_and(|(s, e)| s == e);
+            drop(dom);
+            if allow_document_fallback
+                && empty_control
+                && editing::selection_range(page).is_some_and(|(s, e)| s != e)
+            {
+                return match editing::selection_range(page) {
+                    Some((s, _)) => match editing::editing_host(&page.dom.borrow(), s.0) {
+                        Some(h) => Source::Host(h),
+                        None => Source::Document,
+                    },
+                    None => Source::Document,
+                };
+            }
             return Source::Control(f);
         }
         if let Some(ec) = crate::edit_context::effective_host(&dom, f) {
@@ -116,7 +130,7 @@ fn selected(page: &Rc<PageDom>, source: &Source) -> Option<(String, Option<Strin
     if start == end {
         return None;
     }
-    let text = crate::edit_commands::selection_text(page, start, end);
+    let text = crate::range::clipboard_text(page, start, end);
     let html = crate::range::html_between(page, start, end);
     Some((text, html))
 }
@@ -125,7 +139,7 @@ fn selected(page: &Rc<PageDom>, source: &Source) -> Option<(String, Option<Strin
 /// text in a control, whose selection the document's own selection does not hold); `None` when no control is focused or
 /// its selection is empty.
 pub(crate) fn focused_control_selection(page: &Rc<PageDom>) -> Option<String> {
-    let src = source(page);
+    let src = source(page, false);
     match src {
         Source::Control(_) => selected(page, &src).map(|(text, _)| text),
         _ => None,
@@ -156,7 +170,7 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
         }
     }
     let doc = page.document();
-    let src = source(page);
+    let src = source(page, action == Action::Copy);
     let Some(target) = event_target(page, &src) else { return false };
     let paste = matches!(action, Action::Paste | Action::PastePlain);
     let seq_before = clipboard_seq();
@@ -185,7 +199,7 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
         return true;
     }
     // The event's handlers may have moved focus or the selection.
-    let src = source(page);
+    let src = source(page, action == Action::Copy);
     let mut acted = true;
     match action {
         Action::Copy | Action::Cut => {

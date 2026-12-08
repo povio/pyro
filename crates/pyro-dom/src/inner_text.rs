@@ -163,6 +163,7 @@ struct State<'a> {
     in_svg: bool,
     in_svg_text: bool,
     turkish: bool,
+    preserve_cr: bool,
 }
 
 impl State<'_> {
@@ -534,6 +535,7 @@ impl Dom {
             in_svg: false,
             in_svg_text: false,
             turkish: is_turkish_locale(self.language_idx(idx).as_deref()),
+            preserve_cr: false,
         };
         let mut table_saw_row = false;
         let saw_row_arg = if el_tag.is_some_and(|(ns, t)| *ns == ns!(html) && t == "table") {
@@ -555,6 +557,22 @@ impl Dom {
     /// range's root.
     pub fn rendered_range_text(
         &self, style: &StyleEngine, document: NodeId, pieces: &rustc_hash::FxHashMap<NodeId, String>,
+    ) -> DomResult<String> {
+        self.rendered_range_text_with(style, document, pieces, false)
+    }
+
+    pub fn rendered_clipboard_text(
+        &self, style: &StyleEngine, document: NodeId, pieces: &rustc_hash::FxHashMap<NodeId, String>,
+    ) -> DomResult<String> {
+        self.rendered_range_text_with(style, document, pieces, true)
+    }
+
+    fn rendered_range_text_with(
+        &self,
+        style: &StyleEngine,
+        document: NodeId,
+        pieces: &rustc_hash::FxHashMap<NodeId, String>,
+        preserve_cr: bool,
     ) -> DomResult<String> {
         let Some(root) = self.document_element(document)? else { return Ok(String::new()) };
         let idx = self.check(root)?;
@@ -581,6 +599,7 @@ impl Dom {
             in_svg: false,
             in_svg_text: false,
             turkish: is_turkish_locale(self.language_idx(idx).as_deref()),
+            preserve_cr,
         };
         self.collect_inner_text(idx, &mut state, None);
         Ok(state.out)
@@ -671,7 +690,11 @@ impl Dom {
         let table_ctx = e.is_html() && matches!(self_tag, "table" | "tbody" | "thead" | "tfoot" | "tr");
         // pyro: an element that skips its contents (`content-visibility: hidden`, or `auto` while
         // it is not relevant to the user) has no rendered text in them (CSS Contain 2 § 4.1).
+        if state.clip.is_some() && state.range_started && state.left == 0 {
+            return;
+        }
         if !state.detached && state.style.skips_own_contents(self, self.id_of(idx)) {
+            self.consume_skipped_clip(idx, state);
             return;
         }
         // A closed <details> renders only its first <summary> child.
@@ -781,6 +804,7 @@ impl Dom {
             || self.element(id).ok().is_some_and(|el| el.attr("hidden").is_some())
             || declaration("display").as_deref() == Some("none"))
             || !state.detached && state.style.has_display_none(self, id) {
+            self.consume_skipped_clip(idx, state);
             return;
         }
         // A select's options: their own display, not an author one.
@@ -823,6 +847,7 @@ impl Dom {
             }
         };
         if display == TextDisplay::Skip {
+            self.consume_skipped_clip(idx, state);
             return;
         }
         // A block-level replaced element (`<img style=display:block>`) is a
@@ -911,7 +936,11 @@ impl Dom {
         match display {
             TextDisplay::Skip | TextDisplay::Replaced => unreachable!(),
             TextDisplay::Inline | TextDisplay::Transparent if atomic_inline => {
+                let saved_breaks = state.pending_breaks;
+                let saved_wrote = state.wrote_any;
+                state.pending_breaks = 0;
                 self.collect_inner_text(idx, state, None);
+                state.pending_breaks = if state.wrote_any == saved_wrote { saved_breaks } else { 0 };
                 // A trailing space inside the box collapses; the one after it renders.
                 state.pre_w = false;
                 state.trim_left = false;
@@ -1046,6 +1075,18 @@ impl Dom {
         self.remove_node(right)?;
         Ok(true)
     }
+
+    fn consume_skipped_clip(&self, idx: u32, state: &mut State<'_>) {
+        let Some(clip) = state.clip else { return };
+        if let Ok(ds) = self.descendants(self.id_of(idx)) {
+            for d in ds {
+                if clip.contains_key(&d) {
+                    state.range_started = true;
+                    state.left = state.left.saturating_sub(1);
+                }
+            }
+        }
+    }
 }
 
 /// writeText (Html.zig:936-956).
@@ -1109,19 +1150,25 @@ fn write_rendered_text(s: &str, state: &mut State<'_>) {
         if state.pre_w && !state.discard {
             state.out.push(' ');
         }
-        // Preserve whitespace verbatim, normalising CR / CRLF to LF.
-        let mut chars = s.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if state.discard {
-                continue;
+        if state.preserve_cr {
+            if !state.discard {
+                state.out.push_str(s);
             }
-            if ch == '\r' {
-                state.out.push('\n');
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
+        } else {
+            // Preserve whitespace verbatim, normalising CR / CRLF to LF.
+            let mut chars = s.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if state.discard {
+                    continue;
                 }
-            } else {
-                state.out.push(ch);
+                if ch == '\r' {
+                    state.out.push('\n');
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                } else {
+                    state.out.push(ch);
+                }
             }
         }
         state.wrote_any = true;

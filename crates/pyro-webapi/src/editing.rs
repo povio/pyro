@@ -1292,14 +1292,12 @@ fn delete_range_with_merging_in(
         }
         if !merge_ok && start_block != end_block && dom.is_connected(end_block).unwrap_or(false) {
             prune_empty_ancestors(dom, host, start_block, end_block);
-            if placeholder {
-                if matches!(local(dom, end_block).as_str(), "td" | "th") {
-                    let _ = placeholder_if_empty_in(page, dom, end_block);
-                }
-                for cell in emptied_cells {
-                    if dom.is_connected(cell).unwrap_or(false) {
-                        let _ = placeholder_if_empty_in(page, dom, cell);
-                    }
+            if matches!(local(dom, end_block).as_str(), "td" | "th") {
+                let _ = placeholder_if_empty_in(page, dom, end_block);
+            }
+            for cell in emptied_cells {
+                if dom.is_connected(cell).unwrap_or(false) {
+                    let _ = placeholder_if_empty_in(page, dom, cell);
                 }
             }
         }
@@ -1441,6 +1439,32 @@ fn typing_point(page: &PageDom, dom: &Dom, host: NodeId, caret: Point) -> Option
             if let Some(link) = caret.1.checked_sub(1).and_then(|i| dom.child_at(caret.0, i).ok().flatten()).and_then(|n| link_formatting_edge(dom, host, n, false)) {
                 return Some(link);
             }
+            let layout = page.layout();
+            let mut next = dom.child_at(caret.0, caret.1).ok().flatten();
+            let mut skipped_empty_inline = false;
+            while let Some(n) = next {
+                if editing_host(dom, n) != Some(host) || !is_container(dom, n) || dom.shadow_root(n).ok().flatten().is_some() {
+                    break;
+                }
+                if layout.computed_style_value(dom, n, "display") == "inline"
+                    && dom.child_count(n).ok() == Some(0)
+                    && !is_atomic_replaced(dom, n)
+                    && ["padding-left", "padding-right", "border-left-width", "border-right-width", "margin-left", "margin-right"]
+                        .iter()
+                        .all(|prop| {
+                            let v = layout.computed_style_value(dom, n, prop);
+                            v.is_empty() || v == "0px"
+                        })
+                {
+                    skipped_empty_inline = true;
+                    next = dom.next_sibling(n).ok().flatten();
+                    continue;
+                }
+                if skipped_empty_inline && is_block(dom, n) {
+                    return Some(editable_edge(dom, (n, 0), true));
+                }
+                break;
+            }
         }
         return Some(caret);
     }
@@ -1564,16 +1588,39 @@ fn link_typing_point(page: &PageDom, dom: &mut Dom, host: NodeId, point: Point, 
                 && dom.next_sibling(el).ok().flatten().is_none()
         })
     {
-        let outermost = *chain.last().unwrap();
-        let innermost = *chain.first().unwrap();
-        if dom.insert_before(parent, outermost, Some(link)).is_ok() {
-            while let Ok(Some(child)) = dom.first_child(innermost) {
-                if dom.append_child(link, child).is_err() {
-                    break;
+        if !(dom.has_attribute(link, "style").unwrap_or(false)
+            && (dom.prev_sibling(link).ok().flatten().is_some()
+                || dom.next_sibling(link).ok().flatten().is_some()))
+        {
+            let outermost = *chain.last().unwrap();
+            let innermost = *chain.first().unwrap();
+            if dom.insert_before(parent, outermost, Some(link)).is_ok() {
+                while let Ok(Some(child)) = dom.first_child(innermost) {
+                    if dom.append_child(link, child).is_err() {
+                        break;
+                    }
+                }
+                if dom.append_child(innermost, link).is_ok() {
+                    return (innermost, usize::from(last) as u32);
                 }
             }
-            if dom.append_child(innermost, link).is_ok() {
-                return (innermost, usize::from(last) as u32);
+        }
+        let mut cloned_outer = None;
+        let mut cloned_inner = None;
+        for &el in chain.iter().rev() {
+            if let Ok(copy) = dom.clone_node(el, false, None) {
+                if let Some(prev_inner) = cloned_inner {
+                    let _ = dom.append_child(prev_inner, copy);
+                } else {
+                    cloned_outer = Some(copy);
+                }
+                cloned_inner = Some(copy);
+            }
+        }
+        if let (Some(outer), Some(inner)) = (cloned_outer, cloned_inner) {
+            let before = if first { Some(link) } else { dom.next_sibling(link).ok().flatten() };
+            if dom.insert_before(parent, outer, before).is_ok() {
+                return (inner, 0);
             }
         }
     }
@@ -2928,10 +2975,12 @@ fn selected_style_target(page: &PageDom, dom: &Dom, host: NodeId, start: Point, 
         }
     }
     let block = layout_block_of(page, dom, first.0, host);
-    if layout_block_of(page, dom, last.0, host) != block {
-        return None;
-    }
-    selected_inline_wrapper(dom, block, first.0, first, last).map(|w| (first.0, w))
+    let last_in_block = if layout_block_of(page, dom, last.0, host) == block {
+        last
+    } else {
+        (block, len(dom, block))
+    };
+    selected_inline_wrapper(dom, block, first.0, first, last_in_block).map(|w| (first.0, w))
 }
 
 fn merge_across_body(
