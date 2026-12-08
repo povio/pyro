@@ -714,9 +714,18 @@ impl Node {
         let generation = tree.geometry_generation();
         let mut offsets = tree.anchor_offsets.lock().unwrap();
         if offsets.0 != generation { offsets.1.clear(); offsets.0 = generation; }
-        *offsets.1.entry(self.id).or_insert_with(|| self.anchor_scroll_offset_with(|id| match id {
-            Some(id) => *tree[id].scroll_offset(),
-            None => tree.viewport_scroll(),
+        *offsets.1.entry(self.id).or_insert_with(|| self.anchor_scroll_offset_with(|id| {
+            if let Some((elements, viewport)) = &tree.timeline_scroll {
+                match id {
+                    Some(id) => elements.get(&id).copied().map_or(crate::Point::ZERO, |(x, y)| crate::Point { x, y }),
+                    None => crate::Point { x: viewport.0, y: viewport.1 },
+                }
+            } else {
+                match id {
+                    Some(id) => *tree[id].scroll_offset(),
+                    None => tree.viewport_scroll(),
+                }
+            }
         }))
     }
 

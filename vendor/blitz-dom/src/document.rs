@@ -3021,6 +3021,10 @@ impl BaseDocument {
         let scroll_state_changed = self.tracks_scroll_states()
             && self.timeline_scroll.as_ref().is_none_or(|(old, old_viewport)| *old != elements || *old_viewport != viewport);
         self.timeline_scroll = Some((elements, viewport));
+        self.nodes.timeline_scroll = self.timeline_scroll.clone();
+        if invalidated {
+            self.nodes.clear_anchor_caches();
+        }
         if scroll_state_changed {
             self.update_scroll_marker_states();
             invalidated = true;
