@@ -4072,6 +4072,14 @@ impl Names<'_> {
             ),
             // Playwright has no branch for <meter> / <progress>: their labels
             // never name them; they fall through to content and title.
+            // Chromium's AX tree (`self.chrome`) names labelable <meter>/<progress>
+            // from their associated <label>s.
+            "meter" | "progress" if self.chrome && !has_labelledby => {
+                if let Some(name) = from_labels() {
+                    return Some(name);
+                }
+                None
+            }
             "select" if !has_labelledby => Some(from_labels().or_else(|| attr_text("title")).unwrap_or_default()),
             "fieldset" if !has_labelledby => {
                 Some(child_named("legend").or_else(|| attr_text("title")).unwrap_or_default())

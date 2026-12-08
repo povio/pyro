@@ -472,7 +472,14 @@ impl<'a> Builder<'a> {
             }
             return;
         }
-        let kids: Vec<NodeId> = dom.children(of).into_iter().flatten().collect();
+        let kids: Vec<NodeId> = if let Ok(Some(sr)) = dom.shadow_root(of) {
+            dom.children(sr).into_iter().flatten().collect()
+        } else if local(dom, of) == Some("slot") {
+            let assigned = dom.assigned_nodes(of, false).unwrap_or_default();
+            if !assigned.is_empty() { assigned } else { dom.children(of).into_iter().flatten().collect() }
+        } else {
+            dom.children(of).into_iter().flatten().collect()
+        };
         let start = self.stack.len();
         for (i, &c) in kids.iter().enumerate() {
             match dom.node(c).map(|n| &n.kind) {
