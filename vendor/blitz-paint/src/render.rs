@@ -6239,8 +6239,7 @@ impl ElementCx<'_, '_> {
             // by an ellipsis; a recording paint (the PDF's) draws no selection.
             let highlight = highlighted
                 .filter(|_| {
-                    text_layout.ellipsis.is_none()
-                        && text_layout.clamp.is_none()
+                    text_layout.clamp.is_none()
                         && self.context.draw_text_context.borrow().runs.is_none()
                 });
             if let (Some((sel_start, sel_end)), None) = (selection, highlight) {
@@ -6267,20 +6266,63 @@ impl ElementCx<'_, '_> {
                 shadows: true,
             };
             match highlight {
-                Some(ranges) => crate::highlight::stroke_highlighted_text(
-                    scene,
-                    self.context.dom,
-                    self.node.id,
-                    &text_layout.layout,
-                    &text_layout.text,
-                    |_| transform,
-                    tops,
-                    options,
-                    &self.context.highlight_layers,
-                    ranges,
-                    &mut draw_text_context,
-                    |_| None,
-                ),
+                Some(ranges) => {
+                    crate::highlight::stroke_highlighted_text(
+                        scene,
+                        self.context.dom,
+                        self.node.id,
+                        &text_layout.layout,
+                        &text_layout.text,
+                        |_| transform,
+                        tops,
+                        options,
+                        &self.context.highlight_layers,
+                        ranges,
+                        &mut draw_text_context,
+                        |_| None,
+                        |index, line| {
+                            line_truncation(self.node, text_layout, line, index, self.scale as f32)
+                                .map(|t| t.cut)
+                        },
+                    );
+                    if text_layout.ellipsis.is_some() {
+                        for (index, line) in text_layout.layout.lines().enumerate() {
+                            if let Some(LineTruncation { x, ellipsis, text, .. }) =
+                                line_truncation(self.node, text_layout, &line, index, self.scale as f32)
+                            {
+                                let filter = draw_text_context.run_filter.take();
+                                let baseline = ellipsis.lines().next().map_or(0.0, |l| l.metrics().baseline);
+                                let shift = tops.map_or(0.0, |tops| tops.shift(line.metrics()));
+                                let offset = (x as f64, (line.metrics().baseline - baseline) as f64 + shift);
+                                draw_text_context.line_tops = None;
+                                let mut ell_options = options;
+                                if index == 0
+                                    && let Some(first_line) = text_layout.first_line
+                                {
+                                    ell_options.brush_override = self
+                                        .context
+                                        .dom
+                                        .get_node(first_line)
+                                        .and_then(|node| node.primary_styles().map(|style| style.clone_color().as_srgb_color()));
+                                }
+                                crate::text::stroke_text(
+                                    scene,
+                                    ellipsis.lines(),
+                                    self.context.dom,
+                                    transform * Affine::translate(offset),
+                                    ell_options,
+                                    self.node.id,
+                                    Some(text),
+                                    &mut draw_text_context,
+                                    None,
+                                    None,
+                                );
+                                draw_text_context.line_tops = tops;
+                                draw_text_context.run_filter = filter;
+                            }
+                        }
+                    }
+                }
                 None => {
                     draw_text_context.positioned_pass = main_pass;
                     stroke_inline_text(
@@ -6779,6 +6821,7 @@ impl ElementCx<'_, '_> {
                 ranges,
                 &mut draw_text_context,
                 vertical,
+                |_, _| None,
             );
         }
         // pyro: `text-overflow` and line clamps cut the lines at the content box's inline size

@@ -1026,7 +1026,17 @@ fn push_inside_marker(
             marker_style.letter_spacing = 0.0;
             marker_style.word_spacing = 0.0;
             builder.push_style_span(marker_style);
-            builder.push_text(&format!("{char}{space}"));
+            let mut buf = [0u8; 4];
+            builder.push_text(char.encode_utf8(&mut buf));
+            builder.pop_style_span();
+            // pyro: keep the trailing space in the marker's own font rather than `BULLET_FONT_FAMILY`
+            // so `' '` and `'\u{a0}'` (used for inline list items) have identical advance
+            // (WPT css-lists `inline-list`).
+            let mut space_style = parley_style.clone();
+            space_style.letter_spacing = 0.0;
+            space_style.word_spacing = 0.0;
+            builder.push_style_span(space_style);
+            builder.push_text(space.encode_utf8(&mut buf));
             builder.pop_style_span();
         }
         // pyro: with or without UA tabular digits (`ListItemLayout::tabular_nums`).
