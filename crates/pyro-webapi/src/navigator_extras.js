@@ -2169,8 +2169,47 @@
     }
     subscribe(options = undefined) {
       if (!pushMgrData.has(this)) return rejected(illegalOp('subscribe', 'PushManager'));
-      void options;
-      return native.whenActivated(() => rejected(new DOMExceptionC('Registration failed - push service not available.', 'AbortError')));
+      return native.whenActivated(() => {
+        try {
+          const opts = options === undefined || options === null ? {} : options;
+          if (typeof opts !== 'object') {
+            return rejected(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': parameter 1 is not of type 'PushSubscriptionOptionsInit'."));
+          }
+          if (opts.applicationServerKey !== undefined && opts.applicationServerKey !== null) {
+            const key = opts.applicationServerKey;
+            let bytes;
+            if (typeof key === 'string') {
+              if (key.length === 0) {
+                return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is empty.", 'InvalidAccessError'));
+              }
+              if (!/^[A-Za-z0-9_-]+={0,2}$/.test(key) || key.length % 4 === 1) {
+                return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+              }
+              const b64 = key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4);
+              let raw;
+              try {
+                raw = globalThis.atob(b64);
+              } catch {
+                return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+              }
+              bytes = new Uint8Array(raw.length);
+              for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+            } else if (key instanceof ArrayBuffer) {
+              bytes = new Uint8Array(key);
+            } else if (ArrayBuffer.isView(key)) {
+              bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
+            } else {
+              return rejected(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': invalid applicationServerKey."));
+            }
+            if (bytes.length !== 65 || bytes[0] !== 0x04) {
+              return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': The provided applicationServerKey is not valid.", 'InvalidAccessError'));
+            }
+          }
+          return rejected(new DOMExceptionC('Registration failed - push service not available.', 'AbortError'));
+        } catch (e) {
+          return rejected(e);
+        }
+      });
     }
     getSubscription() {
       if (!pushMgrData.has(this)) return rejected(illegalOp('getSubscription', 'PushManager'));

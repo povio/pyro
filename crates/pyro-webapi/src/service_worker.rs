@@ -3724,6 +3724,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     })?;
     native.set_atom("clearNotifications", clear_notifs.value())?;
     native.set_atom("makeContentIndex", crate::navigator_extras::member(s, &page, "makeContentIndex")?)?;
+    native.set_atom("makePushManager", crate::navigator_extras::member(s, &page, "makePushManager")?)?;
     let ci_add = s.function("contentIndexAdd", |s, _, a| {
         let page = crate::target::page_of(s)?;
         let reg_id = a.get(0).to_number()? as u64;
@@ -3968,6 +3969,14 @@ pub(crate) fn install_worker_globals(s: &Scope<'_>, page: &Rc<PageDom>) -> JsRes
         proto.delete("cookies")?;
     }
     Ok(())
+}
+
+/// Exposes `[Exposed=(Window,Worker), SecureContext]` `ServiceWorkerContainer` on
+/// a `ServiceWorkerGlobalScope` (which already defines its own
+/// `ServiceWorker`, `ServiceWorkerRegistration`, and `NavigationPreloadManager`).
+pub(crate) fn install_worker_container_interface(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
+    let m = worker_module(s, page)?;
+    replace(s, page, "ServiceWorkerContainer", m.get_atom("ServiceWorkerContainer")?)
 }
 
 fn replace(s: &Scope<'_>, page: &Rc<PageDom>, name: &str, value: Value<'_>) -> JsResult<()> {

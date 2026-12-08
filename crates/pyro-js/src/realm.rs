@@ -3885,6 +3885,11 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
                 if let (Some(interface), Some(parent)) = (interface, parent) {
                     // SAFETY: the realm's live context and two of its prototype objects.
                     unsafe { set(realm.global_ctx()?, interface.raw, parent.raw) };
+                    // Non-Window [Global] interfaces (workers) have no named properties object:
+                    // link `<Worker>GlobalScope.prototype` directly to `WorkerGlobalScope.prototype`.
+                    if name != "Window" {
+                        unsafe { sys::JSObjectSetPrototype(scope.ctx, interface.raw, parent.raw) };
+                    }
                 }
             }
         }

@@ -2396,6 +2396,7 @@ impl JsClass for DedicatedWorkerGlobalScope {
     type Data = ScopeData;
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
+        def.global_own_only();
         crate::canvas::define_video_globals(def);
         crate::media_stream::define_worker_globals(def);
         // [Replaceable]: assignment shadows it; the worker's name stays.
@@ -2457,6 +2458,7 @@ impl JsClass for SharedWorkerGlobalScope {
     type Data = ScopeData;
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
+        def.global_own_only();
         // [Replaceable]: assignment shadows it; the worker's name stays.
         def.accessor(
             "name",
@@ -2483,10 +2485,11 @@ impl JsClass for ServiceWorkerGlobalScope {
     type Data = ScopeData;
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
+        def.global_own_only();
         def.getter("clients", |s, _g| crate::service_worker_scope::member(s, "clients"));
         def.getter("registration", |s, _g| crate::service_worker_scope::member(s, "registration"));
         def.getter("serviceWorker", |s, _g| crate::service_worker_scope::member(s, "serviceWorker"));
-        def.method("skipWaiting", 0, |s, _g, _a| {
+        def.promise_method("skipWaiting", 0, |s, _g, _a| {
             let f = crate::service_worker_scope::member(s, "skipWaiting")?;
             f.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[])
         });
@@ -2826,6 +2829,8 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
             crate::pressure::install_worker(s)?;
             crate::service_worker::install_worker_globals(s, page)?;
+        } else {
+            crate::service_worker::install_worker_container_interface(s, page)?;
         }
     } else if let Some(class) = s.global().get_atom("WorkerNavigator")?.as_object() {
         if let Some(proto) = class.get_atom("prototype")?.as_object() {
@@ -3082,6 +3087,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                };
                const methods = {
                  requestAnimationFrame(callback) {
+                   if (this !== g && this !== undefined && !(this instanceof DedicatedWorkerGlobalScope)) throw new TypeError(\"Failed to execute 'requestAnimationFrame' on 'DedicatedWorkerGlobalScope': Illegal invocation\");
                    if (arguments.length < 1) throw new TypeError(\"Failed to execute 'requestAnimationFrame' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.\");
                    if (typeof callback !== 'function') throw new TypeError(\"Failed to execute 'requestAnimationFrame' on 'DedicatedWorkerGlobalScope': The callback provided as parameter 1 is not a function.\");
                    const id = ++last;
@@ -3090,6 +3096,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                    return id;
                  },
                  cancelAnimationFrame(handle) {
+                   if (this !== g && this !== undefined && !(this instanceof DedicatedWorkerGlobalScope)) throw new TypeError(\"Failed to execute 'cancelAnimationFrame' on 'DedicatedWorkerGlobalScope': Illegal invocation\");
                    if (arguments.length < 1) throw new TypeError(\"Failed to execute 'cancelAnimationFrame' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.\");
                    callbacks.delete(Number(handle) >>> 0);
                  },

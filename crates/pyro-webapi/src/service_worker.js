@@ -241,71 +241,7 @@
       const d = registrationData.get(this);
       if (!d) throw illegal('ServiceWorkerRegistration.pushManager');
       if (!d.pushManager) {
-        const reg = this;
-        const pm = Object.create(globalThis.PushManager ? globalThis.PushManager.prototype : Object.prototype);
-        defineProperty(pm, 'subscribe', {
-          value: function subscribe(options = undefined) {
-            return native.whenActivated(() => {
-              try {
-                const opts = options === undefined || options === null ? {} : options;
-                if (typeof opts !== 'object') {
-                  return PromiseC.reject(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': parameter 1 is not an object."));
-                }
-                if (opts.applicationServerKey !== undefined && opts.applicationServerKey !== null) {
-                  const key = opts.applicationServerKey;
-                  let bytes;
-                  if (typeof key === 'string') {
-                    if (key.length === 0) {
-                      return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is empty.", 'InvalidAccessError'));
-                    }
-                    if (!/^[A-Za-z0-9_-]+={0,2}$/.test(key) || key.length % 4 === 1) {
-                      return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
-                    }
-                    const b64 = key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4);
-                    let raw;
-                    try {
-                      raw = globalThis.atob(b64);
-                    } catch {
-                      return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
-                    }
-                    bytes = new Uint8Array(raw.length);
-                    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-                  } else if (key instanceof ArrayBuffer) {
-                    bytes = new Uint8Array(key);
-                  } else if (ArrayBuffer.isView(key)) {
-                    bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
-                  } else {
-                    return PromiseC.reject(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': invalid applicationServerKey."));
-                  }
-                  // P-256 uncompressed public key: 65 bytes starting with 0x04.
-                  if (bytes.length !== 65 || bytes[0] !== 0x04) {
-                    return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': The provided applicationServerKey is not valid.", 'InvalidAccessError'));
-                  }
-                }
-                void reg;
-                return PromiseC.reject(new DOMExceptionC("Registration failed - push service not available.", 'AbortError'));
-              } catch (e) {
-                return PromiseC.reject(e);
-              }
-            });
-          },
-          configurable: true,
-          writable: true,
-          enumerable: true,
-        });
-        defineProperty(pm, 'getSubscription', {
-          value: function getSubscription() { return native.whenActivated(() => PromiseC.resolve(null)); },
-          configurable: true,
-          writable: true,
-          enumerable: true,
-        });
-        defineProperty(pm, 'permissionState', {
-          value: function permissionState() { return native.whenActivated(() => PromiseC.resolve('prompt')); },
-          configurable: true,
-          writable: true,
-          enumerable: true,
-        });
-        d.pushManager = pm;
+        d.pushManager = native.makePushManager();
       }
       return d.pushManager;
     }

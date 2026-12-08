@@ -135,15 +135,15 @@
         event: this,
       });
     }
-    get request() { return fetchData.get(this).request; }
-    get clientId() { return fetchData.get(this).clientId; }
-    get resultingClientId() { return fetchData.get(this).resultingClientId; }
+    get request() { const d = fetchData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.request; }
+    get clientId() { const d = fetchData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.clientId; }
+    get resultingClientId() { const d = fetchData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.resultingClientId; }
     get replacesClientId() {
       if (!fetchData.has(this)) throw new TypeErrorC('Illegal invocation');
       return '';
     }
-    get handled() { return fetchData.get(this).handled; }
-    get preloadResponse() { return fetchData.get(this).preloadResponse; }
+    get handled() { const d = fetchData.get(this); if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation')); return d.handled; }
+    get preloadResponse() { const d = fetchData.get(this); if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation')); return d.preloadResponse; }
     respondWith(r) {
       const d = fetchData.get(this);
       const e = extendData.get(this);
@@ -339,11 +339,11 @@
         ports: freeze(ports),
       });
     }
-    get data() { return messageData.get(this).data; }
-    get origin() { return messageData.get(this).origin; }
-    get lastEventId() { return messageData.get(this).lastEventId; }
-    get source() { return messageData.get(this).source; }
-    get ports() { return messageData.get(this).ports; }
+    get data() { const d = messageData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.data; }
+    get origin() { const d = messageData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.origin; }
+    get lastEventId() { const d = messageData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.lastEventId; }
+    get source() { const d = messageData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.source; }
+    get ports() { const d = messageData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.ports; }
   }
   tag(ExtendableMessageEvent, 'ExtendableMessageEvent');
 
@@ -355,16 +355,19 @@
       if (t !== token) throw illegal('Client');
       clientData.set(this, c);
     }
-    get id() { return clientData.get(this).id; }
-    get url() { return clientData.get(this).url; }
-    get type() { return clientData.get(this).type; }
-    get frameType() { return clientData.get(this).frameType; }
-    get lifecycleState() { return 'active'; }
-    postMessage(message, options) {
+    get id() { const d = clientData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.id; }
+    get url() { const d = clientData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.url; }
+    get type() { const d = clientData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.type; }
+    get frameType() { const d = clientData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.frameType; }
+    get lifecycleState() { if (!clientData.has(this)) throw new TypeErrorC('Illegal invocation'); return 'active'; }
+    postMessage(message) {
+      const options = arguments[1];
+      const d = clientData.get(this);
+      if (!d) throw new TypeErrorC('Illegal invocation');
       if (arguments.length === 0) {
         throw new TypeErrorC("Failed to execute 'postMessage' on 'Client': 1 argument required, but only 0 present.");
       }
-      native.postToClient(clientData.get(this).id, message, options);
+      native.postToClient(d.id, message, options);
     }
   }
   tag(Client, 'Client');
@@ -375,16 +378,18 @@
       super(t, c);
       windowClientAncestors.set(this, freeze(Array.isArray(c.ancestorOrigins) ? c.ancestorOrigins.slice() : []));
     }
-    get visibilityState() { return clientData.get(this).visibilityState; }
-    get focused() { return clientData.get(this).focused; }
+    get visibilityState() { const d = clientData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.visibilityState; }
+    get focused() { const d = clientData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.focused; }
     get ancestorOrigins() {
-      if (!clientData.has(this)) throw new TypeErrorC('Illegal invocation');
+      if (!windowClientAncestors.has(this)) throw new TypeErrorC('Illegal invocation');
       return windowClientAncestors.get(this);
     }
     focus() {
+      if (!windowClientAncestors.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       return PromiseC.reject(new DOMExceptionC("Failed to execute 'focus' on 'WindowClient': Not allowed to focus a window.", 'InvalidAccessError'));
     }
     navigate(url) {
+      if (!windowClientAncestors.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (arguments.length === 0) {
         return PromiseC.reject(new TypeErrorC("Failed to execute 'navigate' on 'WindowClient': 1 argument required, but only 0 present."));
       }
@@ -410,12 +415,14 @@
       if (t !== token) throw illegal('Clients');
     }
     get(id) {
+      if (this !== clients) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (arguments.length === 0) {
         return PromiseC.reject(new TypeErrorC("Failed to execute 'get' on 'Clients': 1 argument required, but only 0 present."));
       }
       return query('get', String(id)).then(client);
     }
-    matchAll(options) {
+    matchAll(options = undefined) {
+      if (this !== clients) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       const o = options === undefined || options === null ? {} : options;
       const type = o.type === undefined ? 'window' : String(o.type);
       if (!['window', 'worker', 'sharedworker', 'all'].includes(type)) {
@@ -423,10 +430,14 @@
       }
       return query('matchAll', !!o.includeUncontrolled, type).then((list) => list.map(client));
     }
-    openWindow() {
+    openWindow(url) {
+      if (this !== clients) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length === 0) return PromiseC.reject(new TypeErrorC("Failed to execute 'openWindow' on 'Clients': 1 argument required, but only 0 present."));
+      void url;
       return PromiseC.reject(new TypeErrorC("Failed to execute 'openWindow' on 'Clients': Opening windows is not supported."));
     }
     claim() {
+      if (this !== clients) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       return query('claim').then(() => undefined);
     }
   }
@@ -443,8 +454,8 @@
       defineProperty(this, Symbol.toStringTag, { value: 'ServiceWorker', configurable: true });
       workerData.set(this, d);
     }
-    get scriptURL() { return workerData.get(this).scriptURL; }
-    get state() { return workerData.get(this).state; }
+    get scriptURL() { const d = workerData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.scriptURL; }
+    get state() { const d = workerData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.state; }
     postMessage(message) {
       const [, options] = arguments;
       const d = workerData.get(this);
@@ -464,6 +475,7 @@
   const managers = new WeakMap();
   let pushMgr = null;
   let indexManager = null;
+  let paymentMgr = null;
   class ServiceWorkerRegistration extends EventTargetC {
     constructor() {
       const [t] = arguments;
@@ -490,7 +502,14 @@
       if (!pushMgr) pushMgr = native.makePushManager();
       return pushMgr;
     }
-    get paymentManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.paymentManager'); return null; }
+    get paymentManager() {
+      if (this !== registration) throw illegal('ServiceWorkerRegistration.paymentManager');
+      if (!paymentMgr) {
+        paymentMgr = O.create(O.prototype);
+        defineProperty(paymentMgr, Symbol.toStringTag, { value: 'PaymentManager', configurable: true });
+      }
+      return paymentMgr;
+    }
     get index() {
       if (this !== registration) throw illegal('ServiceWorkerRegistration.index');
       if (!indexManager) {
@@ -513,8 +532,14 @@
       }
       return indexManager;
     }
-    update() { return query('update').then(() => registration); }
-    unregister() { return query('unregister'); }
+    update() {
+      if (this !== registration) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      return query('update').then(() => registration);
+    }
+    unregister() {
+      if (this !== registration) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      return query('unregister');
+    }
     showNotification(title, options = undefined) {
       if (this !== registration) return PromiseC.reject(illegal('ServiceWorkerRegistration.showNotification'));
       if (arguments.length < 1) {
@@ -667,6 +692,7 @@
     enable() { return preloadOp(this, 'enable'); }
     disable() { return preloadOp(this, 'disable'); }
     setHeaderValue(value) {
+      if (this !== navigationPreload) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (arguments.length === 0) {
         return PromiseC.reject(new TypeErrorC("Failed to execute 'setHeaderValue' on 'NavigationPreloadManager': 1 argument required, but only 0 present."));
       }
@@ -1062,10 +1088,10 @@
     get modifiers() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.modifiers; }
     get paymentOptions() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.paymentOptions; }
     get shippingOptions() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.shippingOptions; }
-    openWindow(url) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void url; return PromiseC.resolve(null); }
-    changePaymentMethod(methodName, methodDetails = null) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void methodName; void methodDetails; return PromiseC.resolve(null); }
+    openWindow(url) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'openWindow' on 'PaymentRequestEvent': 1 argument required.")); void url; return PromiseC.resolve(null); }
+    changePaymentMethod(methodName, methodDetails = null) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'changePaymentMethod' on 'PaymentRequestEvent': 1 argument required.")); void methodName; void methodDetails; return PromiseC.resolve(null); }
     changeShippingAddress(addr = undefined) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void addr; return PromiseC.resolve(null); }
-    changeShippingOption(opt) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void opt; return PromiseC.resolve(null); }
+    changeShippingOption(opt) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'changeShippingOption' on 'PaymentRequestEvent': 1 argument required.")); void opt; return PromiseC.resolve(null); }
     respondWith(p) { if (!paymentReqEventData.has(this)) throw new TypeErrorC('Illegal invocation'); if (arguments.length < 1) throw new TypeErrorC('1 argument required.'); void p; }
   }
   tag(PaymentRequestEvent, 'PaymentRequestEvent');
@@ -1231,12 +1257,15 @@
   defineEventHandler(ServiceWorker, 'statechange');
   defineEventHandler(ServiceWorkerRegistration, 'updatefound');
 
-  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent, NotificationEvent, ContentIndexEvent, PushMessageData, PushEvent, PushSubscriptionChangeEvent]) {
+  for (const C of [
+    ExtendableEvent, InstallEvent, FetchEvent, ExtendableMessageEvent,
+    Client, WindowClient, Clients, ServiceWorker, ServiceWorkerRegistration, NavigationPreloadManager,
+    BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent,
+    NotificationEvent, ContentIndexEvent, PushMessageData, PushEvent, PushSubscriptionChangeEvent,
+  ]) {
     for (const k of Object.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
-      const d = Object.getOwnPropertyDescriptor(C.prototype, k);
-      d.enumerable = true;
-      defineProperty(C.prototype, k, d);
+      defineProperty(C.prototype, k, { enumerable: true });
     }
   }
 
