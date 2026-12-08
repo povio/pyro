@@ -3020,21 +3020,29 @@ impl Browser {
         // to it (a srcdoc document's `location.reload()`) loads it again.
         // In a non-srcdoc navigable (e.g. top-level / popup), `about:srcdoc`
         // cannot be navigated directly and commits an error page.
-        if opts.url == "about:srcdoc" {
-            if let Some((frame_id, html)) = self.srcdoc_of(page) {
-                self.cancel_pending_document(page);
-                let referrer = opts.referrer.clone().unwrap_or_default();
-                return self.begin_srcdoc(
-                    page,
-                    frame_id,
-                    html,
-                    referrer,
-                    opts.initiator_base_url,
-                    opts.referrer_policy,
-                    opts.initiator_csp,
-                    opts.reason,
-                    history,
-                );
+        let is_srcdoc_url = opts.url.split(['?', '#']).next().is_some_and(|b| b.eq_ignore_ascii_case("about:srcdoc"));
+        if is_srcdoc_url {
+            if matches!(history, HistoryHandling::Reload | HistoryHandling::Traverse) {
+                let saved = self.doc(page).and_then(|d| d.nav.current_srcdoc_data());
+                let target = match (self.doc(page).map(|d| d.main_frame.id.clone()), saved) {
+                    (Some(fid), Some(html)) => Some((fid, html)),
+                    _ => self.srcdoc_of(page),
+                };
+                if let Some((frame_id, html)) = target {
+                    self.cancel_pending_document(page);
+                    let referrer = opts.referrer.clone().unwrap_or_default();
+                    return self.begin_srcdoc(
+                        page,
+                        frame_id,
+                        html,
+                        referrer,
+                        opts.initiator_base_url,
+                        opts.referrer_policy,
+                        opts.initiator_csp,
+                        opts.reason,
+                        history,
+                    );
+                }
             }
             let loader_id = LoaderId(format!("{:032X}", self.next()));
             self.cancel_pending_document(page);
@@ -3247,11 +3255,11 @@ impl Browser {
         let host = self.page(frame.page).map(|p| p.frames.clone())?;
         let own_dom = self.doc(frame).and_then(|d| d.main_frame.page_dom.clone());
         fn collect(b: &Browser, host: &frames::FrameHost, key: FrameKey, out: &mut Vec<Rc<pyro_webapi::PageDom>>) {
-            for child in host.child_keys(key) {
-                collect(b, host, child, out);
-            }
             if let Some(dom) = b.doc(key).and_then(|d| d.main_frame.page_dom.clone()) {
                 out.push(dom);
+            }
+            for child in host.child_keys(key) {
+                collect(b, host, child, out);
             }
         }
         let mut documents = Vec::new();

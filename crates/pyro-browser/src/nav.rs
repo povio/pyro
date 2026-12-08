@@ -69,6 +69,9 @@ struct DocFacts {
     blob_body: Option<(std::sync::Arc<Vec<u8>>, String)>,
     /// Form submission body and Content-Type for POST navigations (`reload` / `history.go`).
     post_body: Option<(Vec<u8>, String)>,
+    /// Snapshotted `srcdoc` HTML stored when an `about:srcdoc` entry is committed, so traversing
+    /// back restores it rather than reading the container's current `srcdoc` attribute.
+    srcdoc_data: Option<String>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -826,7 +829,8 @@ impl PageNav {
                 let local_csp = e.facts.local_csp.take();
                 let blob_body = e.facts.blob_body.take();
                 let post_body = e.facts.post_body.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body };
+                let srcdoc_data = e.facts.srcdoc_data.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body, srcdoc_data };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -1089,7 +1093,8 @@ impl PageNav {
                     let local_csp = e.facts.local_csp.take();
                     let blob_body = e.facts.blob_body.take();
                     let post_body = e.facts.post_body.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body };
+                    let srcdoc_data = e.facts.srcdoc_data.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body, srcdoc_data };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1251,6 +1256,19 @@ impl PageNav {
     pub(crate) fn current_post_body(&self) -> Option<(Vec<u8>, String)> {
         let st = self.state.borrow();
         st.entries.get(st.index).and_then(|e| e.facts.post_body.clone())
+    }
+
+    pub(crate) fn set_current_srcdoc_data(&self, html: Option<String>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.srcdoc_data = html;
+        }
+    }
+
+    pub(crate) fn current_srcdoc_data(&self) -> Option<String> {
+        let st = self.state.borrow();
+        st.entries.get(st.index).and_then(|e| e.facts.srcdoc_data.clone())
     }
 
     pub(crate) fn blob_body_for_url(&self, url: &str) -> Option<(bytes::Bytes, String)> {

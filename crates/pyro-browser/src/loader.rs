@@ -5137,6 +5137,7 @@ impl Browser {
         if resource.url == "about:srcdoc" && !matches!(history, HistoryHandling::Traverse) {
             if let Some(d) = self.doc(page) {
                 d.nav.set_current_local_csp(Some(std::sync::Arc::new(pyro_webapi::csp::InheritedCsp::of(&page_dom))));
+                d.nav.set_current_srcdoc_data(Some(String::from_utf8_lossy(&resource.body).into_owned()));
             }
         }
         if resource.url.starts_with("blob:") && !matches!(history, HistoryHandling::Traverse) {
