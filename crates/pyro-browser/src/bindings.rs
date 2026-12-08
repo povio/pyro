@@ -197,6 +197,120 @@ impl PageHooks for Hooks {
         out
     }
 
+    fn same_origin_ancestors(&self) -> Vec<Rc<pyro_webapi::PageDom>> {
+        let Some(host) = self.frames.upgrade() else { return Vec::new() };
+        if !host.matches(self.page, &self.loader) {
+            return Vec::new();
+        }
+        host.same_origin_ancestor_keys(self.page)
+            .into_iter()
+            .filter_map(|anc| host.page_dom(anc))
+            .filter(|dom| !dom.is_disposed() && !dom.is_detached())
+            .collect()
+    }
+
+    fn page_id_for_realm(&self, realm: pyro_js::RealmId) -> Option<u64> {
+        let pages = self.browsing_context_group_pages();
+        pages.into_iter().find(|p| p.owns_realm(realm)).map(|p| p.id())
+    }
+
+    fn script_window_relation(&self, source_page_id: u64) -> pyro_webapi::ScriptWindowRelation {
+        use pyro_webapi::ScriptWindowRelation;
+        let Some(host) = self.frames.upgrade() else { return ScriptWindowRelation::Other };
+        if !host.matches(self.page, &self.loader) {
+            return ScriptWindowRelation::Other;
+        }
+        let Some(me) = host.frame(self.page) else { return ScriptWindowRelation::Other };
+        let same = |f: &crate::Frame| {
+            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
+        };
+        // Check within this frame tree first (`self`, `descendant`, `ancestor`, `same-page`).
+        let mut target_key = None;
+        for k in host.keys() {
+            if let Some(dom) = host.page_dom(k) {
+                if dom.id() == source_page_id {
+                    if dom.is_disposed() || dom.is_detached() || host.container_removed(k) {
+                        return ScriptWindowRelation::Other;
+                    }
+                    target_key = Some(k);
+                    break;
+                }
+            }
+        }
+        if let Some(target) = target_key {
+            let Some(tf) = host.frame(target) else { return ScriptWindowRelation::Other };
+            if !same(&tf) {
+                return ScriptWindowRelation::Other;
+            }
+            if target == self.page {
+                return ScriptWindowRelation::SelfWindow;
+            }
+            let mut cur = target;
+            for _ in 0..64 {
+                let p = host.parent_key(cur);
+                if p == cur {
+                    break;
+                }
+                if p == self.page {
+                    return ScriptWindowRelation::Descendant;
+                }
+                cur = p;
+            }
+            let mut cur = self.page;
+            for _ in 0..64 {
+                let p = host.parent_key(cur);
+                if p == cur {
+                    break;
+                }
+                if p == target {
+                    return ScriptWindowRelation::Ancestor;
+                }
+                cur = p;
+            }
+            return ScriptWindowRelation::SamePage;
+        }
+        // Fallback: same-origin page elsewhere in the browsing context group (e.g. opener/popup).
+        for peer in self.browsing_context_group_pages() {
+            if peer.id() == source_page_id && !peer.is_disposed() && !peer.is_frame_detached() {
+                let peer_origin = peer.origin_key();
+                let my_origin = me.origin.as_str();
+                if peer_origin == my_origin && my_origin != "null" {
+                    return ScriptWindowRelation::SamePage;
+                }
+            }
+        }
+        ScriptWindowRelation::Other
+    }
+
+    fn script_window_object<'s>(
+        &self,
+        scope: &pyro_js::Scope<'s>,
+        target_page_id: u64,
+    ) -> Option<pyro_js::Value<'s>> {
+        let host = self.frames.upgrade()?;
+        if !host.matches(self.page, &self.loader) {
+            return None;
+        }
+        let me = host.frame(self.page)?;
+        let same = |f: &crate::Frame| {
+            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
+        };
+        for k in host.keys() {
+            let Some(dom) = host.page_dom(k) else { continue };
+            if dom.id() == target_page_id {
+                if dom.is_disposed() || dom.is_detached() || host.container_removed(k) {
+                    return None;
+                }
+                let tf = host.frame(k)?;
+                if !same(&tf) {
+                    return None;
+                }
+                return host.window_value(scope, self.page, k).ok();
+            }
+        }
+        None
+    }
+
     fn is_secure_context(&self) -> Option<bool> {
         let host = self.frames.upgrade()?;
         let url = host.nav(self.page)?.url();

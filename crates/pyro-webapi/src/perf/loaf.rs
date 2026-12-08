@@ -264,6 +264,18 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
     if task.is_nested() || page.is_disposed() || !super::longtask::ran_script(page) {
         return;
     }
+    on_task_inner(page, task);
+}
+
+/// Records a task from a same-origin descendant frame for `page`'s Long Animation Frame timeline.
+pub fn on_descendant_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
+    if task.is_nested() || page.is_disposed() {
+        return;
+    }
+    on_task_inner(page, task);
+}
+
+fn on_task_inner(page: &Rc<PageDom>, task: &super::TaskInfo) {
     // The long promise reactions this task ran (natively settled promises: `scripts`).
     settled_scripts(page);
     let ask = {
@@ -299,7 +311,8 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
         st.longest = st.longest.max(own);
         st.last_end = task.end;
         let ask = !st.requested && task.end - start > LONG_TASK_MS;
-        st.requested |= ask;
+        let pending_frame = !st.requested && page.hooks().is_some_and(|h| h.animation_frame_pending());
+        st.requested |= ask || pending_frame;
         ask
     };
     // A long frame ends at the next rendering update, whether or not anything else asks for one.
@@ -339,6 +352,8 @@ fn settled_scripts(page: &PageDom) {
                 forced_style_and_layout: 0.0,
                 forced_style: 0.0,
                 forced_layout: 0.0,
+                source_page_id: page.id(),
+                attribution: crate::page::ScriptWindowRelation::SelfWindow,
             },
         );
     }

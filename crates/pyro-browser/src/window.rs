@@ -1286,6 +1286,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         return;
     }
     // The rendering update starts here (long animation frames' `renderStart`).
+    let frame_start_instant = std::time::Instant::now();
     let render_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { w.now_ms() } else { 0.0 };
     // The update's timestamp: the `requestAnimationFrame` callbacks' time and the document
     // timeline's current time for everything this frame does (Web Animations 1, "update
@@ -1509,6 +1510,24 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     }
     let render_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { render_start } else { now_ms };
     pyro_webapi::perf::rendering_update(&w.target.page, &pyro_webapi::perf::FrameInfo { start: now_ms, paint_time, presented, render_start, style_and_layout_start, style_ms, layout_ms });
+    if pyro_webapi::perf::loaf::ENABLED && paint_time - render_start > pyro_webapi::perf::LONG_TASK_MS {
+        if let Some(host) = w.frame_host() {
+            if let Some(key) = w.frame_key().filter(|k| k.child.is_some()) {
+                let frame_end_instant = std::time::Instant::now();
+                for anc in host.same_origin_ancestor_keys(key) {
+                    let Some(dom) = host.page_dom(anc) else { continue };
+                    let Some(nav) = browser.doc(anc).map(|state| state.nav.clone()) else { continue };
+                    let task = pyro_webapi::perf::TaskInfo {
+                        start: nav.time_at(frame_start_instant),
+                        end: nav.time_at(frame_end_instant),
+                        depth: 1,
+                        nested_ms: 0.0,
+                    };
+                    pyro_webapi::perf::loaf::on_descendant_task(&dom, &task);
+                }
+            }
+        }
+    }
     // pyro: a smooth scroll still running asks for the next frame (its frame timers were cleared
     // above).
     pyro_webapi::smooth_scroll::request_frames(&w.target.page);

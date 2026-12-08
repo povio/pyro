@@ -20,13 +20,13 @@
 //! other than `self`, and the compile time of a script (`executionStart` is its start).
 
 use std::cell::Cell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pyro_dom::events::TargetKey;
 use pyro_js::{ClassDef, JsClass, JsResult, Object, Scope, Value};
 
 use crate::event::EventCore;
-use crate::page::PageDom;
+use crate::page::{PageDom, ScriptWindowRelation};
 use crate::performance::{PerformanceEntry, PerformanceEntryData};
 
 /// Scripts shorter than this (ms) are not reported.
@@ -75,6 +75,8 @@ pub struct ScriptRecord {
     pub forced_style_and_layout: f64,
     pub forced_style: f64,
     pub forced_layout: f64,
+    pub source_page_id: u64,
+    pub attribution: ScriptWindowRelation,
 }
 
 thread_local! {
@@ -125,6 +127,8 @@ pub struct ScriptSpan<'a, 's> {
     func: Option<Object<'s>>,
     /// The document's clock at the start; `None`: not an entry point, or no clock (not recorded).
     start: Option<f64>,
+    start_instant: Instant,
+    source_page_id: u64,
     counts_top_level: bool,
     paused: u64,
     synced: u64,
@@ -172,6 +176,12 @@ impl<'a, 's> ScriptSpan<'a, 's> {
         counts_top_level: bool,
     ) -> Self {
         let start = if measure { page.event_time() } else { None };
+        let start_instant = Instant::now();
+        let source_page_id = if start.is_some() {
+            source_page_for_callback(page, scope, func)
+        } else {
+            0
+        };
         if start.is_some() {
             TIMED.with(|n| n.set(n.get() + 1));
         }
@@ -183,6 +193,8 @@ impl<'a, 's> ScriptSpan<'a, 's> {
             invoker,
             func,
             start,
+            start_instant,
+            source_page_id,
             counts_top_level,
             paused: PAUSED_MICROS.with(|p| p.get()),
             synced: pyro_dom::layout::sync_micros(),
@@ -195,9 +207,6 @@ impl<'a, 's> ScriptSpan<'a, 's> {
 impl Drop for ScriptSpan<'_, '_> {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
-        if self.counts_top_level {
-            super::loaf::note_top_level_script(self.page, start);
-        }
         // A bound function's name ("bound f") names its target, whose script may be another
         // origin's: hidden, as an opaque script's function name is.
         let function_name = self
@@ -223,6 +232,9 @@ impl Drop for ScriptSpan<'_, '_> {
             source_line,
             source_column,
             start,
+            self.start_instant,
+            self.source_page_id,
+            self.counts_top_level,
             self.paused,
             self.synced,
             self.synced_style,
@@ -236,6 +248,7 @@ pub struct OwnedModuleScriptSpan {
     page: std::rc::Rc<PageDom>,
     url: String,
     start: f64,
+    start_instant: Instant,
     paused: u64,
     synced: u64,
     synced_style: u64,
@@ -249,6 +262,7 @@ impl OwnedModuleScriptSpan {
             return None;
         }
         let start = page.event_time()?;
+        let start_instant = Instant::now();
         TIMED.with(|n| n.set(n.get() + 1));
         let (synced_style, synced_layout) = pyro_dom::layout::sync_style_and_layout_micros();
         let url = if url.starts_with("\u{1}inline-module-") {
@@ -260,6 +274,7 @@ impl OwnedModuleScriptSpan {
             page: page.clone(),
             url: url.to_owned(),
             start,
+            start_instant,
             paused: PAUSED_MICROS.with(|p| p.get()),
             synced: pyro_dom::layout::sync_micros(),
             synced_style,
@@ -269,7 +284,7 @@ impl OwnedModuleScriptSpan {
 
     /// Finishes timing and records the module script entry if it met `MIN_SCRIPT_MS`.
     pub fn finish(self) {
-        super::loaf::note_top_level_script(&self.page, self.start);
+        let source_page_id = self.page.id();
         finish_script_record(
             &self.page,
             ScriptKind::ModuleScript,
@@ -280,12 +295,35 @@ impl OwnedModuleScriptSpan {
             1,
             1,
             self.start,
+            self.start_instant,
+            source_page_id,
+            true,
             self.paused,
             self.synced,
             self.synced_style,
             self.synced_layout,
         );
     }
+}
+
+fn source_page_for_callback(page: &PageDom, scope: &Scope<'_>, func: Option<Object<'_>>) -> u64 {
+    let Some(f) = func else { return page.id() };
+    let Some(realm) = scope.object_realm(f) else { return page.id() };
+    let id = realm.id();
+    if id == scope.realm_id() || page.realms.borrow().contains_key(&id) {
+        return page.id();
+    }
+    page.hooks().and_then(|h| h.page_id_for_realm(id)).unwrap_or(0)
+}
+
+fn attribution_for(observer: &PageDom, source_page_id: u64) -> ScriptWindowRelation {
+    if source_page_id == observer.id() {
+        return ScriptWindowRelation::SelfWindow;
+    }
+    if source_page_id == 0 {
+        return ScriptWindowRelation::Other;
+    }
+    observer.hooks().map_or(ScriptWindowRelation::Other, |h| h.script_window_relation(source_page_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,11 +337,23 @@ fn finish_script_record(
     source_line: i32,
     source_column: i32,
     start: f64,
+    start_instant: Instant,
+    source_page_id: u64,
+    counts_top_level: bool,
     paused: u64,
     synced: u64,
     synced_style: u64,
     synced_layout: u64,
 ) {
+    let ancestors = page.hooks().map(|h| h.same_origin_ancestors()).unwrap_or_default();
+    if counts_top_level {
+        super::loaf::note_top_level_script(page, start);
+        for ancestor in &ancestors {
+            if let Some(clock) = ancestor.clock_for_entries() {
+                super::loaf::note_top_level_script(ancestor, clock(start_instant));
+            }
+        }
+    }
     let Some(end) = page.event_time() else { return };
     let duration = end - start;
     if duration < MIN_SCRIPT_MS {
@@ -319,24 +369,31 @@ fn finish_script_record(
     if forced_style + forced_layout > forced {
         forced_style = (forced - forced_layout).max(0.0);
     }
-    super::loaf::push_script(
-        page,
-        ScriptRecord {
-            kind,
-            invoker,
-            source_url,
-            function_name,
-            char_position,
-            source_line,
-            source_column,
-            start,
-            duration,
-            pause,
-            forced_style_and_layout: forced,
-            forced_style,
-            forced_layout,
-        },
-    );
+    let base_record = ScriptRecord {
+        kind,
+        invoker,
+        source_url,
+        function_name,
+        char_position,
+        source_line,
+        source_column,
+        start,
+        duration,
+        pause,
+        forced_style_and_layout: forced,
+        forced_style,
+        forced_layout,
+        source_page_id,
+        attribution: attribution_for(page, source_page_id),
+    };
+    for ancestor in &ancestors {
+        let Some(clock) = ancestor.clock_for_entries() else { continue };
+        let mut ancestor_record = base_record.clone();
+        ancestor_record.start = clock(start_instant);
+        ancestor_record.attribution = attribution_for(ancestor, source_page_id);
+        super::loaf::push_script(ancestor, ancestor_record);
+    }
+    super::loaf::push_script(page, base_record);
 }
 
 /// `<TAG>#id.on<type>` for an element with an id, `<TAG>[src="…"].on<type>` with a `src`, else
@@ -380,7 +437,7 @@ impl JsClass for PerformanceScriptTiming {
         def.upcast(|d: &ScriptData| &d.base);
         def.getter("invoker", |s, d| Ok(s.string(&d.record.invoker)));
         def.getter("invokerType", |s, d| Ok(s.string(d.record.kind.name())));
-        def.getter("windowAttribution", |s, _d| Ok(s.string("self")));
+        def.getter("windowAttribution", |s, d| Ok(s.string(d.record.attribution.as_str())));
         def.getter("executionStart", |s, d| Ok(s.number(d.record.start)));
         def.getter("sourceURL", |s, d| Ok(s.string(&d.record.source_url)));
         def.getter("sourceFunctionName", |s, d| Ok(s.string(&d.record.function_name)));
@@ -391,8 +448,20 @@ impl JsClass for PerformanceScriptTiming {
         def.getter("forcedStyleAndLayoutDuration", |s, d| Ok(s.number(d.record.forced_style_and_layout)));
         def.getter("forcedStyleDuration", |s, d| Ok(s.number(d.record.forced_style)));
         def.getter("forcedLayoutDuration", |s, d| Ok(s.number(d.record.forced_layout)));
-        // Every script entry here ran in the realm that observes it: its own window.
-        def.getter("window", |s, _d| Ok(s.global().value()));
+        def.getter("window", |s, d| {
+            match d.record.attribution {
+                ScriptWindowRelation::Other => Ok(s.null()),
+                ScriptWindowRelation::SelfWindow => Ok(s.global().value()),
+                ScriptWindowRelation::Descendant
+                | ScriptWindowRelation::Ancestor
+                | ScriptWindowRelation::SamePage => {
+                    let window = crate::target::page_of(s)
+                        .ok()
+                        .and_then(|page| page.hooks()?.script_window_object(s, d.record.source_page_id));
+                    Ok(window.unwrap_or_else(|| s.null()))
+                }
+            }
+        });
         def.method("toJSON", 0, |s, d, _a| {
             let r = &d.record;
             let o = s.object();
@@ -402,7 +471,7 @@ impl JsClass for PerformanceScriptTiming {
             o.set("duration", s.number(r.duration))?;
             o.set("invoker", s.string(&r.invoker))?;
             o.set("invokerType", s.string(r.kind.name()))?;
-            o.set("windowAttribution", s.string("self"))?;
+            o.set("windowAttribution", s.string(r.attribution.as_str()))?;
             o.set("executionStart", s.number(r.start))?;
             o.set("sourceURL", s.string(&r.source_url))?;
             o.set("sourceFunctionName", s.string(&r.function_name))?;

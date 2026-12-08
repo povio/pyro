@@ -1071,6 +1071,29 @@ pub enum FrameContainer {
 pub type StreamScriptJob = Box<dyn FnOnce(Box<dyn FnOnce()>)>;
 pub type StreamScriptReady = Box<dyn FnOnce(StreamScriptJob)>;
 
+/// Window attribution of a `PerformanceScriptTiming` entry relative to the observing document.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ScriptWindowRelation {
+    #[default]
+    SelfWindow,
+    Descendant,
+    Ancestor,
+    SamePage,
+    Other,
+}
+
+impl ScriptWindowRelation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfWindow => "self",
+            Self::Descendant => "descendant",
+            Self::Ancestor => "ancestor",
+            Self::SamePage => "same-page",
+            Self::Other => "other",
+        }
+    }
+}
+
 pub trait PageHooks {
     /// Where the document is shown: geometry across frames (an
     /// IntersectionObserver's implicit root is the top-level document's
@@ -1103,6 +1126,26 @@ pub trait PageHooks {
     /// frame tree, opener chain, and open popups), for cross-frame/popup target-name lookup.
     fn browsing_context_group_pages(&self) -> Vec<Rc<PageDom>> {
         self.frame_tree()
+    }
+    /// Same-origin attached ancestor documents in this document's frame tree (nearest first).
+    fn same_origin_ancestors(&self) -> Vec<Rc<PageDom>> {
+        Vec::new()
+    }
+    /// `PageDom::id()` of the attached document owning `realm` in this browsing context group.
+    fn page_id_for_realm(&self, _realm: pyro_js::RealmId) -> Option<u64> {
+        None
+    }
+    /// Relationship of `source_page_id` to this document for `PerformanceScriptTiming.windowAttribution`.
+    fn script_window_relation(&self, _source_page_id: u64) -> ScriptWindowRelation {
+        ScriptWindowRelation::Other
+    }
+    /// Returns the `Window` object of attached same-origin `target_page_id`, or `None` once detached.
+    fn script_window_object<'s>(
+        &self,
+        _scope: &pyro_js::Scope<'s>,
+        _target_page_id: u64,
+    ) -> Option<pyro_js::Value<'s>> {
+        None
     }
     /// The serialized origin of the top-level document of this document's frame tree (the
     /// embedding origin of the Storage Access API); `None` when the embedder cannot tell.
@@ -2297,6 +2340,16 @@ impl PageDom {
     /// Whether [`PageDom::detach`] (or `dispose`) ran.
     pub fn is_detached(&self) -> bool {
         self.detached.get()
+    }
+
+    /// Whether this document or its embedder frame has detached.
+    pub fn is_frame_detached(&self) -> bool {
+        self.detached.get() || self.hooks.borrow().as_ref().is_some_and(|h| h.frame_detached())
+    }
+
+    /// Whether `realm` belongs to this document.
+    pub fn owns_realm(&self, realm: pyro_js::RealmId) -> bool {
+        self.realms.borrow().contains_key(&realm)
     }
 
     fn release_activity(&self) {

@@ -2019,6 +2019,31 @@ impl FrameHost {
         let (Some(a), Some(b)) = (self.frame(a), self.frame(b)) else { return false };
         frames_same_origin_domain(&a, &b)
     }
+
+    /// Attached ancestor frame keys sharing `key`'s exact HTML origin (nearest first).
+    pub(crate) fn same_origin_ancestor_keys(&self, key: FrameKey) -> Vec<FrameKey> {
+        if self.container_removed(key) {
+            return Vec::new();
+        }
+        let Some(me) = self.frame(key) else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut cur = key;
+        for _ in 0..64 {
+            let parent = self.parent_key(cur);
+            if parent == cur {
+                break;
+            }
+            if !self.container_removed(parent) {
+                if let Some(f) = self.frame(parent) {
+                    if f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin) {
+                        out.push(parent);
+                    }
+                }
+            }
+            cur = parent;
+        }
+        out
+    }
     /// The iframe a navigation `target` from `source` names, if `source` may
     /// navigate it: its own subtree first, then same-origin frames of the page
     /// (a simplified "find a navigable by target name").

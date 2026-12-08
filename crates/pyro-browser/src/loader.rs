@@ -3227,7 +3227,23 @@ impl ModuleFetcher for PageModuleFetcher {
                         &JsError::type_error(format!("Failed to fetch dynamically imported module: {traced} ({e})")),
                     ),
                 };
+                let page_dom = (!is_worklet
+                    && !pyro_js::in_script()
+                    && ty == ModuleType::JavaScript
+                    && fetched)
+                    .then(|| pyro_webapi::target::page_of(&scope).ok())
+                    .flatten();
+                let _module_span = page_dom.as_deref().map(|dom| {
+                    pyro_webapi::perf::script::ScriptSpan::begin(
+                        dom,
+                        &scope,
+                        pyro_webapi::perf::script::ScriptKind::ModuleScript,
+                        pyro_webapi::perf::script::Invoker::Url(&traced),
+                        None,
+                    )
+                });
                 let r = settle(request);
+                drop(_module_span);
                 for request in joined {
                     if let Err(e) = settle(request) {
                         scope.report_exception(&e);

@@ -250,6 +250,7 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     BodyPart, DialogAnswer, DocumentTiming, DownloadRequest, FocusTarget, FocusTransition, FrameViewportSource,
     ResponsiveFramesSource,
     IframeAttribute, MediaFetchHandle, MediaRequest, MediaResponse, NavigationRequest, PageDom, PageHooks, Partial,
+    ScriptWindowRelation,
     PreloadClaimRequest, PreloadClaimResponse, RemotePoster,
 };
 pub use popup::{
