@@ -2328,7 +2328,7 @@ fn determine_container_main_size(
                             constants,
                             main_content_box_inset,
                         );
-                        f32_max(f32_max(size, min_content_size), main_axis_available_space + main_content_box_inset)
+                        f32_max(f32_min(size, main_axis_available_space + main_content_box_inset), min_content_size)
                     } else {
                         f32_max(size, main_axis_available_space)
                     }

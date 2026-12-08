@@ -3169,7 +3169,7 @@ index 86f630aa..45e5cc51 100644
      let keyword_width = if known_dimensions.width.is_none() {
          resolve_sizing_keyword(size_style.width, Some(stretch_size.width), Some(area_size.width), |val, basis| {
 diff --git a/src/compute/flexbox.rs b/src/compute/flexbox.rs
-index a8dbbcf2..c2953f5e 100644
+index a8dbbcf2..71ebad67 100644
 --- a/src/compute/flexbox.rs
 +++ b/src/compute/flexbox.rs
 @@ -3,6 +3,7 @@ use crate::compute::common::alignment::{
@@ -4804,7 +4804,7 @@ index a8dbbcf2..c2953f5e 100644
 +                            constants,
 +                            main_content_box_inset,
 +                        );
-+                        f32_max(f32_max(size, min_content_size), main_axis_available_space + main_content_box_inset)
++                        f32_max(f32_min(size, main_axis_available_space + main_content_box_inset), min_content_size)
 +                    } else {
 +                        f32_max(size, main_axis_available_space)
 +                    }
