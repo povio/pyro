@@ -610,6 +610,14 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
         }
     }
     if duration > 0.0 && moving {
+        // When seeking forward within the active phase across an iteration boundary, fire
+        // `animationiteration` for the entered iteration (CSS Animations 2 § event dispatch).
+        if progress >= 1 && local < delay + duration * iterations && iterations > 1.0 {
+            let cur_iter = ((local - delay) / duration).floor().min(iterations - 1.0);
+            if cur_iter >= 1.0 && (cur_iter as u32 + 1) > progress {
+                planned.push(event("animationiteration", 0.0, cur_iter * duration, cur_iter as u32 + 1));
+            }
+        }
         // Boundaries behind it fire nothing: a negative delay passed them,
         // or it was resumed or sought past them.
         let boundaries = (1..).map(|k| k as f64).take_while(|k| *k < iterations);

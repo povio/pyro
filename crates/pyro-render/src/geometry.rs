@@ -1270,11 +1270,13 @@ impl Geometry {
             (b.client_width, b.client_height, b.scroll_width, b.scroll_height) = (0.0, 0.0, 0.0, 0.0);
         }
         let unit = |v: f64| v.signum() * ((v.abs() * 64.0 + 0.01).trunc() / 64.0);
+        let x = unit(b.x);
+        let y = unit(b.y);
         Some(LayoutBox {
-            x: unit(b.x),
-            y: unit(b.y),
-            width: unit(b.width),
-            height: unit(b.height),
+            x,
+            y,
+            width: (unit(b.x + b.width) - x).max(0.0),
+            height: (unit(b.y + b.height) - y).max(0.0),
             client_width: unit(b.client_width),
             client_height: unit(b.client_height),
             scroll_width: unit(b.scroll_width),

@@ -492,16 +492,29 @@ impl BaseDocument {
                 }
             }
             let block = keyframe_block(specified, &base);
-            let ids: Vec<_> = block.normal_declaration_iter().map(|d| d.id().to_owned()).collect();
-            if ids.is_empty() && easing.is_none() && composite.is_none() { return; }
-            let locked = ServoArc::new(self.guard.wrap(block));
-            let rules = tree.update_rule_at_level(CascadeLevel::new(CascadeOrigin::Animations), LayerOrder::root(),
-                Some(locked.borrow_arc()), &base_rules, &shared.guards, &mut false).unwrap_or_else(|| base_rules.clone());
-            let computed = cascade_for(node, pseudo, &mut context, rules, &base);
-            let values = ids.into_iter().map(|id| {
-                let id = id.as_borrowed();
-                (id.name().into_owned(), computed.computed_value_to_string(id), base.computed_value_to_string(id))
-            }).collect();
+            let ids: Vec<_> = block
+                .normal_declaration_iter()
+                .map(|d| d.id().to_owned())
+                .filter(|id| match id.as_borrowed() {
+                    PropertyDeclarationId::Custom(name) => !std::ptr::eq(
+                        self.stylist.get_custom_property_registration(name),
+                        style::properties_and_values::rule::Descriptors::unregistered(),
+                    ),
+                    _ => true,
+                })
+                .collect();
+            let values = if ids.is_empty() {
+                Vec::new()
+            } else {
+                let locked = ServoArc::new(self.guard.wrap(block));
+                let rules = tree.update_rule_at_level(CascadeLevel::new(CascadeOrigin::Animations), LayerOrder::root(),
+                    Some(locked.borrow_arc()), &base_rules, &shared.guards, &mut false).unwrap_or_else(|| base_rules.clone());
+                let computed = cascade_for(node, pseudo, &mut context, rules, &base);
+                ids.into_iter().map(|id| {
+                    let id = id.as_borrowed();
+                    (id.name().into_owned(), computed.computed_value_to_string(id), base.computed_value_to_string(id))
+                }).collect()
+            };
             frames.push((offset, easing, composite, values, range));
         };
         if let Some(animation) = &animation {
@@ -518,6 +531,9 @@ impl BaseDocument {
             }
         } else if let Some(css) = generated {
             step(0.0, None, &parse_declarations_at(css, &self.url.url_extra_data()));
+        }
+        if frames.iter().all(|(_, _, _, values, _)| values.is_empty()) {
+            frames.clear();
         }
         Some(frames)
     }
