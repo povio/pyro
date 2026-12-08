@@ -4072,7 +4072,7 @@ impl Io {
                         req.headers.remove(header::COOKIE);
                         if cors_cross || (!same_origin && !matches!(req.method, Method::GET | Method::HEAD)) {
                             tainted = true;
-                            if origin_url.as_ref().is_some_and(|o| !cors::same_origin(o, &target) && !cors::same_origin(o, &url)) {
+                            if origin_url.as_ref().is_some_and(|o| !cors::same_origin(o, &url)) {
                                 req.origin = Some("null".into());
                             }
                         }

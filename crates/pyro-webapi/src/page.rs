@@ -1828,12 +1828,14 @@ impl PageDom {
         if let Some(owner) = self.origin_key_override.borrow().as_ref() {
             return owner.clone();
         }
-        match crate::storage::document_origin(self) {
-            Some(origin) => origin,
-            None => match self.opaque_origin_token.get() {
-                Some(token) => format!("opaque:{token}"),
-                None => format!("opaque-document:{}", self.id()),
-            },
+        if !self.has_opaque_origin() {
+            if let Some(origin) = crate::storage::document_origin(self) {
+                return origin;
+            }
+        }
+        match self.opaque_origin_token.get() {
+            Some(token) => format!("opaque:{token}"),
+            None => format!("opaque-document:{}", self.id()),
         }
     }
     /// The id of this document's top-level document (itself for one), see `storage_top`.
