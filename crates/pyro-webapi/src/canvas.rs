@@ -307,7 +307,6 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if let Some(c) = s.unwrap::<OffscreenCanvasRenderingContext2D>(a.get(0)) {
             let (w, h) = (size_u32(a.get(1).to_number()?), size_u32(a.get(2).to_number()?));
             c.reset();
-            c.clean.set(true);
             c.surface.borrow_mut().resize(w, h);
         }
         Ok(s.undefined())
@@ -732,6 +731,8 @@ impl ContextData {
         self.layers.borrow_mut().clear();
         *self.path.borrow_mut() = Path::default();
         *self.float_pixels.borrow_mut() = None;
+        // HTML: resetting the rendering context clears the bitmap and resets origin-clean.
+        self.clean.set(true);
     }
 
     /// An element canvas whose size attributes changed without its IDL
@@ -745,7 +746,6 @@ impl ContextData {
             surface.resize(w, h);
             drop(surface);
             self.reset();
-            self.clean.set(true);
         }
     }
 }
@@ -1576,8 +1576,6 @@ fn element_context<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId) -> JsR
 pub(crate) fn canvas_resized(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId) -> JsResult<()> {
     if let Some(c) = element_context(s, page, canvas)?.and_then(|v| s.unwrap::<CanvasRenderingContext2D>(v)) {
         c.reset();
-        // HTML: setting the bitmap's dimensions resets origin-clean.
-        c.clean.set(true);
         let (w, h) = canvas_size(page, canvas);
         c.surface.borrow_mut().resize(w, h);
     }
