@@ -75,10 +75,11 @@ struct SharedInner {
     id: u64,
     key: WorkerKey,
     /// What the worker was started with: a later construction with the same
-    /// key and another type, credentials mode or extendedLifetime does not connect to it.
+    /// key and another type, credentials mode, extendedLifetime or policy does not connect to it.
     module: bool,
     credentials: Credentials,
     extended_lifetime: bool,
+    disabled_features: Vec<&'static str>,
     shared: Arc<Shared>,
     state: RefCell<State>,
     clients: RefCell<Vec<Client>>,
@@ -309,8 +310,13 @@ pub(crate) fn construct<'s>(
     let mut module = false;
     let mut credentials = Credentials::SameOrigin;
     let mut extended_lifetime = false;
+    let mut allow: Option<String> = None;
     let options = a.get(1);
     if let Some(options) = options.as_object().filter(|_| !options.is_null()) {
+        let value = options.get_atom("allow")?;
+        if !value.is_undefined() {
+            allow = Some(dom_string(value)?);
+        }
         // `SharedWorkerOptions.sameSiteCookies`: a worker of a third-party (cross-site)
         // document gets no SameSite cookies, so "all" is refused.
         let value = options.get_atom("sameSiteCookies")?;
@@ -433,9 +439,12 @@ pub(crate) fn construct<'s>(
     };
     s.set_hidden(object, PORT, port1)?;
     pin_target(s, &page, client_key, object);
-    let Ok(csp) = csp else {
-        // Blocked: `error` at this object in a later task; no worker is started or
-        // connected to.
+    let Ok((csp, worker_policy)) = (match (csp, crate::permissions_policy::shared_worker_policy(&page, &url, allow.as_deref())) {
+        (Ok(csp), Ok(policy)) => Ok((csp, policy)),
+        _ => Err(()),
+    }) else {
+        // Blocked or disallowed by permissions policy: `error` at this object in a later task;
+        // no worker is started or connected to.
         reject_client_later(Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() });
         return Ok(object);
     };
@@ -466,7 +475,8 @@ pub(crate) fn construct<'s>(
         Some(worker)
             if worker.module != module
                 || worker.credentials != credentials
-                || worker.extended_lifetime != extended_lifetime =>
+                || worker.extended_lifetime != extended_lifetime
+                || worker.disabled_features != worker_policy.disabled_features() =>
         {
             reject_client_later(client);
             return Ok(object);
@@ -490,9 +500,11 @@ pub(crate) fn construct<'s>(
                 Box::new(move || !alive.closing.load(Ordering::Acquire)),
             );
             let control = sw_client.as_ref().map(|c| c.link());
+            let disabled_features = worker_policy.disabled_features().to_vec();
             let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).map(|mut start| {
                 start.control = control;
                 start.shared_worker = true;
+                start.policy = worker_policy;
                 // A shared worker is every connected document's: none's storage access is its own, but a
                 // handle's worker (of the first-party key) has its creator's.
                 start.storage_access = false;
@@ -541,6 +553,7 @@ pub(crate) fn construct<'s>(
                 module,
                 credentials,
                 extended_lifetime,
+                disabled_features,
                 shared,
                 state: RefCell::new(state),
                 clients: RefCell::new(Vec::new()),

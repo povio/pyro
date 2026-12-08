@@ -173,7 +173,7 @@ pub(crate) struct WorkerStart {
     pub(crate) storage_top_id: u64,
     /// The owner document's permissions policy: a worker is subject to it (Permissions Policy "create a
     /// permissions policy for a worker"; the script is same-origin with the owner for the features gated here).
-    policy: crate::permissions_policy::PermissionsPolicy,
+    pub(crate) policy: crate::permissions_policy::PermissionsPolicy,
     usb: crate::usb::UsbHub,
     /// `new Worker(url, {type: 'module'})`: the script is a module.
     pub(crate) module: bool,
@@ -973,10 +973,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_no_accept_ch(start.service.is_some());
     page.set_cache_disabled(start.cache_disabled);
     page.set_creator_insecure(start.insecure);
-    // Dedicated workers only: a shared worker is not tied to the document that happened to create it.
-    if !start.shared_worker {
-        page.set_permissions_policy(start.policy.clone());
-    }
+    page.set_permissions_policy(start.policy.clone());
     page.set_embedder_policy(start.embedder_policy);
     page.set_embedder_reporting(start.embedder_reporting.clone());
     page.set_storage_namespaces(

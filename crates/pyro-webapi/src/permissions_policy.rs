@@ -231,6 +231,10 @@ impl PermissionsPolicy {
         Self { top_origin: origin.clone(), origin, ..Self::default() }
     }
 
+    pub(crate) fn disabled_features(&self) -> &[&'static str] {
+        &self.disabled
+    }
+
     /// "Is feature enabled in document for origin" for the document's own origin.
     fn enabled(&self, name: &str) -> bool {
         let Some((name, _)) = feature(name) else { return true };
@@ -415,6 +419,57 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
         unload_explicitly_disabled,
         ..PermissionsPolicy::default()
     }
+}
+
+/// Computes the inherited permissions policy for a `SharedWorker` constructed by `parent` at
+/// `worker_url` with `SharedWorkerOptions.allow`. Returns `Err(())` if `allow` requests
+/// delegating a feature to the worker's origin that `parent`'s policy forbids.
+pub(crate) fn shared_worker_policy(
+    parent: &PageDom,
+    worker_url: &pyro_net::Url,
+    allow: Option<&str>,
+) -> Result<PermissionsPolicy, ()> {
+    shared_worker_policy_from(&parent.permissions_policy.borrow(), worker_url, allow)
+}
+
+fn shared_worker_policy_from(
+    parent_policy: &PermissionsPolicy,
+    worker_url: &pyro_net::Url,
+    allow: Option<&str>,
+) -> Result<PermissionsPolicy, ()> {
+    let worker_origin = worker_url.origin();
+    let child_origin = worker_origin.is_tuple().then(|| worker_origin.ascii_serialization());
+    let src_in_sandbox = (worker_url.scheme() == "data").then_some(child_origin.is_none());
+    let parent_origin = parent_policy.origin.as_deref();
+    let allow_str = allow.unwrap_or("");
+    let mut disabled = Vec::new();
+    for &(name, default) in FEATURES {
+        let parent_allows = parent_policy.enabled(name)
+            && parent_policy
+                .declared
+                .get(name)
+                .map_or(true, |d| d.allowlist.matches(child_origin.as_deref(), parent_origin, false));
+        match container_allows_in(
+            name,
+            Some(allow_str),
+            parent_origin,
+            child_origin.as_deref(),
+            child_origin.as_deref(),
+            src_in_sandbox,
+        ) {
+            Some(true) if !parent_allows => return Err(()),
+            Some(true) => {}
+            Some(false) => disabled.push(name),
+            None if parent_allows && default == DefaultAllowlist::Star => {}
+            None => disabled.push(name),
+        }
+    }
+    Ok(PermissionsPolicy {
+        origin: child_origin,
+        top_origin: parent_policy.top_origin.clone(),
+        disabled,
+        ..PermissionsPolicy::default()
+    })
 }
 
 fn explicit_unload_disabled(
@@ -1091,5 +1146,27 @@ mod tests {
         assert!(policy.allows_feature_js("camera", Some("https://other.test:8443")));
         assert!(!policy.allows_feature_js("camera", Some("https://other.test:9000")));
         assert!(policy.allows_feature_js("microphone", Some("https://a.test:9000")));
+    }
+
+    #[test]
+    fn shared_worker_allow_option_and_connect_matching() {
+        let mut parent = PermissionsPolicy::top_level(A.map(str::to_owned));
+        parent.declared = parse_header("serial=(), hid=(self)");
+        let same_origin = url::Url::parse("blob:https://a.test/1").unwrap();
+        let data_url = url::Url::parse("data:text/javascript,").unwrap();
+
+        assert!(shared_worker_policy_from(&parent, &same_origin, Some("serial")).is_err());
+        assert!(shared_worker_policy_from(&parent, &data_url, Some("hid")).is_err());
+        assert!(shared_worker_policy_from(&parent, &same_origin, Some("hid")).is_ok());
+        assert!(shared_worker_policy_from(&parent, &data_url, Some("usb")).is_ok());
+
+        let open = PermissionsPolicy::top_level(A.map(str::to_owned));
+        let p_ab = shared_worker_policy_from(&open, &same_origin, Some("serial; usb")).unwrap();
+        let p_ba = shared_worker_policy_from(&open, &same_origin, Some("usb; serial")).unwrap();
+        let p_a = shared_worker_policy_from(&open, &same_origin, Some("serial")).unwrap();
+        let p_geo = shared_worker_policy_from(&open, &same_origin, Some("geolocation")).unwrap();
+        assert_eq!(p_ab.disabled_features(), p_ba.disabled_features());
+        assert_ne!(p_ab.disabled_features(), p_a.disabled_features());
+        assert_ne!(p_ab.disabled_features(), p_geo.disabled_features());
     }
 }
