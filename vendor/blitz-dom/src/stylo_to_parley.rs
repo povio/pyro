@@ -62,6 +62,10 @@ pub(crate) fn generic_font_family(input: stylo::GenericFontFamily) -> parley::Ge
         stylo::GenericFontFamily::UiSansSerif => parley::GenericFamily::UiSansSerif,
         stylo::GenericFontFamily::UiMonospace => parley::GenericFamily::UiMonospace,
         stylo::GenericFontFamily::UiRounded => parley::GenericFamily::UiRounded,
+        stylo::GenericFontFamily::Fangsong => parley::GenericFamily::FangSong,
+        stylo::GenericFontFamily::Kai
+        | stylo::GenericFontFamily::KhmerMul
+        | stylo::GenericFontFamily::Nastaliq => parley::GenericFamily::SansSerif,
     }
 }
 

@@ -21214,7 +21214,7 @@ diff -ruN a/values/computed/effects.rs b/values/computed/effects.rs
 +}
 diff -ruN a/values/computed/font.rs b/values/computed/font.rs
 --- a/values/computed/font.rs	2026-11-11 19:55:57
-+++ b/values/computed/font.rs	2026-12-08 01:52:49
++++ b/values/computed/font.rs	2026-12-08 09:42:35
 @@ -32,11 +32,14 @@
  use style_traits::{CssWriter, ParseError, ToCss};
  use thin_vec::ThinVec;
@@ -21231,7 +21231,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
      FontVariantCaps, FontVariantEmoji, FontVariantPosition, MathShift, MathStyle, MathVariant,
      MozScriptSizeMultiplier,
  };
-@@ -451,11 +454,15 @@
+@@ -451,11 +454,19 @@
          generic_font_family!(MONOSPACE, Monospace);
          generic_font_family!(CURSIVE, Cursive);
          generic_font_family!(FANTASY, Fantasy);
@@ -21245,10 +21245,14 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
 +        generic_font_family!(UI_SANS_SERIF, UiSansSerif);
 +        generic_font_family!(UI_MONOSPACE, UiMonospace);
 +        generic_font_family!(UI_ROUNDED, UiRounded);
++        generic_font_family!(FANGSONG, Fangsong);
++        generic_font_family!(KAI, Kai);
++        generic_font_family!(KHMER_MUL, KhmerMul);
++        generic_font_family!(NASTALIQ, Nastaliq);
  
          let family = match generic {
              GenericFontFamily::None => {
-@@ -467,11 +474,14 @@
+@@ -467,11 +478,18 @@
              GenericFontFamily::Monospace => &*MONOSPACE,
              GenericFontFamily::Cursive => &*CURSIVE,
              GenericFontFamily::Fantasy => &*FANTASY,
@@ -21261,26 +21265,119 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
 +            GenericFontFamily::UiSansSerif => &*UI_SANS_SERIF,
 +            GenericFontFamily::UiMonospace => &*UI_MONOSPACE,
 +            GenericFontFamily::UiRounded => &*UI_ROUNDED,
++            GenericFontFamily::Fangsong => &*FANGSONG,
++            GenericFontFamily::Kai => &*KAI,
++            GenericFontFamily::KhmerMul => &*KHMER_MUL,
++            GenericFontFamily::Nastaliq => &*NASTALIQ,
          };
          debug_assert_eq!(
              *family.families.iter().next().unwrap(),
-@@ -678,10 +688,14 @@
+@@ -657,9 +675,7 @@
+     Hash,
+     MallocSizeOf,
+     PartialEq,
+-    Parse,
+     Serialize,
+-    ToCss,
+     ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+@@ -670,22 +686,89 @@
+     /// No generic family specified, only for internal usage.
+     ///
+     /// NOTE(emilio): Gecko code relies on this variant being zero.
+-    #[css(skip)]
+     None = 0,
+     Serif,
+     SansSerif,
+-    #[parse(aliases = "-moz-fixed")]
      Monospace,
      Cursive,
      Fantasy,
 -    #[cfg(feature = "gecko")]
 +    // pyro: also for servo (MathML Core's `font-family: math`).
      Math,
-     #[parse(condition = "system_ui_enabled")]
+-    #[parse(condition = "system_ui_enabled")]
      SystemUi,
 +    UiSerif,
 +    UiSansSerif,
 +    UiMonospace,
 +    UiRounded,
++    // pyro: CSS Fonts 4 `generic(...)` family keywords.
++    Fangsong,
++    Kai,
++    KhmerMul,
++    Nastaliq,
      /// An internal value for emoji font selection.
-     #[css(skip)]
+-    #[css(skip)]
      #[cfg(feature = "gecko")]
-@@ -694,9 +708,17 @@
+     MozEmoji,
++}
++
++impl Parse for GenericFontFamily {
++    fn parse(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Self, ParseError> {
++        if let Ok(family) = input.try_parse(|i| {
++            i.expect_function_matching("generic")?;
++            i.parse_nested_block(|i| {
++                try_match_ident_ignore_ascii_case! { i,
++                    "fangsong" => Ok(Self::Fangsong),
++                    "kai" => Ok(Self::Kai),
++                    "khmer-mul" => Ok(Self::KhmerMul),
++                    "nastaliq" => Ok(Self::Nastaliq),
++                }
++            })
++        }) {
++            return Ok(family);
++        }
++        try_match_ident_ignore_ascii_case! { input,
++            "serif" => Ok(Self::Serif),
++            "sans-serif" => Ok(Self::SansSerif),
++            "monospace" | "-moz-fixed" => Ok(Self::Monospace),
++            "cursive" => Ok(Self::Cursive),
++            "fantasy" => Ok(Self::Fantasy),
++            "math" => Ok(Self::Math),
++            "system-ui" if system_ui_enabled(context) => Ok(Self::SystemUi),
++            "ui-serif" => Ok(Self::UiSerif),
++            "ui-sans-serif" => Ok(Self::UiSansSerif),
++            "ui-monospace" => Ok(Self::UiMonospace),
++            "ui-rounded" => Ok(Self::UiRounded),
++        }
++    }
++}
++
++impl ToCss for GenericFontFamily {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: fmt::Write,
++    {
++        dest.write_str(match *self {
++            Self::None => return Ok(()),
++            Self::Serif => "serif",
++            Self::SansSerif => "sans-serif",
++            Self::Monospace => "monospace",
++            Self::Cursive => "cursive",
++            Self::Fantasy => "fantasy",
++            Self::Math => "math",
++            Self::SystemUi => "system-ui",
++            Self::UiSerif => "ui-serif",
++            Self::UiSansSerif => "ui-sans-serif",
++            Self::UiMonospace => "ui-monospace",
++            Self::UiRounded => "ui-rounded",
++            Self::Fangsong => "generic(fangsong)",
++            Self::Kai => "generic(kai)",
++            Self::KhmerMul => "generic(khmer-mul)",
++            Self::Nastaliq => "generic(nastaliq)",
++            #[cfg(feature = "gecko")]
++            Self::MozEmoji => return Ok(()),
++        })
++    }
+ }
+ 
+ impl GenericFontFamily {
+@@ -694,9 +777,21 @@
      /// the user. See bug 789788 and bug 1730098.
      pub(crate) fn valid_for_user_font_prioritization(self) -> bool {
          match self {
@@ -21293,6 +21390,10 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
 +            | Self::UiSansSerif
 +            | Self::UiMonospace
 +            | Self::UiRounded
++            | Self::Fangsong
++            | Self::Kai
++            | Self::KhmerMul
++            | Self::Nastaliq
 +            | Self::Math => false,
              #[cfg(feature = "gecko")]
 -            Self::Math | Self::MozEmoji => false,
@@ -21300,20 +21401,20 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
              Self::Serif | Self::SansSerif | Self::Monospace => true,
          }
      }
-@@ -1245,6 +1267,12 @@
+@@ -1244,6 +1339,12 @@
+     /// The default angle for `font-style: oblique`.
      /// See also https://github.com/w3c/csswg-drafts/issues/2295
      pub const DEFAULT_OBLIQUE_DEGREES: i16 = 14;
- 
++
 +    /// pyro: an explicit `oblique 14deg` is stored one fixed-point step (1/256 degree) above the
 +    /// keyword `oblique`, so the two serialize apart as in Chrome (`oblique` and `oblique 14deg`).
 +    /// The two therefore compare unequal (`==`) by construction, though they select the same face
 +    /// (the step is far below what font matching can tell apart).
 +    pub const EXPLICIT_DEFAULT_OBLIQUE_DEGREES: f32 = 14.0 + 1.0 / 256.0;
-+
+ 
      /// The `oblique` keyword with the default degrees.
      pub const OBLIQUE: FontStyle = FontStyle(FontStyleFixedPoint {
-         value: Self::DEFAULT_OBLIQUE_DEGREES << FONT_STYLE_FRACTION_BITS,
-@@ -1287,6 +1315,9 @@
+@@ -1287,6 +1388,9 @@
          if *self != Self::OBLIQUE {
              // It's not the default oblique amount, so append the angle in degrees.
              dest.write_char(' ')?;

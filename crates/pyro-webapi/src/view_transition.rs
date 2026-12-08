@@ -684,6 +684,18 @@ pub(crate) fn active<'s>(s: &Scope<'s>, node: &crate::node::NodeData) -> JsResul
     module.get("active")?.as_object().ok_or_else(unavailable)?.call(None, &[scope])
 }
 
+pub(crate) fn sync_if_active(s: &Scope<'_>, page: &Rc<PageDom>, el: pyro_dom::NodeId) {
+    let Ok(Some(module)) = MODULE.existing(s, page) else { return };
+    let scope_id = {
+        let dom = page.dom.borrow();
+        dom.owner_document(el).ok().flatten().filter(|&doc| dom.document_element(doc).ok().flatten() == Some(el)).unwrap_or(el)
+    };
+    let Ok(scope) = crate::node::wrap_node(s, page, scope_id) else { return };
+    if let Ok(Some(func)) = module.get("syncSample").and_then(|v| Ok(v.as_object())) {
+        let _ = func.call(None, &[scope.value()]);
+    }
+}
+
 /// `startViewTransition(callbackOptions)` on `scope` (a document, or an element for a scoped
 /// transition), whose `transitionRoot` is `root`. A document that is not fully active (a
 /// removed iframe's) returns a transition skipped with AbortError.

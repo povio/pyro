@@ -463,6 +463,10 @@ impl FontFamily {
         generic_font_family!(UI_SANS_SERIF, UiSansSerif);
         generic_font_family!(UI_MONOSPACE, UiMonospace);
         generic_font_family!(UI_ROUNDED, UiRounded);
+        generic_font_family!(FANGSONG, Fangsong);
+        generic_font_family!(KAI, Kai);
+        generic_font_family!(KHMER_MUL, KhmerMul);
+        generic_font_family!(NASTALIQ, Nastaliq);
 
         let family = match generic {
             GenericFontFamily::None => {
@@ -482,6 +486,10 @@ impl FontFamily {
             GenericFontFamily::UiSansSerif => &*UI_SANS_SERIF,
             GenericFontFamily::UiMonospace => &*UI_MONOSPACE,
             GenericFontFamily::UiRounded => &*UI_ROUNDED,
+            GenericFontFamily::Fangsong => &*FANGSONG,
+            GenericFontFamily::Kai => &*KAI,
+            GenericFontFamily::KhmerMul => &*KHMER_MUL,
+            GenericFontFamily::Nastaliq => &*NASTALIQ,
         };
         debug_assert_eq!(
             *family.families.iter().next().unwrap(),
@@ -667,9 +675,7 @@ fn system_ui_enabled(_: &ParserContext) -> bool {
     Hash,
     MallocSizeOf,
     PartialEq,
-    Parse,
     Serialize,
-    ToCss,
     ToComputedValue,
     ToResolvedValue,
     ToShmem,
@@ -680,26 +686,89 @@ pub enum GenericFontFamily {
     /// No generic family specified, only for internal usage.
     ///
     /// NOTE(emilio): Gecko code relies on this variant being zero.
-    #[css(skip)]
     None = 0,
     Serif,
     SansSerif,
-    #[parse(aliases = "-moz-fixed")]
     Monospace,
     Cursive,
     Fantasy,
     // pyro: also for servo (MathML Core's `font-family: math`).
     Math,
-    #[parse(condition = "system_ui_enabled")]
     SystemUi,
     UiSerif,
     UiSansSerif,
     UiMonospace,
     UiRounded,
+    // pyro: CSS Fonts 4 `generic(...)` family keywords.
+    Fangsong,
+    Kai,
+    KhmerMul,
+    Nastaliq,
     /// An internal value for emoji font selection.
-    #[css(skip)]
     #[cfg(feature = "gecko")]
     MozEmoji,
+}
+
+impl Parse for GenericFontFamily {
+    fn parse(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
+        if let Ok(family) = input.try_parse(|i| {
+            i.expect_function_matching("generic")?;
+            i.parse_nested_block(|i| {
+                try_match_ident_ignore_ascii_case! { i,
+                    "fangsong" => Ok(Self::Fangsong),
+                    "kai" => Ok(Self::Kai),
+                    "khmer-mul" => Ok(Self::KhmerMul),
+                    "nastaliq" => Ok(Self::Nastaliq),
+                }
+            })
+        }) {
+            return Ok(family);
+        }
+        try_match_ident_ignore_ascii_case! { input,
+            "serif" => Ok(Self::Serif),
+            "sans-serif" => Ok(Self::SansSerif),
+            "monospace" | "-moz-fixed" => Ok(Self::Monospace),
+            "cursive" => Ok(Self::Cursive),
+            "fantasy" => Ok(Self::Fantasy),
+            "math" => Ok(Self::Math),
+            "system-ui" if system_ui_enabled(context) => Ok(Self::SystemUi),
+            "ui-serif" => Ok(Self::UiSerif),
+            "ui-sans-serif" => Ok(Self::UiSansSerif),
+            "ui-monospace" => Ok(Self::UiMonospace),
+            "ui-rounded" => Ok(Self::UiRounded),
+        }
+    }
+}
+
+impl ToCss for GenericFontFamily {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        dest.write_str(match *self {
+            Self::None => return Ok(()),
+            Self::Serif => "serif",
+            Self::SansSerif => "sans-serif",
+            Self::Monospace => "monospace",
+            Self::Cursive => "cursive",
+            Self::Fantasy => "fantasy",
+            Self::Math => "math",
+            Self::SystemUi => "system-ui",
+            Self::UiSerif => "ui-serif",
+            Self::UiSansSerif => "ui-sans-serif",
+            Self::UiMonospace => "ui-monospace",
+            Self::UiRounded => "ui-rounded",
+            Self::Fangsong => "generic(fangsong)",
+            Self::Kai => "generic(kai)",
+            Self::KhmerMul => "generic(khmer-mul)",
+            Self::Nastaliq => "generic(nastaliq)",
+            #[cfg(feature = "gecko")]
+            Self::MozEmoji => return Ok(()),
+        })
+    }
 }
 
 impl GenericFontFamily {
@@ -716,6 +785,10 @@ impl GenericFontFamily {
             | Self::UiSansSerif
             | Self::UiMonospace
             | Self::UiRounded
+            | Self::Fangsong
+            | Self::Kai
+            | Self::KhmerMul
+            | Self::Nastaliq
             | Self::Math => false,
             #[cfg(feature = "gecko")]
             Self::MozEmoji => false,

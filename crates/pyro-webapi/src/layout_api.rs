@@ -1935,7 +1935,7 @@ impl ComputedData {
     }
 
     /// The computed value of `name` for the element or its pseudo-element.
-    fn value(&self, name: &str) -> String {
+    fn value(&self, s: &Scope<'_>, name: &str) -> String {
         use pyro_dom::stylo::PseudoArg;
         if matches!(self.pseudo, PseudoArg::Invalid) {
             return String::new();
@@ -1950,6 +1950,11 @@ impl ComputedData {
                     home.layout().computed_style_value(&home.dom.borrow(), self.el.id, name)
                 }
                 PseudoArg::Pseudo(pseudo) => {
+                    if pseudo.transition_argument().is_some()
+                        || *pseudo == pyro_dom::stylo::PseudoElement::ViewTransition
+                    {
+                        crate::view_transition::sync_if_active(s, home, self.el.id);
+                    }
                     crate::animation_events::observe(home, self.el.id);
                     home.layout().computed_pseudo_style_value(&home.dom.borrow(), self.el.id, pseudo, name)
                 }
@@ -1964,6 +1969,11 @@ impl ComputedData {
             }
             PseudoArg::Pseudo(pseudo) => {
                 // A style flush too: the pseudo-element's transitions start at it.
+                if pseudo.transition_argument().is_some()
+                    || *pseudo == pyro_dom::stylo::PseudoElement::ViewTransition
+                {
+                    crate::view_transition::sync_if_active(s, &page, self.el.id);
+                }
                 crate::animation_events::observe(&page, self.el.id);
                 page.layout().computed_pseudo_style_value(&page.dom.borrow(), self.el.id, pseudo, name)
             }
@@ -2027,7 +2037,7 @@ fn listed_longhands() -> &'static [&'static str] {
 /// inline cache like any other, with the property chosen when the class is
 /// defined. The getters are made by index, [`MAX_PROPERTIES`] of them.
 fn property_getter<'s, const I: usize>(s: &Scope<'s>, c: &ComputedData) -> JsResult<Value<'s>> {
-    Ok(computed_string(s, &c.value(computed_property_names()[I])))
+    Ok(computed_string(s, &c.value(s, computed_property_names()[I])))
 }
 
 type ComputedGetter = for<'s> fn(&Scope<'s>, &ComputedData) -> JsResult<Value<'s>>;
@@ -2190,7 +2200,7 @@ impl JsClass for ComputedStyle {
                     return Ok(s.string(""));
                 }
             }
-            Ok(computed_string(s, &c.value(&name)))
+            Ok(computed_string(s, &c.value(s, &name)))
         });
         def.method("getPropertyPriority", 1, |s, _c, a| {
             let _ = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyPriority")?;

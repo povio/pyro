@@ -3020,7 +3020,7 @@ fn layout_text(c: &ContextData, text: &str, state: &State) -> pyro_canvas::text:
 pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyro_canvas::text::WebFace>>) {
     use std::hash::{Hash, Hasher};
     // Unquoted generic keywords never match `@font-face` / `FontFace`; quoted ones (e.g. `"serif"`) can.
-    const GENERIC: [&str; 13] = [
+    const GENERIC: [&str; 17] = [
         "serif",
         "sans-serif",
         "monospace",
@@ -3034,6 +3034,10 @@ pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyr
         "ui-sans-serif",
         "ui-monospace",
         "ui-rounded",
+        "generic(fangsong)",
+        "generic(kai)",
+        "generic(khmer-mul)",
+        "generic(nastaliq)",
     ];
     let wanted: Vec<String> = family
         .split(',')

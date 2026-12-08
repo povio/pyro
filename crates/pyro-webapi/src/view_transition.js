@@ -424,5 +424,16 @@
     animate(st);
   }
 
-  return { start, startOutbound, captureOutbound, startInbound, revealed, ViewTransition, ViewTransitionTypeSet, active: scope => active.get(scope) || null };
+  function syncSample(scope) {
+    const self = active.get(scope);
+    if (!self) return;
+    const st = states.get(self);
+    if (!st || st.phase !== 'animating' || !st.runs) return;
+    const entries = transitionAnimations(st.root, true);
+    if (entries === null) return;
+    st.runs.sync(entries);
+    native.sample(st.root, st.runs.sample(), st.runs.scripted());
+  }
+
+  return { start, startOutbound, captureOutbound, startInbound, revealed, syncSample, ViewTransition, ViewTransitionTypeSet, active: scope => active.get(scope) || null };
 })

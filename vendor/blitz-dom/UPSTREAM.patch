@@ -102238,7 +102238,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_kurbo.rs b/packages/blitz-dom/src/s
 diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/stylo_to_parley.rs
 --- a/packages/blitz-dom/src/stylo_to_parley.rs
 +++ b/packages/blitz-dom/src/stylo_to_parley.rs
-@@ -56,7 +56,12 @@
+@@ -56,7 +56,16 @@
          stylo::GenericFontFamily::Monospace => parley::GenericFamily::Monospace,
          stylo::GenericFontFamily::Cursive => parley::GenericFamily::Cursive,
          stylo::GenericFontFamily::Fantasy => parley::GenericFamily::Fantasy,
@@ -102248,10 +102248,14 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
 +        stylo::GenericFontFamily::UiSansSerif => parley::GenericFamily::UiSansSerif,
 +        stylo::GenericFontFamily::UiMonospace => parley::GenericFamily::UiMonospace,
 +        stylo::GenericFontFamily::UiRounded => parley::GenericFamily::UiRounded,
++        stylo::GenericFontFamily::Fangsong => parley::GenericFamily::FangSong,
++        stylo::GenericFontFamily::Kai
++        | stylo::GenericFontFamily::KhmerMul
++        | stylo::GenericFontFamily::Nastaliq => parley::GenericFamily::SansSerif,
      }
  }
  
-@@ -64,16 +69,24 @@
+@@ -64,16 +73,24 @@
  /// families is available, browsers use their default font rather than the
  /// system fallback for the script (CSS 2.1 § 15.5, step 4). Blitz's default font
  /// is the initial value, `serif`. A list that names a generic family always
@@ -102280,7 +102284,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  pub(crate) fn query_font_family(input: &stylo::SingleFontFamily) -> parley::QueryFamily<'_> {
      match input {
          stylo::SingleFontFamily::FamilyName(name) => {
-@@ -94,6 +107,18 @@
+@@ -94,6 +111,18 @@
              }
          }
          stylo::SingleFontFamily::Generic(generic) => {
@@ -102299,7 +102303,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
              parley::QueryFamily::Generic(self::generic_font_family(*generic))
          }
      }
-@@ -111,6 +136,11 @@
+@@ -111,6 +140,11 @@
      match input {
          stylo::FontStyle::NORMAL => parley::FontStyle::Normal,
          stylo::FontStyle::ITALIC => parley::FontStyle::Italic,
@@ -102311,7 +102315,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          val => parley::FontStyle::Oblique(Some(val.oblique_degrees())),
      }
  }
-@@ -123,8 +153,7 @@
+@@ -123,8 +157,7 @@
  ) -> Vec<parley::FontVariation> {
      const OPSZ: parley::Tag = parley::Tag::new(b"opsz");
      let settings = &font_styles.font_variation_settings.0;
@@ -102321,7 +102325,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      let mut variations = Vec::with_capacity(settings.len() + usize::from(auto_opsz));
      if auto_opsz {
          variations.push(parley::FontVariation {
-@@ -139,7 +168,37 @@
+@@ -139,7 +172,37 @@
      variations
  }
  
@@ -102359,7 +102363,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  fn feature(tag: &[u8; 4], value: u16) -> parley::FontFeature {
      parley::FontFeature {
          tag: parley::Tag::from_bytes(*tag),
-@@ -310,23 +369,158 @@
+@@ -310,23 +373,158 @@
  /// Parley stably sorts the feature list by tag and HarfBuzz applies the last of any
  /// duplicate tags, so appending `font-feature-settings` after the `font-variant-*`
  /// features gives it the higher precedence required by the spec.
@@ -102519,7 +102523,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  pub(crate) fn base_direction(
      direction: stylo::Direction,
      unicode_bidi: stylo::UnicodeBidi,
-@@ -346,7 +540,7 @@
+@@ -346,7 +544,7 @@
          stylo::TextAlignKeyword::Left => parley::Alignment::Left,
          stylo::TextAlignKeyword::Right => parley::Alignment::Right,
          stylo::TextAlignKeyword::Center => parley::Alignment::Center,
@@ -102528,7 +102532,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          stylo::TextAlignKeyword::End => parley::Alignment::End,
          stylo::TextAlignKeyword::MozCenter => parley::Alignment::Center,
          stylo::TextAlignKeyword::MozLeft => parley::Alignment::Left,
-@@ -364,6 +558,7 @@
+@@ -364,6 +562,7 @@
          stylo::TextAlignLast::Right => Some(parley::Alignment::Right),
          stylo::TextAlignLast::Center => Some(parley::Alignment::Center),
          stylo::TextAlignLast::Justify => Some(parley::Alignment::Justify),
@@ -102536,7 +102540,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      }
  }
  
-@@ -383,6 +578,8 @@
+@@ -383,6 +582,8 @@
          stylo::WhiteSpaceCollapse::BreakSpaces => parley::WhiteSpaceCollapse::BreakSpaces,
          // Parley has no mode that preserves spaces but converts segment breaks to spaces
          stylo::WhiteSpaceCollapse::PreserveSpaces => parley::WhiteSpaceCollapse::Preserve,
@@ -102545,7 +102549,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      }
  }
  
-@@ -392,11 +589,48 @@
+@@ -392,11 +593,48 @@
  /// Percentages are resolved against the element's own `line-height`.
  pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalAlign {
      let box_styles = style.get_box();
@@ -102598,7 +102602,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      };
      let shift = match box_styles.get_baseline_shift() {
          stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Sub) => {
-@@ -427,7 +661,10 @@
+@@ -427,7 +665,10 @@
                      stylo::LineHeight::Number(num) => font_size * num.0,
                      stylo::LineHeight::Length(value) => value.0.px(),
                  };
@@ -102610,7 +102614,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
              } else {
                  lp.resolve(Length::new(0.0)).px()
              };
-@@ -437,6 +674,76 @@
+@@ -437,6 +678,76 @@
      parley::VerticalAlign::new(alignment, shift)
  }
  
@@ -102687,7 +102691,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  pub(crate) fn style(
      span_id: NodeId,
      style: &stylo::ComputedValues,
-@@ -451,13 +758,43 @@
+@@ -451,13 +762,43 @@
          stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
          stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
      };
@@ -102736,7 +102740,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
      let word_spacing = itext_styles
          .word_spacing
-@@ -469,7 +806,7 @@
+@@ -469,7 +810,7 @@
      let font_style = self::font_style(font_styles.font_style);
      let font_width = self::font_width(font_styles.font_width);
      let font_variations = self::font_variations(font_styles, font_size);
@@ -102745,7 +102749,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
      // Convert font family
      let mut families: Vec<_> = font_styles
-@@ -477,6 +814,7 @@
+@@ -477,6 +818,7 @@
          .families
          .list
          .iter()
@@ -102753,7 +102757,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          .map(|family| match family {
              stylo::SingleFontFamily::FamilyName(name) => {
                  'ret: {
-@@ -500,6 +838,22 @@
+@@ -500,6 +842,22 @@
                  }
              }
              stylo::SingleFontFamily::Generic(generic) => {
@@ -102776,7 +102780,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
                  parley::FontFamilyName::Generic(self::generic_font_family(*generic))
              }
          })
-@@ -513,9 +867,10 @@
+@@ -513,9 +871,10 @@
      let word_break = match itext_styles.word_break {
          stylo::WordBreak::Normal => parley::WordBreak::Normal,
          stylo::WordBreak::BreakAll => parley::WordBreak::BreakAll,
@@ -102789,7 +102793,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      let line_break = match itext_styles.line_break {
          stylo::LineBreak::Loose => parley::LineBreak::Loose,
          stylo::LineBreak::Normal => parley::LineBreak::Normal,
-@@ -541,17 +896,110 @@
+@@ -541,17 +900,110 @@
          font_style,
          font_weight,
          font_variations: parley::FontVariations::List(Cow::Owned(font_variations)),
@@ -102901,7 +102905,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
          // Contains NodeId
          brush: TextBrush::from_id(span_id),
-@@ -569,6 +1017,12 @@
+@@ -569,6 +1021,12 @@
          strikethrough_offset: Default::default(),
          strikethrough_size: Default::default(),
          strikethrough_brush: Default::default(),
