@@ -1145,6 +1145,15 @@ pub trait GeometrySource {
         _root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<crate::timing::StyleSnapshot> { None }
 
+    /// Recompute `key` (or `pseudo`) with a top-down ancestor chain of transitioning custom properties
+    /// and font-relative values.
+    fn sampled_transition_style(
+        &self, _key: u64, _pseudo: Option<&style::selector_parser::PseudoElement>,
+        _custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)],
+        _size: Option<&style::properties::ComputedValues>, _line_height: Option<&style::properties::ComputedValues>,
+        _root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<crate::timing::StyleSnapshot> { None }
+
     /// Authored timing values whose computation needs the element or its pseudo-element.
     fn element_timing_style(
         &self, _key: u64, _pseudo: Option<&style::selector_parser::PseudoElement>,

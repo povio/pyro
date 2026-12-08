@@ -455,69 +455,173 @@ impl crate::document::BaseDocument {
         size: Option<&ComputedValues>, line_height: Option<&ComputedValues>,
         root_size: Option<&ComputedValues>,
     ) -> Option<Arc<ComputedValues>> {
+        self.sampled_transition_style(id, pseudo, &[], size, line_height, root_size)
+    }
+
+    /// Recompute `id` (or `pseudo`) along a top-down ancestor chain of custom-property and
+    /// font-relative transition overrides, leaving stored primary styles untouched.
+    pub fn sampled_transition_style(
+        &self,
+        id: NodeId,
+        pseudo: Option<&PseudoElement>,
+        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)],
+        size: Option<&ComputedValues>,
+        line_height: Option<&ComputedValues>,
+        root_size: Option<&ComputedValues>,
+    ) -> Option<Arc<ComputedValues>> {
         use style::computed_value_flags::ComputedValueFlags;
         use style::context::CascadeInputs;
         use style::properties::{FirstLineReparenting, LonghandId};
         use style::values::computed::{LineHeight, NonNegativeLength, ToComputedValue};
-        let node = self.get_node(id)?;
         let primary = |n: &Node| n.primary_styles().map(|s| (*s).clone()).or_else(|| self.resolve_undisplayed_style(n.id));
-        let base = match pseudo {
-            Some(p) => self.pseudo_element_style(id, p, false)?,
-            None => primary(node)?,
-        };
-        if !base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) { return None }
-        let parent_node = if pseudo.is_some() { Some(node) } else { TElement::inheritance_parent(&node) };
-        let parent = parent_node.and_then(primary);
-        let mut layout_parent_node = parent_node;
-        let mut layout_parent = parent.clone();
-        while layout_parent.as_ref().is_some_and(|s| s.is_display_contents()) {
-            layout_parent_node = layout_parent_node.and_then(|n| TElement::inheritance_parent(&n));
-            layout_parent = layout_parent_node.and_then(primary);
+        if custom_chain.is_empty() {
+            let node = self.get_node(id)?;
+            let base = match pseudo {
+                Some(p) => self.pseudo_element_style(id, p, false)?,
+                None => primary(node)?,
+            };
+            if !base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) {
+                return None;
+            }
         }
+        let default_chain;
+        let chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)] = if custom_chain.is_empty() {
+            default_chain = [(id, pseudo.cloned(), Vec::new())];
+            &default_chain
+        } else {
+            custom_chain
+        };
 
         let _scope = LayoutThreadScope::enter();
         let guard = self.guard.read();
         let guards = StylesheetGuards::same(&guard);
         let level = CascadeLevel::new(CascadeOrigin::Transitions);
-        let mut block = base.rules().self_and_ancestors().find(|r| r.cascade_level() == level)
-            .and_then(|r| r.style_source()).map(|s| s.read(&guard).clone()).unwrap_or_default();
-        if let Some(s) = size {
-            let mut context = style::values::resolved::Context {
-                style: s, for_property: style::properties::PropertyId::NonCustom(LonghandId::FontSize.into()), current_longhand: None,
-            };
-            block.push(s.computed_or_resolved_declaration(LonghandId::FontSize, Some(&mut context)), Importance::Normal);
+        let first_node = self.get_node(chain[0].0)?;
+        let initial_parent_node = if chain[0].1.is_some() {
+            Some(first_node)
+        } else {
+            TElement::inheritance_parent(&first_node)
+        };
+        let mut prev_style = initial_parent_node.and_then(primary);
+        let mut layout_parent_node = initial_parent_node;
+        let mut prev_layout_parent = prev_style.clone();
+        while prev_layout_parent.as_ref().is_some_and(|s| s.is_display_contents()) {
+            layout_parent_node = layout_parent_node.and_then(|n| TElement::inheritance_parent(&n));
+            prev_layout_parent = layout_parent_node.and_then(primary);
         }
-        if let Some(s) = line_height {
-            // Preserve unitless line-height and unzoom absolute lengths before cascading them again.
-            let value = match s.slow_clone_line_height() {
-                LineHeight::Length(l) => LineHeight::Length(NonNegativeLength::new(s.effective_zoom.unzoom(l.0.px()))),
-                value => value,
-            };
-            block.push(PropertyDeclaration::LineHeight(ToComputedValue::from_computed_value(&value)), Importance::Normal);
-        }
-        let block = Arc::new(self.guard.wrap(block));
-        let mut inputs = CascadeInputs::new_from_style(&base);
-        for path in [&mut inputs.rules, &mut inputs.visited_rules].into_iter().flatten() {
-            if let Some(new_path) = self.stylist.rule_tree().update_rule_at_level(
-                level, LayerOrder::root(), Some(block.borrow_arc()), path, &guards, &mut false,
-            ) {
-                *path = new_path;
-            }
-        }
+
         let prev_root = root_size.map(|rs| {
             let prev = self.stylist.device().root_font_size().px();
             let next = rs.effective_zoom.unzoom(rs.get_font().font_size.computed_size().px());
             self.stylist.device().set_root_font_size(next);
             prev
         });
-        let result = self.stylist.cascade_style_and_visited(
-            Some(node), pseudo, &inputs, &guards, parent.as_deref(), layout_parent.as_deref(),
-            FirstLineReparenting::No, &Default::default(), None, &mut Default::default(), &mut Default::default(),
-        );
+
+        let mut final_style = None;
+        for (idx, (step_id, step_pseudo, vars)) in chain.iter().enumerate() {
+            let Some(node) = self.get_node(*step_id) else {
+                final_style = None;
+                break;
+            };
+            let Some(base) = (match step_pseudo.as_ref() {
+                Some(p) => self.pseudo_element_style(*step_id, p, false),
+                None => primary(node),
+            }) else {
+                final_style = None;
+                break;
+            };
+            let is_last = idx + 1 == chain.len();
+            let apply_font = is_last
+                && (size.is_some() || line_height.is_some())
+                && base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS);
+            let mut inputs = CascadeInputs::new_from_style(&base);
+            if apply_font || !vars.is_empty() {
+                let mut block = base
+                    .rules()
+                    .self_and_ancestors()
+                    .find(|r| r.cascade_level() == level)
+                    .and_then(|r| r.style_source())
+                    .map(|s| s.read(&guard).clone())
+                    .unwrap_or_default();
+                if apply_font {
+                    if let Some(s) = size {
+                        let mut context = style::values::resolved::Context {
+                            style: s,
+                            for_property: style::properties::PropertyId::NonCustom(LonghandId::FontSize.into()),
+                            current_longhand: None,
+                        };
+                        block.push(
+                            s.computed_or_resolved_declaration(LonghandId::FontSize, Some(&mut context)),
+                            Importance::Normal,
+                        );
+                    }
+                    if let Some(s) = line_height {
+                        let value = match s.slow_clone_line_height() {
+                            LineHeight::Length(l) => LineHeight::Length(NonNegativeLength::new(s.effective_zoom.unzoom(l.0.px()))),
+                            value => value,
+                        };
+                        block.push(
+                            PropertyDeclaration::LineHeight(ToComputedValue::from_computed_value(&value)),
+                            Importance::Normal,
+                        );
+                    }
+                }
+                if !vars.is_empty() {
+                    use std::fmt::Write as _;
+                    let mut var_css = String::new();
+                    for (name, val) in vars {
+                        let _ = write!(&mut var_css, "{name}: {val};");
+                    }
+                    let parsed = style::properties::declaration_block::parse_style_attribute(
+                        &var_css,
+                        &self.url.url_extra_data(),
+                        None,
+                        style::context::QuirksMode::NoQuirks,
+                        style::stylesheets::CssRuleType::Style,
+                    );
+                    for decl in parsed.normal_declaration_iter() {
+                        block.push(decl.clone(), Importance::Normal);
+                    }
+                }
+                let block = Arc::new(self.guard.wrap(block));
+                for path in [&mut inputs.rules, &mut inputs.visited_rules].into_iter().flatten() {
+                    if let Some(new_path) = self.stylist.rule_tree().update_rule_at_level(
+                        level,
+                        LayerOrder::root(),
+                        Some(block.borrow_arc()),
+                        path,
+                        &guards,
+                        &mut false,
+                    ) {
+                        *path = new_path;
+                    }
+                }
+            }
+            let result = self.stylist.cascade_style_and_visited(
+                Some(node),
+                step_pseudo.as_ref(),
+                &inputs,
+                &guards,
+                prev_style.as_deref(),
+                prev_layout_parent.as_deref(),
+                FirstLineReparenting::No,
+                &Default::default(),
+                None,
+                &mut Default::default(),
+                &mut Default::default(),
+            );
+            prev_style = Some(result.clone());
+            if !result.is_display_contents() {
+                prev_layout_parent = Some(result.clone());
+            }
+            if is_last {
+                final_style = Some(result);
+            }
+        }
         if let Some(prev) = prev_root {
             self.stylist.device().set_root_font_size(prev);
         }
-        Some(result)
+        final_style
     }
 
     /// A read-only cascade without a single-rule embedder stylesheet. The normal

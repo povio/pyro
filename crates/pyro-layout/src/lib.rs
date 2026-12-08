@@ -1625,6 +1625,18 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_font_style(self.page, key, pseudo, size, line_height, root_size))
     }
 
+    fn sampled_transition_style(
+        &self,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)],
+        size: Option<&style::properties::ComputedValues>,
+        line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_transition_style(self.page, key, pseudo, custom_chain, size, line_height, root_size))
+    }
+
     fn element_timing_style(
         &self, key: u64, pseudo: Option<&style::selector_parser::PseudoElement>,
     ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {

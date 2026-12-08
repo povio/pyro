@@ -1185,6 +1185,16 @@ impl StyleEngine {
         self.animation_laid_out.set(self.animation_layout_stamp());
     }
 
+    fn to_stylo_pseudo(p: PseudoElement) -> style::selector_parser::PseudoElement {
+        match p {
+            PseudoElement::Before => style::selector_parser::PseudoElement::Before,
+            PseudoElement::After => style::selector_parser::PseudoElement::After,
+            PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
+            PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
+            PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
+        }
+    }
+
     /// A read-only cascade for CSSOM consumers of font units on a transitioning target.
     pub fn sampled_font_style(
         &self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, property: &str,
@@ -1198,6 +1208,39 @@ impl StyleEngine {
         let sampled = self.resampled_font_style(dom, el, pseudo, size, line_height, root_size)?;
         // An unrelated property must keep its normal used-value path (e.g. a flex
         // item's used width). Apply the transient style only for a changed value.
+        (crate::stylo::serialize(&base, property)? != crate::stylo::serialize(&sampled, property)?).then_some(sampled)
+    }
+
+    /// Read-only cascade for standard properties that depend on transitioning custom properties
+    /// (on `el` or its flat-tree ancestors) and/or transitioning font-relative metrics.
+    pub fn sampled_transition_style(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        property: &str,
+        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)],
+        size: Option<&style::properties::ComputedValues>,
+        line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<crate::timing::StyleSnapshot> {
+        let base = match pseudo {
+            Some(p) => self.pseudo_style(dom, el, p, true)?,
+            None => self.stylo_style(dom, el)?,
+        };
+        let stylo_pseudo = pseudo.map(Self::to_stylo_pseudo);
+        let chain: Vec<(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)> = custom_chain
+            .iter()
+            .map(|(nid, p, vars)| (crate::snapshot::render_key(*nid), p.map(Self::to_stylo_pseudo), vars.clone()))
+            .collect();
+        let sampled = self.external.borrow().as_ref()?.0.sampled_transition_style(
+            crate::snapshot::render_key(el),
+            stylo_pseudo.as_ref(),
+            &chain,
+            size,
+            line_height,
+            root_size,
+        )?;
         (crate::stylo::serialize(&base, property)? != crate::stylo::serialize(&sampled, property)?).then_some(sampled)
     }
 
@@ -1215,13 +1258,7 @@ impl StyleEngine {
         if !base.flags.contains(style::computed_value_flags::ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) {
             return None;
         }
-        let pseudo = pseudo.map(|p| match p {
-            PseudoElement::Before => style::selector_parser::PseudoElement::Before,
-            PseudoElement::After => style::selector_parser::PseudoElement::After,
-            PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
-            PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
-            PseudoElement::Backdrop => style::selector_parser::PseudoElement::Backdrop,
-        });
+        let pseudo = pseudo.map(Self::to_stylo_pseudo);
         self.external.borrow().as_ref()?.0.sampled_font_style(
             crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height, root_size,
         )

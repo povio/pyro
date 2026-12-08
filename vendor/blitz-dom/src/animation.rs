@@ -601,7 +601,7 @@ impl BaseDocument {
                 *budget = budget.checked_sub(2)?;
                 Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone() },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new()}] }))
             } else { continue; };
-            state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,&mut context,&mut easings)));
+            state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,None,&mut context,&mut easings)));
             state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,iteration_accumulate:0,timeline:None,range_offsets:None});
         }
         if let Some(values) = sample(&state,&mut easings).animations {
@@ -932,10 +932,49 @@ impl BaseDocument {
                         node,
                         &base,
                         &keyframes,
+                        None,
                         &mut context,
                         &mut state.easings,
                     );
                     element.resolved.push((keyframes, resolved));
+                }
+                let mut var_resolved: Vec<(Keyframes, Resolved)> = Vec::new();
+                let has_animated_custom = element.resolved.iter().any(|(_, r)| {
+                    r.properties
+                        .iter()
+                        .any(|(p, _)| matches!(p.as_borrowed(), PropertyDeclarationId::Custom(..)))
+                });
+                if has_animated_custom
+                    && element.effects.own().any(|e| keyframes_has_var(self, node, &e.keyframes, &shared))
+                {
+                    let pre = sample_with_overrides(element, &[], &mut state.easings);
+                    let mut custom_block = PropertyDeclarationBlock::new();
+                    for map in [&pre.transitions, &pre.animations].into_iter().flatten() {
+                        for (prop_id, anim_val) in map {
+                            if let PropertyDeclarationId::Custom(..) = prop_id.as_borrowed() {
+                                custom_block.push(anim_val.uncompute(), Importance::Normal);
+                            }
+                        }
+                    }
+                    if custom_block.any_normal() {
+                        for effect in element.effects.own() {
+                            if !keyframes_has_var(self, node, &effect.keyframes, &shared)
+                                || var_resolved.iter().any(|(k, _)| *k == effect.keyframes)
+                            {
+                                continue;
+                            }
+                            let resolved = resolve(
+                                self,
+                                node,
+                                &base,
+                                &effect.keyframes,
+                                Some(&custom_block),
+                                &mut context,
+                                &mut state.easings,
+                            );
+                            var_resolved.push((effect.keyframes.clone(), resolved));
+                        }
+                    }
                 }
                 // pyro: the keyframes of the effects on `::before`/`::after`, against the
                 // pseudo-element's style without the values sampled into it.
@@ -1013,7 +1052,7 @@ impl BaseDocument {
                         if ps.resolved.iter().any(|(k, _)| *k == keyframes) {
                             continue;
                         }
-                        let resolved = resolve(self, node, &base, &keyframes, &mut context, &mut state.easings);
+                        let resolved = resolve(self, node, &base, &keyframes, None, &mut context, &mut state.easings);
                         ps.resolved.push((keyframes, resolved));
                     }
                 }
@@ -1049,12 +1088,12 @@ impl BaseDocument {
                             if ps.resolved.iter().any(|(k, _)| *k == keyframes) {
                                 continue;
                             }
-                            let resolved = resolve(self, node, &base, &keyframes, &mut context, &mut state.easings);
+                            let resolved = resolve(self, node, &base, &keyframes, None, &mut context, &mut state.easings);
                             ps.resolved.push((keyframes, resolved));
                         }
                     }
                 }
-                let sampled = sample(element, &mut state.easings);
+                let sampled = sample_with_overrides(element, &var_resolved, &mut state.easings);
                 if sampled != element.sampled {
                     element.sampled = sampled;
                     restyle.push(*id);
@@ -1461,12 +1500,48 @@ fn keyframe_block(
     out
 }
 
+fn keyframes_has_var(
+    doc: &BaseDocument,
+    node: &Node,
+    keyframes: &Keyframes,
+    shared: &SharedStyleContext<'_>,
+) -> bool {
+    let contains_var = |s: &str| s.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var("));
+    match keyframes {
+        Keyframes::Text(text) => text.frames.iter().any(|f| contains_var(&f.declarations)),
+        Keyframes::Css { name, .. } => {
+            let animation = match animation_name_scope(doc, node) {
+                Some(scope) => shared.stylist.lookup_keyframes_scoped(name, scope, node),
+                None => shared.stylist.lookup_keyframes(name, node),
+            };
+            animation.is_some_and(|a| {
+                let guard = &shared.guards.author;
+                a.steps.iter().chain(a.steps_with_range_name.iter()).any(|step| {
+                    matches!(
+                        &step.value,
+                        KeyframesStepValue::Declarations { block }
+                            if block.read_with(guard).normal_declaration_iter().any(|d| match d {
+                                PropertyDeclaration::WithVariables(_) => true,
+                                PropertyDeclaration::Custom(c) => matches!(
+                                    &c.value,
+                                    style::properties::CustomDeclarationValue::Unparsed(u) if contains_var(&u.css)
+                                ),
+                                _ => false,
+                            })
+                    )
+                })
+            })
+        }
+    }
+}
+
 /// `keyframes` resolved for `node` against `base`.
 fn resolve<'a>(
     doc: &BaseDocument,
     node: &'a Node,
     base: &BaseKey,
     keyframes: &Keyframes,
+    var_custom: Option<&PropertyDeclarationBlock>,
     context: &mut StyleContext<'_, &'a Node>,
     easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
 ) -> Resolved {
@@ -1613,8 +1688,16 @@ fn resolve<'a>(
                     }
                     _ => None,
                 });
+                let mut decls = block.clone();
+                if let Some(extra) = var_custom {
+                    for d in extra.normal_declaration_iter() {
+                        if !decls.contains(d.id()) {
+                            decls.push(d.clone(), Importance::Normal);
+                        }
+                    }
+                }
                 let locked: ServoArc<Locked<PropertyDeclarationBlock>> =
-                    ServoArc::new(doc.guard.wrap(block));
+                    ServoArc::new(doc.guard.wrap(decls));
                 let mut important_rules_changed = false;
                 let rules = rule_tree
                     .update_rule_at_level(
@@ -1669,9 +1752,17 @@ fn composite_of(c: style::values::specified::animation::AnimationComposition) ->
     }
 }
 
-/// The element's values now: its effects sampled with their resolved keyframes.
 fn sample(
     element: &ElementState,
+    easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
+) -> Sampled {
+    sample_with_overrides(element, &[], easings)
+}
+
+/// The element's values now: its effects sampled with their resolved keyframes.
+fn sample_with_overrides(
+    element: &ElementState,
+    var_resolved: &[(Keyframes, Resolved)],
     easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
 ) -> Sampled {
     let level_of = |all: &[(Keyframes, Resolved)], effects: &[Effect], easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>| {
@@ -1680,9 +1771,10 @@ fn sample(
         }
         let mut map = AnimationValueMap::default();
         for effect in effects {
-            let Some((_, resolved)) = all
+            let Some((_, resolved)) = var_resolved
                 .iter()
                 .find(|(k, _)| *k == effect.keyframes)
+                .or_else(|| all.iter().find(|(k, _)| *k == effect.keyframes))
             else {
                 continue;
             };

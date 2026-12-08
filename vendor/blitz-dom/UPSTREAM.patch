@@ -1856,7 +1856,7 @@ diff --git a/packages/blitz-dom/src/animation.rs b/packages/blitz-dom/src/animat
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/animation.rs
-@@ -0,0 +1,2090 @@
+@@ -0,0 +1,2182 @@
 +//! pyro: animated values the embedder samples into the cascade.
 +//!
 +//! pyro keeps the timing of every animation (CSS animations, CSS transitions
@@ -2460,7 +2460,7 @@ new file mode 100644
 +                *budget = budget.checked_sub(2)?;
 +                Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone() },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new()}] }))
 +            } else { continue; };
-+            state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,&mut context,&mut easings)));
++            state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,None,&mut context,&mut easings)));
 +            state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,iteration_accumulate:0,timeline:None,range_offsets:None});
 +        }
 +        if let Some(values) = sample(&state,&mut easings).animations {
@@ -2791,10 +2791,49 @@ new file mode 100644
 +                        node,
 +                        &base,
 +                        &keyframes,
++                        None,
 +                        &mut context,
 +                        &mut state.easings,
 +                    );
 +                    element.resolved.push((keyframes, resolved));
++                }
++                let mut var_resolved: Vec<(Keyframes, Resolved)> = Vec::new();
++                let has_animated_custom = element.resolved.iter().any(|(_, r)| {
++                    r.properties
++                        .iter()
++                        .any(|(p, _)| matches!(p.as_borrowed(), PropertyDeclarationId::Custom(..)))
++                });
++                if has_animated_custom
++                    && element.effects.own().any(|e| keyframes_has_var(self, node, &e.keyframes, &shared))
++                {
++                    let pre = sample_with_overrides(element, &[], &mut state.easings);
++                    let mut custom_block = PropertyDeclarationBlock::new();
++                    for map in [&pre.transitions, &pre.animations].into_iter().flatten() {
++                        for (prop_id, anim_val) in map {
++                            if let PropertyDeclarationId::Custom(..) = prop_id.as_borrowed() {
++                                custom_block.push(anim_val.uncompute(), Importance::Normal);
++                            }
++                        }
++                    }
++                    if custom_block.any_normal() {
++                        for effect in element.effects.own() {
++                            if !keyframes_has_var(self, node, &effect.keyframes, &shared)
++                                || var_resolved.iter().any(|(k, _)| *k == effect.keyframes)
++                            {
++                                continue;
++                            }
++                            let resolved = resolve(
++                                self,
++                                node,
++                                &base,
++                                &effect.keyframes,
++                                Some(&custom_block),
++                                &mut context,
++                                &mut state.easings,
++                            );
++                            var_resolved.push((effect.keyframes.clone(), resolved));
++                        }
++                    }
 +                }
 +                // pyro: the keyframes of the effects on `::before`/`::after`, against the
 +                // pseudo-element's style without the values sampled into it.
@@ -2872,7 +2911,7 @@ new file mode 100644
 +                        if ps.resolved.iter().any(|(k, _)| *k == keyframes) {
 +                            continue;
 +                        }
-+                        let resolved = resolve(self, node, &base, &keyframes, &mut context, &mut state.easings);
++                        let resolved = resolve(self, node, &base, &keyframes, None, &mut context, &mut state.easings);
 +                        ps.resolved.push((keyframes, resolved));
 +                    }
 +                }
@@ -2908,12 +2947,12 @@ new file mode 100644
 +                            if ps.resolved.iter().any(|(k, _)| *k == keyframes) {
 +                                continue;
 +                            }
-+                            let resolved = resolve(self, node, &base, &keyframes, &mut context, &mut state.easings);
++                            let resolved = resolve(self, node, &base, &keyframes, None, &mut context, &mut state.easings);
 +                            ps.resolved.push((keyframes, resolved));
 +                        }
 +                    }
 +                }
-+                let sampled = sample(element, &mut state.easings);
++                let sampled = sample_with_overrides(element, &var_resolved, &mut state.easings);
 +                if sampled != element.sampled {
 +                    element.sampled = sampled;
 +                    restyle.push(*id);
@@ -3320,12 +3359,48 @@ new file mode 100644
 +    out
 +}
 +
++fn keyframes_has_var(
++    doc: &BaseDocument,
++    node: &Node,
++    keyframes: &Keyframes,
++    shared: &SharedStyleContext<'_>,
++) -> bool {
++    let contains_var = |s: &str| s.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var("));
++    match keyframes {
++        Keyframes::Text(text) => text.frames.iter().any(|f| contains_var(&f.declarations)),
++        Keyframes::Css { name, .. } => {
++            let animation = match animation_name_scope(doc, node) {
++                Some(scope) => shared.stylist.lookup_keyframes_scoped(name, scope, node),
++                None => shared.stylist.lookup_keyframes(name, node),
++            };
++            animation.is_some_and(|a| {
++                let guard = &shared.guards.author;
++                a.steps.iter().chain(a.steps_with_range_name.iter()).any(|step| {
++                    matches!(
++                        &step.value,
++                        KeyframesStepValue::Declarations { block }
++                            if block.read_with(guard).normal_declaration_iter().any(|d| match d {
++                                PropertyDeclaration::WithVariables(_) => true,
++                                PropertyDeclaration::Custom(c) => matches!(
++                                    &c.value,
++                                    style::properties::CustomDeclarationValue::Unparsed(u) if contains_var(&u.css)
++                                ),
++                                _ => false,
++                            })
++                    )
++                })
++            })
++        }
++    }
++}
++
 +/// `keyframes` resolved for `node` against `base`.
 +fn resolve<'a>(
 +    doc: &BaseDocument,
 +    node: &'a Node,
 +    base: &BaseKey,
 +    keyframes: &Keyframes,
++    var_custom: Option<&PropertyDeclarationBlock>,
 +    context: &mut StyleContext<'_, &'a Node>,
 +    easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
 +) -> Resolved {
@@ -3472,8 +3547,16 @@ new file mode 100644
 +                    }
 +                    _ => None,
 +                });
++                let mut decls = block.clone();
++                if let Some(extra) = var_custom {
++                    for d in extra.normal_declaration_iter() {
++                        if !decls.contains(d.id()) {
++                            decls.push(d.clone(), Importance::Normal);
++                        }
++                    }
++                }
 +                let locked: ServoArc<Locked<PropertyDeclarationBlock>> =
-+                    ServoArc::new(doc.guard.wrap(block));
++                    ServoArc::new(doc.guard.wrap(decls));
 +                let mut important_rules_changed = false;
 +                let rules = rule_tree
 +                    .update_rule_at_level(
@@ -3528,9 +3611,17 @@ new file mode 100644
 +    }
 +}
 +
-+/// The element's values now: its effects sampled with their resolved keyframes.
 +fn sample(
 +    element: &ElementState,
++    easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
++) -> Sampled {
++    sample_with_overrides(element, &[], easings)
++}
++
++/// The element's values now: its effects sampled with their resolved keyframes.
++fn sample_with_overrides(
++    element: &ElementState,
++    var_resolved: &[(Keyframes, Resolved)],
 +    easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
 +) -> Sampled {
 +    let level_of = |all: &[(Keyframes, Resolved)], effects: &[Effect], easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>| {
@@ -3539,9 +3630,10 @@ new file mode 100644
 +        }
 +        let mut map = AnimationValueMap::default();
 +        for effect in effects {
-+            let Some((_, resolved)) = all
++            let Some((_, resolved)) = var_resolved
 +                .iter()
 +                .find(|(k, _)| *k == effect.keyframes)
++                .or_else(|| all.iter().find(|(k, _)| *k == effect.keyframes))
 +            else {
 +                continue;
 +            };
@@ -95642,7 +95734,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          for opaque in self.snapshots.keys() {
              let id = NodeId::from_u64(opaque.id() as u64);
-@@ -210,8 +444,146 @@
+@@ -210,8 +444,250 @@
  
          // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
          self.stylist.rule_tree().maybe_gc();
@@ -95658,69 +95750,173 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        size: Option<&ComputedValues>, line_height: Option<&ComputedValues>,
 +        root_size: Option<&ComputedValues>,
 +    ) -> Option<Arc<ComputedValues>> {
++        self.sampled_transition_style(id, pseudo, &[], size, line_height, root_size)
++    }
++
++    /// Recompute `id` (or `pseudo`) along a top-down ancestor chain of custom-property and
++    /// font-relative transition overrides, leaving stored primary styles untouched.
++    pub fn sampled_transition_style(
++        &self,
++        id: NodeId,
++        pseudo: Option<&PseudoElement>,
++        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)],
++        size: Option<&ComputedValues>,
++        line_height: Option<&ComputedValues>,
++        root_size: Option<&ComputedValues>,
++    ) -> Option<Arc<ComputedValues>> {
 +        use style::computed_value_flags::ComputedValueFlags;
 +        use style::context::CascadeInputs;
 +        use style::properties::{FirstLineReparenting, LonghandId};
 +        use style::values::computed::{LineHeight, NonNegativeLength, ToComputedValue};
-+        let node = self.get_node(id)?;
 +        let primary = |n: &Node| n.primary_styles().map(|s| (*s).clone()).or_else(|| self.resolve_undisplayed_style(n.id));
-+        let base = match pseudo {
-+            Some(p) => self.pseudo_element_style(id, p, false)?,
-+            None => primary(node)?,
-+        };
-+        if !base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) { return None }
-+        let parent_node = if pseudo.is_some() { Some(node) } else { TElement::inheritance_parent(&node) };
-+        let parent = parent_node.and_then(primary);
-+        let mut layout_parent_node = parent_node;
-+        let mut layout_parent = parent.clone();
-+        while layout_parent.as_ref().is_some_and(|s| s.is_display_contents()) {
-+            layout_parent_node = layout_parent_node.and_then(|n| TElement::inheritance_parent(&n));
-+            layout_parent = layout_parent_node.and_then(primary);
++        if custom_chain.is_empty() {
++            let node = self.get_node(id)?;
++            let base = match pseudo {
++                Some(p) => self.pseudo_element_style(id, p, false)?,
++                None => primary(node)?,
++            };
++            if !base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) {
++                return None;
++            }
 +        }
++        let default_chain;
++        let chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)] = if custom_chain.is_empty() {
++            default_chain = [(id, pseudo.cloned(), Vec::new())];
++            &default_chain
++        } else {
++            custom_chain
++        };
 +
 +        let _scope = LayoutThreadScope::enter();
 +        let guard = self.guard.read();
 +        let guards = StylesheetGuards::same(&guard);
 +        let level = CascadeLevel::new(CascadeOrigin::Transitions);
-+        let mut block = base.rules().self_and_ancestors().find(|r| r.cascade_level() == level)
-+            .and_then(|r| r.style_source()).map(|s| s.read(&guard).clone()).unwrap_or_default();
-+        if let Some(s) = size {
-+            let mut context = style::values::resolved::Context {
-+                style: s, for_property: style::properties::PropertyId::NonCustom(LonghandId::FontSize.into()), current_longhand: None,
-+            };
-+            block.push(s.computed_or_resolved_declaration(LonghandId::FontSize, Some(&mut context)), Importance::Normal);
++        let first_node = self.get_node(chain[0].0)?;
++        let initial_parent_node = if chain[0].1.is_some() {
++            Some(first_node)
++        } else {
++            TElement::inheritance_parent(&first_node)
++        };
++        let mut prev_style = initial_parent_node.and_then(primary);
++        let mut layout_parent_node = initial_parent_node;
++        let mut prev_layout_parent = prev_style.clone();
++        while prev_layout_parent.as_ref().is_some_and(|s| s.is_display_contents()) {
++            layout_parent_node = layout_parent_node.and_then(|n| TElement::inheritance_parent(&n));
++            prev_layout_parent = layout_parent_node.and_then(primary);
 +        }
-+        if let Some(s) = line_height {
-+            // Preserve unitless line-height and unzoom absolute lengths before cascading them again.
-+            let value = match s.slow_clone_line_height() {
-+                LineHeight::Length(l) => LineHeight::Length(NonNegativeLength::new(s.effective_zoom.unzoom(l.0.px()))),
-+                value => value,
-+            };
-+            block.push(PropertyDeclaration::LineHeight(ToComputedValue::from_computed_value(&value)), Importance::Normal);
-+        }
-+        let block = Arc::new(self.guard.wrap(block));
-+        let mut inputs = CascadeInputs::new_from_style(&base);
-+        for path in [&mut inputs.rules, &mut inputs.visited_rules].into_iter().flatten() {
-+            if let Some(new_path) = self.stylist.rule_tree().update_rule_at_level(
-+                level, LayerOrder::root(), Some(block.borrow_arc()), path, &guards, &mut false,
-+            ) {
-+                *path = new_path;
-+            }
-+        }
++
 +        let prev_root = root_size.map(|rs| {
 +            let prev = self.stylist.device().root_font_size().px();
 +            let next = rs.effective_zoom.unzoom(rs.get_font().font_size.computed_size().px());
 +            self.stylist.device().set_root_font_size(next);
 +            prev
 +        });
-+        let result = self.stylist.cascade_style_and_visited(
-+            Some(node), pseudo, &inputs, &guards, parent.as_deref(), layout_parent.as_deref(),
-+            FirstLineReparenting::No, &Default::default(), None, &mut Default::default(), &mut Default::default(),
-+        );
++
++        let mut final_style = None;
++        for (idx, (step_id, step_pseudo, vars)) in chain.iter().enumerate() {
++            let Some(node) = self.get_node(*step_id) else {
++                final_style = None;
++                break;
++            };
++            let Some(base) = (match step_pseudo.as_ref() {
++                Some(p) => self.pseudo_element_style(*step_id, p, false),
++                None => primary(node),
++            }) else {
++                final_style = None;
++                break;
++            };
++            let is_last = idx + 1 == chain.len();
++            let apply_font = is_last
++                && (size.is_some() || line_height.is_some())
++                && base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS);
++            let mut inputs = CascadeInputs::new_from_style(&base);
++            if apply_font || !vars.is_empty() {
++                let mut block = base
++                    .rules()
++                    .self_and_ancestors()
++                    .find(|r| r.cascade_level() == level)
++                    .and_then(|r| r.style_source())
++                    .map(|s| s.read(&guard).clone())
++                    .unwrap_or_default();
++                if apply_font {
++                    if let Some(s) = size {
++                        let mut context = style::values::resolved::Context {
++                            style: s,
++                            for_property: style::properties::PropertyId::NonCustom(LonghandId::FontSize.into()),
++                            current_longhand: None,
++                        };
++                        block.push(
++                            s.computed_or_resolved_declaration(LonghandId::FontSize, Some(&mut context)),
++                            Importance::Normal,
++                        );
++                    }
++                    if let Some(s) = line_height {
++                        let value = match s.slow_clone_line_height() {
++                            LineHeight::Length(l) => LineHeight::Length(NonNegativeLength::new(s.effective_zoom.unzoom(l.0.px()))),
++                            value => value,
++                        };
++                        block.push(
++                            PropertyDeclaration::LineHeight(ToComputedValue::from_computed_value(&value)),
++                            Importance::Normal,
++                        );
++                    }
++                }
++                if !vars.is_empty() {
++                    use std::fmt::Write as _;
++                    let mut var_css = String::new();
++                    for (name, val) in vars {
++                        let _ = write!(&mut var_css, "{name}: {val};");
++                    }
++                    let parsed = style::properties::declaration_block::parse_style_attribute(
++                        &var_css,
++                        &self.url.url_extra_data(),
++                        None,
++                        style::context::QuirksMode::NoQuirks,
++                        style::stylesheets::CssRuleType::Style,
++                    );
++                    for decl in parsed.normal_declaration_iter() {
++                        block.push(decl.clone(), Importance::Normal);
++                    }
++                }
++                let block = Arc::new(self.guard.wrap(block));
++                for path in [&mut inputs.rules, &mut inputs.visited_rules].into_iter().flatten() {
++                    if let Some(new_path) = self.stylist.rule_tree().update_rule_at_level(
++                        level,
++                        LayerOrder::root(),
++                        Some(block.borrow_arc()),
++                        path,
++                        &guards,
++                        &mut false,
++                    ) {
++                        *path = new_path;
++                    }
++                }
++            }
++            let result = self.stylist.cascade_style_and_visited(
++                Some(node),
++                step_pseudo.as_ref(),
++                &inputs,
++                &guards,
++                prev_style.as_deref(),
++                prev_layout_parent.as_deref(),
++                FirstLineReparenting::No,
++                &Default::default(),
++                None,
++                &mut Default::default(),
++                &mut Default::default(),
++            );
++            prev_style = Some(result.clone());
++            if !result.is_display_contents() {
++                prev_layout_parent = Some(result.clone());
++            }
++            if is_last {
++                final_style = Some(result);
++            }
++        }
 +        if let Some(prev) = prev_root {
 +            self.stylist.device().set_root_font_size(prev);
 +        }
-+        Some(result)
++        final_style
 +    }
 +
 +    /// A read-only cascade without a single-rule embedder stylesheet. The normal
@@ -95790,7 +95986,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      /// Compute the style of an element which the regular style traversal
-@@ -223,12 +595,595 @@
+@@ -223,12 +699,595 @@
      /// (styling any unstyled ancestors along the way) without storing it on the
      /// node. Returns `None` for non-elements and elements outside the document.
      pub fn resolve_undisplayed_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
@@ -96388,7 +96584,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          let guard = &self.guard;
          let guards = StylesheetGuards {
-@@ -240,25 +1195,49 @@
+@@ -240,25 +1299,49 @@
              stylist: &self.stylist,
              options: GLOBAL_STYLE_DATA.options.clone(),
              guards,
@@ -96427,7 +96623,8 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        Some(styles)
 +    }
 +}
-+
+ 
+-        Some(styles.primary().clone())
 +/// pyro: what [`BaseDocument::resolve_undisplayed_style_cached`] keeps
 +/// between reads while the document stays the same.
 +#[derive(Default)]
@@ -96435,8 +96632,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +    styles: style::traversal::UndisplayedStyleCache,
 +    selectors: Option<selectors::context::SelectorCaches>,
 +}
- 
--        Some(styles.primary().clone())
++
 +impl UndisplayedCaches {
 +    /// Forgets everything: the document changed.
 +    pub fn clear(&mut self) {
@@ -96445,7 +96641,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  }
  
-@@ -276,11 +1255,13 @@
+@@ -276,11 +1359,13 @@
      }
  
      fn is_html_document(&self) -> bool {
@@ -96461,7 +96657,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn shared_lock(&self) -> &SharedRwLock {
-@@ -305,15 +1286,18 @@
+@@ -305,15 +1390,18 @@
          self
      }
  
@@ -96482,7 +96678,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  }
  
-@@ -408,25 +1392,56 @@
+@@ -408,25 +1496,56 @@
          OpaqueElement::from_ptr(non_null)
      }
  
@@ -96504,14 +96700,15 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      fn containing_shadow_host(&self) -> Option<Self> {
 -        None
 +        self.containing_shadow_host_id().map(|host| self.with(host))
-+    }
-+
-+    fn assigned_slot(&self) -> Option<Self> {
-+        self.assigned_slot_id().map(|slot| self.with(slot))
      }
  
-     fn is_pseudo_element(&self) -> bool {
+-    fn is_pseudo_element(&self) -> bool {
 -        matches!(self.data, NodeData::AnonymousBlock(_))
++    fn assigned_slot(&self) -> Option<Self> {
++        self.assigned_slot_id().map(|slot| self.with(slot))
++    }
++
++    fn is_pseudo_element(&self) -> bool {
 +        matches!(self.data, NodeData::AnonymousBlock(_)) || self.is_details_content_slot()
 +    }
 +
@@ -96543,7 +96740,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.backward(n) {
              if node.is_element() {
-@@ -439,6 +1454,9 @@
+@@ -439,6 +1558,9 @@
      }
  
      fn next_sibling_element(&self) -> Option<Self> {
@@ -96553,7 +96750,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.forward(n) {
              if node.is_element() {
-@@ -456,7 +1474,11 @@
+@@ -456,7 +1578,11 @@
      }
  
      fn is_html_element_in_html_document(&self) -> bool {
@@ -96566,7 +96763,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_local_name(&self, local_name: &LocalName) -> bool {
-@@ -493,7 +1515,7 @@
+@@ -493,7 +1619,7 @@
      fn match_non_ts_pseudo_class(
          &self,
          pseudo_class: &<Self::Impl as selectors::SelectorImpl>::NonTSPseudoClass,
@@ -96575,7 +96772,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      ) -> bool {
          match *pseudo_class {
              NonTSPseudoClass::Active => self.element_state().contains(ElementState::ACTIVE),
-@@ -501,52 +1523,231 @@
+@@ -501,44 +1627,206 @@
                  .element_state()
                  .intersects(ElementState::VISITED_OR_UNVISITED),
              NonTSPseudoClass::Checked => self.element_state().contains(ElementState::CHECKED),
@@ -96709,9 +96906,6 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -            NonTSPseudoClass::MozMeterOptimum => false,
 -            NonTSPseudoClass::MozMeterSubOptimum => false,
 -            NonTSPseudoClass::MozMeterSubSubOptimum => false,
--        }
--    }
--
 +            NonTSPseudoClass::Optional => self.element_state().contains(ElementState::OPTIONAL_),
 +            NonTSPseudoClass::OutOfRange => self.element_state().contains(ElementState::OUTOFRANGE),
 +            NonTSPseudoClass::PopoverOpen => {
@@ -96811,11 +97005,10 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                    Some(list) => list.contains(&level),
 +                }
 +            }
-+        }
-+    }
-+
-     fn match_pseudo_element(
-         &self,
+         }
+     }
+ 
+@@ -547,6 +1835,23 @@
          pe: &PseudoElement,
          _context: &mut MatchingContext<Self::Impl>,
      ) -> bool {
@@ -96839,7 +97032,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
              Some(el) => el
                  .styles
-@@ -581,12 +1782,15 @@
+@@ -581,12 +1886,15 @@
          }
      }
  
@@ -96856,7 +97049,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_id(
-@@ -600,6 +1804,10 @@
+@@ -600,6 +1908,10 @@
              .unwrap_or(false)
      }
  
@@ -96867,7 +97060,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      fn has_class(
          &self,
          search_name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
-@@ -612,19 +1820,32 @@
+@@ -612,19 +1924,32 @@
          })
      }
  
@@ -96905,7 +97098,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_root(&self) -> bool {
-@@ -641,6 +1862,16 @@
+@@ -641,6 +1966,16 @@
      }
  
      fn add_element_unique_hashes(&self, filter: &mut selectors::bloom::BloomFilter) -> bool {
@@ -96922,7 +97115,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
          true
      }
-@@ -651,19 +1882,77 @@
+@@ -651,19 +1986,77 @@
  
      type TraversalChildrenIterator = Traverser<'a>;
  
@@ -97004,7 +97197,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
-@@ -674,25 +1963,28 @@
+@@ -674,25 +2067,28 @@
          })
      }
  
@@ -97040,7 +97233,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              .map(|f| f.borrow_arc())
      }
  
-@@ -701,11 +1993,35 @@
+@@ -701,11 +2097,35 @@
      }
  
      fn has_part_attr(&self) -> bool {
@@ -97078,7 +97271,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn id(&self) -> Option<&style::Atom> {
-@@ -803,9 +2119,15 @@
+@@ -803,9 +2223,15 @@
          false
      }
  
@@ -97094,7 +97287,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn set_may_have_animations(&self) {
-@@ -818,6 +2140,10 @@
+@@ -818,6 +2244,10 @@
          if !self.may_have_animations() {
              return false;
          }
@@ -97105,7 +97298,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let key = AnimationSetKey::new_for_non_pseudo(TNode::opaque(&TElement::as_node(self)));
          context
              .animations
-@@ -852,6 +2178,10 @@
+@@ -852,6 +2282,10 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -97116,7 +97309,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_animation_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -864,6 +2194,9 @@
+@@ -864,6 +2298,9 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -97126,7 +97319,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_transition_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -873,31 +2206,96 @@
+@@ -873,31 +2310,96 @@
      }
  
      fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
@@ -97231,7 +97424,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_html_document_body_element(&self) -> bool {
-@@ -909,35 +2307,298 @@
+@@ -909,35 +2411,298 @@
              return false;
          }
  
@@ -97542,32 +97735,18 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              ));
          };
  
-@@ -1083,22 +2744,503 @@
+@@ -1083,7 +2848,76 @@
                  .find(|declaration| matches!(declaration, PropertyDeclaration::FontFamily(_)))
          }
  
 -        // `<input type=image>` is the only input type that is replaced
--        // content, and it is the only one that takes the embedded-content
--        // presentational attributes. The type attribute is matched ASCII
--        // case-insensitively, as attribute keywords always are.
--        let is_image_input = *tag == local_name!("input")
--            && elem.attrs().iter().any(|attr| {
--                attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
--            });
--
--        // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
--        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
--        let mut lang = None;
 +        /// pyro: an SVG presentation attribute's value parsed as the CSS
 +        /// property's value (`property` is its name): the declarations of a
 +        /// shorthand's longhands (`overflow`), or the longhand's.
 +        fn parse_svg_presentation_attr(property: &str, value: &str) -> Vec<PropertyDeclaration> {
 +            parse_presentation_attr_with(property, value, &crate::url::DocumentUrl::default().url_extra_data())
 +        }
- 
--        for attr in elem.attrs() {
--            let name = &attr.name.local;
--            let value = attr.value.as_str();
++
 +        /// pyro: [`parse_svg_presentation_attr`] with the URL data its `url()`s are written with
 +        /// (the style sheet each one remembers as its request's referrer).
 +        fn parse_presentation_attr_with(
@@ -97631,14 +97810,13 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        }
 +
 +        // `<input type=image>` is the only input type that is replaced
-+        // content, and it is the only one that takes the embedded-content
-+        // presentational attributes. The type attribute is matched ASCII
-+        // case-insensitively, as attribute keywords always are.
-+        let is_image_input = *tag == local_name!("input")
-+            && elem.attrs().iter().any(|attr| {
-+                attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
-+            });
-+
+         // content, and it is the only one that takes the embedded-content
+         // presentational attributes. The type attribute is matched ASCII
+         // case-insensitively, as attribute keywords always are.
+@@ -1092,14 +2926,426 @@
+                 attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
+             });
+ 
 +        // pyro: an `<mspace>`'s width, height and depth attributes (`mathml_space`).
 +        for declaration in crate::mathml_space::hints(elem) {
 +            push_style(declaration);
@@ -97957,14 +98135,15 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            }
 +        }
 +
-+        // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
+         // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
+-        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
 +        let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
-+        let mut lang = None;
-+
-+        for attr in elem.attrs() {
-+            let name = &attr.name.local;
-+            let value = attr.value.as_str();
-+
+         let mut lang = None;
+ 
+         for attr in elem.attrs() {
+             let name = &attr.name.local;
+             let value = attr.value.as_str();
+ 
 +            // SVG presentation attributes enter the author cascade with zero
 +            // specificity. This also resolves custom properties and currentColor
 +            // before SVG serialization, text measurement, and getComputedStyle.
@@ -98058,10 +98237,11 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                    }
 +                }
 +            }
- 
++
              if *name == local_name!("lang") {
                  if attr.name.ns == ns!(xml) {
-@@ -1125,12 +3267,56 @@
+                     lang = Some(value);
+@@ -1125,12 +3371,56 @@
                  }
              }
  
@@ -98122,7 +98302,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                      _ => None,
                  };
  
-@@ -1139,6 +3325,90 @@
+@@ -1139,6 +3429,90 @@
                  }
              }
  
@@ -98213,7 +98393,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // `valign` on HTML table row groups, rows and cells maps to
              // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
              // is a shorthand in Stylo, so push the three longhands each keyword
-@@ -1164,7 +3434,7 @@
+@@ -1164,7 +3538,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -98222,7 +98402,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1220,7 +3490,7 @@
+@@ -1220,7 +3594,7 @@
              } else {
                  false
              };
@@ -98231,7 +98411,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  // Three of these use the "(ignoring zero)" variant of the
                  // mapping, where a zero is dropped instead of honoured:
                  // `table width`, and `td`/`th` in both axes.
-@@ -1270,7 +3540,13 @@
+@@ -1270,7 +3644,13 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -98246,7 +98426,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +3583,54 @@
+@@ -1307,45 +3687,54 @@
                  }
              }
  
@@ -98337,7 +98517,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,187 +3643,527 @@
+@@ -1358,187 +3747,527 @@
                  }
              }
  
@@ -98763,11 +98943,11 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        let node = &self.nodes[node_id];
 +        if !node.is_element() || !node.flags.is_in_document() {
 +            return;
-+        }
+         }
 +        let mut inherited = ElementSelectorFlags::empty();
 +        if let Some(parent) = <BlitzNode<'_> as TNode>::parent_element(&node) {
 +            inherited |= parent.relative_selector_search_direction();
-         }
++        }
 +        if let Some(prev) = node.prev_sibling_element() {
 +            inherited |= prev.relative_selector_search_direction();
 +        }
@@ -98999,7 +99179,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +4171,326 @@
+@@ -1546,14 +4275,326 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -99328,7 +99508,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4534,28 @@
+@@ -1597,6 +4638,28 @@
      }
  }
  
@@ -99357,7 +99537,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4582,9 @@
+@@ -1623,6 +4686,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -99367,7 +99547,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4631,50 @@
+@@ -1669,12 +4735,50 @@
                      .push(pe_node_id);
              }
          }
@@ -99418,7 +99598,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +4689,51 @@
+@@ -1689,24 +4793,51 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -99478,7 +99658,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +4764,842 @@
+@@ -1737,3 +4868,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }

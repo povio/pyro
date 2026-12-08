@@ -4628,6 +4628,25 @@ impl Renderer {
         mirror.doc.sampled_font_style(mirror.node(key)?, pseudo, size, line_height, root_size)
     }
 
+    pub fn sampled_transition_style(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)],
+        size: Option<&style::properties::ComputedValues>,
+        line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        let mirror = self.mirrors.get(&page)?;
+        let node = mirror.node(key)?;
+        let mut resolved_chain = Vec::with_capacity(custom_chain.len());
+        for (step_key, step_pseudo, vars) in custom_chain {
+            resolved_chain.push((mirror.node(*step_key)?, step_pseudo.clone(), vars.clone()));
+        }
+        mirror.doc.sampled_transition_style(node, pseudo, &resolved_chain, size, line_height, root_size)
+    }
+
     /// The element or pseudo's timing properties with the renderer's suppression rule omitted.
     pub fn element_timing_style(
         &self, page: u64, key: u64, pseudo: Option<&style::selector_parser::PseudoElement>,

@@ -1438,7 +1438,49 @@ impl Source {
                 }
             }
         }
-        let mut out = if font_size.is_some() || line_height.is_some() || root_font_size.is_some() {
+        let custom_chain = if include_font_dependencies && !longhand.starts_with("--")
+            && transitions.iter().any(|t| t.is_live() && t.name().starts_with("--"))
+        {
+            if let Ok(dom) = page.dom.try_borrow() {
+                let mut steps: Vec<(NodeId, Option<pyro_dom::style::PseudoElement>, Vec<(String, String)>)> = Vec::new();
+                let mut cur = Some((el, pseudo));
+                let mut highest_non_empty = None;
+                while let Some((cur_el, cur_pseudo)) = cur {
+                    let mut vars: Vec<(String, String)> = Vec::new();
+                    for t in transitions.iter().filter(|t| {
+                        t.is_live() && t.el() == cur_el && t.pseudo() == cur_pseudo && t.name().starts_with("--")
+                    }) {
+                        if let Some(pyro_dom::animation::TransitionValue::Text(val)) = self.sample_timeline(&page, t) {
+                            if let Some((_, existing)) = vars.iter_mut().find(|(n, _)| n == t.name()) {
+                                *existing = val;
+                            } else {
+                                vars.push((t.name().to_owned(), val));
+                            }
+                        }
+                    }
+                    if !vars.is_empty() {
+                        highest_non_empty = Some(steps.len());
+                    }
+                    steps.push((cur_el, cur_pseudo, vars));
+                    cur = match cur_pseudo {
+                        Some(_) => Some((cur_el, None)),
+                        None => pyro_dom::style::flat_tree_parent_element_id(&dom, cur_el).map(|p| (p, None)),
+                    };
+                }
+                if let Some(top) = highest_non_empty {
+                    steps.truncate(top + 1);
+                    steps.reverse();
+                    steps
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut out = if !custom_chain.is_empty() || font_size.is_some() || line_height.is_some() || root_font_size.is_some() {
             let sampled = |timeline| match self.sample_timeline(&page, timeline) {
                 Some(pyro_dom::animation::TransitionValue::Style(style)) => Some(style),
                 _ => None,
@@ -1446,10 +1488,18 @@ impl Source {
             let size = font_size.and_then(sampled);
             let line = line_height.and_then(sampled);
             let root_size = root_font_size.and_then(sampled);
-            if size.is_some() || line.is_some() || root_size.is_some() {
+            if !custom_chain.is_empty() || size.is_some() || line.is_some() || root_size.is_some() {
                 let layout = page.try_layout()?;
                 let dom = page.dom.try_borrow().ok()?;
-                layout.style().sampled_font_style(&dom, el, pseudo, longhand, size.as_deref(), line.as_deref(), root_size.as_deref())
+                if !custom_chain.is_empty() {
+                    layout.style().sampled_transition_style(
+                        &dom, el, pseudo, longhand, &custom_chain, size.as_deref(), line.as_deref(), root_size.as_deref(),
+                    )
+                } else {
+                    layout.style().sampled_font_style(
+                        &dom, el, pseudo, longhand, size.as_deref(), line.as_deref(), root_size.as_deref(),
+                    )
+                }
             } else { None }
         } else { None };
         if out.is_none() {
