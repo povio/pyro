@@ -357,6 +357,11 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
         return;
     };
     let doc = page.document();
+    if let Some(realm) = page.main_world_realm() {
+        if let Ok(s) = realm.scope() {
+            crate::view_transition::skip_all_for_bfcache(&s, page);
+        }
+    }
     if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
         fire_for_document(page, window, doc, &page_transition_event_persisted(page, "pagehide", true));
     }

@@ -696,6 +696,13 @@ pub(crate) fn sync_if_active(s: &Scope<'_>, page: &Rc<PageDom>, el: pyro_dom::No
     }
 }
 
+pub(crate) fn skip_all_for_bfcache(s: &Scope<'_>, page: &Rc<PageDom>) {
+    let Ok(Some(module)) = MODULE.existing(s, page) else { return };
+    if let Ok(Some(func)) = module.get("skipAll").and_then(|v| Ok(v.as_object())) {
+        let _ = func.call(None, &[]);
+    }
+}
+
 /// `startViewTransition(callbackOptions)` on `scope` (a document, or an element for a scoped
 /// transition), whose `transitionRoot` is `root`. A document that is not fully active (a
 /// removed iframe's) returns a transition skipped with AbortError.
