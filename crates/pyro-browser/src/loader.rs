@@ -675,6 +675,7 @@ impl ResourceLoader for NetLoader {
                     req.defaults.ch_width = request.ch_width;
                     if request.kind != ResourceKind::WebBundle {
                         req.defaults.web_bundles = d.web_bundles();
+                        req.web_bundle_pin = req.defaults.web_bundles.as_ref().and_then(|wb| wb.pin(&req.url));
                     }
                 }
                 // A credentialless document's requests (and its frames' navigations) use the
@@ -5769,6 +5770,7 @@ impl Browser {
                 } else {
                     let dom = element.dom.borrow();
                     resolve_url(node_base_str(&dom, node).unwrap_or(&base), s)
+                        .filter(|u| !url::Url::parse(u).is_ok_and(|p| pyro_net::is_potentially_dangling_markup(s, &p)))
                 };
                 match resolved {
                     Some(u) => Some(u),

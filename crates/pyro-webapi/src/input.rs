@@ -1888,6 +1888,9 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
             return;
         };
         let url = crate::html::resolve_url(&dom, el, href);
+        if ::url::Url::parse(&url).is_ok_and(|p| pyro_net::is_potentially_dangling_markup(href, &p)) {
+            return;
+        }
         let pings = hyperlink_pings(&dom, el);
         // HTML "download the hyperlink": a `download` link to a blob:, data:
         // or same-origin URL downloads instead of navigating (browsers ignore

@@ -1379,6 +1379,13 @@ fn close_delimited_https_body_ends_without_close_notify() {
     let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
     let (_, _, _, e) = collect(&c, Request::get(url, Destination::Fetch));
     assert!(e.is_some(), "a body shorter than its Content-Length fails");
+
+    let response: &[u8] = b"HTTP/1.0 200 NANANA\nCONTENT-LENGTH:  0\n";
+    let port = start_tls_server_answering(cert, key, response, false);
+    let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+    let (k, head, b, e) = collect(&c, Request::get(url, Destination::Fetch));
+    assert_eq!((k, b, e), (vec!["response 200".to_owned(), "finished".to_owned()], Vec::new(), None));
+    assert_eq!(head.unwrap().headers.get("content-length").unwrap(), "0");
 }
 
 /// `openssl req -x509` of LibreSSL (macOS's /usr/bin/openssl) writes an X.509 version 1 certificate, which webpki

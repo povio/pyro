@@ -193,7 +193,11 @@ impl Browser {
                     let href = attr("href").filter(|v| !v.trim().is_empty())?;
                     // `<base href>` aware; the referrer stays the frame's URL.
                     let shown = pyro_webapi::html::resolve_url(&dom, node, href);
-                    let url = url::Url::parse(&shown).ok()?.to_string();
+                    let parsed = url::Url::parse(&shown).ok()?;
+                    if pyro_net::is_potentially_dangling_markup(href, &parsed) {
+                        return None;
+                    }
+                    let url = parsed.to_string();
                     Some((
                         (url, shown),
                         attr("crossorigin").map(str::to_owned),

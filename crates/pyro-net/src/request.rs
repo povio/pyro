@@ -400,6 +400,8 @@ pub struct Request {
     pub initial_site: crate::referrer::FetchSite,
     /// True once any hop in a multi-hop navigation redirect chain crossed sites.
     pub cross_site_redirect: bool,
+    /// Active `<script type="webbundle">` rule ID pinned when this request was constructed.
+    pub web_bundle_pin: Option<u64>,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -522,6 +524,14 @@ pub enum CacheMode {
     OnlyIfCached,
 }
 
+/// Fetch "potentially dangling markup": `true` when `url` is `http:`/`https:` and its unparsed
+/// HTML attribute string `raw` contained both an ASCII tab/newline (which WHATWG URL parsing strips)
+/// and `<`. HTML element/navigation URLs containing potentially dangling markup are blocked, while
+/// JS APIs such as `fetch()` / `XMLHttpRequest` / `WebSocket` allow them.
+pub fn is_potentially_dangling_markup(raw: &str, url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && raw.contains(['\n', '\r', '\t']) && raw.contains('<')
+}
+
 impl Request {
     /// The credentials mode a hop is sent with: a `no-cors` request of a `credentialless` context
     /// carries none to another origin (HTML "credentialless": its response tainting is not basic).
@@ -582,6 +592,7 @@ impl Request {
             is_top_level_navigation: false,
             initial_site: crate::referrer::FetchSite::None,
             cross_site_redirect: false,
+            web_bundle_pin: None,
         }
     }
 

@@ -256,6 +256,22 @@ pub fn check_request_located(
     }
 }
 
+/// [`check_request_located`] using a pre-captured CSP `PolicyList` snapshot when available
+/// (`Some(None)` means the document had no policies at request initiation time).
+pub fn check_image_request_located(
+    page: &Rc<PageDom>,
+    request: CspRequest,
+    target: Option<NodeId>,
+    location: Option<&SourceLocation>,
+    snapshot: Option<Option<Arc<PolicyList>>>,
+) -> Result<Option<Arc<RequestCsp>>, Blocked> {
+    match snapshot {
+        Some(Some(list)) => check_request_with_located(page, list, request, target, location),
+        Some(None) => Ok(None),
+        None => check_request_located(page, request, target, location),
+    }
+}
+
 /// [`check_request`] against `list` (another context's, as a worker's owner's).
 pub fn check_request_with(
     page: &Rc<PageDom>,

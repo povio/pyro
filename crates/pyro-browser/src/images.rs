@@ -301,44 +301,68 @@ impl Browser {
             if of_element {
                 request.initiator = None;
             } else {
-                // `<body background="...">` and `<video poster="...">` are fetched through the
-                // layout engine's image path, but Resource Timing requires initiatorType "body" / "video".
-                let override_init = self.doc(frame).and_then(|state| {
+                // `<body background="...">`, `<video poster="...">`, and `<input type="image" src="...">`
+                // are fetched through the layout engine's image path; block potentially dangling markup
+                // and preserve Resource Timing initiatorType ("body" / "video").
+                enum LayoutImageMatch {
+                    Dangling,
+                    Initiator(pyro_webapi::resource_timing::Initiator),
+                }
+                let matched = self.doc(frame).and_then(|state| {
                     let page = state.main_frame.page_dom.clone()?;
                     let dom = page.dom.borrow();
+                    let matches_req = |n, raw: &str| -> Option<bool> {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        let u = resolve_image_url(&dom, n, &state.main_frame.base_url, trimmed)?;
+                        (u.as_str() == request.url).then(|| pyro_net::is_potentially_dangling_markup(raw, &u))
+                    };
                     if let Ok(Some(body)) = dom.body(page.document()) {
-                        if let Ok(Some(bg)) = dom.get_attribute(body, "background") {
-                            let bg = bg.trim();
-                            if !bg.is_empty() {
-                                let resolved = resolve_image_url(&dom, body, &state.main_frame.base_url, bg);
-                                if resolved.is_some_and(|u| u.as_str() == request.url) {
-                                    return Some(pyro_webapi::resource_timing::Initiator::Body);
-                                }
-                            }
+                        if let Some(dangling) = dom.get_attribute(body, "background").ok().flatten().and_then(|bg| matches_req(body, bg)) {
+                            return Some(if dangling {
+                                LayoutImageMatch::Dangling
+                            } else {
+                                LayoutImageMatch::Initiator(pyro_webapi::resource_timing::Initiator::Body)
+                            });
                         }
                     }
                     if let Ok(nodes) = dom.descendants(page.document()) {
                         for n in nodes {
-                            if dom.element(n).is_ok_and(|e| &*e.name.local == "video") {
-                                if let Ok(Some(poster)) = dom.get_attribute(n, "poster") {
-                                    let poster = poster.trim();
-                                    if !poster.is_empty() {
-                                        let resolved = resolve_image_url(&dom, n, &state.main_frame.base_url, poster);
-                                        if resolved.is_some_and(|u| u.as_str() == request.url) {
-                                            return Some(pyro_webapi::resource_timing::Initiator::Video);
-                                        }
-                                    }
+                            let Ok(el) = dom.element(n) else { continue };
+                            if &*el.name.local == "video" {
+                                if let Some(dangling) = dom.get_attribute(n, "poster").ok().flatten().and_then(|p| matches_req(n, p)) {
+                                    return Some(if dangling {
+                                        LayoutImageMatch::Dangling
+                                    } else {
+                                        LayoutImageMatch::Initiator(pyro_webapi::resource_timing::Initiator::Video)
+                                    });
+                                }
+                            } else if &*el.name.local == "input"
+                                && dom.get_attribute(n, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                            {
+                                if dom.get_attribute(n, "src").ok().flatten().and_then(|s| matches_req(n, s)) == Some(true) {
+                                    return Some(LayoutImageMatch::Dangling);
                                 }
                             }
                         }
                     }
                     None
                 });
-                if let Some(init) = override_init {
-                    request.initiator = Some(init);
-                    request.initiator_url = self
-                        .doc(frame)
-                        .and_then(|d| d.main_frame.page_dom.as_ref().map(|p| p.document_url()));
+                match matched {
+                    Some(LayoutImageMatch::Dangling) => {
+                        let error = format!("Blocked dangling markup {}", request.url);
+                        self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                        return None;
+                    }
+                    Some(LayoutImageMatch::Initiator(init)) => {
+                        request.initiator = Some(init);
+                        request.initiator_url = self
+                            .doc(frame)
+                            .and_then(|d| d.main_frame.page_dom.as_ref().map(|p| p.document_url()));
+                    }
+                    None => {}
                 }
             }
         }
@@ -855,7 +879,7 @@ impl Browser {
                     .filter(|u| {
                         // Fetch "potentially dangling markup" (as Chrome): an HTTP(S) URL written with a
                         // newline or tab (which the URL parser strips) and a `<` is blocked.
-                        if matches!(u.scheme(), "http" | "https") && v.contains(['\n', '\r', '\t']) && v.contains('<') {
+                        if pyro_net::is_potentially_dangling_markup(v, u) {
                             return false;
                         }
                         if u.username().is_empty() && u.password().is_none() {
@@ -935,7 +959,8 @@ impl Browser {
                         pyro_webapi::resource_timing::Initiator::Img,
                     ) == pyro_webapi::resource_timing::Initiator::Imageset;
                     let img_loc = bindings.take_image_source_location(node);
-                    if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_request_located(&bindings, check, None, img_loc.as_ref()).is_err() {
+                    let csp_snap = bindings.take_image_csp(node);
+                    if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_image_request_located(&bindings, check, None, img_loc.as_ref(), csp_snap).is_err() {
                         bindings.note_blocked_image(node, &url);
                         bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), false);
                         self.image_error_task(page, loader, &bindings, node);
@@ -1008,7 +1033,8 @@ impl Browser {
                             pyro_webapi::resource_timing::Initiator::Img,
                         ) == pyro_webapi::resource_timing::Initiator::Imageset;
                         let img_loc = bindings.take_image_source_location(node);
-                        let _ = pyro_webapi::csp::check_request_located(&bindings, check, None, img_loc.as_ref());
+                        let csp_snap = bindings.take_image_csp(node);
+                        let _ = pyro_webapi::csp::check_image_request_located(&bindings, check, None, img_loc.as_ref(), csp_snap);
                     }
                 }
                 let mut state = self.doc_mut(page).expect("page");
@@ -1092,7 +1118,8 @@ impl Browser {
                         pyro_webapi::resource_timing::Initiator::Img,
                     ) == pyro_webapi::resource_timing::Initiator::Imageset;
                     let img_loc = bindings.take_image_source_location(node);
-                    match pyro_webapi::csp::check_request_located(&bindings, check, None, img_loc.as_ref()) {
+                    let csp_snap = bindings.take_image_csp(node);
+                    match pyro_webapi::csp::check_image_request_located(&bindings, check, None, img_loc.as_ref(), csp_snap) {
                         Ok(guard) => guard,
                         Err(_) => {
                             // Reported once: the layout engine asks for this image again when it

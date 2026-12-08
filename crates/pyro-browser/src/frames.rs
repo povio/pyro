@@ -1552,7 +1552,11 @@ impl FrameHost {
         let src = el.attr("src");
         let url = src.filter(|raw| !raw.is_empty()).and_then(|raw| {
             let base = crate::loader::node_base_url(&dom, node).and_then(|url| url::Url::parse(&url).ok());
-            url::Url::options().base_url(base.as_ref()).parse(raw).ok()
+            url::Url::options()
+                .base_url(base.as_ref())
+                .parse(raw)
+                .ok()
+                .filter(|u| !pyro_net::is_potentially_dangling_markup(raw, u))
         }).unwrap_or_else(|| url::Url::parse("about:blank").expect("static URL"));
         let blank = url.scheme() == "about" && url.cannot_be_a_base() && url.path() == "blank";
         // The ancestor check (an iframe showing an ancestor's URL loads nothing) leaves about:blank
@@ -3723,6 +3727,11 @@ impl Browser {
             };
             // A lazy iframe the check let go navigates to what its attributes said when processed.
             let url = lazy_request.as_ref().map_or(url, |r| r.url.clone());
+            let url = if url::Url::parse(&url).is_ok_and(|p| pyro_net::is_potentially_dangling_markup(&raw, &p)) {
+                "about:blank".to_string()
+            } else {
+                url
+            };
             if let Some(source) = crate::bindings::javascript_url_source(&url) {
                 // If another navigation (e.g. a form submission targeting this iframe) was already
                 // started after these attributes were queued, cancel this `javascript:` navigation.

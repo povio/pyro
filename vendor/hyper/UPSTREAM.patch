@@ -172,6 +172,28 @@ index caace71..38690c6 100644
  #[cfg(any(feature = "client", all(feature = "server", feature = "http2")))]
  pub(super) fn content_length_parse_all_values(values: ValueIter<'_, HeaderValue>) -> Option<u64> {
      // If multiple Content-Length headers were sent, everything can still
+diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
+index cf8021a..b5c2ddb 100644
+--- a/src/proto/h1/io.rs
++++ b/src/proto/h1/io.rs
+@@ -222,6 +222,17 @@ where
+                 }
+             }
+             if ready!(self.poll_read_from_io(cx)).map_err(crate::Error::new_io)? == 0 {
++                // Chromium parses a client response whose status line and headers
++                // already ended with `\n` when the server closes before emitting the
++                // blank terminator line (e.g., WPT `.asis` fixtures over HTTPS).
++                if S::is_client()
++                    && self.read_buf.ends_with(b"\n")
++                    && self.read_buf[..self.read_buf.len() - 1].contains(&b'\n')
++                {
++                    let suffix: &[u8] = if self.read_buf.ends_with(b"\r\n") { b"\r\n" } else { b"\n" };
++                    self.read_buf.extend_from_slice(suffix);
++                    continue;
++                }
+                 trace!("parse eof");
+                 return Poll::Ready(Err(crate::Error::new_incomplete()));
+             }
 diff --git a/src/proto/h1/role.rs b/src/proto/h1/role.rs
 index 6c05ad4..52f1eb6 100644
 --- a/src/proto/h1/role.rs

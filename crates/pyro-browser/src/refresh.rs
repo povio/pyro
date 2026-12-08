@@ -141,8 +141,8 @@ impl Browser {
             Some(u) => {
                 let Some(base) = base.and_then(|b| url::Url::parse(&b).ok()) else { return };
                 match base.join(u) {
-                    Ok(u) => u.to_string(),
-                    Err(_) => return,
+                    Ok(parsed) if !pyro_net::is_potentially_dangling_markup(u, &parsed) => parsed.to_string(),
+                    _ => return,
                 }
             }
         };

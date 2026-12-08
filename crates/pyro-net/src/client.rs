@@ -3185,7 +3185,7 @@ impl Io {
             // including local data URLs and requests rejected before I/O.
             if req.destination != Destination::WebBundle {
                 if let Some(store) = req.defaults.web_bundles.clone() {
-                    if let Some(res) = store.resolve(&req.url).await {
+                    if let Some(res) = store.resolve_pinned(&req.url, req.web_bundle_pin).await {
                         return self.serve_webbundle(id, &req, sink, same_origin, res);
                     }
                 }

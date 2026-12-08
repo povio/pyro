@@ -847,13 +847,16 @@ impl Browser {
                     let srcset = attr("imagesrcset").filter(|_| image_preload).and_then(|s| image_source(&s, attr("imagesizes").as_deref(), &bindings.viewport(), attr("href").as_deref()));
                     let href = srcset.or_else(|| attr("href")).filter(|v| !v.trim().is_empty())?;
                     let resolved = pyro_webapi::html::resolve_url(&dom, node, href.trim());
-                    let url = url::Url::parse(&resolved)
+                    let parsed = url::Url::parse(&resolved)
                         .ok()
                         .or_else(|| {
                             let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| frame.base_url.clone());
                             url::Url::parse(&base).ok()?.join(href.trim()).ok()
-                        })?
-                        .to_string();
+                        })?;
+                    if pyro_net::is_potentially_dangling_markup(&href, &parsed) {
+                        return None;
+                    }
+                    let url = parsed.to_string();
                     let kind = if module {
                         ResourceKind::ModuleScript
                     } else if icon && !preload && !prefetch && !manifest && !dictionary {

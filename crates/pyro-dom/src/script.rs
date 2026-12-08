@@ -164,6 +164,10 @@ pub(crate) struct ResourceQueue {
     pub(crate) current_src_updates: Vec<NodeId>,
     /// Whether a synchronous post-callback hook needs to inspect preload/web-bundle resource events.
     pub(crate) hook_pending: bool,
+    /// Monotonic sequence bumped each time an `<img>` load/update resource event is queued.
+    pub(crate) image_seq: u64,
+    /// Latest `image_seq` for each `<img>` node still waiting in `events`.
+    pub(crate) image_seqs: rustc_hash::FxHashMap<NodeId, u64>,
 }
 
 impl Dom {
@@ -172,6 +176,7 @@ impl Dom {
         self.resources.enabled = on;
         if !on {
             self.take_resource_events();
+            self.resources.image_seqs.clear();
         }
     }
 
@@ -215,6 +220,17 @@ impl Dom {
     /// Whether pending preload or web-bundle resource events need a synchronous post-callback pass.
     pub fn has_pending_resource_hook(&self) -> bool {
         self.resources.hook_pending
+    }
+
+    /// Whether any `<img>` load/update events are waiting in the resource-event queue.
+    pub fn has_pending_image_events(&self) -> bool {
+        !self.resources.image_seqs.is_empty()
+    }
+
+    /// Snapshots `(node, image_seq)` for pending `<img>` resource events so embedders can
+    /// capture the document's CSP policy before later mutations in the same JS turn.
+    pub fn peek_image_events(&self) -> Vec<(NodeId, u64)> {
+        self.resources.image_seqs.iter().map(|(&n, &s)| (n, s)).collect()
     }
 
     /// Marks synchronous preload / web-bundle resource hooks as handled for the events seen so far.
@@ -372,6 +388,7 @@ impl Dom {
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {
         self.resources.hook_pending = false;
         self.resources.attributed = 0;
+        self.resources.image_seqs.clear();
         let events = std::mem::take(&mut self.resources.events);
         for ev in &events {
             self.release(ev.node);
@@ -834,6 +851,12 @@ impl Dom {
         if self.resources.events.last() != Some(&ev) {
             self.add_ref(ev.node).expect("live resource node");
             self.resources.events.push(ev);
+        }
+        if kind == ResourceKind::Img && reason != ResourceReason::Removed {
+            self.resources.image_seq = self.resources.image_seq.wrapping_add(1).max(1);
+            self.resources.image_seqs.insert(ev.node, self.resources.image_seq);
+            self.resources.hook_pending = true;
+            self.touch_hook();
         }
         if kind == ResourceKind::Preload || (kind == ResourceKind::Script && self.is_web_bundle_script(idx)) {
             self.resources.hook_pending = true;

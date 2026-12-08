@@ -2222,6 +2222,10 @@ impl Dom {
             }
             None => url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?,
         };
+        // Fetch "potentially dangling markup": ignore a `<base href>` whose raw URL contains `\n`/`\r`/`\t` and `<`.
+        if matches!(url.scheme(), "http" | "https") && href.contains(['\n', '\r', '\t']) && href.contains('<') {
+            return None;
+        }
         (!matches!(url.scheme(), "data" | "javascript")).then_some((el, url))
     }
     fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {

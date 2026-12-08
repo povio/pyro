@@ -468,6 +468,16 @@ impl WebBundleStore {
         let _ = entry.done_tx.send(true);
     }
 
+    /// Returns the ID of the winning active rule matching `url` at request creation time.
+    ///
+    /// Pairing this with [`WebBundleStore::resolve_pinned`] guarantees that removing a matching
+    /// `<script type="webbundle">` before or during the async fetch rejects the request instead
+    /// of falling through to the network.
+    pub fn pin(&self, url: &Url) -> Option<u64> {
+        let entries = self.entries.lock().unwrap();
+        entries.iter().rev().find(|e| e.rule.matches(url)).map(|e| e.id)
+    }
+
     /// Synchronous check whether any active rule matches `url` (used to bypass Service Workers).
     pub fn matches_any(&self, url: &Url) -> bool {
         let entries = self.entries.lock().unwrap();
@@ -481,12 +491,22 @@ impl WebBundleStore {
     /// - Returns `Some(Ok(response))` if found in the bundle, or `Some(Err(reason))` if the
     ///   bundle failed to load or did not contain `url`.
     pub async fn resolve(&self, url: &Url) -> Option<Result<BundleResponse, String>> {
+        self.resolve_pinned(url, None).await
+    }
+
+    /// Resolves `url`, failing immediately if a previously pinned rule (`pin`) was removed.
+    pub async fn resolve_pinned(&self, url: &Url, pin: Option<u64>) -> Option<Result<BundleResponse, String>> {
         let key = strip_fragment(url).to_owned();
         loop {
             let mut rx = {
                 let entries = self.entries.lock().unwrap();
-                // Last matching rule in document/registration order wins.
-                let entry = entries.iter().rev().find(|e| e.rule.matches(url))?;
+                let entry = match pin {
+                    Some(pin_id) => match entries.iter().find(|e| e.id == pin_id) {
+                        Some(entry) => entry,
+                        None => return Some(Err("WebBundle element was removed".into())),
+                    },
+                    None => entries.iter().rev().find(|e| e.rule.matches(url))?,
+                };
                 match &entry.state {
                     BundleState::Loaded(parsed) => {
                         return Some(
@@ -547,5 +567,20 @@ mod tests {
             &bundle,
             &Url::parse("uuid-in-package:020111b3-437a-4c5c-ae07-adb6bbffb720").unwrap()
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_pinned_fails_when_removed() {
+        let store = WebBundleStore::new();
+        let base = Url::parse("https://example.com/page.html").unwrap();
+        let rule = parse_rule(r#"{"source": "/b.wbn", "resources": ["/sub.js"]}"#, &base).unwrap();
+        let sub = Url::parse("https://example.com/sub.js").unwrap();
+        store.register(42, rule);
+        let pin = store.pin(&sub);
+        assert_eq!(pin, Some(42));
+        store.remove(42);
+        let res = store.resolve_pinned(&sub, pin).await;
+        assert!(matches!(res, Some(Err(msg)) if msg.contains("removed")));
+        assert!(store.resolve_pinned(&sub, None).await.is_none());
     }
 }

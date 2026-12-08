@@ -411,6 +411,10 @@ pub struct PageDom {
     /// Snapshot of `blob:` URLs attached to `<link rel=preload|modulepreload|prefetch>` before
     /// `URL.revokeObjectURL` can clear them synchronously in the same JS turn.
     preload_blobs: RefCell<FxHashMap<(NodeId, String), (bytes::Bytes, String)>>,
+    /// Snapshot of the document's CSP `PolicyList` at the moment each pending `<img>` update was
+    /// initiated (`flush_mutation_events`), before a subsequent `<meta http-equiv="Content-Security-Policy">`
+    /// in the same JS turn can change it.
+    pending_image_csp: RefCell<FxHashMap<NodeId, (u64, Option<std::sync::Arc<pyro_net::csp::PolicyList>>)>>,
     /// `document.referrer` and the `Referrer-Policy` header of the document's
     /// response, set by the embedder at commit (`crate::fetch`).
     pub(crate) referrer: crate::fetch::DocumentReferrer,
@@ -1670,6 +1674,7 @@ impl PageDom {
             outgoing_messages: std::cell::Cell::new(0),
             blob_urls: RefCell::new(FxHashMap::default()),
             preload_blobs: RefCell::new(FxHashMap::default()),
+            pending_image_csp: RefCell::new(FxHashMap::default()),
             referrer: Default::default(),
             last_modified: std::cell::Cell::new(None),
             document_status: std::cell::Cell::new(0),
@@ -2031,6 +2036,12 @@ impl PageDom {
     /// was connected or updated, before a subsequent `URL.revokeObjectURL` in the same JS turn.
     pub fn take_preload_blob(&self, node: NodeId, url: &str) -> Option<(bytes::Bytes, String)> {
         self.preload_blobs.borrow_mut().remove(&(node, url.to_owned()))
+    }
+
+    /// Takes the CSP policy snapshot captured when `node`'s pending `<img>` load/update was
+    /// initiated (`None` if no snapshot was captured; `Some(None)` if no policy existed then).
+    pub fn take_image_csp(&self, node: NodeId) -> Option<Option<std::sync::Arc<pyro_net::csp::PolicyList>>> {
+        self.pending_image_csp.borrow_mut().remove(&node).map(|(_, p)| p)
     }
 
     /// `PageDom::id` of the document that created the live blob URL `url` of the context's store (a
@@ -3060,6 +3071,20 @@ impl PageDom {
                         }
                     }
                 }
+            }
+        }
+        if self.dom.try_borrow().is_ok_and(|d| d.has_pending_image_events()) {
+            let pending = self.dom.borrow().peek_image_events();
+            let mut cache = self.pending_image_csp.borrow_mut();
+            let mut snapshot: Option<Option<std::sync::Arc<pyro_net::csp::PolicyList>>> = None;
+            for (node, seq) in pending {
+                if cache.get(&node).is_some_and(|(s, _)| *s == seq) {
+                    continue;
+                }
+                let policy = snapshot.get_or_insert_with(|| {
+                    self.this.upgrade().and_then(|p| crate::csp::policy_list(&p))
+                });
+                cache.insert(node, (seq, policy.clone()));
             }
         }
         if self.dom.try_borrow().is_ok_and(|d| d.has_pending_resource_hook()) {
