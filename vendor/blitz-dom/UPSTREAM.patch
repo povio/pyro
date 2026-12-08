@@ -8634,6 +8634,23 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let node = &mut self.nodes[node_id];
  
          // Do not snapshot nodes that have never been styled. A snapshot records an element's
+@@ -1623,13 +3967,13 @@
+ 
+                         let value = if attr.name.local == local_name!("id") {
+                             AttrValue::Atom(Atom::from(&*attr.value))
+-                        } else if attr.name.local == local_name!("class") {
+-                            let classes = attr
++                        } else if matches!(attr.name.local, local_name!("class") | local_name!("part")) {
++                            let tokens = attr
+                                 .value
+                                 .split_ascii_whitespace()
+                                 .map(Atom::from)
+                                 .collect();
+-                            AttrValue::TokenList(OnceLock::from(attr.value.clone()), classes)
++                            AttrValue::TokenList(OnceLock::from(attr.value.clone()), tokens)
+                         } else {
+                             AttrValue::String(attr.value.clone())
+                         };
 @@ -1691,6 +4035,13 @@
          })
      }

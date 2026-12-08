@@ -94,9 +94,8 @@ impl<L, N, P, LP, C, Image, U, Integer, A, T, R, Transform>
 
 /// A generic enum used for both specified value components and computed value components.
 #[derive(
-    Animate, Clone, ToCss, ToComputedValue, ToResolvedValue, Debug, MallocSizeOf, PartialEq, ToShmem,
+    Clone, ToCss, ToComputedValue, ToResolvedValue, Debug, MallocSizeOf, PartialEq, ToShmem,
 )]
-#[animation(no_bound(Image, Url))]
 pub enum GenericValueComponent<
     Length,
     Number,
@@ -122,10 +121,8 @@ pub enum GenericValueComponent<
     /// A <color> value
     Color(Color),
     /// An <image> value
-    #[animation(error)]
     Image(Image),
     /// A <url> value
-    #[animation(error)]
     Url(Url),
     /// An <integer> value
     Integer(Integer),
@@ -139,14 +136,89 @@ pub enum GenericValueComponent<
     /// TODO(bug 1884606): <transform-function> `none` should not interpolate.
     TransformFunction(TransformFunction),
     /// A <custom-ident> value
-    #[animation(error)]
     CustomIdent(CustomIdent),
     /// A <transform-list> value, equivalent to <transform-function>+
     /// TODO(bug 1884606): <transform-list> `none` should not interpolate.
     TransformList(ComponentList<Self>),
     /// A <string> value
-    #[animation(error)]
     String(OwnedStr),
+}
+
+impl Animate for ComputedValueComponent {
+    fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+        match (self, other) {
+            (Self::Length(a), Self::Length(b)) => Ok(Self::Length(a.animate(b, procedure)?)),
+            (Self::Number(a), Self::Number(b)) => Ok(Self::Number(a.animate(b, procedure)?)),
+            (Self::Percentage(a), Self::Percentage(b)) => {
+                Ok(Self::Percentage(a.animate(b, procedure)?))
+            },
+            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
+                Ok(Self::LengthPercentage(a.animate(b, procedure)?))
+            },
+            (Self::Color(a), Self::Color(b)) => Ok(Self::Color(a.animate(b, procedure)?)),
+            (Self::Integer(a), Self::Integer(b)) => Ok(Self::Integer(a.animate(b, procedure)?)),
+            (Self::Angle(a), Self::Angle(b)) => Ok(Self::Angle(a.animate(b, procedure)?)),
+            (Self::Time(a), Self::Time(b)) => Ok(Self::Time(a.animate(b, procedure)?)),
+            (Self::Resolution(a), Self::Resolution(b)) => {
+                Ok(Self::Resolution(a.animate(b, procedure)?))
+            },
+            // pyro: `<transform-function>` represents a single transform function; addition
+            // accumulates compatible functions instead of concatenating a list, while `<transform-list>`
+            // uses normal transform-list addition (concatenation).
+            (Self::TransformFunction(a), Self::TransformFunction(b)) => {
+                let proc = if procedure == Procedure::Add {
+                    Procedure::Accumulate { count: 1 }
+                } else {
+                    procedure
+                };
+                Ok(Self::TransformFunction(a.animate(b, proc)?))
+            },
+            (Self::TransformList(a), Self::TransformList(b)) => {
+                if a.multiplier != b.multiplier || a.components.len() != b.components.len() {
+                    return Err(());
+                }
+                let mut components = Vec::with_capacity(a.components.len());
+                for (ca, cb) in a.components.iter().zip(b.components.iter()) {
+                    match (ca, cb) {
+                        (Self::TransformFunction(ta), Self::TransformFunction(tb)) => {
+                            components.push(Self::TransformFunction(ta.animate(tb, procedure)?));
+                        },
+                        _ => return Err(()),
+                    }
+                }
+                Ok(Self::TransformList(ComponentList {
+                    multiplier: a.multiplier,
+                    components: components.into(),
+                }))
+            },
+            _ => Err(()),
+        }
+    }
+}
+
+impl animated::ToAnimatedValue for ComputedValueComponent {
+    type AnimatedValue = Self;
+
+    fn to_animated_value(self, context: &animated::Context) -> Self::AnimatedValue {
+        match self {
+            Self::Length(v) => Self::Length(v.to_animated_value(context)),
+            Self::LengthPercentage(v) => Self::LengthPercentage(v.to_animated_value(context)),
+            Self::TransformFunction(v) => Self::TransformFunction(v.to_animated_value(context)),
+            Self::TransformList(list) => Self::TransformList(ComponentList {
+                multiplier: list.multiplier,
+                components: list
+                    .components
+                    .into_iter()
+                    .map(|c| c.to_animated_value(context))
+                    .collect(),
+            }),
+            other => other,
+        }
+    }
+
+    fn from_animated_value(animated: Self::AnimatedValue) -> Self {
+        animated
+    }
 }
 
 /// A list of component values, including the list's multiplier.
@@ -236,6 +308,35 @@ impl<Component: Animate> Animate for Value<Component> {
             attr_tainted: self.attr_tainted || other.attr_tainted,
             viewport_dependent: self.viewport_dependent || other.viewport_dependent,
         })
+    }
+}
+
+impl animated::ToAnimatedValue for ComputedValue {
+    type AnimatedValue = Self;
+
+    fn to_animated_value(self, context: &animated::Context) -> Self::AnimatedValue {
+        let v = match self.v {
+            ValueInner::Component(c) => ValueInner::Component(c.to_animated_value(context)),
+            ValueInner::List(list) => ValueInner::List(ComponentList {
+                multiplier: list.multiplier,
+                components: list
+                    .components
+                    .into_iter()
+                    .map(|c| c.to_animated_value(context))
+                    .collect(),
+            }),
+            other @ ValueInner::Universal(_) => other,
+        };
+        Value {
+            v,
+            url_data: self.url_data,
+            attr_tainted: self.attr_tainted,
+            viewport_dependent: self.viewport_dependent,
+        }
+    }
+
+    fn from_animated_value(animated: Self::AnimatedValue) -> Self {
+        animated
     }
 }
 
@@ -492,7 +593,7 @@ impl<'a> Parser<'a> {
         for component in self.syntax.components.iter() {
             let result = input.try_parse(|input| {
                 input.parse_entirely(|input| {
-                    Self::parse_value(context, input, &component.unpremultiplied())
+                    Self::parse_value(context, input, component)
                 })
             });
             let Ok(values) = result else { continue };
@@ -610,9 +711,11 @@ impl<'a> Parser<'a> {
                 };
                 debug_assert_eq!(multiplier, Multiplier::Space);
                 loop {
-                    values.push(SpecifiedValueComponent::TransformFunction(
-                        specified::Transform::parse(context, input)?,
-                    ));
+                    let transform = specified::Transform::parse(context, input)?;
+                    if transform.0.is_empty() {
+                        return Err(StyleParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                    }
+                    values.push(SpecifiedValueComponent::TransformFunction(transform));
                     let result = Self::expect_multiplier(input, &multiplier);
                     if Self::expect_multiplier_yielded_eof_error(&result) {
                         break;
@@ -708,10 +811,12 @@ impl CustomAnimatedValue {
     pub(crate) fn from_computed(
         name: &crate::custom_properties::Name,
         value: Option<&ComputedValue>,
+        context: &animated::Context,
     ) -> Self {
+        use animated::ToAnimatedValue;
         Self {
             name: name.clone(),
-            value: value.cloned(),
+            value: value.cloned().map(|v| v.to_animated_value(context)),
         }
     }
 

@@ -683,6 +683,8 @@ bitflags! {
         const VAR = 1 << 7;
         /// The value depends on `accent-color` (`AccentColor` / `AccentColorText`).
         const ACCENT_COLOR = 1 << 8;
+        /// The value depends on `zoom` (e.g. a registered `<length>`/`<transform-*>` property).
+        const ZOOM = 1 << 9;
         /// All dependencies not depending on the root element.
         const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
         /// All dependencies depending on the root element.

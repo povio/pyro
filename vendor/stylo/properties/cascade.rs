@@ -792,6 +792,9 @@ fn find_non_custom_references(
     if may_reference_length {
         result |= value.references.non_custom_references(is_root_element);
     }
+    if dependent_types.intersects(DependentDataTypes::LENGTH) {
+        result |= ReferenceFlags::ZOOM;
+    }
     if dependent_types.intersects(DependentDataTypes::COLOR) {
         // The value depends on the used color-scheme / accent-color (e.g. a registered `<color>`
         // property referencing `light-dark()` or a system color).
@@ -878,6 +881,8 @@ pub(crate) struct Cascade<'a> {
     /// Winning custom declarations with variable/function references so any dependent custom
     /// property can be re-evaluated if another custom property resolves to a revert keyword.
     custom_with_refs: PrecomputedHashMap<&'a Name, (&'a CustomDeclaration, CascadePriority)>,
+    /// Winning parsed custom declarations (from animations) whose computed value depends on `zoom`.
+    deferred_parsed_custom: Vec<(&'a Name, &'a crate::properties_and_values::value::SpecifiedValue)>,
 }
 
 impl<'a> Cascade<'a> {
@@ -900,6 +905,7 @@ impl<'a> Cascade<'a> {
             custom_winning_priority: Default::default(),
             deferred_custom_fallbacks: Default::default(),
             custom_with_refs: Default::default(),
+            deferred_parsed_custom: Vec::new(),
         }
     }
 
@@ -920,6 +926,7 @@ impl<'a> Cascade<'a> {
             custom_winning_priority: Default::default(),
             deferred_custom_fallbacks: Default::default(),
             custom_with_refs: Default::default(),
+            deferred_parsed_custom: Vec::new(),
         }
     }
 
@@ -1836,6 +1843,17 @@ impl<'a> Cascade<'a> {
     /// becomes resolvable, `substitute_all` applies the prioritary property it needs (via
     /// `ensure_prioritary_property`) so it computes against the right value. Any prioritary
     /// property not triggered that way is applied at the end.
+    fn apply_deferred_parsed_custom(&mut self, context: &mut computed::Context) {
+        for (name, parsed_value) in std::mem::take(&mut self.deferred_parsed_custom) {
+            let registration = self.stylist.get_custom_property_registration(name);
+            let value = parsed_value.to_computed_value(context);
+            context
+                .builder
+                .substitution_functions
+                .insert_var(registration, name, value);
+        }
+    }
+
     fn apply_custom_and_prioritary_properties(
         &mut self,
         context: &mut computed::Context,
@@ -1843,6 +1861,20 @@ impl<'a> Cascade<'a> {
         shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
         attribute_tracker: &mut AttributeTracker,
     ) {
+        if !self.deferred_parsed_custom.is_empty()
+            && self.references_from_non_custom_properties[SingleNonCustomReference::Zoom].is_none()
+        {
+            if decls.has_prioritary_properties {
+                self.ensure_prioritary_property(
+                    context,
+                    decls,
+                    shorthand_cache,
+                    attribute_tracker,
+                    PrioritaryPropertyId::Zoom,
+                );
+            }
+            self.apply_deferred_parsed_custom(context);
+        }
         let references = std::mem::take(&mut self.references_from_non_custom_properties);
         for _ in 0..16 {
             if !self.may_have_custom_property_cycles {
@@ -1891,6 +1923,9 @@ impl<'a> Cascade<'a> {
                     id,
                 );
             }
+        }
+        if !self.deferred_parsed_custom.is_empty() {
+            self.apply_deferred_parsed_custom(context);
         }
         self.finish_cascade_custom_properties(context);
     }
@@ -2017,6 +2052,14 @@ impl<'a> Cascade<'a> {
                     .insert_var(registration, name, value);
             },
             CustomDeclarationValue::Parsed(parsed_value) => {
+                let needs_zoom = registration.syntax.as_ref().is_some_and(|s| {
+                    use crate::properties_and_values::syntax::data_type::DependentDataTypes as D;
+                    s.dependent_types().intersects(D::LENGTH)
+                });
+                if needs_zoom {
+                    self.deferred_parsed_custom.push((name, parsed_value));
+                    return;
+                }
                 let value = parsed_value.to_computed_value(context);
                 context
                     .builder
@@ -2076,7 +2119,7 @@ impl<'a> Cascade<'a> {
         decl: &PropertyDeclaration,
     ) -> bool {
         if let PropertyDeclaration::WithVariables(v) = decl {
-            return matches!(id, LonghandId::LineHeight | LonghandId::FontSize)
+            return matches!(id, LonghandId::LineHeight | LonghandId::FontSize | LonghandId::Zoom)
                 || v.value
                     .variable_value
                     .references
@@ -2130,6 +2173,7 @@ impl<'a> Cascade<'a> {
             LonghandId::LineHeight => ReferenceFlags::LH_UNITS | ReferenceFlags::FONT_UNITS,
             LonghandId::ColorScheme => ReferenceFlags::COLOR_SCHEME,
             LonghandId::AccentColor => ReferenceFlags::ACCENT_COLOR,
+            LonghandId::Zoom => ReferenceFlags::ZOOM,
             _ => return,
         };
 
@@ -2933,6 +2977,15 @@ fn substitute_all(
             if non_custom == SingleNonCustomReference::LhUnits {
                 visit_link(
                     VarType::NonCustom(SingleNonCustomReference::FontUnits),
+                    index,
+                    references_from_non_custom_properties,
+                    context,
+                    &mut lowlink,
+                    &mut self_ref,
+                );
+            } else if non_custom == SingleNonCustomReference::FontUnits {
+                visit_link(
+                    VarType::NonCustom(SingleNonCustomReference::Zoom),
                     index,
                     references_from_non_custom_properties,
                     context,

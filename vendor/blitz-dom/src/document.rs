@@ -3967,13 +3967,13 @@ impl BaseDocument {
 
                         let value = if attr.name.local == local_name!("id") {
                             AttrValue::Atom(Atom::from(&*attr.value))
-                        } else if attr.name.local == local_name!("class") {
-                            let classes = attr
+                        } else if matches!(attr.name.local, local_name!("class") | local_name!("part")) {
+                            let tokens = attr
                                 .value
                                 .split_ascii_whitespace()
                                 .map(Atom::from)
                                 .collect();
-                            AttrValue::TokenList(OnceLock::from(attr.value.clone()), classes)
+                            AttrValue::TokenList(OnceLock::from(attr.value.clone()), tokens)
                         } else {
                             AttrValue::String(attr.value.clone())
                         };
