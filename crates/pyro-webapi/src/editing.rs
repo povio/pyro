@@ -2210,6 +2210,7 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                 let block = layout_block_of(page, &dom, caret.0, host);
                 let prev = editable_edge(&dom, caret, false);
                 if is_text(&dom, prev.0)
+                    && prev.1 == len(&dom, prev.0)
                     && layout_block_of(page, &dom, prev.0, host) == block
                     && dom.char_data(prev.0).is_ok_and(|s| s.ends_with([' ', '\u{a0}']))
                 {
@@ -2222,6 +2223,7 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                     next = (n, 0);
                 }
                 if is_text(&dom, next.0)
+                    && next.1 == 0
                     && layout_block_of(page, &dom, next.0, host) == block
                     && dom.char_data(next.0).is_ok_and(|s| s.starts_with([' ', '\u{a0}']))
                 {
