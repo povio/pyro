@@ -1647,6 +1647,7 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
     let mut moving = false;
     // The color each target's property has reached so far, for additive color animations to sum onto.
     let mut stacked: HashMap<(NodeId, String), [f64; 4]> = HashMap::new();
+    let mut active_animates: Vec<(f64, f64, f64, &Animate, &Css)> = Vec::new();
     for a in animations.animates.iter() {
         let Some(css) = a.css.as_ref() else { continue };
         let svg = outermost_svg(&dom, a.target);
@@ -1663,11 +1664,14 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
         let paused = seek_of(page, svg).paused_ms.is_some();
         let ivs = &intervals[a.timed];
         // The simple time's fraction.
-        let (progress, iteration) = match time {
+        let (progress, iteration, begin) = match time {
             None => match ivs.last() {
-                Some(last) if last.end.is_finite() && a.freeze => a.end_state(last.end - last.begin),
+                Some(last) if last.end.is_finite() && a.freeze => {
+                    let (p, it) = a.end_state(last.end - last.begin);
+                    (p, it, last.begin)
+                }
                 // (A `set` without `dur` holds its value.)
-                Some(_) if a.kind == Kind::Set && !a.dur_ms.is_finite() => (0.0, 0.0),
+                Some(last) if a.kind == Kind::Set && !a.dur_ms.is_finite() => (0.0, 0.0, last.begin),
                 _ => continue,
             },
             Some(time) => {
@@ -1680,11 +1684,16 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
                     moving |= !paused;
                 }
                 match a.simple_state(time, ivs) {
-                    Some((progress, iteration, _)) => (progress, iteration),
+                    Some((progress, iteration, begin)) => (progress, iteration, begin),
                     None => continue,
                 }
             }
         };
+        active_animates.push((begin, progress, iteration, a, css));
+    }
+    // SMIL sandwich order: sort by begin time, preserving document order for equal begin times.
+    active_animates.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_begin, progress, iteration, a, css) in active_animates {
         let to_only = a.values.is_none() && a.from.is_none() && a.by.is_none();
         if a.property == "d"
             && (css.additive || (a.additive_sum && a.kind != Kind::Set))

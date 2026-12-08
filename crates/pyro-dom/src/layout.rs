@@ -9356,7 +9356,11 @@ impl Layout {
     fn svg_transform_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {
         use style::values::computed::{CSSPixelLength, TransformBox};
         let svg_name = |id: NodeId| dom.element(id).ok().is_some_and(|e| e.name.ns == markup5ever::ns!(svg));
-        if !svg_name(el) || !dom.parent_element(el).ok().flatten().is_some_and(svg_name) || self.style.has_display_none(dom, el) {
+        let is_outer_svg = svg_name(el) && !dom.parent_element(el).ok().flatten().is_some_and(svg_name);
+        if !svg_name(el)
+            || (is_outer_svg && (name != "transform" || dom.get_attribute(el, "transform").ok().flatten().is_none()))
+            || self.style.has_display_none(dom, el)
+        {
             return None;
         }
         let style = self.style.stylo_style(dom, el)?;
@@ -9364,15 +9368,26 @@ impl Layout {
         if name == "transform" && box_style.transform.0.is_empty() {
             return None;
         }
-        let (width, height) = match box_style.transform_box {
-            TransformBox::ViewBox => crate::svg_geometry::user_viewport(dom, self, el)?,
-            TransformBox::FillBox | TransformBox::ContentBox => {
-                let b = crate::svg_geometry::bbox(dom, &self.style, el);
-                (b.width, b.height)
+        let (width, height) = if is_outer_svg {
+            (0.0, 0.0)
+        } else {
+            match box_style.transform_box {
+                TransformBox::ViewBox => crate::svg_geometry::user_viewport(dom, self, el)?,
+                TransformBox::FillBox | TransformBox::ContentBox => {
+                    let b = crate::svg_geometry::bbox(dom, &self.style, el);
+                    (b.width, b.height)
+                }
+                _ => return None,
             }
-            _ => return None,
         };
-        let num = crate::computed::fmt_num;
+        let num = |v: f64| -> String {
+            if is_outer_svg {
+                if v.abs() < 1e-12 { return "0".into(); }
+                if (v - v.round()).abs() < 1e-9 { return format!("{}", v.round() as i64); }
+                return (v as f32).to_string();
+            }
+            crate::computed::fmt_num(v)
+        };
         if name == "transform-origin" {
             let origin = &box_style.transform_origin;
             let x = origin.horizontal.resolve(CSSPixelLength::new(width as f32)).px();

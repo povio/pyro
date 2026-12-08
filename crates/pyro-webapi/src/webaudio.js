@@ -3018,7 +3018,7 @@
         const floorFrame = floor((target - bound) / quantum) * quantum;
         if (c.rendered < floorFrame) c.rendered = floorFrame;
         c.graphEpoch = (c.graphEpoch ?? 0) + 1;
-        for (let done = 0; c.rendered <= target && done < limit; done++) {
+        for (let done = 0; c.rendered < target && done < limit; done++) {
           renderBlock(c, c.rendered);
           c.rendered += quantum;
         }
