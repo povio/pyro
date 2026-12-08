@@ -129,29 +129,10 @@ fn image_cors(dom: &pyro_dom::Dom, node: NodeId) -> u8 {
 
 /// Concrete laid-out width of a rendered lazy `<img>` for `sizes="auto"`, accounting for
 /// `object-fit: cover` aspect ratios.
-fn lazy_auto_width(bindings: &PageDom, dom: &pyro_dom::Dom, node: NodeId) -> Option<f64> {
+fn lazy_auto_size(bindings: &PageDom, dom: &pyro_dom::Dom, node: NodeId) -> Option<(f64, Option<f64>)> {
     let (w, h) = bindings.layout().rendered_content_size(dom, node)?;
     let cover = bindings.layout().style().computed_value(dom, node, "object-fit").is_some_and(|v| v == "cover");
-    if !cover {
-        return Some(w);
-    }
-    let from_h = dom.get_attribute(node, "srcset").ok().flatten().and_then(|srcset| {
-        srcset.split(',').find_map(|c| {
-            let (mut cw, mut ch) = (None, None);
-            for d in c.split_ascii_whitespace().skip(1) {
-                if let Some(v) = d.strip_suffix('w') {
-                    cw = v.parse::<f64>().ok();
-                }
-                if let Some(v) = d.strip_suffix('h') {
-                    ch = v.parse::<f64>().ok();
-                }
-            }
-            cw.zip(ch).filter(|(_, ch)| *ch > 0.0).map(|(cw, ch)| cw / ch)
-        })
-    });
-    let attr = |n: &str| dom.get_attribute(node, n).ok().flatten().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v > 0.0);
-    let ratio = from_h.or_else(|| attr("width").zip(attr("height")).map(|(aw, ah)| aw / ah));
-    Some(ratio.map_or(w, |r| w.max(h * r)))
+    Some((w, cover.then_some(h)))
 }
 
 #[derive(Default)]
@@ -711,7 +692,7 @@ impl Browser {
             let laid_out = if connected && lazy { rendered_as_laid_out(&bindings.layout(), &dom, node) } else { None };
             let hidden = lazy && (!connected || laid_out == Some(false));
             let rendered = if laid_out == Some(true) && bindings.layout().style().engine_current(&dom) {
-                lazy_auto_width(&bindings, &dom, node)
+                lazy_auto_size(&bindings, &dom, node)
             } else {
                 None
             };
@@ -753,21 +734,22 @@ impl Browser {
         // 300 px while its width is `auto` and no image gave a natural width). Not rendered: its
         // last width while rendered when still connected, else none (the `auto` entry is skipped).
         let _ = attr_width;
-        let auto_width = if !lazy {
+        let auto_size = if !lazy {
             None
-        } else if let Some(w) = rendered_width {
+        } else if let Some((w, cover_h)) = rendered_width {
             let w = if auto_css_width { 300.0 } else { w };
             if let Some(mut p) = self.doc_mut(page) {
                 p.images.auto_widths.insert(node, w);
             }
-            Some(w)
+            Some((w, cover_h))
         } else if bindings.dom.borrow().is_connected(node).unwrap_or(false) {
             // Connected but not rendered (display: none): the last width; a disconnected image
             // has none.
-            self.doc(page).and_then(|p| p.images.auto_widths.get(&node).copied())
+            self.doc(page).and_then(|p| p.images.auto_widths.get(&node).copied()).map(|w| (w, None))
         } else {
             None
         };
+        let auto_width = auto_size.map(|(w, _)| w);
         // A lazy image waits for the lazy load check (`fetch_rendered_images`), which lets its
         // next steps fetch once it intersects.
         let approved = self.doc_mut(page).is_some_and(|mut p| p.images.approved.remove(&node));
@@ -782,7 +764,7 @@ impl Browser {
         let candidate = match stored_candidate {
             // `loading` stopped being lazy: the source selected while deferred is fetched.
             Some(selected) if !lazy && !restart => selected,
-            _ => bindings.dom.borrow().picture_candidate_auto(node, &bindings.viewport(), auto_width),
+            _ => bindings.dom.borrow().picture_candidate_auto_2d(node, &bindings.viewport(), auto_size),
         };
         // HTML "update the image data" step 6: an image in the list of available images is
         // taken at once, before any lazy loading (WPT
@@ -1539,9 +1521,19 @@ impl Browser {
                         if !is_auto || rendered_as_laid_out(&bindings.layout(), &dom, node) != Some(true) {
                             continue;
                         }
-                        if let Some(new_w) = lazy_auto_width(&bindings, &dom, node) {
+                        if let Some((new_w, new_cover_h)) = lazy_auto_size(&bindings, &dom, node) {
                             let old_w = state.images.auto_widths.get(&node).copied().unwrap_or(0.0);
-                            if (new_w - old_w).abs() > f64::EPSILON {
+                            let candidate_changed = (new_w - old_w).abs() <= f64::EPSILON
+                                && dom
+                                    .picture_candidate_auto_2d(node, &bindings.viewport(), Some((new_w, new_cover_h)))
+                                    .is_some_and(|c| {
+                                        let base = crate::loader::node_base_url(&dom, node).unwrap_or_default();
+                                        let resolved = resolve_image_url(&dom, node, &base, &c.url)
+                                            .map(|u| u.to_string())
+                                            .unwrap_or(c.url);
+                                        state.images.entries.get(&node).is_some_and(|e| e.url != resolved)
+                                    });
+                            if (new_w - old_w).abs() > f64::EPSILON || candidate_changed {
                                 if pyro_webapi::intersection_observer::lazy_load_intersects(&bindings, node) {
                                     state.images.approved.insert(node);
                                 }
