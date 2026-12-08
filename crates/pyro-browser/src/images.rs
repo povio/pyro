@@ -1513,40 +1513,42 @@ impl Browser {
                         bindings.layout().synced_geometry_source(&dom);
                     }
                 }
-                let stamp = bindings.layout().observation_stamp(&bindings.dom.borrow());
-                if let Some(mut state) = self.doc_mut(page) {
-                    state.images.auto_stamp = Some(stamp);
-                    let dom = bindings.dom.borrow();
-                    let auto_nodes: Vec<NodeId> = state.images.auto_widths.keys().copied().collect();
-                    for node in auto_nodes {
-                        if nodes.contains(&node) || !state.images.responsive.contains_key(&node) {
-                            continue;
-                        }
-                        let is_auto = dom.is_connected(node).unwrap_or(false)
-                            && dom.get_attribute(node, "loading").ok().flatten().is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
-                            && dom.get_attribute(node, "sizes").ok().flatten().is_some_and(|s| {
-                                s.split(',').next().is_some_and(|first| first.trim().eq_ignore_ascii_case("auto"))
-                            });
-                        if !is_auto || rendered_as_laid_out(&bindings.layout(), &dom, node) != Some(true) {
-                            continue;
-                        }
-                        if let Some((new_w, new_cover_h)) = lazy_auto_size(&bindings, &dom, node) {
-                            let old_w = state.images.auto_widths.get(&node).copied().unwrap_or(0.0);
-                            let candidate_changed = (new_w - old_w).abs() <= f64::EPSILON
-                                && dom
-                                    .picture_candidate_auto_2d(node, &bindings.viewport(), Some((new_w, new_cover_h)))
-                                    .is_some_and(|c| {
-                                        let base = crate::loader::node_base_url(&dom, node).unwrap_or_default();
-                                        let resolved = resolve_image_url(&dom, node, &base, &c.url)
-                                            .map(|u| u.to_string())
-                                            .unwrap_or(c.url);
-                                        state.images.entries.get(&node).is_some_and(|e| e.url != resolved)
-                                    });
-                            if (new_w - old_w).abs() > f64::EPSILON || candidate_changed {
-                                if pyro_webapi::intersection_observer::lazy_load_intersects(&bindings, node) {
-                                    state.images.approved.insert(node);
+                if !bindings.owed_resize_observer_work() {
+                    let stamp = bindings.layout().observation_stamp(&bindings.dom.borrow());
+                    if let Some(mut state) = self.doc_mut(page) {
+                        state.images.auto_stamp = Some(stamp);
+                        let dom = bindings.dom.borrow();
+                        let auto_nodes: Vec<NodeId> = state.images.auto_widths.keys().copied().collect();
+                        for node in auto_nodes {
+                            if nodes.contains(&node) || !state.images.responsive.contains_key(&node) {
+                                continue;
+                            }
+                            let is_auto = dom.is_connected(node).unwrap_or(false)
+                                && dom.get_attribute(node, "loading").ok().flatten().is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
+                                && dom.get_attribute(node, "sizes").ok().flatten().is_some_and(|s| {
+                                    s.split(',').next().is_some_and(|first| first.trim().eq_ignore_ascii_case("auto"))
+                                });
+                            if !is_auto || rendered_as_laid_out(&bindings.layout(), &dom, node) != Some(true) {
+                                continue;
+                            }
+                            if let Some((new_w, new_cover_h)) = lazy_auto_size(&bindings, &dom, node) {
+                                let old_w = state.images.auto_widths.get(&node).copied().unwrap_or(0.0);
+                                let candidate_changed = (new_w - old_w).abs() <= f64::EPSILON
+                                    && dom
+                                        .picture_candidate_auto_2d(node, &bindings.viewport(), Some((new_w, new_cover_h)))
+                                        .is_some_and(|c| {
+                                            let base = crate::loader::node_base_url(&dom, node).unwrap_or_default();
+                                            let resolved = resolve_image_url(&dom, node, &base, &c.url)
+                                                .map(|u| u.to_string())
+                                                .unwrap_or(c.url);
+                                            state.images.entries.get(&node).is_some_and(|e| e.url != resolved)
+                                        });
+                                if (new_w - old_w).abs() > f64::EPSILON || candidate_changed {
+                                    if pyro_webapi::intersection_observer::lazy_load_intersects(&bindings, node) {
+                                        state.images.approved.insert(node);
+                                    }
+                                    nodes.push(node);
                                 }
-                                nodes.push(node);
                             }
                         }
                     }

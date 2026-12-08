@@ -1957,7 +1957,7 @@ pub(crate) fn focus_menulist_edge_item(
                 }
                 continue;
             }
-            if is_html(&dom, n, "menulist") || is_html(&dom, n, "submenu") || is_html(&dom, n, "menubar") {
+            if is_html(&dom, n, "menulist") || is_html(&dom, n, "menubar") {
                 continue;
             }
             if let Ok(ch) = dom.children(n) {
