@@ -323,8 +323,9 @@ enum Step {
     /// Text standing for element `.0`'s children.
     Synthetic(u32, String, TextKind),
     /// pyro: a slot of a `<details>` element's user-agent shadow tree (render key, whether it is
-    /// the content slot, its assigned nodes and their scope).
-    DetailsSlot(u64, bool, Vec<u32>, Scope),
+    /// the content slot, its assigned nodes and their scope, and optional owner node for
+    /// fallback "Details" text when the summary slot is empty).
+    DetailsSlot(u64, bool, Vec<u32>, Scope, Option<u32>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -824,7 +825,7 @@ impl Dom {
                     sink.close("link");
                     continue;
                 }
-                Step::DetailsSlot(key, content, kids, kids_scope) => {
+                Step::DetailsSlot(key, content, kids, kids_scope, fallback_details) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("slot"));
                     let marker = |name: &str| RAttr {
                         name: Cow::Owned(QualName::new(None, state_ns(&walk_nonce).into(), name.into())),
@@ -838,7 +839,13 @@ impl Dom {
                     sink.open(key, "slot", &name, &attrs, false, false);
                     tags.push("slot".into());
                     stack.push(Step::Close);
-                    push_children(&mut stack, &kids, kids_scope);
+                    if kids.is_empty() {
+                        if let Some(details_n) = fallback_details {
+                            stack.push(Step::Synthetic(details_n, "Details".into(), TextKind::Node));
+                        }
+                    } else {
+                        push_children(&mut stack, &kids, kids_scope);
+                    }
                     continue;
                 }
                 Step::Enter(n, scope) => (n, scope),
@@ -1247,8 +1254,8 @@ impl Dom {
                         });
                         let rest: Vec<u32> = kids.iter().copied().filter(|&k| Some(k) != summary).collect();
                         let key = render_key(id);
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope));
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope));
+                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope, None));
+                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope, summary.is_none().then_some(n)));
                     } else if rendered_shadow {
                         hosts.push((n, scope));
                         // pyro: its light `<style>` children no slot takes still style its tree scope:
@@ -1261,7 +1268,7 @@ impl Dom {
                         // (the shadow tree's slots looked up once for all of them)
                         let unassigned = if styles.is_empty() { styles } else { self.unassigned_children(n, styles) };
                         if !unassigned.is_empty() {
-                            stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope));
+                            stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope, None));
                         }
                         self.push_adopted(&mut stack, opts, e.shadow_root, &mut emitted);
                         self.push_dom_children(&mut stack, e.shadow_root, hosts.len() - 1);
