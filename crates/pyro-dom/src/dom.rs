@@ -1880,6 +1880,52 @@ impl Dom {
         self.document_data(doc).ok()?.meta_referrer_policy
     }
 
+    /// HTML's `<meta name=color-scheme>` (CSS Color Adjust 1 § 2.2): the first document-tree
+    /// `<meta name="color-scheme">` whose `content` parses as valid gives the page's supported
+    /// color schemes.
+    pub fn page_color_scheme(&self, doc: NodeId) -> style::values::specified::color::ColorSchemeFlags {
+        use style::values::specified::color::ColorSchemeFlags;
+        let Ok(doc_idx) = self.check(doc) else { return ColorSchemeFlags::empty() };
+        let mut i = doc_idx;
+        while i != NIL {
+            let n = self.n(i);
+            if n.in_document_tree() {
+                if let Some(e) = n.element() {
+                    if e.is_html()
+                        && e.name.local == local_name!("meta")
+                        && e.attr_local(&local_name!("name")).is_some_and(|name| name.trim().eq_ignore_ascii_case("color-scheme"))
+                    {
+                        if let Some(content) = e.attr_local(&local_name!("content")) {
+                            let mut has_normal = false;
+                            let mut count = 0usize;
+                            let mut flags = ColorSchemeFlags::empty();
+                            for token in content.split_ascii_whitespace() {
+                                count += 1;
+                                if token.eq_ignore_ascii_case("normal") {
+                                    has_normal = true;
+                                } else if token.eq_ignore_ascii_case("light") {
+                                    flags |= ColorSchemeFlags::LIGHT;
+                                } else if token.eq_ignore_ascii_case("dark") {
+                                    flags |= ColorSchemeFlags::DARK;
+                                } else if token.eq_ignore_ascii_case("only") {
+                                    flags |= ColorSchemeFlags::ONLY;
+                                }
+                            }
+                            if count == 1 && has_normal {
+                                return ColorSchemeFlags::empty();
+                            }
+                            if count > 0 && !has_normal && flags.intersects(ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK) {
+                                return flags;
+                            }
+                        }
+                    }
+                }
+            }
+            i = self.following_in(i, doc_idx);
+        }
+        ColorSchemeFlags::empty()
+    }
+
     /// [`Dom::process_viewport_meta`] for the `<meta>` elements of an
     /// inserted subtree, in tree order.
     pub(crate) fn process_viewport_metas(&mut self, root: u32) {

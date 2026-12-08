@@ -489,13 +489,17 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
     if live_document(page, doc, token) {
         // Interest invokers: focus moved into (or out of) an invoker or its target.
         crate::interest::focus_changed(page, prev, Some(el));
-        for target in scrolled {
-            let node = match target {
-                pyro_dom::layout::ScrollTarget::Viewport => None,
-                pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
-            };
-            crate::layout_api::fire_scroll(page, node);
-        }
+        queue_scroll_targets(page, scrolled);
+    }
+}
+
+fn queue_scroll_targets(page: &Rc<PageDom>, scrolled: Vec<pyro_dom::layout::ScrollTarget>) {
+    for target in scrolled {
+        let node = match target {
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
+        };
+        crate::layout_api::fire_scroll(page, node);
     }
 }
 
@@ -3932,6 +3936,8 @@ fn insert_text_at(page: &Rc<PageDom>, el: NodeId, text: &str) {
     let changed = page.dom.borrow_mut().insert_text(el, text).unwrap_or(false);
     crate::edit_commands::note_control_edited(page, el);
     if changed {
+        let scrolled = page.layout.borrow_mut().reveal_for_focus(&page.dom.borrow(), el);
+        queue_scroll_targets(page, scrolled);
         crate::editing::queue_control_selectionchange(page, el);
         fire_input_event(page, el, "input", input_type, data, false);
     }

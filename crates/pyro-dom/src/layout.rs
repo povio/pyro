@@ -1401,8 +1401,9 @@ impl Layout {
     }
 
     /// The used color scheme of an embedding `<iframe>` element (`color-scheme`), if explicit
-    /// (`light` or `dark` alone; `normal` or `light dark` returns `None` so the child keeps its
-    /// inherited preferred scheme).
+    /// (`light` or `dark` alone; `normal` falls back to `<meta name=color-scheme>` if one
+    /// specifies a single scheme, else returns `None` so the child keeps its inherited preferred
+    /// scheme).
     pub fn frame_color_scheme(&self, dom: &Dom, el: NodeId) -> Option<crate::media::ColorScheme> {
         use style::values::specified::color::ColorSchemeFlags;
         let s = self.style.stylo_style(dom, el)?;
@@ -1410,6 +1411,14 @@ impl Layout {
         let (dark, light) = (bits.contains(ColorSchemeFlags::DARK), bits.contains(ColorSchemeFlags::LIGHT));
         if dark != light {
             Some(if dark { crate::media::ColorScheme::Dark } else { crate::media::ColorScheme::Light })
+        } else if !dark && !light {
+            let meta = dom.page_color_scheme(self.document());
+            let (mdark, mlight) = (meta.contains(ColorSchemeFlags::DARK), meta.contains(ColorSchemeFlags::LIGHT));
+            (mdark != mlight).then_some(if mdark {
+                crate::media::ColorScheme::Dark
+            } else {
+                crate::media::ColorScheme::Light
+            })
         } else {
             None
         }
@@ -8295,7 +8304,7 @@ impl Layout {
             let any = self.is_scroll_container(dom, node);
             let mut axes = ScrollAxes { x: any, y: any };
             let explicit = !script && self.element_scroll.contains_key(&node);
-            let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect(dom, el));
+            let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect_clipped(dom, el, clip_box));
             // From the scrollport (the padding box) in the container's own px, as
             // Blink's scroll into view measures for script and for an action's reveal alike.
             let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
@@ -8363,7 +8372,7 @@ impl Layout {
         if self.layout_box(dom, el).is_some_and(|b| b.fixed) {
             return moved;
         }
-        let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect(dom, el));
+        let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect_clipped(dom, el, clip_box));
         // pyro: into the viewport's scrollport: less its classic scrollbar gutters (Chrome: WPT
         // css-overflow `scrollbar-gutter-scroll-into-view`).
         let [gl, gt, gr, gb] =

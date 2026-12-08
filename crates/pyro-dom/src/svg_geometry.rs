@@ -96,12 +96,135 @@ fn transform_of(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<[f64; 6]> 
 /// `el`'s `transform` (animated: `animVal`) as a matrix with its supplemental motion transform applied after it
 /// (`transform` then motion: a point goes through the motion first, then through the attribute).
 fn placement(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId) -> Option<[f64; 6]> {
+    placement_with_bounds(dom, style, animated, el, None)
+}
+
+/// [`placement`] with `el`'s already-computed user-space `bounds` (used to resolve percentages in
+/// CSS `offset-anchor` / `transform-origin` when `offset-path` applies).
+fn placement_with_bounds(
+    dom: &Dom,
+    style: &StyleEngine,
+    animated: &dyn Animated,
+    el: NodeId,
+    el_bounds: Option<Bounds>,
+) -> Option<[f64; 6]> {
     let own = animated.transform(el).or_else(|| transform_of(dom, style, el));
-    match (own, animated.motion(el)) {
+    let motion = animated.motion(el).or_else(|| css_motion_transform(dom, style, el, el_bounds));
+    match (own, motion) {
         (Some(own), Some(motion)) => Some(multiply(own, motion)),
         (own, None) => own,
         (None, motion) => motion,
     }
+}
+
+/// CSS Motion Path (`offset-path`, `offset-distance`, `offset-anchor`, `offset-rotate`) for SVG
+/// elements in user space (`getBBox()` / hit testing). Currently handles `url(#id)` and `path(...)`.
+fn css_motion_transform(
+    dom: &Dom,
+    style: &StyleEngine,
+    el: NodeId,
+    el_bounds: Option<Bounds>,
+) -> Option<[f64; 6]> {
+    use style::values::computed::CSSPixelLength;
+    use style::values::generics::motion::{GenericOffsetPath, GenericOffsetPathFunction};
+    use style::values::generics::position::GenericPositionOrAuto;
+
+    let computed = style.stylo_style(dom, el)?;
+    let box_styles = computed.get_box();
+    let path_fn = match &box_styles.offset_path {
+        GenericOffsetPath::OffsetPath { path, .. } => &**path,
+        _ => return None,
+    };
+    let motion_path = match path_fn {
+        GenericOffsetPathFunction::Url(url) => {
+            let frag = url.url().and_then(|u| u.fragment())?;
+            let doc = dom.node_document(el).ok()?;
+            let target = dom.get_element_by_id(doc, frag).ok().flatten()?;
+            MotionPath::of_element(dom, target)?
+        }
+        GenericOffsetPathFunction::Shape(shape) => {
+            use style::values::generics::basic_shape::{
+                CommandEndPoint, GenericBasicShape, GenericPathOrShapeFunction, GenericShapeCommand,
+            };
+            let GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Path(p)) = &*shape else {
+                return None;
+            };
+            let mut bez = kurbo::BezPath::new();
+            let mut cur = kurbo::Point::ZERO;
+            let mut sub_start = kurbo::Point::ZERO;
+            let endpoint = |point: &CommandEndPoint<style::values::generics::position::GenericPosition<f32, f32>, f32>,
+                            cur: kurbo::Point| match point {
+                CommandEndPoint::ToPosition(pos) => {
+                    kurbo::Point::new(f64::from(pos.horizontal), f64::from(pos.vertical))
+                }
+                CommandEndPoint::ByCoordinate(coord) => {
+                    kurbo::Point::new(cur.x + f64::from(coord.x), cur.y + f64::from(coord.y))
+                }
+            };
+            for cmd in p.commands() {
+                match cmd {
+                    GenericShapeCommand::Move { point } => {
+                        let pt = endpoint(point, cur);
+                        bez.move_to(pt);
+                        cur = pt;
+                        sub_start = pt;
+                    }
+                    GenericShapeCommand::Line { point } => {
+                        let pt = endpoint(point, cur);
+                        bez.line_to(pt);
+                        cur = pt;
+                    }
+                    GenericShapeCommand::Close => {
+                        bez.close_path();
+                        cur = sub_start;
+                    }
+                    _ => return None,
+                }
+            }
+            MotionPath::from_path(bez)?
+        }
+        _ => return None,
+    };
+
+    let total = motion_path.length();
+    let (px, py, dir_deg) = if total > 0.0 {
+        let dist = f64::from(box_styles.offset_distance.resolve(CSSPixelLength::new(total as f32)).px());
+        let closed = motion_path.path.elements().iter().any(|e| matches!(e, kurbo::PathEl::ClosePath));
+        let fraction = if closed {
+            (dist / total).rem_euclid(1.0)
+        } else {
+            (dist / total).clamp(0.0, 1.0)
+        };
+        motion_path.at(fraction)
+    } else {
+        let (x, y) = motion_path.points().first().copied().unwrap_or((0.0, 0.0));
+        (x, y, 0.0)
+    };
+
+    let rotate = &box_styles.offset_rotate;
+    let angle_rad = (f64::from(rotate.angle.degrees()) + if rotate.auto { dir_deg } else { 0.0 }).to_radians();
+
+    let b = el_bounds.or_else(|| bounds(dom, style, &Still, el, 0)).unwrap_or(Bounds::point(0.0, 0.0));
+    let (w, h) = ((b.max_x - b.min_x) as f32, (b.max_y - b.min_y) as f32);
+    let resolve_anchor = |pos: &style::values::computed::Position| {
+        let ax = b.min_x + f64::from(pos.horizontal.resolve(CSSPixelLength::new(w)).px());
+        let ay = b.min_y + f64::from(pos.vertical.resolve(CSSPixelLength::new(h)).px());
+        (ax, ay)
+    };
+    let (ax, ay) = match &box_styles.offset_anchor {
+        GenericPositionOrAuto::Position(pos) => resolve_anchor(pos),
+        GenericPositionOrAuto::Auto => {
+            let to = &box_styles.transform_origin;
+            let ax = b.min_x + f64::from(to.horizontal.resolve(CSSPixelLength::new(w)).px());
+            let ay = b.min_y + f64::from(to.vertical.resolve(CSSPixelLength::new(h)).px());
+            (ax, ay)
+        }
+    };
+
+    let m = kurbo::Affine::translate((px, py))
+        * kurbo::Affine::rotate(angle_rad)
+        * kurbo::Affine::translate((-ax, -ay));
+    Some(m.as_coeffs())
 }
 
 /// `getBBox()` of `el`; an empty rect when it has no supported geometry.
@@ -565,7 +688,7 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
                     continue;
                 }
                 let Some(cb) = bounds(dom, style, animated, c, depth + 1) else { continue };
-                let cb = match placement(dom, style, animated, c) {
+                let cb = match placement_with_bounds(dom, style, animated, c, Some(cb)) {
                     Some(m) => transform_bounds(m, cb),
                     None => cb,
                 };
