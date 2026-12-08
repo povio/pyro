@@ -546,17 +546,7 @@ pub(crate) fn construct<'s>(
                 }
                 // A Document-Isolation-Policy does not apply to a shared worker: it does not start with
                 // its creator's (a `blob:` one inherits the creator's COEP, which a DIP is not).
-                let reporting = &mut start.embedder_reporting;
-                if reporting.dip {
-                    start.embedder_policy = pyro_net::EmbedderPolicy::UnsafeNone;
-                    reporting.report_to = None;
-                    reporting.dip = false;
-                }
-                if reporting.report_only_dip {
-                    reporting.report_only = pyro_net::EmbedderPolicy::UnsafeNone;
-                    reporting.report_only_report_to = None;
-                    reporting.report_only_dip = false;
-                }
+                strip_dip(&mut start.embedder_policy, &mut start.embedder_reporting);
                 start.owner_embedder = worker_scope::OwnerEmbedder::of(&page, true);
                 start.module = module;
                 start.credentials = credentials;
@@ -634,8 +624,15 @@ pub(crate) fn construct<'s>(
         worker.fail_later();
         return Ok(object);
     }
+    let owner_coep_for_local = (resolved_url.starts_with("blob:") || resolved_url.starts_with("data:")).then(|| {
+        let mut policy = page.embedder_policy();
+        let mut reporting = page.embedder_reporting();
+        strip_dip(&mut policy, &mut reporting);
+        (policy, reporting)
+    });
     let check = worker_scope::ConnectCheck {
         owner: worker_scope::OwnerEmbedder::of(&page, true),
+        owner_coep_for_local,
         client: match client_key {
             TargetKey::Other(k) => k,
             _ => unreachable!(),
@@ -648,6 +645,23 @@ pub(crate) fn construct<'s>(
         worker.try_start();
     }
     Ok(object)
+}
+
+fn strip_dip(policy: &mut pyro_net::EmbedderPolicy, reporting: &mut pyro_net::EmbedderReporting) {
+    if reporting.dip {
+        *policy = pyro_net::EmbedderPolicy::UnsafeNone;
+        reporting.report_to = None;
+        reporting.dip = false;
+    }
+    if reporting.report_only_dip {
+        reporting.report_only = pyro_net::EmbedderPolicy::UnsafeNone;
+        reporting.report_only_report_to = None;
+        reporting.report_only_dip = false;
+    }
+    reporting.extra_dip = pyro_net::EmbedderPolicy::UnsafeNone;
+    reporting.extra_dip_report_to = None;
+    reporting.extra_dip_report_only = pyro_net::EmbedderPolicy::UnsafeNone;
+    reporting.extra_dip_report_only_report_to = None;
 }
 
 /// This module's part of [`crate::thread_state::reset_thread`]: every page

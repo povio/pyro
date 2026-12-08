@@ -523,8 +523,10 @@ fn embedder_policy_check(s: &Scope<'_>, page: &Rc<PageDom>, request_url: &str, s
     if stored.kind != "opaque" {
         return Ok(());
     }
-    let (enforced, report_only) = (page.embedder_policy(), page.embedder_reporting().report_only);
-    if enforced == UnsafeNone && report_only == UnsafeNone {
+    let reporting = page.embedder_reporting();
+    let (enforced, report_only) = (page.embedder_policy(), reporting.report_only);
+    let has_secondary = reporting.extra_dip != UnsafeNone || reporting.extra_dip_report_only != UnsafeNone;
+    if enforced == UnsafeNone && report_only == UnsafeNone && !has_secondary {
         return Ok(());
     }
     let check_url = stored.source_url.as_deref().unwrap_or(request_url);
@@ -545,12 +547,25 @@ fn embedder_policy_check(s: &Scope<'_>, page: &Rc<PageDom>, request_url: &str, s
     };
     let blocked_without_coep = pyro_net::cors::corp_blocks_under(&request, &url, &headers, UnsafeNone);
     let (eff_ro, eff_enforced) = (effective(report_only), effective(enforced));
-    if !blocked_without_coep && eff_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_ro) {
-        crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), true);
+    let (eff_dip_ro, eff_dip_enforced) = (effective(reporting.extra_dip_report_only), effective(reporting.extra_dip));
+    if !blocked_without_coep {
+        if eff_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_ro) {
+            crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), true, reporting.report_only_dip);
+        }
+        if eff_dip_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_dip_ro) {
+            crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), true, true);
+        }
     }
-    if eff_enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_enforced) {
+    let primary_blocked = eff_enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_enforced);
+    let secondary_blocked = eff_dip_enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_dip_enforced);
+    if primary_blocked || secondary_blocked {
         if !blocked_without_coep {
-            crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), false);
+            if primary_blocked {
+                crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), false, reporting.dip);
+            }
+            if secondary_blocked {
+                crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), false, true);
+            }
         }
         return Err(JsError::Type("Failed to execute 'match' on 'Cache': the cached response is blocked by the Cross-Origin-Embedder-Policy".into()));
     }

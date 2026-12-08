@@ -1723,14 +1723,20 @@ impl FrameHost {
                 .filter(|u| !pyro_net::is_potentially_dangling_markup(raw, u))
         }).unwrap_or_else(|| url::Url::parse("about:blank").expect("static URL"));
         let blank = url.scheme() == "about" && url.cannot_be_a_base() && url.path() == "blank";
-        // The ancestor check (an iframe showing an ancestor's URL loads nothing) leaves about:blank
-        // alone, as Chrome does (`FrameLoader::IsURLAllowed`): an about:blank iframe in an
-        // about:blank document fires its `load` (WPT dom/nodes/Document-base-url-not-live.window.html).
+        // The ancestor check leaves about:blank alone, as Chrome does (`FrameLoader::IsURLAllowed`):
+        // an about:blank iframe in an about:blank document fires its `load` (WPT
+        // dom/nodes/Document-base-url-not-live.window.html). Allow one matching ancestor on initial
+        // insertion (`A -> B -> B` in WPT) while cutting off deeper self-embedding recursion;
+        // re-navigations matching any ancestor stay blocked in `process_iframe_attributes`.
         let mut ancestor = parent;
+        let mut matches = 0usize;
         while !blank {
             let address = self.nav(ancestor).map(|nav| nav.url());
             if address.as_ref().is_some_and(|a| a.split('#').next() == url.as_str().split('#').next()) {
-                return InitialIframeLoad::Suppressed;
+                matches += 1;
+                if matches >= 2 {
+                    return InitialIframeLoad::Suppressed;
+                }
             }
             let next = self.parent_key(ancestor);
             if next == ancestor { break; }

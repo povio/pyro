@@ -193,6 +193,12 @@ pub struct EmbedderReporting {
     pub report_only_report_to: Option<String>,
     /// The report-only policy is a `Document-Isolation-Policy-Report-Only`'s.
     pub report_only_dip: bool,
+    /// Document-Isolation-Policy headers retained alongside a primary COEP policy so CORP checks
+    /// report both `"coep"` and `"dip"` violations independently.
+    pub extra_dip: EmbedderPolicy,
+    pub extra_dip_report_to: Option<String>,
+    pub extra_dip_report_only: EmbedderPolicy,
+    pub extra_dip_report_only_report_to: Option<String>,
 }
 
 /// What a context's Cross-Origin Resource Policy check reports (HTML § 7.1.4 "queue a cross-origin
@@ -210,6 +216,8 @@ pub struct CorpViolation {
     /// `true`: the report-only policy would have blocked the response (`disposition: "reporting"`);
     /// `false`: the enforced policy blocked it.
     pub report_only: bool,
+    /// `true`: emitted for Document-Isolation-Policy (`report.type == "dip"`), else `"coep"`.
+    pub dip: bool,
 }
 
 /// The reporting half of a context's embedder policy, for the network thread: the
@@ -218,6 +226,10 @@ pub struct CorpViolation {
 #[derive(Clone)]
 pub struct CorpReport {
     pub report_only: EmbedderPolicy,
+    pub dip: bool,
+    pub report_only_dip: bool,
+    /// Secondary DIP `(enforced, report_only)` checked independently when COEP is primary.
+    pub secondary_dip: Option<(EmbedderPolicy, EmbedderPolicy)>,
     pub sink: std::sync::Arc<dyn Fn(CorpViolation) + Send + Sync>,
     /// The URL the request was made for, set by the client when it starts the request: a blocked
     /// redirect target is reported under it.

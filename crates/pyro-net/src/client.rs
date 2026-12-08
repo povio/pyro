@@ -5250,7 +5250,7 @@ struct Hop {
 /// blocks is reported and fails the request.
 pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), NetError> {
     let report = req.defaults.corp_report.as_ref();
-    let violation = |report: &CorpReport, report_only| CorpViolation {
+    let violation = |report: &CorpReport, report_only, dip| CorpViolation {
         kind: "corp",
         blocked_url: report.first_url.as_ref().unwrap_or(&req.url).as_str().to_owned(),
         // The report body carries the Fetch request destination (HTML § 7.1.4), where a fetch(),
@@ -5260,19 +5260,36 @@ pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), N
             destination => destination,
         }),
         report_only,
+        dip,
     };
     let blocked_without_coep = cors::corp_blocks_under(req, url, headers, EmbedderPolicy::UnsafeNone);
     if !blocked_without_coep {
-        if let Some(report) = report.filter(|r| r.report_only != EmbedderPolicy::UnsafeNone) {
-            if cors::corp_blocks_under(req, url, headers, report.report_only) {
-                (report.sink)(violation(report, true));
+        if let Some(report) = report {
+            if report.report_only != EmbedderPolicy::UnsafeNone
+                && cors::corp_blocks_under(req, url, headers, report.report_only)
+            {
+                (report.sink)(violation(report, true, report.report_only_dip));
+            }
+            if let Some((_, dip_ro)) = report.secondary_dip {
+                if dip_ro != EmbedderPolicy::UnsafeNone && cors::corp_blocks_under(req, url, headers, dip_ro) {
+                    (report.sink)(violation(report, true, true));
+                }
             }
         }
     }
-    if cors::corp_blocks(req, url, headers) {
+    let primary_blocked = cors::corp_blocks(req, url, headers);
+    let secondary_blocked = report.and_then(|r| r.secondary_dip).is_some_and(|(dip_enforced, _)| {
+        dip_enforced != EmbedderPolicy::UnsafeNone && cors::corp_blocks_under(req, url, headers, dip_enforced)
+    });
+    if primary_blocked || secondary_blocked {
         if !blocked_without_coep {
             if let Some(report) = report {
-                (report.sink)(violation(report, false));
+                if primary_blocked {
+                    (report.sink)(violation(report, false, report.dip));
+                }
+                if secondary_blocked {
+                    (report.sink)(violation(report, false, true));
+                }
             }
         }
         return Err(corp_blocked());

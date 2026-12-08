@@ -2250,6 +2250,13 @@ impl PageDom {
         self.context_services().blob_urls.get(url).map(|entry| entry.owner)
     }
 
+    /// Embedder policy and reporting configuration of the environment that created the live blob URL
+    /// `url` (HTML / COEP: a worker created from a blob URL inherits its creator's COEP, not the
+    /// worker owner's).
+    pub fn blob_url_embedder(&self, url: &str) -> Option<(pyro_net::EmbedderPolicy, pyro_net::EmbedderReporting)> {
+        self.context_services().blob_urls.get(url).map(|entry| (entry.embedder_policy, entry.embedder_reporting))
+    }
+
     /// File API "obtain a blob object" for a navigation to a blob URL, asked through this document
     /// (the navigating frame's, or for a frame navigation its embedding document): the entry must be
     /// of the URL's origin (`url_origin`: `"null"` for an opaque creator, whose entries only name it

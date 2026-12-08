@@ -108,6 +108,9 @@ impl OwnerEmbedder {
 pub(crate) struct ConnectCheck {
     /// The connecting document's policies (`None`: nothing to check).
     pub(crate) owner: Option<OwnerEmbedder>,
+    /// Connecting document's COEP for local-scheme (`blob:` / `data:`) shared workers, whose
+    /// effective COEP is derived from the owner set when any owner enforces a stricter policy.
+    pub(crate) owner_coep_for_local: Option<(pyro_net::EmbedderPolicy, pyro_net::EmbedderReporting)>,
     /// Identifies the connecting `SharedWorker` object to the document side if it is refused.
     pub(crate) client: u64,
     /// The worker's script URL, the blocked URL of a report.
@@ -239,6 +242,11 @@ impl WorkerStart {
             None => (None, None),
         };
         let blob_script = url.scheme() == "blob";
+        let (embedder_policy, embedder_reporting) = if blob_script {
+            page.blob_url_embedder(url.as_str()).unwrap_or_else(|| (page.embedder_policy(), page.embedder_reporting()))
+        } else {
+            (page.embedder_policy(), page.embedder_reporting())
+        };
         // (A Document-Isolation-Policy's workers inherit it: nothing to check.)
         let owner_embedder = OwnerEmbedder::of(page, false);
         Some(WorkerStart {
@@ -258,9 +266,9 @@ impl WorkerStart {
             cookie_site_context: page.cookie_site_context(),
             anonymous: page.anonymous(),
             insecure: page.insecure_policy(),
-            embedder_policy: page.embedder_policy(),
+            embedder_policy,
             owner_embedder,
-            embedder_reporting: page.embedder_reporting(),
+            embedder_reporting,
             creator_secure: s.global_data::<WorkerGlobalScope>()
                 .map_or_else(|| crate::secure_context::secure(s, page), |parent| parent.secure),
             creator_cross_origin_isolated: page.is_cross_origin_isolated(),
@@ -619,6 +627,17 @@ impl WorkerLoop {
         // HTML "check a global object's embedder policy": a connecting document whose policy is not
         // `unsafe-none` needs the worker's to be one too (the worker's is its script's, whichever document
         // started it). A refused connection gets no `connect`, and its SharedWorker object an `error`.
+        if let Some((owner_policy, owner_reporting)) = check.owner_coep_for_local {
+            // HTML "shared worker" for local-scheme (`blob:` / `data:`) scripts: upgrade the worker's
+            // embedder policy when any owner in the owner set enforces a stricter COEP.
+            let current = self.page.embedder_policy();
+            let upgrade = (current == pyro_net::EmbedderPolicy::UnsafeNone && owner_policy != pyro_net::EmbedderPolicy::UnsafeNone)
+                || (current == pyro_net::EmbedderPolicy::Credentialless && owner_policy == pyro_net::EmbedderPolicy::RequireCorp);
+            if upgrade {
+                self.page.set_embedder_policy(owner_policy);
+                self.page.set_embedder_reporting(owner_reporting);
+            }
+        }
         if let Some(owner) = &check.owner {
             let url = pyro_net::Url::parse(&check.url).ok();
             if url.is_some_and(|url| !owner_accepts_worker(owner, &url, self.page.embedder_policy())) {
@@ -1198,7 +1217,12 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
             }
             Some((prefetched.body.clone(), Some(prefetched.mime.clone())))
         }
-        (None, Some(bytes), _) => Some((bytes.clone(), start.script_mime.clone())),
+        (None, Some(bytes), _) => {
+            if !validate_fetched_main_script(page, start, start.script_mime.as_deref().unwrap_or(""), &start.url) {
+                return None;
+            }
+            Some((bytes.clone(), start.script_mime.clone()))
+        }
         // A revoked or unknown object URL.
         (None, None, "blob") => None,
         (None, _, _) => {
@@ -1258,7 +1282,9 @@ fn validate_fetched_main_script(
     // compatible with its owner's is a failure to load (the owner's `require-corp` or
     // `credentialless` needs the worker's own), and the owner reports it.
     if let Some(owner) = start.owner_embedder.as_ref().filter(|_| start.service.is_none()) {
-        if matches!(response_url.scheme(), "http" | "https") && !owner_accepts_worker(owner, &start.url, page.embedder_policy()) {
+        if matches!(response_url.scheme(), "http" | "https" | "blob" | "data")
+            && !owner_accepts_worker(owner, &start.url, page.embedder_policy())
+        {
             return false;
         }
     }
@@ -1284,6 +1310,7 @@ fn owner_accepts_worker(owner: &OwnerEmbedder, url: &pyro_net::Url, worker: pyro
                 blocked_url: url.as_str().to_owned(),
                 destination: None,
                 report_only,
+                dip: false,
             });
         }
     };
