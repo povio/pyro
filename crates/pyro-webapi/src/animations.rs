@@ -774,6 +774,17 @@ pub(crate) fn run_object<'s>(s: &Scope<'s>, id: u64) -> JsResult<Value<'s>> {
     }
 }
 
+/// Settles pending JS animation promises (`ready`/`finished`) before firing a CSS event.
+pub(crate) fn before_css_event(page: &Rc<PageDom>, id: u64, ty: &str) {
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(s) = realm.scope() else { return };
+    if let Ok(Some(module)) = existing(&s, page) {
+        if let Err(error) = call(module, "beforeCssEvent", &[s.number(id as f64), s.string(ty)]) {
+            s.report_exception(&error);
+        }
+    }
+}
+
 /// `document.timeline`: the realm's default document timeline.
 pub(crate) fn timeline<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
     call(module(s, page)?, "timeline", &[])

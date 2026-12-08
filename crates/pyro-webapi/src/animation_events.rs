@@ -2664,9 +2664,10 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
         Ok(dom) => (dom.has_animation_listeners(), dom.has_transition_listeners()),
         Err(_) => (true, true),
     };
+    let listed = page.animation_events.listed.get();
     for event in planned {
         let heard = if event.transition { transition_heard } else { animation_heard };
-        if !heard && !(event.transition && !event.after.is_zero()) {
+        if !heard && !listed && !(event.transition && !event.after.is_zero()) {
             continue;
         }
         let delay = event.after;
@@ -2748,6 +2749,9 @@ fn fire(page: &Rc<PageDom>, event: &Planned) {
         fields.elapsed_time = event.elapsed_s;
         fields.pseudo_element = event.pseudo.to_owned();
         fields.css_run = event.run;
+    }
+    if let Some(run_id) = event.run {
+        crate::animations::before_css_event(page, run_id, event.ty);
     }
     crate::target::fire_at_node(page, event.el, &ev);
 }

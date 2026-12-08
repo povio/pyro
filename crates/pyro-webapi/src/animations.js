@@ -3975,6 +3975,18 @@
         throw new TypeError(transition ? 'Expected a CSSTransition' : 'Expected a CSSAnimation');
     },
     cssObject: id => cssRuns.get(id) ?? null,
+    beforeCssEvent(id, ty) {
+      const o = cssRuns.get(id);
+      if (!o) return;
+      const a = animations.get(o);
+      if (!a) return;
+      if (a.pending === 'play') {
+        runPendingPlay(a, a.cssStart ?? timelineTime(a.timeline));
+      }
+      if (ty === 'animationend' || ty === 'transitionend') {
+        updateFinished(a, true, false);
+      }
+    },
     timelineInfo: tl => {
       const st = timelines.get(tl);
       return st === undefined ? null : st.scroll ? true : st.origin;
