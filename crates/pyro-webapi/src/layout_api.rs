@@ -23,27 +23,25 @@ fn owner_page(n: &NodeData) -> Rc<PageDom> {
 /// SVG 2: an outermost `<svg>` root of an SVG subdocument (`<object>`/`<embed>`/`<iframe>`)
 /// sizes to the container's CSS viewport unless styled otherwise.
 fn nested_svg_root_rect(owner: &PageDom, id: NodeId, mut r: pyro_dom::layout::Rect) -> pyro_dom::layout::Rect {
-    if !owner.is_nested_frame() {
-        return r;
-    }
-    let is_svg_doc_root = {
-        let dom = owner.dom.borrow();
-        let doc = owner.document();
-        dom.is_xml_document(doc)
-            && dom.document_element(doc).ok().flatten() == Some(id)
-            && dom.element(id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "svg")
-            && dom
-                .get_attribute(id, "style")
-                .ok()
-                .flatten()
-                .is_none_or(|s| !s.contains("width") && !s.contains("height"))
-    };
-    if is_svg_doc_root && (r.width > 0.0 || r.height > 0.0) {
-        let layout = owner.layout();
-        r.width = f64::from(layout.inner_width());
-        r.height = f64::from(layout.inner_height());
+    if let Some((vw, vh)) = owner.layout().nested_svg_root_viewport(&owner.dom.borrow(), id)
+        .filter(|_| r.width > 0.0 || r.height > 0.0)
+    {
+        r.width = vw;
+        r.height = vh;
     }
     r
+}
+
+/// Concrete `(x, y, width, height)` in CSS px relative to `owner`'s content-box origin when `child`
+/// is an SVG subdocument embedded via `<object>` or `<embed>`.
+pub fn svg_subdoc_placement(parent: &PageDom, owner: NodeId, child: &PageDom) -> Option<(f64, f64, f64, f64)> {
+    let dims = {
+        let dom = child.dom.try_borrow().ok()?;
+        pyro_dom::layout::Layout::svg_document_intrinsic_dims(&dom, child.document())?
+    };
+    let dom = parent.dom.try_borrow().ok()?;
+    let layout = parent.try_layout()?;
+    layout.svg_subdoc_placement(&dom, owner, dims)
 }
 
 pub(crate) fn bounding_rect<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
@@ -1122,6 +1120,65 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
             .map(scroll_target_node)
             .collect()
     });
+    if !nearest {
+        let mut rect = {
+            let dom = page.dom.borrow();
+            let layout = page.layout();
+            if layout.is_visible(&dom, n.id) {
+                Some(layout.bounding_client_rect(&dom, n.id))
+            } else {
+                None
+            }
+        };
+        let mut cur = page.clone();
+        while let (Some(r), crate::page::FrameContainer::Frame(parent, owner)) = (rect, cur.container()) {
+            if !crate::geometry_utils::same_origin(&cur, &parent) {
+                break;
+            }
+            let placement = cur.frame_viewport_placement();
+            let (fx, fy) = placement.map_or((0.0, 0.0), |(fx, fy, _, _)| (fx, fy));
+            let mapped = {
+                let dom = parent.dom.borrow();
+                let layout = parent.layout();
+                let owner_rect = layout.bounding_client_rect(&dom, owner);
+                let (ox, oy) = layout.content_offset(&dom, owner).unwrap_or((0.0, 0.0));
+                pyro_dom::layout::Rect {
+                    x: owner_rect.x + ox + fx + r.x,
+                    y: owner_rect.y + oy + fy + r.y,
+                    width: r.width,
+                    height: r.height,
+                }
+            };
+            let _ = perform_scroll(&parent, behavior, &[], |dom, layout| {
+                layout
+                    .scroll_into_view_rect_script_targets(
+                        dom,
+                        owner,
+                        mapped,
+                        block,
+                        inline,
+                        [!block_explicit, !inline_explicit],
+                        false,
+                    )
+                    .iter()
+                    .map(scroll_target_node)
+                    .collect()
+            });
+            rect = {
+                let dom = parent.dom.borrow();
+                let layout = parent.layout();
+                let owner_rect = layout.bounding_client_rect(&dom, owner);
+                let (ox, oy) = layout.content_offset(&dom, owner).unwrap_or((0.0, 0.0));
+                Some(pyro_dom::layout::Rect {
+                    x: owner_rect.x + ox + fx + r.x,
+                    y: owner_rect.y + oy + fy + r.y,
+                    width: r.width,
+                    height: r.height,
+                })
+            };
+            cur = parent;
+        }
+    }
     scroll_promise(s, page, waiter)
 }
 

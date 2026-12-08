@@ -482,9 +482,10 @@ impl EngineHost {
                     } else if kind == MouseKind::Moved && p.buttons & 1 != 0 && input::drag_pending(press) {
                         // The pointer in the press document's viewport coordinates: down the chain's inverse transforms.
                         let mut at = Some((p.x, p.y));
-                        for (doc, owner) in &press_chain[..press_chain.len() - 1] {
+                        for (i, (doc, owner)) in press_chain[..press_chain.len() - 1].iter().enumerate() {
+                            let child = &press_chain[i + 1].0;
                             at = at.and_then(|(x, y)| {
-                                super::dom::FrameTransform::of_owner(doc, (*owner)?)?.inverse_point(x, y)
+                                super::dom::FrameTransform::of_owner_with_child(doc, (*owner)?, Some(child))?.inverse_point(x, y)
                             });
                         }
                         if let Some((x, y)) = at {
@@ -792,7 +793,8 @@ impl EngineHost {
             out.push((doc.clone(), x, y, *owner));
             if i + 1 < chain.len() {
                 let owner_id = (*owner)?;
-                (x, y) = super::dom::FrameTransform::of_owner(doc, owner_id)?.inverse_point(x, y)?;
+                let child = &chain[i + 1].0;
+                (x, y) = super::dom::FrameTransform::of_owner_with_child(doc, owner_id, Some(child))?.inverse_point(x, y)?;
             }
         }
         Some(out)
@@ -834,8 +836,12 @@ impl EngineHost {
                     let node = pyro_webapi::layout_api::hit_test(&page, x, y)?;
                     let frame_id = self.thread.browser.frame_of_owner(page_id, node)?;
                     let child = self.thread.browser.with_frame(page_id, &frame_id, |f| f.page_dom.clone()).flatten()?;
-                    // The child viewport starts at the iframe's content box.
-                    let local = super::dom::FrameTransform::of_owner(&page, node)?.inverse_point(x, y)?;
+                    // The child viewport starts at the iframe's content box (or the fitted SVG rect).
+                    let transform = super::dom::FrameTransform::of_owner_with_child(&page, node, Some(&child))?;
+                    let local = transform.inverse_point(x, y)?;
+                    if transform.outside_clip(local.0, local.1) {
+                        return None;
+                    }
                     Some((node, child, local))
                 })()
             } else {
@@ -896,9 +902,12 @@ impl EngineHost {
             else {
                 break;
             };
-            // The child viewport starts at the iframe's content box.
-            let Some(transform) = super::dom::FrameTransform::of_owner(&page, node) else { break };
+            // The child viewport starts at the iframe's content box (or the fitted SVG rect).
+            let Some(transform) = super::dom::FrameTransform::of_owner_with_child(&page, node, Some(&child)) else { break };
             let Some(local) = transform.inverse_point(x, y) else { break };
+            if transform.outside_clip(local.0, local.1) {
+                break;
+            }
             (x, y) = local;
             page = child;
         }

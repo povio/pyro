@@ -843,6 +843,14 @@ impl PageHooks for Hooks {
             key = parent;
         }
     }
+    fn frame_viewport_placement(&self) -> Option<(f64, f64, f64, f64)> {
+        let host = self.frames.upgrade()?;
+        let (parent_id, owner, child) = host.with_frame(self.page, |f| (f.parent.clone(), f.owner, f.page_dom.clone()))?;
+        let parent_key = host.key(&parent_id?)?;
+        let parent_dom = host.page_dom(parent_key)?;
+        let child_dom = child?;
+        pyro_webapi::layout_api::svg_subdoc_placement(&parent_dom, owner?, &child_dom)
+    }
     fn iframe_disconnected(&self, node: pyro_dom::NodeId) {
         let Some(host) = self.frames.upgrade() else { return };
         if !host.matches(self.page, &self.loader) {
@@ -2144,7 +2152,7 @@ pub(crate) fn create(
     viewport.mobile &= page.child.is_none();
     bindings.set_viewport(viewport);
     if page.child.is_some() {
-        bindings.set_frame_viewport_source(frame_viewport_source(host, &frame, doc));
+        bindings.set_frame_viewport_source(frame_viewport_source(host, &frame, Rc::downgrade(&bindings), doc));
     }
     // pyro: its iframes showing responsively embedded documents take their content's size.
     bindings.set_responsive_frames_source(Some(crate::responsive_frames::source(host, page)));
@@ -2314,25 +2322,33 @@ pub(crate) fn create(
 fn frame_viewport_source(
     host: &Rc<crate::frames::FrameHost>,
     frame: &crate::Frame,
+    child: std::rc::Weak<PageDom>,
     document: pyro_dom::NodeId,
 ) -> Option<pyro_webapi::FrameViewportSource> {
     let owner = frame.owner?;
     let parent = host.key(frame.parent.as_ref()?)?;
     let parent = Rc::downgrade(&host.page_dom(parent)?);
-    type Synced = (((u64, u64, u32, u32), u64), pyro_dom::media::Viewport);
+    type Synced = (((u64, u64, u32, u32), u64), Option<pyro_dom::IntrinsicDims>, pyro_dom::media::Viewport);
     let last: std::cell::RefCell<Option<Synced>> = Default::default();
     Some(Rc::new(move || {
         let parent = parent.upgrade()?;
+        let child_svg_dims = child.upgrade().and_then(|c| {
+            let dom = c.dom.try_borrow().ok()?;
+            pyro_dom::layout::Layout::svg_document_intrinsic_dims(&dom, c.document())
+        });
         let layout = parent.try_layout()?;
         let dom = parent.dom.try_borrow().ok()?;
         let stamp = layout.observation_stamp(&dom);
-        if let Some((s, v)) = last.borrow().as_ref() {
+        if let Some((s, dims, v)) = last.borrow().as_ref() {
             // The stamp covers the parent's viewport (a style generation).
-            if *s == stamp {
+            if *s == stamp && *dims == child_svg_dims {
                 return Some(v.clone());
             }
         }
-        let (mut width, mut height) = layout.content_size(&dom, owner)?;
+        let (mut width, mut height) = child_svg_dims
+            .and_then(|dims| layout.svg_subdoc_placement(&dom, owner, dims))
+            .map(|(_, _, fw, fh)| (fw, fh))
+            .or_else(|| layout.content_size(&dom, owner))?;
         if dom.frame_content_size(owner).is_some() && dom.is_responsively_embedded(document) {
             let (by_width, by_height) = layout.frame_sizing_axes(&dom, owner);
             if by_width {
@@ -2351,7 +2367,7 @@ fn frame_viewport_source(
         viewport.width = width.round() as u32;
         viewport.height = height.round() as u32;
         viewport.mobile = false;
-        *last.borrow_mut() = Some((stamp, viewport.clone()));
+        *last.borrow_mut() = Some((stamp, child_svg_dims, viewport.clone()));
         Some(viewport)
     }))
 }

@@ -143,7 +143,9 @@ fn frame_chain(page: &Rc<PageDom>) -> Option<Vec<(Rc<PageDom>, Option<NodeId>)>>
 
 /// The map from the client coordinates of `child` to those of `parent`, which shows it in the
 /// frame element `owner`: through the owner's content box, transforms included.
-fn hop(parent: &Rc<PageDom>, owner: NodeId) -> Option<Affine> {
+fn hop(parent: &Rc<PageDom>, child: &Rc<PageDom>, owner: NodeId) -> Option<Affine> {
+    let placement = child.frame_viewport_placement();
+    let (fx, fy) = placement.map_or((0.0, 0.0), |(fx, fy, _, _)| (fx, fy));
     let layout = parent.layout();
     let dom = parent.dom.borrow();
     let boxes = layout.geometry_boxes(&dom, owner)?;
@@ -155,6 +157,7 @@ fn hop(parent: &Rc<PageDom>, owner: NodeId) -> Option<Affine> {
     let a = ((q[2] - q[0]) / w, (q[3] - q[1]) / w);
     let b = ((q[6] - q[0]) / h, (q[7] - q[1]) / h);
     let (ox, oy) = layout.content_offset(&dom, owner).unwrap_or((0.0, 0.0));
+    let (ox, oy) = (ox + fx, oy + fy);
     Some(Affine { a, b, o: (q[0] + a.0 * ox + b.0 * oy, q[1] + a.1 * ox + b.1 * oy) })
 }
 
@@ -245,7 +248,7 @@ fn info<'s>(s: &Scope<'s>, node: Value<'s>, other: Value<'s>) -> JsResult<Value<
     let Some(boxes) = boxes_of(&node) else { return Ok(s.null()) };
     let mut to_shared = Affine::IDENTITY;
     for k in 0..own {
-        let Some(step) = hop(&chain[k + 1].0, chain[k].1.expect("a nested frame has an owner")) else { return Ok(s.null()) };
+        let Some(step) = hop(&chain[k + 1].0, &chain[k].0, chain[k].1.expect("a nested frame has an owner")) else { return Ok(s.null()) };
         to_shared = to_shared.then(&step);
     }
     let mut quads = pyro_js::RootedVec::new();

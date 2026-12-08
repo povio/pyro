@@ -1169,6 +1169,12 @@ pub trait PageHooks {
     /// Scrolls this frame's container element (e.g. `<iframe>`) into view in its parent document,
     /// recursively up ancestor frames (HTML "scroll to the fragment").
     fn scroll_frame_into_view(&self) {}
+    /// Concrete `(x, y, width, height)` in CSS px relative to the owner element's content box when
+    /// this frame is an `<object>`/`<embed>` SVG subdocument sized by `object-fit` /
+    /// `object-position`. `None` for normal frames.
+    fn frame_viewport_placement(&self) -> Option<(f64, f64, f64, f64)> {
+        None
+    }
     /// Fetches a media element's resource. `done` runs as a later task on
     /// the owner thread, without binding borrows. Dropping the returned
     /// handle cancels the request (`done` may then never run).
@@ -1779,9 +1785,13 @@ impl PageDom {
     /// The document is shown in a child frame (set before the context services).
     pub fn set_nested_frame(&self, nested: bool) {
         self.nested_frame.set(nested);
+        self.layout.borrow_mut().set_nested_frame(nested);
     }
     pub fn is_nested_frame(&self) -> bool {
         self.nested_frame.get()
+    }
+    pub fn frame_viewport_placement(&self) -> Option<(f64, f64, f64, f64)> {
+        self.hooks().and_then(|h| h.frame_viewport_placement())
     }
     /// Install the origin identity committed by the frame loader, including its opaque token.
     pub fn set_window_agent_cluster(&self, group: AgentClusterGroup, origin: String) {

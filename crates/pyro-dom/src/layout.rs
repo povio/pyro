@@ -337,6 +337,7 @@ pub struct Layout {
     /// The viewport as emulated ([`Layout::set_viewport`]); `style` has the
     /// layout viewport made of it, the same one unless it is `mobile`.
     device: Viewport,
+    nested_frame: bool,
     /// Under mobile emulation: the document's viewport `<meta>` on the
     /// device.
     mobile: Option<MobileViewport>,
@@ -748,6 +749,7 @@ impl Layout {
         style.set_style_engine(external.clone());
         Layout {
             device: style.viewport().clone(),
+            nested_frame: false,
             style,
             mobile: None,
             meta: None,
@@ -812,6 +814,174 @@ impl Layout {
     /// pyro: the owner of the text layout (`svg_text`), which knows where an SVG text's glyphs are.
     pub fn set_text_cells(&mut self, source: Option<Rc<dyn crate::svg_geometry::TextCells>>) {
         self.text_cells = source;
+    }
+
+    pub fn set_nested_frame(&mut self, nested: bool) {
+        self.nested_frame = nested;
+    }
+
+    /// SVG 2: an outermost `<svg>` root of an SVG subdocument (`<object>`/`<embed>`/`<iframe>`)
+    /// sizes to the container's CSS viewport unless styled otherwise.
+    pub fn nested_svg_root_viewport(&self, dom: &Dom, el: NodeId) -> Option<(f64, f64)> {
+        if !self.nested_frame {
+            return None;
+        }
+        let doc = self.document();
+        (dom.is_xml_document(doc)
+            && dom.document_element(doc).ok().flatten() == Some(el)
+            && dom.element(el).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "svg")
+            && dom
+                .get_attribute(el, "style")
+                .ok()
+                .flatten()
+                .is_none_or(|s| !s.contains("width") && !s.contains("height")))
+        .then(|| (f64::from(self.inner_width()), f64::from(self.inner_height())))
+    }
+
+    /// Intrinsic `(width, height, ratio)` of an XML/SVG document's root `<svg>` element.
+    pub fn svg_document_intrinsic_dims(dom: &Dom, doc: NodeId) -> Option<crate::IntrinsicDims> {
+        if !dom.is_xml_document(doc) {
+            return None;
+        }
+        let root = dom.document_element(doc).ok().flatten()?;
+        let elem = dom.element(root).ok()?;
+        if elem.name.ns != markup5ever::ns!(svg) || &*elem.name.local != "svg" {
+            return None;
+        }
+        let parse_len = |name: &str| -> Option<f64> {
+            let raw = dom.get_attribute(root, name).ok().flatten()?;
+            let trimmed = raw.trim();
+            if trimmed.ends_with('%') {
+                return None;
+            }
+            let val = trimmed.strip_suffix("px").unwrap_or(trimmed).trim().parse::<f64>().ok()?;
+            (val.is_finite() && val >= 0.0).then_some(val)
+        };
+        let width = parse_len("width");
+        let height = parse_len("height");
+        let vb_ratio = dom.get_attribute(root, "viewBox").ok().flatten().and_then(|vb| {
+            let nums: Vec<f64> = vb
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            (nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0).then(|| nums[2] / nums[3])
+        });
+        let ratio = width
+            .zip(height)
+            .and_then(|(w, h)| (w > 0.0 && h > 0.0).then_some(w / h))
+            .or(vb_ratio);
+        Some(crate::IntrinsicDims { width, height, ratio })
+    }
+
+    /// Concrete placement `(x, y, width, height)` in CSS px (relative to `owner`'s content-box
+    /// origin) of an SVG subdocument embedded via `<object>` or `<embed>`, under CSS `object-fit`,
+    /// `object-position`, and `object-view-box`.
+    pub fn svg_subdoc_placement(
+        &self,
+        dom: &Dom,
+        owner: NodeId,
+        svg_dims: crate::IntrinsicDims,
+    ) -> Option<(f64, f64, f64, f64)> {
+        use style::properties::generated::longhands::object_fit::computed_value::T as ObjectFit;
+        use style::values::computed::CSSPixelLength;
+        use style::values::generics::basic_shape::{GenericBasicShape, GenericClipPath};
+
+        let elem = dom.element(owner).ok()?;
+        if !matches!(&*elem.name.local, "object" | "embed") {
+            return None;
+        }
+        let (cw, ch) = self.content_size(dom, owner)?;
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+        let style = self.style.stylo_style(dom, owner)?;
+        let (nw, nh, view_ratio) = (svg_dims.width, svg_dims.height, svg_dims.ratio);
+        let object_fit = match style.get_position().object_fit {
+            ObjectFit::None | ObjectFit::ScaleDown
+                if nw.is_none() && nh.is_none() && view_ratio.is_some() =>
+            {
+                ObjectFit::Contain
+            }
+            fit => fit,
+        };
+        let zoom = f64::from(style.effective_zoom.value().max(f32::MIN_POSITIVE));
+        let view = match (nw, nh) {
+            (Some(w), Some(h)) => match &style.get_position().object_view_box {
+                GenericClipPath::Shape(shape, _) => match &**shape {
+                    GenericBasicShape::Rect(inset) => {
+                        let zw = CSSPixelLength::new((w * zoom) as f32);
+                        let zh = CSSPixelLength::new((h * zoom) as f32);
+                        let top = f64::from(inset.rect.0.resolve(zh).px()) / zoom;
+                        let right = f64::from(inset.rect.1.resolve(zw).px()) / zoom;
+                        let bottom = f64::from(inset.rect.2.resolve(zh).px()) / zoom;
+                        let left = f64::from(inset.rect.3.resolve(zw).px()) / zoom;
+                        let (vw, vh) = (w - left - right, h - top - bottom);
+                        (vw > 0.0 && vh > 0.0 && [left, top, vw, vh].iter().all(|v| v.is_finite()))
+                            .then_some((left, top, vw, vh))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let object_size = match (nw, nh, view, view_ratio) {
+            (Some(_), Some(_), Some((_, _, vw, vh)), _) => Some((vw, vh)),
+            (Some(w), Some(h), None, _) => Some((w, h)),
+            (Some(w), None, _, Some(r)) => Some((w, w / r)),
+            (None, Some(h), _, Some(r)) => Some((h * r, h)),
+            (None, None, _, Some(r)) => Some((r, 1.0)),
+            _ => None,
+        };
+        let contain = |os: Option<(f64, f64)>| -> (f64, f64) {
+            let Some((ow, oh)) = os.filter(|&(w, h)| w > 0.0 && h > 0.0) else {
+                return (cw, ch);
+            };
+            let ratio = (cw / ow).min(ch / oh);
+            (ow * ratio, oh * ratio)
+        };
+        let cover = |os: Option<(f64, f64)>| -> (f64, f64) {
+            let Some((ow, oh)) = os.filter(|&(w, h)| w > 0.0 && h > 0.0) else {
+                return (cw, ch);
+            };
+            let ratio = (cw / ow).max(ch / oh);
+            (ow * ratio, oh * ratio)
+        };
+        let (pw, ph) = match object_fit {
+            ObjectFit::None => object_size.unwrap_or((cw, ch)),
+            ObjectFit::Fill => (cw, ch),
+            ObjectFit::Cover => cover(object_size),
+            ObjectFit::Contain => contain(object_size),
+            ObjectFit::ScaleDown => {
+                let c = contain(object_size);
+                match object_size {
+                    Some((ow, oh)) if ow < c.0 => (ow, oh),
+                    _ => c,
+                }
+            }
+            ObjectFit::CoverScaleDown => {
+                let c = cover(object_size);
+                match object_size {
+                    Some((ow, oh)) if ow < c.0 => (ow, oh),
+                    _ => c,
+                }
+            }
+        };
+        if pw <= 0.0 || ph <= 0.0 {
+            return None;
+        }
+        let pos = style.get_object_position();
+        let x_offset = f64::from(pos.horizontal.resolve(CSSPixelLength::new(((cw - pw) * zoom) as f32)).px()) / zoom;
+        let y_offset = f64::from(pos.vertical.resolve(CSSPixelLength::new(((ch - ph) * zoom) as f32)).px()) / zoom;
+        Some(match (nw, nh, view) {
+            (Some(w), Some(h), Some((left, top, vw, vh))) => {
+                let x_scale = pw / vw;
+                let y_scale = ph / vh;
+                (x_offset - left * x_scale, y_offset - top * y_scale, w * x_scale, h * y_scale)
+            }
+            _ => (x_offset, y_offset, pw, ph),
+        })
     }
 
     pub fn set_geometry_source(&mut self, source: Option<Rc<dyn GeometrySource>>) {
@@ -2986,11 +3156,17 @@ impl Layout {
         let tw = self.transition_metric_delta(dom, el, "width", 4);
         let th = self.transition_metric_delta(dom, el, "height", 5);
         let (dx_tr, dy_tr) = self.transition_transform_delta(dom, el);
+        let mut width = (b.rect.width + tw).max(0.0);
+        let mut height = (b.rect.height + th).max(0.0);
+        if let Some((vw, vh)) = self.nested_svg_root_viewport(dom, el).filter(|_| width > 0.0 || height > 0.0) {
+            width = vw;
+            height = vh;
+        }
         Rect {
             x: b.rect.x - sx - dx + kx + tx + dx_tr,
             y: b.rect.y - sy - dy + ky + ty + dy_tr,
-            width: (b.rect.width + tw).max(0.0),
-            height: (b.rect.height + th).max(0.0),
+            width,
+            height,
         }
     }
 
@@ -3037,7 +3213,12 @@ impl Layout {
             let (ax, ay) = self.anchor_shift(dom, el);
             let (sx, sy) =
                 if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
-            Rect { x: b.rect.x - sx - dx + kx + ax, y: b.rect.y - sy - dy + ky + ay, width: b.rect.width, height: b.rect.height }
+            let (mut width, mut height) = (b.rect.width, b.rect.height);
+            if let Some((vw, vh)) = self.nested_svg_root_viewport(dom, el).filter(|_| width > 0.0 || height > 0.0) {
+                width = vw;
+                height = vh;
+            }
+            Rect { x: b.rect.x - sx - dx + kx + ax, y: b.rect.y - sy - dy + ky + ay, width, height }
         } else {
             Rect::default()
         };
@@ -3256,10 +3437,10 @@ impl Layout {
         };
         let edges = |i: usize| b.border[i] + b.padding[i];
         let (left, top) = (edges(LEFT), edges(TOP));
-        let viewport = (
+        let viewport = self.nested_svg_root_viewport(dom, svg).unwrap_or((
             (b.client_width - b.padding[LEFT] - b.padding[RIGHT]).max(0.0),
             (b.client_height - b.padding[TOP] - b.padding[BOTTOM]).max(0.0),
-        );
+        ));
         // A `<text>` or `<tspan>` is the union of its characters' glyph cells from the text layout
         // (the shaped advances: what `getBBox()` reports), not the estimate of the bounds of its string
         // (CSSOM View; WPT cssom-view `cssom-getBoundingClientRect-003`).
@@ -4612,10 +4793,10 @@ impl Layout {
                 let svg_probe = svg_viewport.then(|| {
                     let left = b.border[LEFT] + b.padding[LEFT];
                     let top = b.border[TOP] + b.padding[TOP];
-                    let viewport = (
+                    let viewport = self.nested_svg_root_viewport(dom, el).unwrap_or((
                         b.client_width - b.padding[LEFT] - b.padding[RIGHT],
                         b.client_height - b.padding[TOP] - b.padding[BOTTOM],
-                    );
+                    ));
                     let text = self.text_cells.as_deref().map(|source| crate::svg_geometry::TextHit { source, layout: self });
                     (viewport, x - r.x - left, y - r.y - top, text)
                 });
@@ -7720,7 +7901,7 @@ impl Layout {
     fn scroll_into_view_aligned_targets(&mut self, dom: &Dom, el: NodeId, center: bool) -> Vec<ScrollTarget> {
         let offset: fn(f64, f64, f64, i64) -> Option<i32> =
             if center { centered_scroll_offset } else { center_if_needed_offset };
-        self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Physical(offset), false, false)
+        self.scroll_into_view_offset_targets(dom, el, None, RevealAlignment::Physical(offset), false, false)
     }
 
     /// Script-facing `Element.scrollIntoView(options)` with an explicit
@@ -7763,7 +7944,28 @@ impl Layout {
         nearest: bool,
     ) -> Vec<ScrollTarget> {
         let alignment = RevealAlignment::Logical { block, inline, any_axes };
-        let moved = self.scroll_into_view_offset_targets(dom, el, alignment, true, nearest);
+        let moved = self.scroll_into_view_offset_targets(dom, el, None, alignment, true, nearest);
+        if !nearest {
+            self.set_scroll_target(dom, el);
+        }
+        moved
+    }
+
+    /// Like [`Self::scroll_into_view_script_targets`], revealing an explicit `rect` (in this
+    /// document's client coordinates) anchored to `el` (used when propagating `scrollIntoView` out
+    /// of a child frame).
+    pub fn scroll_into_view_rect_script_targets(
+        &mut self,
+        dom: &Dom,
+        el: NodeId,
+        rect: Rect,
+        block: ScrollAlign,
+        inline: ScrollAlign,
+        any_axes: [bool; 2],
+        nearest: bool,
+    ) -> Vec<ScrollTarget> {
+        let alignment = RevealAlignment::Logical { block, inline, any_axes };
+        let moved = self.scroll_into_view_offset_targets(dom, el, Some(rect), alignment, true, nearest);
         if !nearest {
             self.set_scroll_target(dom, el);
         }
@@ -7845,7 +8047,7 @@ impl Layout {
     ) -> Vec<ScrollTarget> {
         let offset: fn(f64, f64, f64, i64) -> Option<i32> =
             if center_if_needed { center_if_needed_offset } else { nearest_scroll_offset };
-        let moved = self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Physical(offset), true, false);
+        let moved = self.scroll_into_view_offset_targets(dom, el, None, RevealAlignment::Physical(offset), true, false);
         self.set_scroll_target(dom, el);
         moved
     }
@@ -7979,6 +8181,7 @@ impl Layout {
         &mut self,
         dom: &Dom,
         el: NodeId,
+        rect_override: Option<Rect>,
         alignment: RevealAlignment,
         script: bool,
         nearest: bool,
@@ -8025,7 +8228,7 @@ impl Layout {
             let any = self.is_scroll_container(dom, node);
             let mut axes = ScrollAxes { x: any, y: any };
             let explicit = !script && self.element_scroll.contains_key(&node);
-            let target = self.scroll_margin_rect(dom, el);
+            let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect(dom, el));
             // From the scrollport (the padding box) in the container's own px, as
             // Blink's scroll into view measures for script and for an action's reveal alike.
             let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
@@ -8090,7 +8293,7 @@ impl Layout {
         if self.layout_box(dom, el).is_some_and(|b| b.fixed) {
             return moved;
         }
-        let target = self.scroll_margin_rect(dom, el);
+        let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect(dom, el));
         // pyro: into the viewport's scrollport: less its classic scrollbar gutters (Chrome: WPT
         // css-overflow `scrollbar-gutter-scroll-into-view`).
         let [gl, gt, gr, gb] =
