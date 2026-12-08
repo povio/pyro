@@ -3764,6 +3764,23 @@ fn insert_empty_paragraph(dom: &mut Dom, host: NodeId, caret: Point) -> Option<P
     Some((p, 0))
 }
 
+fn is_displayed_in_block(page: &PageDom, dom: &Dom, block: NodeId, node: NodeId) -> bool {
+    let layout = page.layout();
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if dom.node_type(n).ok() == Some(NodeType::Element)
+            && layout.computed_style_value(dom, n, "display") == "none"
+        {
+            return false;
+        }
+        if n == block {
+            break;
+        }
+        cur = dom.parent(n).ok().flatten();
+    }
+    true
+}
+
 fn ensure_invisible_block_break(page: &PageDom, dom: &mut Dom, block: NodeId) {
     if !is_block(dom, block) {
         return;
@@ -3771,7 +3788,7 @@ fn ensure_invisible_block_break(page: &PageDom, dom: &mut Dom, block: NodeId) {
     let has_visible = dom.descendants(block).ok().is_some_and(|mut nodes| {
         nodes.any(|d| {
             d != block
-                && target_range::rendered(page, dom, d)
+                && is_displayed_in_block(page, dom, block, d)
                 && ((is_text(dom, d) && len(dom, d) > 0)
                     || (dom.node_type(d).ok() == Some(NodeType::Element)
                         && (!is_container(dom, d) || html_select(dom, d) || editable_attr(dom, d) == Some(false))))
