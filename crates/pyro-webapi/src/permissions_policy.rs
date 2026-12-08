@@ -47,7 +47,7 @@ pub enum DefaultAllowlist {
 /// The features pyro knows (those a gate or a test names), with their default allowlists as Chrome
 /// has them. A feature not here is not policy-controlled: [`feature_allowed`] says yes.
 const FEATURES: &[(&str, DefaultAllowlist)] = {
-    use DefaultAllowlist::{Delegated, SelfOrigin, Star};
+    use DefaultAllowlist::{SelfOrigin, Star};
     &[
         ("accelerometer", SelfOrigin),
         ("ambient-light-sensor", SelfOrigin),
@@ -115,7 +115,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("storage-access", Star),
         ("sync-xhr", Star),
         ("tools", SelfOrigin),
-        ("unload", Delegated),
+        ("unload", Star),
         ("usb", SelfOrigin),
         ("vertical-scroll", Star),
         ("web-share", SelfOrigin),

@@ -4150,27 +4150,34 @@ impl Browser {
             )
         };
         let result = if let Some(html) = srcdoc {
-            let completely_loaded = queued_completely_loaded
-                && frame.loaded
-                && frame.page_dom.as_ref().is_none_or(|dom| dom.is_completely_loaded());
-            let handling = if completely_loaded { HistoryHandling::Push } else { HistoryHandling::Replace };
-            let mut canceled = false;
-            if parent.origin == frame.origin {
-                if let Some(nav) = host.nav(key) {
-                    let kind = if handling == HistoryHandling::Replace { "replace" } else { "push" };
-                    if matches!(nav.navigate_event(kind, "about:srcdoc", true), crate::nav::NavigateDecision::Cancel) {
-                        canceled = true;
-                    }
-                }
-            }
-            if canceled {
+            if queued_nav_seq.is_some()
+                && self.doc(key).and_then(|d| d.main_frame.page_dom.as_ref().map(|dom| dom.navigation_started()))
+                    != queued_nav_seq
+            {
                 Ok(())
             } else {
-                let about_base = parent
-                    .page_dom
-                    .as_ref()
-                    .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
-                self.begin_srcdoc(key, frame.id.clone(), "about:srcdoc".into(), html, parent.url, about_base, None, None, NavigationReason::InitialFrameNavigation, handling).map(|_| ())
+                let completely_loaded = queued_completely_loaded
+                    && frame.loaded
+                    && frame.page_dom.as_ref().is_none_or(|dom| dom.is_completely_loaded());
+                let handling = if completely_loaded { HistoryHandling::Push } else { HistoryHandling::Replace };
+                let mut canceled = false;
+                if parent.origin == frame.origin {
+                    if let Some(nav) = host.nav(key) {
+                        let kind = if handling == HistoryHandling::Replace { "replace" } else { "push" };
+                        if matches!(nav.navigate_event(kind, "about:srcdoc", true), crate::nav::NavigateDecision::Cancel) {
+                            canceled = true;
+                        }
+                    }
+                }
+                if canceled {
+                    Ok(())
+                } else {
+                    let about_base = parent
+                        .page_dom
+                        .as_ref()
+                        .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
+                    self.begin_srcdoc(key, frame.id.clone(), "about:srcdoc".into(), html, parent.url, about_base, None, None, NavigationReason::InitialFrameNavigation, handling).map(|_| ())
+                }
             }
         } else {
             let has_src = src.is_some();

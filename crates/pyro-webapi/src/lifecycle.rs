@@ -89,7 +89,10 @@ fn autofocus_top_page_of(page: &Rc<PageDom>, doc: NodeId) -> Option<Rc<PageDom>>
     if !owner.is_nested_frame() {
         return Some(owner);
     }
-    (!page.is_nested_frame() && owner.origin_key() == page.origin_key()).then(|| page.clone())
+    (!page.is_nested_frame()
+        && (owner.origin_key() == page.origin_key()
+            || crate::permissions_policy::feature_delegated(&owner, "focus-without-user-activation")))
+        .then(|| page.clone())
 }
 
 /// The last of HTML's dialog focusing steps: the dialog's top-level document (when same origin)
@@ -184,9 +187,12 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
     }
     // HTML "flush autofocus candidates": a candidate whose node document now belongs to another
     // top-level browsing context's document is skipped (a child frame of this page's is fine,
-    // provided every ancestor up to the top-level document is same-origin).
+    // provided every ancestor up to the top-level document is same-origin, or Permissions Policy
+    // explicitly delegated `focus-without-user-activation` to the frame).
     if !Rc::ptr_eq(&owner, page)
-        && (!owner.is_nested_frame() || !owner.hooks().is_none_or(|h| h.autofocus_same_origin_ancestors()))
+        && (!owner.is_nested_frame()
+            || (!owner.hooks().is_none_or(|h| h.autofocus_same_origin_ancestors())
+                && !crate::permissions_policy::feature_delegated(&owner, "focus-without-user-activation")))
     {
         return None;
     }
