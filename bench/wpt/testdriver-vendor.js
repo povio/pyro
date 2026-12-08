@@ -14,8 +14,37 @@
   if (!internal || typeof window.__pyroTestdriver !== 'function') return;
   internal.in_automation = true;
 
+  const topOpener = (() => { try { return window.top !== window && window.top.opener ? window.top.opener : null; } catch { return null; } })();
+  const inPopupIframe = topOpener !== null && (() => { try { return window.top.location.href === 'about:blank'; } catch { return true; } })();
+  const popupToken = inPopupIframe ? (window.__pyroTdPopupToken ??= `${Math.random()}-${Date.now()}`) : null;
+  if (!inPopupIframe) {
+    window.addEventListener('message', async (e) => {
+      if (!e.data || e.data.__pyroTdRelay !== true || !e.ports || !e.ports[0]) return;
+      try {
+        const json = await window.__pyroTestdriver(JSON.stringify({
+          ...e.data.cmd,
+          popupFrameHref: e.data.href,
+          popupFrameToken: e.data.token,
+        }));
+        e.ports[0].postMessage({ json });
+      } catch (err) {
+        e.ports[0].postMessage({ error: String(err?.message ?? err) });
+      }
+    });
+  }
+  const sendCmd = async (cmd) => {
+    if (!inPopupIframe) return await window.__pyroTestdriver(JSON.stringify(cmd));
+    const mc = new MessageChannel();
+    return await new Promise((resolve, reject) => {
+      mc.port1.onmessage = (e) => {
+        if (e.data?.error) reject(new Error(e.data.error));
+        else resolve(e.data.json);
+      };
+      topOpener.postMessage({ __pyroTdRelay: true, cmd, href: location.href, token: popupToken }, '*', [mc.port2]);
+    });
+  };
   const call = async (cmd) => {
-    const r = JSON.parse(await window.__pyroTestdriver(JSON.stringify(cmd)));
+    const r = JSON.parse(await sendCmd(cmd));
     if (r && r.error) throw new Error(r.error);
     return r.result;
   };

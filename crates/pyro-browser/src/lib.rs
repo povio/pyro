@@ -1186,6 +1186,9 @@ pub struct Browser {
     pub(crate) popup_allowlist_guards: Vec<(PageId, String, std::rc::Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)>,
     /// Form POST body + content-type for a popup opened by `<form method="POST" target="_blank">`.
     pub(crate) popup_posts: Vec<(PageId, String, (Vec<u8>, String))>,
+    /// Unstripped `data:` URLs for pending iframe navigations (`raw` preserved across `Url::parse`),
+    /// keyed by `(frame, canonical_url)`.
+    pub(crate) pending_data_urls: Vec<(frames::FrameKey, String, String)>,
     /// The Document-Isolation-Policy of the document a frame's navigation is about to commit
     /// (`Browser::commit_document` takes it).
     isolation_next: Option<(FrameKey, u8)>,
@@ -1622,6 +1625,7 @@ impl BrowserThread {
             popup_documents: Vec::new(),
             popup_allowlist_guards: Vec::new(),
             popup_posts: Vec::new(),
+            pending_data_urls: Vec::new(),
             isolation_next: None,
             cross_origin_redirect_next: None,
             view_transition_blocked_next: None,

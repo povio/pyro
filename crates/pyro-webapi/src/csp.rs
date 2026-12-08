@@ -728,7 +728,81 @@ const INTERNAL_URLS: [&str; 2] = ["pyro://", "lightpanda://"];
 /// engine reports it (unstripped).
 pub fn running_script_location(s: &Scope<'_>) -> Option<(String, u32, u32)> {
     let stack = s.current_stack().ok()?;
-    stack.lines().find_map(parse_stack_frame)
+    let mut offset = 0usize;
+    for raw_line in stack.split_inclusive('\n') {
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line == "eval code@" || line.starts_with("eval code@:") || line == "anonymous@" || line.starts_with("anonymous@:") {
+            let tail = caller_tail_after_natives(stack.get(offset..).unwrap_or(""));
+            if let Some(url) = EVAL_SOURCE_URLS.with(|m| m.borrow().get(tail).cloned()) {
+                return Some((url, 0, 0));
+            }
+        }
+        if let Some(found) = parse_stack_frame(line) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+std::thread_local! {
+    static EVAL_SOURCE_URLS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+}
+
+/// Records any `//# sourceURL=` directive of string-compiled code (`eval`, `Function`) keyed by its
+/// caller stack tail, or clears a prior entry at that tail when none is present.
+pub(crate) fn note_eval_source_url(s: &Scope<'_>, code: &str) {
+    let Ok(stack) = s.current_stack() else { return };
+    let tail = caller_tail_after_natives(&stack);
+    let url = parse_source_url(code);
+    EVAL_SOURCE_URLS.with(|m| {
+        let mut map = m.borrow_mut();
+        match url {
+            Some(u) => {
+                if map.len() >= 256 && !map.contains_key(tail) {
+                    map.clear();
+                }
+                map.insert(tail.to_owned(), u);
+            }
+            None => {
+                map.remove(tail);
+            }
+        }
+    });
+}
+
+fn caller_tail_after_natives(stack: &str) -> &str {
+    let mut offset = 0usize;
+    for raw_line in stack.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let loc = line.split_once('@').map_or(line, |(_, l)| l);
+        if loc == "[native code]" || INTERNAL_URLS.iter().any(|p| loc.starts_with(p)) {
+            offset += raw_line.len();
+            continue;
+        }
+        break;
+    }
+    stack.get(offset..).unwrap_or("")
+}
+
+fn parse_source_url(code: &str) -> Option<String> {
+    for line in code.lines().rev() {
+        let trimmed = line.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r'));
+        let Some(rest) = trimmed.strip_prefix("//#").or_else(|| trimmed.strip_prefix("//@")) else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if let Some(val) = rest.strip_prefix("sourceURL=") {
+            let url = val.split(|c: char| c.is_ascii_whitespace()).next().unwrap_or("");
+            if !url.is_empty() {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// One JavaScriptCore stack line, `function@url:line:column` or `url:line:column`: its page
@@ -1195,6 +1269,37 @@ mod tests {
         locate(&mut unlocated.violations, None);
         let v = &unlocated.violations[0];
         assert_eq!((v.source_file.as_str(), v.line, v.column), ("", 0, 0));
+    }
+
+    #[test]
+    fn eval_source_url_directives_parse() {
+        let script = "\n      eval('');\n      //# sourceURL=https://dummy.test/script1.js\n    ";
+        assert_eq!(parse_source_url(script).as_deref(), Some("https://dummy.test/script1.js"));
+        assert_eq!(parse_source_url("eval('');\n//@ sourceURL=script2.js"), Some("script2.js".to_owned()));
+        assert_eq!(parse_source_url("eval('');"), None);
+    }
+
+    #[test]
+    fn running_location_uses_registered_eval_source_url() {
+        let engine = pyro_js::Engine::new().unwrap();
+        let realm = engine.create_realm(Default::default()).unwrap();
+        let scope = realm.scope().unwrap();
+        let probe = scope.function("probe", |s, _, _| {
+            Ok(match SourceLocation::running(s) {
+                Some(loc) => s.string(&loc.source_file),
+                None => s.null(),
+            })
+        }).unwrap();
+        let code_for_eval = scope.function("codeForEval", |s, _, a| {
+            let text = crate::util::dom_string(a.get(0))?;
+            note_eval_source_url(s, &text);
+            Ok(s.string(&text))
+        }).unwrap();
+        let can_compile = scope.function("canCompile", |s, _, _| Ok(s.boolean(true))).unwrap();
+        scope.set_compile_strings_hooks(code_for_eval, can_compile);
+        scope.global().set_atom("probe", probe.value()).unwrap();
+        let res = scope.eval("eval({ toString: () => 'probe();\\n//# sourceURL=https://dummy.test/script1.js' });", Some("https://doc.test/page.html"), 1).unwrap();
+        assert_eq!(res.to_string().unwrap(), "https://dummy.test/script1.js");
     }
 }
 

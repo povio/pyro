@@ -818,6 +818,17 @@ impl ResourceLoader for NetLoader {
             .map(|document| (document.clone(), request.parser_priority));
         let req = prepare_net_request(browser, &request, url.clone(), destination, document.as_ref());
         let mut req = req;
+        if req.url.scheme() == "data" {
+            if let Some(frame) = request
+                .frame_id
+                .as_deref()
+                .and_then(|id| browser.page(request.page)?.frames.key_of(id))
+            {
+                if let Some(pos) = browser.pending_data_urls.iter().position(|(k, u, _)| *k == frame && u == req.url.as_str()) {
+                    req.raw_data_url = Some(browser.pending_data_urls.remove(pos).2);
+                }
+            }
+        }
         if req.url.scheme() == "blob" {
             // File API "blob URL store" lookup in the context's store (documents and workers
             // share it): a navigation resolves it (a frame's only within its embedding
@@ -1190,9 +1201,10 @@ impl ResourceLoader for NetLoader {
         let mut early_hints_seen = false;
         let url = req.url.clone();
         let native_id = self.client.next_request_id();
-        // A `part` fetch: the length of the whole body, when known; when
-        // `enough` is next asked; whether the body was already delivered.
+        // A `part` fetch: the length of the whole body, when known; `Content-Range` total for
+        // `206 Partial Content`; when `enough` is next asked; whether the body was already delivered.
         let mut total: Option<u64> = None;
+        let mut range_total: Option<u64> = None;
         let mut checked = pyro_webapi::BodyPart::FIRST_CHECK;
         let mut cut = false;
         let cut_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1582,6 +1594,9 @@ impl ResourceLoader for NetLoader {
                 if part.is_some() && !h.headers.contains_key(http::header::CONTENT_ENCODING) {
                     total =
                         h.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse().ok());
+                    if h.status.as_u16() == 206 {
+                        range_total = parse_content_range_total(&h.headers);
+                    }
                 }
                 head = Some(h);
                 if part.is_some() {
@@ -1707,15 +1722,27 @@ impl ResourceLoader for NetLoader {
                     slot.finish(h.clone(), cookies);
                 }
                 let result = match finished {
-                    Some(h) => Ok(build_resource(
-                        h,
-                        std::mem::take(&mut body),
-                        encoded_len,
-                        decoded_len,
-                        &mut coop_responses,
-                        &redirect_tao,
-                        &chain,
-                    )),
+                    Some(h) => {
+                        let status = h.status.as_u16();
+                        let received = body.len() as u64;
+                        let mut resource = build_resource(
+                            h,
+                            std::mem::take(&mut body),
+                            encoded_len,
+                            decoded_len,
+                            &mut coop_responses,
+                            &redirect_tao,
+                            &chain,
+                        );
+                        if status == 206 {
+                            if let (Some(part), Some(total)) = (part.as_ref(), range_total) {
+                                if part.start.saturating_add(received) < total {
+                                    resource.partial = Some(pyro_webapi::Partial { total: Some(total) });
+                                }
+                            }
+                        }
+                        Ok(resource)
+                    }
                     None => Err("net::ERR_EMPTY_RESPONSE".to_string()),
                 };
                 // Err: the browser thread has exited; nothing to deliver.
@@ -3595,6 +3622,15 @@ fn allow_from_header(headers: &http::HeaderMap, name: &str) -> Option<String> {
         values.push(value);
     }
     (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// Complete-length from a `Content-Range: bytes <range>/<total>` header (`None` when absent,
+/// not `bytes`, or `*`).
+fn parse_content_range_total(headers: &http::HeaderMap) -> Option<u64> {
+    let raw = headers.get(http::header::CONTENT_RANGE)?.to_str().ok()?.trim();
+    let rest = raw.strip_prefix("bytes").or_else(|| raw.get(..5).filter(|p| p.eq_ignore_ascii_case("bytes")).map(|_| &raw[5..]))?.trim_start();
+    let (_, total) = rest.split_once('/')?;
+    total.trim().parse().ok()
 }
 
 /// MIME Sniffing "rules for identifying an unknown MIME type" (sniff-scriptable flag set) for a

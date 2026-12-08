@@ -349,14 +349,76 @@ function serial(ctx, run, page = ctx.page) {
   return mine;
 }
 
+async function findPopupFrame(ctx, href, token) {
+  const flatFrames = (node, out = []) => {
+    out.push(node.frame);
+    for (const c of node.childFrames ?? []) flatFrames(c, out);
+    return out;
+  };
+  for (const p of ctx.context.pages()) {
+    if (p === ctx.page) continue;
+    const session = await ctx.sessionOf(p).catch(() => null);
+    if (!session) continue;
+    const ft = await session.send('Page.getFrameTree').catch(() => null);
+    if (!ft?.frameTree) continue;
+    const frames = flatFrames(ft.frameTree);
+    const matches = frames.filter((f) => f.parentId && f.url === href);
+    if (!matches.length) continue;
+    let target = matches[0];
+    if (matches.length > 1 && token) {
+      const ctxs = [];
+      const onCtx = (e) => ctxs.push(e.context);
+      session.on('Runtime.executionContextCreated', onCtx);
+      await session.send('Runtime.disable').catch(() => {});
+      await session.send('Runtime.enable').catch(() => {});
+      await sleep(10);
+      session.off('Runtime.executionContextCreated', onCtx);
+      for (const m of matches) {
+        const dc = ctxs.find((c) => c.auxData?.isDefault && c.auxData?.frameId === m.id);
+        if (!dc) continue;
+        const r = await session.send('Runtime.evaluate', { contextId: dc.id, expression: 'window.__pyroTdPopupToken ?? null', returnByValue: true }).catch(() => null);
+        if (r?.result?.value === token) { target = m; break; }
+      }
+    }
+    const byId = new Map(frames.map((f) => [f.id, f]));
+    let map = IDENTITY;
+    for (let cur = target; cur?.parentId; cur = byId.get(cur.parentId)) {
+      const owner = await session.send('DOM.getFrameOwner', { frameId: cur.id }).catch(() => null);
+      if (!owner?.backendNodeId) break;
+      const resolved = await session.send('DOM.resolveNode', { backendNodeId: owner.backendNodeId }).catch(() => null);
+      if (!resolved?.object?.objectId) break;
+      const res = await session.send('Runtime.callFunctionOn', {
+        objectId: resolved.object.objectId,
+        functionDeclaration: `function () { return (${measureFrameElement.toString()})(this); }`,
+        returnByValue: true,
+      }).catch(() => null);
+      if (res?.result?.value) map = compose(res.result.value, map);
+    }
+    return { session, map };
+  }
+  return null;
+}
+
 const keyboardOf = (ctx) => keyboard(ctx.page, ctx.session, ctx.shared('kbd-held', () => new Set()));
 
 export const commands = {
   click: (ctx, c) => serial(ctx, async () => {
+    if (c.popupFrameHref) {
+      const target = await findPopupFrame(ctx, c.popupFrameHref, c.popupFrameToken);
+      if (!target) throw new Error('no such popup frame');
+      const at = apply(target.map, c.at.x, c.at.y);
+      await target.session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+      await target.session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+      return;
+    }
     const page = c.at.window ? await ctx.windowPage({ window: c.at.window }) : ctx.page;
     if (!page) throw new Error('no such window');
     if (c.at.frame === undefined) {
-      await page.mouse.click(c.at.x, c.at.y);
+      let at = { x: c.at.x, y: c.at.y };
+      if (!c.at.window && ctx.frame && ctx.frame !== page.mainFrame()) {
+        at = apply(await ctx.off(), at.x, at.y);
+      }
+      await page.mouse.click(at.x, at.y);
       return;
     }
     const m = await frameMap(await markedFrame(page, c.at.frame));

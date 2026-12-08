@@ -229,6 +229,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                             return Err(eval_refused(s, eval_error.as_ref()));
                         }
                     }
+                    crate::csp::note_eval_source_url(s, &text);
                     s.string(&text)
                 }
                 None => s.null(),
@@ -239,7 +240,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let code = crate::util::dom_string(a.get(1))?;
             let rest: Vec<Value<'_>> = a.iter().skip(2).collect();
             let Ok(page) = crate::target::page_of(s) else { return Ok(s.boolean(true)) };
-            Ok(s.boolean(can_compile(s, &page, &kind, &code, &rest)?))
+            let allowed = can_compile(s, &page, &kind, &code, &rest)?;
+            if allowed && (kind == "eval" || kind == "function") {
+                crate::csp::note_eval_source_url(s, &code);
+            }
+            Ok(s.boolean(allowed))
         })?;
         s.set_compile_strings_hooks(code_for_eval, can_compile_fn);
         if let Ok(page) = crate::target::page_of(s) {

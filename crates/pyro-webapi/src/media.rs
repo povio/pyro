@@ -1671,8 +1671,19 @@ fn fetched(
         // A server that ignored the `Range` answers 200 from the start.
         Ok(r) if seek.start > 0 && r.status != 206 => Err(FORMAT_ERROR),
         Ok(r) if (200..300).contains(&r.status) && !r.body.is_empty() => {
+            let received = r.body.len() as u64;
             match media_format::probe_part(&r.body, r.partial.map(|p| p.total), seek.start) {
                 PartProbe::Done(probe) => {
+                    if probe.is_err()
+                        && r.status == 206
+                        && seek.count < media_format::MAX_SEEKS
+                        && r.partial.and_then(|p| p.total).is_some_and(|t| seek.start.saturating_add(received) < t)
+                    {
+                        let url = peek(page, node, |st| st.current_src.clone());
+                        let next = Seek { start: seek.start.saturating_add(received), count: seek.count + 1 };
+                        start_fetch(page, node, generation, Resource::Url(url), source, next);
+                        return;
+                    }
                     // From the start of the resource: what frames decode from.
                     if seek.start == 0 {
                         body = Some((r.body, r.clean));

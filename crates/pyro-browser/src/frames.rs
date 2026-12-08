@@ -4373,6 +4373,14 @@ impl Browser {
                 if let Some(mut doc) = self.doc_mut(key) {
                     doc.committing_sandbox = queued_sandbox;
                 }
+                let trimmed_raw = raw.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\r' | ' ' | '\x0C'));
+                if trimmed_raw.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                    && trimmed_raw.contains(['\n', '\r', '\t'])
+                    && url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                {
+                    self.pending_data_urls.retain(|(k, _, _)| *k != key);
+                    self.pending_data_urls.push((key, url.clone(), trimmed_raw.to_owned()));
+                }
                 self.navigate_frame_with_handling(
                     key,
                     NavigateOpts {

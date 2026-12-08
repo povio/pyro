@@ -5154,7 +5154,11 @@ impl Io {
         sink: &SharedSink,
         _redirect: Option<ResponseHead>,
     ) -> Result<(), NetError> {
-        let (mime, body) = crate::data_url::parse(&req.url).ok_or(NetError::InvalidUrl)?;
+        let (mime, body) = match req.raw_data_url.as_deref() {
+            Some(raw) => crate::data_url::parse_raw_str(raw),
+            None => crate::data_url::parse(&req.url),
+        }
+        .ok_or(NetError::InvalidUrl)?;
         let mut headers = HeaderMap::new();
         if let Ok(v) = HeaderValue::from_str(&mime) {
             headers.insert(header::CONTENT_TYPE, v);

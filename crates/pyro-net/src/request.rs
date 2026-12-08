@@ -417,6 +417,9 @@ pub struct Request {
     pub cross_site_redirect: bool,
     /// Active `<script type="webbundle">` rule ID pinned when this request was constructed.
     pub web_bundle_pin: Option<u64>,
+    /// Unparsed `data:` URL preserving ASCII tabs/newlines inside the payload (for HTML container
+    /// navigations where WHATWG URL canonicalization would otherwise strip them before decoding).
+    pub raw_data_url: Option<String>,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -609,6 +612,7 @@ impl Request {
             initial_site: crate::referrer::FetchSite::None,
             cross_site_redirect: false,
             web_bundle_pin: None,
+            raw_data_url: None,
         }
     }
 

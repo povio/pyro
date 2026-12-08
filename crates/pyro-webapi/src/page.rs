@@ -237,6 +237,8 @@ pub struct PageDom {
     pending_release: RefCell<Vec<NodeId>>,
     /// (DOM version, removal count) seen by the last `after_task`.
     after_task_stamp: Cell<Option<(u64, u64)>>,
+    /// `(body, background attr)` last flushed for `<body background="...">` layout image discovery.
+    flushed_body_bg: RefCell<Option<(NodeId, String)>>,
     /// The document timeline's current time (ms) as this task first read it: it does not
     /// advance within a task (Web Animations: timelines update once per frame), so two reads
     /// in one task agree. Cleared at each task checkpoint.
@@ -1817,6 +1819,7 @@ impl PageDom {
             collection_members: RefCell::default(),
             pending_release: RefCell::new(Vec::new()),
             after_task_stamp: Cell::new(None),
+            flushed_body_bg: RefCell::new(None),
             timeline_time: Cell::new(None),
             current_script: Cell::new(None),
             current_script_document: Cell::new(None),
@@ -4123,6 +4126,27 @@ impl PageDom {
         }
     }
 
+    /// Flushes layout once when `<body>` carries a `background` attribute so the renderer discovers
+    /// and fetches the legacy background image even in unrendered headless frames.
+    fn flush_body_background(&self) {
+        let bg = {
+            let dom = self.dom.borrow();
+            dom.body(self.document()).ok().flatten().and_then(|body| {
+                dom.get_attribute(body, "background")
+                    .ok()
+                    .flatten()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|v| (body, v.to_owned()))
+            })
+        };
+        if let Some((body, val)) = bg {
+            if self.flushed_body_bg.borrow().as_ref() != Some(&(body, val.clone())) {
+                *self.flushed_body_bg.borrow_mut() = Some((body, val));
+                let _ = self.layout().bounding_client_rect(&self.dom.borrow(), body);
+            }
+        }
+    }
+
     fn apply_cached_stylesheets(&self) {
         if self.cached_stylesheets.borrow().is_empty()
             || self.dom.try_borrow_mut().is_err()
@@ -4861,6 +4885,7 @@ impl PageDom {
         self.resolve_inline_styles();
         // pyro: and the `on*` attributes the parser made, under a policy ([`crate::handlers::drain_inline_checked`]).
         crate::handlers::drain_inline_checked(self);
+        self.flush_body_background();
         // The DOM as this checkpoint saw it (the checkpoint's idle check
         // asks first, so asking does not consume a change).
         if let Ok(dom) = self.dom.try_borrow() {
