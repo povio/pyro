@@ -1244,6 +1244,24 @@ impl StyleEngine {
         (crate::stylo::serialize(&base, property)? != crate::stylo::serialize(&sampled, property)?).then_some(sampled)
     }
 
+    /// Cascades `effects` at the transitions origin on top of `base` (without mutating cached
+    /// document styles).
+    pub fn cascade_transition_effects(
+        &self,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        base: &style::properties::ComputedValues,
+        effects: &[crate::animation::Effect],
+    ) -> Option<crate::timing::StyleSnapshot> {
+        let stylo_pseudo = pseudo.map(Self::to_stylo_pseudo);
+        self.external.borrow().as_ref()?.0.cascade_transition_effects(
+            crate::snapshot::render_key(el),
+            stylo_pseudo.as_ref(),
+            base,
+            effects,
+        )
+    }
+
     /// Re-cascades `el`'s current style with overridden `font-size` / `line-height` / root
     /// `font-size` when `el` uses font-relative units.
     pub fn resampled_font_style(

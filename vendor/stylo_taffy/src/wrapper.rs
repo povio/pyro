@@ -67,6 +67,9 @@ bitflags! {
         /// it scrollbars are overlay scrollbars, which take no space.
         const CLASSIC_SCROLLBARS = 1 << 15;
         const IS_AUDIO_CONTROL = 1 << 16;
+        /// pyro: an anonymous fieldset content box inherits `height` (but not `min-height`/`max-height`)
+        /// from the outer `<fieldset>` (HTML § 15.3.13).
+        const IGNORE_BLOCK_MIN_MAX = 1 << 17;
     }
 }
 
@@ -445,7 +448,8 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
         // pyro: `min-height` (block-axis min-size) does not apply to table cells (CSS 2.1 §10.7;
         // Chromium ignores it: WPT `flex-align-baseline-table-001`, `grid-align-baseline-table-001`).
         if !size.height.is_auto()
-            && self.effective_display().inside() == stylo::DisplayInside::TableCell
+            && (self.flags.contains(StyleFlags::IGNORE_BLOCK_MIN_MAX)
+                || self.effective_display().inside() == stylo::DisplayInside::TableCell)
         {
             size.height = taffy::style_helpers::auto();
         }
@@ -458,10 +462,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             return taffy::Size::auto();
         }
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let mut size = self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
-        })
+        });
+        if self.flags.contains(StyleFlags::IGNORE_BLOCK_MIN_MAX) {
+            size.height = taffy::style_helpers::auto();
+        }
+        size
     }
 
     #[inline]

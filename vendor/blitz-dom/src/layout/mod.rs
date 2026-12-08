@@ -259,6 +259,8 @@ pub(crate) struct LayoutPassState<'doc> {
     /// height, size): a parent that hands one back as a known size hands back the result.
     calc_size_results: Vec<(NodeId, u8, f32, Option<f32>)>,
     try_styles: std::collections::HashMap<NodeId, style::servo_arc::Arc<style::properties::ComputedValues>>,
+    /// pyro: `<fieldset>` whose flex/grid anonymous content box ignores outer `min-height`/`max-height`.
+    fieldset_unconstrained: Option<NodeId>,
     /// pyro: the scrollable overflow rect of the scroll container whose out-of-flow boxes are being placed.
     oof_scrollable: Option<(NodeId, taffy::Rect<f32>)>,
     try_options: std::cell::RefCell<std::collections::HashMap<(Option<crate::NodeId>, usize), ([usize; 5], usize)>>,
@@ -368,6 +370,7 @@ impl<'doc> LayoutPassState<'doc> {
             column_spanners: None,
             calc_size_results: Vec::new(),
             try_styles: Default::default(),
+            fieldset_unconstrained: None,
             oof_scrollable: None,
             try_options: Default::default(),
             multicol_percent_height: None,
@@ -1557,28 +1560,55 @@ impl LayoutPassState<'_> {
         inputs: taffy::tree::LayoutInput,
         layout: impl Fn(&mut Self, taffy::tree::LayoutInput) -> taffy::tree::LayoutOutput,
     ) -> taffy::tree::LayoutOutput {
-        use taffy::{BlockItemStyle, MaybeResolve};
+        use taffy::{BlockItemStyle, CoreStyle, MaybeMath, MaybeResolve};
         let dom_id = dom_node_id(node_id);
-        let Some(legend_id) = self.doc.fieldset_rendered_legend(dom_id) else {
+        if !self.nodes[dom_id].is_fieldset() {
             return layout(self, inputs);
-        };
-        // Temporarily detach the rendered legend (which `place_rendered_legend` placed at index 0)
-        // so the flex/grid algorithm lays out only the fieldset's content items.
-        let removed = {
-            let mut children = self.nodes[dom_id].layout_children.borrow_mut();
-            let list = children.as_mut().unwrap();
-            let idx = list.iter().position(|&c| c == legend_id);
-            idx.map(|i| (i, list.remove(i)))
-        };
-        let Some((legend_idx, _)) = removed else {
-            return layout(self, inputs);
-        };
+        }
 
         let style = self.get_core_container_style(node_id);
         let border = style.border().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
         let padding = style.padding().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
         let direction = style.direction();
+        let bp_h = border.vertical_axis_sum() + padding.vertical_axis_sum();
+        let content_box_adjust = if style.box_sizing() == taffy::BoxSizing::ContentBox { bp_h } else { 0.0 };
+        let outer_min_h = style
+            .min_size()
+            .height
+            .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+            .map(|h| h + content_box_adjust);
+        let outer_max_h = style
+            .max_size()
+            .height
+            .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+            .map(|h| h + content_box_adjust);
         drop(style);
+
+        let removed = self.doc.fieldset_rendered_legend(dom_id).and_then(|legend_id| {
+            // Temporarily detach the rendered legend (which `place_rendered_legend` placed at index 0)
+            // so the flex/grid algorithm lays out only the fieldset's content items.
+            let mut children = self.nodes[dom_id].layout_children.borrow_mut();
+            let list = children.as_mut().unwrap();
+            let idx = list.iter().position(|&c| c == legend_id);
+            idx.map(|i| {
+                list.remove(i);
+                (legend_id, i)
+            })
+        });
+        if removed.is_none() && outer_min_h.is_none() && outer_max_h.is_none() {
+            return layout(self, inputs);
+        }
+
+        let prev_unconstrained = self.fieldset_unconstrained;
+        self.fieldset_unconstrained = Some(node_id);
+        let Some((legend_id, legend_idx)) = removed else {
+            let mut output = layout(self, inputs);
+            self.fieldset_unconstrained = prev_unconstrained;
+            if inputs.known_dimensions.height.is_none() {
+                output.size.height = output.size.height.maybe_clamp(outer_min_h, outer_max_h).max(bp_h);
+            }
+            return output;
+        };
         let legend_taffy_id = taffy_node_id(legend_id);
         let legend_style = self.get_core_container_style(legend_taffy_id);
         let legend_margin_raw = legend_style.margin();
@@ -1674,6 +1704,7 @@ impl LayoutPassState<'_> {
             }
         }
         let mut output = layout(self, inner_inputs);
+        self.fieldset_unconstrained = prev_unconstrained;
 
         let legend_min_outer_w = legend_out.size.width + ml + mr + border.horizontal_axis_sum() + padding.horizontal_axis_sum();
         if inputs.known_dimensions.width.is_none() && output.size.width < legend_min_outer_w {
@@ -1746,6 +1777,9 @@ impl LayoutPassState<'_> {
         if let Some(list) = self.nodes[dom_id].layout_children.borrow_mut().as_mut() {
             let idx = legend_idx.min(list.len());
             list.insert(idx, legend_id);
+        }
+        if inputs.known_dimensions.height.is_none() {
+            output.size.height = output.size.height.maybe_clamp(outer_min_h, outer_max_h).max(bp_h + extra);
         }
         output
     }
@@ -4073,6 +4107,9 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             if let Some(value) = self.try_styles.get(&node_id) {
                 style.style.use_fallback(value);
             }
+        }
+        if self.fieldset_unconstrained == Some(node_id) {
+            style.flags.insert(stylo_taffy::StyleFlags::IGNORE_BLOCK_MIN_MAX);
         }
         style
     }

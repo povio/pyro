@@ -297,8 +297,7 @@ impl Drop for BlitzGeometry {
 }
 
 /// pyro-dom's render tree as pyro-render takes it.
-/// pyro-dom's animated values as pyro-render takes them.
-pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_render::AnimationFrame {
+fn animation_effect(e: &pyro_dom::animation::Effect) -> pyro_render::animation::Effect {
     use pyro_dom::animation as a;
     use pyro_render::animation as b;
     let composite = |c: a::Composite| match c {
@@ -306,7 +305,7 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
         a::Composite::Add => b::Composite::Add,
         a::Composite::Accumulate => b::Composite::Accumulate,
     };
-    let effect = |e: &a::Effect| b::Effect {
+    b::Effect {
         keyframes: match &e.keyframes {
             a::Keyframes::Css { name, easing, composite: c } => {
                 b::Keyframes::Css { name: style::Atom::from(&**name), easing: easing.clone(), composite: composite(*c) }
@@ -339,7 +338,13 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
             duration_ms: t.duration_ms,
             pseudo: t.pseudo,
         }),
-    };
+    }
+}
+
+/// pyro-dom's animated values as pyro-render takes them.
+pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_render::AnimationFrame {
+    use pyro_render::animation as b;
+    let effect = animation_effect;
     frame
         .elements
         .iter()
@@ -1635,6 +1640,17 @@ impl GeometrySource for BlitzGeometry {
         root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<pyro_dom::timing::StyleSnapshot> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_transition_style(self.page, key, pseudo, custom_chain, size, line_height, root_size))
+    }
+
+    fn cascade_transition_effects(
+        &self,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        base: &style::properties::ComputedValues,
+        effects: &[pyro_dom::animation::Effect],
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        let converted: Vec<_> = effects.iter().map(animation_effect).collect();
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.cascade_transition_effects(self.page, key, pseudo, base, &converted))
     }
 
     fn element_timing_style(

@@ -760,6 +760,21 @@ struct RevertedSet {
     custom: PrecomputedHashMap<Name, (CascadePriority, RevertKind)>,
 }
 
+#[inline]
+fn revert_cycle(
+    prev_priority: CascadePriority,
+    prev_kind: RevertKind,
+    priority: CascadePriority,
+    kind: RevertKind,
+) -> bool {
+    prev_kind == RevertKind::Rule
+        && kind == RevertKind::Layer
+        && prev_priority.cascade_level().is_important()
+        && !priority.cascade_level().is_important()
+        && priority.cascade_level().origin().origin() == prev_priority.cascade_level().origin().origin()
+        && priority.layer_order() > prev_priority.layer_order()
+}
+
 #[derive(Default)]
 struct SeenSubstitutionFunctions<'a> {
     /// The boolean means whether the value may have references. If false, we don't need to bother
@@ -1223,16 +1238,31 @@ impl<'a> Cascade<'a> {
             );
         }
         let can_skip_apply = match declaration.get_css_wide_keyword() {
-            Some(keyword) => {
+            Some(mut keyword) => {
                 if let Some(revert_kind) = keyword.revert_kind() {
-                    // We intentionally don't want to insert it into
-                    // `self.seen.longhands`, `reverted` takes care of rejecting
-                    // other declarations as needed.
-                    self.reverted.longhands_set.insert(longhand_id);
-                    self.reverted
-                        .longhands
-                        .insert(longhand_id, (priority, revert_kind));
-                    return;
+                    // Break `revert-rule !important` <-> `revert-layer` cycles per CSS Cascade 5.
+                    if let Some(&(prev_priority, prev_kind)) = self.reverted.longhands.get(&longhand_id)
+                        && revert_cycle(prev_priority, prev_kind, priority, revert_kind)
+                    {
+                        self.reverted.longhands_set.remove(longhand_id);
+                        self.reverted.longhands.remove(&longhand_id);
+                        keyword = CSSWideKeyword::Unset;
+                        declaration = std::borrow::Cow::Owned(PropertyDeclaration::CSSWideKeyword(
+                            super::WideKeywordDeclaration {
+                                id: longhand_id,
+                                keyword,
+                            },
+                        ));
+                    } else {
+                        // We intentionally don't want to insert it into
+                        // `self.seen.longhands`, `reverted` takes care of rejecting
+                        // other declarations as needed.
+                        self.reverted.longhands_set.insert(longhand_id);
+                        self.reverted
+                            .longhands
+                            .insert(longhand_id, (priority, revert_kind));
+                        return;
+                    }
                 }
 
                 let inherited = longhand_id.inherited();
@@ -2068,10 +2098,17 @@ impl<'a> Cascade<'a> {
             },
             CustomDeclarationValue::CSSWideKeyword(keyword) => match keyword.revert_kind() {
                 Some(revert_kind) => {
-                    self.seen.custom.var.remove(name);
-                    self.reverted
-                        .custom
-                        .insert(name.clone(), (priority, revert_kind));
+                    if let Some(&(prev_priority, prev_kind)) = self.reverted.custom.get(name)
+                        && revert_cycle(prev_priority, prev_kind, priority, revert_kind)
+                    {
+                        self.reverted.custom.remove(name);
+                        self.seen.custom.var.insert(name, false);
+                    } else {
+                        self.seen.custom.var.remove(name);
+                        self.reverted
+                            .custom
+                            .insert(name.clone(), (priority, revert_kind));
+                    }
                 },
                 None => match keyword {
                     CSSWideKeyword::Initial => {
@@ -3147,7 +3184,13 @@ fn substitute_all(
                 continue;
             }
             if let Some(kind) = declaration.decl.get_css_wide_keyword().and_then(|k| k.revert_kind()) {
-                reverted.insert(id, (priority, kind));
+                if let Some(&(previous, prev_kind)) = reverted.get(&id)
+                    && revert_cycle(previous, prev_kind, priority, kind)
+                {
+                    visited.insert(id);
+                } else {
+                    reverted.insert(id, (priority, kind));
+                }
                 continue;
             }
             visited.insert(id);

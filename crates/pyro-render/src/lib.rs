@@ -4647,6 +4647,19 @@ impl Renderer {
         mirror.doc.sampled_transition_style(node, pseudo, &resolved_chain, size, line_height, root_size)
     }
 
+    pub fn cascade_transition_effects(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        base: &style::properties::ComputedValues,
+        effects: &[animation::Effect],
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        let mirror = self.mirrors.get(&page)?;
+        let node = mirror.node(key)?;
+        mirror.doc.cascade_transition_effects(node, pseudo, base, effects)
+    }
+
     /// The element or pseudo's timing properties with the renderer's suppression rule omitted.
     pub fn element_timing_style(
         &self, page: u64, key: u64, pseudo: Option<&style::selector_parser::PseudoElement>,

@@ -8134,6 +8134,58 @@ impl Layout {
             .map(|(value, basis)| value.to_used_value(basis).map_or(0.0, Au::to_f64_px))
     }
 
+    /// Whether `el` (or a `position: sticky` ancestor below `scroller`) is currently stuck
+    /// along X or Y inside `scroller`, so `scroll-padding` on `scroller` does not pull it.
+    fn target_stuck_in_scroller(&self, dom: &Dom, el: NodeId, scroller: NodeId) -> (bool, bool) {
+        let mut any_sticky = false;
+        let mut cur = Some(el);
+        while let Some(n) = cur {
+            if n == scroller {
+                break;
+            }
+            if self.computed(dom, n).position == Position::Sticky {
+                any_sticky = true;
+                break;
+            }
+            cur = flat_parent_element(dom, n);
+        }
+        if !any_sticky {
+            return (false, false);
+        }
+        let sticky = self.sticky_map(dom);
+        let mut memo = FxHashMap::default();
+        let (mut stuck_x, mut stuck_y) = (false, false);
+        let mut cur = Some(el);
+        while let Some(n) = cur {
+            if n == scroller {
+                break;
+            }
+            if sticky.contains_key(&n) {
+                let (dx, dy) = self.sticky_delta(dom, n, &|k| sticky.get(&k).copied(), &|k| self.layout_box(dom, k), &mut memo);
+                if dx != 0.0 || dy != 0.0 {
+                    // Check that `scroller` is the first scroll container on `n`'s ancestor chain.
+                    let mut p = dom.parent_element(n).ok().flatten();
+                    while let Some(a) = p {
+                        let Some(c) = self.style.computed(dom, a) else {
+                            p = dom.parent_element(a).ok().flatten();
+                            continue;
+                        };
+                        if c.scroll_container {
+                            if a == scroller {
+                                stuck_x |= dx != 0.0;
+                                stuck_y |= dy != 0.0;
+                            }
+                            break;
+                        }
+                        p = dom.parent_element(a).ok().flatten();
+                    }
+                }
+            }
+            cur = flat_parent_element(dom, n);
+        }
+        (stuck_x, stuck_y)
+    }
+
     /// pyro: whether `el` is in contents a `content-visibility: hidden` ancestor skips. The engine
     /// displays them, and a geometry query lays them out (unpainted, `layout_box`), but nothing
     /// scrolls to them: Chromium does not activate a hidden lock for scrollIntoView or a fragment
@@ -8266,7 +8318,10 @@ impl Layout {
                 let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, any_axes) } else { (offset_x, offset_y) };
                 target_owns_snap_area = false;
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
-                let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
+                let [mut pl, mut pt, mut pr, mut pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
+                let (stuck_x, stuck_y) = self.target_stuck_in_scroller(dom, el, node);
+                if stuck_x { pl = 0.0; pr = 0.0; }
+                if stuck_y { pt = 0.0; pb = 0.0; }
                 let left = (axes.x || explicit)
                     .then(|| offset_x(x - pl, width, (port_width - pl - pr).max(0.0), self.scroll_left(node) as i64))
                     .flatten();

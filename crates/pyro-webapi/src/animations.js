@@ -998,12 +998,15 @@
       cover: [start, end], contain: [c0, c1], entry: [start, c0], exit: [c1, end],
       'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end], scroll: scrollRange,
     };
+    let zoomVal = null;
+    const zoomTarget = a.rangeTarget || a.cssOwner || (a.effect && a.effect.target) || state[3] || null;
+    const zoom = () => (zoomVal === null ? (zoomVal = zoomTarget ? native.elementZoom(zoomTarget) : 1) : zoomVal);
     const at = (r, dflt) => {
       if (r === 'normal') return dflt;
       const [lo, hi] = r.rangeName === null || st.subject === null ? [start, end] : named[r.rangeName];
       const px = r.offset[1] === 'percent' ? (r.offset[0] === 0 ? lo : r.offset[0] === 100 ? hi : lo + (hi - lo) * r.offset[0] / 100)
-        : r.offset[1] === 'calc' ? lo + (hi - lo) * r.offset[0] / 100 + r.offset[2]
-        : lo + r.offset[0];
+        : r.offset[1] === 'calc' ? lo + (hi - lo) * r.offset[0] / 100 + r.offset[2] * zoom()
+        : lo + r.offset[0] * zoom();
       return (px - start) / length * 100;
     };
     return [at(rs, 0), at(re, 100)];
@@ -2155,6 +2158,11 @@
   }
 
   function track(a) {
+    // Disowned CSS animations/transitions join the free-animation order when first played/started.
+    if (a.cssFreePending && playStateOf(a) !== 'idle') {
+      a.seq = ++sequence;
+      a.cssFreePending = false;
+    }
     live.add(a.self);
   }
 
@@ -2966,13 +2974,13 @@
     if (text === 'none') timeline = null;
     else if (text === 'auto') timeline = documentTimeline;
     else timeline = cssTimeline(text, source, null);
-    return triggerSpec(timeline, as, ae, vs, ve);
+    return { ...triggerSpec(timeline, as, ae, vs, ve), target: source };
   }
   function triggerWithin(spec, [rs, re]) {
     if (isTimeBased(spec.timeline)) return true;
     const now = timelineTime(spec.timeline);
     if (now === null) return false;
-    const r = rangeOffsets({ timeline: spec.timeline, rangeStart: rs, rangeEnd: re }) || [0, 100];
+    const r = rangeOffsets({ timeline: spec.timeline, rangeStart: rs, rangeEnd: re, rangeTarget: spec.target }) || [0, 100];
     return now >= r[0] && now <= r[1];
   }
   // Detaches `a` from its trigger, leaving it as it is.
@@ -3224,6 +3232,7 @@
       const gone = animations.get(object);
       if (gone) {
         gone.cssOwner = null;
+        gone.cssFreePending = true;
         unbindTrigger(gone);
         if (endedWhilePending(gone)) finishEndedCss(gone);
         else if (gone.css === CSS_ANIMATION || playStateOf(gone) !== 'finished') cancel(gone);

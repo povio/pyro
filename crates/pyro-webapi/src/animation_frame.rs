@@ -927,10 +927,24 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             _ => longhand_impact(t.name()),
         });
         // An effect script gave the object replaces the transition's.
-        let (el, keyframes) = match overrides.get(&t.id()) {
-            Some(s) if !s.keyframes.frames.is_empty() => (s.el.unwrap_or(t.el()), s.keyframes.clone()),
-            _ => (t.el(), keyframes),
+        let (el, keyframes, composite, iteration_accumulate) = match overrides.get(&t.id()) {
+            Some(s) if s.replaced_keyframes || !s.keyframes.frames.is_empty() => (
+                s.el.unwrap_or(t.el()),
+                s.keyframes.clone(),
+                s.composite,
+                if s.iteration_accumulate { p.iteration } else { 0 },
+            ),
+            Some(s) => (
+                t.el(),
+                keyframes,
+                s.composite,
+                if s.iteration_accumulate { p.iteration } else { 0 },
+            ),
+            None => (t.el(), keyframes, Composite::Replace, 0),
         };
+        if keyframes.frames.is_empty() {
+            continue;
+        }
         // On the element's `::before`/`::after`/`::picker(select)`: at its transitions level.
         let level = match Pseudo::of(t.pseudo()) {
             Pseudo::PickerSelect => Level::PickerTransition,
@@ -944,8 +958,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             progress: p.progress,
             before: p.before,
             easing,
-            composite: Composite::Replace,
-            iteration_accumulate: 0,
+            composite,
+            iteration_accumulate,
             timeline: None,
         };
         visit(el, level, effect);
@@ -1329,6 +1343,29 @@ impl Source {
         let state = &page.animation_events;
         let (_, transitions) = state.try_timelines()?;
         if transitions.is_empty() { return None }
+        if let (Some(dom), Some(layout)) = (page.dom.try_borrow().ok(), page.try_layout()) {
+            if let Some(effects) = replaced_transition_effects(
+                state,
+                &transitions,
+                el,
+                pseudo,
+                self.now(&page),
+                Some(&page),
+                layout.style(),
+                &dom,
+                true,
+            ) {
+                let base = match pseudo {
+                    Some(p) => layout.style().pseudo_style(&dom, el, p, true)?,
+                    None => layout.style().stylo_style(&dom, el)?,
+                };
+                let cascaded = layout.style().cascade_transition_effects(el, pseudo, &base, &effects)?;
+                if pyro_dom::stylo::serialize(&base, longhand)? != pyro_dom::stylo::serialize(&cascaded, longhand)? {
+                    return Some(pyro_dom::animation::TransitionValue::Style(cascaded));
+                }
+                return None;
+            }
+        }
         let mut font_size = None;
         let mut line_height = None;
         let mut root_font_size = None;
@@ -1567,7 +1604,12 @@ pub(crate) fn sample_timeline_with(
     // browser, whose timeline time moves only at frames.
     let scripted = state.scripted.try_borrow().ok()?;
     let (sample, easing) = if let Some(effect) = scripted.values().find(|effect| effect.css == Some(t.id())) {
-        if effect.el != Some(el) || effect.pseudo != Pseudo::of(pseudo) || effect.scroll.is_some() || !effect.keyframes.frames.is_empty() {
+        if effect.el != Some(el)
+            || effect.pseudo != Pseudo::of(pseudo)
+            || effect.scroll.is_some()
+            || effect.replaced_keyframes
+            || !effect.keyframes.frames.is_empty()
+        {
             return None;
         }
         (progress(&effect.timing, effect.current(now)?, effect.rate)?, Some(effect.easing.as_deref().unwrap_or("linear")))
@@ -1581,6 +1623,107 @@ pub(crate) fn sample_timeline_with(
         (progress(&transition_timing(t), local, 1.0)?, Some(t.easing().unwrap_or("ease")))
     };
     pyro_dom::animation::transition_value(longhand, before, after, sample.progress, sample.before, easing, au_per_dev_px)
+}
+
+/// Live CSS transition effects on `(el, pseudo)` when any of them has script-replaced keyframes
+/// (`KeyframeEffect.setKeyframes`). `None` when none has replaced keyframes so callers can take the
+/// fast single-property path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replaced_transition_effects(
+    state: &crate::animation_events::State,
+    transitions: &[crate::animation_events::Timeline],
+    el: NodeId,
+    pseudo: Option<pyro_dom::style::PseudoElement>,
+    now: f64,
+    page: Option<&PageDom>,
+    style: &pyro_dom::style::StyleEngine,
+    dom: &pyro_dom::Dom,
+    require_same_after: bool,
+) -> Option<Vec<Effect>> {
+    let scripted = state.scripted.try_borrow().ok()?;
+    let removed = state.effect_removed.try_borrow().ok()?;
+    let target_pseudo = Pseudo::of(pseudo);
+    let targets_slot = |t: &crate::animation_events::Timeline, ov: Option<&Scripted>| {
+        let ov_el = ov.and_then(|s| s.el).unwrap_or_else(|| t.el());
+        let ov_pseudo = ov.map(|s| s.pseudo).unwrap_or_else(|| Pseudo::of(t.pseudo()));
+        ov_el == el && ov_pseudo == target_pseudo
+    };
+    let any_replaced = transitions.iter().any(|t| {
+        if !t.is_live() || t.has_ended() || removed.contains(&t.id()) {
+            return false;
+        }
+        let ov = scripted.values().find(|s| s.css == Some(t.id()));
+        targets_slot(t, ov) && ov.is_some_and(|s| s.replaced_keyframes || !s.keyframes.frames.is_empty())
+    });
+    if !any_replaced {
+        return None;
+    }
+    let current_style = if require_same_after {
+        let current = match pseudo {
+            None => style.stylo_style(dom, el),
+            Some(p) => style.pseudo_style(dom, el, p, false),
+        };
+        current.map(|c| match style.anchor_used(el) {
+            Some(px) => pyro_dom::animation::with_anchor_px(&c, &px, |_| true).unwrap_or(c),
+            None => c,
+        })
+    } else {
+        None
+    };
+    let mut effects = Vec::new();
+    for t in transitions.iter().filter(|t| t.is_live() && !t.has_ended() && !removed.contains(&t.id())) {
+        let ov = scripted.values().find(|s| s.css == Some(t.id()));
+        if !targets_slot(t, ov) {
+            continue;
+        }
+        let (p, easing, composite, iteration_accumulate, keyframes) = if let Some(s) = ov {
+            let local = match page {
+                Some(page) => s.current_on(page, now),
+                None => s.current(now),
+            };
+            let Some(local) = local else { continue };
+            let Some(p) = progress(&s.timing, local, s.rate) else { continue };
+            let keyframes = if s.replaced_keyframes || !s.keyframes.frames.is_empty() {
+                s.keyframes.clone()
+            } else {
+                let Some(kf) = t.keyframes() else { continue };
+                kf
+            };
+            if keyframes.frames.is_empty() {
+                continue;
+            }
+            (
+                p,
+                s.easing.clone(),
+                s.composite,
+                if s.iteration_accumulate { p.iteration } else { 0 },
+                keyframes,
+            )
+        } else {
+            if now - t.start_ms() >= t.delay_ms + t.duration_ms {
+                continue;
+            }
+            if let (Some(current), Some((_, after))) = (&current_style, t.styles.as_ref()) {
+                if !pyro_dom::animation::same_computed_value(t.name(), current, after) {
+                    continue;
+                }
+            }
+            let local = ((now - t.start_ms()) / FRAME_MS).floor().max(0.0) * FRAME_MS;
+            let Some(p) = progress(&transition_timing(t), local, 1.0) else { continue };
+            let Some(keyframes) = t.keyframes() else { continue };
+            (p, Some(Arc::from(t.easing().unwrap_or("ease"))), Composite::Replace, 0, keyframes)
+        };
+        effects.push(Effect {
+            keyframes: Keyframes::Text(keyframes),
+            progress: p.progress,
+            before: p.before,
+            easing,
+            composite,
+            iteration_accumulate,
+            timeline: None,
+        });
+    }
+    Some(effects)
 }
 
 impl PageDom {

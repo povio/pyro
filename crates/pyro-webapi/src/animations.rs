@@ -414,6 +414,20 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         .value())
     })?;
     natives.set_atom("timelineState", timeline_state.value())?;
+    let element_zoom = s.function("elementZoom", |s, _this, a| {
+        let page = page_of(s)?;
+        let Some(el) = crate::node::opt_node_arg(s, a.get(0), "target")? else {
+            return Ok(s.number(1.0));
+        };
+        let dom = page.dom.borrow();
+        let zoom = page
+            .layout()
+            .style()
+            .stylo_style(&dom, el)
+            .map_or(1.0, |st| f64::from(st.effective_zoom.value()));
+        Ok(s.number(zoom))
+    })?;
+    natives.set_atom("elementZoom", element_zoom.value())?;
     let named_timeline = s.function("namedTimeline", |s, _this, a| {
         let page = page_of(s)?;
         let Some(target) = crate::node::opt_node_arg(s, a.get(0), "target")? else {

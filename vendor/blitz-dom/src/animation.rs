@@ -612,6 +612,105 @@ impl BaseDocument {
         }
         Some(style)
     }
+
+    /// pyro: cascades `effects` at the transitions origin on top of `base` (using `base` as the
+    /// underlying style for `add`/`accumulate` composite and implicit keyframes, so `UA !important`
+    /// declarations still win while normal/author rules are overridden). Returns `None` when none of
+    /// the effects produce an animated value.
+    pub fn cascade_transition_effects(
+        &self,
+        id: NodeId,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        base: &ComputedValues,
+        effects: &[Effect],
+    ) -> Option<ServoArc<ComputedValues>> {
+        if effects.is_empty() {
+            return None;
+        }
+        let node = self.get_node(id)?;
+        let _thread = crate::stylo::LayoutThreadScope::enter();
+        let guard = self.guard.read();
+        let shared = SharedStyleContext {
+            traversal_flags: TraversalFlags::empty(),
+            stylist: &self.stylist,
+            options: GLOBAL_STYLE_DATA.options.clone(),
+            guards: StylesheetGuards::same(&guard),
+            visited_styles_enabled: true,
+            animations: self.animations.clone(),
+            current_time_for_animations: 0.0,
+            snapshot_map: &self.snapshots,
+            registered_speculative_painters: &crate::stylo::RegisteredPaintersImpl,
+        };
+        let mut thread = ThreadLocalStyleContext::new();
+        let mut context = StyleContext { shared: &shared, thread_local: &mut thread };
+        let primary = if pseudo.is_some() {
+            Some(
+                node.primary_styles()
+                    .map(|s| (*s).clone())
+                    .or_else(|| self.resolve_undisplayed_style(id))?,
+            )
+        } else {
+            None
+        };
+        let pseudo_info = pseudo.and_then(|p| primary.clone().map(|prim| (p.clone(), prim)));
+        let base_key = BaseKey {
+            rules: base.rules().clone(),
+            parent: 0,
+            base_style: ServoArc::new(base.clone()),
+            siblings: SiblingDependency::capture(base.flags, node, &mut context.thread_local.tree_counting_caches),
+            pseudo: pseudo_info.clone(),
+        };
+        let mut easings = FxHashMap::default();
+        let mut map = AnimationValueMap::default();
+        for effect in effects {
+            let resolved = resolve(self, node, &base_key, &effect.keyframes, None, &mut context, &mut easings);
+            let progress = match &effect.easing {
+                Some(text) => match easing(&mut easings, text) {
+                    Some(f) => calculate(&f, effect.progress, effect.before),
+                    None => effect.progress,
+                },
+                None => effect.progress,
+            };
+            for (i, (property, prop_base)) in resolved.properties.iter().enumerate() {
+                let underlying = map.get(property).cloned().or_else(|| prop_base.clone());
+                if let Some(value) = sample_property(
+                    &resolved,
+                    i,
+                    progress,
+                    underlying.as_ref(),
+                    effect.composite,
+                    effect.iteration_accumulate,
+                    effect.before,
+                    effect.range_offsets.as_deref(),
+                ) {
+                    map.insert(property.clone(), value);
+                }
+            }
+        }
+        if map.is_empty() {
+            return None;
+        }
+        let block = ServoArc::new(self.guard.wrap(PropertyDeclarationBlock::from_animation_value_map(&map)));
+        let rule_tree = shared.stylist.rule_tree();
+        let rules = rule_tree.remove_transition_rule_if_applicable(base.rules());
+        let rules = rule_tree
+            .update_rule_at_level(
+                CascadeLevel::new(CascadeOrigin::Transitions),
+                LayerOrder::root(),
+                Some(block.borrow_arc()),
+                &rules,
+                &shared.guards,
+                &mut false,
+            )
+            .unwrap_or(rules);
+        Some(cascade_for(
+            node,
+            pseudo_info.as_ref().map(|(p, prim)| (p, prim)),
+            &mut context,
+            rules,
+            base,
+        ))
+    }
     /// Replaces the document's sampled animations: the effects of each element
     /// in effect now (an element left out has none). Elements whose sampled
     /// values change are marked for restyle; the next `resolve` cascades them.

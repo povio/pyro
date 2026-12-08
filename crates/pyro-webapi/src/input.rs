@@ -3554,12 +3554,18 @@ fn resize_drag_move(page: &Rc<PageDom>, m: &MouseInput) -> bool {
     let dw = if drag.rtl { -dlx } else { dlx };
     let dh = dly;
     if drag.can_h {
+        let cur_w = (drag.start_w - drag.inset_w).max(0.0);
         let new_w = (drag.start_w + dw - drag.inset_w).max(0.0);
-        set_inline_style_prop(page, drag.el, "width", &format!("{new_w}px"));
+        if (new_w - cur_w).abs() > f64::EPSILON {
+            set_inline_style_prop(page, drag.el, "width", &format!("{new_w}px"));
+        }
     }
     if drag.can_v {
+        let cur_h = (drag.start_h - drag.inset_h).max(0.0);
         let new_h = (drag.start_h + dh - drag.inset_h).max(0.0);
-        set_inline_style_prop(page, drag.el, "height", &format!("{new_h}px"));
+        if (new_h - cur_h).abs() > f64::EPSILON {
+            set_inline_style_prop(page, drag.el, "height", &format!("{new_h}px"));
+        }
     }
     true
 }

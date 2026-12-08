@@ -1154,6 +1154,15 @@ pub trait GeometrySource {
         _root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<crate::timing::StyleSnapshot> { None }
 
+    /// Cascade transition effects on top of `base` at the transitions origin.
+    fn cascade_transition_effects(
+        &self,
+        _key: u64,
+        _pseudo: Option<&style::selector_parser::PseudoElement>,
+        _base: &style::properties::ComputedValues,
+        _effects: &[crate::animation::Effect],
+    ) -> Option<crate::timing::StyleSnapshot> { None }
+
     /// Authored timing values whose computation needs the element or its pseudo-element.
     fn element_timing_style(
         &self, _key: u64, _pseudo: Option<&style::selector_parser::PseudoElement>,

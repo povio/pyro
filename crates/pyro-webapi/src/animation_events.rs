@@ -2329,9 +2329,11 @@ fn start_transitions_of(
             // current value, and none starts when that already is the after-change value (the
             // running one is canceled; css-transitions-1 §3).
             let mut from = before.clone();
-            if let Some((id, sample)) = interrupted_value(state, el, pseudo, longhand, now, now_ms, style.app_units_per_device_pixel()) {
+            if let Some((id, sample)) = interrupted_value(state, dom, style, el, pseudo, longhand, before, now, now_ms) {
                 if pyro_dom::animation::same_computed_value(longhand, &sample, now) {
-                    starting.ended.insert(id);
+                    if let Some(id) = id {
+                        starting.ended.insert(id);
+                    }
                     continue;
                 }
                 from = sample;
@@ -2473,19 +2475,40 @@ fn reversed_portion(
 /// The running transition of `el`'s `pseudo`'s `longhand` that a new one interrupts and its
 /// current value (`au_per_dev_px`: the engine's device pixel), when that value is the transition's
 /// own ([`crate::animation_frame::interrupted_transition`]).
+#[allow(clippy::too_many_arguments)]
 fn interrupted_value(
     state: &State,
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
     el: NodeId,
     pseudo: Option<PseudoElement>,
     longhand: &str,
+    before: &StyleSnapshot,
     now: &StyleSnapshot,
     now_ms: f64,
-    au_per_dev_px: i32,
-) -> Option<(u64, StyleSnapshot)> {
+) -> Option<(Option<u64>, StyleSnapshot)> {
     let running = state.transitions.try_borrow().ok()?;
     let known = running.iter().find(|t| {
         t.el == el && t.pseudo == pseudo && t.name == longhand && t.live.get() && !t.ended.get()
-    })?;
+    });
+    if let Some(effects) = crate::animation_frame::replaced_transition_effects(
+        state,
+        &running,
+        el,
+        pseudo,
+        now_ms,
+        None,
+        style,
+        dom,
+        false,
+    ) {
+        let cascaded = style.cascade_transition_effects(el, pseudo, before, &effects)?;
+        if pyro_dom::animation::same_computed_value(longhand, before, &cascaded) {
+            return None;
+        }
+        return Some((known.map(|t| t.id), cascaded));
+    }
+    let known = known?;
     let (from, to) = known.styles.as_ref()?;
     if pyro_dom::animation::physical_property(longhand, to)
         != pyro_dom::animation::physical_property(longhand, now)
@@ -2496,8 +2519,9 @@ fn interrupted_value(
     if !original {
         return None;
     }
+    let au_per_dev_px = style.app_units_per_device_pixel();
     match pyro_dom::animation::transition_value(longhand, from, to, portion, false, Some("linear"), au_per_dev_px)? {
-        pyro_dom::animation::TransitionValue::Style(sample) => Some((known.id, sample)),
+        pyro_dom::animation::TransitionValue::Style(sample) => Some((Some(known.id), sample)),
         _ => None,
     }
 }
