@@ -400,7 +400,12 @@ impl ElementCx<'_, '_> {
     /// `corner-shape`); `true` for a plain rectangle.
     pub(super) fn own_shape_contains(&self, p: Point) -> bool {
         if let Some(shape) = self.border_shape() {
-            return super::clip_path::path_contains(&shape.outer_path(), Fill::NonZero, p);
+            let outer = shape.outer_path();
+            if super::clip_path::path_contains(&outer, Fill::NonZero, p) {
+                return true;
+            }
+            use kurbo::ParamCurveNearest as _;
+            return outer.segments().any(|seg| seg.nearest(p, 1e-3).distance_sq <= 1e-4);
         }
         if !self.frame.has_border_radius() {
             return true;
