@@ -1130,14 +1130,14 @@ fn parse_at_rule_with(
     }
     // pyro: an `@page` with an invalid page selector list (`:visited`) is dropped, and so is every
     // at-rule in its block but a margin rule (css-page-3 §4: only margin at-rules nest in `@page`).
-    let block = if lower == "page" {
-        page_selector(&prelude)?;
-        block.map(|b| strip_foreign_page_rules(&b))
+    let (prelude, block) = if lower == "page" {
+        let sel = page_selector(&prelude)?;
+        (sel, block.map(|b| strip_foreign_page_rules(&b)))
     } else {
-        block
+        let prelude = if lower == "import" { import_url_form(prelude.trim())? } else { collapse(&prelude) };
+        (prelude, block)
     };
     // `@name prelude {block}`, without a second space when the prelude is empty.
-    let prelude = if lower == "import" { import_url_form(prelude.trim())? } else { collapse(&prelude) };
     let head = if prelude.is_empty() { format!("@{name}") } else { format!("@{name} {prelude}") };
     let text = match block {
         // An empty descriptor block serializes as `{ }`.

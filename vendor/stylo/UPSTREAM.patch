@@ -8066,7 +8066,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = ""
 diff -ruN a/properties/mod.rs b/properties/mod.rs
 --- a/properties/mod.rs	2026-11-11 19:55:57
-+++ b/properties/mod.rs	2026-12-07 11:33:42
++++ b/properties/mod.rs	2026-12-08 19:40:48
 @@ -668,8 +668,12 @@
      /// Returns whether this property is animatable in a discrete way.
      #[inline]
@@ -8082,7 +8082,18 @@ diff -ruN a/properties/mod.rs b/properties/mod.rs
      }
  
      /// Converts from a LonghandId to an adequate NonCustomCSSPropertyId.
-@@ -853,11 +857,16 @@
+@@ -808,6 +812,10 @@
+             cssparser::Token::Ident(ident) => {
+                 if let Ok(wk) = CSSWideKeyword::from_ident(ident)
+                     && input.expect_exhausted().is_ok()
++                    && !matches!(
++                        context.property_declaration_context.property_id(),
++                        Some(PropertyIdRef::NonCustom(id)) if id == LonghandId::PageOrientation.into()
++                    )
+                 {
+                     parsed_wide_keyword(declarations, wk);
+                     let _ = input.seen_arbitrary_substitution_functions();
+@@ -853,11 +861,16 @@
      }
      saw_arbitrary_substitution_functions =
          saw_arbitrary_substitution_functions || input.seen_arbitrary_substitution_functions();

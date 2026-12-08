@@ -1199,6 +1199,7 @@ fn collect_layout_children_with_wrap(
         }
     }
 
+    let mut fallthrough_input = false;
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
@@ -1220,29 +1221,37 @@ fn collect_layout_children_with_wrap(
                 return;
             } else if matches!(type_attr, Some("checkbox" | "radio")) {
                 create_checkbox_input(doc, container_node_id);
-                // pyro: with `appearance: none` or `base`, checkbox/radio inputs can render `::before`,
-                // `::checkmark` (`base`), and `::after` pseudo-elements.
+                // pyro: with `appearance: none`, checkbox/radio inputs are non-replaced and lay out
+                // both pseudo-elements and light-DOM children (`pseudo-replaced-elements.html`).
+                // With `appearance: base`, they render `::before`, `::checkmark`, and `::after`.
                 let node = &doc.nodes[container_node_id];
                 let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
-                if matches!(
-                    appearance,
-                    Some(style::computed_values::appearance::T::None | style::computed_values::appearance::T::Base)
-                ) {
-                    if let Some(before) = node.before() {
-                        out.children.push(before);
-                    }
+                if appearance == Some(style::computed_values::appearance::T::None) {
+                    fallthrough_input = true;
+                } else {
                     if appearance == Some(style::computed_values::appearance::T::Base) {
+                        if let Some(before) = node.before() {
+                            out.children.push(before);
+                        }
                         if let Some(checkmark) = node.checkmark() {
                             out.children.push(checkmark);
                         }
+                        if let Some(after) = node.after() {
+                            out.children.push(after);
+                        }
                     }
-                    if let Some(after) = node.after() {
-                        out.children.push(after);
-                    }
+                    return;
                 }
-                return;
             }
         }
+        let el = if fallthrough_input {
+            doc.nodes[container_node_id].data.downcast_element().unwrap()
+        } else if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
+            el
+        } else {
+            return;
+        };
+        let tag_name = el.name.local.as_ref();
 
         // pyro: a non-drawable `<canvas>` is a replaced element; its fallback children
         // generate no boxes regardless of the canvas's `display` (e.g. `display: table`;

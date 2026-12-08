@@ -374,12 +374,10 @@ impl BaseDocument {
         if let Size::LengthPercentage(lp) = size {
             if endpoint != size {
                 let parent = self.non_anonymous_layout_parent(node)?;
-                let parent_style = parent.primary_styles()?;
-                let parent_position = parent_style.get_position();
                 let layout = self.physical_unrounded_layout(parent.id);
                 let available = if width {
                     layout.content_box_width()
-                } else if matches!(&parent_position.height, Size::LengthPercentage(l) if l.0.to_length().is_some()) {
+                } else if self.has_definite_height(parent) {
                     layout.content_box_height()
                 } else {
                     return None;
@@ -462,6 +460,23 @@ impl BaseDocument {
             parent = self.get_node(parent.layout_parent.get()?)?;
         }
         Some(parent)
+    }
+
+    fn has_definite_height<'a>(&'a self, mut node: &'a crate::Node) -> bool {
+        use style::values::computed::Size;
+        while let Some(styles) = node.primary_styles() {
+            match styles.get_position().height.prepared_size() {
+                Size::LengthPercentage(l) if l.0.to_length().is_some() => return true,
+                Size::LengthPercentage(_) => {
+                    let Some(parent) = self.non_anonymous_layout_parent(node) else {
+                        return false;
+                    };
+                    node = parent;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn sampled_basis_in_block_flow(&self, id: NodeId, width: bool, percent: Option<f32>, size: &style::values::computed::Size) -> Option<f32> {

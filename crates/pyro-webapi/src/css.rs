@@ -1087,7 +1087,6 @@ fn expose_on_style_properties_prototype(property: &str) -> bool {
             property,
             "size"
                 | "page-orientation"
-                | "font-stretch"
                 | "font-width"
                 | "grid-gap"
                 | "grid-column-gap"
@@ -2665,7 +2664,37 @@ impl JsClass for CssPageDescriptors {
             ("marks", "marks"),
             ("bleed", "bleed"),
         );
+        def.named(false, |s, st, name| {
+            let Some(property) = page_named_property(name) else { return Ok(None) };
+            if !st.allows(&property) || !st.exposes(&property) { return Ok(None); }
+            Ok(Some(s.string(&st.get(&property))))
+        });
+        def.named_setter(|_s, st, name, v| {
+            let Some(property) = page_named_property(name) else { return Ok(false) };
+            if !st.allows(&property) || !st.exposes(&property) { return Ok(false); }
+            let value = if v.is_null() { String::new() } else { dom_string(v)? };
+            st.set(&property, &value, false)?;
+            Ok(true)
+        });
     }
+}
+
+fn page_named_property(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let css = if name.contains('-') {
+        if name.starts_with("--") || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+            return None;
+        }
+        name.to_owned()
+    } else {
+        if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        camel_to_css(name)
+    };
+    css_property(&css).then_some(css)
 }
 
 rule_class!(CssMarginRule, "CSSMarginRule", CssRule, |def| {

@@ -2180,6 +2180,10 @@ impl JsClass for ComputedStyle {
             let Some(&i) = property_index_by_name().get(name) else { return Ok(None) };
             Ok(Some(PROPERTY_GETTERS[i / 16][i % 16](s, c)?))
         });
+        def.named(false, |s, c, name| {
+            let Some(&i) = property_index_by_name().get(name) else { return Ok(None) };
+            Ok(Some(PROPERTY_GETTERS[i / 16][i % 16](s, c)?))
+        });
     }
 }
 
