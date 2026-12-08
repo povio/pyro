@@ -5045,8 +5045,12 @@ impl Browser {
                 } else if let Some((old_origin, was_initial_blank)) = prev_top_frame {
                     // HTML "commit a navigation" / "reset the browsing context name":
                     // clear window.name on a cross-origin navigation in a top-level
-                    // browsing context (not from initial about:blank and not to about:blank).
-                    if !was_initial_blank
+                    // browsing context without a live opener (not from initial about:blank
+                    // and not to about:blank).
+                    let has_opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some()
+                        && !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared());
+                    if !has_opener
+                        && !was_initial_blank
                         && resource.url != "about:blank"
                         && (old_origin == "null" || origin == "null" || old_origin != origin)
                     {
@@ -5072,11 +5076,7 @@ impl Browser {
                     if origin != "null" {
                         if let Some(saved) = doc.main_frame.names_by_origin.get(&origin).cloned() {
                             doc.main_frame.name = saved;
-                        } else {
-                            doc.main_frame.name.clear();
                         }
-                    } else {
-                        doc.main_frame.name.clear();
                     }
                 }
             }
