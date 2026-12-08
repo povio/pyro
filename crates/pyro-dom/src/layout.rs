@@ -5673,7 +5673,7 @@ impl Layout {
         if self.snap_suspended {
             return (tx, ty);
         }
-        let (x, y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, None, dir);
+        let (x, y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, None, dir, false);
         if let Some(d) = dir {
             let prior = self.snapped.get(&scroller).copied().unwrap_or([None, None]);
             for axis in 0..2 {
@@ -5714,6 +5714,7 @@ impl Layout {
         ty: Option<i64>,
         only: Option<[Option<SnapBox>; 2]>,
         dir: Option<[i64; 2]>,
+        is_resnap: bool,
     ) -> (Option<i64>, Option<i64>, [Option<SnapBox>; 2]) {
         let none = [None, None];
         let unchanged = (tx, ty, none);
@@ -6062,9 +6063,12 @@ impl Layout {
                         }
                         cursor = cursor.max(hi);
                     }
+                    if only.is_some() && nearest.is_none_or(|n| (n - t).abs() > 1.0) {
+                        continue;
+                    }
                     c = nearest.unwrap_or(c);
-                } else if dir.is_some() && covering[axis] {
-                    // A directional scroll past its span: the span's nearer end.
+                } else if (dir.is_some() || is_resnap) && covering[axis] {
+                    // A directional scroll or resnap past its span: the span's nearer end.
                     c = t.clamp(spans[axis].0, spans[axis].1);
                 }
                 let c = reachable(axis, c);
@@ -6192,29 +6196,54 @@ impl Layout {
         // together show none, the axis nearer its target snaps as it is and the other snaps among the
         // areas visible there (WPT css-scroll-snap `snap-to-visible-areas-both`).
         if snap_x && snap_y && !pair && dir.is_none() && only.is_none() {
-            if let ([Some((bx, _)), Some((by, _))], [Some(target_x), Some(target_y)]) = (best, target) {
-                let visible = |px: f64, py: f64, bounds: &[(f64, f64); 2]| {
-                    bounds[0].1 >= px + pl && bounds[0].0 <= px + width - pr && bounds[1].1 >= py + pt && bounds[1].0 <= py + height - pb
+            if let ([Some((bx, _sb_x)), Some((by, _sb_y))], [Some(target_x), Some(target_y)]) = (best, target) {
+                let vis_axis = |lo: f64, hi: f64, port_lo: f64, port_hi: f64| {
+                    if hi > lo { hi > port_lo && lo < port_hi } else { lo >= port_lo && lo <= port_hi }
                 };
-                let any_visible = areas.iter().any(|(_, points, _, _, bounds, _, _)| points[0].is_some() && points[1].is_some() && visible(bx, by, bounds));
-                if !any_visible && !areas.is_empty() {
-                    let first = if (bx - target_x).abs() <= (by - target_y).abs() { 0 } else { 1 };
-                    let second = 1 - first;
-                    let (fixed, aim) = if first == 0 { (bx, target_y) } else { (by, target_x) };
-                    let (pad_start, pad_end, size) = if first == 0 { (pl, pr, width) } else { (pt, pb, height) };
-                    let mut pick: Option<(f64, SnapBox)> = None;
-                    for &(sb, points, _, _, bounds, _, _) in &areas {
-                        let Some(point) = points[second] else { continue };
-                        if bounds[first].1 < fixed + pad_start || bounds[first].0 > fixed + size - pad_end {
-                            continue;
+                let visible = |px: f64, py: f64, bounds: &[(f64, f64); 2]| {
+                    vis_axis(bounds[0].0, bounds[0].1, px + pl, px + width - pr)
+                        && vis_axis(bounds[1].0, bounds[1].1, py + pt, py + height - pb)
+                };
+                let has_visible = |axis: usize, pos: f64, px: f64, py: f64| {
+                    areas.iter().any(|a| {
+                        let matches_pos = a.1[axis].is_some_and(|p| (reachable(axis, p) - pos).abs() < 1.0)
+                            || (a.2[axis] && pos >= reachable(axis, a.3[axis].0) - 1.0 && pos <= reachable(axis, a.3[axis].1) + 1.0);
+                        matches_pos && visible(px, py, &a.4)
+                    })
+                };
+                let valid = has_visible(0, bx, bx, by) && has_visible(1, by, bx, by);
+                if !valid && !areas.is_empty() {
+                    let best_for = |first: usize, fixed: f64, aim: f64| -> Option<(f64, SnapBox)> {
+                        let second = 1 - first;
+                        let mut pick: Option<(f64, SnapBox)> = None;
+                        for &(sb, points, _, _, bounds, _, _) in &areas {
+                            let Some(point) = points[second] else { continue };
+                            let point = reachable(second, point);
+                            let (px, py) = if first == 0 { (fixed, point) } else { (point, fixed) };
+                            if !visible(px, py, &bounds) || !has_visible(first, fixed, px, py) {
+                                continue;
+                            }
+                            if pick.is_none_or(|(p, _)| (point - aim).abs() < (p - aim).abs()) {
+                                pick = Some((point, sb));
+                            }
                         }
-                        let point = reachable(second, point);
-                        if pick.is_none_or(|(p, _)| (point - aim).abs() < (p - aim).abs()) {
-                            pick = Some((point, sb));
+                        pick
+                    };
+                    let cand_y = best_for(0, bx, target_y);
+                    let cand_x = best_for(1, by, target_x);
+                    match (cand_y, cand_x) {
+                        (Some((py, sy)), Some((px, sx))) => {
+                            let d0 = (bx - target_x).hypot(py - target_y);
+                            let d1 = (px - target_x).hypot(by - target_y);
+                            if d0 < d1 - 1e-6 {
+                                best[1] = Some((py, sy));
+                            } else {
+                                best[0] = Some((px, sx));
+                            }
                         }
-                    }
-                    if pick.is_some() {
-                        best[second] = pick;
+                        (Some(py), None) => best[1] = Some(py),
+                        (None, Some(px)) => best[0] = Some(px),
+                        (None, None) => {}
                     }
                 }
             }
@@ -6368,17 +6397,17 @@ impl Layout {
                     }
                 }
             }
-            let (mut x, mut y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, Some(alive), None);
+            let (mut x, mut y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, Some(alive), None, true);
             // If two distinct targets on X and Y are no longer simultaneously visible in the snapport,
             // keep one target and re-snap the other axis among areas visible there (CSS Scroll Snap 1 §6.2.3).
             let mut fell_back = false;
             if alive[0].is_some() && alive[1].is_some() && alive[0] != alive[1] && !self.last_snap_visible.get() {
-                let (x0, y0, c0) = self.snap_positions(dom, scroller, current, tx, ty, Some([alive[0], None]), None);
+                let (x0, y0, c0) = self.snap_positions(dom, scroller, current, tx, ty, Some([alive[0], None]), None, true);
                 if self.last_snap_visible.get() && c0.iter().any(Option::is_some) {
                     (x, y, chosen) = (x0, y0, c0);
                     fell_back = true;
                 } else {
-                    let (x1, y1, c1) = self.snap_positions(dom, scroller, current, tx, ty, Some([None, alive[1]]), None);
+                    let (x1, y1, c1) = self.snap_positions(dom, scroller, current, tx, ty, Some([None, alive[1]]), None, true);
                     if self.last_snap_visible.get() && c1.iter().any(Option::is_some) {
                         (x, y, chosen) = (x1, y1, c1);
                         fell_back = true;
@@ -6387,7 +6416,7 @@ impl Layout {
             }
             // The box it snapped to has no snap position any more: the nearest one.
             if chosen[0].is_none() && chosen[1].is_none() {
-                (x, y, chosen) = self.snap_positions(dom, scroller, current, tx, ty, None, None);
+                (x, y, chosen) = self.snap_positions(dom, scroller, current, tx, ty, None, None, true);
                 fell_back = true;
             }
             if chosen.iter().all(Option::is_none) {
