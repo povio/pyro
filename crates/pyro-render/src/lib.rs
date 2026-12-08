@@ -4772,6 +4772,26 @@ impl Renderer {
         Some((r.offset, r.start, r.end, src, r.contain, r.subject_size))
     }
 
+    pub fn named_timeline(
+        &self,
+        page: u64,
+        target: u64,
+        pseudo: u8,
+        name: &str,
+    ) -> Option<(u64, u8, bool, String, String)> {
+        let m = self.mirrors.get(&page)?;
+        let mut id = m.node(target)?;
+        id = match pseudo {
+            2 => m.doc.get_node(id)?.before()?,
+            3 => m.doc.get_node(id)?.after()?,
+            _ => id,
+        };
+        let n = m.doc.get_node(id)?;
+        let (decl_id, decl_pseudo, is_scroll, axis, inset) =
+            blitz_dom::scroll_timeline::named_declaration(&m.doc, n, name)?;
+        Some((m.key_of(decl_id)?, decl_pseudo, is_scroll, axis, inset))
+    }
+
     /// pyro: the steps `page`'s `content-visibility: auto` relevance passes took so far
     /// (`BaseDocument::content_visibility_work`; tests bound it).
     #[doc(hidden)]

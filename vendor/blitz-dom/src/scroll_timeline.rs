@@ -606,43 +606,77 @@ fn resolve(doc: &BaseDocument, node: NodeId, timeline: &AnimationTimeline) -> Op
             Some(Resolved { kind: Kind::View { subject: node }, source, vertical, inset: Some(v.inset.clone()) })
         }
         AnimationTimeline::Timeline(name) => {
+            let target_scope = name.scope.get_shadow_root_for_scoped(n).map(|r| r.id);
             let name = name.to_css_string();
             if name == "none" || name.is_empty() {
                 return None;
             }
-            named(doc, n, &name)
+            named(doc, n, &name, target_scope)
         }
     }
 }
 
-fn has_timeline_scope(el: &Node, name: &str) -> bool {
+fn scope_visible(doc: &BaseDocument, mut target_scope: Option<NodeId>, decl_scope: Option<NodeId>) -> bool {
+    let Some(decl_host) = decl_scope else {
+        return true;
+    };
+    while let Some(sr_host) = target_scope {
+        if sr_host == decl_host {
+            return true;
+        }
+        let Some(host_node) = doc.get_node(sr_host) else { break };
+        target_scope = host_node.containing_shadow_host_id();
+    }
+    false
+}
+
+fn has_timeline_scope(doc: &BaseDocument, el: &Node, name: &str, target_scope: Option<NodeId>) -> bool {
     let Some(style) = el.primary_styles() else { return false };
-    let scope = &style.get_ui().timeline_scope.value;
-    if scope.is_none() {
+    let ts = &style.get_ui().timeline_scope;
+    if ts.value.is_none() {
         return false;
     }
-    let css = scope.to_css_string();
+    let decl_scope = ts.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
+    if !scope_visible(doc, target_scope, decl_scope) {
+        return false;
+    }
+    let css = ts.value.to_css_string();
     css.split(',').map(str::trim).any(|scoped| scoped == name || scoped == "all")
 }
 
-fn scoped_last(doc: &BaseDocument, scope_id: NodeId, name: &str) -> Option<Resolved> {
-    let mut last: Option<Option<Resolved>> = None;
+#[derive(Clone)]
+struct DeclaredTimeline {
+    node: NodeId,
+    is_scroll: bool,
+    axis: String,
+    inset: String,
+    resolved: Option<Resolved>,
+}
+
+fn scoped_last(
+    doc: &BaseDocument,
+    scope_id: NodeId,
+    name: &str,
+    target_scope: Option<NodeId>,
+    require_scroll_container: bool,
+) -> Option<DeclaredTimeline> {
+    let mut last: Option<DeclaredTimeline> = None;
     let mut stack = vec![scope_id];
     while let Some(id) = stack.pop() {
         let Some(n) = doc.get_node(id) else { continue };
         if id != scope_id {
-            if has_timeline_scope(n, name) {
+            if has_timeline_scope(doc, n, name, None) {
                 continue;
             }
-            if let Some(resolved) = declared(doc, n, name) {
-                last = Some(resolved);
+            if let Some(decl) = declared(doc, n, name, target_scope, require_scroll_container) {
+                last = Some(decl);
             }
         }
         stack.extend(n.after());
         stack.extend(n.children.iter().rev().copied().filter(|&c| doc.get_node(c).is_some_and(Node::is_element)));
         stack.extend(n.before());
     }
-    last.flatten()
+    last
 }
 
 /// The nearest ancestor-or-self of `node` declaring timeline `name`: a scroll progress timeline
@@ -650,48 +684,121 @@ fn scoped_last(doc: &BaseDocument, scope_id: NodeId, name: &str) -> Option<Resol
 /// pyro: an ancestor whose `timeline-scope` names it (or is `all`) scopes the lookup to its
 /// subtree (or the document root acts as an implicit `timeline-scope: all`); naming conflicts
 /// resolve to the last declaration in tree order.
-fn named(doc: &BaseDocument, node: &Node, name: &str) -> Option<Resolved> {
+fn named(doc: &BaseDocument, node: &Node, name: &str, target_scope: Option<NodeId>) -> Option<Resolved> {
+    named_decl(doc, node, name, target_scope, true)?.resolved
+}
+
+fn named_decl(
+    doc: &BaseDocument,
+    node: &Node,
+    name: &str,
+    target_scope: Option<NodeId>,
+    require_scroll_container: bool,
+) -> Option<DeclaredTimeline> {
     let mut current = Some(node.id);
     while let Some(id) = current {
         let el = doc.get_node(id)?;
-        if let Some(found) = declared(doc, el, name) {
-            return found;
+        if let Some(found) = declared(doc, el, name, target_scope, require_scroll_container) {
+            return Some(found);
         }
-        if has_timeline_scope(el, name) {
-            return scoped_last(doc, id, name);
+        if has_timeline_scope(doc, el, name, target_scope) {
+            return scoped_last(doc, id, name, None, require_scroll_container);
         }
         current = el.parent.filter(|&p| doc.get_node(p).is_some_and(Node::is_element));
     }
-    scoped_last(doc, doc.root_element().id, name)
+    scoped_last(doc, doc.root_element().id, name, target_scope, require_scroll_container)
 }
 
-/// The timeline `name` that `el` declares itself (`Some(None)`: declared, but inactive; `None`:
-/// not declared).
-fn declared(doc: &BaseDocument, el: &Node, name: &str) -> Option<Option<Resolved>> {
+/// Resolve a named CSS `animation-timeline` for the Web Animations JS API, respecting
+/// `TreeScoped` shadow-tree visibility and `timeline-scope`.
+pub fn named_declaration(doc: &BaseDocument, node: &Node, name: &str) -> Option<(NodeId, u8, bool, String, String)> {
+    let target_scope = node
+        .primary_styles()
+        .and_then(|s| {
+            let ui = s.get_ui();
+            (0..ui.animation_timeline_count())
+                .map(|i| ui.animation_timeline_at(i))
+                .find_map(|tl| match tl {
+                    AnimationTimeline::Timeline(t) if t.to_css_string() == name => {
+                        Some(t.scope.get_shadow_root_for_scoped(node).map(|r| r.id))
+                    }
+                    _ => None,
+                })
+        })
+        .unwrap_or_else(|| node.containing_shadow_host_id());
+    let decl = named_decl(doc, node, name, target_scope, false)?;
+    let n = doc.get_node(decl.node)?;
+    if let Some(parent_id) = n.parent {
+        if let Some(parent) = doc.get_node(parent_id) {
+            if parent.before() == Some(decl.node) {
+                return Some((parent_id, 2, decl.is_scroll, decl.axis, decl.inset));
+            }
+            if parent.after() == Some(decl.node) {
+                return Some((parent_id, 3, decl.is_scroll, decl.axis, decl.inset));
+            }
+        }
+    }
+    Some((decl.node, 0, decl.is_scroll, decl.axis, decl.inset))
+}
+
+/// The timeline `name` that `el` declares itself (`None`: not declared or not visible in `target_scope`).
+fn declared(
+    doc: &BaseDocument,
+    el: &Node,
+    name: &str,
+    target_scope: Option<NodeId>,
+    require_scroll_container: bool,
+) -> Option<DeclaredTimeline> {
     let style = el.primary_styles()?;
     let ui = style.get_ui();
     let axes = ui.scroll_timeline_axis_count().max(1);
     for i in (0..ui.scroll_timeline_name_count()).rev() {
-        if ui.scroll_timeline_name_at(i).to_css_string() == name {
-            let axis = ui.scroll_timeline_axis_at(i % axes);
-            // The element itself is the scroll container (none: inactive).
-            if !is_scroll_container(el) {
-                return Some(None);
+        let decl = ui.scroll_timeline_name_at(i);
+        if decl.to_css_string() == name {
+            let decl_scope = decl.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
+            if !scope_visible(doc, target_scope, decl_scope) {
+                continue;
             }
-            return Some(Some(Resolved { kind: Kind::Scroll, source: Some(el.id), vertical: vertical(el, axis), inset: None }));
+            let axis = ui.scroll_timeline_axis_at(i % axes);
+            let axis_css = axis.to_css_string();
+            let resolved = if !require_scroll_container || is_scroll_container(el) {
+                Some(Resolved { kind: Kind::Scroll, source: Some(el.id), vertical: vertical(el, axis), inset: None })
+            } else {
+                None
+            };
+            return Some(DeclaredTimeline {
+                node: el.id,
+                is_scroll: true,
+                axis: axis_css,
+                inset: String::new(),
+                resolved,
+            });
         }
     }
     let axes = ui.view_timeline_axis_count().max(1);
     let insets = ui.view_timeline_inset_count().max(1);
     for i in (0..ui.view_timeline_name_count()).rev() {
-        if ui.view_timeline_name_at(i).to_css_string() == name {
-            let (source, vertical) = scroller_on_axis(doc, el, ui.view_timeline_axis_at(i % axes));
-            return Some(Some(Resolved {
-                kind: Kind::View { subject: el.id },
-                source,
-                vertical,
-                inset: Some(ui.view_timeline_inset_at(i % insets)),
-            }));
+        let decl = ui.view_timeline_name_at(i);
+        if decl.to_css_string() == name {
+            let decl_scope = decl.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
+            if !scope_visible(doc, target_scope, decl_scope) {
+                continue;
+            }
+            let axis = ui.view_timeline_axis_at(i % axes);
+            let inset = ui.view_timeline_inset_at(i % insets);
+            let (source, vert) = scroller_on_axis(doc, el, axis);
+            return Some(DeclaredTimeline {
+                node: el.id,
+                is_scroll: false,
+                axis: axis.to_css_string(),
+                inset: inset.to_css_string(),
+                resolved: Some(Resolved {
+                    kind: Kind::View { subject: el.id },
+                    source,
+                    vertical: vert,
+                    inset: Some(inset),
+                }),
+            });
         }
     }
     None

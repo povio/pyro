@@ -1454,7 +1454,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* Details and summary
   * https://html.spec.whatwg.org/#the-details-and-summary-elements
   *
-@@ -916,10 +1827,15 @@
+@@ -916,10 +1832,15 @@
      list-style-type: disclosure-open;
  }
  
@@ -1474,7 +1474,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* media elements */
-@@ -935,7 +1851,7 @@
+@@ -935,7 +1856,7 @@
  }
  
  audio:not([controls]) {
@@ -1483,7 +1483,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  audio[controls] {
-@@ -992,12 +1908,23 @@
+@@ -992,12 +1913,23 @@
      height: -moz-fit-content;
  }
  
@@ -1508,7 +1508,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      position: fixed;
      overflow: auto;
      visibility: visible;
-@@ -1017,6 +1944,10 @@
+@@ -1017,6 +1949,10 @@
      display: inline-block;
      vertical-align: text-bottom;
      text-align: start;
@@ -1519,7 +1519,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  marquee:is([direction="up"], [direction="down"]) {
-@@ -1082,9 +2013,9 @@
+@@ -1082,9 +2018,9 @@
      font-size: unset;
  }
  
@@ -1531,7 +1531,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +2059,291 @@
+@@ -1128,37 +2064,291 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
@@ -92975,7 +92975,7 @@ diff --git a/packages/blitz-dom/src/scroll_timeline.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/scroll_timeline.rs
-@@ -0,0 +1,908 @@
+@@ -0,0 +1,1015 @@
 +//! pyro: scroll-driven animations (CSS Scroll-driven Animations 1). An animation whose
 +//! `animation-timeline` is `scroll()`, `view()` or a timeline name takes its progress from a scroll
 +//! position, not from time: this module resolves the timeline (its scroll container, axis and, for a
@@ -93584,43 +93584,77 @@ new file mode 100644
 +            Some(Resolved { kind: Kind::View { subject: node }, source, vertical, inset: Some(v.inset.clone()) })
 +        }
 +        AnimationTimeline::Timeline(name) => {
++            let target_scope = name.scope.get_shadow_root_for_scoped(n).map(|r| r.id);
 +            let name = name.to_css_string();
 +            if name == "none" || name.is_empty() {
 +                return None;
 +            }
-+            named(doc, n, &name)
++            named(doc, n, &name, target_scope)
 +        }
 +    }
 +}
 +
-+fn has_timeline_scope(el: &Node, name: &str) -> bool {
++fn scope_visible(doc: &BaseDocument, mut target_scope: Option<NodeId>, decl_scope: Option<NodeId>) -> bool {
++    let Some(decl_host) = decl_scope else {
++        return true;
++    };
++    while let Some(sr_host) = target_scope {
++        if sr_host == decl_host {
++            return true;
++        }
++        let Some(host_node) = doc.get_node(sr_host) else { break };
++        target_scope = host_node.containing_shadow_host_id();
++    }
++    false
++}
++
++fn has_timeline_scope(doc: &BaseDocument, el: &Node, name: &str, target_scope: Option<NodeId>) -> bool {
 +    let Some(style) = el.primary_styles() else { return false };
-+    let scope = &style.get_ui().timeline_scope.value;
-+    if scope.is_none() {
++    let ts = &style.get_ui().timeline_scope;
++    if ts.value.is_none() {
 +        return false;
 +    }
-+    let css = scope.to_css_string();
++    let decl_scope = ts.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
++    if !scope_visible(doc, target_scope, decl_scope) {
++        return false;
++    }
++    let css = ts.value.to_css_string();
 +    css.split(',').map(str::trim).any(|scoped| scoped == name || scoped == "all")
 +}
 +
-+fn scoped_last(doc: &BaseDocument, scope_id: NodeId, name: &str) -> Option<Resolved> {
-+    let mut last: Option<Option<Resolved>> = None;
++#[derive(Clone)]
++struct DeclaredTimeline {
++    node: NodeId,
++    is_scroll: bool,
++    axis: String,
++    inset: String,
++    resolved: Option<Resolved>,
++}
++
++fn scoped_last(
++    doc: &BaseDocument,
++    scope_id: NodeId,
++    name: &str,
++    target_scope: Option<NodeId>,
++    require_scroll_container: bool,
++) -> Option<DeclaredTimeline> {
++    let mut last: Option<DeclaredTimeline> = None;
 +    let mut stack = vec![scope_id];
 +    while let Some(id) = stack.pop() {
 +        let Some(n) = doc.get_node(id) else { continue };
 +        if id != scope_id {
-+            if has_timeline_scope(n, name) {
++            if has_timeline_scope(doc, n, name, None) {
 +                continue;
 +            }
-+            if let Some(resolved) = declared(doc, n, name) {
-+                last = Some(resolved);
++            if let Some(decl) = declared(doc, n, name, target_scope, require_scroll_container) {
++                last = Some(decl);
 +            }
 +        }
 +        stack.extend(n.after());
 +        stack.extend(n.children.iter().rev().copied().filter(|&c| doc.get_node(c).is_some_and(Node::is_element)));
 +        stack.extend(n.before());
 +    }
-+    last.flatten()
++    last
 +}
 +
 +/// The nearest ancestor-or-self of `node` declaring timeline `name`: a scroll progress timeline
@@ -93628,48 +93662,121 @@ new file mode 100644
 +/// pyro: an ancestor whose `timeline-scope` names it (or is `all`) scopes the lookup to its
 +/// subtree (or the document root acts as an implicit `timeline-scope: all`); naming conflicts
 +/// resolve to the last declaration in tree order.
-+fn named(doc: &BaseDocument, node: &Node, name: &str) -> Option<Resolved> {
++fn named(doc: &BaseDocument, node: &Node, name: &str, target_scope: Option<NodeId>) -> Option<Resolved> {
++    named_decl(doc, node, name, target_scope, true)?.resolved
++}
++
++fn named_decl(
++    doc: &BaseDocument,
++    node: &Node,
++    name: &str,
++    target_scope: Option<NodeId>,
++    require_scroll_container: bool,
++) -> Option<DeclaredTimeline> {
 +    let mut current = Some(node.id);
 +    while let Some(id) = current {
 +        let el = doc.get_node(id)?;
-+        if let Some(found) = declared(doc, el, name) {
-+            return found;
++        if let Some(found) = declared(doc, el, name, target_scope, require_scroll_container) {
++            return Some(found);
 +        }
-+        if has_timeline_scope(el, name) {
-+            return scoped_last(doc, id, name);
++        if has_timeline_scope(doc, el, name, target_scope) {
++            return scoped_last(doc, id, name, None, require_scroll_container);
 +        }
 +        current = el.parent.filter(|&p| doc.get_node(p).is_some_and(Node::is_element));
 +    }
-+    scoped_last(doc, doc.root_element().id, name)
++    scoped_last(doc, doc.root_element().id, name, target_scope, require_scroll_container)
 +}
 +
-+/// The timeline `name` that `el` declares itself (`Some(None)`: declared, but inactive; `None`:
-+/// not declared).
-+fn declared(doc: &BaseDocument, el: &Node, name: &str) -> Option<Option<Resolved>> {
++/// Resolve a named CSS `animation-timeline` for the Web Animations JS API, respecting
++/// `TreeScoped` shadow-tree visibility and `timeline-scope`.
++pub fn named_declaration(doc: &BaseDocument, node: &Node, name: &str) -> Option<(NodeId, u8, bool, String, String)> {
++    let target_scope = node
++        .primary_styles()
++        .and_then(|s| {
++            let ui = s.get_ui();
++            (0..ui.animation_timeline_count())
++                .map(|i| ui.animation_timeline_at(i))
++                .find_map(|tl| match tl {
++                    AnimationTimeline::Timeline(t) if t.to_css_string() == name => {
++                        Some(t.scope.get_shadow_root_for_scoped(node).map(|r| r.id))
++                    }
++                    _ => None,
++                })
++        })
++        .unwrap_or_else(|| node.containing_shadow_host_id());
++    let decl = named_decl(doc, node, name, target_scope, false)?;
++    let n = doc.get_node(decl.node)?;
++    if let Some(parent_id) = n.parent {
++        if let Some(parent) = doc.get_node(parent_id) {
++            if parent.before() == Some(decl.node) {
++                return Some((parent_id, 2, decl.is_scroll, decl.axis, decl.inset));
++            }
++            if parent.after() == Some(decl.node) {
++                return Some((parent_id, 3, decl.is_scroll, decl.axis, decl.inset));
++            }
++        }
++    }
++    Some((decl.node, 0, decl.is_scroll, decl.axis, decl.inset))
++}
++
++/// The timeline `name` that `el` declares itself (`None`: not declared or not visible in `target_scope`).
++fn declared(
++    doc: &BaseDocument,
++    el: &Node,
++    name: &str,
++    target_scope: Option<NodeId>,
++    require_scroll_container: bool,
++) -> Option<DeclaredTimeline> {
 +    let style = el.primary_styles()?;
 +    let ui = style.get_ui();
 +    let axes = ui.scroll_timeline_axis_count().max(1);
 +    for i in (0..ui.scroll_timeline_name_count()).rev() {
-+        if ui.scroll_timeline_name_at(i).to_css_string() == name {
-+            let axis = ui.scroll_timeline_axis_at(i % axes);
-+            // The element itself is the scroll container (none: inactive).
-+            if !is_scroll_container(el) {
-+                return Some(None);
++        let decl = ui.scroll_timeline_name_at(i);
++        if decl.to_css_string() == name {
++            let decl_scope = decl.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
++            if !scope_visible(doc, target_scope, decl_scope) {
++                continue;
 +            }
-+            return Some(Some(Resolved { kind: Kind::Scroll, source: Some(el.id), vertical: vertical(el, axis), inset: None }));
++            let axis = ui.scroll_timeline_axis_at(i % axes);
++            let axis_css = axis.to_css_string();
++            let resolved = if !require_scroll_container || is_scroll_container(el) {
++                Some(Resolved { kind: Kind::Scroll, source: Some(el.id), vertical: vertical(el, axis), inset: None })
++            } else {
++                None
++            };
++            return Some(DeclaredTimeline {
++                node: el.id,
++                is_scroll: true,
++                axis: axis_css,
++                inset: String::new(),
++                resolved,
++            });
 +        }
 +    }
 +    let axes = ui.view_timeline_axis_count().max(1);
 +    let insets = ui.view_timeline_inset_count().max(1);
 +    for i in (0..ui.view_timeline_name_count()).rev() {
-+        if ui.view_timeline_name_at(i).to_css_string() == name {
-+            let (source, vertical) = scroller_on_axis(doc, el, ui.view_timeline_axis_at(i % axes));
-+            return Some(Some(Resolved {
-+                kind: Kind::View { subject: el.id },
-+                source,
-+                vertical,
-+                inset: Some(ui.view_timeline_inset_at(i % insets)),
-+            }));
++        let decl = ui.view_timeline_name_at(i);
++        if decl.to_css_string() == name {
++            let decl_scope = decl.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
++            if !scope_visible(doc, target_scope, decl_scope) {
++                continue;
++            }
++            let axis = ui.view_timeline_axis_at(i % axes);
++            let inset = ui.view_timeline_inset_at(i % insets);
++            let (source, vert) = scroller_on_axis(doc, el, axis);
++            return Some(DeclaredTimeline {
++                node: el.id,
++                is_scroll: false,
++                axis: axis.to_css_string(),
++                inset: inset.to_css_string(),
++                resolved: Some(Resolved {
++                    kind: Kind::View { subject: el.id },
++                    source,
++                    vertical: vert,
++                    inset: Some(inset),
++                }),
++            });
 +        }
 +    }
 +    None
@@ -95754,7 +95861,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          let guard = &self.guard;
          let guards = StylesheetGuards {
-@@ -240,25 +1148,49 @@
+@@ -240,25 +1195,49 @@
              stylist: &self.stylist,
              options: GLOBAL_STYLE_DATA.options.clone(),
              guards,
@@ -95793,8 +95900,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        Some(styles)
 +    }
 +}
- 
--        Some(styles.primary().clone())
++
 +/// pyro: what [`BaseDocument::resolve_undisplayed_style_cached`] keeps
 +/// between reads while the document stays the same.
 +#[derive(Default)]
@@ -95802,7 +95908,8 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +    styles: style::traversal::UndisplayedStyleCache,
 +    selectors: Option<selectors::context::SelectorCaches>,
 +}
-+
+ 
+-        Some(styles.primary().clone())
 +impl UndisplayedCaches {
 +    /// Forgets everything: the document changed.
 +    pub fn clear(&mut self) {
@@ -95811,7 +95918,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  }
  
-@@ -276,11 +1208,13 @@
+@@ -276,11 +1255,13 @@
      }
  
      fn is_html_document(&self) -> bool {
@@ -95827,7 +95934,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn shared_lock(&self) -> &SharedRwLock {
-@@ -305,15 +1239,18 @@
+@@ -305,15 +1286,18 @@
          self
      }
  
@@ -95848,7 +95955,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  }
  
-@@ -408,25 +1345,56 @@
+@@ -408,25 +1392,56 @@
          OpaqueElement::from_ptr(non_null)
      }
  
@@ -95909,7 +96016,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.backward(n) {
              if node.is_element() {
-@@ -439,6 +1407,9 @@
+@@ -439,6 +1454,9 @@
      }
  
      fn next_sibling_element(&self) -> Option<Self> {
@@ -95919,7 +96026,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.forward(n) {
              if node.is_element() {
-@@ -456,7 +1427,11 @@
+@@ -456,7 +1474,11 @@
      }
  
      fn is_html_element_in_html_document(&self) -> bool {
@@ -95932,7 +96039,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_local_name(&self, local_name: &LocalName) -> bool {
-@@ -493,7 +1468,7 @@
+@@ -493,7 +1515,7 @@
      fn match_non_ts_pseudo_class(
          &self,
          pseudo_class: &<Self::Impl as selectors::SelectorImpl>::NonTSPseudoClass,
@@ -95941,7 +96048,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      ) -> bool {
          match *pseudo_class {
              NonTSPseudoClass::Active => self.element_state().contains(ElementState::ACTIVE),
-@@ -501,54 +1476,233 @@
+@@ -501,52 +1523,231 @@
                  .element_state()
                  .intersects(ElementState::VISITED_OR_UNVISITED),
              NonTSPseudoClass::Checked => self.element_state().contains(ElementState::CHECKED),
@@ -96078,13 +96185,6 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -        }
 -    }
 -
--    fn match_pseudo_element(
--        &self,
--        pe: &PseudoElement,
--        _context: &mut MatchingContext<Self::Impl>,
--    ) -> bool {
--        let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
--            Some(el) => el
 +            NonTSPseudoClass::Optional => self.element_state().contains(ElementState::OPTIONAL_),
 +            NonTSPseudoClass::OutOfRange => self.element_state().contains(ElementState::OUTOFRANGE),
 +            NonTSPseudoClass::PopoverOpen => {
@@ -96187,11 +96287,11 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        }
 +    }
 +
-+    fn match_pseudo_element(
-+        &self,
-+        pe: &PseudoElement,
-+        _context: &mut MatchingContext<Self::Impl>,
-+    ) -> bool {
+     fn match_pseudo_element(
+         &self,
+         pe: &PseudoElement,
+         _context: &mut MatchingContext<Self::Impl>,
+     ) -> bool {
 +        // pyro: a `<details>` element's content slot is its `::details-content`, styled or not yet
 +        // (its style is what is being computed when the slotted rules match it).
 +        if self.is_details_content_slot() {
@@ -96209,12 +96309,10 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            }
 +            return *pe == pseudo;
 +        }
-+        let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
-+            Some(el) => el
+         let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
+             Some(el) => el
                  .styles
-                 .get_primary()
-                 .and_then(|s| s.pseudo())
-@@ -581,12 +1735,15 @@
+@@ -581,12 +1782,15 @@
          }
      }
  
@@ -96231,7 +96329,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_id(
-@@ -600,6 +1757,10 @@
+@@ -600,6 +1804,10 @@
              .unwrap_or(false)
      }
  
@@ -96242,7 +96340,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      fn has_class(
          &self,
          search_name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
-@@ -612,19 +1773,32 @@
+@@ -612,19 +1820,32 @@
          })
      }
  
@@ -96280,7 +96378,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_root(&self) -> bool {
-@@ -641,6 +1815,16 @@
+@@ -641,6 +1862,16 @@
      }
  
      fn add_element_unique_hashes(&self, filter: &mut selectors::bloom::BloomFilter) -> bool {
@@ -96297,7 +96395,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
          true
      }
-@@ -651,19 +1835,77 @@
+@@ -651,19 +1882,77 @@
  
      type TraversalChildrenIterator = Traverser<'a>;
  
@@ -96379,7 +96477,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
-@@ -674,25 +1916,28 @@
+@@ -674,25 +1963,28 @@
          })
      }
  
@@ -96415,7 +96513,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              .map(|f| f.borrow_arc())
      }
  
-@@ -701,11 +1946,35 @@
+@@ -701,11 +1993,35 @@
      }
  
      fn has_part_attr(&self) -> bool {
@@ -96453,7 +96551,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn id(&self) -> Option<&style::Atom> {
-@@ -803,9 +2072,15 @@
+@@ -803,9 +2119,15 @@
          false
      }
  
@@ -96469,7 +96567,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn set_may_have_animations(&self) {
-@@ -818,6 +2093,10 @@
+@@ -818,6 +2140,10 @@
          if !self.may_have_animations() {
              return false;
          }
@@ -96480,7 +96578,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let key = AnimationSetKey::new_for_non_pseudo(TNode::opaque(&TElement::as_node(self)));
          context
              .animations
-@@ -852,6 +2131,10 @@
+@@ -852,6 +2178,10 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -96491,7 +96589,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_animation_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -864,6 +2147,9 @@
+@@ -864,6 +2194,9 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -96501,7 +96599,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_transition_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -873,31 +2159,96 @@
+@@ -873,31 +2206,96 @@
      }
  
      fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
@@ -96606,7 +96704,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_html_document_body_element(&self) -> bool {
-@@ -909,35 +2260,298 @@
+@@ -909,35 +2307,298 @@
              return false;
          }
  
@@ -96917,7 +97015,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              ));
          };
  
-@@ -1083,23 +2697,497 @@
+@@ -1083,22 +2744,496 @@
                  .find(|declaration| matches!(declaration, PropertyDeclaration::FontFamily(_)))
          }
  
@@ -96929,6 +97027,10 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -            && elem.attrs().iter().any(|attr| {
 -                attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
 -            });
+-
+-        // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
+-        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
+-        let mut lang = None;
 +        /// pyro: an SVG presentation attribute's value parsed as the CSS
 +        /// property's value (`property` is its name): the declarations of a
 +        /// shorthand's longhands (`overflow`), or the longhand's.
@@ -96936,9 +97038,9 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            parse_presentation_attr_with(property, value, &crate::url::DocumentUrl::default().url_extra_data())
 +        }
  
--        // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
--        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
--        let mut lang = None;
+-        for attr in elem.attrs() {
+-            let name = &attr.name.local;
+-            let value = attr.value.as_str();
 +        /// pyro: [`parse_svg_presentation_attr`] with the URL data its `url()`s are written with
 +        /// (the style sheet each one remembers as its request's referrer).
 +        fn parse_presentation_attr_with(
@@ -97324,11 +97426,11 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
 +        let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
 +        let mut lang = None;
- 
-         for attr in elem.attrs() {
-             let name = &attr.name.local;
-             let value = attr.value.as_str();
- 
++
++        for attr in elem.attrs() {
++            let name = &attr.name.local;
++            let value = attr.value.as_str();
++
 +            // SVG presentation attributes enter the author cascade with zero
 +            // specificity. This also resolves custom properties and currentColor
 +            // before SVG serialization, text measurement, and getComputedStyle.
@@ -97422,11 +97524,10 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                    }
 +                }
 +            }
-+
+ 
              if *name == local_name!("lang") {
                  if attr.name.ns == ns!(xml) {
-                     lang = Some(value);
-@@ -1125,12 +3213,56 @@
+@@ -1125,12 +3260,56 @@
                  }
              }
  
@@ -97487,7 +97588,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                      _ => None,
                  };
  
-@@ -1139,6 +3271,90 @@
+@@ -1139,6 +3318,90 @@
                  }
              }
  
@@ -97578,7 +97679,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // `valign` on HTML table row groups, rows and cells maps to
              // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
              // is a shorthand in Stylo, so push the three longhands each keyword
-@@ -1164,7 +3380,7 @@
+@@ -1164,7 +3427,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -97587,7 +97688,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1220,7 +3436,7 @@
+@@ -1220,7 +3483,7 @@
              } else {
                  false
              };
@@ -97596,7 +97697,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  // Three of these use the "(ignoring zero)" variant of the
                  // mapping, where a zero is dropped instead of honoured:
                  // `table width`, and `td`/`th` in both axes.
-@@ -1270,7 +3486,13 @@
+@@ -1270,7 +3533,13 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -97611,7 +97712,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +3529,54 @@
+@@ -1307,45 +3576,54 @@
                  }
              }
  
@@ -97702,7 +97803,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,187 +3589,527 @@
+@@ -1358,187 +3636,527 @@
                  }
              }
  
@@ -98365,7 +98466,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +4117,326 @@
+@@ -1546,14 +4164,326 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -98694,7 +98795,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4480,28 @@
+@@ -1597,6 +4527,28 @@
      }
  }
  
@@ -98723,7 +98824,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4528,9 @@
+@@ -1623,6 +4575,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -98733,7 +98834,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4577,50 @@
+@@ -1669,12 +4624,50 @@
                      .push(pe_node_id);
              }
          }
@@ -98784,7 +98885,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +4635,51 @@
+@@ -1689,24 +4682,51 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -98844,7 +98945,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +4710,842 @@
+@@ -1737,3 +4757,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }
@@ -101041,7 +101142,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_kurbo.rs b/packages/blitz-dom/src/s
 diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/stylo_to_parley.rs
 --- a/packages/blitz-dom/src/stylo_to_parley.rs
 +++ b/packages/blitz-dom/src/stylo_to_parley.rs
-@@ -56,6 +56,7 @@
+@@ -56,7 +56,12 @@
          stylo::GenericFontFamily::Monospace => parley::GenericFamily::Monospace,
          stylo::GenericFontFamily::Cursive => parley::GenericFamily::Cursive,
          stylo::GenericFontFamily::Fantasy => parley::GenericFamily::Fantasy,
@@ -101053,7 +101154,8 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
 +        stylo::GenericFontFamily::UiRounded => parley::GenericFamily::UiRounded,
      }
  }
-@@ -64,16 +65,24 @@
+ 
+@@ -64,16 +69,24 @@
  /// families is available, browsers use their default font rather than the
  /// system fallback for the script (CSS 2.1 § 15.5, step 4). Blitz's default font
  /// is the initial value, `serif`. A list that names a generic family always
@@ -101082,18 +101184,10 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  pub(crate) fn query_font_family(input: &stylo::SingleFontFamily) -> parley::QueryFamily<'_> {
      match input {
          stylo::SingleFontFamily::FamilyName(name) => {
-@@ -86,8 +95,23 @@
-                     break 'ret parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
-                 }
-                 #[cfg(target_os = "macos")]
-                if name == "BlinkMacSystemFont" {
-                    break 'ret parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
-                }
-
-                break 'ret parley::QueryFamily::Named(name);
-            }
-        }
-        stylo::SingleFontFamily::Generic(generic) => {
+@@ -94,6 +107,18 @@
+             }
+         }
+         stylo::SingleFontFamily::Generic(generic) => {
 +            #[cfg(target_os = "macos")]
 +            match generic {
 +                stylo::GenericFontFamily::UiSansSerif => {
@@ -101106,9 +101200,10 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
 +                }
 +                _ => {}
 +            }
-            parley::QueryFamily::Generic(self::generic_font_family(*generic))
-        }
-@@ -111,6 +135,11 @@
+             parley::QueryFamily::Generic(self::generic_font_family(*generic))
+         }
+     }
+@@ -111,6 +136,11 @@
      match input {
          stylo::FontStyle::NORMAL => parley::FontStyle::Normal,
          stylo::FontStyle::ITALIC => parley::FontStyle::Italic,
@@ -101120,7 +101215,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          val => parley::FontStyle::Oblique(Some(val.oblique_degrees())),
      }
  }
-@@ -123,8 +152,7 @@
+@@ -123,8 +153,7 @@
  ) -> Vec<parley::FontVariation> {
      const OPSZ: parley::Tag = parley::Tag::new(b"opsz");
      let settings = &font_styles.font_variation_settings.0;
@@ -101130,7 +101225,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      let mut variations = Vec::with_capacity(settings.len() + usize::from(auto_opsz));
      if auto_opsz {
          variations.push(parley::FontVariation {
-@@ -139,7 +167,37 @@
+@@ -139,7 +168,37 @@
      variations
  }
  
@@ -101168,7 +101263,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  fn feature(tag: &[u8; 4], value: u16) -> parley::FontFeature {
      parley::FontFeature {
          tag: parley::Tag::from_bytes(*tag),
-@@ -310,23 +368,158 @@
+@@ -310,23 +369,158 @@
  /// Parley stably sorts the feature list by tag and HarfBuzz applies the last of any
  /// duplicate tags, so appending `font-feature-settings` after the `font-variant-*`
  /// features gives it the higher precedence required by the spec.
@@ -101328,7 +101423,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  pub(crate) fn base_direction(
      direction: stylo::Direction,
      unicode_bidi: stylo::UnicodeBidi,
-@@ -346,7 +539,7 @@
+@@ -346,7 +540,7 @@
          stylo::TextAlignKeyword::Left => parley::Alignment::Left,
          stylo::TextAlignKeyword::Right => parley::Alignment::Right,
          stylo::TextAlignKeyword::Center => parley::Alignment::Center,
@@ -101337,7 +101432,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          stylo::TextAlignKeyword::End => parley::Alignment::End,
          stylo::TextAlignKeyword::MozCenter => parley::Alignment::Center,
          stylo::TextAlignKeyword::MozLeft => parley::Alignment::Left,
-@@ -364,6 +557,7 @@
+@@ -364,6 +558,7 @@
          stylo::TextAlignLast::Right => Some(parley::Alignment::Right),
          stylo::TextAlignLast::Center => Some(parley::Alignment::Center),
          stylo::TextAlignLast::Justify => Some(parley::Alignment::Justify),
@@ -101345,7 +101440,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      }
  }
  
-@@ -383,6 +577,8 @@
+@@ -383,6 +578,8 @@
          stylo::WhiteSpaceCollapse::BreakSpaces => parley::WhiteSpaceCollapse::BreakSpaces,
          // Parley has no mode that preserves spaces but converts segment breaks to spaces
          stylo::WhiteSpaceCollapse::PreserveSpaces => parley::WhiteSpaceCollapse::Preserve,
@@ -101354,7 +101449,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      }
  }
  
-@@ -392,11 +588,48 @@
+@@ -392,11 +589,48 @@
  /// Percentages are resolved against the element's own `line-height`.
  pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalAlign {
      let box_styles = style.get_box();
@@ -101407,7 +101502,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      };
      let shift = match box_styles.get_baseline_shift() {
          stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Sub) => {
-@@ -427,7 +660,10 @@
+@@ -427,7 +661,10 @@
                      stylo::LineHeight::Number(num) => font_size * num.0,
                      stylo::LineHeight::Length(value) => value.0.px(),
                  };
@@ -101419,7 +101514,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
              } else {
                  lp.resolve(Length::new(0.0)).px()
              };
-@@ -437,6 +673,76 @@
+@@ -437,6 +674,76 @@
      parley::VerticalAlign::new(alignment, shift)
  }
  
@@ -101496,7 +101591,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  pub(crate) fn style(
      span_id: NodeId,
      style: &stylo::ComputedValues,
-@@ -451,13 +757,43 @@
+@@ -451,13 +758,43 @@
          stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
          stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
      };
@@ -101545,7 +101640,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
      let word_spacing = itext_styles
          .word_spacing
-@@ -469,7 +805,7 @@
+@@ -469,7 +806,7 @@
      let font_style = self::font_style(font_styles.font_style);
      let font_width = self::font_width(font_styles.font_width);
      let font_variations = self::font_variations(font_styles, font_size);
@@ -101554,7 +101649,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
      // Convert font family
      let mut families: Vec<_> = font_styles
-@@ -477,6 +813,7 @@
+@@ -477,6 +814,7 @@
          .families
          .list
          .iter()
@@ -101562,20 +101657,10 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
          .map(|family| match family {
              stylo::SingleFontFamily::FamilyName(name) => {
                  'ret: {
-@@ -490,10 +827,41 @@
-                         );
-                     }
-                     #[cfg(target_os = "macos")]
-                    if name == "BlinkMacSystemFont" {
-                        break 'ret parley::FontFamilyName::Generic(
-                            parley::GenericFamily::SystemUi,
-                        );
-                    }
-
-                    break 'ret parley::FontFamilyName::Named(Cow::Owned(name.to_string()));
-                }
-            }
-            stylo::SingleFontFamily::Generic(generic) => {
+@@ -500,6 +838,22 @@
+                 }
+             }
+             stylo::SingleFontFamily::Generic(generic) => {
 +                #[cfg(target_os = "macos")]
 +                match generic {
 +                    stylo::GenericFontFamily::UiSansSerif => {
@@ -101592,9 +101677,10 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
 +                    }
 +                    _ => {}
 +                }
-                parley::FontFamilyName::Generic(self::generic_font_family(*generic))
-            }
-@@ -513,9 +881,10 @@
+                 parley::FontFamilyName::Generic(self::generic_font_family(*generic))
+             }
+         })
+@@ -513,9 +867,10 @@
      let word_break = match itext_styles.word_break {
          stylo::WordBreak::Normal => parley::WordBreak::Normal,
          stylo::WordBreak::BreakAll => parley::WordBreak::BreakAll,
@@ -101607,7 +101693,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
      let line_break = match itext_styles.line_break {
          stylo::LineBreak::Loose => parley::LineBreak::Loose,
          stylo::LineBreak::Normal => parley::LineBreak::Normal,
-@@ -541,17 +910,110 @@
+@@ -541,17 +896,110 @@
          font_style,
          font_weight,
          font_variations: parley::FontVariations::List(Cow::Owned(font_variations)),
@@ -101719,7 +101805,7 @@ diff --git a/packages/blitz-dom/src/stylo_to_parley.rs b/packages/blitz-dom/src/
  
          // Contains NodeId
          brush: TextBrush::from_id(span_id),
-@@ -569,6 +1031,12 @@
+@@ -569,6 +1017,12 @@
          strikethrough_offset: Default::default(),
          strikethrough_size: Default::default(),
          strikethrough_brush: Default::default(),

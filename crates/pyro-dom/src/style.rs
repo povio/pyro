@@ -1283,6 +1283,17 @@ impl StyleEngine {
         engine.timeline_state(source.map(key), subject.map(key), pseudo, axis, inset).map(|(o, s, e, ..)| (o, s, e))
     }
 
+    pub fn named_timeline(
+        &self,
+        target: NodeId,
+        pseudo: u8,
+        name: &str,
+    ) -> Option<(u64, u8, bool, String, String)> {
+        let external = self.external.borrow();
+        let (engine, _) = external.as_ref()?;
+        engine.named_timeline(crate::snapshot::render_key(target), pseudo, name)
+    }
+
     /// The animated values for a sync of the layout engine, now; `None`
     /// without an animation source.
     pub fn take_animation_frame(&self) -> Option<crate::animation::AnimationFrame> {

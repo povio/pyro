@@ -1817,6 +1817,15 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.timeline_state(self.page, source, subject, pseudo, axis, inset))
     }
 
+    fn named_timeline(
+        &self,
+        target: u64,
+        pseudo: u8,
+        name: &str,
+    ) -> Option<(u64, u8, bool, String, String)> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.named_timeline(self.page, target, pseudo, name))
+    }
+
     fn element_pseudo_style(
         &self,
         key: u64,

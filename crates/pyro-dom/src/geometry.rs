@@ -1328,6 +1328,14 @@ pub trait GeometrySource {
     ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64)> {
         None
     }
+    fn named_timeline(
+        &self,
+        _target: u64,
+        _pseudo: u8,
+        _name: &str,
+    ) -> Option<(u64, u8, bool, String, String)> {
+        None
+    }
     fn element_pseudo_style(
         &self,
         _key: u64,

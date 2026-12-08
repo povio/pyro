@@ -708,6 +708,35 @@
       anim.play();
       return anim;
     }
+    getCurrentTime(rangeName) {
+      const st = brand(timelines, this, 'an AnimationTimeline');
+      if (rangeName === undefined) return this.currentTime;
+      if (!st.scroll) return null;
+      const name = String(rangeName);
+      if (!RANGE_NAMES.includes(name)) return null;
+      const state = stateOf(st);
+      if (state === null) return null;
+      if (!st.view) {
+        if (name !== 'cover' && name !== 'scroll') return null;
+        const [pos, start, end] = state;
+        return end > start ? percent((pos - start) / (end - start) * 100) : null;
+      }
+      const [pos, start, end, scroller, c0, c1, size] = state;
+      if (!(end > start)) return null;
+      if (name === 'scroll') {
+        const sc = timelineState(scroller, null, AXES.indexOf(st.axis), 0, 0, 0, 0, 0);
+        if (sc === null || !(sc[2] > sc[1])) return null;
+        return percent((sc[0] - sc[1]) / (sc[2] - sc[1]) * 100);
+      }
+      const entryCrossEnd = start + size;
+      const exitCrossStart = c0 + c1 - entryCrossEnd;
+      const named = {
+        cover: [start, end], contain: [c0, c1], entry: [start, c0], exit: [c1, end],
+        'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end],
+      };
+      const [lo, hi] = named[name];
+      return hi > lo ? percent((pos - lo) / (hi - lo) * 100) : null;
+    }
   }
   class DocumentTimeline extends AnimationTimeline {
     constructor(options = {}) {
@@ -759,7 +788,7 @@
   // (`timelineState`). Animations do not run on these timelines yet (their time stays
   // unresolved, as on an inactive timeline); CSS animations with `animation-timeline` are
   // driven by the engine.
-  const { timelineState, pushScroll, timelineEpoch } = native;
+  const { timelineState, pushScroll, timelineEpoch, namedTimeline } = native;
   const AXES = ['block', 'inline', 'x', 'y'];
   const percent = v => new CSSUnitValue(v, 'percent');
   const pxValue = v => new CSSUnitValue(v, 'px');
@@ -2153,7 +2182,7 @@
     if (!a.effect || playStateOf(a) === 'idle' || a.replaceState === 'removed') return false;
     // (On a progress-based timeline it is current while not idle: the timeline moves either way
     // as the page scrolls; Web Animations 2, Chromium.)
-    if (progressBased(a) || a.pending === 'play') return true;
+    if (progressBased(a) || (a.scrollDriven && a.pending === 'play')) return true;
     const c = computedTimingOf(a.effect);
     if (c.activeTime !== null) return true;
     const rate = a.rate;
@@ -2715,22 +2744,10 @@
       return timeline;
     }
     if (t.startsWith('--')) {
-      // Nearest ancestor-or-self declaring it, else nearest ancestor with matching `timeline-scope`,
-      // else document root (implicit `timeline-scope: all`); conflicts resolve to last in tree order.
-      let root = null;
-      for (let el = target; el !== null; el = parentOf(el)) {
-        root = el;
-        const found = declaredTimeline(el, null, t);
-        if (found) return timelineOf(found);
-        if (hasTimelineScope(el, t)) {
-          const d = scopedLastDeclaration(el, t);
-          return d ? timelineOf(d) : null;
-        }
-      }
-      if (root) {
-        const d = scopedLastDeclaration(root, t);
-        return d ? timelineOf(d) : null;
-      }
+      const pcode = pseudo === '::before' || pseudo === ':before' ? 2 : pseudo === '::after' || pseudo === ':after' ? 3 : 0;
+      const d = namedTimeline(target, pcode, t);
+      if (d) return timelineOf({ el: d[0], pseudo: d[1], scroll: d[2], axis: d[3], inset: d[4] });
+      return null;
     }
     return null;
   }
@@ -3427,6 +3444,10 @@
       a.scrollDriven = scrollDriven;
       if (wasProgress || scrollDriven) setTimelineOf(a, next);
     } else if (scrollDriven && a.scrollDriven) {
+      if (key && key.startsWith('--') && !ov.has('timeline')) {
+        const next = cssTimeline(key, target, pseudo);
+        if (next !== a.timeline) setTimelineOf(a, next);
+      }
       // A new `animation-range`.
       let moved = false;
       for (const [k, i, isEnd] of [['rangeStart', 1, false], ['rangeEnd', 2, true]]) {

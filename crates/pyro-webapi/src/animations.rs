@@ -413,6 +413,41 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         .value())
     })?;
     natives.set_atom("timelineState", timeline_state.value())?;
+    let named_timeline = s.function("namedTimeline", |s, _this, a| {
+        let page = page_of(s)?;
+        let Some(target) = crate::node::opt_node_arg(s, a.get(0), "target")? else {
+            return Ok(s.null());
+        };
+        let pseudo = a.get(1).to_number().unwrap_or(0.0) as u8;
+        let name = a.get(2).to_string()?;
+        let resolved = {
+            let dom = page.dom.borrow();
+            let layout = page.layout();
+            let _ = layout.synced_geometry_source(&dom);
+            layout.style().named_timeline(target, pseudo, &name).and_then(|(key, decl_pseudo, is_scroll, axis, inset)| {
+                let decl_node = pyro_dom::geometry::node_of(&dom, key)?;
+                Some((decl_node, decl_pseudo, is_scroll, axis, inset))
+            })
+        };
+        let Some((decl_node, decl_pseudo, is_scroll, axis, inset)) = resolved else {
+            return Ok(s.null());
+        };
+        let el = crate::node::node_value(s, &page, Some(decl_node))?;
+        let pseudo_val = match decl_pseudo {
+            2 => s.string("::before"),
+            3 => s.string("::after"),
+            _ => s.null(),
+        };
+        Ok(s.array(&[
+            el,
+            pseudo_val,
+            s.boolean(is_scroll),
+            s.string(&axis),
+            s.string(&inset),
+        ])?
+        .value())
+    })?;
+    natives.set_atom("namedTimeline", named_timeline.value())?;
     // `pushScroll()`: scroll timelines take the scroll position of now (after a frame passed).
     let push_scroll = s.function("pushScroll", |s, _this, _a| {
         let page = page_of(s)?;
