@@ -1020,6 +1020,13 @@ impl Geometry {
         };
         let l = doc.physical_unrounded_layout(id);
         let plane = chain[0].plane_3d().filter(|plane| is_projective_plane(plane));
+        let own_2d = (local.is_none() && plane.is_none() && !all_translations).then(|| {
+            let own_t = own_transform(chain[0], scale);
+            let [a, b, c, d, _, _] = own_t.as_coeffs();
+            let half = kurbo::Point::new(l.size.width as f64 * 0.5, l.size.height as f64 * 0.5);
+            let shift = (own_t * half) - half;
+            (Affine::new([a, b, c, d, 0.0, 0.0]), shift)
+        });
         let into_strip = if plane.is_some() {
             let parent = if chain.len() > 1 {
                 let scroll = chain[1].scroll_offset();
@@ -1028,6 +1035,14 @@ impl Geometry {
                 Affine::IDENTITY
             };
             parent * Affine::translate((f64::from(l.location.x), f64::from(l.location.y)))
+        } else if own_2d.is_some() {
+            let parent = if chain.len() > 1 {
+                let scroll = chain[1].scroll_offset();
+                to_strip(&chain[1..]) * Affine::translate((-scroll.x, -scroll.y))
+            } else {
+                Affine::IDENTITY
+            };
+            parent * layout_placement(doc, chain[0])
         } else {
             to_strip(&chain)
         };
@@ -1039,6 +1054,16 @@ impl Geometry {
         // holds stays one box (WPT css-overflow/scroll-markers/targeted-column-scroll-marker-*).
         if out.iter().any(|&(_, height)| height.is_some_and(|height| height >= 1.0)) {
             out.retain(|&(_, height)| height.is_none_or(|height| height >= 1.0));
+        }
+        if let Some((linear, shift)) = own_2d {
+            for (piece, _) in &mut out {
+                let cx = (piece.x0 + piece.x1) * 0.5;
+                let cy = (piece.y0 + piece.y1) * 0.5;
+                let xf = Affine::translate((cx + shift.x, cy + shift.y))
+                    * linear
+                    * Affine::translate((-cx, -cy));
+                *piece = xf.transform_rect_bbox(*piece);
+            }
         }
         if let Some(plane) = plane {
             let origin = into_strip * kurbo::Point::ZERO;
