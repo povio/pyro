@@ -20,7 +20,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
              let val =
                  CompactLength::calc(calc_ptr as *const stylo::CalcLengthPercentage as *const ());
              // SAFETY: calc is a valid value for LengthPercentage
-@@ -99,37 +102,69 @@
+@@ -99,37 +102,83 @@
  #[inline]
  pub fn dimension(val: &stylo::Size) -> taffy::Dimension {
      match val {
@@ -95,6 +95,20 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
 +    match val.prepared_size() {
 +        stylo::Size::CalcSizeAuto(calc) => Some(calc_size_function(&calc.0)),
 +        _ => None,
++    }
++}
++
++/// pyro: the calculation of a `calc-size(...)` value with a keyword basis for min-size.
++#[inline]
++pub fn calc_size_min_function(val: &stylo::Size) -> Option<taffy::CalcSizeFunction> {
++    match val.prepared_size() {
++        stylo::Size::CalcSizeAuto(calc)
++        | stylo::Size::CalcSizeStretch(calc)
++        | stylo::Size::CalcSizeFitContent(calc)
++        | stylo::Size::CalcSizeMinContent(calc)
++        | stylo::Size::CalcSizeMaxContent(calc)
++        | stylo::Size::CalcSizeContent(calc) => Some(calc_size_function(&calc.0)),
++        _ => None,
      }
  }
  
@@ -107,7 +121,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::Size::Auto => taffy::LengthPercentageAuto::AUTO,
  
          // Sizing keywords are not supported for min/max size properties in Taffy
-@@ -139,16 +174,59 @@
+@@ -139,16 +188,59 @@
          stylo::Size::FitContentFunction(_) => taffy::LengthPercentageAuto::AUTO,
          stylo::Size::Stretch => taffy::LengthPercentageAuto::AUTO,
          stylo::Size::WebkitFillAvailable => taffy::LengthPercentageAuto::AUTO,
@@ -137,12 +151,12 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
 +        | stylo::Size::CalcSizeAny(_)
 +        | stylo::Size::CalcSizePercentage(_)
 +        | stylo::Size::Auto
-+        | stylo::Size::CalcSizeStretch(_)
-+        | stylo::Size::CalcSizeAuto(_)
++        | stylo::Size::CalcSizeAuto(_) => taffy::Dimension::AUTO,
++        stylo::Size::CalcSizeStretch(_)
 +        | stylo::Size::CalcSizeFitContent(_)
 +        | stylo::Size::CalcSizeMinContent(_)
 +        | stylo::Size::CalcSizeContent(_)
-+        | stylo::Size::CalcSizeMaxContent(_) => taffy::Dimension::AUTO,
++        | stylo::Size::CalcSizeMaxContent(_) => dimension(val.prepared_size()),
 +        keyword => dimension(keyword),
 +    }
 +}
@@ -170,7 +184,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::MaxSize::LengthPercentage(val) => length_percentage(&val.0).into(),
          stylo::MaxSize::None => taffy::LengthPercentageAuto::AUTO,
  
-@@ -160,21 +238,31 @@
+@@ -160,21 +252,31 @@
          stylo::MaxSize::Stretch => taffy::LengthPercentageAuto::AUTO,
          stylo::MaxSize::WebkitFillAvailable => taffy::LengthPercentageAuto::AUTO,
  
@@ -208,7 +222,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      }
  }
  
-@@ -195,10 +283,9 @@
+@@ -195,10 +297,9 @@
          stylo::InsetVal::Auto => taffy::LengthPercentageAuto::AUTO,
          stylo::InsetVal::LengthPercentage(val) => length_percentage(val).into(),
  
@@ -222,7 +236,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      }
  }
  
-@@ -206,7 +293,41 @@
+@@ -206,7 +307,41 @@
  pub fn button_input_display(input: stylo::Display) -> stylo::Display {
      match input.outside() {
          stylo::DisplayOutside::None => input,
@@ -265,7 +279,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          _ => stylo::Display::Block,
      }
  }
-@@ -229,11 +350,16 @@
+@@ -229,11 +364,16 @@
          stylo::DisplayInside::Flex => taffy::Display::Flex,
          #[cfg(feature = "grid")]
          stylo::DisplayInside::Grid => taffy::Display::Grid,
@@ -282,7 +296,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::DisplayInside::TableCell => taffy::Display::Block,
          // TODO: Support display:contents in Taffy
          // TODO: Support table layout in Taffy
-@@ -287,6 +413,7 @@
+@@ -287,6 +427,7 @@
      calc.resolve(stylo::CSSPixelLength::new(parent_size)).px()
  }
  
@@ -290,7 +304,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  pub fn inset_rect(style: &stylo::ComputedValues) -> taffy::Rect<taffy::LengthPercentageAuto> {
      if style.get_box().position == stylo::Position::Static {
          return taffy::Rect::auto();
-@@ -300,6 +427,7 @@
+@@ -300,6 +441,7 @@
      }
  }
  
@@ -298,7 +312,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  pub fn position(input: stylo::Position) -> taffy::Position {
      match input {
          stylo::Position::Static => taffy::Position::Static,
-@@ -314,16 +442,23 @@
+@@ -314,16 +456,23 @@
  /// `position: absolute`) descendants, independently of its `position` value.
  ///
  /// <https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Containing_block#identifying_the_containing_block>
@@ -325,7 +339,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      {
          return true;
      }
-@@ -335,27 +470,38 @@
+@@ -335,27 +484,38 @@
      ) {
          return true;
      }
@@ -371,7 +385,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  pub fn establishes_absolute_containing_block(style: &stylo::ComputedValues) -> bool {
      use style::values::specified::box_::WillChangeBits;
  
-@@ -371,17 +517,24 @@
+@@ -371,17 +531,24 @@
  /// Positioned (non-`static`) elements are containing blocks for `absolute` boxes; elements that
  /// establish a fixed containing block (transforms, filters, `will-change`, `contain`, ...) are
  /// containing blocks for both `absolute` and `fixed` boxes.
@@ -399,7 +413,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  pub fn inline_containing_block_claims(
      style: &stylo::ComputedValues,
  ) -> taffy::ContainingBlockClaims {
-@@ -473,14 +626,16 @@
+@@ -473,14 +640,16 @@
          stylo::AlignFlags::FLEX_START => taffy::AlignContent::FLEX_START,
          stylo::AlignFlags::STRETCH => taffy::AlignContent::STRETCH,
          stylo::AlignFlags::FLEX_END => taffy::AlignContent::FLEX_END,
@@ -420,7 +434,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return taffy::AlignContent::NORMAL,
      };
-@@ -517,7 +672,10 @@
+@@ -517,7 +686,10 @@
          (_, stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Bottom)) => {
              taffy::AlignContent::END
          }
@@ -432,7 +446,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          _ => return None,
      };
      align.safety = taffy::AlignmentSafety::Safe;
-@@ -578,10 +736,13 @@
+@@ -578,10 +750,13 @@
  pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<taffy::AlignItems> {
      let mut align = match input.value() {
          stylo::AlignFlags::AUTO => return None,
@@ -447,7 +461,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          stylo::AlignFlags::SELF_START => taffy::AlignItems::SELF_START,
          stylo::AlignFlags::SELF_END => taffy::AlignItems::SELF_END,
          stylo::AlignFlags::START => taffy::AlignItems::START,
-@@ -591,10 +752,12 @@
+@@ -591,10 +766,12 @@
          stylo::AlignFlags::RIGHT if is_horiz_rtl => taffy::AlignItems::START,
          stylo::AlignFlags::RIGHT => taffy::AlignItems::END,
          stylo::AlignFlags::CENTER => taffy::AlignItems::CENTER,
@@ -463,7 +477,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return None,
      };
-@@ -739,6 +902,29 @@
+@@ -739,6 +916,29 @@
      }
  }
  
@@ -493,7 +507,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  // CSS Grid styles
  // ===============
  
-@@ -967,6 +1153,8 @@
+@@ -967,6 +1167,8 @@
          display: self::display(display),
          box_sizing: self::box_sizing(style.clone_box_sizing()),
          item_is_table: display.inside() == stylo::DisplayInside::Table,
@@ -502,7 +516,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          item_is_replaced: false,
          item_is_compressible_replaced: false,
          position: self::position(style.clone_position()),
-@@ -974,7 +1162,7 @@
+@@ -974,7 +1176,7 @@
              x: self::overflow(style.clone_overflow_x()),
              y: self::overflow(style.clone_overflow_y()),
          },
@@ -511,7 +525,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          scrollbar_width: 0.0,
          contain: self::contain(style.clone_contain(), style.clone_display()),
  
-@@ -982,6 +1170,10 @@
+@@ -982,6 +1184,10 @@
          float: self::float(style.clone_float()),
          #[cfg(feature = "floats")]
          clear: self::clear(style.clone_clear()),
@@ -522,7 +536,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          size: taffy::Size {
              width: self::dimension(&pos.width),
-@@ -995,7 +1187,21 @@
+@@ -995,7 +1201,21 @@
              width: self::max_size(&pos.max_width),
              height: self::max_size(&pos.max_height),
          },
@@ -545,7 +559,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          inset: self::inset_rect(style),
          margin: taffy::Rect {
-@@ -1031,7 +1237,7 @@
+@@ -1031,7 +1251,7 @@
          justify_content: self::justify_content(
              pos.justify_content,
              pos.flex_direction,
@@ -554,7 +568,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
              display,
          ),
          #[cfg(any(feature = "flexbox", feature = "grid"))]
-@@ -1041,12 +1247,12 @@
+@@ -1041,12 +1261,12 @@
          #[cfg(feature = "grid")]
          justify_items: self::default_item_alignment(
              (pos.justify_items.computed.0).0,
@@ -1112,8 +1126,8 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    fn calc_size_min(&self) -> taffy::Size<Option<taffy::CalcSizeFunction>> {
          let position_styles = self.style.get_position();
          self.size(taffy::Size {
-+            width: convert::calc_size_auto(&position_styles.min_width),
-+            height: convert::calc_size_auto(&position_styles.min_height),
++            width: convert::calc_size_min_function(&position_styles.min_width),
++            height: convert::calc_size_min_function(&position_styles.min_height),
 +        })
 +    }
 +

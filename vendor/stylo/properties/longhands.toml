@@ -2126,7 +2126,6 @@ affects = "layout"
 type = "PrintColorAdjust"
 initial = "computed::PrintColorAdjust::Economy"
 struct = "inherited_box"
-engine = "gecko"
 aliases = ["color-adjust"]
 spec = "https://drafts.csswg.org/css-color-adjust/#print-color-adjust"
 animation_type = "discrete"

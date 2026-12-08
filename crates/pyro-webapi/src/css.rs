@@ -166,7 +166,6 @@ const UNPARSED: &[&str] = &[
     "position-anchor",
     "position-area",
     "position-try",
-    "print-color-adjust",
     "resize",
     "ruby-position",
     "scroll-behavior",

@@ -406,6 +406,10 @@ pub struct Layout {
     /// ([`Self::snap_positions`] leaves them in `last_peers`), for [`Self::resnap`] to prefer one.
     snap_peers: FxHashMap<Option<NodeId>, [Vec<SnapBox>; 2]>,
     last_peers: RefCell<[Vec<SnapBox>; 2]>,
+    /// pyro: `(focused, url_target)` when each scroller last chose its snap target.
+    snap_focus: FxHashMap<Option<NodeId>, (Option<NodeId>, Option<NodeId>)>,
+    /// pyro: whether any snapped box from the last [`Self::snap_positions`] call is visible in the snapport.
+    last_snap_visible: std::cell::Cell<bool>,
     /// pyro: the scrollers (`None`: the viewport) a smooth scroll is moving
     /// ([`Self::set_smooth_scrolling`]): they neither re-snap nor snap while it runs, which would
     /// pull each step back to the snap position it leaves.
@@ -769,6 +773,8 @@ impl Layout {
             snapped: FxHashMap::default(),
             snap_peers: FxHashMap::default(),
             last_peers: RefCell::default(),
+            snap_focus: FxHashMap::default(),
+            last_snap_visible: std::cell::Cell::new(true),
             snapped_generation: 0,
             snap_suspended: false,
             snapped_pushed_at: std::cell::Cell::new(None),
@@ -5346,6 +5352,7 @@ impl Layout {
             Some(chosen) => self.snapped.insert(scroller, chosen) != Some(chosen),
             None => {
                 self.snap_peers.remove(&scroller);
+                self.snap_focus.remove(&scroller);
                 self.snapped.remove(&scroller).is_some()
             }
         };
@@ -5618,6 +5625,8 @@ impl Layout {
         }
         self.store_snap(scroller, chosen.iter().any(Option::is_some).then_some(chosen));
         if chosen.iter().any(Option::is_some) {
+            let doc = self.style.document();
+            self.snap_focus.insert(scroller, (dom.focused(doc).ok().flatten(), dom.url_target_element(doc)));
             let fresh = self.last_peers.take();
             let kept = self.snap_peers.remove(&scroller).unwrap_or_default();
             // (An axis a directional scroll did not move keeps its target, and its peers.)
@@ -5686,15 +5695,26 @@ impl Layout {
             }
         };
         // pyro: the scrollport: past a left or top classic scrollbar gutter, the viewport's less
-        // its gutters (Chrome: WPT css-scroll-snap `scroll-snap-type-on-root-element`).
-        let (origin_x, origin_y, width, height) = match scroller {
+        // its gutters (Chrome: WPT css-scroll-snap `scroll-snap-type-on-root-element`), mapped back
+        // from any transform on the scroller or its ancestors into layout pixels.
+        let (origin_x, origin_y, width, height, sx, sy) = match scroller {
             Some(el) => {
                 let r = self.bounding_client_rect(dom, el);
+                let (uw, uh) = self.untransformed_size(dom, el);
+                let scale = |client: f64, local: f64| if client > 0.0 && local > 0.0 { client / local } else { 1.0 };
+                let (sx, sy) = (scale(r.width, uw), scale(r.height, uh));
                 let gutters = self.layout_box(dom, el).map(|b| b.border);
                 let bl = px(&value(el, "border-left-width"), 0.0);
                 let bt = px(&value(el, "border-top-width"), 0.0);
                 let (bl, bt) = gutters.map_or((bl, bt), |b| (b[LEFT].max(bl), b[TOP].max(bt)));
-                (r.x + bl - current.0 as f64, r.y + bt - current.1 as f64, self.client_width(dom, el), self.client_height(dom, el))
+                (
+                    r.x + bl * sx - current.0 as f64 * sx,
+                    r.y + bt * sy - current.1 as f64 * sy,
+                    self.client_width(dom, el),
+                    self.client_height(dom, el),
+                    sx,
+                    sy,
+                )
             }
             None => {
                 let [gl, gt, gr, gb] =
@@ -5704,6 +5724,8 @@ impl Layout {
                     gt - current.1 as f64,
                     self.inner_width() as f64 - gl - gr,
                     self.inner_height() as f64 - gt - gb,
+                    1.0,
+                    1.0,
                 )
             }
         };
@@ -5760,8 +5782,8 @@ impl Layout {
         // (top, right, bottom, left) and aligned as `align` says.
         let mut push_area = |id: SnapBox, r: Rect, margins: [f64; 4], align: &str, always: bool, own: [bool; 2]| {
             let [margin_top, margin_right, margin_bottom, margin_left] = margins;
-            let (top, bottom) = (r.y - origin_y - margin_top, r.y + r.height - origin_y + margin_bottom);
-            let (left, right) = (r.x - origin_x - margin_left, r.x + r.width - origin_x + margin_right);
+            let (top, bottom) = ((r.y - origin_y) / sy - margin_top, (r.y + r.height - origin_y) / sy + margin_bottom);
+            let (left, right) = ((r.x - origin_x) / sx - margin_left, (r.x + r.width - origin_x) / sx + margin_right);
             let [align_x, align_y] = snap_alignment(align, mode);
             let position = |a: &str, start: f64, end: f64, pad_start: f64, pad_end: f64, size: f64| match a {
                 "start" => Some(start - pad_start),
@@ -6178,7 +6200,21 @@ impl Layout {
                 peers[axis] = peer_positions.iter().filter(|(_, c)| c[axis].is_some_and(|c| (c - p).abs() < 0.5)).map(|(sb, _)| *sb).collect();
             }
         }
-        *self.last_peers.borrow_mut() = peers;
+            let vis_x = x.map_or(from[0], |v| v as f64);
+            let vis_y = y.map_or(from[1], |v| v as f64);
+            let area_visible = |sb: SnapBox| {
+                areas.iter().find(|a| a.0 == sb).is_some_and(|a| {
+                    a.4[0].1 >= vis_x + pl && a.4[0].0 <= vis_x + width - pr
+                        && a.4[1].1 >= vis_y + pt && a.4[1].0 <= vis_y + height - pb
+                })
+            };
+            let any_visible = match (chosen[0], chosen[1]) {
+                (Some(a), Some(b)) => area_visible(a) || area_visible(b),
+                (Some(a), None) | (None, Some(a)) => area_visible(a),
+                (None, None) => true,
+            };
+            self.last_snap_visible.set(any_visible);
+            *self.last_peers.borrow_mut() = peers;
         (x, y, chosen)
     }
 
@@ -6205,48 +6241,84 @@ impl Layout {
             };
             let (tx, ty) = (Some(current.0 as i64), Some(current.1 as i64));
             let mut alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
-            if let Some(peers) = self.snap_peers.get(&scroller) {
-                let doc = self.style.document();
-                let focused = dom.focused(doc).ok().flatten();
-                let url_target = dom.url_target_element(doc);
-                let contains = |ancestor: NodeId, desc: NodeId| {
-                    let mut cur = Some(desc);
-                    for _ in 0..256 {
-                        let Some(id) = cur else { break };
-                        if id == ancestor {
-                            return true;
+            let doc = self.style.document();
+            let focused = dom.focused(doc).ok().flatten();
+            let url_target = dom.url_target_element(doc);
+            let focus_changed = self.snap_focus.get(&scroller) != Some(&(focused, url_target));
+            if focus_changed {
+                if let Some(peers) = self.snap_peers.get(&scroller) {
+                    let contains = |ancestor: NodeId, desc: NodeId| {
+                        let mut cur = Some(desc);
+                        for _ in 0..256 {
+                            let Some(id) = cur else { break };
+                            if id == ancestor {
+                                return true;
+                            }
+                            cur = dom.parent(id).ok().flatten().or_else(|| dom.fragment_host(id).ok().flatten());
                         }
-                        cur = dom.parent(id).ok().flatten().or_else(|| dom.fragment_host(id).ok().flatten());
-                    }
-                    false
-                };
-                for axis in 0..2 {
-                    if peers[axis].len() <= 1 {
-                        continue;
-                    }
-                    let pick = |wanted: Option<NodeId>| {
-                        let wanted = wanted?;
-                        peers[axis]
-                            .iter()
-                            .copied()
-                            .find(|&(el, _)| dom.is_connected(el).unwrap_or(false) && contains(el, wanted))
+                        false
                     };
-                    if let Some(preferred) = pick(focused).or_else(|| pick(url_target)) {
-                        alive[axis] = Some(preferred);
+                    for axis in 0..2 {
+                        if peers[axis].len() <= 1 {
+                            continue;
+                        }
+                        let pick = |wanted: Option<NodeId>| {
+                            let wanted = wanted?;
+                            peers[axis]
+                                .iter()
+                                .copied()
+                                .find(|&(el, _)| dom.is_connected(el).unwrap_or(false) && contains(el, wanted))
+                        };
+                        if let Some(preferred) = pick(focused).or_else(|| pick(url_target)) {
+                            alive[axis] = Some(preferred);
+                        }
                     }
                 }
             }
             let (mut x, mut y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, Some(alive), None);
+            // If two distinct targets on X and Y are no longer simultaneously visible in the snapport,
+            // keep one target and re-snap the other axis among areas visible there (CSS Scroll Snap 1 §6.2.3).
+            let mut fell_back = false;
+            if alive[0].is_some() && alive[1].is_some() && alive[0] != alive[1] && !self.last_snap_visible.get() {
+                let (x0, y0, c0) = self.snap_positions(dom, scroller, current, tx, ty, Some([alive[0], None]), None);
+                if self.last_snap_visible.get() && c0.iter().any(Option::is_some) {
+                    (x, y, chosen) = (x0, y0, c0);
+                    fell_back = true;
+                } else {
+                    let (x1, y1, c1) = self.snap_positions(dom, scroller, current, tx, ty, Some([None, alive[1]]), None);
+                    if self.last_snap_visible.get() && c1.iter().any(Option::is_some) {
+                        (x, y, chosen) = (x1, y1, c1);
+                        fell_back = true;
+                    }
+                }
+            }
             // The box it snapped to has no snap position any more: the nearest one.
             if chosen[0].is_none() && chosen[1].is_none() {
                 (x, y, chosen) = self.snap_positions(dom, scroller, current, tx, ty, None, None);
+                fell_back = true;
             }
             if chosen.iter().all(Option::is_none) {
                 self.store_snap(scroller, None);
                 continue;
             }
             self.store_snap(scroller, Some(chosen));
-            self.snap_peers.insert(scroller, self.last_peers.take());
+            self.snap_focus.insert(scroller, (focused, url_target));
+            let fresh_peers = self.last_peers.take();
+            if fell_back {
+                self.snap_peers.insert(scroller, fresh_peers);
+            } else {
+                // Keep only peers that were already aligned when the scroller snapped so a newly
+                // aligned focused element does not steal the selected target across a layout shift.
+                let prior = self.snap_peers.remove(&scroller).unwrap_or_default();
+                let kept = [0, 1].map(|axis| {
+                    if prior[axis].is_empty() {
+                        fresh_peers[axis].clone()
+                    } else {
+                        fresh_peers[axis].iter().copied().filter(|p| prior[axis].contains(p)).collect()
+                    }
+                });
+                self.snap_peers.insert(scroller, kept);
+            }
             let (x, y) = (x.unwrap_or(current.0 as i64), y.unwrap_or(current.1 as i64));
             match scroller {
                 Some(el) => {
@@ -8285,7 +8357,30 @@ impl Layout {
         // containing block chain scroll it (an absolutely positioned box is not moved by a scroller
         // between it and its containing block: the chain `for_each_clip` follows for clips).
         let mut escape = self.clip_escape(dom, el);
-        let mut clip_box: Option<Rect> = None;
+        let mut clip_nodes: Vec<NodeId> = Vec::new();
+        let intersect_clip_nodes = |this: &Self, nodes: &[NodeId]| -> Option<Rect> {
+            let mut acc: Option<Rect> = None;
+            for &cn in nodes {
+                let c = this.bounding_client_rect(dom, cn);
+                let port = Rect {
+                    x: c.left() + this.client_left(dom, cn),
+                    y: c.top() + this.client_top(dom, cn),
+                    width: this.client_width(dom, cn),
+                    height: this.client_height(dom, cn),
+                };
+                acc = Some(match acc {
+                    Some(prev) => {
+                        let left = prev.left().max(port.left());
+                        let top = prev.top().max(port.top());
+                        let right = prev.right().min(port.right()).max(left);
+                        let bottom = prev.bottom().min(port.bottom()).max(top);
+                        Rect { x: left, y: top, width: right - left, height: bottom - top }
+                    }
+                    None => port,
+                });
+            }
+            acc
+        };
         while let Some(node) = cur {
             if self.is_root_container(dom, node) {
                 break;
@@ -8309,6 +8404,7 @@ impl Layout {
             let any = self.is_scroll_container(dom, node);
             let mut axes = ScrollAxes { x: any, y: any };
             let explicit = !script && self.element_scroll.contains_key(&node);
+            let clip_box = intersect_clip_nodes(self, &clip_nodes);
             let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect_clipped(dom, el, clip_box));
             // From the scrollport (the padding box) in the container's own px, as
             // Blink's scroll into view measures for script and for an action's reveal alike.
@@ -8351,23 +8447,7 @@ impl Layout {
                     return moved;
                 }
                 if any {
-                    let c = self.bounding_client_rect(dom, node);
-                    let port = Rect {
-                        x: c.left() + self.client_left(dom, node),
-                        y: c.top() + self.client_top(dom, node),
-                        width: self.client_width(dom, node),
-                        height: self.client_height(dom, node),
-                    };
-                    clip_box = Some(match clip_box {
-                        Some(prev) => {
-                            let left = prev.left().max(port.left());
-                            let top = prev.top().max(port.top());
-                            let right = prev.right().min(port.right()).max(left);
-                            let bottom = prev.bottom().min(port.bottom()).max(top);
-                            Rect { x: left, y: top, width: right - left, height: bottom - top }
-                        }
-                        None => port,
-                    });
+                    clip_nodes.push(node);
                 }
             }
             escape = self.clip_escape(dom, node);
@@ -8377,6 +8457,7 @@ impl Layout {
         if self.layout_box(dom, el).is_some_and(|b| b.fixed) {
             return moved;
         }
+        let clip_box = intersect_clip_nodes(self, &clip_nodes);
         let target = rect_override.unwrap_or_else(|| self.scroll_margin_rect_clipped(dom, el, clip_box));
         // pyro: into the viewport's scrollport: less its classic scrollbar gutters (Chrome: WPT
         // css-overflow `scrollbar-gutter-scroll-into-view`).

@@ -305,6 +305,7 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "clip-path",
     "clip-rule",
     "color",
+    "color-adjust",
     "color-interpolation",
     "color-interpolation-filters",
     "color-rendering",

@@ -784,7 +784,7 @@ impl LayoutPassState<'_> {
                 };
                 let min_content = content(AvailableSpace::MinContent);
                 let max_content = content(AvailableSpace::MaxContent).max(min_content);
-                if measuring_flex_width || (width_is_fit_content && inputs.run_mode == RunMode::PerformLayout) {
+                if measuring_flex_width || width_is_fit_content {
                     let fit = space.clamp(min_content, max_content);
                     width = apply(function, fit, box_inset.width, inputs.parent_size.width);
                     width_basis = Some(fit);

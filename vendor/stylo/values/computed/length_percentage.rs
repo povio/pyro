@@ -367,7 +367,7 @@ impl LengthPercentage {
     pub fn resolve_size(&self, size: Length, basis: Length) -> Length {
         match self.unpack() {
             Unpacked::Length(l) => l,
-            Unpacked::Percentage(p) => (basis * p.0).normalized(),
+            Unpacked::Percentage(p) => (basis * p.0).finite(),
             Unpacked::Calc(c) => c.resolve_size(size, basis),
         }
     }
@@ -748,7 +748,7 @@ impl CalcLengthPercentage {
             })
             .unwrap()
         {
-            Length::new(self.clamping_mode.clamp(px.px())).normalized()
+            Length::new(self.clamping_mode.clamp(px.px())).finite()
         } else {
             unreachable!(
                 "resolve_map should turn percentages to lengths, and parsing should ensure that we don't end up with a number"

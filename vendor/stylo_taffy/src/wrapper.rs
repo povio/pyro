@@ -416,8 +416,8 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     fn calc_size_min(&self) -> taffy::Size<Option<taffy::CalcSizeFunction>> {
         let position_styles = self.style.get_position();
         self.size(taffy::Size {
-            width: convert::calc_size_auto(&position_styles.min_width),
-            height: convert::calc_size_auto(&position_styles.min_height),
+            width: convert::calc_size_min_function(&position_styles.min_width),
+            height: convert::calc_size_min_function(&position_styles.min_height),
         })
     }
 

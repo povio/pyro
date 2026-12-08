@@ -636,6 +636,9 @@ impl Display {
         }
         // pyro: `run-in` (or `run-in <display-inside>`) blockifies to `block` / `block <inside>`.
         if self.is_run_in() {
+            if self.is_pyro_ruby() {
+                return Display::PyroBlockRuby;
+            }
             return Display::from3(DisplayOutside::Block, self.inside(), self.is_list_item());
         }
         // pyro: `ruby` blockifies to `block ruby`, `ruby-text` to `block` (as Blink).
@@ -802,7 +805,9 @@ impl ToCss for Display {
         let inside = self.inside();
         if self.is_run_in() {
             dest.write_str("run-in")?;
-            if inside != DisplayInside::Flow {
+            if self.is_pyro_ruby() {
+                dest.write_str(" ruby")?;
+            } else if inside != DisplayInside::Flow {
                 dest.write_char(' ')?;
                 inside.to_css(dest)?;
             }
@@ -898,7 +903,7 @@ impl ToTyped for Display {
             return Err(());
         }
 
-        if self.is_run_in() && (inside != DisplayInside::Flow || self.is_list_item()) {
+        if self.is_run_in() && (inside != DisplayInside::Flow || self.is_pyro_ruby() || self.is_list_item()) {
             return Err(());
         }
 
@@ -986,7 +991,7 @@ impl Parse for Display {
             }
         }
 
-        if got_run_in && (outside.is_some() || got_math || got_ruby || layout_name.is_some()) {
+        if got_run_in && (outside.is_some() || got_math || layout_name.is_some()) {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
@@ -1001,7 +1006,11 @@ impl Parse for Display {
             return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
         }
         if got_ruby {
-            return Ok(Display(Display::new(outside, inside).0 | Display::RUBY_MASK));
+            let mut raw = Display::new(outside, inside).0 | Display::RUBY_MASK;
+            if got_run_in {
+                raw |= Display::RUN_IN_MASK;
+            }
+            return Ok(Display(raw));
         }
 
         if let Some(name) = layout_name {
