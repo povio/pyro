@@ -1215,7 +1215,11 @@ impl<'a> Builder<'a> {
             props.push(("valuetext", Prop::Plain(json!({"type":"string","value":text}))));
         }
         if matches!(role, "checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio") {
-            let checked = if matches!(input_type, Some(InputType::Checkbox | InputType::Radio)) {
+            let is_menu_checkable = matches!(
+                dom.element(el).ok().filter(|e| e.is_html()).map(|e| &*e.name.local),
+                Some("menuitemcheckbox" | "menuitemradio")
+            );
+            let checked = if matches!(input_type, Some(InputType::Checkbox | InputType::Radio)) || is_menu_checkable {
                 if dom.checked(el).unwrap_or(false) {
                     "true"
                 } else {

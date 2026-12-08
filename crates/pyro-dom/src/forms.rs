@@ -912,6 +912,7 @@ impl Dom {
                 }
                 false
             }
+            "menuitem" | "menuitemcheckbox" | "menuitemradio" => e.attr_local(&local_name!("disabled")).is_some(),
             _ => self.face_disabled_idx(idx),
         }
     }
@@ -957,31 +958,89 @@ impl Dom {
         textual && e.attr_local(&local_name!("readonly")).is_none() && !self.is_disabled_idx(idx)
     }
 
+    pub(crate) fn is_menu_item_idx(&self, idx: u32) -> bool {
+        matches!(
+            self.html_local(idx).map(|l| &**l),
+            Some("menuitem" | "menuitemcheckbox" | "menuitemradio")
+        )
+    }
+
+    pub(crate) fn is_menu_checkable_idx(&self, idx: u32) -> bool {
+        matches!(self.html_local(idx).map(|l| &**l), Some("menuitemcheckbox" | "menuitemradio"))
+    }
+
+    pub(crate) fn is_menuitemradio_idx(&self, idx: u32) -> bool {
+        self.html_local(idx).is_some_and(|l| &**l == "menuitemradio")
+    }
+
     pub(crate) fn checkedness_idx(&self, idx: u32) -> bool {
-        if !self.is_input(idx) || !matches!(self.input_type_idx(idx), InputType::Checkbox | InputType::Radio) {
+        if !((self.is_input(idx) && matches!(self.input_type_idx(idx), InputType::Checkbox | InputType::Radio))
+            || self.is_menu_checkable_idx(idx))
+        {
             return false;
         }
         self.raw_checkedness_idx(idx)
     }
-    /// The checkedness an input of any type keeps (only checkboxes and
-    /// radios use it).
+    /// The checkedness an input of any type or checkable menu item keeps.
     fn raw_checkedness_idx(&self, idx: u32) -> bool {
         let Some(e) = self.n(idx).element() else { return false };
         match e.control() {
             Some(c) if c.dirty_checked => c.checked.unwrap_or(false),
+            _ if self.is_menu_checkable_idx(idx) => e.attr("defaultchecked").is_some(),
             _ => e.attr_local(&local_name!("checked")).is_some(),
         }
     }
     pub fn checked(&self, id: NodeId) -> DomResult<bool> {
         Ok(self.checkedness_idx(self.check(id)?))
     }
-    /// The `checked` IDL attribute: an input's checkedness whatever its type.
+    /// The `checked` IDL attribute: an input's checkedness whatever its type, or a checkable menu item's.
     pub fn checked_idl(&self, id: NodeId) -> DomResult<bool> {
         let i = self.check(id)?;
-        Ok(self.is_input(i) && self.raw_checkedness_idx(i))
+        Ok((self.is_input(i) || self.is_menu_checkable_idx(i)) && self.raw_checkedness_idx(i))
     }
 
-    /// `input.checked = v`; unchecks other radios in the group when set.
+    /// Exclusivity group of a `<menuitemradio>` element: either siblings within its nearest
+    /// ancestor `<fieldset>` inside the menu, or directly within its owning `<menulist>`/`<menubar>`.
+    pub fn menuitem_radio_group(&self, idx: u32) -> Vec<u32> {
+        let mut scope = NIL;
+        let mut cur = self.n(idx).parent;
+        while cur != NIL {
+            match self.html_local(cur).map(|l| &**l) {
+                Some("fieldset" | "menulist" | "menubar") => {
+                    scope = cur;
+                    break;
+                }
+                _ => cur = self.n(cur).parent,
+            }
+        }
+        if scope == NIL {
+            return vec![idx];
+        }
+        let mut out = Vec::new();
+        let mut node = self.n(scope).first_child;
+        while node != NIL {
+            let is_boundary = matches!(
+                self.html_local(node).map(|l| &**l),
+                Some("fieldset" | "menulist" | "menubar")
+            );
+            if self.is_menuitemradio_idx(node) {
+                out.push(node);
+            }
+            if is_boundary {
+                // Do not descend into nested fieldsets or nested menus.
+                while node != NIL && node != scope && self.n(node).next == NIL {
+                    node = self.n(node).parent;
+                }
+                node = if node == NIL || node == scope { NIL } else { self.n(node).next };
+            } else {
+                node = self.following_in(node, scope);
+            }
+        }
+        out
+    }
+
+    /// `input.checked = v` or `menuitemcheckbox`/`menuitemradio`.checked = v;
+    /// unchecks other radios in the group when set.
     pub fn set_checked(&mut self, id: NodeId, v: bool) -> DomResult<()> {
         let i = self.check(id)?;
         {
@@ -989,13 +1048,22 @@ impl Dom {
             c.checked = Some(v);
             c.dirty_checked = true;
         }
-        if v && self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
-            for other in self.radio_group(i) {
-                if other != i {
-                    let oid = self.id_of(other);
-                    let c = self.control_state_mut(oid)?;
-                    c.checked = Some(false);
-                    c.dirty_checked = true;
+        if v {
+            let group = if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
+                Some(self.radio_group(i))
+            } else if self.is_menuitemradio_idx(i) {
+                Some(self.menuitem_radio_group(i))
+            } else {
+                None
+            };
+            if let Some(group) = group {
+                for other in group {
+                    if other != i {
+                        let oid = self.id_of(other);
+                        let c = self.control_state_mut(oid)?;
+                        c.checked = Some(false);
+                        c.dirty_checked = true;
+                    }
                 }
             }
         }
@@ -1024,17 +1092,35 @@ impl Dom {
         }
     }
 
+    fn menuitemradio_joined_group(&mut self, i: u32, pending: &[u32]) {
+        if !self.is_menuitemradio_idx(i) || !self.checkedness_idx(i) {
+            return;
+        }
+        for other in self.menuitem_radio_group(i) {
+            if other != i && !pending.contains(&other) && self.checkedness_idx(other) {
+                let oid = self.id_of(other);
+                if let Ok(c) = self.control_state_mut(oid) {
+                    c.checked = Some(false);
+                    c.dirty_checked = true;
+                }
+            }
+        }
+    }
+
     /// After `nodes` were inserted: their radios that became connected or got
     /// a form owner join a group, in tree order (the last checked one stays
     /// checked). A disconnected tree without a form updates nothing, as in
     /// Chrome.
     pub(crate) fn radios_after_insert(&mut self, nodes: &[u32], connected: bool) {
         let mut radios = Vec::new();
+        let mut menu_radios = Vec::new();
         for &k in nodes {
             let mut cur = k;
             while cur != NIL {
                 if self.is_input(cur) && self.input_type_idx(cur) == InputType::Radio {
                     radios.push(cur);
+                } else if self.is_menuitemradio_idx(cur) {
+                    menu_radios.push(cur);
                 }
                 cur = self.following_in(cur, k);
             }
@@ -1043,6 +1129,9 @@ impl Dom {
             if connected || self.form_owner_idx(r) != NIL {
                 self.radio_joined_group(r, &radios[k + 1..]);
             }
+        }
+        for (k, &r) in menu_radios.iter().enumerate() {
+            self.menuitemradio_joined_group(r, &menu_radios[k + 1..]);
         }
     }
 
@@ -1061,6 +1150,15 @@ impl Dom {
     /// changes, and a `checked` attribute added while the checkedness is not
     /// dirty checks it; an email input's `multiple` sanitizes its value again.
     pub(crate) fn input_after_attr(&mut self, i: u32, local: &str, old: Option<&str>) {
+        if self.is_menuitemradio_idx(i) {
+            if local == "defaultchecked"
+                && old.is_none()
+                && !self.n(i).element().and_then(|e| e.control()).is_some_and(|c| c.dirty_checked)
+            {
+                self.menuitemradio_joined_group(i, &[]);
+            }
+            return;
+        }
         if !self.is_input(i) {
             return;
         }
@@ -2471,8 +2569,9 @@ impl Dom {
                 // A media element showing its controls takes the focus itself (Chrome's
                 // `HTMLMediaElement::SupportsFocus`; its internal controls are not separate stops here).
                 "video" | "audio" => e.attr_local(&local_name!("controls")).is_some(),
-                // Permission elements are buttons (WICG PEPC; `Dom::tab_index` is 0 too).
-                "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
+                // Permission elements and menu items are buttons/controls: a tab stop.
+                "geolocation" | "install" | "usermedia" | "camera" | "microphone" | "menuitem"
+                | "menuitemcheckbox" | "menuitemradio" => true,
                 // An object showing a document is a navigable container, focusable as an iframe.
                 "object" => self.is_document_object(id),
                 // An option is focusable while its select's picker is open.

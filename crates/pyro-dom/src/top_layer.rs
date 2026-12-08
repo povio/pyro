@@ -703,12 +703,23 @@ impl Dom {
     /// Records the element that showed a showing popover (its invoker).
     pub fn set_popover_invoker(&mut self, el: NodeId, invoker: Option<NodeId>) {
         self.top_layer.interest_button_invokers.remove(&el);
-        match invoker {
+        let prev = self.top_layer.invokers.get(&el).copied();
+        let next = match invoker {
             Some(i) if self.top_layer.popovers.contains(&el) => {
                 self.top_layer.invokers.insert(el, i);
+                Some(i)
             }
             _ => {
                 self.top_layer.invokers.remove(&el);
+                None
+            }
+        };
+        if prev != next {
+            self.bump();
+            for inv in [prev, next].into_iter().flatten() {
+                if let Ok(idx) = self.check(inv) {
+                    self.note(crate::dom::Change::State(idx));
+                }
             }
         }
     }

@@ -43,9 +43,10 @@ impl Dom {
         let el = self.element(id)?;
         let default_zero = if el.is_html() {
             match &*el.name.local {
-                "a" | "area" | "button" | "frame" | "iframe" | "input" | "menuitem" | "object" | "select" | "textarea" => true,
-                // Permission elements are buttons: a tab stop (the user may focus them).
-                "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
+                "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea" => true,
+                // Permission elements and menu items default to tabIndex = 0.
+                "geolocation" | "install" | "usermedia" | "camera" | "microphone" | "menuitem"
+                | "menuitemcheckbox" | "menuitemradio" => true,
                 "summary" => self.is_details_summary(id),
                 _ => false,
             }

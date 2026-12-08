@@ -861,6 +861,7 @@ impl<A: DomAccess> Sink<A> {
             local_name!("select") => d.select_seen = true,
             local_name!("dialog") => d.dialog_seen = true,
             local_name!("input") => d.input_seen = true,
+            _ if matches!(&*name.local, "menuitemcheckbox" | "menuitemradio") => d.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 d.iframe_seen = true;
                 track_iframe = true;

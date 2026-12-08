@@ -3310,6 +3310,60 @@ pub(super) fn role_of_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
     }
 }
 
+/// Content-model violation check across an entire connected menu tree (`<menubar>`, `<menulist>`,
+/// `<submenu>`, `<fieldset>`). Any invalid direct child/non-whitespace text inside a `<menubar>`,
+/// `<menulist>`, or `<fieldset>` forces the entire connected menu tree into violation mode
+/// (`list` / `listitem` / `checkbox` / `radio`); `<submenu>`'s own structural mistakes do not.
+fn in_violating_menu_tree(dom: &Dom, id: NodeId) -> bool {
+    let mut root_menu = None;
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        match local(dom, n) {
+            Some("menubar" | "menulist") => root_menu = Some(n),
+            Some("submenu" | "fieldset") => {}
+            _ => {
+                if cur != Some(id) {
+                    break;
+                }
+            }
+        }
+        cur = dom.parent_element(n).ok().flatten();
+    }
+    let Some(root) = root_menu else { return false };
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let tag = local(dom, node);
+        let Ok(children) = dom.children(node) else { continue };
+        for child in children {
+            if dom.node_type(child) == Ok(pyro_dom::NodeType::Text) {
+                if dom.text_content_ref(child).ok().flatten().is_some_and(|t| !t.trim().is_empty()) {
+                    return true;
+                }
+                continue;
+            }
+            let Ok(e) = dom.element(child) else { continue };
+            if !e.is_html() {
+                return true;
+            }
+            match &*e.name.local {
+                "menubar" | "menulist" => stack.push(child),
+                "submenu" => {
+                    if matches!(tag, Some("fieldset")) {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+                "fieldset" if !matches!(tag, Some("fieldset" | "submenu")) => stack.push(child),
+                "legend" if matches!(tag, Some("fieldset")) => {}
+                "menuitem" | "menuitemcheckbox" | "menuitemradio" | "hr" | "script" | "template" => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 /// Implicit ARIA role, by Playwright's `kImplicitRoleByTagName`.
 pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
     implicit_role_str(dom, id).map(str::to_owned)
@@ -3468,6 +3522,11 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
         "mark" => "mark",
         "math" => "math",
         "menu" | "ol" | "ul" => "list",
+        "menubar" => if in_violating_menu_tree(dom, id) { "list" } else { "menubar" },
+        "menulist" => if in_violating_menu_tree(dom, id) { "list" } else { "menu" },
+        "menuitem" => if in_violating_menu_tree(dom, id) { "listitem" } else { "menuitem" },
+        "menuitemcheckbox" => if in_violating_menu_tree(dom, id) { "checkbox" } else { "menuitemcheckbox" },
+        "menuitemradio" => if in_violating_menu_tree(dom, id) { "radio" } else { "menuitemradio" },
         "meter" => "meter",
         "nav" => "navigation",
         "optgroup" => "group",

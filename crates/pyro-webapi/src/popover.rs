@@ -349,7 +349,9 @@ fn nearest_open_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
 }
 
 fn command_invoked_popover(dom: &Dom, button: NodeId) -> Option<NodeId> {
-    if !is_html(dom, button, "button") || dom.is_disabled(button).unwrap_or(false) {
+    if !(is_html(dom, button, "button") || is_html(dom, button, "menuitem"))
+        || dom.is_disabled(button).unwrap_or(false)
+    {
         return None;
     }
     // A button with a form owner only invokes commands when its type is explicitly "button".
@@ -1601,7 +1603,9 @@ fn popover_target_with(dom: &Dom, node: NodeId) -> Option<NodeId> {
 }
 
 fn command_for_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
-    if !is_html(dom, node, "button") || !dom.has_attribute(node, "commandfor").unwrap_or(false) {
+    if !(is_html(dom, node, "button") || is_html(dom, node, "menuitem"))
+        || !dom.has_attribute(node, "commandfor").unwrap_or(false)
+    {
         return None;
     }
     dom.invoker_target(node, InvokerTarget::CommandFor).ok().flatten()
@@ -1647,6 +1651,7 @@ pub(crate) fn popover_target_activation(page: &Rc<PageDom>, node: NodeId, event_
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Command {
     TogglePopover,
+    ToggleMenu,
     ShowPopover,
     HidePopover,
     Close,
@@ -1681,6 +1686,7 @@ fn command_state(v: &str) -> Option<Command> {
     }
     Some(match v.to_ascii_lowercase().as_str() {
         "toggle-popover" => Command::TogglePopover,
+        "toggle-menu" => Command::ToggleMenu,
         "show-popover" => Command::ShowPopover,
         "hide-popover" => Command::HidePopover,
         "close" => Command::Close,
@@ -1711,7 +1717,7 @@ fn command_state(v: &str) -> Option<Command> {
 
 /// The `button` activation behavior after its form steps: the
 /// `commandfor` command, else the `popovertarget` action.
-pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target: NodeId) {
+pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target: NodeId, trusted: bool) {
     let target = {
         let dom = page.dom.borrow();
         command_for_element(&dom, button)
@@ -1735,6 +1741,7 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
             Some(Command::Custom | Command::ToggleFullscreen | Command::RequestFullscreen | Command::ExitFullscreen) => true,
             Some(
                 Command::TogglePopover
+                | Command::ToggleMenu
                 | Command::ShowPopover
                 | Command::HidePopover
                 | Command::PageUp
@@ -1776,12 +1783,15 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
     let showing = page.dom.borrow().is_popover_showing(target);
     match command {
         Command::Custom => {}
-        Command::HidePopover | Command::TogglePopover if showing => {
+        Command::HidePopover | Command::TogglePopover | Command::ToggleMenu if showing => {
             let _ = hide_popover(page, target, true, true, false, Some(button));
         }
-        Command::ShowPopover | Command::TogglePopover => {
+        Command::ShowPopover | Command::TogglePopover | Command::ToggleMenu => {
             if check_popover_validity(page, target, false, false).unwrap_or(false) {
                 let _ = show_popover(page, target, false, Some(button));
+                if is_html(&page.dom.borrow(), target, "menulist") {
+                    focus_menulist_first_item(page, target, trusted);
+                }
             }
         }
         Command::HidePopover => {}
@@ -1830,6 +1840,74 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
         Command::ToggleFullscreen => crate::fullscreen::command_toggle(page, target),
         Command::RequestFullscreen => crate::fullscreen::command_request(page, target),
         Command::ExitFullscreen => crate::fullscreen::command_exit(page),
+    }
+}
+
+/// Focuses the first focusable menuitem inside an invoked `<menulist>` popover when allowed by
+/// user activation / permissions policy.
+pub(crate) fn focus_menulist_first_item(page: &Rc<PageDom>, menulist: NodeId, trusted: bool) {
+    if !trusted && !crate::permissions_policy::feature_allowed(page, "focus-without-user-activation") {
+        return;
+    }
+    let first_item = {
+        let dom = page.dom.borrow();
+        if !dom.is_popover_showing(menulist) || dom.focused(page.document()).ok().flatten().is_some_and(|f| dom.contains(menulist, f).unwrap_or(false)) {
+            return;
+        }
+        let mut found = None;
+        let mut stack = dom
+            .children(menulist)
+            .map(|c| {
+                let mut v: Vec<_> = c.collect();
+                v.reverse();
+                v
+            })
+            .unwrap_or_default();
+        while let Some(n) = stack.pop() {
+            let is_item = is_html(&dom, n, "menuitem")
+                || is_html(&dom, n, "menuitemcheckbox")
+                || is_html(&dom, n, "menuitemradio");
+            if is_item {
+                if dom.is_focusable(n).unwrap_or(false) {
+                    found = Some(n);
+                    break;
+                }
+                continue;
+            }
+            if is_html(&dom, n, "menulist") || is_html(&dom, n, "submenu") || is_html(&dom, n, "menubar") {
+                continue;
+            }
+            if let Ok(ch) = dom.children(n) {
+                let v: Vec<_> = ch.collect();
+                for c in v.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        found
+    };
+    if let Some(item) = first_item {
+        crate::input::focus_element(page, item);
+    }
+}
+
+/// Hides the outermost showing `<menulist>` popover containing `el` (and any nested submenu
+/// `<menulist>` popovers inside it) when a menu item is activated.
+pub(crate) fn dismiss_ancestor_menulists(page: &Rc<PageDom>, el: NodeId) {
+    let outermost = {
+        let dom = page.dom.borrow();
+        let mut found = None;
+        let mut cur = Some(el);
+        while let Some(n) = cur {
+            if is_html(&dom, n, "menulist") && dom.is_popover_showing(n) {
+                found = Some(n);
+            }
+            cur = parent_or_host(&dom, n);
+        }
+        found
+    };
+    if let Some(menulist) = outermost {
+        let _ = hide_popover(page, menulist, true, true, false, None);
     }
 }
 

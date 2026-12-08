@@ -1068,7 +1068,7 @@ impl Dom {
                 _ => false,
             },
             Disabled => self.is_disabled_idx(idx),
-            Enabled => (self.is_form_control_idx(idx) || self.is_face_idx(idx)) && !self.is_disabled_idx(idx),
+            Enabled => (self.is_form_control_idx(idx) || self.is_face_idx(idx) || self.is_menu_item_idx(idx)) && !self.is_disabled_idx(idx),
             State(s) => self.has_custom_state_idx(idx, s),
             Required => self.required_applies_idx(idx) && e.attr_local(&local_name!("required")).is_some(),
             // HTML: every `input`, `select` and `textarea` that is not required, also one `required`
@@ -1116,6 +1116,9 @@ impl Dom {
                     && matches!(self.input_type_idx(idx), crate::forms::InputType::Checkbox | crate::forms::InputType::Radio)
                     && e.attr_local(&local_name!("checked")).is_some())
                     || (e.is_html()
+                        && matches!(&*e.name.local, "menuitemcheckbox" | "menuitemradio")
+                        && e.attr("defaultchecked").is_some())
+                    || (e.is_html()
                         && e.name.local == local_name!("option")
                         && e.attr_local(&local_name!("selected")).is_some())
                     // A form's default button (HTML: "the form's default button").
@@ -1155,6 +1158,17 @@ impl Dom {
                         "details" | "dialog" => e.attr_local(&local_name!("open")).is_some(),
                         // A customizable select whose picker is open.
                         "select" => self.is_select_picker_open_idx(idx),
+                        // A menuitem currently invoking a showing popover via submenu or `command="toggle-menu"`.
+                        "menuitem" => {
+                            let is_toggle_menu = self.n(idx).parent != NIL
+                                && self.html_local(self.n(idx).parent).is_some_and(|l| &**l == "submenu")
+                                || e.attr("command").is_some_and(|c| c.eq_ignore_ascii_case("toggle-menu"));
+                            if !is_toggle_menu {
+                                return false;
+                            }
+                            let id = self.id_of(idx);
+                            self.popover_invoker_pairs().into_iter().any(|(_, inv)| inv == id)
+                        }
                         _ => false,
                     }
             }

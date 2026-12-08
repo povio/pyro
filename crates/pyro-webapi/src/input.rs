@@ -1167,7 +1167,7 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
         // has is decided when its activation behavior runs, after the click's listeners, and
         // without one the click activates what is around it, such as a button or link it is in
         // (`run_activation_behavior`).
-        Some("button" | "label" | "menuitem") => true,
+        Some("button" | "label" | "menuitem" | "menuitemcheckbox" | "menuitemradio") => true,
         // A permission element asks for its capability when the user clicks it.
         Some("geolocation" | "install" | "usermedia" | "camera" | "microphone") => true,
         Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
@@ -1572,10 +1572,15 @@ fn run_activation_behavior(
                 }
             }
             // `commandfor`, else `popovertarget`; a link around the button is followed too.
-            crate::popover::button_activation(page, el, target);
+            let trusted = ev.state.borrow().is_trusted;
+            crate::popover::button_activation(page, el, target, trusted);
             false
         }
         "menuitem" => {
+            if page.dom.borrow().is_disabled(el).unwrap_or(false) {
+                return true;
+            }
+            let trusted = ev.state.borrow().is_trusted;
             let submenu_menulist = {
                 let dom = page.dom.borrow();
                 dom.parent(el)
@@ -1594,11 +1599,41 @@ fn run_activation_behavior(
                     let _ = crate::popover::hide_popover(page, menulist, true, true, false, Some(el));
                 } else if crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false) {
                     let _ = crate::popover::show_popover(page, menulist, false, Some(el));
+                    crate::popover::focus_menulist_first_item(page, menulist, trusted);
                 }
                 true
+            } else if page.dom.borrow().has_attribute(el, "commandfor").unwrap_or(false) {
+                let target_is_menulist = {
+                    let dom = page.dom.borrow();
+                    dom.invoker_target(el, pyro_dom::dom::InvokerTarget::CommandFor)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| dom.resolve_reference_target(t).ok().flatten())
+                        .is_some_and(|t| local(&dom, t).as_deref() == Some("menulist"))
+                };
+                if !target_is_menulist {
+                    crate::popover::dismiss_ancestor_menulists(page, el);
+                }
+                crate::popover::button_activation(page, el, target, trusted);
+                true
             } else {
-                false
+                crate::popover::dismiss_ancestor_menulists(page, el);
+                true
             }
+        }
+        "menuitemcheckbox" | "menuitemradio" => {
+            let (disabled, was_checked) = {
+                let dom = page.dom.borrow();
+                (dom.is_disabled(el).unwrap_or(false), dom.checked(el).unwrap_or(false))
+            };
+            if disabled {
+                return true;
+            }
+            let next_checked = !was_checked;
+            let _ = page.dom.borrow_mut().set_checked(el, next_checked);
+            queue_simple(page, el, "checked", false, false);
+            crate::popover::dismiss_ancestor_menulists(page, el);
+            true
         }
         "geolocation" | "install" | "usermedia" | "camera" | "microphone" => {
             crate::permission_element::activate(page, el, ev, target);
@@ -1796,7 +1831,7 @@ fn space_clickable(dom: &Dom, el: NodeId) -> bool {
         return false;
     }
     match local(dom, el).as_deref() {
-        Some("button") => true,
+        Some("button" | "menuitem" | "menuitemcheckbox" | "menuitemradio") => true,
         Some("summary") => dom.is_details_summary(el),
         // The default summary of a details with none (`default_summary_stop`).
         Some("details") => dom.is_summaryless_details(el),
@@ -3883,7 +3918,9 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
         // Enter on a link or a button: the user agent's simulated click is trusted, as `keyboard_click` makes it (HTML
         // "activation behavior"; Chrome `DispatchSimulatedClick(kFromUserAgent)`). Event Timing sees it only so, and it
         // takes the keydown's interaction id.
-        Some("a") | Some("button") => click_with_trust(page, target, true),
+        Some("a" | "button" | "menuitem" | "menuitemcheckbox" | "menuitemradio") => {
+            click_with_trust(page, target, true);
+        }
         Some("summary" | "details") => keyboard_click(page, target),
         _ if svg_link_href(&page.dom.borrow(), target).is_some() => click_with_trust(page, target, true),
         _ => {}

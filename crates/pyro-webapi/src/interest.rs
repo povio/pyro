@@ -83,7 +83,7 @@ fn invoker_target(dom: &Dom, el: NodeId) -> Option<NodeId> {
     let e = dom.element(el).ok()?;
     let valid = if e.is_html() {
         match &*e.name.local {
-            "button" => !dom.is_disabled(el).unwrap_or(true),
+            "button" | "menuitem" => !dom.is_disabled(el).unwrap_or(true),
             "a" | "area" => dom.has_attribute(el, "href").unwrap_or(false),
             _ => false,
         }

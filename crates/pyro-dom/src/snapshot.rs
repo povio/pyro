@@ -1758,7 +1758,20 @@ impl Dom {
         let control = matches!(local, "input" | "textarea" | "select" | "button" | "output");
         let kind = e.is_html()
             && (control
-                || matches!(local, "form" | "fieldset" | "option" | "optgroup" | "details" | "dialog" | "progress" | "menulist")
+                || matches!(
+                    local,
+                    "form"
+                        | "fieldset"
+                        | "option"
+                        | "optgroup"
+                        | "details"
+                        | "dialog"
+                        | "progress"
+                        | "menulist"
+                        | "menuitem"
+                        | "menuitemcheckbox"
+                        | "menuitemradio"
+                )
                 || e.attr("popover").is_some()
                 // An interest invoker and its target (any element) carry their state.
                 || self.is_interest_source_idx(n)

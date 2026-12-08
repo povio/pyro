@@ -2521,6 +2521,7 @@ impl Dom {
             local_name!("select") => self.select_seen = true,
             local_name!("dialog") => self.dialog_seen = true,
             local_name!("input") => self.input_seen = true,
+            _ if matches!(&*name.local, "menuitemcheckbox" | "menuitemradio") => self.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 self.iframe_seen = true;
                 track_iframe = true;
@@ -3873,6 +3874,7 @@ impl Dom {
         }
         let new_prev = if child == NIL { self.n(parent).last_child } else { self.n(child).prev };
         self.link(node, parent, child);
+        self.options_after_insert(&[node], parent);
         self.slots_after_move(old_parent, parent, node);
         self.resources_after_move(node, old_parent);
         self.media_after_move(node);

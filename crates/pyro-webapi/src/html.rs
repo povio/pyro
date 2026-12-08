@@ -755,6 +755,12 @@ pub enum ElClass {
     Map,
     Mod,
     Menu,
+    MenuBar,
+    MenuList,
+    SubMenu,
+    MenuItem,
+    MenuItemCheckbox,
+    MenuItemRadio,
     Marquee,
     FrameSet,
     Frame,
@@ -991,6 +997,12 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "map" => Map,
         "ins" | "del" => Mod,
         "menu" => Menu,
+        "menubar" => MenuBar,
+        "menulist" => MenuList,
+        "submenu" => SubMenu,
+        "menuitem" => MenuItem,
+        "menuitemcheckbox" => MenuItemCheckbox,
+        "menuitemradio" => MenuItemRadio,
         "marquee" => Marquee,
         "frameset" => FrameSet,
         "frame" => Frame,
@@ -1080,6 +1092,12 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         Map => s.wrap::<HtmlMapElement>(d, k),
         Mod => s.wrap::<HtmlModElement>(d, k),
         Menu => s.wrap::<HtmlMenuElement>(d, k),
+        MenuBar => s.wrap::<HtmlMenuBarElement>(d, k),
+        MenuList => s.wrap::<HtmlMenuListElement>(d, k),
+        SubMenu => s.wrap::<HtmlSubMenuElement>(d, k),
+        MenuItem => s.wrap::<HtmlMenuItemElement>(d, k),
+        MenuItemCheckbox => s.wrap::<HtmlMenuItemCheckboxElement>(d, k),
+        MenuItemRadio => s.wrap::<HtmlMenuItemRadioElement>(d, k),
         Marquee => s.wrap::<HtmlMarqueeElement>(d, k),
         FrameSet => s.wrap::<HtmlFrameSetElement>(d, k),
         Frame => s.wrap::<HtmlFrameElement>(d, k),
@@ -1307,6 +1325,12 @@ pub fn interface_name(class: ElClass) -> &'static str {
         Map => HtmlMapElement::NAME,
         Mod => HtmlModElement::NAME,
         Menu => HtmlMenuElement::NAME,
+        MenuBar => HtmlMenuBarElement::NAME,
+        MenuList => HtmlMenuListElement::NAME,
+        SubMenu => HtmlSubMenuElement::NAME,
+        MenuItem => HtmlMenuItemElement::NAME,
+        MenuItemCheckbox => HtmlMenuItemCheckboxElement::NAME,
+        MenuItemRadio => HtmlMenuItemRadioElement::NAME,
         Marquee => HtmlMarqueeElement::NAME,
         FrameSet => HtmlFrameSetElement::NAME,
         Frame => HtmlFrameElement::NAME,
@@ -1475,6 +1499,12 @@ pub(crate) fn wrap_new_html_element<'s>(
         Map => crate::node::wrap_new_node::<HtmlMapElement>(s, page, el, new_target),
         Mod => crate::node::wrap_new_node::<HtmlModElement>(s, page, el, new_target),
         Menu => crate::node::wrap_new_node::<HtmlMenuElement>(s, page, el, new_target),
+        MenuBar => crate::node::wrap_new_node::<HtmlMenuBarElement>(s, page, el, new_target),
+        MenuList => crate::node::wrap_new_node::<HtmlMenuListElement>(s, page, el, new_target),
+        SubMenu => crate::node::wrap_new_node::<HtmlSubMenuElement>(s, page, el, new_target),
+        MenuItem => crate::node::wrap_new_node::<HtmlMenuItemElement>(s, page, el, new_target),
+        MenuItemCheckbox => crate::node::wrap_new_node::<HtmlMenuItemCheckboxElement>(s, page, el, new_target),
+        MenuItemRadio => crate::node::wrap_new_node::<HtmlMenuItemRadioElement>(s, page, el, new_target),
         Marquee => crate::node::wrap_new_node::<HtmlMarqueeElement>(s, page, el, new_target),
         FrameSet => crate::node::wrap_new_node::<HtmlFrameSetElement>(s, page, el, new_target),
         Frame => crate::node::wrap_new_node::<HtmlFrameElement>(s, page, el, new_target),
@@ -4552,6 +4582,32 @@ simple_class!(HtmlTrackElement, "HTMLTrackElement", HtmlElement, |def| {
     reflect_str!(def, "label", "label");
     reflect_bool!(def, "default", "default");
 });
+simple_class!(HtmlMenuBarElement, "HTMLMenuBarElement", HtmlElement, |_def| {});
+simple_class!(HtmlMenuListElement, "HTMLMenuListElement", HtmlElement, |_def| {});
+simple_class!(HtmlSubMenuElement, "HTMLSubMenuElement", HtmlElement, |_def| {});
+simple_class!(HtmlMenuItemElement, "HTMLMenuItemElement", HtmlElement, |def| {
+    reflect_bool!(def, "disabled", "disabled");
+    crate::popover::define_command_invoker(def);
+    define_interest_invoker(def);
+});
+simple_class!(HtmlMenuItemCheckboxElement, "HTMLMenuItemCheckboxElement", HtmlElement, |def| {
+    reflect_bool!(def, "disabled", "disabled");
+    def.accessor(
+        "checked",
+        |s, n| Ok(s.boolean(n.page().dom.borrow().checked_idl(n.id).js()?)),
+        |_s, n, v| n.page().dom.borrow_mut().set_checked(n.id, v.to_bool()).js(),
+    );
+    reflect_bool!(def, "defaultChecked", "defaultchecked");
+});
+simple_class!(HtmlMenuItemRadioElement, "HTMLMenuItemRadioElement", HtmlElement, |def| {
+    reflect_bool!(def, "disabled", "disabled");
+    def.accessor(
+        "checked",
+        |s, n| Ok(s.boolean(n.page().dom.borrow().checked_idl(n.id).js()?)),
+        |_s, n, v| n.page().dom.borrow_mut().set_checked(n.id, v.to_bool()).js(),
+    );
+    reflect_bool!(def, "defaultChecked", "defaultchecked");
+});
 
 // Permission elements (WICG "Page Embedded Permission Control", tentative): `<geolocation>`,
 // `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt: a
@@ -6878,6 +6934,12 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlMapElement>();
     engine.register::<HtmlModElement>();
     engine.register::<HtmlMenuElement>();
+    engine.register::<HtmlMenuBarElement>();
+    engine.register::<HtmlMenuListElement>();
+    engine.register::<HtmlSubMenuElement>();
+    engine.register::<HtmlMenuItemElement>();
+    engine.register::<HtmlMenuItemCheckboxElement>();
+    engine.register::<HtmlMenuItemRadioElement>();
     engine.register::<HtmlMarqueeElement>();
     engine.register::<HtmlFrameSetElement>();
     engine.register::<HtmlFrameElement>();
