@@ -2445,8 +2445,14 @@ impl StyleEngine {
                     let local = &*e.name.local;
                     if matches!(
                         local,
-                        "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base" | "param" | "datalist" | "area"
+                        "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base" | "param" | "area"
                     ) {
+                        return true;
+                    }
+                    if local == "datalist" && !dom.is_popover_showing(el) {
+                        return true;
+                    }
+                    if local == "option" && dom.is_option_filtered(el) {
                         return true;
                     }
                     if local == "dialog" && e.attr("open").is_none() {

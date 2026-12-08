@@ -103,6 +103,10 @@ pub(crate) struct TopLayer {
     interest: FxHashMap<NodeId, NodeId>,
     /// Permission elements whose permission is granted (`:granted`; [`Dom::set_granted`]).
     granted: FxHashSet<NodeId>,
+    /// `<option>` elements currently matching `:filtered` (combobox / filterable select).
+    filtered_options: FxHashSet<NodeId>,
+    /// Owner (`<datalist>` / `<select>`) -> active `<option>` matching `:active-option`.
+    active_options: FxHashMap<NodeId, NodeId>,
     /// Elements no longer modal or showing that stay in `order` while an `overlay` transition
     /// runs (css-position-4 "remove from the top layer later"; [`Dom::keep_in_top_layer`]).
     pending: FxHashSet<NodeId>,
@@ -601,6 +605,68 @@ impl Dom {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&el)
     }
 
+    /// Sets or clears `:filtered` on an `<option>` element.
+    pub fn set_option_filtered(&mut self, option: NodeId, filtered: bool) -> DomResult<()> {
+        let idx = self.check(option)?;
+        let changed = if filtered {
+            self.top_layer.filtered_options.insert(option)
+        } else {
+            self.top_layer.filtered_options.remove(&option)
+        };
+        if changed {
+            self.bump();
+            self.note(crate::dom::Change::State(idx));
+        }
+        Ok(())
+    }
+
+    pub fn is_option_filtered(&self, option: NodeId) -> bool {
+        !self.top_layer.filtered_options.is_empty() && self.top_layer.filtered_options.contains(&option)
+    }
+
+    pub(crate) fn is_option_filtered_idx(&self, idx: u32) -> bool {
+        !self.top_layer.filtered_options.is_empty() && self.top_layer.filtered_options.contains(&self.id_of(idx))
+    }
+
+    /// Sets or clears `:active-option` for `owner` (`<datalist>` or `<select>`).
+    pub fn set_active_option(&mut self, owner: NodeId, option: Option<NodeId>) -> DomResult<()> {
+        self.check(owner)?;
+        let old = match option {
+            Some(opt) => {
+                self.check(opt)?;
+                let prev = self.top_layer.active_options.insert(owner, opt);
+                if prev == Some(opt) {
+                    return Ok(());
+                }
+                if let Ok(oi) = self.check(opt) {
+                    self.note(crate::dom::Change::State(oi));
+                }
+                prev
+            }
+            None => self.top_layer.active_options.remove(&owner),
+        };
+        if let Some(prev) = old.filter(|&o| Some(o) != option) {
+            if let Ok(pi) = self.check(prev) {
+                self.note(crate::dom::Change::State(pi));
+            }
+        }
+        if old.is_some() || option.is_some() {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn active_option_for(&self, owner: NodeId) -> Option<NodeId> {
+        self.top_layer.active_options.get(&owner).copied()
+    }
+
+    pub(crate) fn is_active_option_idx(&self, idx: u32) -> bool {
+        !self.top_layer.active_options.is_empty() && {
+            let id = self.id_of(idx);
+            self.top_layer.active_options.values().any(|&o| o == id)
+        }
+    }
+
     pub(crate) fn is_select_picker_open_idx(&self, idx: u32) -> bool {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&self.id_of(idx))
     }
@@ -959,6 +1025,16 @@ impl Dom {
             // A removed element is no longer `:granted` (the bindings set it again on connecting).
             if !self.top_layer.granted.is_empty() && self.top_layer.granted.remove(&id) {
                 self.bump();
+            }
+            if !self.top_layer.filtered_options.is_empty() && self.top_layer.filtered_options.remove(&id) {
+                self.bump();
+            }
+            if !self.top_layer.active_options.is_empty() {
+                let before = self.top_layer.active_options.len();
+                self.top_layer.active_options.retain(|&owner, &mut opt| owner != id && opt != id);
+                if self.top_layer.active_options.len() != before {
+                    self.bump();
+                }
             }
             // A removed invoker or target no longer has interest (no event; a handful of
             // invokers have interest at a time, so this is a scan of those only).

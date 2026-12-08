@@ -29,6 +29,7 @@ pub mod canvas;
 mod canvas_path;
 mod clipboard;
 mod close_watcher;
+mod combobox;
 pub mod collections;
 mod compression;
 mod computed_properties;

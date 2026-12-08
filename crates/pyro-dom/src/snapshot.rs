@@ -1766,6 +1766,7 @@ impl Dom {
                         | "optgroup"
                         | "details"
                         | "dialog"
+                        | "datalist"
                         | "progress"
                         | "menulist"
                         | "menuitem"
@@ -1773,6 +1774,7 @@ impl Dom {
                         | "menuitemradio"
                 )
                 || e.attr("popover").is_some()
+                || self.is_popover_showing_idx(n)
                 // An interest invoker and its target (any element) carry their state.
                 || self.is_interest_source_idx(n)
                 || self.is_interest_target_idx(n)
@@ -1843,6 +1845,8 @@ impl Dom {
             (AnimatedImage, "animated-image"),
             (ToolFormActive, "tool-form-active"),
             (ToolSubmitActive, "tool-submit-active"),
+            (Filtered, "filtered"),
+            (ActiveOption, "active-option"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),

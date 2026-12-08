@@ -43,7 +43,7 @@ impl HasTarget for NodeData {
 macro_rules! global_events {
     ($callback:ident!($($args:tt)*)) => {
         $callback!($($args)* [
-            "abort", "auxclick", "beforeinput", "beforematch", "beforetoggle", "beforexrselect", "blur", "cancel", "canplay", "canplaythrough",
+            "abort", "auxclick", "beforefilter", "beforeinput", "beforematch", "beforetoggle", "beforexrselect", "blur", "cancel", "canplay", "canplaythrough",
             "change", "click", "close", "command", "contentvisibilityautostatechange", "contextlost", "contextmenu", "contextrestored", "copy", "cuechange", "cut",
             "dblclick", "drag", "dragend", "dragenter", "dragleave", "dragover", "dragstart", "drop",
             "durationchange", "emptied", "ended", "error", "focus", "formdata", "input", "installresult", "invalid", "keydown",

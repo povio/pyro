@@ -1627,9 +1627,10 @@ impl Layout {
                 if matches!(
                     local,
                     "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base"
-                        | "param" | "source" | "track" | "datalist" | "area" | "slot" | "dialog"
+                        | "param" | "source" | "track" | "area" | "slot" | "dialog"
                         | "option" | "optgroup"
-                ) || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
+                ) || (local == "datalist" && !dom.is_popover_showing(node))
+                    || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
                     || (!is_self && local == "details" && e.attr("open").is_none())
                 {
                     fast_visible = false;

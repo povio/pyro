@@ -1837,6 +1837,8 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::AnimatedImage => self.element_state().contains(style::selector_parser::ANIMATED_IMAGE),
             NonTSPseudoClass::ToolFormActive => self.element_state().contains(style::selector_parser::TOOL_FORM_ACTIVE),
             NonTSPseudoClass::ToolSubmitActive => self.element_state().contains(style::selector_parser::TOOL_SUBMIT_ACTIVE),
+            NonTSPseudoClass::Filtered => self.element_state().contains(style::selector_parser::FILTERED),
+            NonTSPseudoClass::ActiveOption => self.element_state().contains(style::selector_parser::ACTIVE_OPTION),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)

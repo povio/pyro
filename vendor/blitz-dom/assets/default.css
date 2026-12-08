@@ -132,6 +132,10 @@ input[type="checkbox"] {
     border: initial;
 }
 
+input[type="checkbox" i][switch] {
+    display: inline;
+}
+
 /* pyro: native controls (Chromium's html.css); `appearance: none` turns their native look off
    (blitz-paint form_controls.rs, layout/mod.rs). */
 input[type="checkbox" i] {
@@ -286,6 +290,8 @@ select[size]:not([size="0"]):not([size="1"]) {
 /* Chromium: `select:-internal-list-box { vertical-align: text-bottom }`. */
 select:where([multiple]:not([size="1"]), [size]:not([size="0"], [size="1"], [size=""])) {
     vertical-align: text-bottom;
+    overflow-inline: auto;
+    overflow-block: auto;
 }
 
 /* (Base appearance of `select` follows the generic `select` reset rules below so it overrides them.) */
@@ -799,6 +805,29 @@ option:where(select option) {
     select:not(:disabled) optgroup:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
     }
+}
+
+option:filtered {
+    display: none;
+}
+
+datalist:popover-open {
+    display: block;
+    position: fixed;
+    inset: auto;
+    width: fit-content;
+    height: fit-content;
+    overflow: auto;
+    color: CanvasText;
+    background-color: Canvas;
+    border: 1px solid currentColor;
+    padding: 0.25em;
+    max-block-size: stretch;
+}
+
+datalist option {
+    min-inline-size: 24px;
+    min-block-size: max(24px, 1lh);
 }
 
 optgroup {

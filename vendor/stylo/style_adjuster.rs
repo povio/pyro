@@ -1038,20 +1038,30 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         if appearance == Appearance::Menulist
             || (appearance == Appearance::MenulistButton && *box_.get__moz_default_appearance() == Appearance::Menulist)
         {
-            if *self.style.get_font().get_line_height() == LineHeight::normal() {
-                return;
+            if *self.style.get_font().get_line_height() != LineHeight::normal()
+                && self.style.pseudo.is_none()
+                && element.is_some_and(|e| e.is_html_element() && e.local_name() == &*atom!("select"))
+            {
+                self.style
+                    .mutate_font()
+                    .set_line_height(LineHeight::normal());
             }
-            if self.style.pseudo.is_some() {
-                return;
+        }
+        #[cfg(feature = "servo")]
+        {
+            use crate::values::computed::Display;
+            let is_switch = self.style.pseudo.is_none()
+                && element.is_some_and(|e| {
+                    e.is_html_element()
+                        && e.local_name() == &*atom!("input")
+                        && TElement::get_attr(&e, &crate::LocalName::from("type"), &crate::Namespace::default())
+                            .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
+                        && TElement::get_attr(&e, &crate::LocalName::from("switch"), &crate::Namespace::default())
+                            .is_some()
+                });
+            if is_switch && appearance != Appearance::None && *self.style.get_box().get_display() == Display::Inline {
+                self.style.mutate_box().set_adjusted_display(Display::InlineBlock, false);
             }
-            let is_html_select_element =
-                element.is_some_and(|e| e.is_html_element() && e.local_name() == &*atom!("select"));
-            if !is_html_select_element {
-                return;
-            }
-            self.style
-                .mutate_font()
-                .set_line_height(LineHeight::normal());
         }
     }
 

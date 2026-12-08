@@ -787,6 +787,10 @@ pub const ACTIVE_VIEW_TRANSITION_ROOT: ElementState = ElementState::DRAGOVER;
 pub const TOOL_FORM_ACTIVE: ElementState = ElementState::AUTOFILL_PREVIEW;
 /// pyro: the element state `:tool-submit-active` matches.
 pub const TOOL_SUBMIT_ACTIVE: ElementState = ElementState::VALUE_EMPTY;
+/// pyro: the element state `:filtered` matches (combobox / filterable select).
+pub const FILTERED: ElementState = ElementState::HAS_DIR_ATTR_LTR;
+/// pyro: the element state `:active-option` matches (combobox / filterable select).
+pub const ACTIVE_OPTION: ElementState = ElementState::HAS_DIR_ATTR_RTL;
 
 /// The type used for storing `:lang` arguments.
 pub type Lang = Box<str>;
@@ -886,6 +890,10 @@ pub enum NonTSPseudoClass {
     ToolFormActive,
     /// pyro: `:tool-submit-active` (WebMCP).
     ToolSubmitActive,
+    /// pyro: `:filtered` (customizable combobox / filterable select).
+    Filtered,
+    /// pyro: `:active-option` (customizable combobox / filterable select).
+    ActiveOption,
     Open,
     Optional,
     OutOfRange,
@@ -1088,6 +1096,8 @@ impl ToCss for NonTSPseudoClass {
             Self::XrOverlay => ":xr-overlay",
             Self::ToolFormActive => ":tool-form-active",
             Self::ToolSubmitActive => ":tool-submit-active",
+            Self::Filtered => ":filtered",
+            Self::ActiveOption => ":active-option",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
             Self::ReadWrite => ":read-write",
@@ -1160,6 +1170,8 @@ impl NonTSPseudoClass {
             Self::AnimatedImage => ANIMATED_IMAGE,
             Self::ToolFormActive => TOOL_FORM_ACTIVE,
             Self::ToolSubmitActive => TOOL_SUBMIT_ACTIVE,
+            Self::Filtered => FILTERED,
+            Self::ActiveOption => ACTIVE_OPTION,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -1320,6 +1332,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "animated-image" => NonTSPseudoClass::AnimatedImage,
             "tool-form-active" => NonTSPseudoClass::ToolFormActive,
             "tool-submit-active" => NonTSPseudoClass::ToolSubmitActive,
+            "filtered" => NonTSPseudoClass::Filtered,
+            "active-option" => NonTSPseudoClass::ActiveOption,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,

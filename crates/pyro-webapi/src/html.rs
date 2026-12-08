@@ -3208,6 +3208,7 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
             if page.dom.borrow().input_type(n.id).js()? == InputType::File {
                 page.clear_input_files(n.id);
             }
+            crate::combobox::on_value_changed(&page, n.id);
             Ok(())
         },
     );

@@ -669,6 +669,7 @@ fn apply_control_replace(
     if changed {
         editing::queue_control_selectionchange(page, el);
         editing::input_event(page, el, "input", input_type, data, false);
+        crate::combobox::on_text_input(page, el);
     }
     changed
 }

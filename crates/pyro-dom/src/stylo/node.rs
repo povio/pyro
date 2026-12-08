@@ -564,6 +564,8 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::AnimatedImage => self.matches(PseudoClass::AnimatedImage),
             N::ToolFormActive => self.matches(PseudoClass::ToolFormActive),
             N::ToolSubmitActive => self.matches(PseudoClass::ToolSubmitActive),
+            N::Filtered => self.matches(PseudoClass::Filtered),
+            N::ActiveOption => self.matches(PseudoClass::ActiveOption),
             N::InRange => self.matches(PseudoClass::InRange),
             N::OutOfRange => self.matches(PseudoClass::OutOfRange),
             N::UserValid => self.matches(PseudoClass::UserValid),
@@ -787,6 +789,8 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         set(PseudoClass::AnimatedImage, style::selector_parser::ANIMATED_IMAGE);
         set(PseudoClass::ToolFormActive, style::selector_parser::TOOL_FORM_ACTIVE);
         set(PseudoClass::ToolSubmitActive, style::selector_parser::TOOL_SUBMIT_ACTIVE);
+        set(PseudoClass::Filtered, style::selector_parser::FILTERED);
+        set(PseudoClass::ActiveOption, style::selector_parser::ACTIVE_OPTION);
         if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
             s |= ElementState::POPOVER_OPEN;
         }

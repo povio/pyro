@@ -104,12 +104,20 @@ pub(crate) fn is_popover(dom: &Dom, el: NodeId) -> bool {
     popover_type(dom, el).is_some()
 }
 
-fn popover_type(dom: &Dom, el: NodeId) -> Option<PopoverType> {
+fn popover_type_with(dom: &Dom, el: NodeId, allow_datalist: bool) -> Option<PopoverType> {
     dom.get_attribute(el, "popover")
         .ok()
         .flatten()
         .map(PopoverType::from_value)
         .or_else(|| is_html(dom, el, "menulist").then_some(PopoverType::Auto))
+        .or_else(|| {
+            (is_html(dom, el, "datalist") && (allow_datalist || dom.is_popover_showing(el)))
+                .then_some(PopoverType::Auto)
+        })
+}
+
+fn popover_type(dom: &Dom, el: NodeId) -> Option<PopoverType> {
+    popover_type_with(dom, el, false)
 }
 
 fn stack_of(ty: Option<PopoverType>) -> Option<PopoverStack> {
@@ -304,9 +312,19 @@ fn autofocus_delegate(page: &PageDom, root: NodeId) -> Option<NodeId> {
 /// false) or hiding (true) `el` has anything to do; with `throw`, the
 /// errors are exceptions, otherwise false.
 pub(crate) fn check_popover_validity(page: &PageDom, el: NodeId, expect_showing: bool, throw: bool) -> JsResult<bool> {
+    check_popover_validity_with(page, el, expect_showing, throw, false)
+}
+
+fn check_popover_validity_with(
+    page: &PageDom,
+    el: NodeId,
+    expect_showing: bool,
+    throw: bool,
+    allow_datalist: bool,
+) -> JsResult<bool> {
     let dom = page.dom.borrow();
     let fail = |name: &'static str, message: &str| if throw { Err(JsError::dom(name, message)) } else { Ok(false) };
-    if popover_type(&dom, el).is_none() {
+    if popover_type_with(&dom, el, allow_datalist).is_none() {
         return fail(
             "NotSupportedError",
             "Not supported on elements that do not have a valid value for the 'popover' attribute.",
@@ -390,6 +408,14 @@ fn nearest_invoked_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
             if matches!(popover_type(dom, t), Some(PopoverType::Auto | PopoverType::Hint)) {
                 return Some(t);
             }
+        }
+        if let Some(dl) = dom
+            .popover_stack(PopoverStack::Auto)
+            .iter()
+            .copied()
+            .find(|&p| is_html(dom, p, "datalist") && dom.popover_invoker(p) == Some(n))
+        {
+            return Some(dl);
         }
         cur = parent_or_host(dom, n);
     }
@@ -582,9 +608,24 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// Opens an implicit `<datalist>` auto popover for combobox `input`.
+pub(crate) fn show_datalist_popover(page: &Rc<PageDom>, datalist: NodeId, input: NodeId) {
+    let _ = show_popover_with(page, datalist, false, Some(input), true);
+}
+
 /// HTML "show popover".
 pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker: Option<NodeId>) -> JsResult<()> {
-    if !check_popover_validity(page, el, false, throw)? {
+    show_popover_with(page, el, throw, invoker, false)
+}
+
+fn show_popover_with(
+    page: &Rc<PageDom>,
+    el: NodeId,
+    throw: bool,
+    invoker: Option<NodeId>,
+    allow_datalist: bool,
+) -> JsResult<()> {
+    if !check_popover_validity_with(page, el, false, throw, allow_datalist)? {
         return Ok(());
     }
     let nested = !page.popover.busy.borrow_mut().insert(el);
@@ -603,10 +644,10 @@ pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker:
         }
         return Ok(());
     }
-    if !check_popover_validity(page, el, false, false)? {
+    if !check_popover_validity_with(page, el, false, false, allow_datalist)? {
         return Ok(());
     }
-    let ty = popover_type(&page.dom.borrow(), el);
+    let ty = popover_type_with(&page.dom.borrow(), el, allow_datalist);
     // An auto popover inside a showing hint popover (or invoked from one) is shown as a hint: it
     // joins the hint stack above that ancestor (HTML: an auto popover nested in a hint is
     // downgraded to a hint).
@@ -629,13 +670,13 @@ pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker:
         _ => {}
     }
     // The events may have changed the popover's type or state.
-    if popover_type(&page.dom.borrow(), el) != ty {
+    if popover_type_with(&page.dom.borrow(), el, allow_datalist) != ty {
         if throw {
             return Err(JsError::dom("InvalidStateError", "The popover type changed while showing the popover."));
         }
         return Ok(());
     }
-    if !check_popover_validity(page, el, false, throw)? {
+    if !check_popover_validity_with(page, el, false, throw, allow_datalist)? {
         return Ok(());
     }
     let previous = focused(page);
@@ -761,7 +802,13 @@ pub(crate) fn hide_showing_popover(
             }
         }
     }
-    page.dom.borrow_mut().set_popover_invoker(el, None);
+    {
+        let mut dom = page.dom.borrow_mut();
+        dom.set_popover_invoker(el, None);
+        if is_html(&dom, el, "datalist") {
+            let _ = dom.set_active_option(el, None);
+        }
+    }
     if fire_events {
         page.popover.hiding.set(page.popover.hiding.get() + 1);
         fire_toggle(page, el, "beforetoggle", true, false, false, source);
@@ -918,6 +965,7 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
     // immediately close the picker (no oscillation; WPT `switch-picker-appearance.html`).
     if select_picker_appearance_pair(page, select) != before_appearance {
         let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+    let _ = page.dom.borrow_mut().set_active_option(select, None);
         return;
     }
     page.popover.select_picker_appearances.borrow_mut().insert(select, before_appearance);
@@ -942,6 +990,9 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
             })
     };
     if let Some(option) = option {
+        if crate::combobox::select_has_filter_input(&page.dom.borrow(), select) {
+            let _ = page.dom.borrow_mut().set_active_option(select, Some(option));
+        }
         // (Focusing an option never scrolls the document: the picker is a popover of the top layer
         // that scrolls inside itself, and the document under it stays where it is; here the
         // options are laid out below the select, where a scroll would also carry the press that
@@ -978,6 +1029,7 @@ pub(crate) fn hide_select_picker(page: &Rc<PageDom>, select: NodeId, focus_selec
     crate::animation_events::style_flush(page, Some(select));
     crate::animation_events::drop_unrendered_overlay_transition(page, select);
     let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+    let _ = page.dom.borrow_mut().set_active_option(select, None);
     page.popover.select_picker_appearances.borrow_mut().remove(&select);
     remove_watcher(page, select);
     page.popover.previously_focused.borrow_mut().remove(&select);

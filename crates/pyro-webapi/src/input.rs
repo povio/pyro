@@ -489,6 +489,9 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
     if live_document(page, doc, token) {
         // Interest invokers: focus moved into (or out of) an invoker or its target.
         crate::interest::focus_changed(page, prev, Some(el));
+        if live_document(page, doc, token) && live_element(page, doc, el) {
+            crate::combobox::on_focus(page, el);
+        }
         queue_scroll_targets(page, scrolled);
     }
 }
@@ -2316,7 +2319,9 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 return;
             }
             if !(k.modifiers.ctrl || k.modifiers.meta || k.modifiers.alt)
-                && (select_picker_key(page, target, &k.key) || base_listbox_key(page, target, &k.key))
+                && (crate::combobox::key_action(page, target, &k.key, k.modifiers)
+                    || select_picker_key(page, target, &k.key)
+                    || base_listbox_key(page, target, &k.key))
             {
                 return;
             }
@@ -2373,6 +2378,9 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 && !k.commands.is_empty()
                 && crate::edit_commands::run_commands(page, target, &k.commands)
             {
+                if k.key == "Backspace" {
+                    crate::combobox::on_focus(page, target);
+                }
                 return;
             }
             if kind == KeyKind::KeyDown && !k.text.is_empty() && !shortcut(k) {
@@ -3783,7 +3791,7 @@ fn option_typeahead(page: &Rc<PageDom>, option: NodeId, text: &str) -> bool {
 
 /// `input` and `change` for a value the user committed at once (a key
 /// stepped or picked it): blurring later fires no second `change`.
-fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
+pub(crate) fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
     fire_input_event(page, el, "input", "", None, false);
     fire_user_change(page, el);
     if page.focus_values.borrow().contains_key(&el) {
@@ -4321,6 +4329,9 @@ fn delete(page: &Rc<PageDom>, el: NodeId, input_type: &str, backward: bool) {
     crate::edit_commands::note_control_edited(page, el);
     if changed {
         fire_input_event(page, el, "input", input_type, None, false);
+        crate::combobox::on_text_input(page, el);
+    } else if backward {
+        crate::combobox::on_focus(page, el);
     }
 }
 
@@ -4433,6 +4444,7 @@ fn insert_text_at(page: &Rc<PageDom>, el: NodeId, text: &str) {
         queue_scroll_targets(page, scrolled);
         crate::editing::queue_control_selectionchange(page, el);
         fire_input_event(page, el, "input", input_type, data, false);
+        crate::combobox::on_text_input(page, el);
     }
 }
 
@@ -6518,6 +6530,7 @@ fn dispatch_mouse_inner(
             // press just opened the picker and the pointer never moved onto an option).
             if mouseup_ok && m.button == MouseButton::Left && !page.is_disposed() {
                 select_picker_option_release(page, target, opened_on_down.map(|(s, _, _)| s));
+                crate::combobox::option_release(page, target);
             }
             let pressed = page.take_button_press_target(m.button);
             let pressed_pseudo = if chorded { None } else { page.pressed_pseudo.take() };
