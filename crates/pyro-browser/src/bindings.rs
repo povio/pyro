@@ -1243,6 +1243,11 @@ impl PageHooks for Hooks {
         Some(Rc::new(crate::coop_report::CoopSide { host: Rc::downgrade(&host), key: self.page }))
     }
 
+    fn blank_navigation_coop(&self) -> Option<Box<dyn std::any::Any>> {
+        let host = self.frames.upgrade()?;
+        Some(Box::new(crate::loader::coop_of_blank_navigation_in(&host, self.page)))
+    }
+
     fn coop_access(
         &self,
         scope: &pyro_js::Scope<'_>,

@@ -146,6 +146,8 @@ pub struct PopupState {
     /// The origin and document base URL of the document that asked this popup to navigate to an
     /// `about:blank` URL (`popup.location`, `window.open`), taken by that navigation's commit.
     navigator_about_base: RefCell<Option<(String, String, String)>>,
+    /// The inherited COOP response of the document that asked this popup to navigate to `about:blank`.
+    navigator_coop: RefCell<Option<(String, Box<dyn std::any::Any>)>>,
     /// Cached BarProp objects of the popup's last attached document so they stay reachable with
     /// `visible === false` after the popup is closed and discarded.
     bar_props: RefCell<Option<Rc<RefCell<[Option<pyro_js::Persistent>; 6]>>>>,
@@ -196,6 +198,11 @@ impl PopupState {
                 .unwrap_or_else(|_| "about:blank".to_owned());
             (url.to_owned(), navigator.navigation_initiator_origin(), base)
         });
+        *self.navigator_coop.borrow_mut() = if blank {
+            navigator.hooks().and_then(|h| h.blank_navigation_coop()).map(|c| (url.to_owned(), c))
+        } else {
+            None
+        };
     }
 
     /// The popup's live document, if the page exists (and the opener may still reach it).
@@ -236,6 +243,7 @@ impl PopupTicket {
             document_pip: Cell::new(false),
             navigator_csp: RefCell::new(None),
             navigator_about_base: RefCell::new(None),
+            navigator_coop: RefCell::new(None),
             bar_props: RefCell::new(None),
             explicit_blank: Cell::new(false),
         });
@@ -337,6 +345,7 @@ impl PopupTicket {
     pub fn clear_navigator_csp(&self) {
         self.0.navigator_csp.borrow_mut().take();
         self.0.navigator_about_base.borrow_mut().take();
+        self.0.navigator_coop.borrow_mut().take();
     }
 
     /// The origin and document base URL of the document that asked the popup to navigate to `url`
@@ -344,6 +353,13 @@ impl PopupTicket {
     pub fn take_navigator_about_base(&self, url: &str) -> Option<(String, String)> {
         let (noted, origin, base) = self.0.navigator_about_base.borrow_mut().take()?;
         (noted == url).then_some((origin, base))
+    }
+
+    /// The inherited COOP response of the document that asked the popup to navigate to `url`
+    /// (`about:blank`), spent on commit.
+    pub fn take_navigator_coop(&self, url: &str) -> Option<Box<dyn std::any::Any>> {
+        let (noted, coop) = self.0.navigator_coop.borrow_mut().take()?;
+        (noted == url).then_some(coop)
     }
 }
 

@@ -2495,6 +2495,18 @@ pub(crate) fn coop_response(headers: &http::HeaderMap, from: &pyro_net::Url, red
 /// whose response has policy `response` from `response_origin` leaves the group of the active
 /// document, which has `current` from `current_origin` (`initial_blank`: it is a popup's initial
 /// about:blank document, whose policy is its creator's).
+pub(crate) fn coop_of_blank_navigation_in(host: &crate::frames::FrameHost, initiator: FrameKey) -> CoopResponse {
+    let origin = host.with_frame(initiator, |f| f.origin.clone()).unwrap_or_else(|| "null".into());
+    let mut response = if host.same_origin(initiator, FrameKey::from(initiator.page)) {
+        host.coop_inherited("about:blank").pop().unwrap_or_default()
+    } else {
+        CoopResponse::default()
+    };
+    response.origin = origin;
+    response.url = "about:blank".into();
+    response
+}
+
 pub(crate) fn coop_requires_switch(
     initial_blank: bool,
     current: CoopValue,
@@ -4499,15 +4511,7 @@ impl Browser {
     /// same-origin with it, else the default (`unsafe-none`); its origin is the initiator's.
     pub(crate) fn coop_of_blank_navigation(&self, initiator: FrameKey) -> CoopResponse {
         let Some(host) = self.page(initiator.page).map(|p| p.frames.clone()) else { return CoopResponse::default() };
-        let origin = host.with_frame(initiator, |f| f.origin.clone()).unwrap_or_else(|| "null".into());
-        let mut response = if host.same_origin(initiator, FrameKey::from(initiator.page)) {
-            host.coop_inherited("about:blank").pop().unwrap_or_default()
-        } else {
-            CoopResponse::default()
-        };
-        response.origin = origin;
-        response.url = "about:blank".into();
-        response
+        coop_of_blank_navigation_in(&host, initiator)
     }
 
     /// The top-level document of `page` just committed about:blank with the policy `response`

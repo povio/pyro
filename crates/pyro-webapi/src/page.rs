@@ -1697,6 +1697,11 @@ pub trait PageHooks {
     fn coop_side(&self) -> Option<Rc<dyn std::any::Any>> {
         None
     }
+    /// The COOP response a navigation to `about:blank` initiated by this document inherits
+    /// (boxed `CoopResponse`, `None` when no embedder).
+    fn blank_navigation_coop(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
     /// WindowProxy of the child browsing context in `scope`'s realm.
     fn frame_window<'s>(&self, _scope: &pyro_js::Scope<'s>, _iframe: NodeId) -> Option<pyro_js::Value<'s>> {
         None
@@ -2522,7 +2527,10 @@ impl PageDom {
     /// removed. Callbacks of a document that is not fully active do not run
     /// ("check if we can run script").
     pub fn is_fully_active(&self) -> bool {
-        !self.disposed.get() && !self.detached.get() && !self.hooks.borrow().as_ref().is_some_and(|h| h.frame_detached())
+        !self.disposed.get()
+            && !self.detached.get()
+            && !self.bfcache_gate.is_in_bfcache()
+            && !self.hooks.borrow().as_ref().is_some_and(|h| h.frame_detached())
     }
 
     /// Whether this is a worker global whose closing flag is set (HTML "close a worker").

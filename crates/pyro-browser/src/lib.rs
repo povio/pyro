@@ -3313,10 +3313,22 @@ impl Browser {
         }
         // The cross-origin opener policy the new document has, asked before the commit replaces the
         // document that has the current one.
-        let coop_blank = self.blank_initiator.take_if(|(target, _)| *target == page && page.child.is_none()).map(|(_, initiator)| {
+        let coop_blank = if page.child.is_none() {
             let initial_blank = self.page(page.page).map(|p| p.frames.clone()).is_some_and(|h| h.coop_initial_blank_now());
-            (self.coop_of_blank_navigation(initiator), initial_blank)
-        });
+            self.blank_initiator
+                .take_if(|(target, _)| *target == page)
+                .map(|(_, initiator)| (self.coop_of_blank_navigation(initiator), initial_blank))
+                .or_else(|| {
+                    self.page(page.page)
+                        .and_then(|p| p.frames.popup.borrow().clone())
+                        .and_then(|ticket| ticket.take_navigator_coop(&opts.url))
+                        .and_then(|boxed| boxed.downcast::<crate::loader::CoopResponse>().ok())
+                        .map(|resp| (*resp, initial_blank))
+                })
+        } else {
+            self.blank_initiator.take_if(|(target, _)| *target == page);
+            None
+        };
         let isolation = self.creator_isolation(page).unwrap_or(0);
         self.isolation_next = Some((page, isolation));
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
