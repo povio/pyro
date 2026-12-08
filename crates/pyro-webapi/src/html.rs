@@ -2217,7 +2217,7 @@ impl JsClass for HtmlElement {
         def.getter("dataset", |s, n| Ok(collections::dataset(s, n.page(), n.id)?.value()));
         def.accessor(
             "editContext",
-            |s, n| crate::edit_context::get_element_edit_context(s, n.id),
+            |s, n| crate::edit_context::get_element_edit_context(s, n.page(), n.id),
             |s, n, v| crate::edit_context::set_element_edit_context(s, n.page(), n.id, v),
         );
         // [PutForwards=cssText]

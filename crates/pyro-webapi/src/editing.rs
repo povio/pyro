@@ -305,7 +305,7 @@ pub fn compare(page: &PageDom, a: Point, b: Point) -> i8 {
 
 // ----- editing hosts -------------------------------------------------------------
 
-fn editable_attr(dom: &Dom, el: NodeId) -> Option<bool> {
+pub(crate) fn editable_attr(dom: &Dom, el: NodeId) -> Option<bool> {
     let v = dom.get_attribute(el, "contenteditable").ok().flatten()?;
     Some(match v.to_ascii_lowercase().as_str() {
         "" | "true" | "plaintext-only" => true,

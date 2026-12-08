@@ -32,6 +32,7 @@ pub(crate) enum Action {
 enum Source {
     Control(NodeId),
     Host(NodeId),
+    EditContext(NodeId),
     Document,
 }
 
@@ -41,6 +42,9 @@ fn source(page: &PageDom) -> Source {
     if let Some(f) = focused {
         if editing::is_text_entry_control(&dom, f) {
             return Source::Control(f);
+        }
+        if let Some(ec) = crate::edit_context::effective_host(&dom, f) {
+            return Source::EditContext(ec);
         }
         if let Some(h) = editing::editing_host(&dom, f) {
             drop(dom);
@@ -75,6 +79,9 @@ fn event_target(page: &PageDom, source: &Source) -> Option<NodeId> {
         return Some(*c);
     }
     let dom = page.dom.borrow();
+    if let Source::EditContext(ec) = source {
+        return dom.focused(page.document()).ok().flatten().or(Some(*ec));
+    }
     if let Some((s, _)) = editing::selection_range(page) {
         let el = if editing::is_text(&dom, s.0) { dom.parent_element(s.0).ok().flatten() } else { Some(s.0) };
         if let Some(el) = el.filter(|&e| dom.node_type(e).ok() == Some(pyro_dom::NodeType::Element)) {
@@ -192,6 +199,9 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
             } else if action == Action::Cut && matches!(src, Source::Document) {
                 // Chromium cuts only editable content.
                 acted = false;
+            } else if action == Action::Cut && matches!(src, Source::EditContext(_)) {
+                // In EditContext, cut leaves DOM and clipboard unchanged and returns true.
+                acted = true;
             } else if let Some((text, html)) = selected(page, &src) {
                 let mut items = vec![("text/plain".to_owned(), text)];
                 if let Some(html) = html.filter(|h| !h.is_empty()) {
@@ -242,6 +252,9 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                         let input_transfer = NativeTransfer::new(page, &clipboard, "uninitialized", Mode::ReadOnly);
                         editing::insert_pasted(page, h, text, html, input_transfer.as_ref(), seq_before);
                     }
+                    Source::EditContext(ec) if !text.is_empty() => {
+                        crate::edit_context::handle_paste(page, ec, text);
+                    }
                     _ => {}
                 }
             }
@@ -277,6 +290,6 @@ fn cut_selection(page: &Rc<PageDom>, src: &Source, origin: EditSource) {
                 }
             }
         }
-        Source::Document => {}
+        Source::Document | Source::EditContext(_) => {}
     }
 }

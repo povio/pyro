@@ -2145,6 +2145,7 @@ impl PageDom {
             self.release_activity();
         }
         crate::custom::release_document(self);
+        crate::edit_context::release_document(self);
         crate::eme::release_document(self);
         crate::payment::release_document(self);
         crate::webmcp::release_document(self);

@@ -1172,10 +1172,14 @@ fn run_op(page: &Rc<PageDom>, el: NodeId, op: Op) {
             crate::clipboard::run(page, Action::PastePlain, EditSource::User);
         }
         (Op::Undo, _) => {
-            undo(page, true, EditSource::User);
+            if !crate::edit_context::handle_history(page, el, true) {
+                undo(page, true, EditSource::User);
+            }
         }
         (Op::Redo, _) => {
-            undo(page, false, EditSource::User);
+            if !crate::edit_context::handle_history(page, el, false) {
+                undo(page, false, EditSource::User);
+            }
         }
     }
 }
@@ -1313,6 +1317,16 @@ pub(crate) fn key_action(page: &Rc<PageDom>, el: NodeId, k: &crate::input::KeyIn
 /// The text control or editing host commands act on: the focused element's,
 /// else the host of the selection (focus on a checkbox does not clear it, as
 /// in Chromium).
+fn in_edit_context(page: &PageDom, doc: NodeId) -> bool {
+    let dom = page.dom.borrow();
+    if dom.focused(doc).ok().flatten().is_some_and(|f| crate::edit_context::effective_host(&dom, f).is_some()) {
+        return true;
+    }
+    drop(dom);
+    editing::selection_range(page)
+        .is_some_and(|(s, _)| crate::edit_context::effective_host(&page.dom.borrow(), s.0).is_some())
+}
+
 fn command_target(page: &PageDom) -> Option<Target> {
     let dom = page.dom.borrow();
     let focused = dom.focused(page.document()).ok().flatten();
@@ -1320,13 +1334,20 @@ fn command_target(page: &PageDom) -> Option<Target> {
         if editing::is_text_entry_control(&dom, f) {
             return Some(Target::Control(f));
         }
+        if crate::edit_context::effective_host(&dom, f).is_some() {
+            return None;
+        }
         if let Some(h) = editing::editing_host(&dom, f) {
             return Some(Target::Host(h));
         }
     }
     drop(dom);
     let (start, _) = editing::selection_range(page)?;
-    editing::editing_host(&page.dom.borrow(), start.0).map(Target::Host)
+    let dom = page.dom.borrow();
+    if crate::edit_context::effective_host(&dom, start.0).is_some() {
+        return None;
+    }
+    editing::editing_host(&dom, start.0).map(Target::Host)
 }
 
 /// Inline formatting commands: (element made, elements that carry it).
@@ -4889,7 +4910,7 @@ fn format_state(page: &PageDom, command: &str) -> (bool, bool) {
 /// `document.queryCommandState(command)`.
 pub(crate) fn query_state(page: &PageDom, doc: NodeId, command: &str) -> bool {
     let cmd = command.to_ascii_lowercase();
-    if doc != page.document() {
+    if doc != page.document() || in_edit_context(page, doc) {
         return false;
     }
     if let Some(target) = alignment::value_for(&cmd) {
@@ -4945,6 +4966,9 @@ pub(crate) fn query_state(page: &PageDom, doc: NodeId, command: &str) -> bool {
 
 /// `document.queryCommandIndeterm(command)`: part of the selection only.
 pub(crate) fn query_indeterm(page: &PageDom, command: &str) -> bool {
+    if in_edit_context(page, page.document()) {
+        return false;
+    }
     let cmd = command.to_ascii_lowercase();
     if let Some(kind) = inline_value::Kind::command(&cmd) {
         return inline_value::mixed(page, kind);
@@ -5013,7 +5037,7 @@ pub(crate) fn query_indeterm(page: &PageDom, command: &str) -> bool {
 /// `document.queryCommandValue(command)`.
 pub(crate) fn query_value(page: &PageDom, doc: NodeId, command: &str) -> String {
     let cmd = command.to_ascii_lowercase();
-    if doc != page.document() {
+    if doc != page.document() || in_edit_context(page, doc) {
         return String::new();
     }
     if let Some(kind) = inline_value::Kind::command(&cmd) {

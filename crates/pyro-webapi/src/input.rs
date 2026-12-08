@@ -717,7 +717,7 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
     }
     if dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
-        && crate::edit_context::has_edit_context(el)
+        && crate::edit_context::has_edit_context(dom, el)
     {
         return true;
     }
@@ -2290,18 +2290,10 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             if k.text.is_empty() && !k.commands.is_empty() && !extends && space_scrolls(page, target) && keyboard_scroll(page, k) {
                 return;
             }
-            if crate::edit_context::has_edit_context(target)
-                && !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta)
-            {
+            if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
                 match k.key.as_str() {
-                    "Backspace" => {
-                        crate::edit_context::handle_delete(page, target, true);
-                        return;
-                    }
-                    "Delete" => {
-                        crate::edit_context::handle_delete(page, target, false);
-                        return;
-                    }
+                    "Backspace" if crate::edit_context::handle_delete(page, target, true) => return,
+                    "Delete" if crate::edit_context::handle_delete(page, target, false) => return,
                     _ => {}
                 }
             }
@@ -2480,19 +2472,11 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     // Word/line movement and deletion, clipboard and undo shortcuts,
     // Shift+Enter and line keys in editable content.
-    if crate::edit_context::has_edit_context(target) {
-        if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
-            match k.key.as_str() {
-                "Backspace" => {
-                    crate::edit_context::handle_delete(page, target, true);
-                    return;
-                }
-                "Delete" => {
-                    crate::edit_context::handle_delete(page, target, false);
-                    return;
-                }
-                _ => {}
-            }
+    if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
+        match k.key.as_str() {
+            "Backspace" if crate::edit_context::handle_delete(page, target, true) => return,
+            "Delete" if crate::edit_context::handle_delete(page, target, false) => return,
+            _ => {}
         }
     }
     if crate::edit_commands::key_action(page, target, k) {
