@@ -385,6 +385,11 @@ impl Browser {
             cancel.disarm();
         }
         sheet.pending = false;
+        let cache_url = (sheet.crossorigin.is_none()
+            && sheet.integrity.is_none()
+            && !sheet.url.contains("pipe=")
+            && !sheet.url.contains(".py"))
+        .then(|| sheet.url.clone());
         let request_url = sheet.shown_href.clone();
         let parser_inserted = sheet.parser_inserted;
         let environment = link_environment(bindings, node);
@@ -419,9 +424,13 @@ impl Browser {
         if let Some(text) = text {
             sheet.bytes = text.len();
             sheets.bytes += text.len();
+            let policy_str = sheet_policy.map(|p| p.as_str());
             bindings.set_sheet_response(node, !opaque);
             // pyro: at its URL after redirects, which its URLs resolve against.
-            bindings.set_stylesheet_response(node, &sheet_url, &text, sheet_policy.map(|p| p.as_str()));
+            bindings.set_stylesheet_response(node, &sheet_url, &text, policy_str);
+            if let (Some(url), true) = (cache_url, !opaque && imports.is_empty()) {
+                bindings.cache_stylesheet(&url, &sheet_url, &text, policy_str);
+            }
         } else {
             bindings.set_sheet_response(node, !opaque);
             remove_sheet(bindings, node);

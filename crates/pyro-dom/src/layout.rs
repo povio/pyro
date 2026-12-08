@@ -4056,7 +4056,7 @@ impl Layout {
         // the whole document in its own root context, by its rank in the
         // top layer, whatever its ancestors' stacking contexts. One empty
         // check when the top layer is empty.
-        if let Some(rank) = dom.top_layer_rank(node) {
+        if let Some(rank) = dom.top_layer_rank(node).or_else(|| dom.open_select_picker_rank(node)) {
             state.contexts = Rc::from([(5, rank as i32, 0)].as_slice());
             state.positioned_layer = None;
             state.float_layer = None;
@@ -4270,6 +4270,11 @@ impl Layout {
             state.bought_unseen = 0;
             hit
         };
+        // pyro: a point directly on an open `<select>`'s `::picker(select)` box (not on an
+        // element inside it or in a top-layer dialog/popover) hits the `<select>`.
+        if let Some(owner) = self.open_picker_background_hit(dom, x, y, hit) {
+            return Some(owner);
+        }
         if let Some(owner) = self.list_marker_owner_at(dom, x, y) {
             let hit_is_ancestor = hit.is_none_or(|h| {
                 let mut cur = dom.parent_element(owner).ok().flatten();
@@ -5097,6 +5102,22 @@ impl Layout {
     /// WebDriver scroll actions.
     pub fn element_from_vertical_point(&self, dom: &Dom, y: f64) -> Option<NodeId> {
         self.element_from_point_impl(dom, 0.0, y, true)
+    }
+
+    fn open_picker_background_hit(&self, dom: &Dom, x: f64, y: f64, hit: Option<NodeId>) -> Option<NodeId> {
+        if dom.open_select_pickers_empty() {
+            return None;
+        }
+        if hit.is_some_and(|h| dom.top_layer_rank(h).is_some() || dom.open_select_picker_rank(h).is_some()) {
+            return None;
+        }
+        for select in dom.open_select_pickers().into_iter().rev() {
+            let Some(prect) = self.pseudo_client_rect(dom, select, 3) else { continue };
+            if x >= prect.x && x < prect.x + prect.width && y >= prect.y && y < prect.y + prect.height {
+                return Some(select);
+            }
+        }
+        None
     }
 
     /// `document.elementsFromPoint(x, y)`: as Chrome lists them, every hit-testable element whose

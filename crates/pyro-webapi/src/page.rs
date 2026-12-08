@@ -581,6 +581,8 @@ pub struct PageDom {
     pub(crate) hover_trail: RefCell<crate::input::HoverTrail>,
     press_targets: Cell<[Option<NodeId>; 5]>,
     pub(crate) pressed_pseudo: Cell<Option<pyro_dom::geometry::GeneratedHit>>,
+    /// Open `<select>` picker just opened on the current left `mousedown`, with press coordinates.
+    pub(crate) opened_select_on_down: Cell<Option<(NodeId, f64, f64)>>,
     /// The scrollbar thumb drag in progress ([`crate::scrollbar_drag`]).
     pub(crate) scrollbar_drag: Cell<Option<crate::scrollbar_drag::Drag>>,
     /// The `pointerdown` of the press in progress was canceled: its
@@ -685,6 +687,10 @@ pub struct PageDom {
     /// applied is a new sheet object, CSSOM) and whether it is origin-clean (not
     /// CORS-cross-origin, Fetch tainting "basic"/"cors"). `SheetOwner::rules` checks both.
     pub(crate) sheet_responses: RefCell<FxHashMap<NodeId, SheetResponse>>,
+    /// Per-document decoded CSS cache for static stylesheet URLs already fetched cleanly,
+    /// allowing synchronous style queries on newly-inserted `<link>` nodes in shadow trees
+    /// (matches Blink's per-document stylesheet MemoryCache).
+    pub(crate) cached_stylesheets: RefCell<FxHashMap<String, (String, String, Option<String>)>>,
     /// pyro: the URL each `<link>`'s current style sheet was requested at (CSSOM `href` is the
     /// sheet's own location: the link's `href` attribute may name its next sheet already).
     pub(crate) sheet_hrefs: RefCell<FxHashMap<NodeId, String>>,
@@ -1758,6 +1764,7 @@ impl PageDom {
             hover_trail: RefCell::new(Default::default()),
             press_targets: Cell::new([None; 5]),
             pressed_pseudo: Cell::new(None),
+            opened_select_on_down: Cell::new(None),
             scrollbar_drag: Cell::new(None),
             compat_mouse_suppressed: Cell::new(false),
             drag_candidate: Cell::new(None),
@@ -1803,6 +1810,7 @@ impl PageDom {
             sheet_flags: RefCell::new(FxHashMap::default()),
             imported_sheets: RefCell::new(FxHashMap::default()),
             sheet_responses: RefCell::default(),
+            cached_stylesheets: RefCell::new(FxHashMap::default()),
             sheet_hrefs: RefCell::default(),
             adopted_sheets: RefCell::new(FxHashMap::default()),
             import_map_rules: crate::css_modules::new_import_map_rules(),
@@ -3789,11 +3797,61 @@ impl PageDom {
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])
     /// before styles are read; one `RefCell` check when none waits (any page without a policy).
     pub(crate) fn resolve_inline_styles(&self) {
+        self.apply_cached_stylesheets();
         if !self.dom.try_borrow().is_ok_and(|d| d.has_pending_style_checks() || d.has_pending_base_checks()) {
             return;
         }
         if let Some(page) = self.this.upgrade() {
             crate::csp::resolve_inline_styles(&page);
+        }
+    }
+
+    fn apply_cached_stylesheets(&self) {
+        if self.cached_stylesheets.borrow().is_empty()
+            || self.dom.try_borrow_mut().is_err()
+            || self.layout.try_borrow_mut().is_err()
+        {
+            return;
+        }
+        let links = {
+            let Ok(dom) = self.dom.try_borrow() else { return };
+            dom.pending_stylesheet_links(self.document())
+        };
+        if links.is_empty() {
+            return;
+        }
+        let mut to_apply: Vec<(NodeId, String, String, String, Option<String>)> = Vec::new();
+        {
+            let Ok(dom) = self.dom.try_borrow() else { return };
+            let Ok(layout) = self.layout.try_borrow() else { return };
+            let cache = self.cached_stylesheets.borrow();
+            for link in links {
+                if layout.style().has_sheet(link) {
+                    continue;
+                }
+                let attr = |name| dom.get_attribute(link, name).ok().flatten();
+                let enabled = attr("rel").is_some_and(|r| {
+                    let has = |tok: &str| r.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case(tok));
+                    has("stylesheet") && (!has("alternate") || attr("title").is_some_and(|t| !t.is_empty()))
+                }) && !dom.has_attribute(link, "disabled").unwrap_or(false)
+                    && attr("crossorigin").is_none()
+                    && attr("integrity").is_none()
+                    && attr("type").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css"));
+                if !enabled {
+                    continue;
+                }
+                let Some(href) = attr("href").filter(|v| !v.trim().is_empty()) else { continue };
+                let shown = crate::html::resolve_url(&dom, link, href);
+                let Ok(parsed) = url::Url::parse(&shown) else { continue };
+                if let Some((final_url, text, policy)) = cache.get(parsed.as_str()) {
+                    to_apply.push((link, shown, final_url.clone(), text.clone(), policy.clone()));
+                }
+            }
+        }
+        for (link, shown, final_url, text, policy) in to_apply {
+            self.set_sheet_href(link, Some(&shown));
+            self.set_sheet_response(link, true);
+            self.set_stylesheet_response(link, &final_url, &text, policy.as_deref());
         }
     }
 
@@ -3972,6 +4030,12 @@ impl PageDom {
         layout.style_mut().set_sheet_url(link, None);
         layout.style_mut().set_sheet_text(link, "");
     }
+    pub fn cache_stylesheet(&self, url: &str, final_url: &str, text: &str, policy: Option<&str>) {
+        self.cached_stylesheets
+            .borrow_mut()
+            .insert(url.to_owned(), (final_url.to_owned(), text.to_owned(), policy.map(str::to_owned)));
+    }
+
     /// pyro: [`Self::set_stylesheet_text`] of the response at `url` (after redirects), which the
     /// sheet's URLs resolve against, in layout and in the renderer.
     /// pyro: `policy`, its `Referrer-Policy`, goes on the link in render snapshots (an engine
@@ -5531,6 +5595,7 @@ impl PageDom {
         self.press_targets.set(slots);
         if matches!(button, crate::input::MouseButton::Left | crate::input::MouseButton::None) {
             self.pressed_pseudo.set(None);
+            self.opened_select_on_down.set(None);
         }
     }
     pub(crate) fn button_press_target(&self, button: crate::input::MouseButton) -> Option<NodeId> {

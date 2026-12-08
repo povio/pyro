@@ -240,6 +240,9 @@ impl Dom {
                 let _ = self.set_select_picker_open(self.id_of(i), false);
             }
         }
+        if name.ns == markup5ever::ns!() && &*name.local == "selectedcontentelement" {
+            self.selectedcontent_attr_seen = true;
+        }
         if self.selectedcontent_seen && name.ns == markup5ever::ns!() {
             self.selectedcontent_after_attr(i, &name.local);
         }

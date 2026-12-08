@@ -4609,12 +4609,14 @@ impl Renderer {
         let mirror = self.mirrors.get_mut(&page)?;
         let owner = mirror.node(owner)?;
         let origin = mirror.doc.get_node(owner)?;
-        let (before, after, interest_button) = (origin.before(), origin.after(), origin.interest_button());
+        let (before, after, picker, interest_button) =
+            (origin.before(), origin.after(), origin.picker(), origin.interest_button());
         let buttons = origin.scroll_buttons().unwrap_or([None; 4]);
         let has_scroll_button = buttons.iter().any(Option::is_some);
         let in_top_layer = mirror.doc.is_in_top_layer(owner);
         if before.is_none()
             && after.is_none()
+            && picker.is_none()
             && interest_button.is_none()
             && !has_scroll_button
             && !in_top_layer
@@ -4646,6 +4648,7 @@ impl Renderer {
                     hit_owner_or_descendant = true;
                     if before == Some(id) { return Some(if marker { BeforeMarker } else { Before }); }
                     if after == Some(id) { return Some(if marker { AfterMarker } else { After }); }
+                    if picker == Some(id) { return Some(PickerSelect); }
                     if interest_button == Some(id) { return Some(InterestButton); }
                     if let Some(dir) = buttons.iter().position(|&b| b == Some(id)) {
                         return Some(ScrollButton(dir as u8));

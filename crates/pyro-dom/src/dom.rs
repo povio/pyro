@@ -203,6 +203,7 @@ pub enum InvokerTarget {
     InterestFor,
     CommandFor,
     PopoverTarget,
+    SelectedContentElement,
 }
 
 impl InvokerTarget {
@@ -211,6 +212,7 @@ impl InvokerTarget {
             Self::InterestFor => "interestfor",
             Self::CommandFor => "commandfor",
             Self::PopoverTarget => "popovertarget",
+            Self::SelectedContentElement => "selectedcontentelement",
         }
     }
 }
@@ -418,6 +420,8 @@ pub struct Dom {
     /// A `<selectedcontent>` was created: the select steps of
     /// `crate::selectedcontent` run (none before, at no cost).
     pub(crate) selectedcontent_seen: bool,
+    /// A `selectedcontentelement` attribute or JS property target was set.
+    pub(crate) selectedcontent_attr_seen: bool,
     /// A `<select>` was created: the selectedness steps of insertions and
     /// removals (`Dom::options_after_insert`) run (none before).
     pub(crate) select_seen: bool,
@@ -463,7 +467,7 @@ pub struct Dom {
     /// `ElementInternals` state (`internals`).
     pub(crate) internals: crate::internals::InternalsStore,
     /// Explicitly reflected invoker targets. Generation-checked handles are weak.
-    invoker_targets: rustc_hash::FxHashMap<(u32, InvokerTarget), NodeId>,
+    pub(crate) invoker_targets: rustc_hash::FxHashMap<(u32, InvokerTarget), NodeId>,
     /// Modal dialogs and showing popovers (`top_layer`).
     pub(crate) top_layer: crate::top_layer::TopLayer,
     /// Active validation bubble `(reported_control, anchor_element, message)` shown by `reportValidity()`.
@@ -602,6 +606,7 @@ impl Dom {
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,
+            selectedcontent_attr_seen: false,
             select_seen: false,
             dialog_seen: false,
             input_seen: false,
@@ -2879,6 +2884,12 @@ impl Dom {
             // Setting the content attribute clears its explicit target, even
             // on a same-value write. Install the new reference after that step.
             self.invoker_targets.insert((invoker.idx, attr), target);
+            if attr == InvokerTarget::SelectedContentElement {
+                self.selectedcontent_attr_seen = true;
+                if self.selectedcontent_seen {
+                    self.selectedcontent_after_attr(invoker.idx, "selectedcontentelement");
+                }
+            }
         } else {
             self.remove_attribute_ns(invoker, None, attr.name())?;
         }
@@ -5223,6 +5234,7 @@ impl Dom {
                 "interestfor" => Some(InvokerTarget::InterestFor),
                 "commandfor" => Some(InvokerTarget::CommandFor),
                 "popovertarget" => Some(InvokerTarget::PopoverTarget),
+                "selectedcontentelement" => Some(InvokerTarget::SelectedContentElement),
                 _ => None,
             };
             if let Some(attr) = attr { self.invoker_targets.remove(&(i, attr)); }
@@ -6524,7 +6536,12 @@ impl Dom {
         self.forget_hyperlink_blob(i);
         if !self.value_ranges.is_empty() { self.disconnect_value_ranges(i); }
         if !self.invoker_targets.is_empty() {
-            for attr in [InvokerTarget::InterestFor, InvokerTarget::CommandFor, InvokerTarget::PopoverTarget] {
+            for attr in [
+                InvokerTarget::InterestFor,
+                InvokerTarget::CommandFor,
+                InvokerTarget::PopoverTarget,
+                InvokerTarget::SelectedContentElement,
+            ] {
                 self.invoker_targets.remove(&(i, attr));
             }
         }

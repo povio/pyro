@@ -730,6 +730,7 @@ impl Mirror {
             return match tag {
                 1 => node.before(),
                 2 => node.after(),
+                3 => node.picker(),
                 _ => None,
             };
         }

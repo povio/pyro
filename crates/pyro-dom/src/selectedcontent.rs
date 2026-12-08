@@ -42,9 +42,29 @@ impl Dom {
         false
     }
 
+    fn selectedcontent_attr_target(&self, select: u32) -> Option<u32> {
+        let target = self
+            .invoker_target(self.id_of(select), crate::dom::InvokerTarget::SelectedContentElement)
+            .ok()
+            .flatten()?;
+        let sc = self.check(target).ok()?;
+        (self.is_selectedcontent(sc) && !self.has_ancestor_selectedcontent(sc)).then_some(sc)
+    }
+
+    fn has_ancestor_selectedcontent(&self, node: u32) -> bool {
+        let mut p = self.n(node).parent;
+        while p != NIL {
+            if self.is_selectedcontent(p) {
+                return true;
+            }
+            p = self.n(p).parent;
+        }
+        false
+    }
+
     /// The select a selectedcontent shows the option of: its nearest select
-    /// ancestor, none when another selectedcontent comes first or when it has
-    /// more than one select ancestor (a nested one is disabled).
+    /// ancestor (when not inside another selectedcontent or nested select),
+    /// else a `<select>` referencing it via `selectedcontentelement`.
     fn selectedcontent_select(&self, sc: u32) -> u32 {
         let mut p = self.n(sc).parent;
         while p != NIL {
@@ -57,11 +77,25 @@ impl Dom {
             }
             p = self.n(p).parent;
         }
+        if self.selectedcontent_attr_seen {
+            let root = self.root_idx(sc);
+            let mut cur = self.following_in(root, root);
+            while cur != NIL {
+                if self.html_local(cur) == Some(&local_name!("select"))
+                    && !self.has_ancestor_select(cur)
+                    && self.selectedcontent_attr_target(cur) == Some(sc)
+                {
+                    return cur;
+                }
+                cur = self.following_in(cur, root);
+            }
+        }
         NIL
     }
 
     /// The selectedcontent elements `select` keeps up to date, tree order:
-    /// its descendants outside nested selects and other selectedcontents
+    /// its descendants outside nested selects and other selectedcontents,
+    /// plus any `selectedcontentelement` target
     /// (none if `select` itself is nested inside another select).
     pub(crate) fn select_selectedcontents(&self, select: u32) -> Vec<u32> {
         if self.has_ancestor_select(select) {
@@ -79,6 +113,13 @@ impl Dom {
                 _ => self.n(cur).element().is_some(),
             };
             cur = if descend { self.following_in(cur, select) } else { self.following_skipping(cur, select) };
+        }
+        if self.selectedcontent_attr_seen || !self.invoker_targets.is_empty() {
+            if let Some(sc) = self.selectedcontent_attr_target(select) {
+                if !out.contains(&sc) {
+                    out.push(sc);
+                }
+            }
         }
         out
     }
@@ -384,12 +425,26 @@ impl Dom {
     /// After attribute `local` of `i` changed: one that can change a
     /// select's selectedness asks it for a reset.
     pub(crate) fn selectedcontent_after_attr(&mut self, i: u32, local: &str) {
-        let select = match (self.html_local(i).map(|l| &**l), local) {
-            (Some("select"), "multiple" | "size") => i,
-            (Some("option"), "selected" | "disabled") => self.option_nearest_ancestor_select(i),
-            (Some("optgroup"), "disabled") => self.select_for_options_under(i),
-            _ => return,
-        };
-        self.update_select_selectedcontent(select, false);
+        match (self.html_local(i).map(|l| &**l), local) {
+            (Some("select"), "selectedcontentelement") => {
+                self.update_select_selectedcontent(i, true);
+            }
+            (Some("selectedcontent"), "id") if self.selectedcontent_attr_seen => {
+                let select = self.selectedcontent_select(i);
+                if select != NIL {
+                    self.update_select_selectedcontent(select, true);
+                }
+            }
+            (Some("select"), "multiple" | "size") => self.update_select_selectedcontent(i, false),
+            (Some("option"), "selected" | "disabled") => {
+                let select = self.option_nearest_ancestor_select(i);
+                self.update_select_selectedcontent(select, false);
+            }
+            (Some("optgroup"), "disabled") => {
+                let select = self.select_for_options_under(i);
+                self.update_select_selectedcontent(select, false);
+            }
+            _ => {}
+        }
     }
 }

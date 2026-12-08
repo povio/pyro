@@ -104,7 +104,7 @@ pub struct ExternalGeometry {
 
 /// Generated box identified by the renderer for an already selected DOM owner.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton, ScrollButton(u8), Backdrop }
+pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton, ScrollButton(u8), Backdrop, PickerSelect }
 
 impl GeneratedHit {
     /// The common pseudo ancestor for a press and release on the same DOM owner.
@@ -129,6 +129,7 @@ impl GeneratedHit {
             ScrollButton(2) => ("::scroll-button(inline-end)", false),
             ScrollButton(_) => ("::scroll-button(block-end)", false),
             Backdrop => ("::backdrop", false),
+            PickerSelect => ("::picker(select)", false),
         }
     }
 }

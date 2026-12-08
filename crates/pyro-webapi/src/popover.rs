@@ -988,9 +988,17 @@ pub(crate) fn hide_select_picker(page: &Rc<PageDom>, select: NodeId, focus_selec
 }
 
 /// A trusted left-button `mousedown` on `target` (not canceled): a press on a customizable
-/// select's button (the select itself, or its first child button) opens its picker, or
-/// closes it when open. A press inside the open picker does not.
-pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
+/// select's button opens or closes its picker, or closes it when open. A press inside the open
+/// picker (on its `::picker(select)` pseudo-element or options) does not. Returns the select whose
+/// picker was just opened by this press, if any.
+pub(crate) fn select_picker_mousedown(
+    page: &Rc<PageDom>,
+    target: NodeId,
+    pseudo: Option<pyro_dom::geometry::GeneratedHit>,
+) -> Option<NodeId> {
+    if pseudo == Some(pyro_dom::geometry::GeneratedHit::PickerSelect) {
+        return None;
+    }
     let select = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
@@ -1002,7 +1010,7 @@ pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
             }
             cur = parent_or_host(&dom, n);
         }
-        let Some(select) = found else { return };
+        let Some(select) = found else { return None };
         // The press is on the select's button: the select, or inside its first child button.
         let on_button = target == select || {
             let mut cur = Some(target);
@@ -1017,14 +1025,18 @@ pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
             button
         };
         if !on_button {
-            return;
+            return None;
         }
         select
     };
     if page.dom.borrow().is_select_picker_open(select) {
         hide_select_picker(page, select, true);
+        None
     } else if is_dropdown_select(page, select) {
         show_select_picker(page, select);
+        page.dom.borrow().is_select_picker_open(select).then_some(select)
+    } else {
+        None
     }
 }
 
@@ -2007,6 +2019,11 @@ pub(crate) fn define_command_invoker<C: JsClass<Data = NodeData>>(def: &mut Clas
             n.page().dom.borrow_mut().set_attribute(n.id, "command", &v).js()
         },
     );
+}
+
+/// `HTMLSelectElement.selectedContentElement` reflecting `selectedcontentelement`.
+pub(crate) fn define_selected_content_element<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
+    reflect_element!(def, "selectedContentElement", "selectedcontentelement", InvokerTarget::SelectedContentElement);
 }
 
 /// [`crate::thread_state::reset_thread`]'s part: a dialog is in [`CANCELING`] only while its

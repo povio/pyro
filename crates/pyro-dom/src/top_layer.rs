@@ -605,6 +605,65 @@ impl Dom {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&self.id_of(idx))
     }
 
+    pub fn open_select_pickers_empty(&self) -> bool {
+        self.top_layer.pickers.is_empty()
+    }
+
+    /// Open customizable-select pickers in bottom-to-top auto-stack order.
+    pub fn open_select_pickers(&self) -> Vec<NodeId> {
+        if self.top_layer.pickers.is_empty() {
+            return Vec::new();
+        }
+        self.top_layer
+            .auto_stack
+            .iter()
+            .copied()
+            .filter(|e| self.top_layer.pickers.contains(e))
+            .collect()
+    }
+
+    fn is_select_invoker_descendant(&self, select: NodeId, node: NodeId) -> bool {
+        if node == select {
+            return true;
+        }
+        let Ok(sel) = self.check(select) else { return false };
+        let Ok(mut cur) = self.check(node) else { return false };
+        let nil = crate::node::NIL;
+        let first_el = {
+            let mut c = self.n(sel).first_child;
+            while c != nil && !self.n(c).is_element() {
+                c = self.n(c).next;
+            }
+            c
+        };
+        if first_el == nil || self.html_local(first_el).map(|l| &**l) != Some("button") {
+            return false;
+        }
+        while cur != nil && cur != sel {
+            if cur == first_el {
+                return true;
+            }
+            cur = self.n(cur).parent;
+        }
+        false
+    }
+
+    /// Top-layer rank for an element inside an open `<select>`'s `::picker(select)` (its
+    /// non-invoker descendants paint and hit-test above document flow).
+    pub(crate) fn open_select_picker_rank(&self, node: NodeId) -> Option<usize> {
+        if self.top_layer.pickers.is_empty() {
+            return None;
+        }
+        let mut cur = self.parent_element(node).ok().flatten();
+        while let Some(el) = cur {
+            if self.is_select_picker_open(el) && !self.is_select_invoker_descendant(el, node) {
+                return Some(self.top_layer.order.len());
+            }
+            cur = self.parent_element(el).ok().flatten();
+        }
+        None
+    }
+
     /// Whether the popover's visibility state is "showing".
     pub fn is_popover_showing(&self, el: NodeId) -> bool {
         self.top_layer.popovers.contains(&el)

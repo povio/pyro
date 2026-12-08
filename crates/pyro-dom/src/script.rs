@@ -316,6 +316,27 @@ impl Dom {
         out
     }
 
+    /// Connected `<link rel=stylesheet>` nodes queued in `resources.events` awaiting fetch.
+    pub fn pending_stylesheet_links(&self, document: NodeId) -> Vec<NodeId> {
+        if self.resources.events.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for ev in &self.resources.events {
+            if ev.kind == ResourceKind::Stylesheet
+                && !matches!(ev.reason, ResourceReason::Removed | ResourceReason::Unlinked)
+                && self.check(ev.node).is_ok()
+                && self.is_connected(ev.node).unwrap_or(false)
+                && self.owner_document(ev.node).ok().flatten() == Some(document)
+                && self.element(ev.node).is_ok_and(|e| e.is_html() && e.name.local == local_name!("link"))
+                && !out.contains(&ev.node)
+            {
+                out.push(ev.node);
+            }
+        }
+        out
+    }
+
     /// Peeks pending `<link>` preload/prefetch/modulepreload resource events for `document` in
     /// order, returning `(node, is_removed)` without draining the queue.
     pub fn peek_preload_events(&self, document: NodeId) -> Vec<(NodeId, bool)> {

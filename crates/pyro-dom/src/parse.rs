@@ -305,9 +305,18 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         // construction (`Sink::settle_custom`). Decided under the creation's
         // borrow: until a window defines a name, one set test per element.
         let template = flags.template;
-        if name.ns == markup5ever::ns!(html) && &*name.local == "selectedcontent" {
+        if name.ns == markup5ever::ns!(html)
+            && ((&*name.local == "selectedcontent")
+                || (&*name.local == "select"
+                    && attrs.iter().any(|a| a.name.ns == ns!() && &*a.name.local == "selectedcontentelement")))
+        {
             self.selectedcontent.set(true);
-            self.dom.with(|d| d.selectedcontent_seen = true);
+            self.dom.with(|d| {
+                d.selectedcontent_seen = true;
+                if &*name.local == "select" {
+                    d.selectedcontent_attr_seen = true;
+                }
+            });
         }
         let created = self.dom.with(|d| {
             // HTML "create an element for a token": the token's `is` attribute is the is value

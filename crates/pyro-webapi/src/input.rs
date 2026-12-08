@@ -3419,7 +3419,7 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
 /// open picker, or inside one: as Chromium, the option is picked (the only selected option, by the
 /// user) unless it is disabled, `input` and `change` fire when the selection changed, and the
 /// picker closes with the select focused.
-fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
+fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId, skip_select: Option<NodeId>) {
     let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         if !dom.has_select_elements() {
@@ -3440,7 +3440,7 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
         }
         let Some(option) = option else { return };
         let Some(select) = dom.option_nearest_select(option).ok().flatten() else { return };
-        if !dom.is_select_picker_open(select) || dom.is_disabled(option).unwrap_or(true) {
+        if Some(select) == skip_select || !dom.is_select_picker_open(select) || dom.is_disabled(option).unwrap_or(true) {
             return;
         }
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
@@ -3512,7 +3512,7 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId, is_touch: bool) 
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        if is_touch && multiple {
+        if (is_touch || is_base_listbox(&page.layout(), &dom, select)) && multiple {
             let selected = dom.option_selected(option).unwrap_or(false);
             let _ = dom.set_option_selected(option, !selected);
             true
@@ -3642,9 +3642,16 @@ fn move_option_focus(page: &Rc<PageDom>, select: NodeId, option: NodeId, key: &s
                     || (!dom.is_disabled(o).unwrap_or(true) && layout.computed_style_value(&dom, o, "display") != "none")
             })
             .collect();
-        // The options in view of a listbox: those whose middle is inside the select's box.
+        // The options in view of a listbox or open picker: those whose middle is inside the
+        // container's box (`::picker(select)` when open, else the `<select>` box).
         let visible = if step.abs() == 3 {
-            let sel = layout.bounding_client_rect(&dom, select);
+            let sel = if dom.is_select_picker_open(select) {
+                layout
+                    .pseudo_client_rect(&dom, select, 3)
+                    .unwrap_or_else(|| layout.bounding_client_rect(&dom, select))
+            } else {
+                layout.bounding_client_rect(&dom, select)
+            };
             candidates
                 .iter()
                 .enumerate()
@@ -6139,6 +6146,11 @@ fn dispatch_mouse_inner(
             if !(page.compat_mouse_suppressed.get() && m.buttons != 0) {
                 fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo);
             }
+            if let Some((_, x0, y0)) = page.opened_select_on_down.get() {
+                if (m.x - x0).abs() > 0.5 || (m.y - y0).abs() > 0.5 {
+                    page.opened_select_on_down.set(None);
+                }
+            }
             if m.buttons & 1 != 0 && locked.is_none() {
                 menu_drag_move(page, target);
                 if !resize_drag_move(page, m) {
@@ -6362,7 +6374,8 @@ fn dispatch_mouse_inner(
             // A press on a customizable select's button opens or closes its picker; one on an
             // option of a list box picks it.
             if pd && md && m.button == MouseButton::Left && !page.is_disposed() {
-                crate::popover::select_picker_mousedown(page, target);
+                let opened = crate::popover::select_picker_mousedown(page, target, pseudo);
+                page.opened_select_on_down.set(opened.map(|s| (s, m.x, m.y)));
                 listbox_option_mousedown(page, target, touch.is_some());
             }
             // Chromium on Linux and macOS opens the context menu on the
@@ -6504,9 +6517,11 @@ fn dispatch_mouse_inner(
                 let dismiss_target = touch_capture.unwrap_or(target);
                 crate::popover::light_dismiss(page, dismiss_target, m.x, m.y, false);
             }
-            // A release on an option of a customizable select's open picker picks it.
+            let opened_on_down = page.opened_select_on_down.take();
+            // A release on an option of a customizable select's open picker picks it (unless this
+            // press just opened the picker and the pointer never moved onto an option).
             if mouseup_ok && m.button == MouseButton::Left && !page.is_disposed() {
-                select_picker_option_release(page, target);
+                select_picker_option_release(page, target, opened_on_down.map(|(s, _, _)| s));
             }
             let pressed = page.take_button_press_target(m.button);
             let pressed_pseudo = if chorded { None } else { page.pressed_pseudo.take() };

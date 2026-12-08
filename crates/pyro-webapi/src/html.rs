@@ -3352,6 +3352,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     define_validation(def);
     reflect_str!(def, "name", "name");
     define_autocomplete(def);
+    crate::popover::define_selected_content_element(def);
     reflect_bool!(def, "disabled", "disabled");
     reflect_bool!(def, "required", "required");
     reflect_bool!(def, "multiple", "multiple");
