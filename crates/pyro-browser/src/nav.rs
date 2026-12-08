@@ -78,6 +78,9 @@ struct DocFacts {
     /// Steps from child frames whose container left via `Reload` (kept in `JointHistory` so
     /// `history.length` retains child steps without restoring child URLs on reload).
     preserved_steps: Vec<u64>,
+    /// Original navigation's initiator origin, request referrer, and referrer policy (HTML
+    /// "document state"), preserved across reloads and history traversals.
+    document_state: Option<(Option<String>, Option<String>, Option<pyro_net::ReferrerPolicy>)>,
 }
 
 /// Snapshot of a child navigable's session history (`NavState`) saved when its container
@@ -1066,7 +1069,8 @@ impl PageNav {
                 let srcdoc_data = e.facts.srcdoc_data.take();
                 let child_histories = std::mem::take(&mut e.facts.child_histories);
                 let preserved_steps = std::mem::take(&mut e.facts.preserved_steps);
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body, srcdoc_data, child_histories, preserved_steps };
+                let document_state = e.facts.document_state.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body, srcdoc_data, child_histories, preserved_steps, document_state };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -1141,13 +1145,14 @@ impl PageNav {
                 let shared = st.entries[i].doc;
                 for e in st.entries.iter_mut().filter(|e| e.doc == shared) {
                     let preserved_steps = std::mem::take(&mut e.facts.preserved_steps);
+                    let document_state = e.facts.document_state.take();
                     let child_histories = if history == HistoryHandling::Traverse {
                         std::mem::take(&mut e.facts.child_histories)
                     } else {
                         Vec::new()
                     };
                     e.doc = doc;
-                    e.facts = DocFacts { preserved_steps, child_histories, ..DocFacts::default() };
+                    e.facts = DocFacts { preserved_steps, child_histories, document_state, ..DocFacts::default() };
                 }
                 st.entries[i].url = entry_url.to_string();
             }
@@ -1347,7 +1352,8 @@ impl PageNav {
                     let srcdoc_data = e.facts.srcdoc_data.take();
                     let child_histories = std::mem::take(&mut e.facts.child_histories);
                     let preserved_steps = std::mem::take(&mut e.facts.preserved_steps);
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body, srcdoc_data, child_histories, preserved_steps };
+                    let document_state = e.facts.document_state.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body, post_body, srcdoc_data, child_histories, preserved_steps, document_state };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1663,6 +1669,24 @@ impl PageNav {
     pub(crate) fn current_srcdoc_data(&self) -> Option<String> {
         let st = self.state.borrow();
         st.entries.get(st.index).and_then(|e| e.facts.srcdoc_data.clone())
+    }
+
+    pub(crate) fn set_current_document_state(
+        &self,
+        state: Option<(Option<String>, Option<String>, Option<pyro_net::ReferrerPolicy>)>,
+    ) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.document_state = state;
+        }
+    }
+
+    pub(crate) fn current_document_state(
+        &self,
+    ) -> Option<(Option<String>, Option<String>, Option<pyro_net::ReferrerPolicy>)> {
+        let st = self.state.borrow();
+        st.entries.get(st.index).and_then(|e| e.facts.document_state.clone())
     }
     pub(crate) fn blob_body_for_url(&self, url: &str) -> Option<(bytes::Bytes, String)> {
         let bare = url.split('#').next().unwrap_or(url);
@@ -2081,26 +2105,49 @@ impl PageNav {
             {
                 return;
             }
-            let post = if history == HistoryHandling::Reload {
-                b.doc(page).and_then(|d| d.nav.current_post_body())
+            let (post, saved_state) = if history == HistoryHandling::Reload {
+                (
+                    b.doc(page).and_then(|d| d.nav.current_post_body()),
+                    b.doc(page).and_then(|d| d.nav.current_document_state()),
+                )
             } else {
-                None
+                (None, None)
+            };
+            let (saved_initiator, saved_referrer, saved_policy) = match saved_state {
+                Some((i, r, p)) => (i, r, p),
+                None => (None, None, None),
             };
             let opts = NavigateOpts {
                 post,
                 url,
                 reason: NavigationReason::Script,
                 cdp_request_id: None,
-                // The document that navigates (`location`, `window.open`).
-                referrer: source.referrer.or_else(|| b.doc(page).and_then(|p| p.main_frame.navigation_referrer())),
-                referrer_policy: source.policy,
-                // Who started it: the source document the caller named (the incumbent's), else the
-                // navigated document itself (its own script: a reload, `navigation.navigate()`).
+                // The document that navigates (`location`, `window.open`), or the entry's saved
+                // document-state referrer on reload.
+                referrer: if history == HistoryHandling::Reload {
+                    saved_referrer.or_else(|| b.doc(page).and_then(|p| p.main_frame.navigation_referrer()))
+                } else {
+                    source.referrer.or_else(|| b.doc(page).and_then(|p| p.main_frame.navigation_referrer()))
+                },
+                referrer_policy: if history == HistoryHandling::Reload {
+                    saved_policy.or(source.policy)
+                } else {
+                    source.policy
+                },
+                // Who started it: for reload, the entry's saved document-state initiator origin;
+                // otherwise the caller's or navigated document's own.
                 initiator_origin: Some(
-                    source
-                        .initiator
-                        .or_else(|| b.doc(page).map(|p| p.main_frame.origin.clone()))
-                        .unwrap_or_else(|| "null".into()),
+                    if history == HistoryHandling::Reload {
+                        saved_initiator
+                            .or(source.initiator)
+                            .or_else(|| b.doc(page).map(|p| p.main_frame.origin.clone()))
+                            .unwrap_or_else(|| "null".into())
+                    } else {
+                        source
+                            .initiator
+                            .or_else(|| b.doc(page).map(|p| p.main_frame.origin.clone()))
+                            .unwrap_or_else(|| "null".into())
+                    },
                 ),
                 // The same document: the caller's, else the navigated one's own.
                 initiator_document: source
@@ -3327,16 +3374,20 @@ fn navigate_to_history_entry(
     initiator_origin: Option<String>,
     source_doc: Option<u64>,
 ) {
+    let (saved_initiator, saved_referrer, saved_policy) = match entry.facts.document_state.clone() {
+        Some((i, r, p)) => (i, r, p),
+        None => (None, None, None),
+    };
     let opts = NavigateOpts {
         post: entry.facts.post_body.clone(),
         url: entry.url.clone(),
         reason: NavigationReason::History,
         cdp_request_id: None,
-        referrer: None,
-        referrer_policy: entry.facts.local_referrer_policy,
-        // Script-initiated history traversals carry the caller's origin for Fetch Metadata
-        // (`Sec-Fetch-Site`), while browser-initiated traversals have `None`.
-        initiator_origin,
+        referrer: saved_referrer,
+        referrer_policy: saved_policy.or(entry.facts.local_referrer_policy),
+        // Use the entry's original document-state initiator origin for Fetch Metadata
+        // (`Sec-Fetch-Site`), falling back to the traversal's caller origin when absent.
+        initiator_origin: saved_initiator.or(initiator_origin),
         initiator_document: source_doc,
         initiator_csp: entry.facts.local_csp.clone(),
         initiator_base_url: entry.facts.about_base_url.clone(),

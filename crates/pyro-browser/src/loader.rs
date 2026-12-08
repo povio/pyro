@@ -5517,6 +5517,13 @@ impl Browser {
         }
         if let Some(d) = self.doc(page) {
             d.nav.set_current_post_body(if !error_document { opts.post.clone() } else { None });
+            if !error_document && !matches!(history, HistoryHandling::Traverse) {
+                d.nav.set_current_document_state(Some((
+                    opts.initiator_origin.clone(),
+                    opts.referrer.clone(),
+                    opts.referrer_policy,
+                )));
+            }
         }
         // The document's own `Connection-Allowlist` (a local-scheme document's, inherited just above,
         // stands: its resource carries none).
