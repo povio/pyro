@@ -977,6 +977,9 @@ pub trait GeometrySource {
     /// HTML-in-Canvas: syncs current `<canvas>` bitmaps into the renderer's live mirror before
     /// `element_image` paints a subtree containing a nested `<canvas>`.
     fn set_canvases(&self, _canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {}
+    /// HTML-in-Canvas: syncs the document's image animation clock (ms) into the renderer's live
+    /// mirror before `element_image` paints a subtree containing animated images.
+    fn set_image_time_ms(&self, _ms: f64) {}
     /// HTML-in-Canvas: syncs document selection and custom highlights into the renderer's live
     /// mirror before `element_image` paints a subtree.
     fn set_selection_and_highlights(

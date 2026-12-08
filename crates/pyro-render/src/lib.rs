@@ -6508,6 +6508,12 @@ impl Renderer {
         }
     }
 
+    pub fn set_page_image_time_ms(&mut self, page: u64, ms: f64) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.doc.set_image_time_ms(ms);
+        }
+    }
+
     /// pyro: HTML-in-Canvas `drawElementImage`: syncs the document's selection and custom
     /// highlights into `page`'s live mirror so `paint_element_subtree` paints `::selection`
     /// and `::highlight()` overlays.

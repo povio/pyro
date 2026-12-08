@@ -6129,7 +6129,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1181 +657,11675 @@
+@@ -288,1181 +657,11681 @@
          }
      }
  
@@ -10794,7 +10794,13 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            if raster.tainting {
 +                self.unclassified.set(true);
 +            } else {
-+                self.allowed.borrow_mut().push(raster.data.id());
++                let mut allowed = self.allowed.borrow_mut();
++                allowed.push(raster.data.id());
++                if let Some(anim) = &raster.animation {
++                    for frame in &anim.frames {
++                        allowed.push(frame.blob.id());
++                    }
++                }
 +            }
 +        }
 +        true

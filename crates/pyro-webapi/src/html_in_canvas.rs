@@ -62,6 +62,19 @@ pub(crate) struct State {
     /// Non-zero scroll positions observed on the last paint step, so scrolling a
     /// drawn element or its descendant invalidates its canvas.
     scroll_positions: Vec<(NodeId, (i32, i32))>,
+    /// Last sampled pixel hashes for animated `<img>` nodes inside drawable canvases.
+    anim_frame_hashes: Vec<(NodeId, u64)>,
+    /// Last presented frame keys for playing `<video>` nodes inside drawable canvases.
+    video_frame_keys: Vec<(NodeId, f64)>,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 pub(crate) type Shared = RefCell<State>;
@@ -125,7 +138,16 @@ impl State {
             for n in dom.descendants(node).into_iter().flatten() {
                 if is_drawable_canvas(dom, n) && !self.canvases.contains(&n) {
                     self.canvases.push(n);
-                    self.owe(n, None);
+                    let mut had_drawable = false;
+                    for el in dom.descendants(n).into_iter().flatten() {
+                        if el != n && is_drawable(dom, el) && owner_canvas(dom, el) == Some(n) {
+                            self.owe(n, Some(el));
+                            had_drawable = true;
+                        }
+                    }
+                    if !had_drawable {
+                        self.owe(n, None);
+                    }
                 }
                 if let Ok(Some(sr)) = dom.shadow_root(n) {
                     stack.push(sr);
@@ -198,7 +220,7 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
     // (WPT html-in-canvas `onpaint-fires-post-resize-observer`). (An IntersectionObserver's
     // observations are made at a task's end here, and delivered from a task of their own.)
     crate::resize_observer::rendering_step(page);
-    let events = {
+    let (events, keep_animating) = {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let mut state = page.html_in_canvas.borrow_mut();
@@ -333,8 +355,8 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                 }
             }
         }
-        // A running CSS animation or transition repaints its element each frame, with no write to
-        // the DOM for the journal to show (a paused or finished one does not).
+        // A running CSS animation, animated image, or playing video repaints its element each frame.
+        let mut keep_animating = false;
         if !state.canvases.is_empty() {
             let moving: Vec<NodeId> = page
                 .animation_events
@@ -353,6 +375,46 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                     state.attribute(&dom, &rendered, el, false);
                 }
             }
+            let anim_imgs: Vec<NodeId> = dom
+                .animated_images()
+                .into_iter()
+                .filter(|&el| dom.is_connected(el).unwrap_or(false) && owner_canvas(&dom, el).is_some())
+                .collect();
+            let mut next_anim_hashes = Vec::with_capacity(anim_imgs.len());
+            if !anim_imgs.is_empty() {
+                keep_animating = true;
+                let now_ms = page.document_now_ms();
+                if let Some(source) = layout.synced_geometry_source(&dom) {
+                    source.set_image_time_ms(now_ms);
+                    for el in anim_imgs {
+                        let hash = source
+                            .element_image_with_backdrop(pyro_dom::snapshot::render_key(el), 1.0, None)
+                            .map(|img| hash_bytes(&img.rgba))
+                            .unwrap_or(0);
+                        let prev = state.anim_frame_hashes.iter().find(|&&(n, _)| n == el).map(|&(_, h)| h);
+                        if prev.is_some_and(|p| p != hash) {
+                            state.attribute(&dom, &rendered, el, false);
+                        }
+                        next_anim_hashes.push((el, hash));
+                    }
+                }
+            }
+            state.anim_frame_hashes = next_anim_hashes;
+
+            let videos: Vec<(NodeId, f64)> = crate::media::active_video_nodes(page)
+                .into_iter()
+                .filter(|&(el, _)| dom.is_connected(el).unwrap_or(false) && owner_canvas(&dom, el).is_some())
+                .collect();
+            let mut next_video_keys = Vec::with_capacity(videos.len());
+            for (el, frame_key) in videos {
+                keep_animating = true;
+                let prev = state.video_frame_keys.iter().find(|&&(n, _)| n == el).map(|&(_, k)| k);
+                if prev.is_some_and(|p| p != frame_key) {
+                    state.attribute(&dom, &rendered, el, false);
+                }
+                next_video_keys.push((el, frame_key));
+            }
+            state.video_frame_keys = next_video_keys;
         }
         let known = state.canvases.clone();
         state.ready.retain(|c| known.contains(c));
@@ -402,7 +464,7 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         if !events.is_empty() {
             state.paint_seq = state.paint_seq.wrapping_add(1);
         }
-        events
+        (events, keep_animating)
     };
     for (canvas, changed) in events {
         {
@@ -414,6 +476,11 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         let ev = crate::event::EventCore::trusted(page, crate::event::EventInterface::CanvasPaintEvent, "paint", false, false);
         ev.fields.borrow_mut().changed_elements = changed;
         crate::target::fire_at_node(page, canvas, &ev);
+    }
+    if keep_animating {
+        if let Some(hooks) = page.hooks() {
+            hooks.request_animation_frame();
+        }
     }
 }
 
@@ -488,21 +555,38 @@ pub(crate) fn element_image_with_backdrop(
         || dom
             .descendants(element)
             .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas")));
+    let has_nested_video = dom.element(element).is_ok_and(|e| e.is_html() && &*e.name.local == "video")
+        || dom
+            .descendants(element)
+            .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "video")));
     let key = pyro_dom::snapshot::render_key(element);
+    let mut video_taints = false;
     let painted = layout.synced_geometry_source(&dom).and_then(|source| {
-        if has_nested_canvas {
+        source.set_image_time_ms(page.document_now_ms());
+        if has_nested_canvas || has_nested_video {
             let empty = std::sync::Arc::new(vec![0u8; 4]);
-            let canvases: Vec<_> = page
-                .clean_canvas_bitmaps()
-                .into_iter()
-                .map(|(node, w, h, rgba)| {
-                    if page.is_canvas_tainted(node) {
-                        (pyro_dom::snapshot::render_key(node), 1, 1, empty.clone())
-                    } else {
-                        (pyro_dom::snapshot::render_key(node), w, h, rgba)
+            let mut canvases: Vec<_> = if has_nested_canvas {
+                page.clean_canvas_bitmaps()
+                    .into_iter()
+                    .map(|(node, w, h, rgba)| {
+                        if page.is_canvas_tainted(node) {
+                            (pyro_dom::snapshot::render_key(node), 1, 1, empty.clone())
+                        } else {
+                            (pyro_dom::snapshot::render_key(node), w, h, rgba)
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if has_nested_video {
+                for (bitmap, clean) in page.video_frames() {
+                    if !clean {
+                        video_taints = true;
                     }
-                })
-                .collect();
+                    canvases.push((pyro_dom::snapshot::render_key(bitmap.0), bitmap.1, bitmap.2, bitmap.3));
+                }
+            }
             source.set_canvases(&canvases);
         }
         let has_sel_or_hl = selection.is_some() || !highlights.is_empty();
@@ -532,7 +616,7 @@ pub(crate) fn element_image_with_backdrop(
             offset_x: image.offset_x,
             offset_y: image.offset_y,
             pixels: Some((image.pixel_width, image.pixel_height, image.rgba)),
-            taints: image.taints,
+            taints: image.taints || video_taints,
             blend_mode,
             scene: image.scene,
         },

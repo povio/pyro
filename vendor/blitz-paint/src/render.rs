@@ -4230,7 +4230,13 @@ impl Privacy {
             if raster.tainting {
                 self.unclassified.set(true);
             } else {
-                self.allowed.borrow_mut().push(raster.data.id());
+                let mut allowed = self.allowed.borrow_mut();
+                allowed.push(raster.data.id());
+                if let Some(anim) = &raster.animation {
+                    for frame in &anim.frames {
+                        allowed.push(frame.blob.id());
+                    }
+                }
             }
         }
         true

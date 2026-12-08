@@ -2284,12 +2284,34 @@ impl PageDom {
 
 /// Asks the embedder for an animation frame when `node` has frame
 /// callbacks waiting and may present a new frame.
-fn want_frame(page: &PageDom, node: NodeId) {
+pub(crate) fn want_frame(page: &PageDom, node: NodeId) {
     if peek(page, node, |st| !st.frame_callbacks.is_empty()) {
         if let Some(hooks) = page.hooks() {
             hooks.request_animation_frame();
         }
     }
+}
+
+/// Returns all playing video elements on `page` with their current presented frame key.
+pub(crate) fn active_video_nodes(page: &PageDom) -> Vec<(NodeId, f64)> {
+    let nodes: Vec<NodeId> = {
+        let Ok(elements) = page.media.elements.try_borrow() else {
+            return Vec::new();
+        };
+        elements
+            .iter()
+            .filter(|(_, st)| !st.paused && st.ready >= HAVE_CURRENT_DATA && st.video != (0, 0))
+            .map(|(&n, _)| n)
+            .collect()
+    };
+    let now = page.document_now_ms();
+    nodes
+        .into_iter()
+        .map(|n| {
+            let key = presented_frame(page, n, now).map(|(k, _, _)| k).unwrap_or(0.0);
+            (n, key)
+        })
+        .collect()
 }
 
 /// What a video presents now: a key that changes with the frame (its index,

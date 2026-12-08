@@ -534,6 +534,11 @@ impl Dom {
         }
     }
 
+    /// Returns all currently registered animated image elements.
+    pub fn animated_images(&self) -> Vec<NodeId> {
+        self.top_layer.animated_images.iter().copied().collect()
+    }
+
     pub(crate) fn is_animated_image_idx(&self, idx: u32) -> bool {
         !self.top_layer.animated_images.is_empty() && self.top_layer.animated_images.contains(&self.id_of(idx))
     }

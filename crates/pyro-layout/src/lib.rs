@@ -1490,6 +1490,16 @@ impl GeometrySource for BlitzGeometry {
         });
     }
 
+    fn set_image_time_ms(&self, ms: f64) {
+        RENDERER.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(r) = r.as_mut() {
+                    r.set_page_image_time_ms(self.page, ms);
+                }
+            }
+        });
+    }
+
     fn set_selection_and_highlights(
         &self,
         selection: Option<((u64, u32), (u64, u32))>,
