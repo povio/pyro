@@ -416,6 +416,15 @@ pub struct ControlState {
     /// from (`Some(NIL)`: emptied; `None`: never filled), so an update that
     /// leaves the selected option as it was mutates nothing.
     pub(crate) selectedcontent_option: Option<u32>,
+    /// `<select>`: a connected `<option>` was inserted; its post-connection
+    /// step (or a `<selectedcontent>`'s) updates selectedcontent once and
+    /// clears this.
+    pub(crate) pending_selectedcontent_update: bool,
+    /// `<select>`: a microtask update is queued (`run_selectedcontent_updates`);
+    /// a synchronous `update_select_selectedcontent` clears this so the
+    /// queued microtask becomes a no-op, and a newly inserted `<selectedcontent>`
+    /// leaves its initial fill to the queued microtask.
+    pub(crate) queued_selectedcontent_update: bool,
     /// `<output>`: its "default value override" (`None`: its default value is its descendant
     /// text content; set while script has set `value`).
     pub(crate) output_default_override: Option<String>,

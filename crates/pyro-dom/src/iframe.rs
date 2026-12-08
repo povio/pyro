@@ -43,6 +43,10 @@ pub enum IframeChange {
     WebMcpDirty,
     /// An active declarative WebMCP `<form>` (awaiting manual submission) was removed or lost required tool attrs.
     WebMcpFormRemoved,
+    /// A `<selectedcontent>` became connected: its post-connection steps run in tree order with `<script>`.
+    SelectedContent,
+    /// An `<option>` became connected: its post-connection steps update its `<select>`'s `<selectedcontent>` if pending.
+    Option,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IframeEvent {
@@ -261,6 +265,12 @@ impl Dom {
                 found.push((idx, IframeChange::PermissionElement));
             } else if self.post_insertion_meta(idx) {
                 found.push((idx, IframeChange::Meta));
+            } else if self.selectedcontent_seen {
+                if self.html_local(idx) == Some(&local_name!("selectedcontent")) {
+                    found.push((idx, IframeChange::SelectedContent));
+                } else if self.html_local(idx) == Some(&local_name!("option")) {
+                    found.push((idx, IframeChange::Option));
+                }
             }
             if self.is_webmcp_form_idx(idx) {
                 self.tool_forms_seen = true;

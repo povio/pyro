@@ -418,7 +418,11 @@ impl Dom {
         // itself. Its subtree has one node that can be anything to the four
         // passes below, so that node's kind is looked at once, not once per
         // pass and walk.
-        if self.subtree_has_one_element_at_most(node) {
+        if self.subtree_has_one_element_at_most(node)
+            && !(self.selectedcontent_seen
+                && (self.is_selectedcontent(node)
+                    || self.html_local(node) == Some(&local_name!("option"))))
+        {
             self.details_after_insert(node);
             if (self.iframe_seen || self.tool_forms_seen || self.is_html_meta(node) || self.is_webmcp_form_idx(node))
                 && self.is_connected_idx(node)

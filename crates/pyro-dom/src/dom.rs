@@ -433,9 +433,16 @@ pub struct Dom {
     /// mutations start no update.
     pub(crate) selectedcontent_updating: bool,
     /// Updates queued for a microtask (`run_selectedcontent_updates`): a
-    /// select whose options were removed or moved (`false`), or a moved
-    /// selectedcontent (`true`).
+    /// `<select>` and whether to force-update all of its `<selectedcontent>`s.
     pub(crate) selectedcontent_pending: Vec<(NodeId, bool)>,
+    /// True while `flush_mutation_events` is draining post-connection steps,
+    /// so `selectedcontent_filled_in_flush` only records elements filled in
+    /// the current flush batch.
+    pub(crate) selectedcontent_flushing: bool,
+    /// `<selectedcontent>`s already filled by `update_select_selectedcontent`
+    /// during the current post-connection flush batch, so a trailing
+    /// `IframeChange::SelectedContent` in the same batch does not double-fill.
+    pub(crate) selectedcontent_filled_in_flush: Vec<u32>,
     pub(crate) live_iterators: Vec<std::rc::Weak<crate::live_iterator::LiveIterator>>,
     /// The document whose window a node was created for, by node slot: for
     /// the nodes that moved to a document of another window, and for the
@@ -600,7 +607,9 @@ impl Dom {
             input_seen: false,
             options_batch_removal: false,
             selectedcontent_updating: false,
+            selectedcontent_flushing: false,
             selectedcontent_pending: Vec::new(),
+            selectedcontent_filled_in_flush: Vec::new(),
             live_iterators: Vec::new(),
             creation_docs: Default::default(),
             upgrades: Default::default(),
@@ -4690,6 +4699,8 @@ impl Dom {
                         selection_generation: 0,
                         selection_direction: None,
                         selectedcontent_option: None,
+                        pending_selectedcontent_update: false,
+                        queued_selectedcontent_update: false,
                         // `<output>` has no cloning steps: a clone's default value is its text.
                         output_default_override: None,
                         ..(*c).clone()

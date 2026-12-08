@@ -2974,7 +2974,11 @@ impl PageDom {
         loop {
             let events = {
                 let Ok(mut dom) = self.dom.try_borrow_mut() else { return };
-                dom.take_iframe_events(self.document())
+                let events = dom.take_iframe_events(self.document());
+                if !events.is_empty() {
+                    dom.begin_selectedcontent_flush();
+                }
+                events
             };
             if events.is_empty() {
                 break;
@@ -2986,6 +2990,7 @@ impl PageDom {
             impl Drop for Pins<'_> {
                 fn drop(&mut self) {
                     let mut dom = self.page.dom.borrow_mut();
+                    dom.clear_selectedcontent_filled_in_flush();
                     for event in &self.events {
                         dom.release(event.node);
                     }
@@ -3057,6 +3062,30 @@ impl PageDom {
                     IframeChange::WebMcpFormRemoved => {
                         if let Some(page) = self.this.upgrade() {
                             crate::webmcp::on_declarative_form_removed(&page, event.node);
+                        }
+                    }
+                    IframeChange::SelectedContent if connected => {
+                        let queued = {
+                            let mut dom = self.dom.borrow_mut();
+                            dom.selectedcontent_post_connection(event.node);
+                            dom.has_custom_reactions()
+                        };
+                        if queued {
+                            if let Some(page) = self.this.upgrade() {
+                                crate::custom::run_reactions(&page);
+                            }
+                        }
+                    }
+                    IframeChange::Option if connected => {
+                        let queued = {
+                            let mut dom = self.dom.borrow_mut();
+                            dom.option_post_connection(event.node);
+                            dom.has_custom_reactions()
+                        };
+                        if queued {
+                            if let Some(page) = self.this.upgrade() {
+                                crate::custom::run_reactions(&page);
+                            }
                         }
                     }
                     _ => (),
