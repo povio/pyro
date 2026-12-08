@@ -698,8 +698,9 @@ impl Xhr {
         self.active.set(Some(id));
         self.sent.set(true);
         self.started.set(Some(Instant::now()));
+        let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
         if self.synchronous.get() {
-            return self.send_sync(&page, &net, request, id, wire, limits);
+            return self.send_sync(&page, &net, request, id, wire, limits, initiator_url);
         }
         page.xhr_state
             .jobs
@@ -732,14 +733,16 @@ impl Xhr {
             request: Request,
             wire: Arc<Mutex<Delivery>>,
             poster: RemotePoster,
+            initiator_url: Option<String>,
         ) {
             let page_id = page.id();
             let sink: pyro_net::ResponseSink =
                 Box::new(move |event| delivery::receive(&wire, page_id, id, &poster, limits, event));
-            let sink = crate::resource_timing::timed_sink(
+            let sink = crate::resource_timing::timed_sink_initiated(
                 &page,
                 crate::resource_timing::Initiator::XmlHttpRequest,
                 &request.url,
+                initiator_url,
                 false,
                 sink,
             );
@@ -765,6 +768,7 @@ impl Xhr {
             };
             let state = Rc::new(RefCell::new(Some((page.clone(), net, request, wire, poster))));
             let state_cb = state.clone();
+            let claimed_initiator = initiator_url.clone();
             if page.claim_preload_resource(
                 claim_req,
                 Box::new(move |claimed| {
@@ -775,7 +779,7 @@ impl Xhr {
                         return;
                     }
                     match claimed {
-                        None => start_fetch(page, net, id, limits, request, wire, poster),
+                        None => start_fetch(page, net, id, limits, request, wire, poster, claimed_initiator),
                         Some(Ok(resp)) => {
                             let page_id = page.id();
                             if resp.opaque || (!same_origin && !resp.cors_same_origin) {
@@ -854,11 +858,11 @@ impl Xhr {
                 return Ok(());
             }
             if let Some((page, net, request, wire, poster)) = state.borrow_mut().take() {
-                start_fetch(page, net, id, limits, request, wire, poster);
+                start_fetch(page, net, id, limits, request, wire, poster, initiator_url);
             }
             return Ok(());
         }
-        start_fetch(page, net, id, limits, request, wire, poster);
+        start_fetch(page, net, id, limits, request, wire, poster, initiator_url);
         Ok(())
     }
     /// The synchronous flag of `send()`: parks this thread until the I/O thread
@@ -875,6 +879,7 @@ impl Xhr {
         id: RequestId,
         wire: Arc<Mutex<Delivery>>,
         limits: XhrLimits,
+        initiator_url: Option<String>,
     ) -> JsResult<()> {
         request.skip_interception = true;
         let generation = self.generation.get();
@@ -886,10 +891,11 @@ impl Xhr {
         let page_id = page.id();
         let sink: pyro_net::ResponseSink =
             Box::new(move |event| delivery::receive(&sink, page_id, id, &poster, limits, event));
-        let sink = crate::resource_timing::timed_sink(
+        let sink = crate::resource_timing::timed_sink_initiated(
             page,
             crate::resource_timing::Initiator::XmlHttpRequest,
             &request.url,
+            initiator_url,
             false,
             sink,
         );

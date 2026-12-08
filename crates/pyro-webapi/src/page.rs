@@ -2875,6 +2875,12 @@ impl PageDom {
 
     pub(crate) fn flush_mutation_events(&self, callback: Option<&pyro_js::Scope<'_>>) {
         use pyro_dom::iframe::IframeChange;
+        if self.dom.try_borrow().is_ok_and(|dom| dom.has_resource_events()) {
+            let initiator = callback.and_then(|s| crate::resource_timing::current_initiator_url(Some(s)));
+            if let Ok(mut dom) = self.dom.try_borrow_mut() {
+                dom.attribute_pending_resource_events(initiator.as_deref());
+            }
+        }
         if self.dom.try_borrow().is_ok_and(|dom| dom.has_changed_popovers()) {
             if let Some(page) = self.this.upgrade() {
                 let changed = self.dom.borrow_mut().take_changed_popovers(self.document());
@@ -3014,6 +3020,15 @@ impl PageDom {
             };
             if events.is_empty() {
                 break;
+            }
+            if let Some(url) = callback.and_then(|s| crate::resource_timing::current_initiator_url(Some(s))) {
+                if let Ok(mut dom) = self.dom.try_borrow_mut() {
+                    for event in &events {
+                        if matches!(event.change, IframeChange::Connected | IframeChange::AttributeChanged(_)) {
+                            dom.set_resource_initiator(event.node, &url);
+                        }
+                    }
+                }
             }
             struct Pins<'a> {
                 page: &'a PageDom,

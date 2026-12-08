@@ -140,6 +140,10 @@ pub struct ResourceEvent {
 pub(crate) struct ResourceQueue {
     pub(crate) enabled: bool,
     pub(crate) events: Vec<ResourceEvent>,
+    /// Index into `events` already attributed to the script that pushed them.
+    pub(crate) attributed: usize,
+    /// Initiator script URL captured when a resource/iframe event was triggered by script.
+    pub(crate) initiators: rustc_hash::FxHashMap<NodeId, String>,
     /// Each `<style>`'s count of children changes (HTML: each one replaces its CSS style sheet
     /// object, also when its text stays the same).
     pub(crate) sheet_generations: rustc_hash::FxHashMap<NodeId, u32>,
@@ -315,10 +319,42 @@ impl Dom {
         out
     }
 
+    /// Attributes any resource events queued since the last check to `initiator_url` (or marks
+    /// them as parser/non-script-initiated when `initiator_url` is `None`).
+    pub fn attribute_pending_resource_events(&mut self, initiator_url: Option<&str>) {
+        let start = self.resources.attributed.min(self.resources.events.len());
+        if start >= self.resources.events.len() {
+            return;
+        }
+        self.resources.attributed = self.resources.events.len();
+        if let Some(url) = initiator_url {
+            for ev in &self.resources.events[start..] {
+                if ev.reason != ResourceReason::Removed {
+                    if self.resources.initiators.len() < 4096 || self.resources.initiators.contains_key(&ev.node) {
+                        self.resources.initiators.insert(ev.node, url.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records the script initiator URL for `node` (e.g. an iframe whose load was queued).
+    pub fn set_resource_initiator(&mut self, node: NodeId, url: &str) {
+        if self.resources.initiators.len() < 4096 || self.resources.initiators.contains_key(&node) {
+            self.resources.initiators.insert(node, url.to_owned());
+        }
+    }
+
+    /// Returns the recorded script initiator URL for `node`, if any.
+    pub fn resource_initiator(&self, node: NodeId) -> Option<&str> {
+        self.resources.initiators.get(&node).map(String::as_str)
+    }
+
     /// Drains pending resource events. Node ids stay valid until the next
     /// `collect_garbage`.
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {
         self.resources.hook_pending = false;
+        self.resources.attributed = 0;
         let events = std::mem::take(&mut self.resources.events);
         for ev in &events {
             self.release(ev.node);
@@ -336,6 +372,7 @@ impl Dom {
                 kept.push(*ev);
             }
         }
+        self.resources.attributed += kept.len();
         kept.append(&mut self.resources.events);
         self.resources.events = kept;
     }

@@ -541,6 +541,7 @@ impl Browser {
             initiator: None,
             module: None,
             part: None,
+            initiator_url: None,
         };
         // Redirect hops the guard refused are reported at the document when the fetch ends.
         let reporting = request.csp.clone().zip(frame.page_dom.clone());

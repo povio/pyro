@@ -71,6 +71,7 @@ struct AnimationFrame {
     /// The `pyro_runtime::ambient` attribution (Soft Navigations' user interaction) each callback
     /// was requested under: only those requested under one have an entry.
     attribution: Vec<(u32, u64)>,
+    initiator_urls: Vec<(u32, String)>,
     native_callbacks: Vec<Rc<Cell<bool>>>,
     timer: Option<TimerId>,
     /// With an eager frame (an idle timer, run when nothing else is ready): the frame interval's
@@ -448,13 +449,16 @@ impl JsClass for Window {
                 )
             })?;
             let cb = Persistent::new(s, cb.value());
+            let initiator_url = pyro_webapi::resource_timing::current_initiator_url(Some(s));
             s.then(
                 s.undefined(),
                 move |s, _| {
                     if let Some(f) = cb.get(s).as_object() {
-                        if let Err(e) = f.call(None, &[]) {
-                            report_in_callback_realm(s, Some(f), &e);
-                        }
+                        pyro_webapi::resource_timing::with_initiator_url(initiator_url.clone(), || {
+                            if let Err(e) = f.call(None, &[]) {
+                                report_in_callback_realm(s, Some(f), &e);
+                            }
+                        });
                     }
                 },
                 |_, _| {},
@@ -901,7 +905,8 @@ fn schedule<'s>(
     // The running task's nesting level (0 outside a timer task).
     let nesting = w.timer_nesting.get();
     let delay_ms = if nesting > TIMER_NESTING_LIMIT { delay_ms.max(NESTED_TIMER_MIN_MS) } else { delay_ms };
-    let timer = JsTimer { handle, cb, source_url, args, delay_ms, repeat };
+    let initiator_url = pyro_webapi::resource_timing::current_initiator_url(Some(s));
+    let timer = JsTimer { handle, cb, source_url, initiator_url, args, delay_ms, repeat };
     let id = arm_timer(s.realm().downgrade(), w, timer, nesting.saturating_add(1));
     let due = (!repeat).then(|| crate::clock::now() + Duration::from_millis(delay_ms));
     w.timers.borrow_mut().insert(handle, (id, due));
@@ -913,6 +918,7 @@ struct JsTimer {
     handle: u32,
     cb: Persistent,
     source_url: Option<String>,
+    initiator_url: Option<String>,
     args: Vec<Persistent>,
     delay_ms: u64,
     repeat: bool,
@@ -934,49 +940,53 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
         }
         // A string handler compiles now, each time it runs, as a function body in the global
         // scope; a SyntaxError is reported like the callback's own exception.
-        let cb = timer.cb.get(&scope);
-        let compiled = if cb.is_string() {
-            let fallback = w.url();
-            let url = timer.source_url.as_deref().unwrap_or(&fallback);
-            cb.to_string().and_then(|src| scope.eval(&format!("(function () {{\n{src}\n}})"), Some(url), 1))
-        } else {
-            Ok(cb)
-        };
-        let callee = compiled.as_ref().ok().and_then(|f| f.as_object());
-        let run_level = level.get();
-        let outer = w.timer_nesting.replace(run_level);
-        // Arguments are rooted by `args` (Persistent) while this call runs.
-        let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
-        // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
-        let span = pyro_webapi::perf::script::ScriptSpan::begin(
-            &w.target.page,
-            &scope,
-            pyro_webapi::perf::script::ScriptKind::UserCallback,
-            pyro_webapi::perf::script::Invoker::Fixed(if repeat { "TimerHandler:setInterval" } else { "TimerHandler:setTimeout" }),
-            callee,
-        );
-        let result = match compiled.map(|f| f.as_object()) {
-            Err(e) => Err(e),
-            Ok(None) => Ok(()),
-            Ok(Some(f)) if run_level > TIMER_NESTING_LIMIT => call_nested_timer(&scope, w, f, &vals),
-            Ok(Some(f)) => {
-                // WebIDL "invoke a callback function": enter the callback's realm so
-                // `entry_realm()` reflects the callback's settings object.
-                if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
-                    if let Ok(cb_scope) = cb_realm.scope() {
-                        let cb_f = cb_scope.rehome_object(f);
-                        let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
-                        cb_f.call(None, &cb_vals).map(|_| ())
+        let (callee, result) = pyro_webapi::resource_timing::with_initiator_url(timer.initiator_url.clone(), || {
+            let cb = timer.cb.get(&scope);
+            let compiled = if cb.is_string() {
+                let fallback = w.url();
+                let url = timer.source_url.as_deref().unwrap_or(&fallback);
+                cb.to_string().and_then(|src| scope.eval(&format!("(function () {{\n{src}\n}})"), Some(url), 1))
+            } else {
+                Ok(cb)
+            };
+            let callee = compiled.as_ref().ok().and_then(|f| f.as_object());
+            let run_level = level.get();
+            let outer = w.timer_nesting.replace(run_level);
+            // Arguments are rooted by `args` (Persistent) while this call runs.
+            let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
+            // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
+            let span = pyro_webapi::perf::script::ScriptSpan::begin(
+                &w.target.page,
+                &scope,
+                pyro_webapi::perf::script::ScriptKind::UserCallback,
+                pyro_webapi::perf::script::Invoker::Fixed(if repeat { "TimerHandler:setInterval" } else { "TimerHandler:setTimeout" }),
+                callee,
+            );
+            let result = match compiled.map(|f| f.as_object()) {
+                Err(e) => Err(e),
+                Ok(None) => Ok(()),
+                Ok(Some(f)) if run_level > TIMER_NESTING_LIMIT => call_nested_timer(&scope, w, f, &vals),
+                Ok(Some(f)) => {
+                    // WebIDL "invoke a callback function": enter the callback's realm so
+                    // `entry_realm()` reflects the callback's settings object.
+                    if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
+                        if let Ok(cb_scope) = cb_realm.scope() {
+                            let cb_f = cb_scope.rehome_object(f);
+                            let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
+                            cb_f.call(None, &cb_vals).map(|_| ())
+                        } else {
+                            f.call(None, &vals).map(|_| ())
+                        }
                     } else {
                         f.call(None, &vals).map(|_| ())
                     }
-                } else {
-                    f.call(None, &vals).map(|_| ())
                 }
-            }
-        };
-        drop(span);
-        w.timer_nesting.set(outer);
+            };
+            drop(span);
+            w.timer_nesting.set(outer);
+            (callee, result)
+        });
+        let run_level = level.get();
         if let Err(e) = result {
             report_in_callback_realm(&scope, callee, &e);
         }
@@ -994,6 +1004,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     handle,
                     cb: timer.cb.clone(),
                     source_url: timer.source_url.clone(),
+                    initiator_url: timer.initiator_url.clone(),
                     args: timer.args.clone(),
                     delay_ms: NESTED_TIMER_MIN_MS,
                     repeat: true,
@@ -1059,6 +1070,9 @@ fn request_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, cb: Persistent) ->
     let attribution = pyro_runtime::ambient();
     if attribution != 0 {
         frame.attribution.push((handle, attribution));
+    }
+    if let Some(initiator_url) = pyro_webapi::resource_timing::current_initiator_url(Some(s)) {
+        frame.initiator_urls.push((handle, initiator_url));
     }
     schedule_animation_frame(s, w, &mut frame);
     Ok(s.number(handle as f64))
@@ -1370,7 +1384,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
             break;
         }
         // A callback may cancel a later one of the same frame.
-        let (cb, attribution) = {
+        let (cb, attribution, initiator_url) = {
             let mut frame = w.animation.borrow_mut();
             let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) else { continue };
             let (_, cb, depth) = frame.callbacks.remove(i);
@@ -1380,20 +1394,25 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
                 Some(at) => frame.attribution.swap_remove(at).1,
                 None => 0,
             };
-            (cb, attribution)
+            let init_at = frame.initiator_urls.iter().position(|(h, _)| *h == handle);
+            let initiator_url = init_at.map(|pos| frame.initiator_urls.swap_remove(pos).1);
+            (cb, attribution, initiator_url)
         };
         let Some(f) = cb.get(scope).as_object() else { continue };
         // The callback (and the microtasks its return runs) descends from what requested it.
         pyro_runtime::set_ambient(attribution);
-        let span = pyro_webapi::perf::script::ScriptSpan::begin(
-            &w.target.page,
-            scope,
-            pyro_webapi::perf::script::ScriptKind::UserCallback,
-            pyro_webapi::perf::script::Invoker::Fixed("FrameRequestCallback"),
-            Some(f),
-        );
-        let called = f.call(None, &[now]);
-        drop(span);
+        let called = pyro_webapi::resource_timing::with_initiator_url(initiator_url, || {
+            let span = pyro_webapi::perf::script::ScriptSpan::begin(
+                &w.target.page,
+                scope,
+                pyro_webapi::perf::script::ScriptKind::UserCallback,
+                pyro_webapi::perf::script::Invoker::Fixed("FrameRequestCallback"),
+                Some(f),
+            );
+            let called = f.call(None, &[now]);
+            drop(span);
+            called
+        });
         if let Err(e) = called {
             report_in_callback_realm(scope, Some(f), &e);
         }

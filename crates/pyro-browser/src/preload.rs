@@ -1001,6 +1001,7 @@ impl Browser {
         let cors = module || crossorigin.is_some();
         let req_integrity = integrity.clone();
         let outcome_kind = kind;
+        let preload_initiator = bindings.dom.borrow().resource_initiator(node).map(str::to_owned);
         let finish = move |b: &mut Browser, result: Result<crate::Resource, String>| {
             let _hold = hold;
             let result = preload_outcome(b, page, result, integrity.as_deref(), cors, module_type, outcome_kind);
@@ -1061,6 +1062,7 @@ impl Browser {
             accept_signature: None,
             ch_width: None,
             integrity: req_integrity,
+            initiator_url: preload_initiator,
         };
         let blob_key = taken_blob.as_ref().map(|_| request.url.clone());
         if let (Some(blob), Some(url_key), Some(mut doc)) = (taken_blob, blob_key.as_ref(), self.doc_mut(page)) {
@@ -1461,6 +1463,7 @@ impl Browser {
                 accept_signature: None,
             ch_width: None,
                 integrity: link.integrity.clone(),
+                initiator_url: None,
             };
             if let Some(list) = &eh_csp {
                 if let (Some(dest), Ok(parsed)) = (crate::loader::csp_dest(&request), url::Url::parse(&url)) {
@@ -1651,6 +1654,7 @@ fn dictionary_request(
         accept_signature: None,
             ch_width: None,
         integrity: None,
+        initiator_url: None,
     }
 }
 
@@ -1907,6 +1911,7 @@ impl Browser {
             accept_signature: None,
             ch_width: None,
             integrity,
+            initiator_url: None,
         };
         let finish = if let Some(nonce) = nonce.filter(|n| !n.is_empty()) {
             let Some(finish) = self.nonce_csp_check(page, &mut request, &nonce, finish) else { return };
@@ -2101,6 +2106,7 @@ impl Browser {
         let finish_url = url.clone();
         let loader = frame.loader_id.clone();
         let start = std::time::Instant::now();
+        let prefetch_initiator = bindings.dom.borrow().resource_initiator(node).map(str::to_owned);
         let finish = move |b: &mut Browser, result: Result<crate::Resource, String>| {
             // Any response loads (a 404 or 500 too, as Chrome); a network error (CORS, CSP) is
             // an error.
@@ -2115,6 +2121,7 @@ impl Browser {
                     bindings.queue_resource_timing(pyro_webapi::resource_timing::FetchReport {
                         url: finish_url.clone(),
                         initiator: pyro_webapi::resource_timing::Initiator::Link,
+                        initiator_url: bindings.dom.borrow().resource_initiator(node).map(str::to_owned).unwrap_or_else(|| bindings.document_url()),
                         start,
                         end: std::time::Instant::now(),
                         response: None,
@@ -2192,6 +2199,7 @@ impl Browser {
             accept_signature: None,
             ch_width: None,
             integrity: None,
+            initiator_url: prefetch_initiator,
         };
         // CSP: default-src or any fetch directive (`RequestDest::Prefetch`), with the link's
         // nonce.

@@ -100,6 +100,7 @@ impl Browser {
             accept_signature: None,
             ch_width: None,
             integrity: None,
+            initiator_url: None,
         };
         resource_loader.fetch_cancellable(
             self,

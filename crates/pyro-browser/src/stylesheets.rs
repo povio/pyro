@@ -345,6 +345,7 @@ impl Browser {
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin,
             initiator: first_sheet.then_some(pyro_webapi::resource_timing::Initiator::Link),
+            initiator_url: bindings.dom.borrow().resource_initiator(node).map(str::to_owned),
             module: None,
             part: None,
             accept_signature: None,
@@ -768,6 +769,7 @@ impl Browser {
                         .is_ok_and(|r| r.origin().is_tuple() && r.origin().ascii_serialization() == frame.origin);
                 (same_origin && first_import).then_some(pyro_webapi::resource_timing::Initiator::Css)
             },
+            initiator_url: Some(referrer.clone()),
             module: None,
             part: None,
             accept_signature: None,

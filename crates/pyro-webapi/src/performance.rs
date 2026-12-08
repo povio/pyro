@@ -203,6 +203,7 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
     if nav.is_some() || e.resource.is_some() {
         e.with_fetch(|f| {
             o.set("initiatorType", s.string(initiator_type(e)))?;
+            o.set("initiatorUrl", s.string(f.map_or("", |f| &f.initiator_url)))?;
             o.set("deliveryType", s.string(f.map_or("", |f| f.delivery_type)))?;
             o.set("nextHopProtocol", s.string(f.map_or("", |f| f.next_hop_protocol)))?;
             o.set("renderBlockingStatus", s.string(render_blocking_status(e)))?;
@@ -383,6 +384,7 @@ impl JsClass for PerformanceResourceTiming {
         values!(RESOURCE_TIMES: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
         values!(RESOURCE_SIZES: 0, 1, 2, 3);
         def.getter("initiatorType", |s, e| Ok(s.string(initiator_type(e))));
+        def.getter("initiatorUrl", |s, e| e.with_fetch(|f| Ok(s.string(f.map_or("", |f| &f.initiator_url)))));
         def.getter("nextHopProtocol", |s, e| Ok(s.string(e.with_fetch(|f| f.map_or("", |f| f.next_hop_protocol)))));
         def.getter("deliveryType", |s, e| Ok(s.string(e.with_fetch(|f| f.map_or("", |f| f.delivery_type)))));
         def.getter("renderBlockingStatus", |s, e| Ok(s.string(render_blocking_status(e))));

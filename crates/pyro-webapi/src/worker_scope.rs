@@ -203,6 +203,8 @@ pub(crate) struct WorkerStart {
     /// A dedicated or shared worker that is a service worker client: the link its requests take to
     /// the worker that controls it (a nested worker shares its creator's).
     pub(crate) control: Option<Arc<crate::service_worker::ControlLink>>,
+    /// Resource Timing `initiatorUrl` for the worker's main script fetch (owner's active script URL).
+    initiator_url: String,
 }
 
 impl WorkerStart {
@@ -270,6 +272,7 @@ impl WorkerStart {
             shared_worker: false,
             csp: Default::default(),
             control: None,
+            initiator_url: crate::resource_timing::current_initiator_url(Some(s)).unwrap_or_else(|| page.document_url()),
         })
     }
 
@@ -338,6 +341,7 @@ impl WorkerStart {
             shared_worker: false,
             csp: Default::default(),
             control: None,
+            initiator_url: String::new(),
         })
     }
 }
@@ -1067,6 +1071,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         id: start.id,
         poster: start.poster.clone(),
         owner_policy: start.referrer.as_ref().map(|(_, policy)| *policy),
+        dedicated_owner_timing: start.service.is_none() && !start.shared_worker,
     })));
     {
         let s = realm.scope()?;
@@ -1167,10 +1172,11 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
                     } else {
                         crate::resource_timing::Initiator::Other
                     };
-                    Some((start.id, start.poster.clone(), initiator))
+                    Some((start.id, start.poster.clone(), initiator, start.initiator_url.clone()))
                 } else {
                     None
                 },
+                None,
                 pyro_net::CacheMode::Default,
             );
             // A redirect (or a final response URL) the owner's CSP blocked or reported is
@@ -1264,12 +1270,14 @@ fn run_script(
         // checkpoint, so the evaluation and the report share one script frame (the checkpoint
         // follows the report; WPT microtasks/evaluation-order-1-throw-importScripts).
         let (source, name) = (script.0.clone(), script.1.clone());
-        let ok = s.in_script_frame(move |s| match s.eval(&source, Some(&name), 1) {
-            Ok(_) => true,
-            Err(e) => {
-                s.report_exception(&e);
-                false
-            }
+        let ok = crate::resource_timing::with_initiator_url(Some(name.clone()), || {
+            s.in_script_frame(move |s| match s.eval(&source, Some(&name), 1) {
+                Ok(_) => true,
+                Err(e) => {
+                    s.report_exception(&e);
+                    false
+                }
+            })
         });
         return match ok {
             Ok(ok) => ok,
@@ -1576,6 +1584,7 @@ struct WorkerModuleFetcher {
     /// document): the top-level graph's static imports are fetched under it, an `import()`
     /// under the worker script's own `Referrer-Policy`.
     owner_policy: Option<pyro_net::ReferrerPolicy>,
+    dedicated_owner_timing: bool,
 }
 
 /// Violations of the owner's CSP found on the worker's thread go to the owner's document.
@@ -1687,7 +1696,9 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
         };
         let (page, net, shared, in_flight, credentials) =
             (self.page.clone(), self.net.clone(), self.shared.clone(), self.in_flight.clone(), self.credentials);
-        let (csp, id, poster) = (self.csp.clone(), self.id, self.poster.clone());
+        let (csp, id, poster, dedicated_owner_timing) =
+            (self.csp.clone(), self.id, self.poster.clone(), self.dedicated_owner_timing);
+        let worker_url = self.url.clone();
         // HTML "fetch the descendants of a module script" / HostLoadImportedModule: the request's
         // referrer is the importing script's URL; its policy the creator's for a static import
         // and the worker script's own for an `import()`.
@@ -1745,6 +1756,17 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                             let cache_mode = s
                                                 .global_data::<WorkerGlobalScope>()
                                                 .map_or(pyro_net::CacheMode::Default, |g| g.sw_cache_mode.get());
+                                            let initiator_url = referrer_url
+                                                .as_ref()
+                                                .map_or_else(|| worker_url.clone(), |u| u.as_str().to_owned());
+                                            let static_owner_timing = (graph_request == GraphRequest::Static && dedicated_owner_timing).then(|| {
+                                                (
+                                                    id,
+                                                    poster.clone(),
+                                                    crate::resource_timing::Initiator::Script,
+                                                    initiator_url.clone(),
+                                                )
+                                            });
                                             fetch_script(
                                                 &page,
                                                 &net,
@@ -1757,7 +1779,8 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                                 false,
                                                 import.as_ref(),
                                                 guard.clone(),
-                                                None,
+                                                static_owner_timing,
+                                                Some(initiator_url),
                                                 cache_mode,
                                             )
                                             .map(|(bytes, mime, _)| {
@@ -1844,7 +1867,8 @@ fn fetch_script(
     main: bool,
     main_request: Option<&MainRequest>,
     csp: Option<Arc<pyro_net::csp::RequestCsp>>,
-    owner_timing: Option<(u64, RemotePoster, crate::resource_timing::Initiator)>,
+    owner_timing: Option<(u64, RemotePoster, crate::resource_timing::Initiator, String)>,
+    initiator_url: Option<String>,
     cache_mode: pyro_net::CacheMode,
 ) -> Result<(Bytes, String, pyro_net::Url), String> {
     let mut request = Request::get(url, destination);
@@ -1867,12 +1891,13 @@ fn fetch_script(
     // An imported script is in the worker's timeline (the main one is in
     // its document's); the entry is added when the timeline is next read.
     let request_url = request.url.clone();
-    let sink = if main {
-        if let Some((worker_id, poster, initiator)) = owner_timing {
+    let sink = if main || owner_timing.is_some() {
+        if let Some((worker_id, poster, initiator, owner_initiator_url)) = owner_timing {
             let url = request.url.clone();
             crate::resource_timing::timed_sink_callback(
                 initiator,
                 &url,
+                owner_initiator_url,
                 move |report| {
                     poster(Box::new(move || deliver_up(worker_id, Up::ResourceTiming(report))));
                 },
@@ -1883,7 +1908,14 @@ fn fetch_script(
         }
     } else {
         let url = request.url.clone();
-        crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Other, &url, false, sink)
+        crate::resource_timing::timed_sink_initiated(
+            page,
+            crate::resource_timing::Initiator::Other,
+            &url,
+            initiator_url,
+            false,
+            sink,
+        )
     };
     let id = net.next_request_id();
     crate::service_worker::route(page, net, id, request, sink);
@@ -2029,6 +2061,7 @@ fn set_timer<'s>(s: &Scope<'s>, g: &ScopeData, a: Args<'s>, repeat: bool) -> JsR
         Persistent::new(s, s.eval(&format!("(function () {{\n{source}\n}})"), Some(g.url.as_str()), 1)?)
     };
     let args: Vec<Persistent> = a.iter().skip(2).map(|v| Persistent::new(s, v)).collect();
+    let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
     let handle = g.next_timer.get();
     g.next_timer.set(handle.wrapping_add(1).max(1));
     let realm = s.realm().downgrade();
@@ -2042,9 +2075,11 @@ fn set_timer<'s>(s: &Scope<'s>, g: &ScopeData, a: Args<'s>, repeat: bool) -> JsR
         }
         let Some(function) = callback.get(&scope).as_object() else { return };
         let values: Vec<Value<'_>> = args.iter().map(|p| p.get(&scope)).collect();
-        if let Err(e) = function.call(None, &values) {
-            scope.report_exception(&e);
-        }
+        crate::resource_timing::with_initiator_url(initiator_url.clone(), || {
+            if let Err(e) = function.call(None, &values) {
+                scope.report_exception(&e);
+            }
+        });
     });
     g.timers.borrow_mut().insert(handle, id);
     Ok(s.number(handle as f64))
@@ -2174,13 +2209,16 @@ impl JsClass for WorkerGlobalScope {
                 )
             })?;
             let callback = Persistent::new(s, callback.value());
+            let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
             s.then(
                 s.undefined(),
                 move |s, _| {
                     if let Some(f) = callback.get(s).as_object() {
-                        if let Err(e) = f.call(None, &[]) {
-                            s.report_exception(&e);
-                        }
+                        crate::resource_timing::with_initiator_url(initiator_url.clone(), || {
+                            if let Err(e) = f.call(None, &[]) {
+                                s.report_exception(&e);
+                            }
+                        });
                     }
                 },
                 |_, _| {},
@@ -2260,6 +2298,7 @@ impl JsClass for WorkerGlobalScope {
                         false,
                         None,
                         guard.clone(),
+                        None,
                         None,
                         g.sw_cache_mode.get(),
                     )

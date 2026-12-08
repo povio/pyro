@@ -511,6 +511,7 @@ impl PageHooks for Hooks {
                 accept_signature: None,
                 ch_width: None,
                 integrity: request.integrity,
+                initiator_url: None,
             };
             let done_cell = Rc::new(std::cell::RefCell::new(Some(done)));
             let make_completion = || -> crate::loader::FetchDone {

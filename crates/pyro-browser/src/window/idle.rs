@@ -15,6 +15,7 @@ const MAX_IDLE_MS: f64 = 50.0;
 
 pub(super) struct IdleCallback {
     callback: Persistent,
+    initiator_url: Option<String>,
     /// The idle timer that runs it and, with a `timeout`, the timer that
     /// runs it instead once that passed. Whichever fires first clears the
     /// other.
@@ -79,7 +80,8 @@ pub(super) fn request<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsResul
         })
     });
     let callback = Persistent::new(s, callback.value());
-    w.idle_callbacks.borrow_mut().insert(handle, IdleCallback { callback, idle, timeout });
+    let initiator_url = pyro_webapi::resource_timing::current_initiator_url(Some(s));
+    w.idle_callbacks.borrow_mut().insert(handle, IdleCallback { callback, initiator_url, idle, timeout });
     Ok(s.number(f64::from(handle)))
 }
 
@@ -153,22 +155,24 @@ fn run(realm: &WeakRealm, handle: u32, did_timeout: bool) {
     let outer = w
         .idle_period_end
         .replace((!did_timeout).then(|| Instant::now() + Duration::from_secs_f64(length.max(0.0) / 1000.0)));
-    let result = (|| {
-        let make = module(&scope, w)?.get("make")?;
-        let make = make.as_object().ok_or(JsError::ContextDestroyed)?;
-        let deadline = make.call(None, &[scope.number(now), scope.number(length), scope.boolean(did_timeout)])?;
-        let callback = entry.callback.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
-        // scheduler.yield() from an idle callback continues at background
-        // priority (the callback's call ends with its microtask checkpoint).
-        let _span = pyro_webapi::perf::script::ScriptSpan::begin(
-            &w.target.page,
-            &scope,
-            pyro_webapi::perf::script::ScriptKind::UserCallback,
-            pyro_webapi::perf::script::Invoker::Fixed("IdleRequestCallback"),
-            Some(callback),
-        );
-        pyro_webapi::with_idle_scheduling_state(&w.target.page, || callback.call(None, &[deadline]))
-    })();
+        let result = (|| {
+            let make = module(&scope, w)?.get("make")?;
+            let make = make.as_object().ok_or(JsError::ContextDestroyed)?;
+            let deadline = make.call(None, &[scope.number(now), scope.number(length), scope.boolean(did_timeout)])?;
+            let callback = entry.callback.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
+            // scheduler.yield() from an idle callback continues at background
+            // priority (the callback's call ends with its microtask checkpoint).
+            pyro_webapi::resource_timing::with_initiator_url(entry.initiator_url.clone(), || {
+                let _span = pyro_webapi::perf::script::ScriptSpan::begin(
+                    &w.target.page,
+                    &scope,
+                    pyro_webapi::perf::script::ScriptKind::UserCallback,
+                    pyro_webapi::perf::script::Invoker::Fixed("IdleRequestCallback"),
+                    Some(callback),
+                );
+                pyro_webapi::with_idle_scheduling_state(&w.target.page, || callback.call(None, &[deadline]))
+            })
+        })();
     w.idle_period_end.set(outer);
     if let Err(e) = result {
         scope.report_exception(&e);

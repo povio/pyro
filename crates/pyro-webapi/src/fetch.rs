@@ -1353,6 +1353,7 @@ fn fetch_call<'s>(
             }
             let no_integrity = job.integrity.is_none() && job.signature_keys.is_empty();
             page.fetch_state.jobs.borrow_mut().insert(id, job);
+            let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
             let page_id = page.id();
             PAGES.with(|pages| pages.borrow_mut().insert(page_id, Rc::downgrade(&page)));
             let start_fetch = move |page: Rc<PageDom>,
@@ -1360,17 +1361,19 @@ fn fetch_call<'s>(
                                     request: Request,
                                     wire: Arc<Mutex<Wire>>,
                                     poster: RemotePoster,
-                                    mut keepalive: Option<KeepaliveGuard>| {
+                                    mut keepalive: Option<KeepaliveGuard>,
+                                    initiator_url: Option<String>| {
                 let sink: pyro_net::ResponseSink = Box::new(move |event| {
                     if matches!(event, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
                         keepalive.take();
                     }
                     receive(&wire, page_id, id, &poster, limits, event)
                 });
-                let sink = crate::resource_timing::timed_sink_carried(
+                let sink = crate::resource_timing::timed_sink_carried_initiated(
                     &page,
                     crate::resource_timing::Initiator::Fetch,
                     &request.url,
+                    initiator_url,
                     sink,
                 );
                 // A controlled page's request goes to its service worker
@@ -1408,6 +1411,7 @@ fn fetch_call<'s>(
                 };
                 let state = Rc::new(RefCell::new(Some((page.clone(), net, request, wire, poster, keepalive))));
                 let state_cb = state.clone();
+                let claimed_initiator = initiator_url.clone();
                 if page.claim_preload_resource(
                     claim_req,
                     Box::new(move |claimed| {
@@ -1420,7 +1424,7 @@ fn fetch_call<'s>(
                             return;
                         }
                         match claimed {
-                            None => start_fetch(page, net, request, wire, poster, keepalive),
+                            None => start_fetch(page, net, request, wire, poster, keepalive, claimed_initiator),
                             Some(Ok(resp)) => {
                                 if resp.opaque || (!same_origin && !resp.cors_same_origin) {
                                     keepalive.take();
@@ -1508,10 +1512,10 @@ fn fetch_call<'s>(
                 }
                 let pending = state.borrow_mut().take();
                 if let Some((page, net, request, wire, poster, keepalive)) = pending {
-                    start_fetch(page, net, request, wire, poster, keepalive);
+                    start_fetch(page, net, request, wire, poster, keepalive, initiator_url);
                 }
             } else {
-                start_fetch(page, net, request, wire, poster, keepalive);
+                start_fetch(page, net, request, wire, poster, keepalive, initiator_url);
             }
         }
     }

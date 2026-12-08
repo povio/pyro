@@ -336,6 +336,9 @@ impl Browser {
                 });
                 if let Some(init) = override_init {
                     request.initiator = Some(init);
+                    request.initiator_url = self
+                        .doc(frame)
+                        .and_then(|d| d.main_frame.page_dom.as_ref().map(|p| p.document_url()));
                 }
             }
         }
@@ -1194,6 +1197,7 @@ impl Browser {
                 node,
                 pyro_webapi::resource_timing::Initiator::Img,
             )),
+            initiator_url: bindings.dom.borrow().resource_initiator(node).map(str::to_owned),
             module: None,
             part: None,
             accept_signature: None,
@@ -1950,6 +1954,7 @@ impl Browser {
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin: Some("anonymous".to_owned()),
             initiator: Some(pyro_webapi::resource_timing::Initiator::Other),
+            initiator_url: bindings.dom.borrow().resource_initiator(node).map(str::to_owned),
             module: None,
             part: None,
             accept_signature: None,
@@ -2105,6 +2110,7 @@ impl Browser {
                 node,
                 pyro_webapi::resource_timing::Initiator::Other,
             )),
+            initiator_url: bindings.dom.borrow().resource_initiator(node).map(str::to_owned),
             module: None,
             part: None,
             accept_signature: None,

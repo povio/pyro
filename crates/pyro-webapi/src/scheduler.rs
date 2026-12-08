@@ -66,6 +66,7 @@ struct Task {
     /// `None` for a `yield()` continuation, which resolves with undefined.
     callback: Option<Persistent>,
     state: Rc<SchedulingState>,
+    initiator_url: Option<String>,
     realm: WeakRealm,
     realm_id: pyro_js::RealmId,
     deferred: Deferred,
@@ -200,10 +201,12 @@ fn enqueue<'s>(
     let hooks = page.hooks().ok_or_else(|| JsError::dom("NotSupportedError", "No event loop for the scheduler."))?;
     let id = page.web_tasks.next.get();
     page.web_tasks.next.set(id.wrapping_add(1));
+    let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
     let record = Rc::new(Task {
         realm: s.realm().downgrade(),
         realm_id: s.realm_id(),
         callback,
+        initiator_url,
         deferred,
         state,
         cancel: RefCell::new(None),
@@ -267,22 +270,24 @@ fn run(page: &Rc<PageDom>, id: u64) {
         cb_obj,
     );
     let frame = page.web_tasks.with_state(Some(state), || {
-        s.in_script_frame(move |s| {
-            let value = match task.callback.as_ref() {
-                Some(callback) => s.invoke_callback(callback.get(s).as_object().expect("task callback")),
-                None => Ok(s.undefined()),
-            };
-            if owner.web_tasks.remove(id).is_some() {
-                task.abort.take();
-                match value {
-                    Ok(v) => {
-                        let _ = task.deferred.resolve(s, v);
-                    }
-                    Err(e) => {
-                        let _ = task.deferred.reject(s, e.to_value(s));
+        crate::resource_timing::with_initiator_url(task.initiator_url.clone(), || {
+            s.in_script_frame(move |s| {
+                let value = match task.callback.as_ref() {
+                    Some(callback) => s.invoke_callback(callback.get(s).as_object().expect("task callback")),
+                    None => Ok(s.undefined()),
+                };
+                if owner.web_tasks.remove(id).is_some() {
+                    task.abort.take();
+                    match value {
+                        Ok(v) => {
+                            let _ = task.deferred.resolve(s, v);
+                        }
+                        Err(e) => {
+                            let _ = task.deferred.reject(s, e.to_value(s));
+                        }
                     }
                 }
-            }
+            })
         })
     });
     if let Err(error) = frame {

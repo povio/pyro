@@ -179,6 +179,7 @@ fn subresource_request_with(
         accept_signature: None,
             ch_width: None,
         integrity: options.integrity.clone(),
+        initiator_url: None,
     }
 }
 
@@ -2042,6 +2043,9 @@ impl Browser {
             && self.doc(frame).is_some_and(|d| d.stylesheets.has_fetched(&request.url));
         request.initiator = (same_origin_css && !already_fetched_sheet)
             .then_some(pyro_webapi::resource_timing::Initiator::Css);
+        if request.initiator.is_some() {
+            request.initiator_url = request.referrer.clone();
+        }
         let cors = options.crossorigin.is_some();
         if kind == ResourceKind::Image && options.integrity.is_none() {
             let shape = speculate::Shape::of(self, &request).expect("whole image");

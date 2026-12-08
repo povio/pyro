@@ -261,6 +261,7 @@ impl Requester {
             accept_signature: None,
             ch_width: None,
             integrity: None,
+            initiator_url: None,
         }
     }
 }

@@ -203,6 +203,8 @@ pub struct FetchRequest {
     /// navigation or a renderer's fetch). An iframe's navigation reports to
     /// the parent document.
     pub initiator: Option<pyro_webapi::resource_timing::Initiator>,
+    /// Resource Timing `initiatorUrl` override (`None` falls back to document URL).
+    pub initiator_url: Option<String>,
     /// The module type of a [`ResourceKind::ModuleScript`] fetch, which
     /// picks its destination: a CSS module is fetched as a style, a JSON
     /// one as `json` (`None`: JavaScript).
@@ -989,6 +991,10 @@ impl ResourceLoader for NetLoader {
                 pyro_webapi::resource_timing::FetchReport {
                     url: req.url.as_str().to_owned(),
                     initiator: timed.as_ref().map_or(pyro_webapi::resource_timing::Initiator::Other, |t| t.0),
+                    initiator_url: request
+                        .initiator_url
+                        .clone()
+                        .unwrap_or_else(|| timed.as_ref().map_or_else(String::new, |(_, p)| p.document_url())),
                     start,
                     end: std::time::Instant::now(),
                     response: Some(response),
@@ -1107,6 +1113,7 @@ impl ResourceLoader for NetLoader {
                 return Some(Box::new(pyro_webapi::resource_timing::FetchReport {
                     url,
                     initiator: pyro_webapi::resource_timing::Initiator::EarlyHints,
+                    initiator_url: String::new(),
                     start,
                     end: std::time::Instant::now(),
                     response: Some(response),
@@ -1124,6 +1131,7 @@ impl ResourceLoader for NetLoader {
             Some(Box::new(pyro_webapi::resource_timing::FetchReport {
                 url,
                 initiator: pyro_webapi::resource_timing::Initiator::Other,
+                initiator_url: String::new(),
                 start,
                 end: std::time::Instant::now(),
                 response: Some(response),
@@ -1614,7 +1622,14 @@ impl ResourceLoader for NetLoader {
                 if pyro_net::should_upgrade_insecure(req.defaults.insecure, req.destination, req.is_imageset, &timing_url) {
                     let _ = timing_url.set_scheme("https");
                 }
-                let mut timed_s = pyro_webapi::resource_timing::timed_sink(page, *initiator, &timing_url, render_blocking, sink);
+                let mut timed_s = pyro_webapi::resource_timing::timed_sink_initiated(
+                    page,
+                    *initiator,
+                    &timing_url,
+                    request.initiator_url.clone(),
+                    render_blocking,
+                    sink,
+                );
                 if request.part.is_some() {
                     let cut_bytes = cut_bytes.clone();
                     timed_s = Box::new(move |event| {
@@ -3255,6 +3270,7 @@ impl ModuleFetcher for PageModuleFetcher {
                 return;
             }
             let opts = ScriptFetch {
+                initiator_url: referrer.clone(),
                 referrer,
                 referrer_policy: options.referrer_policy,
                 credentials: options.credentials,
@@ -3266,6 +3282,7 @@ impl ModuleFetcher for PageModuleFetcher {
                 let opts = ScriptFetch {
                     module: Some(ty),
                     credentials: Some(credentials),
+                    initiator_url: opts.initiator_url,
                     referrer: opts.referrer,
                     referrer_policy: opts.referrer_policy.or(worklet_referrer_policy),
                     ..ScriptFetch::default()
@@ -3595,6 +3612,8 @@ pub(crate) struct ScriptFetch {
     /// The request's Integrity Policy check already ran (a module import: [`Browser::fetch_imported_module`]
     /// asks before it consults the document's module map), so `fetch_script` neither decides nor reports again.
     pub integrity_policy_checked: bool,
+    /// Resource Timing `initiatorUrl` override (`None` falls back to element or document URL).
+    pub initiator_url: Option<String>,
 }
 
 impl ScriptFetch {
@@ -3616,6 +3635,7 @@ impl ScriptFetch {
             descendant_nonce: None,
             csp_checked: None,
             integrity_policy_checked: false,
+            initiator_url: None,
         }
     }
 
@@ -3890,62 +3910,66 @@ impl Browser {
         if let Some(mut p) = self.doc_mut(page) {
             p.pending_post_dropped = None;
         }
-        let req = FetchRequest {
-            csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
-            required_csp: requirement.as_ref().map(|r| r.policy.clone()),
-            required_connection_allowlist: required_allowlist.clone(),
-            initiator_origin: opts.initiator_origin.clone(),
-            purpose: Some(Purpose::Navigation {
-                reload: matches!(history, HistoryHandling::Reload),
-                history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
-                prerender: delayed_prerender,
-                user_activated: opts.user_activated.unwrap_or_else(|| {
-                    self.doc(page).is_some_and(|p| {
-                        p.main_frame
-                            .page_dom
-                            .as_ref()
-                            .and_then(|d| d.take_next_navigation_user_activated())
-                            .unwrap_or_else(|| p.nav.directive_gesture.get() == Some(true))
-                    })
-                }),
-            }),
-            parser_priority: false,
-            render_blocking: false,
-            credentials: None,
-            post: opts.post.clone(),
-            url: opts.url.clone(),
-            kind: if page.child.is_some() { ResourceKind::Iframe } else { ResourceKind::Document },
-            page: page.page,
-            referrer: opts.referrer.clone(),
-            referrer_policy: opts.referrer_policy,
-            frame_id,
-            loader_id: Some(loader_id.0.clone()),
-            crossorigin: None,
-            // Resource Timing: only the container's navigation of its frame
-            // (`src` processing) is reported, to the parent. One the frame's
-            // document starts, a reload or a traversal stays the frame's own:
-            // its URLs are not the parent's to read.
-            initiator: (page.child.is_some() && opts.reason == crate::NavigationReason::InitialFrameNavigation).then(|| {
-                // The initiator type is the container's element name: "frame" for a <frame>.
-                // `<object>` and `<embed>` already reported their initial fetch in `images.rs`
-                // before promoting to a child navigable (WPT resource_subframe_self_navigation).
+            let (iframe_initiator, iframe_initiator_url) = if page.child.is_some()
+                && opts.reason == crate::NavigationReason::InitialFrameNavigation
+            {
                 let frame = self.doc(page).and_then(|d| d.main_frame.owner).zip(self.page(page.page).map(|p| p.frames.clone()));
                 match frame {
                     Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| matches!(&*e.name.local, "object" | "embed")) => {
-                        None
+                        (None, None)
                     }
                     Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| &*e.name.local == "frame") => {
-                        Some(pyro_webapi::resource_timing::Initiator::Frame)
+                        let url = host.dom.borrow().resource_initiator(owner).map(str::to_owned);
+                        (Some(pyro_webapi::resource_timing::Initiator::Frame), url)
                     }
-                    _ => Some(pyro_webapi::resource_timing::Initiator::Iframe),
+                    Some((owner, host)) => {
+                        let url = host.dom.borrow().resource_initiator(owner).map(str::to_owned);
+                        (Some(pyro_webapi::resource_timing::Initiator::Iframe), url)
+                    }
+                    None => (Some(pyro_webapi::resource_timing::Initiator::Iframe), None),
                 }
-            }).flatten(),
-            module: None,
-            part: None,
-            accept_signature: None,
-            ch_width: None,
-            integrity: None,
-        };
+            } else {
+                (None, None)
+            };
+            let req = FetchRequest {
+                csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
+                required_csp: requirement.as_ref().map(|r| r.policy.clone()),
+                required_connection_allowlist: required_allowlist.clone(),
+                initiator_origin: opts.initiator_origin.clone(),
+                purpose: Some(Purpose::Navigation {
+                    reload: matches!(history, HistoryHandling::Reload),
+                    history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
+                    prerender: delayed_prerender,
+                    user_activated: opts.user_activated.unwrap_or_else(|| {
+                        self.doc(page).is_some_and(|p| {
+                            p.main_frame
+                                .page_dom
+                                .as_ref()
+                                .and_then(|d| d.take_next_navigation_user_activated())
+                                .unwrap_or_else(|| p.nav.directive_gesture.get() == Some(true))
+                        })
+                    }),
+                }),
+                parser_priority: false,
+                render_blocking: false,
+                credentials: None,
+                post: opts.post.clone(),
+                url: opts.url.clone(),
+                kind: if page.child.is_some() { ResourceKind::Iframe } else { ResourceKind::Document },
+                page: page.page,
+                referrer: opts.referrer.clone(),
+                referrer_policy: opts.referrer_policy,
+                frame_id,
+                loader_id: Some(loader_id.0.clone()),
+                crossorigin: None,
+                initiator: iframe_initiator,
+                initiator_url: iframe_initiator_url,
+                module: None,
+                part: None,
+                accept_signature: None,
+                ch_width: None,
+                integrity: None,
+            };
         let pending_id = loader_id.clone();
         // A speculation-rules prefetch of this URL, made by the document that navigates, answers it
         // instead of the network (`crate::prefetch`), including reloads and history traversals
@@ -6031,6 +6055,7 @@ impl Browser {
             descendant_nonce,
             csp_checked,
             integrity_policy_checked,
+            initiator_url,
         } = opts;
         let integrity = integrity.or_else(|| {
             (kind == ResourceKind::ModuleScript && !has_integrity_attr)
@@ -6107,6 +6132,9 @@ impl Browser {
             self.note_script_fetch_options(page, &url, options);
         }
         let initiator = Some(pyro_webapi::resource_timing::Initiator::Script);
+        let script_initiator_url = initiator_url.or_else(|| {
+            element.and_then(|n| page_dom.as_ref().and_then(|d| d.dom.borrow().resource_initiator(n).map(str::to_owned)))
+        });
         let request_url = url.clone();
         let render_blocking = element.zip(page_dom.as_ref()).is_some_and(|(node, bindings)| {
             let dom = bindings.dom.borrow();
@@ -6143,6 +6171,7 @@ impl Browser {
             crossorigin,
             credentials,
             initiator,
+            initiator_url: script_initiator_url,
             module,
             part: None,
             accept_signature: integrity.as_deref().and_then(pyro_webapi::signature_sri::accept_signature_for),
@@ -6787,6 +6816,7 @@ impl Browser {
                     loader_id,
                     crossorigin: None,
                     initiator: None,
+                    initiator_url: None,
                     module: None,
                     part: None,
                     accept_signature: None,
