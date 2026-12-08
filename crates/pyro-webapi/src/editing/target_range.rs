@@ -427,7 +427,26 @@ pub(super) fn deletion_plan(
             }
         }
     }
-    let span = at_edge(page, dom, host, p, backward).map(|(mut from, mut to)| {
+    let span = at_edge(page, dom, host, p, backward)
+        .or_else(|| {
+            // If `editable_edge` stepped into an empty element (e.g. `<custom-element></custom-element>`)
+            // and no other content was found in `host`, delete that empty element.
+            if p.0 != caret.0
+                && !is_text(dom, p.0)
+                && is_container(dom, p.0)
+                && !is_atomic_replaced(dom, p.0)
+                && dom.child_count(p.0).ok() == Some(0)
+                && is_editable(dom, p.0)
+                && editing_host(dom, p.0) == Some(host)
+                && !matches!(local(dom, p.0).as_str(), "td" | "th" | "li" | "dt" | "dd" | "caption")
+            {
+                if let (Ok(Some(parent)), Ok(idx)) = (dom.parent(p.0), dom.index_in_parent(p.0)) {
+                    return Some(((parent, idx), (parent, idx + 1)));
+                }
+            }
+            None
+        })
+        .map(|(mut from, mut to)| {
         // A paragraph boundary cannot merge through text-only elements or
         // across a table cell. Keep the advertised range collapsed there.
         let child_text_only = from.0 == to.0
@@ -583,6 +602,7 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         index.and_then(|i| dom.child_at(node, i).ok().flatten())
     };
     let mut skipped = false;
+    let mut first_skipped_empty: Option<NodeId> = None;
     let (sibling, edge) = loop {
         while sibling.is_none() && node != host {
             sibling = if backward { dom.prev_sibling(node) } else { dom.next_sibling(node) }.ok()?;
@@ -605,6 +625,11 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
                             }
                         }
                     }
+                }
+            }
+            if let Some(empty) = first_skipped_empty {
+                if let (Ok(Some(parent)), Ok(idx)) = (dom.parent(empty), dom.index_in_parent(empty)) {
+                    return Some(((parent, idx), (parent, idx + 1)));
                 }
             }
             return skipped.then_some((p, p));
@@ -686,6 +711,9 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             && !matches!(local(dom, candidate).as_str(), "td" | "th" | "li" | "dt" | "dd" | "caption")
         {
             skipped = true;
+            if first_skipped_empty.is_none() {
+                first_skipped_empty = Some(candidate);
+            }
             node = candidate;
             sibling = None;
             continue;

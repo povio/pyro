@@ -1937,7 +1937,7 @@ fn delete_content(
     }
     if start == end && from.0 == to.0 && !is_text(dom, from.0) && to.1 == from.1 + 1 {
         if let Ok(Some(child)) = dom.child_at(from.0, from.1) {
-            if !is_container(dom, child) || is_atomic_replaced(dom, child) || !is_editable(dom, child) {
+            if !is_container(dom, child) || is_atomic_replaced(dom, child) || !is_editable(dom, child) || dom.child_count(child).ok() == Some(0) {
                 let removed_block = is_layout_block(page, dom, child);
                 let replaced = matches!(
                     local(dom, child).as_str(),
