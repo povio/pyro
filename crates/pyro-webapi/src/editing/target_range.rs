@@ -431,9 +431,19 @@ pub(super) fn deletion_plan(
                     && text.starts_with(' ')
                     && collapses
                 {
-                    if let Some(prev) = dom.prev_sibling(p.0).ok().flatten().filter(|&n| {
-                        is_text(dom, n)
-                            && editing_host(dom, n) == Some(host)
+                    let same_block = layout_block_of(page, dom, p.0, host);
+                    let prev_text = dom.prev_sibling(p.0).ok().flatten().and_then(|sib| {
+                        if is_text(dom, sib) {
+                            Some(sib)
+                        } else {
+                            let edge = editable_edge(dom, (sib, len(dom, sib)), false);
+                            is_text(dom, edge.0).then_some(edge.0)
+                        }
+                    });
+                    if let Some(prev) = prev_text.filter(|&n| {
+                        editing_host(dom, n) == Some(host)
+                            && layout_block_of(page, dom, n, host) == same_block
+                            && rendered(page, dom, n)
                             && dom.char_data(n).ok().is_some_and(|s| s.ends_with(' '))
                             && super::whitespace::collapses(page, dom, n)
                     }) {

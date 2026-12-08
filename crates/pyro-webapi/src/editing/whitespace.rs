@@ -762,8 +762,19 @@ pub(super) fn delete_inline_space(page: &PageDom, dom: &mut Dom, host: NodeId, f
     // Rebalance at the first position downstream of the deleted character.
     // At the boundary this belongs to the following text, while the caret
     // can still be represented at the end of the preceding text.
-    let point = right.filter(|_| expose_right).map_or(from, |n| (n, 0));
-    at(page, dom, host, point, Repair::RemovedBox);
+    let point = if let Some(n) = right.filter(|_| expose_right) {
+        (n, 0)
+    } else if let Some(n) = left.filter(|_| from.1 == 0) {
+        (n, editing::len(dom, n))
+    } else {
+        from
+    };
+    let repair = if right.is_none() && left.is_some() && from.1 == 0 {
+        Repair::Deleted
+    } else {
+        Repair::RemovedBox
+    };
+    at(page, dom, host, point, repair);
     Some(if let Some(n) = left.filter(|_| from.1 == 0) { (n, editing::len(dom, n)) } else { from })
 }
 
@@ -874,7 +885,9 @@ pub(super) fn at(page: &PageDom, dom: &mut Dom, host: NodeId, (node, offset): Po
             return;
         }
     }
-    let local_end = right_char.is_none() && !matches!(repair, Repair::Joined);
+    let local_end = right_char.is_none()
+        && parts.last().is_some_and(|&(n, _, _)| n == node)
+        && !matches!(repair, Repair::Joined);
     let sequence = match repair {
         Repair::Exposed => canonical(count, first, last),
         // Blink rebalances a visible run after editing from left to right.

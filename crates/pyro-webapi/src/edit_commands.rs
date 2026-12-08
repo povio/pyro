@@ -2520,6 +2520,7 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                 } else { inline_css(tag) };
                 if let Some((property, value)) = style {
                     if href.is_none()
+                        && matches!(tag, "strike" | "u")
                         && unit != t
                         && local_html(&dom, unit, "span")
                         && dom.attributes(unit).is_ok_and(|a| a.is_empty())

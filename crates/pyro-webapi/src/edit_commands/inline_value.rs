@@ -762,7 +762,10 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
     let Some(fmt) = Format::parse(kind, value) else {
         if !matches!(kind, Kind::Foreground | Kind::Background) { return false; }
         let lower = value.trim().to_ascii_lowercase();
-        let data = if matches!(lower.as_str(), "inherit" | "initial" | "reset" | "currentcolor") {
+        if lower == "currentcolor" {
+            return false;
+        }
+        let data = if matches!(lower.as_str(), "inherit" | "initial" | "reset") {
             lower
         } else {
             value.to_owned()
@@ -846,7 +849,11 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
     }
     let mut changed = false;
     let mut previous = None;
+    let skip_size_br = kind == Kind::Size && nodes.iter().any(|&x| editing::local(&dom, x) != "br");
     for (&n, needs_format) in nodes.iter().zip(needs) {
+        if skip_size_br && editing::local(&dom, n) == "br" {
+            continue;
+        }
         if let Some(el) = italic_family {
             // Reapply to the fully selected inline element in CSS mode.
             let mut style = DeclarationBlock::parse(dom.get_attribute(el, "style").ok().flatten().unwrap_or(""));

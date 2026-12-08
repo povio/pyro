@@ -1857,6 +1857,13 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                     .any(|s| s.ok().flatten().is_some_and(|n| is_text(&dom, n)));
             let rebalance = adjacent_text && whitespace::visible_before_deletion(&dom, from, to);
             let repair = if start == end { whitespace::deletion_repair(page, &dom, host, start, backward) } else { None };
+            let deleted_space = start == end
+                && repair.is_none()
+                && from.0 == to.0
+                && to.1.checked_sub(from.1) == Some(1)
+                && is_text(&dom, from.0)
+                && dom.substring_data(from.0, from.1, 1).is_ok_and(|s| matches!(s.as_str(), " " | "\u{a0}"));
+            let deleted_other_space = deleted_space && from.0 != start.0;
             if start != end && child_line.is_none() {
                 if let Some((leaf, wrapper)) = selected_style_target(page, &dom, host, start, end) {
                     crate::edit_commands::inline_value::retain_replacement_style(
@@ -1877,12 +1884,46 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
             };
             let adjacent = (adjacent_text && caret == from)
                 .then(|| whitespace::after_text_deletion(page, &mut dom, host, caret, rebalance)).flatten();
-            adjacent.unwrap_or_else(|| {
+            let repaired = adjacent.is_some() || repair.is_some();
+            let caret = adjacent.unwrap_or_else(|| {
                 if let Some(repair) = repair {
                     whitespace::at(page, &mut dom, host, caret, repair);
                 }
                 caret
-            })
+            });
+            let cross_element_left = is_text(&dom, caret.0)
+                && caret.1 == 0
+                && !dom.prev_sibling(caret.0).ok().flatten().is_some_and(|n| is_text(&dom, n));
+            if (deleted_other_space && (!repaired || !rebalance)) || (deleted_space && cross_element_left) {
+                let point = if is_text(&dom, caret.0)
+                    && dom.char_data(caret.0).is_ok_and(|s| s.starts_with([' ', '\u{a0}']))
+                {
+                    Some(caret)
+                } else {
+                    let prev = if is_text(&dom, caret.0) && caret.1 == 0 {
+                        dom.prev_sibling(caret.0).ok().flatten().and_then(|sib| {
+                            if is_text(&dom, sib) {
+                                Some((sib, len(&dom, sib)))
+                            } else {
+                                let edge = editable_edge(&dom, (sib, len(&dom, sib)), false);
+                                is_text(&dom, edge.0).then_some(edge)
+                            }
+                        })
+                    } else {
+                        let edge = editable_edge(&dom, caret, false);
+                        is_text(&dom, edge.0).then_some(edge)
+                    };
+                    prev.filter(|&(n, _)| {
+                        layout_block_of(page, &dom, n, host) == layout_block_of(page, &dom, caret.0, host)
+                            && dom.char_data(n).is_ok_and(|s| s.ends_with([' ', '\u{a0}']))
+                    })
+                    .map(|(n, _)| (n, len(&dom, n)))
+                };
+                if let Some(point) = point {
+                    whitespace::at(page, &mut dom, host, point, whitespace::Repair::Deleted);
+                }
+            }
+            caret
         };
         if start != end {
             crate::edit_commands::inline_value::set_break_caret(page, (start, end), caret);
@@ -4737,7 +4778,23 @@ pub fn insert_line_break(page: &Rc<PageDom>, host: NodeId) {
     edit(page, host, "insertLineBreak", None, |page| {
         let caret = {
             let mut dom = page.dom.borrow_mut();
-            let caret = if start != end { delete_range(&mut dom, host, start, end, true) } else { start };
+            let delete_start = if start != end && !is_text(&dom, start.0) {
+                let forward = deep_forward(&dom, start);
+                let blk = block_of(&dom, start.0, host);
+                if is_text(&dom, forward.0)
+                    && dom.parent(start.0).ok().flatten() == Some(blk)
+                    && dom.parent_element(forward.0).ok().flatten() == Some(start.0)
+                    && local(&dom, start.0) == "span"
+                    && dom.has_attribute(start.0, "style").unwrap_or(false)
+                {
+                    forward
+                } else {
+                    start
+                }
+            } else {
+                start
+            };
+            let caret = if start != end { delete_range(&mut dom, host, delete_start, end, true) } else { start };
             let split_text = is_text(&dom, caret.0) && caret.1 > 0 && caret.1 < len(&dom, caret.0);
             let after = if newline {
                 preserved_break_at(page, &mut dom, host, caret)
@@ -4756,7 +4813,23 @@ fn preserved_break_at(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point)
     let Some(point) = paragraph_point(dom, host, caret) else { return caret };
     let at_end = whitespace::at_line_end(page, dom, host, point);
     let display = page.layout().computed_style_value(dom, host, "display");
-    if !in_text_only_element(dom, point.0) && (cannot_contain_paragraph(dom, host) || display == "inline" || display.starts_with("inline-")) {
+    let block_parent_display = {
+        let blk = layout_block_of(page, dom, point.0, host);
+        if blk != host {
+            dom.parent_element(blk)
+                .ok()
+                .flatten()
+                .map(|p| page.layout().computed_style_value(dom, p, "display"))
+                .unwrap_or_default()
+        } else {
+            display.clone()
+        }
+    };
+    if !in_text_only_element(dom, point.0)
+        && (cannot_contain_paragraph(dom, host)
+            || display == "inline"
+            || (display.starts_with("inline-") && !matches!(display.as_str(), "inline-flex" | "inline-grid")))
+    {
         // A preserved separator is a separate text node. Keep the caret at
         // the start of the following text or before the existing padding BR.
         let Ok(doc) = dom.node_document(host) else { return caret };
@@ -4772,7 +4845,13 @@ fn preserved_break_at(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point)
     }
     // A padding BR in these editors already supplies the final empty line.
     let keep_padding = !is_text(dom, point.0) && plaintext_at(dom, point.0);
-    if !in_text_only_element(dom, point.0) && plaintext_at(dom, point.0) {
+    if !in_text_only_element(dom, point.0)
+        && (plaintext_at(dom, point.0)
+            || matches!(
+                block_parent_display.as_str(),
+                "flex" | "inline-flex" | "grid" | "inline-grid"
+            ))
+    {
         let after = insert_at_point(dom, point, "\n", !keep_padding);
         if at_end {
             let has_br = next_in_block(dom, host, after.0)
@@ -4835,7 +4914,13 @@ fn next_in_block(dom: &Dom, host: NodeId, node: NodeId) -> Option<NodeId> {
     let block = block_of(dom, node, host);
     let mut current = node;
     loop {
-        if let Some(next) = dom.next_sibling(current).ok()? { return Some(next); }
+        if let Some(next) = dom.next_sibling(current).ok()? {
+            if is_text(dom, next) && len(dom, next) == 0 {
+                current = next;
+                continue;
+            }
+            return Some(next);
+        }
         current = dom.parent(current).ok()??;
         if current == host || current == block { return None; }
     }
