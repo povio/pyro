@@ -361,7 +361,17 @@ impl Descent<'_> {
         }
         self.order += 1;
         let order = self.order;
-        let key = self.m.key_of(id);
+        let key = self.m.key_of(id).or_else(|| {
+            let parent_id = node.parent?;
+            let parent = self.doc.get_node(parent_id)?;
+            if (parent.before() == Some(id) || parent.after() == Some(id))
+                && parent.primary_styles().is_some_and(|s| s.clone_display().is_contents())
+            {
+                self.m.key_of(parent_id)
+            } else {
+                None
+            }
+        });
         let shift = self.shift(key);
         let in_tree = self.g.in_layout_tree(self.doc, id);
         let is_table_part = geometry::is_table_part(self.doc, id);

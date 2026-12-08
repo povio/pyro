@@ -1572,7 +1572,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +2094,291 @@
+@@ -1128,37 +2094,295 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
@@ -1635,6 +1635,10 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +/* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete
 +   transition of it keeps an element there past its removal). Not `!important` as in the spec:
 +   the sampled transition values rank below important declarations here. */
++*|*:not(:modal):not(:popover-open):not(:fullscreen) {
++    overlay: none !important;
++}
++
 +dialog:modal, :popover-open {
 +    overlay: auto;
 +}
@@ -1718,7 +1722,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +   interestfor-user-select). */
 +button[interestfor] {
 +    user-select: none;
- }
++}
 +
 +[interestfor]::interest-button {
 +    display: inline-block;
@@ -1780,7 +1784,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +menubar > menuitem,
 +menubar > submenu > menuitem {
 +    display: inline-flex;
-+}
+ }
 +
 +menulist menuitem {
 +    display: flex;
