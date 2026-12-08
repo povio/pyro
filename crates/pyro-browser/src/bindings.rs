@@ -148,6 +148,44 @@ fn collect_tree_pages(host: &crate::frames::FrameHost, exclude: Option<FrameKey>
     }
 }
 
+fn disconnect_child_frame(
+    host: &Rc<crate::frames::FrameHost>,
+    page: FrameKey,
+    loader: &crate::LoaderId,
+    node: pyro_dom::NodeId,
+    key: FrameKey,
+) {
+    // Chrome: the removed frame's documents get `pagehide` and `visibilitychange` (the frame's,
+    // then its descendants'), and the frame itself `unload` when its container's `allow` lets it,
+    // synchronously after the removal and before the frame goes. HTML's "destroy a child
+    // navigable" fires none; pyro follows Chrome. This runs after the DOM mutation (the
+    // post-removal flush), outside any DOM borrow: a listener may re-insert the iframe (a
+    // Connected event the flush handles after this), remove other nodes, or navigate the parent.
+    let documents = host.subtree_documents(key);
+    if let Some(first) = documents.first() {
+        if first.is_dispatching_load() {
+            host.quiet_reinserts.borrow_mut().push((node, Rc::downgrade(first)));
+        }
+    }
+    // `unload` fires at the frame's own document when its permissions policy allows it.
+    let unload = documents.first().is_some_and(|d| pyro_webapi::permissions_policy::unload_allowed(d));
+    for (i, document) in documents.iter().enumerate() {
+        pyro_webapi::lifecycle::removed(document, i == 0 && unload);
+    }
+    // The listeners may have navigated or closed this page, or the frame may be gone already.
+    if !host.matches(page, loader) {
+        return;
+    }
+    if let Some(key) = host.owner(node).filter(|k| *k == key) {
+        // The Navigation API's ongoing navigation of each removed document aborts while it is
+        // still fully active (its `event.signal` listeners run), before the frame goes.
+        host.abort_navigations_of_subtree(key);
+        if host.owner(node).filter(|k| *k == key).is_some() {
+            host.detach(key);
+        }
+    }
+}
+
 impl PageHooks for Hooks {
     fn container(&self) -> pyro_webapi::FrameContainer {
         use pyro_webapi::FrameContainer;
@@ -1017,35 +1055,25 @@ impl PageHooks for Hooks {
             return;
         }
         let Some(key) = host.owner(node).filter(|k| host.parent_key(*k) == self.page) else { return };
-        // Chrome: the removed frame's documents get `pagehide` and `visibilitychange` (the frame's,
-        // then its descendants'), and the frame itself `unload` when its container's `allow` lets it,
-        // synchronously after the removal and before the frame goes. HTML's "destroy a child
-        // navigable" fires none; pyro follows Chrome. This runs after the DOM mutation (the
-        // post-removal flush), outside any DOM borrow: a listener may re-insert the iframe (a
-        // Connected event the flush handles after this), remove other nodes, or navigate the parent.
-        let documents = host.subtree_documents(key);
-        if let Some(first) = documents.first() {
-            if first.is_dispatching_load() {
-                host.quiet_reinserts.borrow_mut().push((node, Rc::downgrade(first)));
-            }
-        }
-        // `unload` fires at the frame's own document when its permissions policy allows it.
-        let unload = documents.first().is_some_and(|d| pyro_webapi::permissions_policy::unload_allowed(d));
-        for (i, document) in documents.iter().enumerate() {
-            pyro_webapi::lifecycle::removed(document, i == 0 && unload);
-        }
-        // The listeners may have navigated or closed this page, or the frame may be gone already.
+        disconnect_child_frame(&host, self.page, &self.loader, node, key);
+    }
+    fn object_disconnected(&self, node: pyro_dom::NodeId) {
+        let Some(host) = self.frames.upgrade() else { return };
         if !host.matches(self.page, &self.loader) {
             return;
         }
-        if let Some(key) = host.owner(node).filter(|k| *k == key) {
-            // The Navigation API's ongoing navigation of each removed document aborts while it is
-            // still fully active (its `event.signal` listeners run), before the frame goes.
-            host.abort_navigations_of_subtree(key);
-            if host.owner(node).filter(|k| *k == key).is_some() {
-                host.detach(key);
+        let Some(key) = host.owner(node).filter(|k| host.parent_key(*k) == self.page) else { return };
+        let (page, loader) = (self.page, self.loader.clone());
+        let weak_host = self.frames.clone();
+        host.sched.post(pyro_runtime::TaskSource::DomManipulation, move |_| {
+            let Some(host) = weak_host.upgrade() else { return };
+            if !host.matches(page, &loader) {
+                return;
             }
-        }
+            if host.owner(node) == Some(key) {
+                disconnect_child_frame(&host, page, &loader, node, key);
+            }
+        });
     }
     fn iframe_attribute_changed(&self, node: pyro_dom::NodeId, attr: pyro_webapi::IframeAttribute) {
         let Some(host) = self.frames.upgrade() else { return };

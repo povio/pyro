@@ -2299,14 +2299,19 @@ impl Browser {
         // An `<embed>` fires `load` once its fetch is done, whatever came back.
         let embed = !image && bindings.dom.borrow().element(node).is_ok_and(|e| &*e.name.local == "embed");
         let ok = embed || result.is_ok_and(|r| {
+            let essence = r.mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+            let is_raster_image = matches!(
+                essence.as_str(),
+                "image/png" | "image/gif" | "image/jpeg" | "image/webp" | "image/jxl"
+            );
             (200..300).contains(&r.status)
-                && (!image || {
+                && ((!image && !is_raster_image) || {
                     let body = &r.body[..r.body.len().min(MAX_IMAGE_BYTES)];
                     !body.is_empty()
                         && (pyro_dom::image::dimensions(body).is_some()
-                            || r.mime == "image/svg+xml"
+                            || essence == "image/svg+xml"
                             || body.trim_ascii_start().starts_with(b"<svg")
-                            || !matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp" | "image/jxl"))
+                            || !is_raster_image)
                 })
         });
         // pyro: an SVG `<image>`'s request settles its `decode()` calls, as an `<img>`'s does.

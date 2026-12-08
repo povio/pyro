@@ -15,6 +15,10 @@ pub enum IframeAttribute {
 pub enum IframeChange {
     Connected,
     Disconnected,
+    /// An `<object>`/`<embed>` still connected in the DOM changed `data`/`src` or `type` so it
+    /// no longer represents a document: its child navigable must be destroyed in a queued DOM
+    /// manipulation task rather than synchronously during attribute mutation.
+    ObjectDisconnected,
     /// Disconnected while preparing a `<template for>` content patch: its `pagehide` runs with
     /// the document's throw-on-dynamic-markup-insertion counter incremented.
     DisconnectedInPatch,
@@ -167,7 +171,7 @@ impl Dom {
                 IframeChange::Connected => {
                     self.iframes.object_frames.insert(node);
                 }
-                IframeChange::Disconnected => {
+                IframeChange::Disconnected | IframeChange::ObjectDisconnected => {
                     self.iframes.object_frames.remove(&node);
                 }
                 _ => {}
@@ -550,7 +554,7 @@ impl Dom {
         let Some(document) = self.iframe_document(idx) else { return };
         match (was, now) {
             (false, true) => self.iframe_event(document, idx, IframeChange::Connected),
-            (true, false) => self.iframe_event(document, idx, IframeChange::Disconnected),
+            (true, false) => self.iframe_event(document, idx, IframeChange::ObjectDisconnected),
             (true, true) if url_changed => {
                 self.iframe_event(document, idx, IframeChange::AttributeChanged(IframeAttribute::Src))
             }

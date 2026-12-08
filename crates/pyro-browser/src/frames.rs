@@ -1832,6 +1832,11 @@ impl FrameHost {
             self.detach(child);
         }
         if let Some(id) = key.child {
+            if let Some(owner) = frame.owner {
+                if let Ok(mut dom) = self.dom.try_borrow_mut() {
+                    dom.set_frame_document(owner, None);
+                }
+            }
             // The proxies stay valid for whoever holds them (they reach the removed frame's last
             // document or a shield); only the frame's list of them goes.
             pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame.id.0);

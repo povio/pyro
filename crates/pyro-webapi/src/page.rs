@@ -1600,6 +1600,7 @@ pub trait PageHooks {
     fn script_connected(&self, _script: NodeId) {}
     /// Removed iframe owners, descendants before ancestors.
     fn iframe_disconnected(&self, _iframe: NodeId) {}
+    fn object_disconnected(&self, _object: NodeId) {}
     fn iframe_attribute_changed(&self, _iframe: NodeId, _attribute: IframeAttribute) {}
     /// Actual child document wrapper, bound to the child's PageDom/world.
     /// `Some(null)` denies access; `None` opts into the legacy NodeId fallback.
@@ -3382,6 +3383,12 @@ impl PageDom {
                             } else {
                                 hooks.iframe_disconnected(event.node);
                             }
+                        }
+                    }
+                    IframeChange::ObjectDisconnected => {
+                        let removed = self.connected_iframes.borrow_mut().remove(&event.node);
+                        if removed {
+                            hooks.object_disconnected(event.node);
                         }
                     }
                     IframeChange::AttributeChanged(attribute) if connected => {
@@ -5797,11 +5804,14 @@ impl PageDom {
     /// finished loading (successfully or not). A `src` set since the last
     /// load started is not complete yet, as in Chromium.
     pub(crate) fn image_complete(&self, el: NodeId) -> bool {
-        let (src, srcset) = {
+        let (src, srcset, deferred) = {
             let dom = self.dom.borrow();
             let srcset = dom.get_attribute(el, "srcset").ok().flatten().is_some_and(|v| !v.trim().is_empty());
-            (dom.get_attribute(el, "src").ok().flatten().map(str::to_owned), srcset)
+            (dom.get_attribute(el, "src").ok().flatten().map(str::to_owned), srcset, dom.image_deferred(el))
         };
+        if deferred {
+            return false;
+        }
         // HTML: complete without `src` and `srcset`; a `srcset` alone is a request (the loader
         // keys it by the empty `src`).
         let Some(src) = src.or_else(|| srcset.then(String::new)) else { return true };
