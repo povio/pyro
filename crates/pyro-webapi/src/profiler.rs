@@ -63,6 +63,18 @@ where
     lazy_globals!(def, MODULE, "Profiler");
 }
 
+/// Installs `Profiler` on a `DedicatedWorkerGlobalScope`.
+pub(crate) fn install_worker(s: &Scope<'_>) -> JsResult<()> {
+    struct Profiler;
+    impl pyro_js::LazyGlobalInterface for Profiler {
+        const NAME: &'static str = "Profiler";
+        fn value<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Value<'s>> {
+            MODULE.module(s, &crate::target::page_of(s)?)?.get_atom(Self::NAME)
+        }
+    }
+    s.define_lazy_global_interface::<Profiler>()
+}
+
 /// One frame of a sample as JavaScriptCore reports it. Parsed and filtered here, in Rust: the sampler sees the whole
 /// thread, so raw samples hold other documents' script URLs and function names, which no page-visible JS value (and
 /// no JS function a page could have patched) may ever see.

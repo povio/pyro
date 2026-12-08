@@ -281,9 +281,33 @@ pub(crate) fn check_guardrails_resource(
     if let Some(rt) = ro_on {
         report_violation(None, page, "network-efficiency-guardrails", "report", Some(url), rt);
     }
-    if let Some(rt) = enforced_on {
-        report_violation(None, page, "network-efficiency-guardrails", "enforce", Some(url), rt);
+    if let Some(enforced_on) = enforced_on {
+        report_violation(None, page, "network-efficiency-guardrails", "enforce", Some(url), enforced_on);
     }
+}
+
+/// Whether the `Document-Policy` response headers allow `js-profiling`.
+pub fn js_profiling_policy(headers: &pyro_net::http::HeaderMap) -> bool {
+    let mut text = String::new();
+    for value in headers.get_all("document-policy").iter() {
+        let Ok(value) = value.to_str() else { return false };
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(value);
+    }
+    let Some(directives) = parse_directives(&text) else { return false };
+    let mut allowed = false;
+    for d in directives {
+        match (d.feature.as_str(), &d.value) {
+            ("js-profiling", PolicyValue::Bool(v)) => allowed = *v,
+            ("no-js-profiling", PolicyValue::Bool(true)) => allowed = false,
+            ("js-profiling-mode", PolicyValue::Token(t)) if matches!(t.as_str(), "eager" | "lazy") => allowed = true,
+            ("js-profiling" | "no-js-profiling" | "js-profiling-mode", _) => return false,
+            _ => {}
+        }
+    }
+    allowed
 }
 
 #[cfg(test)]

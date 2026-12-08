@@ -159,6 +159,7 @@ pub(crate) struct WorkerStart {
     anonymous: Option<crate::credentialless::Anonymous>,
     user_agent: Option<UserAgentOverride>,
     extra_headers: HeaderMap,
+    creator_js_profiling: bool,
     cache_disabled: bool,
     /// The owner's context partition: the worker's IndexedDB shares its data.
     indexed_db: crate::indexeddb::Namespace,
@@ -263,6 +264,7 @@ impl WorkerStart {
             creator_cross_origin_isolated: page.is_cross_origin_isolated(),
             user_agent: page.identity.borrow().value.clone(),
             extra_headers: page.extra_http_headers(),
+            creator_js_profiling: page.js_profiling_allowed(),
             cache_disabled: page.cache_disabled(),
             indexed_db: page.local_storage.borrow().indexed_db(),
             caches: page.local_storage.borrow().caches(),
@@ -334,6 +336,7 @@ impl WorkerStart {
             embedder_reporting: Default::default(),
             user_agent: page.identity.borrow().value.clone(),
             extra_headers: page.extra_http_headers(),
+            creator_js_profiling: false,
             cache_disabled: page.cache_disabled(),
             indexed_db: page.local_storage.borrow().indexed_db(),
             caches: page.local_storage.borrow().caches(),
@@ -995,6 +998,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_extra_http_headers(start.extra_headers.clone());
     page.set_no_accept_ch(start.service.is_some());
     page.set_cache_disabled(start.cache_disabled);
+    page.set_js_profiling(start.creator_js_profiling);
     page.set_creator_insecure(start.insecure);
     page.set_permissions_policy(start.policy.clone());
     page.set_embedder_policy(start.embedder_policy);
@@ -1968,6 +1972,7 @@ fn apply_main_response_headers(
         page.set_referrer_policy_header(pyro_net::ReferrerPolicy::from_header(
             headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
         ));
+        page.set_js_profiling(crate::document_policy::js_profiling_policy(headers));
     }
     // The worker's own CSP list is its script's response's (CSP3 §4.2.2).
     let (enforce, report_only) = crate::csp::response_policies(headers);
@@ -3033,6 +3038,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     install_permission_interfaces(s)?;
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
         crate::media_source::install_worker_handle(s)?;
+        crate::profiler::install_worker(s)?;
     }
     if secure_worker(s) == Some(true) {
         crate::storage_manager::install_worker_file_system_globals(s)?;

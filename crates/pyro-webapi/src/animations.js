@@ -1797,6 +1797,9 @@
   }
 
   function play(a, autoRewind) {
+    if (a.isWorklet && (!a.workletEffects || a.workletEffects.length === 0 || a.workletEffects.some(e => !e.frames || e.frames.length === 0))) {
+      throw invalidState('Cannot play WorkletAnimation without keyframes.');
+    }
     const abortedPause = a.pending === 'pause';
     let hasPendingReady = false;
     let seek = null;
@@ -3735,14 +3738,14 @@
 
   const workletAnimations = new Set();
   class WorkletAnimation extends Animation {
-    constructor(animatorName, effectsArg, timeline, options) {
+    constructor(animatorName, effectsArg = null, timeline = documentTimeline, options = undefined) {
       if (arguments.length < 1) {
         throw new TypeError("Failed to construct 'WorkletAnimation': 1 argument required, but only 0 present.");
       }
       const name = String(animatorName);
       let effectList;
       if (effectsArg === undefined || effectsArg === null) {
-        throw new TypeError("Failed to construct 'WorkletAnimation': The provided value is not of type 'AnimationEffect'.");
+        effectList = [];
       } else if (effects.has(effectsArg)) {
         effectList = [effectsArg];
       } else if (isObject(effectsArg) && typeof effectsArg[Symbol.iterator] === 'function') {
@@ -3758,7 +3761,7 @@
       } else {
         throw new TypeError("Failed to construct 'WorkletAnimation': The provided value is not of type 'AnimationEffect'.");
       }
-      super(effectList[0], timeline);
+      super(effectList[0] ?? null, timeline);
       const a = animations.get(this);
       let optionsJson = '';
       if (options !== undefined) {
