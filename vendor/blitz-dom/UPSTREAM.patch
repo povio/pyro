@@ -97826,7 +97826,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          // content, and it is the only one that takes the embedded-content
          // presentational attributes. The type attribute is matched ASCII
          // case-insensitively, as attribute keywords always are.
-@@ -1092,14 +2926,426 @@
+@@ -1092,14 +2926,435 @@
                  attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
              });
  
@@ -98188,7 +98188,16 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                    | "marker-start" | "marker-mid" | "marker-end" | "mask-type")
 +                    || (matches!(&**name, "filter" | "mask") && *tag != local_name!("svg")))
 +            {
-+                for declaration in parse_svg_presentation_attr(&**name, value) {
++                let url_data = self
++                    .tree()
++                    .inline_url_data
++                    .as_ref()
++                    .map(|own| style::stylesheets::UrlExtraData(own.clone()));
++                let decls = match &url_data {
++                    Some(data) => parse_presentation_attr_with(&**name, value, data),
++                    None => parse_svg_presentation_attr(&**name, value),
++                };
++                for declaration in decls {
 +                    push_style(declaration);
 +                }
 +            }
@@ -98254,7 +98263,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              if *name == local_name!("lang") {
                  if attr.name.ns == ns!(xml) {
                      lang = Some(value);
-@@ -1125,12 +3371,56 @@
+@@ -1125,12 +3380,56 @@
                  }
              }
  
@@ -98315,7 +98324,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                      _ => None,
                  };
  
-@@ -1139,6 +3429,90 @@
+@@ -1139,6 +3438,90 @@
                  }
              }
  
@@ -98406,7 +98415,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // `valign` on HTML table row groups, rows and cells maps to
              // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
              // is a shorthand in Stylo, so push the three longhands each keyword
-@@ -1164,7 +3538,7 @@
+@@ -1164,7 +3547,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -98415,7 +98424,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1220,7 +3594,7 @@
+@@ -1220,7 +3603,7 @@
              } else {
                  false
              };
@@ -98424,7 +98433,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  // Three of these use the "(ignoring zero)" variant of the
                  // mapping, where a zero is dropped instead of honoured:
                  // `table width`, and `td`/`th` in both axes.
-@@ -1270,7 +3644,13 @@
+@@ -1270,7 +3653,13 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -98439,7 +98448,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +3687,54 @@
+@@ -1307,45 +3696,54 @@
                  }
              }
  
@@ -98530,7 +98539,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,187 +3747,527 @@
+@@ -1358,187 +3756,527 @@
                  }
              }
  
@@ -98956,14 +98965,14 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        let node = &self.nodes[node_id];
 +        if !node.is_element() || !node.flags.is_in_document() {
 +            return;
-         }
++        }
 +        let mut inherited = ElementSelectorFlags::empty();
 +        if let Some(parent) = <BlitzNode<'_> as TNode>::parent_element(&node) {
 +            inherited |= parent.relative_selector_search_direction();
 +        }
 +        if let Some(prev) = node.prev_sibling_element() {
 +            inherited |= prev.relative_selector_search_direction();
-+        }
+         }
 +        let operation = if node.next_sibling_element().is_none() {
 +            DomMutationOperation::Append
 +        } else {
@@ -99120,7 +99129,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -}
 -
 -use style::traversal::recalc_style_at;
--
+ 
 -pub struct RecalcStyle<'a> {
 -    context: SharedStyleContext<'a>,
 -    /// Nodes whose `background-image`/`mask-image` layers need flushing to
@@ -99128,7 +99137,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -    /// because their style changed during this traversal.
 -    nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
 -}
- 
+-
 -impl<'a> RecalcStyle<'a> {
 -    pub fn new(context: SharedStyleContext<'a>) -> Self {
 -        RecalcStyle {
@@ -99192,7 +99201,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +4275,326 @@
+@@ -1546,14 +4284,326 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -99521,7 +99530,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4638,28 @@
+@@ -1597,6 +4647,28 @@
      }
  }
  
@@ -99550,7 +99559,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4686,9 @@
+@@ -1623,6 +4695,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -99560,7 +99569,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4735,50 @@
+@@ -1669,12 +4744,50 @@
                      .push(pe_node_id);
              }
          }
@@ -99611,7 +99620,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +4793,51 @@
+@@ -1689,24 +4802,51 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -99671,7 +99680,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +4868,842 @@
+@@ -1737,3 +4877,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }

@@ -2250,7 +2250,11 @@ impl PageDom {
         crate::websocket::dispose(self);
         crate::webtransport::dispose(self);
         self.cookie_observers.borrow_mut().clear();
-        crate::xhr::dispose(self);
+        if self.disposed.get() {
+            crate::xhr::dispose(self);
+        } else {
+            crate::xhr::detach_page(self);
+        }
         crate::resource_timing::dispose(self);
         crate::file_reader::dispose(self);
         crate::crypto_subtle::public_key::cancel(self.id(), None);

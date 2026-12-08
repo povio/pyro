@@ -3283,7 +3283,16 @@ impl Node {
                     | "marker-start" | "marker-mid" | "marker-end" | "mask-type")
                     || (matches!(&**name, "filter" | "mask") && *tag != local_name!("svg")))
             {
-                for declaration in parse_svg_presentation_attr(&**name, value) {
+                let url_data = self
+                    .tree()
+                    .inline_url_data
+                    .as_ref()
+                    .map(|own| style::stylesheets::UrlExtraData(own.clone()));
+                let decls = match &url_data {
+                    Some(data) => parse_presentation_attr_with(&**name, value, data),
+                    None => parse_svg_presentation_attr(&**name, value),
+                };
+                for declaration in decls {
                     push_style(declaration);
                 }
             }

@@ -534,6 +534,9 @@ impl Xhr {
         // leaves what the URL had).
         let username = if args.get(3).is_null() || args.get(3).is_undefined() { None } else { Some(dom_string(args.get(3))?) };
         let password = if args.get(4).is_null() || args.get(4).is_undefined() { None } else { Some(dom_string(args.get(4))?) };
+        if !self.worker && (self.disposed.get() || self.page.upgrade().is_none_or(|p| !p.is_fully_active())) {
+            return Err(invalid("Document is not fully active"));
+        }
         let page = self.page()?;
         let upper = method.to_ascii_uppercase();
         let method =
@@ -597,6 +600,9 @@ impl Xhr {
         self.generation.get() == generation && self.active.get() == Some(id) && !self.disposed.get()
     }
     fn send(self: &Rc<Self>, s: &Scope<'_>, body: Value<'_>) -> JsResult<()> {
+        if !self.worker && (self.disposed.get() || self.page.upgrade().is_none_or(|p| !p.is_fully_active())) {
+            return Err(invalid("Document is not fully active"));
+        }
         self.can_send()?;
         let initial_method = self.request.borrow().as_ref().unwrap().method.clone();
         let converted = if !matches!(initial_method, Method::GET | Method::HEAD) && !body.is_null() && !body.is_undefined() {
@@ -650,6 +656,9 @@ impl Xhr {
                 }
                 request.body = Some(bytes);
             }
+        }
+        if !self.worker && (self.disposed.get() || self.page.upgrade().is_none_or(|p| !p.is_fully_active())) {
+            return Err(invalid("Document is not fully active"));
         }
         let page = self.page()?;
         // Permissions Policy `sync-xhr`: a document's synchronous send fails as a network error.
@@ -1148,13 +1157,35 @@ pub(crate) fn adopt_realm(old: &PageDom, new: &PageDom, realm: RealmId) {
 pub(crate) fn set_sync_watch(page: &PageDom, closing: Box<dyn Fn() -> bool>) {
     *page.xhr_state.sync_watch.borrow_mut() = Some(closing);
 }
-pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
+/// Ends active XHR requests of a lingering realm whose document detached (iframe removed
+/// or navigated away) by failing them with an error so active listeners observe DONE + error + loadend.
+pub(crate) fn detach_realm(page: &PageDom, realm: RealmId) {
     let instances: Vec<_> =
         page.xhr_state.instances.borrow().values().filter_map(Weak::upgrade).filter(|x| x.realm_id == realm).collect();
     for xhr in instances {
-        xhr.dispose();
+        if page.is_disposed() {
+            xhr.dispose();
+        } else if xhr.active.get().is_some() {
+            xhr.fail("error");
+        } else {
+            xhr.stop();
+        }
     }
     page.xhr_state.timers.borrow_mut().remove(&realm);
+}
+/// Ends active XHR requests of a page whose frame detached (`PageDom::detach`) without disposing
+/// lingering wrappers so active cross-realm listeners observe DONE + error + loadend.
+pub(crate) fn detach_page(page: &PageDom) {
+    PAGES.with(|p| p.borrow_mut().remove(&page.id()));
+    let instances: Vec<_> = page.xhr_state.instances.borrow().values().filter_map(Weak::upgrade).collect();
+    for xhr in instances {
+        if xhr.active.get().is_some() {
+            xhr.fail("error");
+        } else {
+            xhr.stop();
+        }
+    }
+    page.xhr_state.timers.borrow_mut().clear();
 }
 pub(crate) fn stop_document(page: &Rc<PageDom>) {
     let jobs: Vec<Rc<Pending>> = page.xhr_state.jobs.borrow().values().cloned().collect();
