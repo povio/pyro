@@ -1,5 +1,5 @@
 diff --git a/src/compute/block.rs b/src/compute/block.rs
-index 3cd3e713..120426f0 100644
+index 3cd3e713..20f9046d 100644
 --- a/src/compute/block.rs
 +++ b/src/compute/block.rs
 @@ -6,8 +6,8 @@ use crate::style::{
@@ -248,7 +248,7 @@ index 3cd3e713..120426f0 100644
 +                let ex_end = self
 +                    .bfc
 +                    .float_context
-+                    .next_exclusion_end_y(abs_y, height)
++                    .next_exclusion_boundary_y(abs_y)
 +                    .map_or(f32::INFINITY, |b| b - self.y_offset - slot.y);
 +                return ContentSlot {
 +                    segment_id: Some(slot.segment_id.unwrap_or(0)),
@@ -6256,7 +6256,7 @@ index a8dbbcf2..c2953f5e 100644
 +        .maybe_add(ratio_inset)
 +}
 diff --git a/src/compute/float.rs b/src/compute/float.rs
-index 82d0bd0a..020a9ccb 100644
+index 82d0bd0a..5a4a8d15 100644
 --- a/src/compute/float.rs
 +++ b/src/compute/float.rs
 @@ -27,6 +27,7 @@
@@ -6380,7 +6380,7 @@ index 82d0bd0a..020a9ccb 100644
          }
      }
  }
-@@ -297,6 +333,112 @@ impl FloatContext {
+@@ -297,6 +333,121 @@ impl FloatContext {
          Default::default()
      }
  
@@ -6480,6 +6480,15 @@ index 82d0bd0a..020a9ccb 100644
 +            .min_by(|a, b| a.total_cmp(b))
 +    }
 +
++    /// Returns the earliest exclusion edge (`top` or `bottom`) strictly below `y`.
++    pub fn next_exclusion_boundary_y(&self, y: f32) -> Option<f32> {
++        self.exclusions
++            .iter()
++            .flat_map(|ex| [ex.top, ex.bottom])
++            .filter(|&b| b > y)
++            .min_by(|a, b| a.total_cmp(b))
++    }
++
 +    /// pyro: the lowest `bottom > y` among full-width (`WrapFlow::Clear`) exclusions overlapping `[y, y + height.max(0.001))`.
 +    pub fn next_clear_exclusion_end_y(&self, y: f32, height: f32) -> Option<f32> {
 +        let end_y = y + height.max(0.001);
@@ -6493,7 +6502,7 @@ index 82d0bd0a..020a9ccb 100644
      /// Whether the float context contains any floats
      #[inline(always)]
      pub fn has_floats(&self) -> bool {
-@@ -329,7 +471,13 @@ impl FloatContext {
+@@ -329,7 +480,13 @@ impl FloatContext {
      fn subdivide_segment(&mut self, idx: usize, divide_at_y: f32) {
          let old_segment = &mut self.segments[idx];
          let new_segment =
@@ -6508,7 +6517,7 @@ index 82d0bd0a..020a9ccb 100644
          if !old_segment.y.contains(&divide_at_y) || old_segment.y.start == divide_at_y {
              debug_log!("old_segment", dbg:&mut *old_segment);
              debug_log!("divide_at_y", dbg:divide_at_y);
-@@ -355,6 +503,77 @@ impl FloatContext {
+@@ -355,6 +512,77 @@ impl FloatContext {
          self.last_placed_floats[slot].end = self.last_placed_floats[slot].end.max(placement.end);
      }
  
@@ -6586,7 +6595,7 @@ index 82d0bd0a..020a9ccb 100644
      /// Position a floated box with the context, returning the (x, y) coordinates.
      /// `id` is stored with the placed box and is not otherwise interpreted.
      pub fn place_floated_box(
-@@ -385,6 +604,58 @@ impl FloatContext {
+@@ -385,6 +613,58 @@ impl FloatContext {
          pos
      }
  
@@ -6645,7 +6654,7 @@ index 82d0bd0a..020a9ccb 100644
      /// Inner implementation of float placement, split into a separate function so that it can early-return
      fn place_floated_box_inner(
          &mut self,
-@@ -403,7 +674,10 @@ impl FloatContext {
+@@ -403,7 +683,10 @@ impl FloatContext {
          // relevant side, regardless of their width)
          let min_y = min_y
              .max(self.float_ceiling.unwrap_or(f32::NEG_INFINITY))
@@ -6657,7 +6666,7 @@ index 82d0bd0a..020a9ccb 100644
  
          // Ensure that float:
          //    - Starts at or after the last placed float in either direction (CSS2 float rule 5:
-@@ -412,18 +686,22 @@ impl FloatContext {
+@@ -412,18 +695,22 @@ impl FloatContext {
          //    - Respects "clear"
          let float_start = self.last_placed_floats[0].start.max(self.last_placed_floats[1].start);
          let hwm = match clear {
@@ -6683,7 +6692,7 @@ index 82d0bd0a..020a9ccb 100644
              }
              Clear::None => float_start,
          };
-@@ -462,8 +740,12 @@ impl FloatContext {
+@@ -462,8 +749,12 @@ impl FloatContext {
  
              start_y = start_y.max(start_segment.y.start);
              let available_height = start_segment.y.end - start_y;
@@ -6698,7 +6707,7 @@ index 82d0bd0a..020a9ccb 100644
  
              // Pinning the start segment, loop over segments starting with the start segment
              // to find the end segment:
-@@ -484,7 +766,7 @@ impl FloatContext {
+@@ -484,7 +775,7 @@ impl FloatContext {
                  //
                  // If it does not fit horizontally then it will never fit in this position, so
                  // continue the outer loop to find and check a new position
@@ -6707,7 +6716,7 @@ index 82d0bd0a..020a9ccb 100644
                  if !fitter.fits_horiontally(floated_box.width, direction) {
                      start_idx += 1;
                      end_idx = end_idx.max(start_idx);
-@@ -522,16 +804,31 @@ impl FloatContext {
+@@ -522,16 +813,31 @@ impl FloatContext {
                      y: last_y_end..start_y,
                      insets: FloatInsets::ZERO,
                      has_float: [false; 2],
@@ -6742,7 +6751,7 @@ index 82d0bd0a..020a9ccb 100644
  
              // Update last_placed_float
              let start_idx = self.segments.len() - 1;
-@@ -544,6 +841,7 @@ impl FloatContext {
+@@ -544,6 +850,7 @@ impl FloatContext {
                  height: floated_box.height,
                  y: start_y,
                  x_inset: containing_block_insets[direction],
@@ -6750,7 +6759,7 @@ index 82d0bd0a..020a9ccb 100644
              };
          }
  
-@@ -576,8 +874,15 @@ impl FloatContext {
+@@ -576,8 +883,15 @@ impl FloatContext {
                  let last_y_end = self.segments[self.segments.len() - 1].y.end;
                  let end_y = start_y + floated_box.height;
                  if end_y > last_y_end {
@@ -6768,7 +6777,7 @@ index 82d0bd0a..020a9ccb 100644
                  }
                  self.segments.len() - 1
              }
-@@ -608,13 +913,24 @@ impl FloatContext {
+@@ -608,13 +922,24 @@ impl FloatContext {
          let placed_inset_plus_width = placed_inset + floated_box.width;
          for segment in &mut self.segments[start_idx..=end_idx] {
              segment.insets[direction] = placed_inset_plus_width;
@@ -6794,7 +6803,7 @@ index 82d0bd0a..020a9ccb 100644
      }
  
      /// Get the end segment of the last float on side(s) specified by the clear parameter (if any)
-@@ -631,6 +947,142 @@ impl FloatContext {
+@@ -631,6 +956,142 @@ impl FloatContext {
          }
      }
  
@@ -6937,7 +6946,7 @@ index 82d0bd0a..020a9ccb 100644
      /// Get the bottom of lowest relevant float for the specific clear property
      pub fn cleared_threshold(&self, clear: Clear) -> Option<f32> {
          match clear {
-@@ -675,7 +1127,7 @@ impl FloatContext {
+@@ -675,7 +1136,7 @@ impl FloatContext {
  
          // The min starting segment index
          let at_least = after.map(|idx| idx + 1).unwrap_or(0);
@@ -6946,7 +6955,7 @@ index 82d0bd0a..020a9ccb 100644
  
          let start_idx = self
              .segments
-@@ -690,12 +1142,27 @@ impl FloatContext {
+@@ -690,12 +1151,27 @@ impl FloatContext {
  
                  // Combine the insets of every segment beside the content's height, then extend
                  // the slot down over any further segments that don't narrow it
@@ -6977,7 +6986,7 @@ index 82d0bd0a..020a9ccb 100644
                          slot_height = segment.y.start - y;
                          break;
                      }
-@@ -744,7 +1211,10 @@ impl FloatContext {
+@@ -744,7 +1220,10 @@ impl FloatContext {
      /// height of its border box) below its top edge: e.g. a box pulled up above a float by a
      /// negative top margin may only stay there if it also fits beside that float.
      #[allow(clippy::too_many_arguments)]
@@ -6989,7 +6998,7 @@ index 82d0bd0a..020a9ccb 100644
          &self,
          min_y: f32,
          min_height: f32,
-@@ -753,6 +1223,7 @@ impl FloatContext {
+@@ -753,6 +1232,7 @@ impl FloatContext {
          direction: Direction,
          clear: Clear,
          after: Option<usize>,
@@ -6997,7 +7006,7 @@ index 82d0bd0a..020a9ccb 100644
      ) -> BfcSlot {
          let margin_insets = containing_block_insets + margins;
          let no_float_width = self.available_width - margin_insets.left - margin_insets.right;
-@@ -771,11 +1242,11 @@ impl FloatContext {
+@@ -771,11 +1251,11 @@ impl FloatContext {
  
          // Clearance clears past the bottom of floats on the relevant side, including
          // zero-sized floats which occupy no segment
@@ -7011,7 +7020,7 @@ index 82d0bd0a..020a9ccb 100644
  
          let start_idx = self
              .segments
-@@ -796,29 +1267,52 @@ impl FloatContext {
+@@ -796,29 +1276,52 @@ impl FloatContext {
                  let slot_height = lower_segments
                      .find(|seg| seg.is_narrower_than(&combined))
                      .map_or(f32::INFINITY, |seg| seg.y.start - y);
@@ -7071,7 +7080,7 @@ index 82d0bd0a..020a9ccb 100644
                  BfcSlot {
                      segment_id: Some(start_idx),
                      x: fit_insets.left,
-@@ -889,3 +1383,4 @@ impl FloatIntrinsicWidthCalculator {
+@@ -889,3 +1392,4 @@ impl FloatIntrinsicWidthCalculator {
          }
      }
  }

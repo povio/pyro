@@ -397,7 +397,7 @@ impl BlockContext<'_> {
                 let ex_end = self
                     .bfc
                     .float_context
-                    .next_exclusion_end_y(abs_y, height)
+                    .next_exclusion_boundary_y(abs_y)
                     .map_or(f32::INFINITY, |b| b - self.y_offset - slot.y);
                 return ContentSlot {
                     segment_id: Some(slot.segment_id.unwrap_or(0)),
