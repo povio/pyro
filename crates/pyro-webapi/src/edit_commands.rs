@@ -2267,6 +2267,51 @@ fn extend_mixed_inline(dom: &mut Dom, wrapper: NodeId, text: NodeId, tag: &str, 
 
 /// Wraps the selected text in `tag` (with `href` for links), skipping text
 /// that already has one of `carriers` around it.
+/// Editable HTML `img` elements entirely inside the range, in tree order.
+fn selected_images(page: &PageDom, host: NodeId, start: Point, end: Point) -> Vec<NodeId> {
+    let dom = page.dom.borrow();
+    let Ok(all) = dom.descendants(host) else { return Vec::new() };
+    all.filter(|&n| {
+        local_html(&dom, n, "img") && rich_node(&dom, n) && editing::editing_host(&dom, n) == Some(host) && {
+            let (Ok(Some(parent)), Ok(index)) = (dom.parent(n), dom.index_in_parent(n)) else { return false };
+            crate::range::compare_boundary_points_dom(&dom, (parent, index), start) >= 0
+                && crate::range::compare_boundary_points_dom(&dom, (parent, index + 1), end) <= 0
+        }
+    })
+    .collect()
+}
+
+/// createLink on selected images: each image gets its own `<a href>` wrapper (an image already
+/// inside a link just takes the new `href`).
+fn wrap_images_in_link(page: &Rc<PageDom>, host: NodeId, input_type: &str, href: &str, images: &[NodeId]) {
+    editing::apply_edit(page, host, input_type, Some(href), None, |page| {
+        let mut wrappers = Vec::new();
+        {
+            let mut dom = page.dom.borrow_mut();
+            let Ok(doc) = dom.node_document(host) else { return };
+            for &img in images {
+                if let Some(link) = ancestor_named(&dom, img, host, &["a"]) {
+                    let _ = dom.set_attribute(link, "href", href);
+                    wrappers.push(link);
+                    continue;
+                }
+                let Ok(Some(parent)) = dom.parent(img) else { continue };
+                let Ok(link) = dom.create_element(doc, "a") else { continue };
+                let _ = dom.set_attribute(link, "href", href);
+                let _ = dom.insert_before(parent, link, Some(img));
+                let _ = dom.append_child(link, img);
+                wrappers.push(link);
+            }
+        }
+        let dom = page.dom.borrow();
+        let (Some(&first), Some(&last)) = (wrappers.first(), wrappers.last()) else { return };
+        let point = |n: NodeId, after: bool| dom.parent(n).ok().flatten().zip(dom.index_in_parent(n).ok()).map(|(p, i)| (p, i + u32::from(after)));
+        let (Some(s), Some(e)) = (point(first, false), point(last, true)) else { return };
+        drop(dom);
+        editing::set_selection(page, s, e);
+    });
+}
+
 fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str], input_type: &str, href: Option<&str>) {
     let (start, end) = editing::host_range(page, host);
     let reversed = start != end && editing::selection(page).is_some_and(|(anchor, _)| anchor == end);
@@ -2278,6 +2323,14 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
         texts
     };
     if !collapsed && selected.is_empty() {
+        // A selected `img` is a formattable leaf too (HTML Editing: "formattable node"):
+        // createLink wraps it in the link.
+        if let (true, Some(href)) = (tag == "a", href) {
+            let images = selected_images(page, host, start, end);
+            if !images.is_empty() {
+                wrap_images_in_link(page, host, input_type, href, &images);
+            }
+        }
         return;
     }
     editing::apply_edit(page, host, input_type, href, None, |page| {
