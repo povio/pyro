@@ -120,6 +120,7 @@ pub(crate) fn enable_features() {
         style_config::set_pref!("layout.css.cross-fade.enabled", true);
         style_config::set_pref!("layout.css.background-clip.border-area.enabled", true);
         style_config::set_pref!("layout.css.revert-rule.enabled", true);
+        style_config::set_pref!("layout.css.white-space-collapse.preserve-spaces.enabled", true);
     });
 }
 
