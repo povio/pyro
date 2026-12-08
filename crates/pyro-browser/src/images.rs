@@ -2184,6 +2184,19 @@ impl Browser {
                     self.maybe_fire_load(page);
                     return;
                 }
+                if r.body.len() <= MAX_IMAGE_BYTES {
+                    let raster_dims = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
+                    let is_svg = essence == "image/svg+xml" || r.body.trim_ascii_start().starts_with(b"<svg");
+                    let natural = raster_dims.or_else(|| {
+                        is_svg
+                            .then(|| svg_intrinsic_dims(&r.body))
+                            .flatten()
+                            .and_then(|d| d.width.filter(|&w| w > 0.0).zip(d.height.filter(|&h| h > 0.0)))
+                    });
+                    if natural.is_some() {
+                        bindings.dom.borrow_mut().set_natural_size(node, natural);
+                    }
+                }
             }
         }
         // An `<embed>` fires `load` once its fetch is done, whatever came back.

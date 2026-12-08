@@ -39899,7 +39899,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                              // A canvas's content attributes determine its intrinsic size,
                              // overriding the widget-reported one; the widget-reported size
                              // in turn overrides the tag's fallback.
-@@ -472,6 +2969,142 @@
+@@ -472,6 +2969,144 @@
                          _ => unreachable!(),
                      };
  
@@ -39908,7 +39908,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    // its natural size through the render tree's state
 +                    // attribute (`natural=W,H`).
 +                    let loaded = matches!(&element_data.special_data, SpecialElementData::Image(d) if !matches!(&**d, ImageData::None));
-+                    let is_image = *element_data.name.local == *"img" || is_image_input(element_data);
++                    let is_image = *element_data.name.local == *"img"
++                        || is_image_input(element_data)
++                        || replaced::is_image_object(element_data);
 +                    // A `<video>` with known metadata is sized by its video
 +                    // track, whatever its poster's size.
 +                    let is_video = element_data.name.local == local_name!("video");
@@ -40042,7 +40044,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                      #[cfg(feature = "writing-mode")]
                      let (intrinsic_sizes, default_object_size) =
                          if node.writing_mode().is_vertical() {
-@@ -488,124 +3121,846 @@
+@@ -488,124 +3123,846 @@
                              (intrinsic_sizes, default_object_size)
                          };
  
@@ -40974,7 +40976,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl TraversePartialTree for LayoutPassState<'_> {
-@@ -650,172 +4005,1590 @@
+@@ -650,172 +4007,1590 @@
  
      type CustomIdent = Atom;
  
@@ -42659,7 +42661,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      type GridContainerStyle<'a>
          = TaffyStyloStyle<ComputedStyleRef<'a>>
      where
-@@ -827,22 +5600,17 @@
+@@ -827,22 +5602,17 @@
          Self: 'a;
  
      fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
@@ -42688,7 +42690,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -852,7 +5620,19 @@
+@@ -852,7 +5622,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -42709,7 +42711,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +5648,30 @@
+@@ -868,6 +5650,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -42740,7 +42742,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +5776,434 @@
+@@ -972,3 +5778,434 @@
          })
      }
  }
@@ -54048,7 +54050,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  use markup5ever::{LocalName, local_name};
  use taffy::{
      AvailableSpace, BoxSizing, CoreStyle, LayoutInput, LayoutOutput, MaybeMath, MaybeResolve,
-@@ -12,8 +13,282 @@
+@@ -12,8 +13,288 @@
          || *tag_name == local_name!("svg")
          || *tag_name == local_name!("canvas")
          || *tag_name == local_name!("video")
@@ -54146,8 +54148,10 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
 +/// render instead (HTML "the object element": its fallback content).
 +pub(crate) fn is_image_object(element: &ElementData) -> bool {
 +    element.name.local == local_name!("object")
-+        && matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
++        && !is_document_object(element)
++        && (matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
 +            if !matches!(**image, crate::node::ImageData::None))
++            || crate::layout::pyro_natural_size(element).is_some())
 +}
 +
 +/// pyro: whether an `<object>` loads its `data` as an image: its `type` says
@@ -54156,9 +54160,13 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
 +/// document (pyro-dom `object_hosts_document`), whose frame document the render
 +/// snapshot gives as `srcdoc` ([`is_document_object`]).
 +pub(crate) fn object_loads_image(element: &ElementData) -> bool {
++    if is_document_object(element) {
++        return false;
++    }
 +    match element.attr(local_name!("type")).map(str::trim) {
 +        Some(mime) if !mime.is_empty() => mime.get(..6).is_some_and(|m| m.eq_ignore_ascii_case("image/")),
-+        _ => element.attr(local_name!("data")).is_some_and(|data| {
++        _ => crate::layout::pyro_natural_size(element).is_some()
++            || element.attr(local_name!("data")).is_some_and(|data| {
 +            // pyro: a `data:` URL says its type (HTML "the object element" takes the resource's
 +            // type): `data:image/...` is an image (WPT css-contain `contain-size-replaced-001`).
 +            let trimmed = data.trim_start();
@@ -54331,7 +54339,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  }
  
  /// The intrinsic dimensions of a replaced element per CSS Images 3
-@@ -35,6 +310,18 @@
+@@ -35,6 +316,18 @@
      /// used to fill in dimensions the intrinsic sizes leave unresolved. 300x150
      /// for most replaced elements; zero for an image with no loaded resource.
      pub default_object_size: taffy::Size<f32>,
@@ -54350,7 +54358,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  }
  
  /// Whether a height/width value is violating it's min- and max- constraints
-@@ -51,7 +338,7 @@
+@@ -51,7 +344,7 @@
  
  pub fn compute_replaced_layout(
      inputs: LayoutInput,
@@ -54359,7 +54367,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
      resolve_calc_value: impl Fn(*const (), f32) -> f32,
      context: &ReplacedContext,
  ) -> LayoutOutput {
-@@ -154,6 +441,19 @@
+@@ -154,6 +447,19 @@
      let intrinsic = context.intrinsic_sizes;
      let style_aspect_ratio = style.aspect_ratio().filter(is_usable_ratio);
      let aspect_ratio: Option<f32> = style_aspect_ratio.or(intrinsic.ratio.filter(is_usable_ratio));
@@ -54379,7 +54387,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Concrete object size per the CSS default sizing algorithm with no
      // specified size (https://drafts.csswg.org/css-images/#default-sizing):
-@@ -187,10 +487,23 @@
+@@ -187,10 +493,23 @@
                  // A ratio-only replaced element stretches to fit the width it is laid out
                  // in: the available width if definite, else (under a max-content constraint)
                  // its containing block, per CSS2 §10.3.2.
@@ -54405,7 +54413,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  };
                  if let Some(width) = stretch_fit_width {
                      Size {
-@@ -198,12 +511,7 @@
+@@ -198,12 +517,7 @@
                          height: width / ratio,
                      }
                  } else {
@@ -54419,7 +54427,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  }
              }
              None => default_size,
-@@ -212,14 +520,57 @@
+@@ -212,14 +526,57 @@
      // The `aspect-ratio` property coerces the natural height to match the natural width, in the
      // box-sizing box (https://github.com/w3c/csswg-drafts/issues/11236).
      let inherent_size = match style_aspect_ratio {
@@ -54483,7 +54491,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Percentages are only resolved against zero in the inline axis.
      // See https://www.w3.org/TR/css-sizing-3/#replaced-percentage-min-contribution
-@@ -251,9 +602,15 @@
+@@ -251,9 +608,15 @@
  
      // Resolve sizes
      let size_style = style.size();
@@ -54502,7 +54510,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
      let style_size = Size {
          width: if size_style.width.is_stretch() {
              stretch_size.width
-@@ -266,15 +623,63 @@
+@@ -266,15 +629,63 @@
              style_size.height
          },
      };
@@ -54575,7 +54583,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // For ContentSize mode, ignore preferred/min size styles in the axis being measured: the
      // parent layout algorithm applies them itself, and content-based measurement should return
-@@ -286,6 +691,13 @@
+@@ -286,6 +697,13 @@
              RequestedAxis::Horizontal => {
                  style_size.width = None;
                  min_size.width = None;
@@ -54589,7 +54597,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
              }
              RequestedAxis::Vertical => {
                  style_size.height = None;
-@@ -295,22 +707,29 @@
+@@ -295,22 +713,29 @@
          }
      }
  
@@ -54627,7 +54635,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
          // Known axes are authoritative (already resolved by the parent); only the axis
          // derived via aspect-ratio transfer (or falling back to the intrinsic size) is
-@@ -322,16 +741,14 @@
+@@ -322,16 +747,14 @@
          return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
      }
  
@@ -54650,7 +54658,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Violations
      let width_violation = if size.width < min_size.width.unwrap_or(0.0) {
-@@ -355,7 +772,13 @@
+@@ -355,7 +778,13 @@
          let size = size.maybe_clamp(min_size, max_size);
          return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
      };
@@ -54665,7 +54673,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Clamp following rules in table at
      // https://www.w3.org/TR/CSS22/visudet.html#min-max-widths
-@@ -367,7 +790,7 @@
+@@ -367,7 +796,7 @@
              let max_width = max_size.width.unwrap();
              Size {
                  width: max_width,
@@ -54674,7 +54682,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
              }
          }
          // w < min-width
-@@ -375,14 +798,14 @@
+@@ -375,14 +804,14 @@
              let min_width = min_size.width.unwrap();
              Size {
                  width: min_width,
@@ -54691,7 +54699,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  height: max_height,
              }
          }
-@@ -390,7 +813,7 @@
+@@ -390,7 +819,7 @@
          (Violation::None, Violation::Min) => {
              let min_height = min_size.height.unwrap();
              Size {
@@ -54700,7 +54708,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  height: min_height,
              }
          }
-@@ -398,14 +821,16 @@
+@@ -398,14 +827,16 @@
          (Violation::Max, Violation::Max) => {
              let max_width = max_size.width.unwrap();
              let max_height = max_size.height.unwrap();
@@ -54720,7 +54728,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                      height: max_height,
                  }
              }
-@@ -414,15 +839,17 @@
+@@ -414,15 +845,17 @@
          (Violation::Min, Violation::Min) => {
              let min_width = min_size.width.unwrap();
              let min_height = min_size.height.unwrap();
@@ -54741,7 +54749,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  }
              }
          }
-@@ -445,6 +872,8 @@
+@@ -445,6 +878,8 @@
              }
          }
      };
@@ -54750,7 +54758,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size))
  }
-@@ -456,4 +885,7 @@
+@@ -456,4 +891,7 @@
          || *tag_name == local_name!("input")
          || *tag_name == local_name!("textarea")
          || *tag_name == local_name!("button")
@@ -68492,7 +68500,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              node.disable();
              return;
          }
-@@ -440,7 +736,33 @@
+@@ -440,7 +736,40 @@
  
          if (tag, attr) == tag_and_attr!("input", "checked") {
              set_input_checked_state(element, value.to_string());
@@ -68523,11 +68531,18 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
 +        } else if (tag, attr) == tag_and_attr!("object", "data")
 +            // pyro: an `<object>`'s image (`load_image`).
 +            || (tag, attr) == tag_and_attr!("object", "type")
++            || (engine && *tag == local_name!("object") && &**attr == "state")
 +        {
++            if engine {
++                let node = &mut self.doc.nodes[node_id];
++                node.clear_layout_cache();
++                node.insert_damage(ALL_DAMAGE);
++                node.mark_ancestors_dirty();
++            }
              self.load_image(node_id);
          } else if (tag, attr) == tag_and_attr!("canvas", "src") {
              self.load_custom_paint_src(node_id);
-@@ -450,17 +772,164 @@
+@@ -450,17 +779,164 @@
              self.load_linked_stylesheet(node_id);
          } else if (tag, attr) == tag_and_attr!("iframe", "src")
              || (tag, attr) == tag_and_attr!("iframe", "srcdoc")
@@ -68692,7 +68707,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          }
  
          if name.local == local_name!("id") && node_is_in_document {
-@@ -478,11 +947,14 @@
+@@ -478,11 +954,14 @@
              return;
          };
  
@@ -68708,7 +68723,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          self.mutations_occurred |= node_is_in_document;
          if node_is_in_document {
              devtools!(
-@@ -503,11 +975,11 @@
+@@ -503,11 +982,11 @@
                  .attribute_changed(&name.local, old_value, None);
          }
  
@@ -68722,7 +68737,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              element.classes.clear();
          }
  
-@@ -522,12 +994,32 @@
+@@ -522,12 +1001,32 @@
  
          if name.local == local_name!("href") {
              element.flush_link_state();
@@ -68755,7 +68770,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          // Update text input value
          if name.local == local_name!("value") {
              if let Some(input_data) = element.text_input_data_mut() {
-@@ -542,23 +1034,40 @@
+@@ -542,23 +1041,40 @@
          let tag = &element.name.local;
          let attr = &name.local;
  
@@ -68800,7 +68815,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          }
      }
  
-@@ -600,25 +1109,59 @@
+@@ -600,25 +1116,59 @@
          self.mutations_occurred |= node_is_in_document;
      }
  
@@ -68864,7 +68879,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  devtools!(
                      self,
                      MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
-@@ -639,8 +1182,12 @@
+@@ -639,8 +1189,12 @@
          node_id: NodeId,
          on_drop: &mut dyn FnMut(NodeId),
      ) -> Option<Node> {
@@ -68877,7 +68892,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
  
          let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
          self.mutations_occurred |= node_is_in_document;
-@@ -648,13 +1195,14 @@
+@@ -648,13 +1202,14 @@
          // Update child_idx values
          if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
              let parent = &mut self.doc.nodes[parent_id];
@@ -68894,7 +68909,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  devtools!(
                      self,
                      MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
-@@ -668,13 +1216,19 @@
+@@ -668,13 +1223,19 @@
      }
  
      pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
@@ -68915,7 +68930,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          }
  
          for child_id in children {
-@@ -697,7 +1251,133 @@
+@@ -697,7 +1258,133 @@
      /// is hinted: its snapshot lets Stylo's invalidator find the siblings and descendants
      /// whose selectors depend on the attribute. `style`, `class` and `id` reach layout only
      /// through the computed style (whose diff yields the damage); other attributes may not.
@@ -69049,7 +69064,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          let node = &mut self.doc.nodes[node_id];
          let is_style = *attr == local_name!("style");
          // Attributes that box construction or layout read directly. Any other attribute only
-@@ -706,7 +1386,11 @@
+@@ -706,7 +1393,11 @@
          let is_svg = node
              .element_data()
              .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
@@ -69061,7 +69076,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              || matches!(
                  *attr,
                  local_name!("type")
-@@ -724,9 +1408,36 @@
+@@ -724,9 +1415,36 @@
                      | local_name!("srcdoc")
                      | local_name!("span")
              );
@@ -69098,7 +69113,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
              data.hint |= if is_style {
                  RestyleHint::RESTYLE_STYLE_ATTRIBUTE
-@@ -743,32 +1454,129 @@
+@@ -743,32 +1461,129 @@
          if read_by_layout {
              node.mark_damaged();
          }
@@ -69241,7 +69256,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              || flags.intersects(
                  ElementSelectorFlags::HAS_SLOW_SELECTOR
                      | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF
-@@ -776,18 +1584,65 @@
+@@ -776,18 +1591,65 @@
              )
          {
              hint |= RestyleHint::RESTYLE_DESCENDANTS;
@@ -69310,7 +69325,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  if !children[..changed.start].iter().any(is_element) {
                      edge[0] = children[changed.end..].iter().copied().find(is_element);
                  }
-@@ -799,10 +1654,30 @@
+@@ -799,10 +1661,30 @@
                          .find(is_element);
                  }
              }
@@ -69342,7 +69357,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          }
  
          let parent = &mut self.doc.nodes[parent_id];
-@@ -817,6 +1692,23 @@
+@@ -817,6 +1699,23 @@
          // The traversal only descends into an element flagged as having dirty descendants.
          parent.set_dirty_descendants();
          parent.mark_ancestors_dirty();
@@ -69366,7 +69381,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      }
  
      // Tree mutation methods
-@@ -878,12 +1770,32 @@
+@@ -878,12 +1777,32 @@
          // would remove both the old and the newly-inserted entries from the
          // parent's child list, and anchor indices would be computed against a
          // child list that still contains the moved nodes.
@@ -69399,7 +69414,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              let child = &mut self.doc.nodes[child_id];
              let child_was_in_doc = child.flags.is_in_document();
              self.mutations_occurred |= child_was_in_doc;
-@@ -892,12 +1804,13 @@
+@@ -892,12 +1811,13 @@
              };
  
              let old_parent = &mut self.doc.nodes[old_parent_id];
@@ -69415,7 +69430,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  devtools!(
                      self,
                      MutationRecord::NodeRemoved(NodeRemoved {
-@@ -911,20 +1824,42 @@
+@@ -911,20 +1831,42 @@
          }
  
          let new_parent = &mut self.doc.nodes[parent_id];
@@ -69463,7 +69478,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              }
  
              if new_parent_is_in_document {
-@@ -938,10 +1873,61 @@
+@@ -938,10 +1880,61 @@
                  );
              }
  
@@ -69525,7 +69540,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              }
          }
  
-@@ -975,6 +1961,23 @@
+@@ -975,6 +1968,23 @@
          self.maybe_record_node(parent_id);
      }
  
@@ -69549,7 +69564,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      /// The nearest preceding sibling of `node_id` in `parent_id`'s children
      /// that devtools show (not a whitespace-only text node or anonymous block)
      #[cfg(feature = "devtools")]
-@@ -1142,6 +2145,9 @@
+@@ -1142,6 +2152,9 @@
          for id in self.style_nodes.drain() {
              self.doc.process_style_element(id);
          }
@@ -69559,7 +69574,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
  
          for id in self.form_nodes.drain() {
              self.doc.reset_form_owner(id);
-@@ -1173,9 +2179,14 @@
+@@ -1173,9 +2186,14 @@
  
      fn flush_eager_ops(&mut self) {
          let mut ops = mem::take(&mut self.eager_op_queue);
@@ -69575,7 +69590,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
                  SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
                  SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
-@@ -1222,12 +2233,51 @@
+@@ -1222,12 +2240,51 @@
                  }
                  _ if has_custom_widget => {}
                  "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
@@ -69629,7 +69644,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      self.eager_op_queue
                          .push(SpecialOp::ProcessButtonInput(node_id));
                      self.form_nodes.insert(node_id);
-@@ -1359,13 +2409,18 @@
+@@ -1359,13 +2416,18 @@
          let rel_attr = node.attr(local_name!("rel"));
          let href_attr = node.attr(local_name!("href"));
  
@@ -69648,7 +69663,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              return;
          }
  
-@@ -1382,6 +2437,12 @@
+@@ -1382,6 +2444,12 @@
                  guard: self.doc.guard.clone(),
                  net_provider: self.doc.net_provider.clone(),
                  abort_signal: self.doc.abort_signal.clone(),
@@ -69661,7 +69676,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              },
          );
  
-@@ -1391,11 +2452,12 @@
+@@ -1391,11 +2459,12 @@
                  .insert(handler.request_id());
          }
  
@@ -69679,7 +69694,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      }
  
      fn unload_stylesheet(&mut self, node_id: NodeId) {
-@@ -1413,6 +2475,11 @@
+@@ -1413,6 +2482,11 @@
              }
          };
  
@@ -69691,7 +69706,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          let guard = self.doc.guard.read();
          self.doc.stylist.remove_stylesheet(stylesheet, &guard);
          self.doc
-@@ -1420,21 +2487,143 @@
+@@ -1420,21 +2494,143 @@
              .force_stylesheet_origins_dirty(OriginSet::all());
  
          self.doc.nodes_to_stylesheet.remove(&node_id);
@@ -69840,7 +69855,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      let node = &mut self.doc.nodes[target_id];
                      node.element_data_mut().unwrap().special_data =
                          SpecialElementData::Image(Box::new(cached_image.clone()));
-@@ -1458,15 +2647,18 @@
+@@ -1458,15 +2654,18 @@
                      .pending_images
                      .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
  
@@ -69861,7 +69876,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      ),
                  );
              }
-@@ -1483,6 +2675,15 @@
+@@ -1483,6 +2682,15 @@
              return;
          }
  
@@ -69877,7 +69892,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          let node = &self.doc.nodes[target_id];
          let Some(element) = node.element_data() else {
              return;
-@@ -1514,9 +2715,10 @@
+@@ -1514,9 +2722,10 @@
          if let Some(raw_src) = node.attr(local_name!("src")) {
              if let Ok(custom_paint_source_id) = raw_src.parse::<u64>() {
                  self.recompute_is_animating = true;
@@ -69890,7 +69905,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  node.element_data_mut().unwrap().special_data = canvas_data;
              }
          }
-@@ -1544,12 +2746,27 @@
+@@ -1544,12 +2753,27 @@
              return;
          }
  
@@ -69919,7 +69934,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              let id = self.create_text_node(&value);
              self.append_children(target_id, &[id]);
              return;
-@@ -1579,6 +2796,20 @@
+@@ -1579,6 +2803,20 @@
      }
  }
  
@@ -69940,7 +69955,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
  /// Set 'checked' state on an input based on given attributevalue
  fn set_input_checked_state(element: &mut ElementData, value: String) {
      let Ok(checked) = value.parse() else {
-@@ -2320,8 +3551,8 @@
+@@ -2320,8 +3558,8 @@
                  .unwrap()
                  .element_data()
                  .unwrap()
@@ -69951,7 +69966,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  .unwrap()
          };
  
-@@ -2377,6 +3608,50 @@
+@@ -2377,6 +3615,50 @@
          }
      }
  
@@ -70002,7 +70017,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      fn qual_name(name: &str) -> crate::QualName {
          crate::QualName::new(None, crate::ns!(), crate::LocalName::from(name))
      }
-@@ -3088,3 +4363,254 @@
+@@ -3088,3 +4370,254 @@
          );
      }
  }

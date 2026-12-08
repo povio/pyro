@@ -2974,7 +2974,9 @@ impl LayoutPassState<'_> {
                     // its natural size through the render tree's state
                     // attribute (`natural=W,H`).
                     let loaded = matches!(&element_data.special_data, SpecialElementData::Image(d) if !matches!(&**d, ImageData::None));
-                    let is_image = *element_data.name.local == *"img" || is_image_input(element_data);
+                    let is_image = *element_data.name.local == *"img"
+                        || is_image_input(element_data)
+                        || replaced::is_image_object(element_data);
                     // A `<video>` with known metadata is sized by its video
                     // track, whatever its poster's size.
                     let is_video = element_data.name.local == local_name!("video");

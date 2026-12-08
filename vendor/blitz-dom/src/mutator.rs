@@ -762,7 +762,14 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("object", "data")
             // pyro: an `<object>`'s image (`load_image`).
             || (tag, attr) == tag_and_attr!("object", "type")
+            || (engine && *tag == local_name!("object") && &**attr == "state")
         {
+            if engine {
+                let node = &mut self.doc.nodes[node_id];
+                node.clear_layout_cache();
+                node.insert_damage(ALL_DAMAGE);
+                node.mark_ancestors_dirty();
+            }
             self.load_image(node_id);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);

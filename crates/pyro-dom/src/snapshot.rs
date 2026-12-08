@@ -1742,6 +1742,7 @@ impl Dom {
         // A `<video>` with known metadata reports its video size the same way.
         let is_image = local == "img"
             || local == "video"
+            || local == "object"
             || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")));
         let natural = (e.is_html() && is_image).then(|| self.natural_size(self.id_of(n))).flatten();
         // The directionality of an element whose content decides it (`dir=auto`, `<bdi>`).

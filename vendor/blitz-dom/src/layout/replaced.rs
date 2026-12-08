@@ -107,8 +107,10 @@ pub(crate) fn is_content_image(element: &ElementData) -> bool {
 /// render instead (HTML "the object element": its fallback content).
 pub(crate) fn is_image_object(element: &ElementData) -> bool {
     element.name.local == local_name!("object")
-        && matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
+        && !is_document_object(element)
+        && (matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
             if !matches!(**image, crate::node::ImageData::None))
+            || crate::layout::pyro_natural_size(element).is_some())
 }
 
 /// pyro: whether an `<object>` loads its `data` as an image: its `type` says
@@ -117,9 +119,13 @@ pub(crate) fn is_image_object(element: &ElementData) -> bool {
 /// document (pyro-dom `object_hosts_document`), whose frame document the render
 /// snapshot gives as `srcdoc` ([`is_document_object`]).
 pub(crate) fn object_loads_image(element: &ElementData) -> bool {
+    if is_document_object(element) {
+        return false;
+    }
     match element.attr(local_name!("type")).map(str::trim) {
         Some(mime) if !mime.is_empty() => mime.get(..6).is_some_and(|m| m.eq_ignore_ascii_case("image/")),
-        _ => element.attr(local_name!("data")).is_some_and(|data| {
+        _ => crate::layout::pyro_natural_size(element).is_some()
+            || element.attr(local_name!("data")).is_some_and(|data| {
             // pyro: a `data:` URL says its type (HTML "the object element" takes the resource's
             // type): `data:image/...` is an image (WPT css-contain `contain-size-replaced-001`).
             let trimmed = data.trim_start();
