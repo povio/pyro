@@ -2863,6 +2863,15 @@ impl<'s> Scope<'s> {
         }
         // SAFETY: `raw` is a live JSObjectRef in `object.ctx`'s VM.
         let target = unsafe { Object::from_raw(object.ctx, raw) };
+        if let Ok(helper) = self.realm.helper(self, "newTargetRealmProto") {
+            if let Ok(proto) = helper.call(None, &[target.value()]) {
+                if let Some(proto_obj) = proto.as_object() {
+                    if let Some(realm) = self.object_realm(proto_obj) {
+                        return Some(realm);
+                    }
+                }
+            }
+        }
         self.object_realm(target)
     }
 

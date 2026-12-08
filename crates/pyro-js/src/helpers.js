@@ -387,6 +387,16 @@
     populated,
     hooks,
     DOMException,
+    // Returns GetFunctionRealm(target)'s Object.prototype without re-reading target.prototype,
+    // handling BoundFunction exotic objects (whose wrapper object lives in the binding realm).
+    newTargetRealmProto(target) {
+      const probe = new ProxyC(target, {
+        get(t, k, r) {
+          return k === 'prototype' ? undefined : reflectGet(t, k, r);
+        },
+      });
+      return getPrototypeOf(reflectConstruct(O, [], probe));
+    },
     // Every interface of a new realm in one call (realm.rs install_classes):
     // `names` are the interface names separated by newlines, `data` an
     // Int32Array of [parent index or -1, constructor length, flags] per

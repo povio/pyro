@@ -64,6 +64,9 @@ struct DocFacts {
     about_base_url: Option<String>,
     /// Inherited CSP policy container stored with a local-scheme session history entry.
     local_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
+    /// Snapshotted blob body stored when a `blob:` URL entry is committed, so reloading or
+    /// traversing back to that entry still succeeds after `URL.revokeObjectURL`.
+    blob_body: Option<(std::sync::Arc<Vec<u8>>, String)>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -812,7 +815,8 @@ impl PageNav {
                 let local_referrer_policy = e.facts.local_referrer_policy;
                 let about_base_url = e.facts.about_base_url.take();
                 let local_csp = e.facts.local_csp.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp };
+                let blob_body = e.facts.blob_body.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -1073,7 +1077,8 @@ impl PageNav {
                     let local_referrer_policy = e.facts.local_referrer_policy;
                     let about_base_url = e.facts.about_base_url.take();
                     let local_csp = e.facts.local_csp.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp };
+                    let blob_body = e.facts.blob_body.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy, about_base_url, local_csp, blob_body };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1214,6 +1219,31 @@ impl PageNav {
         if let Some(entry) = st.entries.get_mut(idx) {
             entry.facts.local_csp = csp;
         }
+    }
+
+    pub(crate) fn set_current_blob_body(&self, body: Option<(std::sync::Arc<Vec<u8>>, String)>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.blob_body = body;
+        }
+    }
+
+    pub(crate) fn blob_body_for_url(&self, url: &str) -> Option<(bytes::Bytes, String)> {
+        let bare = url.split('#').next().unwrap_or(url);
+        let st = self.state.borrow();
+        let found = st
+            .entries
+            .get(st.index)
+            .filter(|e| e.url.split('#').next().unwrap_or(&e.url) == bare)
+            .and_then(|e| e.facts.blob_body.as_ref())
+            .or_else(|| {
+                st.entries
+                    .iter()
+                    .find(|e| e.url.split('#').next().unwrap_or(&e.url) == bare)
+                    .and_then(|e| e.facts.blob_body.as_ref())
+            })?;
+        Some((bytes::Bytes::from(found.0.as_ref().clone()), found.1.clone()))
     }
 
     /// The bindings of the document [`PageNav::commit_document`] recorded.

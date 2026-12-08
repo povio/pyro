@@ -743,6 +743,16 @@ impl ResourceLoader for NetLoader {
                     .frame_id
                     .as_deref()
                     .and_then(|id| browser.page(request.page)?.frames.key_of(id))?;
+                if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe)
+                    && matches!(
+                        request.purpose,
+                        Some(Purpose::Navigation { reload: true, .. } | Purpose::Navigation { history: true, .. })
+                    )
+                {
+                    if let Some((bytes, mime)) = browser.doc(frame)?.nav.blob_body_for_url(req.url.as_str()) {
+                        return Some(pyro_net::BlobBody { bytes, mime });
+                    }
+                }
                 let (bytes, mime) = browser.doc(frame)?.preloads.pending_blob(req.url.as_str())?;
                 Some(pyro_net::BlobBody { bytes, mime })
             });
@@ -5082,6 +5092,11 @@ impl Browser {
         if resource.url == "about:srcdoc" && !matches!(history, HistoryHandling::Traverse) {
             if let Some(d) = self.doc(page) {
                 d.nav.set_current_local_csp(Some(std::sync::Arc::new(pyro_webapi::csp::InheritedCsp::of(&page_dom))));
+            }
+        }
+        if resource.url.starts_with("blob:") && !matches!(history, HistoryHandling::Traverse) {
+            if let Some(d) = self.doc(page) {
+                d.nav.set_current_blob_body(Some((resource.body.clone(), resource.mime.clone())));
             }
         }
         // The document's own `Connection-Allowlist` (a local-scheme document's, inherited just above,
