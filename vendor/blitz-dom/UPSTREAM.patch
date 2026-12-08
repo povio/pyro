@@ -33633,7 +33633,7 @@ diff --git a/packages/blitz-dom/src/layout/math/fraction.rs b/packages/blitz-dom
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/fraction.rs
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,427 @@
 +//! pyro: MathML fractions (`<mfrac>`, MathML Core § 3.3.2), the ordinary kind only: an `mfrac`
 +//! of `display: inline` (its default) with exactly two element children, each in flow, holding
 +//! no block box, with no `::before` or `::after` and no text of its own beside them. Its two
@@ -33788,9 +33788,21 @@ new file mode 100644
 +
 +impl FractionParameters {
 +    /// Chromium's `GetFractionParameters` and `GetFractionStackParameters`.
++    #[cfg_attr(not(test), allow(dead_code))]
 +    pub(crate) fn new(font: &MathFontParameters, font_size: f32, display_style: bool, line_thickness: Option<&str>) -> Self {
++        Self::new_with_fallback(font, font_size, display_style, line_thickness, 0.05 * font_size)
++    }
++
++    /// [`Self::new`] with an explicit fallback rule thickness (`post.underlineThickness`) when
++    /// `font` has no MATH table.
++    pub(crate) fn new_with_fallback(
++        font: &MathFontParameters,
++        font_size: f32,
++        display_style: bool,
++        line_thickness: Option<&str>,
++        rule_fallback: f32,
++    ) -> Self {
 +        use MathConstant::*;
-+        let rule_fallback = 0.05 * font_size;
 +        let x_height = font.x_height.unwrap_or(font_size * 0.5);
 +        let axis_height = font.constant(AxisHeight).unwrap_or(x_height / 2.0);
 +        let default_thickness = font.constant(FractionRuleThickness).unwrap_or(rule_fallback);
@@ -33860,7 +33872,15 @@ new file mode 100644
 +        let provider = crate::font_metrics::BlitzFontMetricsProvider { font_ctx: self.font_ctx.clone() };
 +        let font = provider.math_parameters_for(style.get_font(), font_size);
 +        let line_thickness = node.element_data().and_then(|el| el.attr(local_name!("linethickness")));
-+        Some(FractionParameters::new(&font, font_size, display_style, line_thickness))
++        let rule_fallback = if font.constants.is_none() {
++            super::underover::MathFace::of(self, node_id)
++                .map(|face| face.fallbacks().rule_thickness)
++                .filter(|&t| t > 0.0)
++                .unwrap_or(0.05 * font_size)
++        } else {
++            0.05 * font_size
++        };
++        Some(FractionParameters::new_with_fallback(&font, font_size, display_style, line_thickness, rule_fallback))
 +    }
 +
 +    /// Lays out the ordinary fraction `node_id` (Chromium's `MathMLFractionLayoutAlgorithm`):
@@ -34693,7 +34713,7 @@ new file mode 100644
 +    use skrifa::instance::{LocationRef, Size as SkrifaSize};
 +    use skrifa::raw::TableProvider as _;
 +    let element = node.element_data()?;
-+    if element.name.ns != ns!(mathml) || kind_by_name(&element.name.local) != Some(MathKind::Token) {
++    if element.name.ns != ns!(mathml) || !matches!(kind_by_name(&element.name.local), Some(MathKind::Token | MathKind::Operator)) {
 +        return None;
 +    }
 +    let inline = element.inline_layout_data.as_ref()?;
@@ -34777,7 +34797,7 @@ diff --git a/packages/blitz-dom/src/layout/math/operator.rs b/packages/blitz-dom
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/operator.rs
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,614 @@
 +//! pyro: the layout of an operator `mo` that stretches or is large (MathML Core § 3.2.4, "Layout of
 +//! operators", "Algorithm for stretching operators along the block axis"; Chromium's
 +//! `MathMLRowLayoutAlgorithm` and `MathMLOperatorElement`).
@@ -35015,6 +35035,7 @@ new file mode 100644
 +    descent: f32,
 +    /// The chosen glyph's advance width less the character's own: what the box grows by.
 +    width_delta: f32,
++    italic_correction: f32,
 +    large: bool,
 +    paint: MathStretch,
 +}
@@ -35043,6 +35064,7 @@ new file mode 100644
 +    metrics.size.width = (natural.size.width + stretched.width_delta).max(0.0);
 +    metrics.ascent = natural.margin.top + extra_top + stretched.ascent;
 +    metrics.descent = stretched.descent + extra_bottom + natural.margin.bottom;
++    metrics.italic_correction = stretched.italic_correction;
 +    if stretched.large {
 +        metrics.ink_ascent = metrics.ascent;
 +        metrics.ink_descent = metrics.descent;
@@ -35144,6 +35166,7 @@ new file mode 100644
 +            ascent,
 +            descent,
 +            width_delta: length - base_advance,
++            italic_correction: 0.0,
 +            large: false,
 +            paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
 +        });
@@ -35170,11 +35193,35 @@ new file mode 100644
 +        let min = attribute("minsize").unwrap_or(unstretched).max(0.0);
 +        let max = attribute("maxsize").unwrap_or(f32::INFINITY).max(min);
 +        let size = target_size.max(min).min(max).max(display_min);
-+        let (choice, length) = match construction.variants.iter().find(|variant| f32::from(variant.advance) * scale >= size) {
++        let base_fits = !large
++            && unstretched > 0.0
++            && size <= unstretched
++            && construction.variants.first().is_none_or(|v| f32::from(v.advance) * scale > unstretched);
++        let (choice, length) = if base_fits {
++            (Choice::Variant(base), unstretched)
++        } else {
++            match construction.variants.iter().find(|variant| f32::from(variant.advance) * scale >= size) {
++                Some(variant) => (Choice::Variant(variant.glyph), f32::from(variant.advance) * scale),
++                None => {
++                    let overlap = f32::from(min_connector_overlap(math.as_bytes()).unwrap_or(0)) * scale;
++                    match assemble(&construction.parts, scale, overlap, size) {
++                        Some((parts, length)) => (Choice::Assembly(parts), length),
++                        None => {
++                            let last = construction.variants.last()?;
++                            (Choice::Variant(last.glyph), f32::from(last.advance) * scale)
++                        }
++                    }
++                }
++            }
++        };
++        let ascent = if target_size == 0.0 { length / 2.0 + axis } else { (target_ascent - axis).max(0.0) * length / target_size + axis };
++        (ascent, length - ascent, choice, length)
++    } else {
++        let (choice, length) = match construction.variants.iter().find(|variant| f32::from(variant.advance) * scale >= display_min) {
 +            Some(variant) => (Choice::Variant(variant.glyph), f32::from(variant.advance) * scale),
 +            None => {
 +                let overlap = f32::from(min_connector_overlap(math.as_bytes()).unwrap_or(0)) * scale;
-+                match assemble(&construction.parts, scale, overlap, size) {
++                match assemble(&construction.parts, scale, overlap, display_min) {
 +                    Some((parts, length)) => (Choice::Assembly(parts), length),
 +                    None => {
 +                        let last = construction.variants.last()?;
@@ -35183,22 +35230,23 @@ new file mode 100644
 +                }
 +            }
 +        };
-+        let ascent = if target_size == 0.0 { length / 2.0 + axis } else { (target_ascent - axis).max(0.0) * length / target_size + axis };
-+        (ascent, length - ascent, choice, length)
-+    } else {
-+        let variant = construction
-+            .variants
-+            .iter()
-+            .find(|variant| f32::from(variant.advance) * scale >= display_min)
-+            .or(construction.variants.last())?;
-+        let length = f32::from(variant.advance) * scale;
 +        let (ascent, descent) = if properties.symmetric {
 +            (length / 2.0 + axis, length / 2.0 - axis)
 +        } else {
-+            let (_, ink_ascent, ink_descent) = extents(variant.glyph)?;
-+            (ink_ascent, ink_descent)
++            match &choice {
++                Choice::Variant(glyph) => {
++                    let (_, ink_ascent, ink_descent) = extents(*glyph)?;
++                    (ink_ascent, ink_descent)
++                }
++                Choice::Assembly(_) => (length / 2.0 + axis, length / 2.0 - axis),
++            }
 +        };
-+        (ascent, descent, Choice::Variant(variant.glyph), length)
++        (ascent, descent, choice, length)
++    };
++
++    let italic_correction = match &choice {
++        Choice::Variant(glyph) => super::types::italic_correction(math.as_bytes(), *glyph).map_or(0.0, |v| f32::from(v) * scale),
++        Choice::Assembly(_) => f32::from(construction.assembly_italic_correction) * scale,
 +    };
 +
 +    // The glyphs, placed in the border box: the variant's ink centred along the axis, the
@@ -35228,6 +35276,7 @@ new file mode 100644
 +        ascent,
 +        descent,
 +        width_delta: width - base_advance,
++        italic_correction,
 +        large,
 +        paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
 +    })
@@ -35264,19 +35313,38 @@ new file mode 100644
 +    if stretchy.is_empty() {
 +        return;
 +    }
-+    // An embellished operator that is not the `mo` itself may hold a layout stretched for an
-+    // earlier pass: measure it unstretched.
++    let is_display_largeop = |state: &LayoutPassState<'_>, core: NodeId| {
++        let Some(props) = properties(state, core) else { return false };
++        props.largeop
++            && state.nodes[core]
++                .primary_styles()
++                .is_some_and(|s| s.get_font().math_style == style::values::computed::MathStyle::Normal)
++    };
++    // Measure any stretchy display-style largeop first so its displayed height contributes to
++    // siblings' stretch target (MathML Core § 3.2.4.2; WPT stretchy-largeop-with-default-font-1).
++    let saved_stretch = state.math_stretch.take();
 +    for &(index, core) in &stretchy {
 +        let id = metrics[index].id;
-+        if core != id {
++        if is_display_largeop(state, core) {
++            if core != id {
++                forget_layouts(state, id, core);
++            }
++            metrics[index] = state.measure_math_child(id, Size::NONE);
++        } else if core != id {
++            // An embellished operator that is not the `mo` itself may hold a layout stretched for an
++            // earlier pass: measure it unstretched.
 +            forget_layouts(state, id, core);
 +            metrics[index] = state.measure_math_child(id, Size::NONE);
 +        }
 +    }
++    state.math_stretch = saved_stretch;
++    let all_stretchy = stretchy.len() == metrics.len();
 +    let mut ascent = 0.0f32;
 +    let mut descent = 0.0f32;
 +    for (index, child) in metrics.iter().enumerate() {
-+        if !stretchy.iter().any(|&(i, _)| i == index) {
++        let is_stretchy = stretchy.iter().any(|&(i, _)| i == index);
++        let is_large = stretchy.iter().find(|&&(i, _)| i == index).is_some_and(|&(_, core)| is_display_largeop(state, core));
++        if !is_stretchy || all_stretchy || is_large {
 +            ascent = ascent.max(child.ink_ascent);
 +            descent = descent.max(child.ink_descent);
 +        }
@@ -35455,7 +35523,7 @@ diff --git a/packages/blitz-dom/src/layout/math/radical.rs b/packages/blitz-dom/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/radical.rs
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,251 @@
 +//! pyro: the layout class of `msqrt` and `mroot` (MathML Core § 3.3.3, Chromium's
 +//! `MathMLRadicalLayoutAlgorithm`).
 +//!
@@ -35505,13 +35573,57 @@ new file mode 100644
 +    paint: Option<(parley::FontData, u16, f32)>,
 +}
 +
++/// Applies OpenType GSUB `rtlm` single substitution to `glyph` (if present) for RTL mirroring.
++fn rtlm_glyph(font_ref: &skrifa::FontRef<'_>, glyph: u16) -> Option<u16> {
++    use skrifa::raw::TableProvider as _;
++    use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
++    use skrifa::raw::types::GlyphId16;
++
++    let gsub = font_ref.gsub().ok()?;
++    let features = gsub.feature_list().ok()?;
++    let lookups = gsub.lookup_list().ok()?;
++    let gid = GlyphId16::new(glyph);
++    let rtlm = skrifa::Tag::new(b"rtlm");
++    for record in features.feature_records() {
++        if record.feature_tag() != rtlm {
++            continue;
++        }
++        let Ok(feature) = record.feature(features.offset_data()) else { continue };
++        for index in feature.lookup_list_indices() {
++            let Ok(lookup) = lookups.lookups().get(usize::from(index.get())) else { continue };
++            let Ok(SubstitutionSubtables::Single(subs)) = lookup.subtables() else { continue };
++            for sub in subs.iter().flatten() {
++                match sub {
++                    SingleSubst::Format1(t) => {
++                        if t.coverage().ok().and_then(|c| c.get(gid)).is_some() {
++                            let mapped = i32::from(glyph) + i32::from(t.delta_glyph_id());
++                            if let Ok(out) = u16::try_from(mapped) {
++                                return Some(out);
++                            }
++                        }
++                    }
++                    SingleSubst::Format2(t) => {
++                        if let Some(idx) = t.coverage().ok().and_then(|c| c.get(gid)) {
++                            if let Some(out) = t.substitute_glyph_ids().get(usize::from(idx)) {
++                                return Some(out.get().to_u16());
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    None
++}
++
 +/// Chromium's "shape a stretchy glyph" for U+221A (§ 5.3): the first size variant at least
 +/// `target` tall (its advance along the vertical axis); the largest one if there is none, the box
 +/// then sized to `target` when the font has an assembly for it.
-+fn shape_sign(face: &MathFace, target: f32) -> Sign {
++fn shape_sign(face: &MathFace, target: f32, rtl: bool) -> Sign {
 +    let Some(font_ref) = face.font_ref() else { return Sign::default() };
 +    let Some(scale) = face.scale(&font_ref) else { return Sign::default() };
 +    let Some(base) = face.glyph(&font_ref, '\u{221A}') else { return Sign::default() };
++    let base = if rtl { rtlm_glyph(&font_ref, base).unwrap_or(base) } else { base };
 +    let mut chosen = base;
 +    let mut assembly_bottom = None;
 +    if let Some(math) = font_ref.table_data(skrifa::Tag::new(b"MATH")) {
@@ -35556,7 +35668,7 @@ new file mode 100644
 +    // The radicand, a row.
 +    let base = row::layout_row_with_spacing(state, ctx, radicand);
 +    let base_height = base.ascent + base.descent;
-+    let sign = MathFace::of(state, node_id).map(|face| shape_sign(&face, rule + gap + base_height)).unwrap_or_default();
++    let sign = MathFace::of(state, node_id).map(|face| shape_sign(&face, rule + gap + base_height, ctx.rtl)).unwrap_or_default();
 +
 +    // § 3.3.3.2: the radical (sign and radicand) `B`.
 +    let b_ascent = base.ascent.max(base.ascent + gap + rule + extra);
@@ -36613,7 +36725,7 @@ diff --git a/packages/blitz-dom/src/layout/math/underover.rs b/packages/blitz-do
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/underover.rs
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,631 @@
 +//! pyro: the layout class of `munder`, `mover` and `munderover` (MathML Core § 3.4.2, Chromium's
 +//! `MathMLUnderOverLayoutAlgorithm`), and the helpers the script and radical classes share: the
 +//! first available font of a box (`MathFace`), the MATH constants with the spec's fallbacks for a
@@ -36846,6 +36958,8 @@ new file mode 100644
 +    pub(crate) stretchy: bool,
 +    /// The dictionary stretches it along the inline axis (arrows, braces, bars).
 +    pub(crate) horizontal: bool,
++    /// Whether `<mo>` acts as an accent (`accent` attribute or MathML 3 spacing accent character).
++    pub(crate) accent: bool,
 +}
 +
 +impl OperatorProperties {
@@ -36981,7 +37095,12 @@ new file mode 100644
 +        Some("infix") => Form::Infix,
 +        _ => inferred_mo_form(doc, mo),
 +    };
-+    let entry = mathml_operator::entry(text.trim_matches(|c: char| c.is_ascii_whitespace()), form);
++    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
++    let entry = mathml_operator::entry(trimmed, form);
++    let default_accent = matches!(
++        trimmed,
++        "\u{2D8}" | "\u{2C6}" | "\u{2C7}" | "\u{2D9}" | "\u{2DA}" | "\u{2DC}" | "\u{2DD}" | "\u{AF}" | "\u{B4}" | "\u{A8}" | "\u{203E}"
++    );
 +    let flag = |name: &str, default: bool| match element.attr(LocalName::from(name)).map(str::to_ascii_lowercase).as_deref() {
 +        Some("true") => true,
 +        Some("false") => false,
@@ -36992,6 +37111,7 @@ new file mode 100644
 +        movablelimits: flag("movablelimits", entry.movablelimits()),
 +        stretchy: flag("stretchy", entry.stretchy()),
 +        horizontal: entry.horizontal(),
++        accent: flag("accent", default_accent),
 +    })
 +}
 +
@@ -37029,11 +37149,15 @@ new file mode 100644
 +        .map_or(middle, |attachment| child.margin.left + attachment)
 +}
 +
-+fn boolean_attribute(state: &LayoutPassState<'_>, node_id: NodeId, name: &str) -> bool {
-+    state.nodes[node_id]
-+        .element_data()
-+        .and_then(|element| element.attr(LocalName::from(name)))
-+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
++fn optional_boolean_attribute(state: &LayoutPassState<'_>, node_id: NodeId, name: &str) -> Option<bool> {
++    let value = state.nodes[node_id].element_data()?.attr(LocalName::from(name))?;
++    if value.eq_ignore_ascii_case("true") {
++        Some(true)
++    } else if value.eq_ignore_ascii_case("false") {
++        Some(false)
++    } else {
++        None
++    }
 +}
 +
 +// ---------------------------------------------------------------------------------------------
@@ -37107,8 +37231,10 @@ new file mode 100644
 +    };
 +    let fallbacks = Fallbacks::load(state, node_id, ctx);
 +    let constant = |c: MathConstant| math_constant(ctx, &fallbacks, c);
-+    let accent = boolean_attribute(state, node_id, "accent");
-+    let accent_under = boolean_attribute(state, node_id, "accentunder");
++    let accent = optional_boolean_attribute(state, node_id, "accent")
++        .unwrap_or_else(|| over.and_then(|o| embellished_operator(state, o.id)).is_some_and(|p| p.accent));
++    let accent_under = optional_boolean_attribute(state, node_id, "accentunder")
++        .unwrap_or_else(|| under.and_then(|u| embellished_operator(state, u.id)).is_some_and(|p| p.accent));
 +    let large_op_italic = if base_properties.largeop { child_italic_correction(state, &base) } else { 0.0 };
 +
 +    let base_width = base.margin_box_width();

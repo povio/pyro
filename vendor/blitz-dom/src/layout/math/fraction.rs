@@ -152,9 +152,21 @@ pub(crate) struct FractionParameters {
 
 impl FractionParameters {
     /// Chromium's `GetFractionParameters` and `GetFractionStackParameters`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(font: &MathFontParameters, font_size: f32, display_style: bool, line_thickness: Option<&str>) -> Self {
+        Self::new_with_fallback(font, font_size, display_style, line_thickness, 0.05 * font_size)
+    }
+
+    /// [`Self::new`] with an explicit fallback rule thickness (`post.underlineThickness`) when
+    /// `font` has no MATH table.
+    pub(crate) fn new_with_fallback(
+        font: &MathFontParameters,
+        font_size: f32,
+        display_style: bool,
+        line_thickness: Option<&str>,
+        rule_fallback: f32,
+    ) -> Self {
         use MathConstant::*;
-        let rule_fallback = 0.05 * font_size;
         let x_height = font.x_height.unwrap_or(font_size * 0.5);
         let axis_height = font.constant(AxisHeight).unwrap_or(x_height / 2.0);
         let default_thickness = font.constant(FractionRuleThickness).unwrap_or(rule_fallback);
@@ -224,7 +236,15 @@ impl LayoutPassState<'_> {
         let provider = crate::font_metrics::BlitzFontMetricsProvider { font_ctx: self.font_ctx.clone() };
         let font = provider.math_parameters_for(style.get_font(), font_size);
         let line_thickness = node.element_data().and_then(|el| el.attr(local_name!("linethickness")));
-        Some(FractionParameters::new(&font, font_size, display_style, line_thickness))
+        let rule_fallback = if font.constants.is_none() {
+            super::underover::MathFace::of(self, node_id)
+                .map(|face| face.fallbacks().rule_thickness)
+                .filter(|&t| t > 0.0)
+                .unwrap_or(0.05 * font_size)
+        } else {
+            0.05 * font_size
+        };
+        Some(FractionParameters::new_with_fallback(&font, font_size, display_style, line_thickness, rule_fallback))
     }
 
     /// Lays out the ordinary fraction `node_id` (Chromium's `MathMLFractionLayoutAlgorithm`):
