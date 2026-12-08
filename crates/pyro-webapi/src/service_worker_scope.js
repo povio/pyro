@@ -462,6 +462,8 @@
   const me = new ServiceWorker(token, { id: info.versionId, scriptURL: info.scriptURL, state: 'parsed' });
 
   const managers = new WeakMap();
+  let pushMgr = null;
+  let indexManager = null;
   class ServiceWorkerRegistration extends EventTargetC {
     constructor() {
       const [t] = arguments;
@@ -483,12 +485,16 @@
     get backgroundFetch() { if (this !== registration) throw illegal('ServiceWorkerRegistration.backgroundFetch'); return null; }
     get sync() { if (this !== registration) throw illegal('ServiceWorkerRegistration.sync'); return null; }
     get periodicSync() { if (this !== registration) throw illegal('ServiceWorkerRegistration.periodicSync'); return null; }
-    get pushManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.pushManager'); return null; }
+    get pushManager() {
+      if (this !== registration) throw illegal('ServiceWorkerRegistration.pushManager');
+      if (!pushMgr) pushMgr = native.makePushManager();
+      return pushMgr;
+    }
     get paymentManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.paymentManager'); return null; }
     get index() {
       if (this !== registration) throw illegal('ServiceWorkerRegistration.index');
-      if (!managers.has('index')) {
-        managers.set('index', native.makeContentIndex({
+      if (!indexManager) {
+        indexManager = native.makeContentIndex({
           scope: info.scope,
           baseURL: self.location ? self.location.href : info.scope,
           add(entry) {
@@ -503,9 +509,9 @@
           getAll() {
             return query('contentIndexGetAll').then((list) => (Array.isArray(list) ? list : []));
           },
-        }));
+        });
       }
-      return managers.get('index');
+      return indexManager;
     }
     update() { return query('update').then(() => registration); }
     unregister() { return query('unregister'); }
@@ -936,6 +942,7 @@
       });
       return;
     }
+    native.markFetchStart(job.id);
     const { source, matched } = route(job);
     const hasRules = routerRules.length > 0;
     if (source.type === 'network') {
@@ -1100,6 +1107,103 @@
   }
   tag(ContentIndexEvent, 'ContentIndexEvent');
 
+  const Uint8ArrayC = Uint8Array;
+  const ArrayBufferC = ArrayBuffer;
+  const isView = ArrayBufferC.isView;
+  const toPushBytes = (data) => {
+    if (data instanceof ArrayBufferC) return new Uint8ArrayC(data).slice();
+    if (isView(data)) return new Uint8ArrayC(data.buffer, data.byteOffset, data.byteLength).slice();
+    return new TextEncoder().encode(String(data));
+  };
+
+  const pushMessageData = new WeakMap();
+  class PushMessageData {
+    constructor() {
+      const [t, bytes] = arguments;
+      if (t !== token) throw illegal('PushMessageData');
+      defineProperty(this, Symbol.toStringTag, { value: 'PushMessageData', configurable: true });
+      pushMessageData.set(this, bytes);
+    }
+    arrayBuffer() {
+      const bytes = pushMessageData.get(this);
+      if (bytes === undefined) throw new TypeErrorC('Illegal invocation');
+      return bytes.slice().buffer;
+    }
+    blob() {
+      const bytes = pushMessageData.get(this);
+      if (bytes === undefined) throw new TypeErrorC('Illegal invocation');
+      return new Blob([bytes]);
+    }
+    bytes() {
+      const bytes = pushMessageData.get(this);
+      if (bytes === undefined) throw new TypeErrorC('Illegal invocation');
+      return bytes.slice();
+    }
+    json() {
+      const bytes = pushMessageData.get(this);
+      if (bytes === undefined) throw new TypeErrorC('Illegal invocation');
+      return parse(new TextDecoder().decode(bytes));
+    }
+    text() {
+      const bytes = pushMessageData.get(this);
+      if (bytes === undefined) throw new TypeErrorC('Illegal invocation');
+      return new TextDecoder().decode(bytes);
+    }
+  }
+  tag(PushMessageData, 'PushMessageData');
+
+  const pushEventData = new WeakMap();
+  class PushEvent extends ExtendableEvent {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'PushEvent': 1 argument required, but only 0 present.");
+      if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') {
+        throw new TypeErrorC("Failed to construct 'PushEvent': The provided value is not of type 'PushEventInit'.");
+      }
+      super(type, init);
+      defineProperty(this, Symbol.toStringTag, { value: 'PushEvent', configurable: true });
+      const o = init ?? {};
+      const data = o.data === undefined || o.data === null ? null : new PushMessageData(token, toPushBytes(o.data));
+      let notification = null;
+      if (o.notification !== undefined && o.notification !== null) {
+        if (globalThis.Notification && !(o.notification instanceof globalThis.Notification)) {
+          throw new TypeErrorC("Failed to construct 'PushEvent': Failed to read the 'notification' property from 'PushEventInit': Failed to convert value to 'Notification'.");
+        }
+        notification = o.notification;
+      }
+      pushEventData.set(this, { data, notification });
+    }
+    get data() { const d = pushEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.data; }
+    get notification() { const d = pushEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.notification; }
+  }
+  tag(PushEvent, 'PushEvent');
+
+  const pushSubChangeEventData = new WeakMap();
+  class PushSubscriptionChangeEvent extends ExtendableEvent {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'PushSubscriptionChangeEvent': 1 argument required, but only 0 present.");
+      if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function') {
+        throw new TypeErrorC("Failed to construct 'PushSubscriptionChangeEvent': The provided value is not of type 'PushSubscriptionChangeEventInit'.");
+      }
+      super(type, init);
+      defineProperty(this, Symbol.toStringTag, { value: 'PushSubscriptionChangeEvent', configurable: true });
+      const o = init ?? {};
+      const checkSub = (val, prop) => {
+        if (val === undefined || val === null) return null;
+        if (globalThis.PushSubscription && !(val instanceof globalThis.PushSubscription)) {
+          throw new TypeErrorC(`Failed to construct 'PushSubscriptionChangeEvent': Failed to read the '${prop}' property from 'PushSubscriptionChangeEventInit': Failed to convert value to 'PushSubscription'.`);
+        }
+        return val;
+      };
+      pushSubChangeEventData.set(this, {
+        newSubscription: checkSub(o.newSubscription, 'newSubscription'),
+        oldSubscription: checkSub(o.oldSubscription, 'oldSubscription'),
+      });
+    }
+    get newSubscription() { const d = pushSubChangeEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.newSubscription; }
+    get oldSubscription() { const d = pushSubChangeEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.oldSubscription; }
+  }
+  tag(PushSubscriptionChangeEvent, 'PushSubscriptionChangeEvent');
+
   const eventHandlers = new WeakMap();
   const defineEventHandler = (C, type) => {
     const get = function () {
@@ -1127,7 +1231,7 @@
   defineEventHandler(ServiceWorker, 'statechange');
   defineEventHandler(ServiceWorkerRegistration, 'updatefound');
 
-  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent, NotificationEvent, ContentIndexEvent]) {
+  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent, NotificationEvent, ContentIndexEvent, PushMessageData, PushEvent, PushSubscriptionChangeEvent]) {
     for (const k of Object.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
       const d = Object.getOwnPropertyDescriptor(C.prototype, k);
@@ -1145,6 +1249,8 @@
     ['CanMakePaymentEvent', CanMakePaymentEvent], ['PaymentRequestEvent', PaymentRequestEvent],
     ['NotificationEvent', NotificationEvent],
     ['ContentIndexEvent', ContentIndexEvent],
+    ['PushMessageData', PushMessageData], ['PushEvent', PushEvent],
+    ['PushSubscriptionChangeEvent', PushSubscriptionChangeEvent],
   ]) {
     global(name, C);
   }

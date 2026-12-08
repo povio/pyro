@@ -542,5 +542,10 @@
       }
     };
   }
+  if (native.isWorker) {
+    delete SourceBuffer.prototype.audioTracks;
+    delete SourceBuffer.prototype.videoTracks;
+    delete SourceBuffer.prototype.textTracks;
+  }
   return {SourceBuffer,SourceBufferList,ManagedMediaSource,ManagedSourceBuffer,BufferedChangeEvent,AudioTrack,VideoTrack,AudioTrackList,VideoTrackList,elementTracks,control};
 })

@@ -35,11 +35,12 @@ const SLOTS: &str = r"(() => {
   const weakHas = WeakMap.prototype.has;
   const mapGet = Map.prototype.get;
   const mapSet = Map.prototype.set;
+  const mapHas = Map.prototype.has;
   const maps = new Map();
   const isObject = (o) => (typeof o === 'object' && o !== null) || typeof o === 'function';
   return (origin, name) => {
-    if (name === null) {
-      return typeof origin === 'string' && maps.has(origin + ' ReadableStream.s');
+    if (name === null || name === undefined) {
+      return typeof origin === 'string' && apply(mapHas, maps, [origin + ' ReadableStream.s']);
     }
     let map;
     if (typeof origin === 'string') {

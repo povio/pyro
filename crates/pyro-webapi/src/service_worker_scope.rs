@@ -61,6 +61,7 @@ pub(crate) struct RouterTiming {
     pub matched_source: Option<&'static str>,
     pub final_source: Option<&'static str>,
     pub suppress_worker_start: bool,
+    pub fetch_start: Option<std::time::Instant>,
 }
 
 /// A request a controlled client made, on its way through the worker.
@@ -689,9 +690,24 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("failFetch", fail.value())?;
+    let mark_fetch_start = s.function("markFetchStart", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        PENDING.with(|p| {
+            if let Some(job) = p.borrow().get(&key) {
+                let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                rt.fetch_start = Some(std::time::Instant::now());
+            }
+        });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("markFetchStart", mark_fetch_start.value())?;
     native.set_atom(
         "makeContentIndex",
         crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makeContentIndex")?,
+    )?;
+    native.set_atom(
+        "makePushManager",
+        crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makePushManager")?,
     )?;
     let info = s.object();
     info.set_atom("scope", s.string(&start.scope))?;
@@ -1356,6 +1372,12 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
     }
     let is_navigation = request.mode == pyro_net::RequestMode::Navigate;
     let preload = job.preload.clone();
+    {
+        let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+        if rt.fetch_start.is_none() {
+            rt.fetch_start = Some(std::time::Instant::now());
+        }
+    }
     let key = next_key();
     let (client, resulting) = (job.client_id.clone(), job.resulting_client_id.clone());
     job.dispatched = true;

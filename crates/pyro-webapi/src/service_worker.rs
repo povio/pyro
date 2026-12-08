@@ -1511,6 +1511,9 @@ impl LoadRoute {
                     if !rt.suppress_worker_start {
                         head.timing.worker_start = Some(worker_start);
                     }
+                    if let Some(fs) = rt.fetch_start {
+                        head.timing.fetch_start = Some(head.timing.fetch_start.map_or(fs, |prev| prev.max(fs)));
+                    }
                     // SECURITY (cross-origin timing): the iframe's entry is the parent's, and a navigation response
                     // that a worker of another origin handled either never went through the network client's TAO
                     // check or checked TAO against the worker's own origin instead of `frame_timing_origin`, so
@@ -3808,12 +3811,12 @@ pub(crate) fn worker_container<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     if crate::worker_scope::secure_worker(s) != Some(true) {
         return Ok(s.undefined());
     }
-    worker_module(s)?.get_atom("container")
+    let page = crate::target::page_of(s)?;
+    worker_module(s, &page)?.get_atom("container")
 }
 
-fn worker_module<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
-    let page = crate::target::page_of(s)?;
-    let holder = crate::worker_scope::module_holder(s, &page)?;
+fn worker_module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
+    let holder = crate::worker_scope::module_holder(s, page)?;
     if let Some(existing) = s.get_hidden(holder, KEY)?.and_then(|v| v.as_object()) {
         return Ok(existing);
     }
@@ -3952,7 +3955,7 @@ where
 /// Exposes `[Exposed=(Window,Worker), SecureContext]` Service Worker interfaces on a
 /// secure dedicated or shared worker global.
 pub(crate) fn install_worker_globals(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
-    let m = worker_module(s)?;
+    let m = worker_module(s, page)?;
     for name in ["ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration", "NavigationPreloadManager"] {
         replace(s, page, name, m.get_atom(name)?)?;
     }

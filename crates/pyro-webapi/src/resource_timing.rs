@@ -447,7 +447,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     // (and `redirectStart`), and is exposed whatever the Timing-Allow-Origin check says.
     if let Some(worker) = t.worker_start {
         e.worker_start = ms(worker).max(e.worker_router_evaluation_start).max(start).max(0.1);
-        e.fetch_start = e.worker_start;
+        e.fetch_start = after(e.worker_start, t.fetch_start);
     } else if e.worker_cache_lookup_start > 0.0 {
         e.fetch_start = e.fetch_start.max(e.worker_cache_lookup_start);
     } else if e.worker_router_evaluation_start > 0.0 {

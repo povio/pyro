@@ -4302,6 +4302,7 @@
     makeFileSystemEntry,
     ContentIndex,
     makeContentIndex,
+    makePushManager: () => new PushManager(token),
     MIDIInputMap,
     MIDIOutputMap,
     MIDIPort,

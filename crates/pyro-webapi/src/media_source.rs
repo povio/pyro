@@ -592,5 +592,6 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         .value(),
     )?;
     crate::video_decoder::install_queue_tasks(s, &methods)?;
+    methods.set_atom("isWorker", s.boolean(crate::worker_scope::is_worker(s)))?;
     Ok(methods)
 }
