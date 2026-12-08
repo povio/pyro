@@ -950,6 +950,17 @@
       handledSettled(d, new TypeErrorC('The fetch event was canceled without a response'));
       native.failFetch(job.id, 'The fetch event was canceled without a response');
     } else {
+      if (job.bodyFromStream) {
+        const reqBody = job.request && job.request.body;
+        if (reqBody !== null && reqBody !== undefined) {
+          if (job.request.bodyUsed || reqBody.locked) {
+            handledSettled(d, new TypeErrorC('The fetch event fell back to network with a used request body'));
+            native.failFetch(job.id, 'The fetch event fell back to network with a used request body');
+            return;
+          }
+          reqBody.cancel().then(() => {}, () => {});
+        }
+      }
       handledSettled(d);
       native.passthrough(job.id);
     }

@@ -655,6 +655,16 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
                 }
             });
             PRELOADS.with(|preloads| preloads.borrow_mut().insert(key, buffer));
+            let sink = match crate::target::page_of(s) {
+                Ok(page) => crate::resource_timing::timed_sink(
+                    &page,
+                    crate::resource_timing::Initiator::Navigation,
+                    &request.url,
+                    false,
+                    sink,
+                ),
+                Err(_) => sink,
+            };
             job.net.fetch_with_id(job.net.next_request_id(), request, sink);
             true
         });
@@ -1382,6 +1392,7 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         }
     }
     let is_navigation = request.mode == pyro_net::RequestMode::Navigate;
+    let body_from_stream = request.body_from_stream;
     let preload = job.preload.clone();
     {
         let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1398,6 +1409,7 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         let job = s.object();
         job.set_atom("id", s.number(key as f64))?;
         job.set_atom("request", value)?;
+        job.set_atom("bodyFromStream", s.boolean(body_from_stream))?;
         job.set_atom("clientId", s.string(&client))?;
         job.set_atom("resultingClientId", s.string(&resulting))?;
         job.set_atom("isNavigation", s.boolean(is_navigation))?;

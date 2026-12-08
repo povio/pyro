@@ -58,6 +58,7 @@ pub enum Initiator {
     Track,
     Ping,
     Body,
+    Navigation,
     EarlyHints,
     Other,
 }
@@ -83,6 +84,7 @@ impl Initiator {
             Initiator::Track => "track",
             Initiator::Ping => "ping",
             Initiator::Body => "body",
+            Initiator::Navigation => "navigation",
             Initiator::EarlyHints => "early-hints",
             Initiator::Other => "other",
         }
@@ -479,9 +481,8 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         // page's own worker still comes first). SECURITY: `fetchStart` was the final hop's start, which leaked
         // the redirect hops' duration past the TAO check. Chrome does the same.
         // Body sizes (encodedBodySize/decodedBodySize) are CORS-protected, not TAO-protected: a CORS-same-origin
-        // response exposes them even when Timing-Allow-Origin fails (unless handled by a Service Worker,
-        // where a filtered response without TAO hides body sizes).
-        if r.cors_same_origin && !r.opaque && t.worker_start.is_none() {
+        // response exposes them even when Timing-Allow-Origin fails (including on Service Worker passthrough).
+        if r.cors_same_origin && !r.opaque {
             e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
             e.decoded_body_size = r.decoded;
         }
