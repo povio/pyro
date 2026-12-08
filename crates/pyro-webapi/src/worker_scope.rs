@@ -2328,7 +2328,7 @@ impl JsClass for WorkerGlobalScope {
             "onunhandledrejection" => "unhandledrejection",
         );
         // Made on first use, as in a window.
-        def.accessor(
+        def.global_value_accessor(
             "EventSource",
             |s, g| crate::event_source::global(s, &g.target.page, "EventSource"),
             |s, g, value| crate::event_source::replace(s, &g.target.page, "EventSource", value),
@@ -2807,6 +2807,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if !page.is_cross_origin_isolated() {
         s.global().delete("SharedArrayBuffer")?;
     }
+    s.global().delete("UserActivation")?;
     // HTML agent formalism: ServiceWorkerGlobalScope's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
     if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
         let _ = s.eval(

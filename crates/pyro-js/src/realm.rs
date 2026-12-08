@@ -3865,7 +3865,7 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         // properties object, which inherits from EventTarget.prototype, as in WebIDL. Without it
         // the chain stays global -> named properties object -> Object.prototype, and
         // `installGlobal` emulates the rest.
-        if name == "Window" && chain.len() >= 2 {
+        if chain.len() >= 2 {
             if let Some(set) = sys::spi::get().set_named_properties_chain {
                 let interface = realm.interface_object(scope, 0, gid)?.as_object();
                 let parent = realm.interface_object(scope, 0, chain[chain.len() - 2])?.as_object();

@@ -1178,7 +1178,7 @@
         d.reject(e);
       },
     });
-    return d.promise;
+    return then(d.promise, (r) => r);
   };
   const iterReturn = (state, value) => {
     if (state.finished) return resolved(result(value, true));
