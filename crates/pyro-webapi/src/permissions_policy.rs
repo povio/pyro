@@ -845,10 +845,7 @@ pub fn check_feature(s: &Scope<'_>, page: &Rc<PageDom>, feature: &str) -> bool {
 fn report_violation(s: &Scope<'_>, page: &Rc<PageDom>, feature: &str, disposition: &str, report_to: Option<String>) {
     let url = crate::csp_report::strip_url_for_report(&page.document_url());
     // The calling script's location, from the innermost page frame of the stack (reporting.js).
-    let location = crate::reporting::MODULE
-        .helper(s, page, "callerSource", &[])
-        .ok()
-        .and_then(|v| v.as_string())
+    let location = crate::reporting::caller_source_json(s, page, &url)
         .and_then(|text| serde_json::from_str::<Json>(&text).ok())
         .and_then(|v| match v {
             Json::Object(o) => Some(o),

@@ -722,7 +722,7 @@ impl JsClass for Window {
                 (Some(host), Some(key))
                     if !host.page_dom(key).is_some_and(|active| Rc::ptr_eq(&active, &w.target.page)) => {}
                 (Some(host), Some(key)) => {
-                    crate::frames::post_message(s, &a, crate::frames::incumbent_window(), &host, key)?
+                    crate::frames::post_message(s, &a, crate::frames::incumbent_window_for(s, &host), &host, key)?
                 }
                 _ => pyro_webapi::window::post_message_to_self(s, &w.target.page, &a)?,
             }

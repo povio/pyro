@@ -3229,6 +3229,68 @@ fn cross_window<'s>(
     Ok(proxy.value())
 }
 
+/// Strips a trailing `:line:col` suffix from a JSC stack frame location (`url:line:col` -> `url`).
+fn strip_stack_line_col(loc: &str) -> &str {
+    let Some((before_col, col)) = loc.rsplit_once(':') else { return loc };
+    if col.is_empty() || !col.bytes().all(|b| b.is_ascii_digit()) {
+        return loc;
+    }
+    let Some((before_line, line)) = before_col.rsplit_once(':') else { return loc };
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return loc;
+    }
+    before_line
+}
+
+/// Returns the bottom-most JavaScript stack frame URL (without `:line:col`), skipping trailing
+/// `[native code]` frames. Returns `None` if the bottom-most JS frame has no URL (`eval code@`)
+/// or belongs to `pyro://`.
+fn bottom_js_stack_url(stack: &str) -> Option<&str> {
+    for line in stack.lines().rev() {
+        let rest = line.split_once('@').map_or(line, |(_, r)| r);
+        if rest == "[native code]" {
+            continue;
+        }
+        let url = strip_stack_line_col(rest);
+        if url.is_empty() || url.starts_with("pyro://") {
+            return None;
+        }
+        return Some(url);
+    }
+    None
+}
+
+/// Resolves the incumbent window for `window.postMessage` on `host`. When JSC drains microtasks at
+/// the end of a child frame's callback (before `EntryGuard` drops), `entry_realm()` still names
+/// that finished child frame even though a Promise/async continuation of another frame is running;
+/// if `entry`'s document never executed the bottom-most JS stack frame URL and a unique frame on
+/// `host` did, use that frame instead.
+pub(crate) fn incumbent_window_for(s: &pyro_js::Scope<'_>, host: &Rc<FrameHost>) -> Option<(Rc<FrameHost>, FrameKey)> {
+    let (entry_host, entry_key) = incumbent_window()?;
+    if host.children.borrow().is_empty() && Rc::ptr_eq(&entry_host, host) {
+        return Some((entry_host, entry_key));
+    }
+    let stack = s.current_stack().ok()?;
+    let Some(bottom_url) = bottom_js_stack_url(&stack) else {
+        return Some((entry_host, entry_key));
+    };
+    if entry_host.page_dom(entry_key).is_some_and(|dom| dom.matches_script_url_base(bottom_url)) {
+        return Some((entry_host, entry_key));
+    }
+    let mut keys: Vec<FrameKey> = vec![FrameKey::from(host.page)];
+    keys.extend(host.children.borrow().keys().map(|id| FrameKey { page: host.page, child: Some(*id) }));
+    let mut matched: Option<FrameKey> = None;
+    for key in keys {
+        if host.page_dom(key).is_some_and(|dom| dom.matches_script_url_base(bottom_url)) {
+            if matched.is_some() {
+                return Some((entry_host, entry_key));
+            }
+            matched = Some(key);
+        }
+    }
+    matched.map(|k| (host.clone(), k)).or(Some((entry_host, entry_key)))
+}
+
 /// The window whose script is running (HTML's incumbent global, as
 /// [`pyro_js::entry_realm`] approximates it): its frame host and key.
 pub(crate) fn incumbent_window() -> Option<(Rc<FrameHost>, FrameKey)> {
@@ -3291,8 +3353,18 @@ pub(crate) fn post_message<'s>(
     // Origins compared by key: an opaque origin ("null" serialized) equals only itself. The sender's origin is
     // the one of the document whose script runs (HTML: the incumbent settings object's), not the one the
     // frame shows now: a script of a document the frame left sends as that document.
-    let sender = pyro_js::entry_realm().unwrap_or_else(|| s.realm());
-    let incumbent_key = realm_origin_key(&sender).or_else(|| source_host.with_frame(source, frame_origin_key));
+    let entry = pyro_js::entry_realm();
+    let entry_matches_source = entry
+        .as_ref()
+        .and_then(|r| r.scope().ok())
+        .and_then(|sc| sc.global_data::<Window>().and_then(|w| Some((w.frame_host()?, w.frame_key()?))))
+        .is_some_and(|(eh, ek)| Rc::ptr_eq(&eh, &source_host) && ek == source);
+    let incumbent_key = if entry_matches_source {
+        entry.as_ref().and_then(realm_origin_key)
+    } else {
+        None
+    }
+    .or_else(|| source_host.with_frame(source, frame_origin_key));
     let call = pyro_webapi::window_message::post_message_args(s, a, incumbent_key.as_deref().unwrap_or("opaque:gone"))?;
     let found = host.with_frame(target, |f| Some((f.page_dom.clone()?, f.main_realm()?.clone(), frame_origin_key(f))));
     // A window whose document is gone receives nothing.

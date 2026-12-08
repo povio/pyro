@@ -194,10 +194,7 @@ fn report_violation(
     let url = crate::csp_report::strip_url_for_report(&page.document_url());
     let location = if source_override.is_none() {
         s.and_then(|s| {
-            crate::reporting::MODULE
-                .helper(s, page, "callerSource", &[])
-                .ok()
-                .and_then(|v| v.as_string())
+            crate::reporting::caller_source_json(s, page, &url)
                 .and_then(|text| serde_json::from_str::<Json>(&text).ok())
                 .and_then(|v| match v {
                     Json::Object(o) => Some(o),

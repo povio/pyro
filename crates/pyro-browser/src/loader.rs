@@ -7616,6 +7616,7 @@ impl Browser {
         let eval_url = sanitized_url.as_deref().unwrap_or(url);
         let outer = bindings.as_ref().and_then(|dom| dom.current_script());
         if let Some(dom) = &bindings {
+            dom.note_executed_script(url);
             dom.set_executing_classic_script(element.node);
             pyro_webapi::trusted_types::sync_compile_strings(&scope, dom);
         }
@@ -7951,6 +7952,11 @@ impl Browser {
         // its registry key (`url`: its URL, or an inline module script's identity).
         // Its element's nonce too (CSP), read from the element.
         let bindings = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        if external {
+            if let Some(dom) = &bindings {
+                dom.note_executed_script(url);
+            }
+        }
         let options = element.as_ref().and_then(|e| {
             let info = e.dom.try_borrow().ok()?.script_info(e.node).ok()?;
             Some(ScriptFetch::of(&info).module_options(bindings.as_deref()))

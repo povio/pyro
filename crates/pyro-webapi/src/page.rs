@@ -205,6 +205,8 @@ pub struct PageDom {
     /// URLs of the classic scripts this document fetched (muted or not): what a `Profiler` of it may show of a
     /// cross-origin script (`crate::profiler`).
     fetched_scripts: RefCell<FxHashSet<String>>,
+    /// Base URLs (query and fragment stripped) of classic and module scripts executed in this document.
+    executed_scripts: RefCell<FxHashSet<String>>,
     /// The document's `Document-Policy` allows `js-profiling` (`crate::profiler`).
     js_profiling: Cell<bool>,
     /// HTML "has been revealed": the document's `pagereveal` event fired (`lifecycle::reveal`).
@@ -1795,6 +1797,7 @@ impl PageDom {
             muted_scripts: RefCell::new(FxHashSet::default()),
             sanitized_script_urls: RefCell::new(FxHashMap::default()),
             fetched_scripts: RefCell::new(FxHashSet::default()),
+            executed_scripts: RefCell::new(FxHashSet::default()),
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
             inbound_transition: Cell::new(None),
@@ -2926,6 +2929,25 @@ impl PageDom {
     /// Whether this document fetched the classic script at `url` itself.
     pub(crate) fn script_fetched(&self, url: &str) -> bool {
         self.fetched_scripts.borrow().contains(url)
+    }
+
+    /// Records the query-and-fragment-stripped URL of a script executed in this document.
+    pub fn note_executed_script(&self, url: &str) {
+        let bare = url.split(['?', '#']).next().unwrap_or(url);
+        if !bare.is_empty() {
+            let mut set = self.executed_scripts.borrow_mut();
+            if !set.contains(bare) {
+                set.insert(bare.to_owned());
+            }
+        }
+    }
+
+    /// Whether `base` (already stripped of query and fragment) matches this document's URL or any
+    /// script URL executed in it.
+    pub fn matches_script_url_base(&self, base: &str) -> bool {
+        let doc = self.document_url();
+        let doc_bare = doc.split(['?', '#']).next().unwrap_or(&doc);
+        doc_bare == base || self.executed_scripts.borrow().contains(base)
     }
 
     pub(crate) fn js_profiling_allowed(&self) -> bool {
