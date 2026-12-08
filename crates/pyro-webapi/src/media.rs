@@ -1691,7 +1691,7 @@ fn fetched(
             if !mode_ok {
                 with(page, node, |st| st.range_buf.clear());
                 Err(FORMAT_ERROR)
-            } else if seek.appending || (seek.start == 0 && r.status == 206 && r.partial.is_none()) {
+            } else if seek.appending || (seek.start == 0 && r.status == 206) {
                 let (buf, buf_len) = with(page, node, |st| {
                     let take = media_format::PREFIX_LIMIT.saturating_sub(st.range_buf.len()).min(r.body.len());
                     st.range_buf.extend_from_slice(&r.body[..take]);
@@ -1705,7 +1705,7 @@ fn fetched(
                     }
                     PartProbe::Done(Err(e)) => {
                         if r.status == 206
-                            && r.partial.is_none()
+                            && r.partial.and_then(|p| p.total).is_none_or(|t| (buf_len as u64) < t)
                             && buf_len < media_format::PREFIX_LIMIT
                             && seek.hops < 16
                         {
