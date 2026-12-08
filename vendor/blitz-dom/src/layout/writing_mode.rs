@@ -303,8 +303,7 @@ impl LayoutPassState<'_> {
             && inputs.known_dimensions.width.is_none()
             && is_intrinsic_inline_measurement
             && !placed_by_block_container
-            && !(inputs.sizing_mode == taffy::SizingMode::ContentSize
-                && self.nodes[dom_node_id(node_id)].flags.is_table_root())
+            && inputs.sizing_mode != taffy::SizingMode::ContentSize
         {
             // pyro: the parent measures the box in its own block axis, the box's inline axis (a
             // table's row heights, a grid's or a flex row's cross sizes): the box contributes the

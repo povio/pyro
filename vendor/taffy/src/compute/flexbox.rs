@@ -61,6 +61,9 @@ struct FlexItem {
     /// resolved by measuring the item (`resolve_size_keyword`)
     min_size_keyword: Size<Dimension>,
     max_size_keyword: Size<Dimension>,
+    /// pyro: whether each axis's authored `min-*` size was `auto` (an unresolvable percentage
+    /// `min-*` size is not `auto` and behaves as `0`, not automatic minimum size).
+    min_size_is_auto: Size<bool>,
     /// pyro: `visibility: collapse`, a collapsed flex item (css-flexbox-1 §4.4)
     collapse: bool,
     /// pyro: a collapsed item's strut, the cross size of its line in the layout round with every item in
@@ -1351,6 +1354,7 @@ fn generate_anonymous_flex_items(
             is_table: child_style.is_table(),
             min_size_keyword: child_style.min_size_keyword(),
             max_size_keyword: child_style.max_size_keyword(),
+            min_size_is_auto: child_style.min_size().map(|d| d.is_auto()),
             collapse: child_style.is_collapsed(),
             strut: None,
 
@@ -1594,7 +1598,9 @@ fn determine_flex_base_size(
                 // as wide as the available space, it made a column container sized to its content as wide
                 // as that space, and the item as tall (WPT `flex-item-transferred-sizes-padding-*`,
                 // `inline-flex-column-image-load`)
-                if child_cross_size_is_definite || (child.aspect_ratio.is_none() && child.natural_ratio.is_none()) {
+                if child_cross_size_is_definite
+                    || (!dir.is_row() && child.aspect_ratio.is_none() && child.natural_ratio.is_none())
+                {
                     ckd.set_cross(dir, cross_axis_available_space.into_option());
                 }
             }
@@ -1831,6 +1837,12 @@ fn determine_flex_base_size(
         // be set to their usual values in the cross axis so that wrapping content can wrap correctly.
         //
         // See https://drafts.csswg.org/css-sizing-3/#min-percentage-contribution
+        if child.min_size.main(dir).is_none()
+            && !child.min_size_is_auto.main(dir)
+            && !child.min_size_keyword.main(dir).is_sizing_keyword()
+        {
+            child.min_size.set_main(dir, Some(0.0));
+        }
         let style_min_main_size =
             child.min_size.or(child.overflow.map(Overflow::maybe_into_automatic_min_size).into()).main(dir);
 

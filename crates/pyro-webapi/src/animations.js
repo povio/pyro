@@ -1458,6 +1458,7 @@
       const st = brand(effects, this, 'a KeyframeEffect');
       const c = String(value);
       if (COMPOSITES.includes(c)) st.composite = c;
+      if (st.animation) override(st.animation, 'composite');
       effectChanged(st);
     }
     get iterationComposite() { return brand(effects, this, 'a KeyframeEffect').iterationComposite; }
@@ -2689,8 +2690,17 @@
     return a;
   }
 
+  function cssPhaseForEvent(a) {
+    if (playStateOf(a) === 'idle') return 'idle';
+    if (!a.effect) return a.startTime !== null || a.holdTime !== null ? 'after' : 'idle';
+    const c = computedTimingOf(a.effect);
+    return c.phase === 'none' ? 'idle' : c.phase;
+  }
+
   function setEffect(a, effect) {
     if (a.effect === effect) return;
+    const trackCssEvents = a.css === CSS_ANIMATION && a.cssId != null && !a.scrollDriven;
+    const wasPhase = trackCssEvents ? cssPhaseForEvent(a) : null;
     if (effect && effect.animation && effect.animation !== a) {
       const other = effect.animation;
       other.effect = null;
@@ -2700,6 +2710,14 @@
     a.effect = effect;
     if (effect) effect.animation = a;
     updateFinished(a, false, false);
+    if (trackCssEvents) {
+      const newPhase = cssPhaseForEvent(a);
+      if (wasPhase === 'active' && newPhase !== 'active') {
+        native.fireCssEvent(a.cssId, 'animationend');
+      } else if (wasPhase !== 'active' && newPhase === 'active') {
+        native.fireCssEvent(a.cssId, 'animationstart');
+      }
+    }
     // A new effect that is finished and fills replaces what it covers, at the next "update
     // animations and send events" (and may itself be replaced by what already covers it).
     if (effect && playStateOf(a) === 'finished') replaceAtNextFrame(a);
@@ -2843,12 +2861,13 @@
     map.set(key, timeline);
     return timeline;
   }
-  function cssRun([id, target, transition, name, start, delay, duration, iterations, direction, fill, easing, held, pseudo, timelineText, trigger, keyframeEasing, generation]) {
+  function cssRun([id, target, transition, name, start, delay, duration, iterations, direction, fill, easing, held, pseudo, timelineText, trigger, keyframeEasing, generation, composition]) {
     // The engine hands over computed easings; one it could not compute is
     // the initial `ease`, as an easing invalid at computed-value time is.
     let parsed;
     try { parsed = parseEasing(easing); } catch { parsed = parseEasing('ease'); }
     const timing = { delay, duration, iterations, fill, direction, easing: parsed.text };
+    if (composition && COMPOSITES.includes(composition)) timing.composite = composition;
     // (A run on the target's `::before`/`::after`: its effect's pseudo-element.)
     if (pseudo !== null && pseudo !== undefined) timing.pseudoElement = pseudo;
     const scrollDriven = timelineText !== null && timelineText !== undefined;
@@ -3483,7 +3502,7 @@
     const a = animations.get(object);
     if (a.css !== CSS_ANIMATION) return cssFollowPlayState(a, run);
     const ov = a.overrides || new Set();
-    const [, target, , , , delay, duration, iterations, direction, fill, , held, pseudo, timelineText, trigger] = run;
+    const [, target, , , , delay, duration, iterations, direction, fill, , held, pseudo, timelineText, trigger, , , composition] = run;
     // A new `animation-trigger` or timeline trigger (its text, or the element declaring it: the
     // trigger's timeline follows that element) binds the run to it anew; none, or a run that
     // became scroll-driven (no trigger applies to it), unbinds it.
@@ -3558,6 +3577,10 @@
       for (const f of Object.keys(want)) {
         if (ov.has('timing:' + f) || a.effect.timing[f] === want[f]) continue;
         a.effect.timing = { ...a.effect.timing, [f]: want[f] };
+        changed = true;
+      }
+      if (composition && COMPOSITES.includes(composition) && !ov.has('composite') && a.effect.composite !== composition) {
+        a.effect.composite = composition;
         changed = true;
       }
       if (changed) timingChanged(a);

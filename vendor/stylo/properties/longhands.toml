@@ -2614,6 +2614,42 @@ animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-ui-4/#propdef-user-select"
 affects = ""
 
+[nav-down]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-down"
+affects = ""
+
+[nav-left]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-left"
+affects = ""
+
+[nav-right]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-right"
+affects = ""
+
+[nav-up]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-up"
+affects = ""
+
 [-moz-force-broken-image-icon]
 type = "BoolInteger"
 initial = "computed::BoolInteger::zero()"

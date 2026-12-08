@@ -72,6 +72,8 @@ pub(crate) struct Timeline {
     /// 1 for a transition.
     pub(crate) iterations: f64,
     el: NodeId,
+    /// Connect generation of `el` when this run started; a disconnect/re-parenting bumps it.
+    connect_gen: u64,
     /// Its target's `::before`/`::after` (`None`: the element itself).
     pseudo: Option<PseudoElement>,
     /// A CSS animation driven by a scroll or view progress timeline: no time-based events, and the
@@ -278,6 +280,7 @@ pub(crate) struct Run {
     /// timing function applies per keyframe).
     pub easing: String,
     pub keyframe_easing: String,
+    pub composition: String,
     /// The local time an animation paused by its style holds.
     pub paused_at: Option<f64>,
     /// pyro: an animation's `animation-trigger` item (`<name> <action>...`), the element declaring
@@ -606,18 +609,19 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
             planned.push(event("animationstart", at_ms, (-delay).max(0.0), 1));
         }
     }
-    if !iterations.is_finite() {
-        return;
-    }
     if duration > 0.0 && moving {
         // Boundaries behind it fire nothing: a negative delay passed them,
         // or it was resumed or sought past them.
         let boundaries = (1..).map(|k| k as f64).take_while(|k| *k < iterations);
         let ahead = boundaries.filter(|k| delay + k * duration > local && *k as u32 + 1 > progress);
-        for k in ahead.take(MAX_ITERATIONS) {
+        let limit = if iterations.is_finite() { MAX_ITERATIONS } else { 32 };
+        for k in ahead.take(limit) {
             let at_ms = (delay + k * duration - local) / rate;
             planned.push(event("animationiteration", at_ms, k * duration, k as u32 + 1));
         }
+    }
+    if !iterations.is_finite() {
+        return;
     }
     let active = duration * iterations;
     if let Some(at_ms) = at(delay + active) {
@@ -728,7 +732,9 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         let mut previous: Vec<_> = animations.drain(..).map(Some).collect();
         let mut occurrences = FxHashMap::default();
         for (index, run) in previous.iter().flatten().enumerate() {
-            occurrences.entry((run.el, run.pseudo, run.name.clone())).or_insert_with(Vec::new).push(index);
+            if dom.animated_connect_gen(run.el) == Some(run.connect_gen) {
+                occurrences.entry((run.el, run.pseudo, run.name.clone())).or_insert_with(Vec::new).push(index);
+            }
         }
         let matches: Vec<_> = wanted
             .into_iter()
@@ -871,6 +877,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 duration_ms: animation.duration_ms,
                 iterations: animation.iterations,
                 el,
+                connect_gen: dom.track_animated_node(el),
                 pseudo,
                 driven: timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index),
                 timeline_none: timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index),
@@ -1031,7 +1038,7 @@ pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
     }
     let planned = {
         let Ok(animations) = page.animation_events.animations.try_borrow() else { return };
-        let Some(t) = animations.iter().find(|t| t.id == id && t.driven) else { return };
+        let Some(t) = animations.iter().find(|t| t.id == id) else { return };
         Planned {
             el: t.el,
             pseudo: pseudo_name(t.pseudo),
@@ -1157,6 +1164,7 @@ pub(crate) fn runs(page: &Rc<PageDom>) -> Vec<Run> {
                     false => "linear".to_owned(),
                 },
                 keyframe_easing: style.and_then(|s| s.easing.as_deref()).map_or_else(|| "ease".into(), pyro_dom::timing::shown_easing),
+                composition: style.map_or("replace", |s| s.composition.as_str()).to_owned(),
                 paused_at: t.paused_at,
                 trigger: t.timing.as_ref().and_then(|timing| {
                     let item = timing.trigger.clone()?;
@@ -2477,6 +2485,7 @@ fn start_transitions_of(
                 duration_ms,
                 iterations: 1.0,
                 el,
+                connect_gen: dom.track_animated_node(el),
                 pseudo,
                 driven: false,
                 timeline_none: false,

@@ -1853,6 +1853,24 @@ impl Geometry {
                 }
             }
         }
+        if acc.is_none() {
+            if let Some(dom_idx) = context.row_groups.iter().position(|g| g.node_id == group) {
+                if let Some(&(_, start_y, _)) =
+                    context.empty_group_boxes.borrow().iter().find(|&&(idx, _, _)| idx == dom_idx)
+                {
+                    let grid_top = context.grid_box.borrow().map_or(0.0, |(top, _)| f64::from(top));
+                    let local = Rect::new(
+                        columns.0,
+                        f64::from(start_y) + grid_top,
+                        columns.0,
+                        f64::from(start_y) + grid_top,
+                    ) + group_offset;
+                    let b = LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed);
+                    let (x, y) = (unit(b.x), unit(b.y));
+                    acc = Some(Rect::new(x, y, x, y));
+                }
+            }
+        }
         Some(acc.map(|r| (r, fragmented.then_some(first_origin).flatten())))
     }
 

@@ -247,6 +247,10 @@ pub struct Dom {
     walk: Vec<Walk>,
     /// Lazily-built Euler-tour `(enter, exit)` + `subtree_mask` cache (`select_query::EulerWalk`).
     pub(crate) euler_cache: std::cell::RefCell<Option<crate::select_query::EulerWalk>>,
+    /// Per-element connect generation for active CSS animations/transitions: bumped when an
+    /// animated element (or any ancestor) is disconnected from the document, even if re-parented
+    /// in the same task.
+    animated_nodes: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u64>>,
     /// True once any tree scope has lazily materialized its [`SemanticIndex`].
     /// False by default so non-semantic pages pay a single bool check on mutations.
     pub(crate) has_semantic_index: std::cell::Cell<bool>,
@@ -533,6 +537,7 @@ impl Dom {
             slots: Vec::new(),
             walk: Vec::new(),
             euler_cache: std::cell::RefCell::new(None),
+            animated_nodes: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
             free_elements: Vec::new(),
@@ -4294,6 +4299,9 @@ impl Dom {
         self.top_layer_before_remove(node);
         self.validation_bubble_before_remove(node);
         let disconnect = self.reactions.any_custom && self.is_connected_idx(parent);
+        if self.is_connected_idx(node) && !self.animated_nodes.borrow().is_empty() {
+            self.disconnect_animated_nodes(node);
+        }
         self.note_removal(node);
         self.add_transient_observers(parent, node);
         if !self.live_ranges.is_empty() {
@@ -4325,6 +4333,42 @@ impl Dom {
         self.candidates.push(node);
     }
 
+    /// Whether `i` is `ancestor` or a descendant of `ancestor` (including across shadow hosts).
+    fn is_inclusive_descendant_idx(&self, mut i: u32, ancestor: u32) -> bool {
+        loop {
+            if i == ancestor {
+                return true;
+            }
+            let p = self.n(i).parent;
+            i = match &self.n(i).kind {
+                NodeKind::Fragment(f) if p == NIL && f.shadow.is_some() => f.host,
+                _ => p,
+            };
+            if i == NIL {
+                return false;
+            }
+        }
+    }
+
+    pub fn track_animated_node(&self, el: NodeId) -> u64 {
+        *self.animated_nodes.borrow_mut().entry(el).or_insert(0)
+    }
+
+    pub fn animated_connect_gen(&self, el: NodeId) -> Option<u64> {
+        self.animated_nodes.borrow().get(&el).copied()
+    }
+
+    fn disconnect_animated_nodes(&self, removed: u32) {
+        let mut map = self.animated_nodes.borrow_mut();
+        for (&el, gen) in map.iter_mut() {
+            if let Ok((el_idx, _)) = self.live(el) {
+                if self.is_inclusive_descendant_idx(el_idx, removed) {
+                    *gen += 1;
+                }
+            }
+        }
+    }
+
     /// HTML's focus fixup rule: when the focused element leaves the
     /// document (it is `node` or inside it, already unlinked), the document
     /// has no focused element any more (`activeElement` is the body). No
@@ -4335,22 +4379,7 @@ impl Dom {
             NodeKind::Document(d) if d.focused != NIL => d.focused,
             _ => return,
         };
-        let mut i = focused;
-        let inside = loop {
-            if i == node {
-                break true;
-            }
-            let p = self.n(i).parent;
-            // The top of a shadow tree continues at its host: removing the host removes the tree.
-            i = match &self.n(i).kind {
-                NodeKind::Fragment(f) if p == NIL && f.shadow.is_some() => f.host,
-                _ => p,
-            };
-            if i == NIL {
-                break false;
-            }
-        };
-        if !inside {
+        if !self.is_inclusive_descendant_idx(focused, node) {
             return;
         }
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
