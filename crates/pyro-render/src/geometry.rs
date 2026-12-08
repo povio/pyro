@@ -987,7 +987,10 @@ impl Geometry {
                         None => (strip.x0, strip.x1),
                     };
                     let mut piece = Rect::new(x0, y0, x1, y1) + kurbo::Vec2::new(f.offset.x as f64, f.offset.y as f64);
-                    if y1 == f64::from(f.end) && columns.owner_spends_slot(chain[0].id, f.end) {
+                    if y1 == f64::from(f.end)
+                        && (columns.owner_spends_slot(chain[0].id, f.end)
+                            || (!for_hit && strip.y1 > f64::from(f.end) + 0.5))
+                    {
                         piece.y1 = piece.y1.max(f64::from(f.top + f.height));
                     }
                     out.push((piece, (strip.height() > 0.0).then_some(y1 - y0)));

@@ -834,6 +834,11 @@ pub(crate) const EPUB_ALIASES: &[(&str, &str)] = &[
     ("epubWritingMode", "writing-mode"),
     ("fontWidth", "font-width"),
     ("font-width", "font-width"),
+    ("scrollSnapMargin", "scroll-margin"),
+    ("scrollSnapMarginBottom", "scroll-margin-bottom"),
+    ("scrollSnapMarginLeft", "scroll-margin-left"),
+    ("scrollSnapMarginRight", "scroll-margin-right"),
+    ("scrollSnapMarginTop", "scroll-margin-top"),
 ];
 
 #[cfg(test)]
