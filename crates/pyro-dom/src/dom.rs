@@ -3171,6 +3171,9 @@ impl Dom {
             if parent == NIL {
                 return matches!(self.n(cur).kind, NodeKind::Document(_));
             }
+            if self.html_local(parent).is_some_and(|l| matches!(&**l, "video" | "audio")) {
+                return false;
+            }
             if self.n(parent).element().is_some_and(|e| e.shadow_root != NIL) {
                 let Some(slot) = self.find_slot(cur, false) else { return false };
                 cur = slot;

@@ -7537,6 +7537,17 @@ pub fn dispatch_touch(
                             return;
                         }
                         page.touch_long_press_fired.set(true);
+                        let is_interest_btn = {
+                            let dom = page.dom.borrow();
+                            let key = pyro_dom::snapshot::render_key(lp_target);
+                            page.layout()
+                                .synced_geometry_source(&dom)
+                                .and_then(|g| g.generated_hit(key, lp_x, lp_y))
+                                == Some(pyro_dom::geometry::GeneratedHit::InterestButton)
+                        };
+                        if is_interest_btn {
+                            crate::interest::touch_tap_interest_button(&page, lp_target);
+                        }
                         if let Some(k) = key_of(&page, lp_target) {
                             let ev = EventCore::trusted(&page, EventInterface::PointerEvent, "contextmenu", true, true);
                             {
