@@ -3872,12 +3872,14 @@ impl Browser {
                 reload: matches!(history, HistoryHandling::Reload),
                 history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
                 prerender: delayed_prerender,
-                user_activated: self.doc(page).is_some_and(|p| {
-                    p.main_frame
-                        .page_dom
-                        .as_ref()
-                        .and_then(|d| d.take_next_navigation_user_activated())
-                        .unwrap_or_else(|| p.nav.directive_gesture.get() == Some(true))
+                user_activated: opts.user_activated.unwrap_or_else(|| {
+                    self.doc(page).is_some_and(|p| {
+                        p.main_frame
+                            .page_dom
+                            .as_ref()
+                            .and_then(|d| d.take_next_navigation_user_activated())
+                            .unwrap_or_else(|| p.nav.directive_gesture.get() == Some(true))
+                    })
                 }),
             }),
             parser_priority: false,

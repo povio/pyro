@@ -1540,7 +1540,7 @@ impl FrameHost {
     fn initial_iframe_load(&self, node: NodeId, parent: FrameKey) -> InitialIframeLoad {
         let dom = self.dom.borrow();
         let Ok(el) = dom.element(node) else { return InitialIframeLoad::Navigate };
-        if !el.is_html() || &*el.name.local != "iframe" || el.attr("srcdoc").is_some() {
+        if !el.is_html() || !matches!(&*el.name.local, "iframe" | "frame") || (&*el.name.local == "iframe" && el.attr("srcdoc").is_some()) {
             return InitialIframeLoad::Navigate;
         }
         let src = el.attr("src");
@@ -1646,13 +1646,17 @@ impl FrameHost {
             .is_some_and(|(entry, own)| Rc::ptr_eq(&entry, &own));
         let completely_loaded = !own_script
             || self.frame(key).is_some_and(|f| f.loaded && f.page_dom.as_ref().is_none_or(|dom| dom.is_completely_loaded()));
+        let queued_user_activated = self.page_dom(parent).is_some_and(|d| d.window_open_user_gesture())
+            || pyro_js::entry_realm()
+                .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
+                .is_some_and(|d| d.window_open_user_gesture());
         nav.attributes_queued.set(nav.attributes_queued.get() + 1);
         self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| {
             if let Some(mut doc) = b.doc_mut(key) {
                 doc.pending_frame_attributes -= 1;
                 doc.nav.attributes_run.set(doc.nav.attributes_run.get() + 1);
             }
-            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded, queued_sandbox);
+            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded, queued_sandbox, queued_user_activated);
             b.maybe_fire_load(parent);
         });
     }
@@ -3593,7 +3597,7 @@ impl Browser {
         );
         self.maybe_fire_load(key);
     }
-    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>) {
+    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>, queued_user_activated: bool) {
         let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
         // The cancel marker belongs to this queued processing: taken before any early return, so
         // a stale one cannot swallow a later lazy navigation of the frame.
@@ -3843,6 +3847,7 @@ impl Browser {
                             .page_dom
                             .as_ref()
                             .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned)),
+                        user_activated: Some(queued_user_activated),
                     },
                     handling,
                 )
@@ -4064,6 +4069,7 @@ impl Browser {
             initiator_document: None,
             initiator_csp,
             initiator_base_url: about_base_url,
+            user_activated: None,
         };
         self.emit(
             key.page,
@@ -4163,6 +4169,7 @@ impl Browser {
             initiator_document: None,
             initiator_csp: None,
             initiator_base_url: None,
+            user_activated: None,
         };
         self.emit(
             key.page,

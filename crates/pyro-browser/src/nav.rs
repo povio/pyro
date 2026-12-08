@@ -1667,6 +1667,7 @@ impl PageNav {
                 // target takes it).
                 initiator_csp: source.csp,
                 initiator_base_url: source.base_url,
+                user_activated: None,
             };
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
@@ -2816,6 +2817,7 @@ fn apply_traversal(
             initiator_document: source_doc,
             initiator_csp: entry.facts.local_csp.clone(),
             initiator_base_url: entry.facts.about_base_url.clone(),
+            user_activated: None,
         };
         if let Some(policy) = entry.facts.local_required_csp.clone() {
             b.set_traverse_local_required_csp(page, policy);

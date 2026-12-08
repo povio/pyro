@@ -496,6 +496,7 @@ impl Browser {
             // (A prerender's URL is a network one.)
             initiator_csp: None,
             initiator_base_url: None,
+            user_activated: None,
         };
         if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
             self.prerender_discard(id);
@@ -1134,6 +1135,7 @@ mod tests {
             initiator_document: Some(1),
             initiator_csp: None,
             initiator_base_url: None,
+            user_activated: None,
         }
     }
 

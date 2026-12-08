@@ -1953,6 +1953,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id())),
                 initiator_csp,
                 initiator_base_url,
+                user_activated: Some(user_gesture),
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )

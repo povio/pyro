@@ -429,6 +429,11 @@ impl PopupData {
             // `Request` (four crates). A placeholder referrer URL would leak into COOP reports.
             // A Picture-in-Picture window closes rather than show another document.
             let nav_doc = incumbent.as_deref().unwrap_or(&self.page);
+            let user_activated = nav_doc.window_open_user_gesture()
+                || self.popup.page().is_some_and(|p| p.window_open_user_gesture());
+            if let Some(target) = self.popup.page() {
+                target.set_next_navigation_user_activated(user_activated);
+            }
             self.popup.note_navigator(nav_doc, &resolved);
             let command = document_pip_command(
                 &self.popup,

@@ -1103,8 +1103,8 @@
             return deny(k);
           }
           if (isIndex(k)) return false;
-          // `opener` and `location` keep the stand-in's state too.
-          if (k === 'opener' || k === 'location') return reflectSet(standIn, k, v, standIn);
+          // `opener` keeps the stand-in's state too; `location` only while there is no live Window.
+          if (k === 'opener' || (k === 'location' && w === null)) return reflectSet(standIn, k, v, standIn);
           if (w === null) return reflectSet(expandos, k, v, expandos);
           return reflectSet(w, k, v, w);
         },

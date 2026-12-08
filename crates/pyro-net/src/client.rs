@@ -725,8 +725,8 @@ impl Shared {
             };
             h.insert(SEC_FETCH_DEST, HeaderValue::from_static(dest));
             // (A prefetch is not a user's navigation: no `Sec-Fetch-User`.)
-            if (req.user_activated || (site == FetchSite::None && !req.is_history_navigation))
-                && req.destination == Destination::Document
+            if ((req.user_activated && matches!(req.destination, Destination::Document | Destination::Iframe))
+                || (site == FetchSite::None && !req.is_history_navigation && req.destination == Destination::Document))
                 && !h.contains_key(SEC_PURPOSE)
             {
                 h.insert(SEC_FETCH_USER, HeaderValue::from_static("?1"));

@@ -266,6 +266,9 @@ pub struct NavigateOpts {
     /// The document base URL of the initiator (for `about:blank`) or parent (for `about:srcdoc`),
     /// snapshotted when the navigation starts or restored from history (`DocFacts::about_base_url`).
     pub initiator_base_url: Option<String>,
+    /// Override for `Sec-Fetch-User`: whether the navigation was initiated with user activation
+    /// (`None` falls back to the target document's pending/directive gesture).
+    pub user_activated: Option<bool>,
 }
 
 /// [`NavigateOpts::initiator_csp`] of a navigation to `url` that `initiator`'s document starts: its
@@ -288,6 +291,7 @@ impl NavigateOpts {
             initiator_document: None,
             initiator_csp: None,
             initiator_base_url: None,
+            user_activated: None,
         }
     }
 }
@@ -2240,6 +2244,7 @@ impl Browser {
                 initiator_document: None,
                 initiator_csp: None,
                 initiator_base_url: None,
+                user_activated: None,
             },
         )?;
         Ok(id)
