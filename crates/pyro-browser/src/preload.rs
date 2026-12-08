@@ -1014,7 +1014,7 @@ impl Browser {
                 }
                 // The link's own event comes through its waiter.
                 b.module_preloaded(page, &(finish_url, finish_mod_ty), result);
-            } else {
+            } else if outcome_kind != ResourceKind::Icon {
                 pyro_webapi::lifecycle::resource_loaded(&bindings, node, result.is_ok());
             }
         };

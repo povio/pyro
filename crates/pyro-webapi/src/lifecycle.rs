@@ -195,7 +195,7 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
     }
     let target = {
         let layout = owner.layout();
-        let dom = page.dom.borrow();
+        let dom = owner.dom.borrow();
         if !dom.is_connected(el).unwrap_or(false)
             || owner.had_url_target.get()
             || dom.url_target_element(doc).is_some()

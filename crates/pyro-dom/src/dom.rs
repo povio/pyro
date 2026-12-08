@@ -1499,7 +1499,21 @@ impl Dom {
     /// in tree order whose id is the URL's fragment, in the document tree.
     pub fn url_target_element(&self, doc: NodeId) -> Option<NodeId> {
         let id = self.document_data(doc).ok()?.url_target.clone()?;
-        self.get_element_by_id(doc, &id).ok().flatten()
+        if let Some(el) = self.get_element_by_id(doc, &id).ok().flatten() {
+            return Some(el);
+        }
+        // HTML "the indicated part of the document": fall back to the first `<a>`
+        // element whose `name` attribute matches the fragment.
+        if !self.is_xml_document(doc) {
+            return self.descendants(doc).ok()?.find(|&nid| {
+                self.element(nid).is_ok_and(|e| {
+                    e.is_html()
+                        && e.name.local == local_name!("a")
+                        && e.attr_local(&local_name!("name")) == Some(&*id)
+                })
+            });
+        }
+        None
     }
 
     /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths.

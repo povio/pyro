@@ -2597,6 +2597,7 @@
     if (cfg.rtcpMuxPolicy !== undefined) out.rtcpMuxPolicy = toEnum(cfg.rtcpMuxPolicy, MUX_POLICIES, `${what}: Failed to read the 'rtcpMuxPolicy' property from 'RTCConfiguration'`);
     if (cfg.targetLatency !== undefined) out.targetLatency = toEnum(cfg.targetLatency, ['lowest', 'none'], `${what}: Failed to read the 'targetLatency' property from 'RTCConfiguration'`);
     if (cfg.iceCandidatePoolSize !== undefined) out.iceCandidatePoolSize = toUnsigned(cfg.iceCandidatePoolSize, 8, `${what}: Failed to read the 'iceCandidatePoolSize' property from 'RTCConfiguration'`, true);
+    if (cfg.peerIdentity !== undefined) out.peerIdentity = '' + cfg.peerIdentity;
     if (cfg.alwaysNegotiateDataChannels !== undefined) out.alwaysNegotiateDataChannels = !!cfg.alwaysNegotiateDataChannels;
     if (cfg.encodedInsertableStreams !== undefined || cfg.forceEncodedVideoInsertableStreams !== undefined || cfg.forceEncodedAudioInsertableStreams !== undefined) {
       out.encodedInsertableStreams = !!(cfg.encodedInsertableStreams || cfg.forceEncodedVideoInsertableStreams || cfg.forceEncodedAudioInsertableStreams);

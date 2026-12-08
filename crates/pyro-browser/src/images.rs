@@ -1216,8 +1216,7 @@ impl Browser {
             let ok_status = (200..300).contains(&r.status);
             let body = &r.body[..r.body.len().min(MAX_IMAGE_BYTES)];
             if let Some((w, h)) = pyro_dom::image::dimensions(body) {
-                let (dx, dy) = pyro_raster::jpeg_exif_density(body);
-                exif_density = (f64::from(dx), f64::from(dy));
+                exif_density = pyro_raster::jpeg_exif_density_f64(body);
                 decodable = true;
                 raster = Some(r);
                 return Some(Some((w as f64, h as f64)));

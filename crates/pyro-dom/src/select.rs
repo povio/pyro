@@ -1010,16 +1010,25 @@ impl Dom {
     /// fragment, which the document keeps as an atom (`DocumentData::url_target`).
     fn is_url_target(&self, idx: u32) -> bool {
         let n = self.n(idx);
-        if let NodeKind::Document(d) = &self.n(n.owner_doc).kind {
-            if let Some(target_idx) = d.text_target {
-                return idx == target_idx;
-            }
+        let NodeKind::Document(d) = &self.n(n.owner_doc).kind else { return false };
+        if let Some(target_idx) = d.text_target {
+            return idx == target_idx;
         }
-        let Some(id) = n.element().and_then(|e| e.id_atom()) else { return false };
+        let Some(frag) = d.url_target.as_ref() else { return false };
+        let Some(e) = n.element() else { return false };
         if !n.in_document_tree() {
             return false;
         }
-        matches!(&self.n(n.owner_doc).kind, NodeKind::Document(d) if d.url_target.as_ref() == Some(id))
+        if e.id_atom() == Some(frag) {
+            return true;
+        }
+        if e.is_html() && e.name.local == local_name!("a") && e.attr_local(&local_name!("name")) == Some(&**frag) {
+            let owner_doc = self.id_of(n.owner_doc);
+            if !self.is_xml_document(owner_doc) {
+                return self.url_target_element(owner_doc) == Some(self.id_of(idx));
+            }
+        }
+        false
     }
 
     pub(crate) fn matches_state(&self, idx: u32, pc: &PseudoClass) -> bool {
