@@ -1853,6 +1853,27 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::PyroActiveViewTransitionScope => {
                 self.element_state().contains(ElementState::ACTIVE_VIEW_TRANSITION)
             }
+            NonTSPseudoClass::Paused => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::PAUSED)
+            }
+            NonTSPseudoClass::Playing => {
+                self.is_html_media_element() && !self.element_state().contains(ElementState::PAUSED)
+            }
+            NonTSPseudoClass::Seeking => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::SEEKING)
+            }
+            NonTSPseudoClass::Buffering => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::BUFFERING)
+            }
+            NonTSPseudoClass::Stalled => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::STALLED)
+            }
+            NonTSPseudoClass::Muted => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::MUTED)
+            }
+            NonTSPseudoClass::VolumeLocked
+            | NonTSPseudoClass::Future
+            | NonTSPseudoClass::Past => false,
             // pyro: a root whose view transition is active (pyro-dom's `view-transition-active`
             // token), and one of whose types is listed (`vt-types=`).
             NonTSPseudoClass::ActiveViewTransition => {
@@ -2076,6 +2097,12 @@ impl<'a> TElement for BlitzNode<'a> {
     type ConcreteNode = BlitzNode<'a>;
 
     type TraversalChildrenIterator = Traverser<'a>;
+
+    fn is_html_media_element(&self) -> bool {
+        self.element_data().is_some_and(|d| {
+            d.name.ns == markup5ever::ns!(html) && matches!(&*d.name.local, "audio" | "video")
+        })
+    }
 
     // pyro: the box of an element's `::before` or `::after` is that pseudo-element: the rules of
     // `::before::marker` / `::after::marker` are looked up for it (`layout::list`).

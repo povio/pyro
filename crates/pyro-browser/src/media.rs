@@ -50,15 +50,16 @@ impl Browser {
             return None;
         };
         use pyro_webapi::resource_timing::Initiator;
-        let (url, kind, crossorigin, initiator, part) = match request {
+        let (url, kind, crossorigin, initiator, part, on_progress) = match request {
             ElementRequest::Media(media) => (
                 media.url,
                 if media.video { ResourceKind::Video } else { ResourceKind::Audio },
                 media.crossorigin,
                 if media.video { Initiator::Video } else { Initiator::Audio },
                 Some(media.part),
+                media.on_progress,
             ),
-            ElementRequest::Track { url, crossorigin } => (url, ResourceKind::Track, crossorigin, Initiator::Track, None),
+            ElementRequest::Track { url, crossorigin } => (url, ResourceKind::Track, crossorigin, Initiator::Track, None, None),
         };
         let track = kind == ResourceKind::Track;
         let cors = crossorigin.is_some();
@@ -102,7 +103,8 @@ impl Browser {
             integrity: None,
             initiator_url: None,
         };
-        resource_loader.fetch_cancellable(
+        self.pending_part_progress = on_progress;
+        let result = resource_loader.fetch_cancellable(
             self,
             fetch,
             Box::new(move |b, result| {
@@ -117,6 +119,8 @@ impl Browser {
                     }));
                 }
             }),
-        )
+        );
+        self.pending_part_progress = None;
+        result
     }
 }

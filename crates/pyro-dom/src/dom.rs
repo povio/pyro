@@ -197,6 +197,22 @@ impl Default for NameCache {
     }
 }
 
+/// HTMLMediaElement selector state flags mirrored from `pyro-webapi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaCssState {
+    pub paused: bool,
+    pub seeking: bool,
+    pub buffering: bool,
+    pub stalled: bool,
+    pub muted: Option<bool>,
+}
+
+impl Default for MediaCssState {
+    fn default() -> Self {
+        Self { paused: true, seeking: false, buffering: false, stalled: false, muted: None }
+    }
+}
+
 /// HTML attributes reflecting a single invoker target.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvokerTarget {
@@ -415,6 +431,8 @@ pub struct Dom {
     /// pyro: `:target-current` (bit 0), `:target-before` (bit 1), `:target-after` (bit 2) states
     /// synced from the layout engine for `scroll-target-group: auto` links.
     pub(crate) scroll_target_states: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u8>>,
+    /// HTMLMediaElement CSS selector state per `<audio>`/`<video>` node.
+    pub(crate) media_css_states: rustc_hash::FxHashMap<NodeId, MediaCssState>,
     /// Only controls with registered ranges have an entry. Weak references
     /// let unobserved ranges die independently of their control.
     pub(crate) value_ranges: rustc_hash::FxHashMap<u32, Vec<std::rc::Weak<crate::forms::OpaqueRange>>>,
@@ -608,6 +626,7 @@ impl Dom {
             selection_hint: None,
             selection_tracked: std::cell::Cell::new(false),
             scroll_target_states: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
+            media_css_states: Default::default(),
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,
@@ -1010,6 +1029,38 @@ impl Dom {
             self.journal_floor.set(self.version);
         }
     }
+    /// Updates the CSS selector state of an `<audio>`/`<video>` element and bumps the DOM revision on change.
+    pub fn set_media_css_state(&mut self, id: NodeId, next: MediaCssState) {
+        let prev = self.media_css_states.get(&id).copied().unwrap_or_default();
+        if prev == next {
+            return;
+        }
+        if next == MediaCssState::default() {
+            self.media_css_states.remove(&id);
+        } else {
+            self.media_css_states.insert(id, next);
+        }
+        self.bump();
+    }
+
+    pub(crate) fn media_css_state(&self, id: NodeId) -> MediaCssState {
+        self.media_css_states.get(&id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn is_html_media_idx(&self, idx: u32) -> bool {
+        self.n(idx).element().is_some_and(|e| e.is_html() && matches!(&*e.name.local, "audio" | "video"))
+    }
+
+    pub(crate) fn matches_media_muted_idx(&self, idx: u32) -> bool {
+        if !self.is_html_media_idx(idx) {
+            return false;
+        }
+        let st = self.media_css_state(self.id_of(idx));
+        st.muted.unwrap_or_else(|| {
+            self.n(idx).element().is_some_and(|e| e.attr_local(&local_name!("muted")).is_some())
+        })
+    }
+
     /// Bumped only by node insertion/removal, attribute changes and
     /// character-data changes (not by form-control state, focus or hover),
     /// i.e. the mutations that invalidate XPath iterator results.

@@ -523,11 +523,21 @@ impl Browser {
     pub fn register_completion(&mut self, done: FetchDone) -> u64 {
         let id = self.next_completion_id();
         self.completions.insert(id, done);
+        if let Some(cb) = self.pending_part_progress.take() {
+            self.part_progress.insert(id, cb);
+        }
         id
+    }
+
+    pub(crate) fn part_progress(&mut self, id: u64) {
+        if let Some(cb) = self.part_progress.get(&id).cloned() {
+            cb();
+        }
     }
 
     /// Runs (once) the completion registered under `id`.
     pub fn complete_fetch(&mut self, id: u64, result: Result<Resource, String>) {
+        self.part_progress.remove(&id);
         if let Some(done) = self.completions.remove(&id) {
             done(self, result);
         }
@@ -1530,6 +1540,9 @@ impl ResourceLoader for NetLoader {
                         h.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse().ok());
                 }
                 head = Some(h);
+                if part.is_some() {
+                    let _ = handle.post(move |b: &mut Browser| b.part_progress(id));
+                }
             }
             pyro_net::ResponseEvent::Data(chunk) => {
                 if streaming {
@@ -1579,7 +1592,12 @@ impl ResourceLoader for NetLoader {
                 }
                 body.extend_from_slice(&chunk);
                 let Some(part) = part.as_ref() else { return };
-                let Some(keep) = body_cut(part, &body, total, &mut checked) else { return };
+                let Some(keep) = body_cut(part, &body, total, &mut checked) else {
+                    if !chunk.is_empty() {
+                        let _ = handle.post(move |b: &mut Browser| b.part_progress(id));
+                    }
+                    return;
+                };
                 let Some(h) = head.take() else { return };
                 body.truncate(keep);
                 cut = true;

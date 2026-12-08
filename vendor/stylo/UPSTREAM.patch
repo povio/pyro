@@ -2128,7 +2128,7 @@ diff -ruN a/gecko/wrapper.rs b/gecko/wrapper.rs
              Some(c) => c,
 diff -ruN a/invalidation/element/element_wrapper.rs b/invalidation/element/element_wrapper.rs
 --- a/invalidation/element/element_wrapper.rs	2026-11-11 19:55:57
-+++ b/invalidation/element/element_wrapper.rs	2026-12-05 22:09:43
++++ b/invalidation/element/element_wrapper.rs	2026-12-08 15:53:28
 @@ -87,6 +87,11 @@
  
      /// The `xml:lang=""` or `lang=""` attribute value per this snapshot.
@@ -2157,20 +2157,28 @@ diff -ruN a/invalidation/element/element_wrapper.rs b/invalidation/element/eleme
  }
  
  impl<E> fmt::Debug for ElementWrapper<'_, '_, E>
-@@ -243,6 +257,12 @@
+@@ -242,6 +256,12 @@
+                 return self
                      .element
                      .match_element_lang(Some(self.get_lang()), lang_arg);
-             },
++            },
 +            #[cfg(feature = "servo")]
 +            NonTSPseudoClass::LinkTo(ref arg) => {
 +                return self
 +                    .element
 +                    .match_link_to(Some(self.get_href()), arg, context);
-+            },
+             },
  
              // :heading should match against snapshot before element
-             #[cfg(feature = "gecko")]
-@@ -407,6 +427,15 @@
+@@ -259,7 +279,6 @@
+ 
+             // :paused and :playing require special handling because :playing negates the PAUSED
+             // state flag, which the generic snapshot_state.intersects(flag) path cannot express.
+-            #[cfg(feature = "gecko")]
+             NonTSPseudoClass::Paused | NonTSPseudoClass::Playing => {
+                 let state = self
+                     .snapshot()
+@@ -407,6 +426,15 @@
          }
      }
  
@@ -12899,7 +12907,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-07 01:14:42
++++ b/servo/selector_parser.rs	2026-12-08 15:53:28
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -13287,7 +13295,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -159,7 +451,7 @@
+@@ -159,15 +451,72 @@
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -13296,10 +13304,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-@@ -168,6 +460,63 @@
+     #[inline]
+     pub fn is_marker(&self) -> bool {
          *self == PseudoElement::Marker
-     }
- 
++    }
++
 +    /// pyro: whether this pseudo-element is `::scroll-marker`.
 +    #[inline]
 +    pub fn is_scroll_marker(&self) -> bool {
@@ -13346,8 +13355,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +        } else {
 +            self.clone()
 +        }
-+    }
-+
+     }
+ 
 +    /// State used when cascading a custom scrollbar for a physical axis.
 +    pub fn scrollbar_orientation(&self) -> Option<NonTSPseudoClass> {
 +        match self {
@@ -13471,20 +13480,20 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +/// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 +pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
 +
-+// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
-+// the states (a block of its own, apart from the ones above).
++// pyro: interest invokers (html/semantics/interestfor), permissions, XR overlay. Use Servo-unused
++// non-media bits so media state bits remain dedicated to media pseudo-classes.
 +/// pyro: the element state `:interest-source` matches (an invoker that has interest).
-+pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
++pub const INTEREST_SOURCE: ElementState = ElementState::BROKEN;
 +/// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
-+pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
- 
++pub const INTEREST_TARGET: ElementState = ElementState::SUPPRESS_FOR_PRINT_SELECTION;
++
 +// pyro: permission elements (WICG PEPC, tentative; html/semantics/permission-element), a block of
-+// its own: `:granted` matches an element whose permission is granted (a Servo-unused media bit).
++// its own: `:granted` matches an element whose permission is granted.
 +/// pyro: the element state `:granted` matches.
-+pub const GRANTED: ElementState = ElementState::SEEKING;
++pub const GRANTED: ElementState = ElementState::from_bits_retain(1u64 << 62);
 +
 +/// pyro: the element state `:xr-overlay` matches (WebXR DOM Overlays Module).
-+pub const XR_OVERLAY: ElementState = ElementState::MUTED;
++pub const XR_OVERLAY: ElementState = ElementState::from_bits_retain(1u64 << 63);
 +
 +/// pyro: the element state `:animated-image` matches (CSS Image Animation 1).
 +pub const ANIMATED_IMAGE: ElementState = ElementState::FULLSCREEN_KEYBOARD_LOCK;
@@ -13495,7 +13504,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +// transition has travel in a token of the render `state` attribute (`vt-types=`).
 +/// pyro: the element state `:active-view-transition` matches.
 +pub const ACTIVE_VIEW_TRANSITION_ROOT: ElementState = ElementState::DRAGOVER;
-+
+ 
 +/// pyro: `:tool-form-active` and `:tool-submit-active` (WebMCP). Two Gecko-only bits Servo never
 +/// sets stand for the states.
 +/// pyro: the element state `:tool-form-active` matches.
@@ -13601,7 +13610,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      PlaceholderShown,
      PopoverOpen,
      ReadOnly,
-@@ -405,10 +897,24 @@
+@@ -405,10 +897,42 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -13623,10 +13632,28 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Valid,
      Visited,
 +    AnimatedImage,
++    /// `:paused` (HTMLMediaElement paused playback state).
++    Paused,
++    /// `:playing` (HTMLMediaElement non-paused playback state).
++    Playing,
++    /// `:seeking` (HTMLMediaElement seeking state).
++    Seeking,
++    /// `:buffering` (HTMLMediaElement buffering state).
++    Buffering,
++    /// `:stalled` (HTMLMediaElement stalled loading state).
++    Stalled,
++    /// `:muted` (HTMLMediaElement muted sound state).
++    Muted,
++    /// `:volume-locked` (HTMLMediaElement volume-locked state).
++    VolumeLocked,
++    /// `:future` (WebVTT time-dimensional pseudo-class).
++    Future,
++    /// `:past` (WebVTT time-dimensional pseudo-class).
++    Past,
  }
  
  impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
-@@ -417,14 +923,33 @@
+@@ -417,14 +941,33 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -13661,7 +13688,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn visit<V>(&self, _: &mut V) -> bool {
          true
      }
-@@ -438,15 +963,76 @@
+@@ -438,15 +981,76 @@
          use self::NonTSPseudoClass::*;
          if let Lang(ref lang) = *self {
              dest.write_str(":lang(")?;
@@ -13739,7 +13766,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::CustomState(ref state) => {
                  dest.write_str(":state(")?;
                  state.0.to_css(dest)?;
-@@ -471,21 +1057,36 @@
+@@ -471,21 +1075,45 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -13773,11 +13800,20 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Visited => ":visited",
 -            Self::Lang(_) => unreachable!(),
 +            Self::AnimatedImage => ":animated-image",
++            Self::Paused => ":paused",
++            Self::Playing => ":playing",
++            Self::Seeking => ":seeking",
++            Self::Buffering => ":buffering",
++            Self::Stalled => ":stalled",
++            Self::Muted => ":muted",
++            Self::VolumeLocked => ":volume-locked",
++            Self::Future => ":future",
++            Self::Past => ":past",
 +            Self::Lang(_) | Self::LinkTo(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
          })
      }
  }
-@@ -518,20 +1119,42 @@
+@@ -518,20 +1146,50 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -13808,6 +13844,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Valid => ElementState::VALID,
              Self::Visited => ElementState::VISITED,
 -            Self::CustomState(_) | Self::Lang(_) | Self::ServoNonZeroBorder => {
++            Self::Paused | Self::Playing => ElementState::PAUSED,
++            Self::Seeking => ElementState::SEEKING,
++            Self::Buffering => ElementState::BUFFERING,
++            Self::Stalled => ElementState::STALLED,
++            Self::Muted => ElementState::MUTED,
 +            Self::Current
 +            | Self::CustomState(_)
 +            | Self::ScrollbarVertical
@@ -13817,11 +13858,14 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            | Self::Dir(_)
 +            | Self::HasSlotted(_)
 +            | Self::Heading(_)
++            | Self::VolumeLocked
++            | Self::Future
++            | Self::Past
 +            | Self::ServoNonZeroBorder => {
                  ElementState::empty()
              },
          }
-@@ -567,6 +1190,14 @@
+@@ -567,6 +1225,14 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -13836,7 +13880,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -620,9 +1251,13 @@
+@@ -620,9 +1286,13 @@
      fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
@@ -13851,7 +13895,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
              "disabled" => NonTSPseudoClass::Disabled,
-@@ -640,12 +1275,27 @@
+@@ -640,16 +1310,40 @@
              "open" => NonTSPseudoClass::Open,
              "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
@@ -13879,7 +13923,20 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -658,9 +1308,9 @@
+             "visited" => NonTSPseudoClass::Visited,
++            "paused" => NonTSPseudoClass::Paused,
++            "playing" => NonTSPseudoClass::Playing,
++            "seeking" => NonTSPseudoClass::Seeking,
++            "buffering" => NonTSPseudoClass::Buffering,
++            "stalled" => NonTSPseudoClass::Stalled,
++            "muted" => NonTSPseudoClass::Muted,
++            "volume-locked" => NonTSPseudoClass::VolumeLocked,
++            "future" => NonTSPseudoClass::Future,
++            "past" => NonTSPseudoClass::Past,
+             "-moz-inert" => {
+                 if !self.in_user_agent_stylesheet() {
+                     return Err(ParseError::custom(
+@@ -658,9 +1352,9 @@
                  }
                  NonTSPseudoClass::MozInert
              },
@@ -13892,7 +13949,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-moz-topmost-modal" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -669,6 +1319,14 @@
+@@ -669,6 +1363,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -13907,7 +13964,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,16 +1345,82 @@
+@@ -687,16 +1389,82 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -13993,7 +14050,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
  
-@@ -714,9 +1438,30 @@
+@@ -714,9 +1482,30 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -14025,7 +14082,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,13 +1514,61 @@
+@@ -769,13 +1558,61 @@
                  }
                  ServoTableWrapper
              },
@@ -14088,18 +14145,18 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn default_namespace(&self) -> Option<Namespace> {
          self.namespaces.default.as_ref().map(|ns| ns.clone())
      }
-@@ -959,6 +1752,11 @@
-             .map(|v| SelectorAttrValue::from(v as &str))
-     }
- 
-+    fn href_attr(&self) -> Option<SelectorAttrValue> {
-+        self.get_attr(&ns!(), &local_name!("href"))
+@@ -956,6 +1793,11 @@
+     fn lang_attr(&self) -> Option<SelectorAttrValue> {
+         self.get_attr(&ns!(xml), &local_name!("lang"))
+             .or_else(|| self.get_attr(&ns!(), &local_name!("lang")))
 +            .map(|v| SelectorAttrValue::from(v as &str))
 +    }
 +
-     /// Returns true if the snapshot has stored state for custom states
-     #[inline]
-     fn has_custom_states(&self) -> bool {
++    fn href_attr(&self) -> Option<SelectorAttrValue> {
++        self.get_attr(&ns!(), &local_name!("href"))
+             .map(|v| SelectorAttrValue::from(v as &str))
+     }
+ 
 diff -ruN a/shared_lock.rs b/shared_lock.rs
 --- a/shared_lock.rs	2026-11-11 19:55:57
 +++ b/shared_lock.rs	2026-12-06 22:32:49

@@ -1209,6 +1209,10 @@ pub struct Browser {
     /// activation fired it, then its rule set was removed and the navigation went on as an
     /// ordinary one): the commit does not fire it again (`fire_page_swap`).
     pageswap_fired: Option<FrameKey>,
+    /// Progress callbacks for active partial (`BodyPart`) media fetches keyed by loader fetch id.
+    part_progress: std::collections::HashMap<u64, std::rc::Rc<dyn Fn()>>,
+    /// Stashed by `fetch_media` right before calling `register_completion`.
+    pending_part_progress: Option<std::rc::Rc<dyn Fn()>>,
 }
 
 impl LoopState for Browser {
@@ -1610,6 +1614,8 @@ impl BrowserThread {
             traverse_local_srcdoc: std::collections::HashMap::new(),
             aliases: Vec::new(),
             pageswap_fired: None,
+            part_progress: std::collections::HashMap::new(),
+            pending_part_progress: None,
         };
         // The VM's deferred work (WebAssembly.compile/instantiate settling, finished on a
         // compilation thread) runs in a task of this loop: JavaScriptCore would run it from a WTF

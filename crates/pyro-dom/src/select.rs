@@ -155,6 +155,15 @@ pub enum PseudoClass {
     OutOfRange,
     UserValid,
     UserInvalid,
+    Paused,
+    Playing,
+    Seeking,
+    Buffering,
+    Stalled,
+    Muted,
+    VolumeLocked,
+    Future,
+    Past,
     /// `:state(ident)`: a custom state of the element's `CustomStateSet`.
     State(Atom),
     /// `:has-slotted` / `:has-slotted(<compound-selector>)`.
@@ -229,6 +238,15 @@ impl ToCss for PseudoClass {
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
             UserInvalid => ":user-invalid",
+            Paused => ":paused",
+            Playing => ":playing",
+            Seeking => ":seeking",
+            Buffering => ":buffering",
+            Stalled => ":stalled",
+            Muted => ":muted",
+            VolumeLocked => ":volume-locked",
+            Future => ":future",
+            Past => ":past",
         })
     }
 }
@@ -338,6 +356,15 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
                 ("user-invalid", UserInvalid),
+                ("paused", Paused),
+                ("playing", Playing),
+                ("seeking", Seeking),
+                ("buffering", Buffering),
+                ("stalled", Stalled),
+                ("muted", Muted),
+                ("volume-locked", VolumeLocked),
+                ("future", Future),
+                ("past", Past),
                 ("has-slotted", HasSlotted(None)),
             ],
         );
@@ -1187,6 +1214,13 @@ impl Dom {
             AnimatedImage => self.is_animated_image_idx(idx),
             ToolFormActive => self.is_tool_form_active_idx(idx),
             ToolSubmitActive => self.is_tool_submit_active_idx(idx),
+            Paused => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).paused,
+            Playing => self.is_html_media_idx(idx) && !self.media_css_state(self.id_of(idx)).paused,
+            Seeking => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).seeking,
+            Buffering => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).buffering,
+            Stalled => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).stalled,
+            Muted => self.matches_media_muted_idx(idx),
+            VolumeLocked | Future | Past => false,
             HasSlotted(_) => false,
         }
     }

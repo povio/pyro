@@ -756,20 +756,20 @@ pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 /// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
 
-// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
-// the states (a block of its own, apart from the ones above).
+// pyro: interest invokers (html/semantics/interestfor), permissions, XR overlay. Use Servo-unused
+// non-media bits so media state bits remain dedicated to media pseudo-classes.
 /// pyro: the element state `:interest-source` matches (an invoker that has interest).
-pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
+pub const INTEREST_SOURCE: ElementState = ElementState::BROKEN;
 /// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
-pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
+pub const INTEREST_TARGET: ElementState = ElementState::SUPPRESS_FOR_PRINT_SELECTION;
 
 // pyro: permission elements (WICG PEPC, tentative; html/semantics/permission-element), a block of
-// its own: `:granted` matches an element whose permission is granted (a Servo-unused media bit).
+// its own: `:granted` matches an element whose permission is granted.
 /// pyro: the element state `:granted` matches.
-pub const GRANTED: ElementState = ElementState::SEEKING;
+pub const GRANTED: ElementState = ElementState::from_bits_retain(1u64 << 62);
 
 /// pyro: the element state `:xr-overlay` matches (WebXR DOM Overlays Module).
-pub const XR_OVERLAY: ElementState = ElementState::MUTED;
+pub const XR_OVERLAY: ElementState = ElementState::from_bits_retain(1u64 << 63);
 
 /// pyro: the element state `:animated-image` matches (CSS Image Animation 1).
 pub const ANIMATED_IMAGE: ElementState = ElementState::FULLSCREEN_KEYBOARD_LOCK;
@@ -915,6 +915,24 @@ pub enum NonTSPseudoClass {
     Valid,
     Visited,
     AnimatedImage,
+    /// `:paused` (HTMLMediaElement paused playback state).
+    Paused,
+    /// `:playing` (HTMLMediaElement non-paused playback state).
+    Playing,
+    /// `:seeking` (HTMLMediaElement seeking state).
+    Seeking,
+    /// `:buffering` (HTMLMediaElement buffering state).
+    Buffering,
+    /// `:stalled` (HTMLMediaElement stalled loading state).
+    Stalled,
+    /// `:muted` (HTMLMediaElement muted sound state).
+    Muted,
+    /// `:volume-locked` (HTMLMediaElement volume-locked state).
+    VolumeLocked,
+    /// `:future` (WebVTT time-dimensional pseudo-class).
+    Future,
+    /// `:past` (WebVTT time-dimensional pseudo-class).
+    Past,
 }
 
 impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
@@ -1086,6 +1104,15 @@ impl ToCss for NonTSPseudoClass {
             Self::Valid => ":valid",
             Self::Visited => ":visited",
             Self::AnimatedImage => ":animated-image",
+            Self::Paused => ":paused",
+            Self::Playing => ":playing",
+            Self::Seeking => ":seeking",
+            Self::Buffering => ":buffering",
+            Self::Stalled => ":stalled",
+            Self::Muted => ":muted",
+            Self::VolumeLocked => ":volume-locked",
+            Self::Future => ":future",
+            Self::Past => ":past",
             Self::Lang(_) | Self::LinkTo(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
         })
     }
@@ -1145,6 +1172,11 @@ impl NonTSPseudoClass {
             Self::UserValid => ElementState::USER_VALID,
             Self::Valid => ElementState::VALID,
             Self::Visited => ElementState::VISITED,
+            Self::Paused | Self::Playing => ElementState::PAUSED,
+            Self::Seeking => ElementState::SEEKING,
+            Self::Buffering => ElementState::BUFFERING,
+            Self::Stalled => ElementState::STALLED,
+            Self::Muted => ElementState::MUTED,
             Self::Current
             | Self::CustomState(_)
             | Self::ScrollbarVertical
@@ -1154,6 +1186,9 @@ impl NonTSPseudoClass {
             | Self::Dir(_)
             | Self::HasSlotted(_)
             | Self::Heading(_)
+            | Self::VolumeLocked
+            | Self::Future
+            | Self::Past
             | Self::ServoNonZeroBorder => {
                 ElementState::empty()
             },
@@ -1300,6 +1335,15 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "user-valid" => NonTSPseudoClass::UserValid,
             "valid" => NonTSPseudoClass::Valid,
             "visited" => NonTSPseudoClass::Visited,
+            "paused" => NonTSPseudoClass::Paused,
+            "playing" => NonTSPseudoClass::Playing,
+            "seeking" => NonTSPseudoClass::Seeking,
+            "buffering" => NonTSPseudoClass::Buffering,
+            "stalled" => NonTSPseudoClass::Stalled,
+            "muted" => NonTSPseudoClass::Muted,
+            "volume-locked" => NonTSPseudoClass::VolumeLocked,
+            "future" => NonTSPseudoClass::Future,
+            "past" => NonTSPseudoClass::Past,
             "-moz-inert" => {
                 if !self.in_user_agent_stylesheet() {
                     return Err(ParseError::custom(

@@ -1801,7 +1801,8 @@ impl Dom {
         let vt_active = self.view_transition_active_idx(n);
         let fullscreen = self.is_fullscreen_idx(n);
         let picture_in_picture = self.is_picture_in_picture_idx(n);
-        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture {
+        let is_media = e.is_html() && matches!(local, "audio" | "video");
+        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture && !is_media {
             return None;
         }
         let mut out = String::new();
@@ -1878,6 +1879,23 @@ impl Dom {
                 out.push(' ');
             }
             out.push_str("picture-in-picture");
+        }
+        if is_media {
+            let ms = self.media_css_state(self.id_of(n));
+            for (on, name) in [
+                (ms.paused, "media-paused"),
+                (ms.seeking, "media-seeking"),
+                (ms.buffering, "media-buffering"),
+                (ms.stalled, "media-stalled"),
+                (self.matches_media_muted_idx(n), "media-muted"),
+            ] {
+                if on {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(name);
+                }
+            }
         }
         if let Some(contained) = scope {
             if !out.is_empty() {

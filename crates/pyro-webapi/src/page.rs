@@ -890,7 +890,7 @@ pub struct DocumentTiming {
 }
 
 /// A media element's resource request (`PageHooks::fetch_media`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MediaRequest {
     pub url: String,
     /// `<video>` (else `<audio>`): the request's destination.
@@ -899,6 +899,19 @@ pub struct MediaRequest {
     pub crossorigin: Option<String>,
     /// How much of the body the element needs.
     pub part: BodyPart,
+    /// Called on the page's thread when response headers or body chunks arrive.
+    pub on_progress: Option<std::rc::Rc<dyn Fn()>>,
+}
+
+impl std::fmt::Debug for MediaRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaRequest")
+            .field("url", &self.url)
+            .field("video", &self.video)
+            .field("crossorigin", &self.crossorigin)
+            .field("part", &self.part)
+            .finish()
+    }
 }
 
 /// A fetch that needs only part of a response body (a media element reads

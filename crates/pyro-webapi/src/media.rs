@@ -86,6 +86,8 @@ const NOT_ALLOWED: &str =
     "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD";
 /// Chrome's periodic `timeupdate` interval.
 const TIMEUPDATE_MS: f64 = 250.0;
+/// Delay without network progress before firing HTML `stalled` and setting `:stalled`.
+const STALL_MS: u64 = 2500;
 
 /// Where a load's media data comes from.
 enum Resource {
@@ -152,6 +154,9 @@ struct MediaState {
     /// The fetch in flight; dropping it cancels the request.
     fetch: Option<MediaFetchHandle>,
     fetching: bool,
+    stalled: bool,
+    stall_timer: Option<u64>,
+    stall_serial: u32,
     timer: Option<u64>,
     timer_serial: u32,
     /// HTML "delaying-the-load-event flag".
@@ -254,6 +259,9 @@ impl Default for MediaState {
             suspended: None,
             fetch: None,
             fetching: false,
+            stalled: false,
+            stall_timer: None,
+            stall_serial: 0,
             timer: None,
             timer_serial: 0,
             delaying_load: false,
@@ -282,6 +290,16 @@ impl Default for MediaState {
 }
 
 impl MediaState {
+    fn css_state(&self) -> pyro_dom::dom::MediaCssState {
+        pyro_dom::dom::MediaCssState {
+            paused: self.paused,
+            seeking: self.seeking,
+            buffering: !self.paused && self.network == NETWORK_LOADING && self.ready <= HAVE_CURRENT_DATA,
+            stalled: !self.paused && self.stalled && self.ready <= HAVE_CURRENT_DATA,
+            muted: self.muted,
+        }
+    }
+
     /// The current playback position at document time `now`.
     fn position_at(&self, now: f64) -> f64 {
         match self.clock {
@@ -398,8 +416,16 @@ fn with<R>(page: &PageDom, node: NodeId, f: impl FnOnce(&mut MediaState) -> R) -
     } else {
         Vec::new()
     };
-    let result = f(elements.entry(node).or_default());
+    let entry = elements.entry(node).or_default();
+    let before = entry.css_state();
+    let result = f(entry);
+    let after = entry.css_state();
     drop(elements);
+    if before != after {
+        if let Ok(mut dom) = page.dom.try_borrow_mut() {
+            dom.set_media_css_state(node, after);
+        }
+    }
     for attachment in detached {
         attachment.detach();
     }
@@ -1039,15 +1065,18 @@ fn notify_playing(page: &Rc<PageDom>, node: NodeId, generation: u32) {
 /// HTML "media element load algorithm".
 fn load(page: &Rc<PageDom>, node: NodeId) {
     let t = now(page);
-    let (network, generation, old_timer, old_fetch) = with(page, node, |st| {
+    let (network, generation, old_timer, old_stall, old_fetch) = with(page, node, |st| {
         st.generation = st.generation.wrapping_add(1);
         st.fold(t);
         st.timer_serial = st.timer_serial.wrapping_add(1);
+        st.stall_serial = st.stall_serial.wrapping_add(1);
+        st.stalled = false;
         st.fetching = false;
         st.suspended = None;
-        (st.network, st.generation, st.timer.take(), st.fetch.take())
+        (st.network, st.generation, st.timer.take(), st.stall_timer.take(), st.fetch.take())
     });
     drop(old_fetch);
+    clear_stall_timer(page, old_stall);
     if let Some(attachment) = with(page, node, |st| st.mse.take()) {
         attachment.detach();
     }
@@ -1526,16 +1555,93 @@ fn start_fetch(
                 limit: media_format::PREFIX_LIMIT,
                 enough: media_format::prefix_enough,
             };
-            let request = MediaRequest { url, video: is_video(page, node), crossorigin, part };
+            let weak_prog = Rc::downgrade(page);
+            let on_progress: Rc<dyn Fn()> = Rc::new(move || {
+                let Some(page) = weak_prog.upgrade() else { return };
+                if page.is_disposed() {
+                    return;
+                }
+                let active = with(&page, node, |st| {
+                    if st.generation != generation || !st.fetching || st.network != NETWORK_LOADING {
+                        return false;
+                    }
+                    st.stalled = false;
+                    true
+                });
+                if active {
+                    arm_stall_timer(&page, node, generation);
+                }
+            });
+            let request = MediaRequest {
+                url,
+                video: is_video(page, node),
+                crossorigin,
+                part,
+                on_progress: Some(on_progress),
+            };
             match page.hooks() {
                 Some(hooks) => {
                     let handle = hooks.fetch_media(request, Box::new(done));
                     with(page, node, |st| st.fetch = handle);
+                    arm_stall_timer(page, node, generation);
                 }
                 None => page.post_task(Box::new(move || done(Err("no resource loader".into())))),
             }
         }
     }
+}
+
+fn clear_stall_timer(page: &PageDom, timer: Option<u64>) {
+    if let (Some(id), Some(hooks)) = (timer, page.hooks()) {
+        hooks.clear_media_timer(id);
+    }
+}
+
+fn arm_stall_timer(page: &Rc<PageDom>, node: NodeId, generation: u32) {
+    let (old_timer, serial) = with(page, node, |st| {
+        st.stall_serial = st.stall_serial.wrapping_add(1);
+        (st.stall_timer.take(), st.stall_serial)
+    });
+    clear_stall_timer(page, old_timer);
+    let Some(hooks) = page.hooks() else { return };
+    let weak = Rc::downgrade(page);
+    let timer_id = hooks.set_media_timer(
+        std::time::Duration::from_millis(STALL_MS),
+        Box::new(move || {
+            let Some(page) = weak.upgrade() else { return };
+            if page.is_disposed() {
+                return;
+            }
+            let fire_stalled = with(&page, node, |st| {
+                if st.generation != generation
+                    || st.stall_serial != serial
+                    || !st.fetching
+                    || st.network != NETWORK_LOADING
+                {
+                    return false;
+                }
+                st.stall_timer = None;
+                st.stalled = true;
+                true
+            });
+            if fire_stalled {
+                queue(&page, node, generation, move |page| {
+                    if peek(&page, node, |st| st.stalled && st.network == NETWORK_LOADING) {
+                        fire(&page, node, generation, "stalled");
+                    }
+                });
+            }
+        }),
+    );
+    let unused = with(page, node, |st| {
+        if st.generation == generation && st.stall_serial == serial && st.fetching {
+            st.stall_timer = timer_id;
+            None
+        } else {
+            timer_id
+        }
+    });
+    clear_stall_timer(page, unused);
 }
 
 /// The fetch of the current load finished.
@@ -1548,10 +1654,14 @@ fn fetched(
     result: Result<MediaResponse, String>,
 ) {
     // Dropping the fetch stops a transfer cut short.
-    with(page, node, |st| {
+    let old_stall = with(page, node, |st| {
         st.fetching = false;
         st.fetch = None;
+        st.stalled = false;
+        st.stall_serial = st.stall_serial.wrapping_add(1);
+        st.stall_timer.take()
     });
+    clear_stall_timer(page, old_stall);
     update_pin(page, node);
     if result.as_ref().is_ok_and(|r| !r.clean) {
         with(page, node, |st| st.response_clean = false);
