@@ -1236,6 +1236,35 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         let pos = self.style.mutate_position();
         pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(min_px))));
         pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(max_px))));
+        let min_w_override = match &pos.min_width {
+            Size::LengthPercentage(lp) => Some(lp.0.to_length().is_some_and(|l| l.px() <= 3. * em)),
+            Size::FitContent | Size::CalcSizeFitContent(_) => None,
+            _ => Some(true),
+        };
+        if let Some(small) = min_w_override {
+            pos.set_min_width(if small {
+                Size::FitContent
+            } else {
+                Size::CalcSizeFitContent(NonNegative(LengthPercentage::new_percent(
+                    crate::values::computed::Percentage(3.0),
+                )))
+            });
+        }
+        let max_w_override = match &pos.max_width {
+            GenericMaxSize::LengthPercentage(lp) => Some(lp.0.to_length().is_some_and(|l| l.px() <= 3. * em)),
+            GenericMaxSize::FitContent => None,
+            GenericMaxSize::Calculation(b) if matches!(b.as_ref(), Size::CalcSizeFitContent(_)) => None,
+            _ => Some(false),
+        };
+        if let Some(small) = max_w_override {
+            pos.set_max_width(if small {
+                GenericMaxSize::FitContent
+            } else {
+                GenericMaxSize::Calculation(Box::new(Size::CalcSizeFitContent(NonNegative(
+                    LengthPercentage::new_percent(crate::values::computed::Percentage(3.0)),
+                ))))
+            });
+        }
         // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
         let border = self.style.get_border();
         let bw = [

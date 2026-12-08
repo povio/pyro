@@ -1911,7 +1911,7 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
         ($prop:literal, $attr:literal, $keywords:expr, $invalid:expr) => {
             aria_enum!($prop, $attr, $keywords, None::<&str>, $invalid);
         };
-        ($prop:literal, $attr:literal, $keywords:expr, $empty:expr, $invalid:expr) => {
+        ($prop:literal, $attr:literal, $keywords:expr, $_missing:expr, $invalid:expr) => {
             def.accessor(
                 $prop,
                 |s, n| {
@@ -1919,11 +1919,6 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
                     let Some(raw) = dom.get_attribute(n.id, $attr).js()? else {
                         return Ok(s.null());
                     };
-                    if raw.is_empty() {
-                        if let Some(v) = $empty {
-                            return Ok(s.string(v));
-                        }
-                    }
                     for &kw in $keywords {
                         if raw.eq_ignore_ascii_case(kw) {
                             return Ok(s.string(kw));
@@ -1947,7 +1942,7 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
         };
     }
     aria!("role", "role");
-    aria_enum!("ariaAtomic", "aria-atomic", &["true", "false"], Some("false"));
+    aria_enum!("ariaAtomic", "aria-atomic", &["true", "false"], None::<&str>, Some("false"));
     aria_enum!("ariaAutoComplete", "aria-autocomplete", &["inline", "list", "both", "none"], Some("none"));
     aria!("ariaBrailleLabel", "aria-braillelabel");
     aria!("ariaBrailleRoleDescription", "aria-brailleroledescription");
@@ -1967,7 +1962,13 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     aria!("ariaDescription", "aria-description");
     aria_enum!("ariaDisabled", "aria-disabled", &["true", "false"], Some("false"));
     aria_enum!("ariaExpanded", "aria-expanded", &["true", "false"], None::<&str>);
-    aria_enum!("ariaHasPopup", "aria-haspopup", &["true", "false", "menu", "dialog", "listbox", "tree", "grid"], Some("false"));
+    aria_enum!(
+        "ariaHasPopup",
+        "aria-haspopup",
+        &["true", "false", "menu", "dialog", "listbox", "tree", "grid"],
+        None::<&str>,
+        Some("false")
+    );
     aria_enum!("ariaHidden", "aria-hidden", &["true", "false"], Some("false"));
     aria_enum!("ariaInvalid", "aria-invalid", &["true", "false", "spelling", "grammar"], Some("false"), Some("true"));
     aria!("ariaKeyShortcuts", "aria-keyshortcuts");
@@ -4598,11 +4599,13 @@ pub(crate) fn permission_element_connected(page: &Rc<PageDom>, el: NodeId) {
     let p = page.clone();
     page.post_task(Box::new(move || {
         // (What the element looks like and where it is, once laid out, is the first look the
-        // cooldown is measured from; only an invalid style or frame is told at once.)
+        // cooldown is measured from.)
         crate::permission_element::observe(&p);
-        let reason = permission_invalid_reason(&p, el);
-        if !reason.is_empty() && !reason.starts_with("intersection") {
-            crate::input::fire_simple(&p, el, "validationstatuschange", false, false);
+        if p.dom.borrow().is_connected(el).unwrap_or(false) {
+            let reason = permission_invalid_reason(&p, el);
+            if !reason.starts_with("intersection") {
+                crate::input::fire_simple(&p, el, "validationstatuschange", false, false);
+            }
         }
     }));
 }
