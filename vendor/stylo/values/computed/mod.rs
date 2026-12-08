@@ -128,13 +128,13 @@ pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind, SVGPathLength
 pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
 pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
 pub use self::text::{
-    HyphenateCharacter, HyphenateLimitChars, HyphenateLimitLines, Hyphens, RubyAlign, TextCombineUpright,
+    HyphenateCharacter, HyphenateLimitChars, HyphenateLimitLines, Hyphens, RubyAlign, RubyMerge, TextCombineUpright,
     TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust, TextWrapMode, TextWrapStyle,
     UnicodeBidi, WhiteSpaceCollapse,
 };
 pub use self::text::{InitialLetter, LetterSpacing, LineBreak, TextIndent};
 pub use self::text::{OverflowWrap, RubyOverhang, RubyPosition, TextOverflow, WordBreak, WordSpacing};
-pub use self::text::{TextAlign, TextAlignLast, TextEmphasisPosition, TextEmphasisStyle};
+pub use self::text::{TextAlign, TextAlignAll, TextAlignLast, TextEmphasisPosition, TextEmphasisStyle};
 pub use self::text::{TextAutospace, TextDecorationSkipSpaces, TextFit, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextUnderlinePosition};
 pub use self::text::{TextBoxEdge, TextBoxTrim};
 pub use self::text::{

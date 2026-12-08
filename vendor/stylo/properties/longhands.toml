@@ -2427,6 +2427,14 @@ animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-text/#propdef-text-align-last"
 affects = "layout"
 
+[text-align-all]
+type = "TextAlignAll"
+initial = "computed::text::TextAlignAll::Start"
+struct = "inherited_text"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-text-3/#propdef-text-align-all"
+affects = ""
+
 [text-indent]
 type = "TextIndent"
 initial = "computed::TextIndent::zero()"
@@ -3005,6 +3013,15 @@ servo_pref = "layout.css.ruby.enabled"
 spec = "https://drafts.csswg.org/css-ruby/#ruby-position-property"
 animation_type = "discrete"
 affects = "layout"
+
+[ruby-merge]
+type = "RubyMerge"
+initial = "computed::RubyMerge::Separate"
+struct = "inherited_text"
+servo_pref = "layout.css.ruby.enabled"
+spec = "https://drafts.csswg.org/css-ruby-1/#propdef-ruby-merge"
+animation_type = "discrete"
+affects = ""
 
 [tab-size]
 type = "NonNegativeLengthOrNumber"
