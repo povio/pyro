@@ -8473,8 +8473,36 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-12-08 16:29:36
-@@ -229,8 +229,62 @@
++++ b/properties/shorthands.rs	2026-12-09 00:23:10
+@@ -144,7 +144,12 @@
+         where
+             W: fmt::Write,
+         {
+-            // FIXME: Should serialize empty if start != end, right?
++            if self.border_block_start_width != self.border_block_end_width
++                || self.border_block_start_style != self.border_block_end_style
++                || self.border_block_start_color != self.border_block_end_color
++            {
++                return Ok(());
++            }
+             super::serialize_directional_border(
+                 dest,
+                 self.border_block_start_width,
+@@ -179,7 +184,12 @@
+         where
+             W: fmt::Write,
+         {
+-            // FIXME: Should serialize empty if start != end, right?
++            if self.border_inline_start_width != self.border_inline_end_width
++                || self.border_inline_start_style != self.border_inline_end_style
++                || self.border_inline_start_color != self.border_inline_end_color
++            {
++                return Ok(());
++            }
+             super::serialize_directional_border(
+                 dest,
+                 self.border_inline_start_width,
+@@ -229,8 +239,62 @@
              BorderRadius::serialize_rects(widths, heights, dest)
          }
      }
@@ -8537,7 +8565,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod corner_shape {
      pub use crate::properties::generated::shorthands::corner_shape::*;
  
-@@ -265,6 +319,390 @@
+@@ -265,10 +329,394 @@
                  self.corner_bottom_left_shape,
              )
              .to_css(dest)
@@ -8688,10 +8716,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +            dest.write_str(" / ")?;
 +            write_corner_spec(dest, bl.0, bl.1)
-+        }
-+    }
-+}
-+
+         }
+     }
+ }
+ 
 +macro_rules! single_corner_shorthand {
 +    ($mod_name:ident, $radius:ident, $shape:ident) => {
 +        pub mod $mod_name {
@@ -8925,10 +8953,14 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                self.mask_border_mode.to_css(dest)?;
 +            }
 +            Ok(())
-         }
-     }
- }
-@@ -542,7 +980,6 @@
++        }
++    }
++}
++
+ pub mod border_image {
+     pub use crate::properties::generated::shorthands::border_image::*;
+ 
+@@ -542,7 +990,6 @@
      }
  }
  
@@ -8936,7 +8968,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod container {
      use super::*;
      pub use crate::properties::generated::shorthands::container::*;
-@@ -611,9 +1048,13 @@
+@@ -611,9 +1058,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
@@ -8951,7 +8983,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              baseline_shift: baseline_shift.unwrap_or(BaselineShift::zero()),
          })
      }
-@@ -641,7 +1082,6 @@
+@@ -641,7 +1092,6 @@
      }
  }
  
@@ -8959,7 +8991,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod offset {
      use super::*;
      use crate::Zero;
-@@ -707,7 +1147,12 @@
+@@ -707,7 +1157,12 @@
          {
              // The basic concept is: we must serialize offset-position or offset-path group.
              // offset-path group means "offset-path offset-distance offset-rotate".
@@ -8973,7 +9005,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  || (!self.offset_distance.is_zero() || !self.offset_rotate.is_auto());
              let position_is_default = matches!(self.offset_position, OffsetPosition::Normal);
              if !position_is_default || !must_serialize_path {
-@@ -718,7 +1163,7 @@
+@@ -718,7 +1173,7 @@
                  if !position_is_default {
                      dest.write_char(' ')?;
                  }
@@ -8982,7 +9014,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
  
              if !self.offset_distance.is_zero() {
-@@ -744,7 +1189,7 @@
+@@ -744,7 +1199,7 @@
      pub use crate::properties::generated::shorthands::columns::*;
  
      use super::*;
@@ -8991,22 +9023,22 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  
      pub fn parse_value(
          context: &ParserContext,
-@@ -783,13 +1228,21 @@
+@@ -783,13 +1238,21 @@
  
          let values = autos + column_count.iter().len() + column_width.iter().len();
          if values == 0 || values > 2 {
 -            Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
--        } else {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        // pyro: css-multicol-2 `columns: <'column-width'> || <'column-count'> [ / <'column-height'> ]`.
++        let column_height = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
++            Some(column_height::parse(context, input)?)
+         } else {
 -            Ok(expanded! {
 -                column_count: unwrap_or_initial!(column_count),
 -                column_width: unwrap_or_initial!(column_width),
 -            })
-+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-         }
-+        // pyro: css-multicol-2 `columns: <'column-width'> || <'column-count'> [ / <'column-height'> ]`.
-+        let column_height = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
-+            Some(column_height::parse(context, input)?)
-+        } else {
+-        }
 +            None
 +        };
 +        Ok(expanded! {
@@ -9019,7 +9051,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      }
  
      impl<'a> ToCss for LonghandsToSerialize<'a> {
-@@ -797,52 +1250,64 @@
+@@ -797,52 +1260,64 @@
          where
              W: fmt::Write,
          {
@@ -9119,7 +9151,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  }
  
  pub mod text_wrap {
-@@ -900,7 +1365,7 @@
+@@ -900,7 +1375,7 @@
      pub use crate::properties::generated::shorthands::white_space::*;
  
      use super::*;
@@ -9128,7 +9160,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  
      pub fn parse_value(
          context: &ParserContext,
-@@ -908,6 +1373,7 @@
+@@ -908,6 +1383,7 @@
      ) -> Result<Longhands, ParseError> {
          use text_wrap_mode::computed_value::T as Wrap;
          use white_space_collapse::computed_value::T as Collapse;
@@ -9136,7 +9168,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  
          fn parse_special_shorthands(input: &mut Parser) -> Result<Longhands, ParseError> {
              let (mode, collapse) = try_match_ident_ignore_ascii_case! { input,
-@@ -919,6 +1385,7 @@
+@@ -919,6 +1395,7 @@
              Ok(expanded! {
                  text_wrap_mode: mode,
                  white_space_collapse: collapse,
@@ -9144,7 +9176,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              })
          }
  
-@@ -928,12 +1395,14 @@
+@@ -928,12 +1405,14 @@
  
          let mut wrap = None;
          let mut collapse = None;
@@ -9159,7 +9191,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              parsed -= 1;
              break;
          }
-@@ -945,6 +1414,7 @@
+@@ -945,6 +1424,7 @@
          Ok(expanded! {
              text_wrap_mode: unwrap_or_initial!(text_wrap_mode, wrap),
              white_space_collapse: unwrap_or_initial!(white_space_collapse, collapse),
@@ -9167,7 +9199,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -955,19 +1425,22 @@
+@@ -955,19 +1435,22 @@
          {
              use text_wrap_mode::computed_value::T as Wrap;
              use white_space_collapse::computed_value::T as Collapse;
@@ -9202,7 +9234,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
  
              let mut has_value = false;
-@@ -981,8 +1454,16 @@
+@@ -981,8 +1464,16 @@
                      dest.write_char(' ')?;
                  }
                  self.text_wrap_mode.to_css(dest)?;
@@ -9219,7 +9251,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              Ok(())
          }
      }
-@@ -992,6 +1473,7 @@
+@@ -992,6 +1483,7 @@
              // Collect keywords from our longhands.
              text_wrap_mode::SpecifiedValue::collect_completion_keywords(f);
              white_space_collapse::SpecifiedValue::collect_completion_keywords(f);
@@ -9227,7 +9259,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  
              // Add the special values supported only by the shorthand
              // (see parse_special_shorthands() above).
-@@ -1000,7 +1482,208 @@
+@@ -1000,7 +1492,208 @@
      }
  }
  
@@ -9437,7 +9469,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod _webkit_text_stroke {
      pub use crate::properties::generated::shorthands::_webkit_text_stroke::*;
  
-@@ -1178,7 +1861,42 @@
+@@ -1178,7 +1871,42 @@
      }
  }
  
@@ -9481,7 +9513,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod marker {
      pub use crate::properties::generated::shorthands::marker::*;
  
-@@ -1653,7 +2371,7 @@
+@@ -1653,7 +2381,7 @@
      }
  }
  
@@ -9490,7 +9522,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod scroll_timeline {
      pub use crate::properties::generated::shorthands::scroll_timeline::*;
  
-@@ -1710,7 +2428,7 @@
+@@ -1710,7 +2438,7 @@
      }
  }
  
@@ -9499,7 +9531,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod view_timeline {
      pub use crate::properties::generated::shorthands::view_timeline::*;
  
-@@ -1797,7 +2515,7 @@
+@@ -1797,7 +2525,7 @@
      }
  }
  
@@ -9508,10 +9540,17 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod animation_range {
      pub use crate::properties::generated::shorthands::animation_range::*;
  
-@@ -1875,6 +2593,409 @@
-     }
- }
- 
+@@ -1868,6 +2596,409 @@
+                 if !can_omit_end {
+                     dest.write_char(' ')?;
+                     end.to_css(dest)?;
++                }
++            }
++            Ok(())
++        }
++    }
++}
++
 +// pyro: helper for `timeline-trigger-*-range` shorthands: a simplified pure-percentage `calc()`
 +// equal to 0% (start) or 100% (end) is omitted just like a bare percentage.
 +fn trigger_range_lp_equals_percentage(
@@ -9908,17 +9947,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                        dest.write_char(' ')?;
 +                        active_end.to_css(dest)?;
 +                    }
-+                }
-+            }
-+            Ok(())
-+        }
-+    }
-+}
-+
- pub mod transition {
-     pub use crate::properties::generated::shorthands::transition::*;
- 
-@@ -2092,7 +3213,13 @@
+                 }
+             }
+             Ok(())
+@@ -2092,7 +3223,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          Ok(expanded! {
@@ -9933,7 +9965,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              outline_style: unwrap_or_initial!(outline_style, style),
              outline_width: unwrap_or_initial!(outline_width, width),
          })
-@@ -2103,15 +3230,17 @@
+@@ -2103,15 +3240,17 @@
          where
              W: fmt::Write,
          {
@@ -9955,7 +9987,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
              if !writer.has_written() {
                  self.outline_style.to_css(dest)?;
-@@ -2304,6 +3433,8 @@
+@@ -2304,6 +3443,8 @@
              }
              if let Some(bg_origin) = origin {
                  background_origin.push(bg_origin);
@@ -9964,7 +9996,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              } else {
                  background_origin
                      .push(background_origin::single_value::get_initial_specified_value());
-@@ -2407,7 +3538,12 @@
+@@ -2407,7 +3548,12 @@
                      writer.item(attachment)?;
                  }
  
@@ -9978,7 +10010,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                      writer.item(origin)?;
                      if *clip != From::from(*origin) {
                          writer.item(clip)?;
-@@ -2416,6 +3552,7 @@
+@@ -2416,6 +3562,7 @@
  
                  if i == len - 1
                      && *self.background_color != background_color::get_initial_specified_value()
@@ -9986,7 +10018,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  {
                      writer.item(self.background_color)?;
                  }
-@@ -2455,13 +3592,16 @@
+@@ -2455,13 +3602,16 @@
          let mut variant_caps = None;
          let mut weight = None;
          let mut width = None;
@@ -10004,7 +10036,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  line_height: LineHeight::normal(),
                  font_kerning: font_kerning::get_initial_specified_value(),
                  font_language_override: font_language_override::get_initial_specified_value(),
-@@ -2555,12 +3695,6 @@
+@@ -2555,12 +3705,6 @@
          where
              W: fmt::Write,
          {
@@ -10017,20 +10049,20 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2635,6 +3769,12 @@
-                 return Ok(());
+@@ -2633,6 +3777,12 @@
              }
- 
+             if self.font_feature_settings != &font_feature_settings::get_initial_specified_value() {
+                 return Ok(());
++            }
++
 +            match self.check_system() {
 +                CheckSystemResult::AllSystem(sys) if self.font_variant_caps == &font_variant_caps::get_initial_specified_value() => return sys.to_css(dest),
 +                CheckSystemResult::AllSystem(_) | CheckSystemResult::SomeSystem => return Ok(()),
 +                CheckSystemResult::None => {},
-+            }
-+
+             }
+ 
              let font_width = match self.font_width {
-                 FontWidth::Keyword(kw) => *kw,
-                 FontWidth::Width(percentage) => {
-@@ -2700,7 +3840,7 @@
+@@ -2700,7 +3850,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
                          Some(s) => {
@@ -10039,7 +10071,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                              sys = Some(s);
                          },
                          None => {
-@@ -2719,6 +3859,9 @@
+@@ -2719,6 +3869,9 @@
                  self.font_weight
              );
  
@@ -10049,7 +10081,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if self.line_height != &LineHeight::normal() {
                  all = false
              }
-@@ -3399,8 +4542,9 @@
+@@ -3399,8 +4552,9 @@
                      dest.write_str(", ")?;
                  }
  
@@ -10061,7 +10093,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  let has_timing_function = !self.animation_timing_function.0[i].is_ease();
                  let has_delay = !self.animation_delay.0[i].is_zero();
                  let has_iteration_count = !self.animation_iteration_count.0[i].is_one();
-@@ -3455,6 +4599,10 @@
+@@ -3455,6 +4609,10 @@
      pub use crate::properties::generated::shorthands::mask::*;
  
      use super::*;
@@ -10072,7 +10104,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      use crate::parser::Parse;
      use crate::properties::longhands::{
          mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
-@@ -3581,6 +4729,12 @@
+@@ -3581,6 +4739,12 @@
             mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
             mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
             mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
@@ -10085,7 +10117,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -3594,6 +4748,15 @@
+@@ -3594,6 +4758,15 @@
              use style_traits::values::SequenceWriter;
  
              let len = self.mask_image.0.len();
@@ -10101,7 +10133,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3680,20 +4843,10 @@
+@@ -3680,20 +4853,10 @@
  
                  if has_repeat {
                      writer.item(repeat)?;
@@ -10124,14 +10156,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  }
  
                  if has_clip && *clip != From::from(*origin) {
-@@ -4168,6 +5321,147 @@
- 
-             dest.write_str(" / ")?;
-             self.grid_template_columns.to_css(dest)?;
-+            Ok(())
-+        }
-+    }
-+}
+@@ -4172,3 +5335,144 @@
+         }
+     }
+ }
 +
 +pub mod grid_lanes {
 +    pub use crate::properties::generated::shorthands::grid_lanes::*;
@@ -10269,9 +10297,10 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                writer.item(tracks)?;
 +            }
 +            writer.item(self.grid_lanes_direction)?;
-             Ok(())
-         }
-     }
++            Ok(())
++        }
++    }
++}
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
 +++ b/properties/shorthands.toml	2026-12-08 12:03:17

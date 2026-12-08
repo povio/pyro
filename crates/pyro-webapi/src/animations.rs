@@ -549,6 +549,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.array(&list)?.value())
     })?;
     natives.set_atom("physicalProperties", physical_properties.value())?;
+    let keyframe_priority = s.function("keyframePriority", |s, _this, args| {
+        let prop = args.get(0).to_string()?;
+        Ok(s.number(pyro_dom::stylo::declarations::keyframe_priority(&prop) as f64))
+    })?;
+    natives.set_atom("keyframePriority", keyframe_priority.value())?;
     Ok(natives)
 }
 

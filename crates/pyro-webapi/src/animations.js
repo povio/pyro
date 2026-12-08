@@ -477,6 +477,20 @@
 
   // The property members of a keyframe object, in Unicode code point order of
   // their CSS names (as Chrome reads them).
+  function keyframeDeclarationText(values) {
+    if (values.size <= 1) {
+      let text = '';
+      for (const { prop, value } of values.values()) text += `${prop}: ${value}; `;
+      return text;
+    }
+    const ordered = [...values.values()].sort(
+      (a, b) => native.keyframePriority(a.prop) - native.keyframePriority(b.prop)
+    );
+    let text = '';
+    for (const { prop, value } of ordered) text += `${prop}: ${value}; `;
+    return text;
+  }
+
   function propertyMembers(obj) {
     const out = [];
     for (const key of Object.keys(obj)) {
@@ -1935,8 +1949,7 @@
         }
         const t = e.timing;
         const frames = sampledFrames(e).map(({ frame: f, offset }) => {
-          let text = '';
-          for (const { prop, value } of f.values.values()) text += `${prop}: ${value}; `;
+          const text = keyframeDeclarationText(f.values);
           return [offset, f.easing.text === 'linear' ? null : f.easing.text, f.composite === 'auto' ? null : f.composite, text];
         });
         reportState(e.workletKey, [
@@ -1995,8 +2008,7 @@
     // A CSS animation's or transition's own effect has no keyframes (the
     // engine's are the CSS ones); one script gave it has.
     const frames = sampledFrames(e).map(({ frame: f, offset }) => {
-      let text = '';
-      for (const { prop, value } of f.values.values()) text += `${prop}: ${value}; `;
+      const text = keyframeDeclarationText(f.values);
       return [offset, f.easing.text === 'linear' ? null : f.easing.text, f.composite === 'auto' ? null : f.composite, text];
     });
     const origin = tst && !tst.scroll ? tst.origin : null;

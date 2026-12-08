@@ -344,6 +344,21 @@ pub fn overlaps(a: &str, b: &str) -> bool {
     }
 }
 
+/// Cascade priority for keyframe declaration ordering (lower comes first, higher wins).
+pub fn keyframe_priority(name: &str) -> i32 {
+    use style::properties::PropertyDeclarationId as Id;
+    let Some(id) = property_id(name) else { return 3 };
+    match id.as_shorthand() {
+        Ok(s) => {
+            let count = s.longhands().count() as i32;
+            let logical = s.longhands().any(|l| l.is_logical());
+            if logical { -1000 - count } else { -count }
+        }
+        Err(Id::Longhand(l)) => if l.is_logical() { 1 } else { 2 },
+        Err(Id::Custom(_)) => 3,
+    }
+}
+
 /// The canonical name of the property `name` names (`float`, `--x`), if the
 /// engine knows it.
 pub fn property_name(name: &str) -> Option<String> {
