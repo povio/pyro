@@ -2227,6 +2227,18 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     crate::gamepad::register(engine);
 }
 
+/// Bottom-most non-native JS stack frame URL (without query, fragment, or `:line:col`).
+pub(crate) fn bottom_js_stack_url(stack: &str) -> Option<&str> {
+    let line = stack
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.contains("[native code]"))?;
+    let loc = line.split_once('@').map_or(line, |(_, loc)| loc);
+    let (rest, _) = loc.rsplit_once(':')?;
+    let (u, _) = rest.rsplit_once(':')?;
+    Some(u.split(['#', '?']).next().unwrap_or_default())
+}
+
 /// `window.open(url, target, features)`. A new browsing context opens as a
 /// popup page in the same browser context (the CDP layer announces it with
 /// its opener). With `noopener`/`noreferrer` it returns null, as browsers do;
@@ -2257,16 +2269,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         };
         let entry_url = doc_url(&entry_page);
         let stack = s.current_stack().ok();
-        let bottom_url = stack.as_deref().and_then(|st| {
-            let line = st
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty() && !l.contains("[native code]"))?;
-            let loc = line.split_once('@').map_or(line, |(_, loc)| loc);
-            let (rest, _) = loc.rsplit_once(':')?;
-            let (u, _) = rest.rsplit_once(':')?;
-            Some(u.split(['#', '?']).next().unwrap_or_default())
-        });
+        let bottom_url = stack.as_deref().and_then(bottom_js_stack_url);
         if let Some(u) = bottom_url {
             if entry_url.as_deref().is_some_and(|e| !e.starts_with("about:"))
                 && !u.is_empty()

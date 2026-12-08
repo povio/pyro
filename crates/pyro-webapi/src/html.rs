@@ -6266,7 +6266,7 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     if n.id == page.document() && !page.is_active_document() {
         return Ok(s.undefined());
     }
-    check_same_origin_for_open(page)?;
+    check_same_origin_for_open(s, page)?;
     let document = this.value();
     // From a script the active parser is running, or after an active parser was aborted: no-op.
     if n.id == page.document()
@@ -6281,23 +6281,44 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     if n.id == page.document() && (!page.is_active_document() || page.ignore_opens_during_unload()) {
         return Ok(document);
     }
-    open_document(page, n.id)?;
+    open_document(s, page, n.id)?;
     Ok(document)
 }
 
 /// HTML document open steps step 7: document's origin must be same-origin (not merely
 /// same-origin-domain) with the entry document's origin; bail out before any side effects.
-fn check_same_origin_for_open(page: &Rc<PageDom>) -> JsResult<()> {
+fn check_same_origin_for_open(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
+    let blocked = || {
+        JsError::dom(
+            "SecurityError",
+            "Failed to execute 'open' on 'Document': Refused to open a cross-origin document.",
+        )
+    };
     if let Some(realm) = pyro_js::entry_realm() {
         if let Ok(scope) = realm.scope() {
             if let Ok(entry) = crate::target::page_of(&scope) {
                 let p_origin = page.origin_key();
                 let e_origin = entry.origin_key();
-                if !Rc::ptr_eq(&entry, page) && !p_origin.is_empty() && !e_origin.is_empty() && e_origin != p_origin {
-                    return Err(JsError::dom(
-                        "SecurityError",
-                        "Failed to execute 'open' on 'Document': Refused to open a cross-origin document.",
-                    ));
+                if Rc::ptr_eq(&entry, page) {
+                    // When JSC drains microtasks inside an outer frame's `EntryGuard`,
+                    // `entry_realm()` still names that outer frame even though the bottom JS stack
+                    // frame belongs to another document (e.g. a Promise reaction).
+                    if let Ok(stack) = s.current_stack() {
+                        if let Some(bottom_url) = crate::window::bottom_js_stack_url(&stack) {
+                            if !bottom_url.is_empty()
+                                && !bottom_url.starts_with("about:")
+                                && !page.matches_script_url_base(bottom_url)
+                            {
+                                if let Some(b_origin) = crate::storage::url_tuple_origin(bottom_url) {
+                                    if !p_origin.is_empty() && b_origin != p_origin {
+                                        return Err(blocked());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !p_origin.is_empty() && !e_origin.is_empty() && e_origin != p_origin {
+                    return Err(blocked());
                 }
             }
         }
@@ -6305,8 +6326,8 @@ fn check_same_origin_for_open(page: &Rc<PageDom>) -> JsResult<()> {
     Ok(())
 }
 
-fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
-    check_same_origin_for_open(page)?;
+fn open_document(s: &Scope<'_>, page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
+    check_same_origin_for_open(s, page)?;
     if network_parser_active(page, doc) {
         return Err(JsError::dom(
             "NotSupportedError",
@@ -6428,7 +6449,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
         if page.ignore_destructive_writes.get() > 0 || (n.id == page.document() && page.ignore_opens_during_unload()) {
             return Ok(s.undefined());
         }
-        open_document(page, n.id)?;
+        open_document(s, page, n.id)?;
     }
     let blocked = writes_blocked(page, n.id);
     // What the write makes the parser insert is script-made markup (a Delegate-CH `<meta>` among it is not trusted).

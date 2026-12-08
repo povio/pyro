@@ -600,6 +600,9 @@ pub(crate) struct RealmInner {
     /// The global object behind that proxy (null when unknown). A custom
     /// accessor read as a global variable receives it as its receiver.
     global_target: Cell<sys::JSObjectRef>,
+    /// True once a newer realm adopted this realm's global proxy via `adopt_global_proxy`,
+    /// so `global_object` no longer reaches this realm's own global.
+    proxy_adopted: Cell<bool>,
     /// The global has constant attributes ([`Scope::define_global_constant`]),
     /// whose values `dispose` releases.
     global_constants: Cell<bool>,
@@ -1004,6 +1007,12 @@ impl Realm {
         if !unsafe { adopt(ctx, raw) } {
             return Ok(false);
         }
+        for other in self.inner.engine.realms.borrow().values().filter_map(Weak::upgrade) {
+            if !Rc::ptr_eq(&other, &self.inner) && other.global_object.get() == raw {
+                other.proxy_adopted.set(true);
+            }
+        }
+        self.inner.proxy_adopted.set(false);
         self.inner.global_object.set(raw);
         Ok(true)
     }
@@ -3096,16 +3105,37 @@ impl<'s> Scope<'s> {
             return None;
         }
         // Walks the registry in place (no allocation, no sort: a page with thousands of frames can
-        // reach this through `X.prototype.m.call({})`), skipping realms that are gone for their
-        // embedder: a frame's former global after it navigated does not reach the new document.
-        for other in self.realm.engine.realms.borrow().values().filter_map(Weak::upgrade) {
-            if Rc::ptr_eq(&other, self.realm) || other.ctx.get().is_null() || other.is_lingering() {
-                continue;
-            }
+        // reach this through `X.prototype.m.call({})`), checking live realms first and falling back
+        // to non-adopted lingering realms (e.g. a detached iframe's active-but-not-fully-active
+        // Window whose realm is still held by script).
+        let realms = self.realm.engine.realms.borrow();
+        let match_realm = |other: &RealmInner| -> Option<*mut Header> {
             let (global, target) = (other.global_object.get(), other.global_target.get());
             if obj == global || (!target.is_null() && obj == target) {
                 let h = other.global_payload.get();
                 return (!h.is_null()).then_some(h);
+            }
+            None
+        };
+        for other in realms.values().filter_map(Weak::upgrade) {
+            if Rc::ptr_eq(&other, self.realm) || other.ctx.get().is_null() || other.is_lingering() {
+                continue;
+            }
+            if let Some(h) = match_realm(&other) {
+                return Some(h);
+            }
+        }
+        for other in realms.values().filter_map(Weak::upgrade) {
+            if Rc::ptr_eq(&other, self.realm)
+                || other.ctx.get().is_null()
+                || !other.is_lingering()
+                || other.global_dead()
+                || other.proxy_adopted.get()
+            {
+                continue;
+            }
+            if let Some(h) = match_realm(&other) {
+                return Some(h);
             }
         }
         None
@@ -3636,6 +3666,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         global_payload: Cell::new(ptr::null_mut()),
         global_object: Cell::new(ptr::null_mut()),
         global_target: Cell::new(ptr::null_mut()),
+        proxy_adopted: Cell::new(false),
         global_constants: Cell::new(false),
         lazy_constants: RefCell::new(Vec::new()),
         global_members_on_instance: Cell::new(false),

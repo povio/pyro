@@ -4505,8 +4505,15 @@ impl PageDom {
     }
 
     pub(crate) fn is_window_key(&self, key: TargetKey) -> bool {
-        // A node's key is never a window's.
-        matches!(key, TargetKey::Other(_)) && self.window_keys.borrow().iter().any(|(_, k)| *k == key)
+        // A node's key is never a window's. Detached active-but-not-fully-active documents keep
+        // their retired window key so held `Window` references continue to resolve as targets.
+        matches!(key, TargetKey::Other(_))
+            && self
+                .window_keys
+                .borrow()
+                .iter()
+                .chain(self.retired_window_keys.borrow().iter())
+                .any(|(_, k)| *k == key)
     }
 
     pub(crate) fn node_identity(&self, id: NodeId) -> IdentityKey {
