@@ -3410,7 +3410,7 @@ impl BaseDocument {
         };
 
         match resource {
-            Resource::Css(css, page_css) => {
+            Resource::Css(mut css, page_css) => {
                 let node_id = res.node_id.unwrap();
                 // pyro: a link that stopped being a stylesheet link while its sheet was fetched
                 // (its `rel` lost `stylesheet`, or its `href` went) takes no sheet.
@@ -3424,6 +3424,15 @@ impl BaseDocument {
                     // pyro: a `<link media>` is its sheet's media list (each fetch parses its own sheet).
                     if let Some(media) = self.node_media_list(node_id) {
                         *css.0.media.write_with(&mut self.guard.write()) = media;
+                    }
+                    let needs_scope = {
+                        let guard = self.guard.read();
+                        stylesheet_needs_implicit_scope(&css.0, &guard)
+                    };
+                    if let Some(root) = needs_scope.then(|| self.implicit_scope_root_of(node_id)).flatten() {
+                        if let Some(sheet) = ServoArc::get_mut(&mut css.0) {
+                            sheet.implicit_scope_root = Some(root);
+                        }
                     }
                     self.add_stylesheet_for_node(css, node_id);
                     match page_css {
@@ -7087,9 +7096,46 @@ pub(crate) fn without_fragment(url: &str) -> &str {
     url.split_once('#').map_or(url, |(before, _)| before)
 }
 
-/// pyro: whether a sheet's text may hold `@scope` rules (at-rule names are ASCII case-insensitive).
+/// pyro: whether a sheet's text may hold `@scope` rules, `@import ... scope(...)`,
+/// or `@import` (which may import a sheet with prelude-less `@scope`).
 pub(crate) fn sheet_has_scope_rules(css: &str) -> bool {
-    css.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"@scope"))
+    css.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"@scope") || w.eq_ignore_ascii_case(b"scope("))
+        || css.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"@import"))
+}
+
+/// pyro: whether a parsed stylesheet contains prelude-less `@scope` rules or `@import` rules
+/// whose sheet could use an implicit scope root.
+fn stylesheet_needs_implicit_scope(
+    sheet: &style::stylesheets::Stylesheet,
+    guard: &style::shared_lock::SharedRwLockReadGuard,
+) -> bool {
+    use style::stylesheets::{CssRule, StylesheetInDocument};
+    fn any_rule(rules: &[CssRule], guard: &style::shared_lock::SharedRwLockReadGuard) -> bool {
+        rules.iter().any(|rule| match rule {
+            CssRule::Scope(s) => {
+                s.bounds.start.is_none() || any_rule(&s.rules.read_with(guard).0, guard)
+            }
+            CssRule::Import(lock) => {
+                lock.read_with(guard).scope.as_ref().is_none_or(|b| b.start.is_none())
+            }
+            CssRule::Media(m) => any_rule(&m.rules.read_with(guard).0, guard),
+            CssRule::Supports(s) => any_rule(&s.rules.read_with(guard).0, guard),
+            CssRule::LayerBlock(l) => any_rule(&l.rules.read_with(guard).0, guard),
+            CssRule::Container(c) => any_rule(&c.rules.read_with(guard).0, guard),
+            CssRule::Document(d) => any_rule(&d.rules.read_with(guard).0, guard),
+            CssRule::StartingStyle(s) => any_rule(&s.rules.read_with(guard).0, guard),
+            CssRule::AppearanceBase(a) => any_rule(&a.rules.read_with(guard).0, guard),
+            CssRule::Style(s) => s
+                .read_with(guard)
+                .rules
+                .as_ref()
+                .is_some_and(|r| any_rule(&r.read_with(guard).0, guard)),
+            _ => false,
+        })
+    }
+    any_rule(&sheet.contents(guard).rules.read_with(guard).0, guard)
 }
 
 /// pyro: the viewport's classic scrollbars ([`BaseDocument::viewport_scrollbars`]).

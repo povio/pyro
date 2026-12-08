@@ -446,6 +446,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
         media: ServoArc<Locked<MediaList>>,
         supports: Option<ImportSupportsCondition>,
         layer: ImportLayer,
+        scope: Option<style::stylesheets::scope_rule::ScopeBounds>,
     ) -> ServoArc<Locked<ImportRule>> {
         if self.import_depth >= MAX_IMPORT_DEPTH || !supports.as_ref().is_none_or(|s| s.enabled) {
             return ServoArc::new(lock.wrap(ImportRule {
@@ -453,6 +454,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
                 stylesheet: ImportSheet::new_refused(),
                 supports,
                 layer,
+                scope,
                 source_location: location,
             }));
         }
@@ -462,6 +464,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
             stylesheet: ImportSheet::new_pending(),
             supports,
             layer,
+            scope,
             source_location: location,
         };
 

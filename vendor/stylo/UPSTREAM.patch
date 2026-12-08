@@ -14613,6 +14613,116 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +        write!(dest, "@function {}", self.text)
 +    }
 +}
+diff -ruN a/stylesheets/import_rule.rs b/stylesheets/import_rule.rs
+--- a/stylesheets/import_rule.rs	2026-11-11 19:55:57
++++ b/stylesheets/import_rule.rs	2026-12-08 04:20:21
+@@ -11,10 +11,11 @@
+ use crate::shared_lock::{DeepCloneWithLock, SharedRwLock, SharedRwLockReadGuard, ToCssWithGuard};
+ use crate::stylesheets::{
+     CssRule, CssRuleType, StylesheetInDocument, layer_rule::LayerName,
+-    supports_rule::SupportsCondition,
++    scope_rule::ScopeBounds, supports_rule::SupportsCondition,
+ };
+ use crate::values::CssUrl;
+ use cssparser::{Parser, SourceLocation};
++use selectors::parser::ParseRelative;
+ use std::fmt::{self, Write};
+ use style_traits::{CssStringWriter, CssWriter, ToCss};
+ use to_shmem::{SharedMemoryBuilder, ToShmem};
+@@ -164,15 +165,19 @@
+     /// A `layer()` function name.
+     pub layer: ImportLayer,
+ 
++    /// Optional `scope()` bounds.
++    pub scope: Option<ScopeBounds>,
++
+     /// The line and column of the rule's source code.
+     pub source_location: SourceLocation,
+ }
+ 
+ impl ImportRule {
+-    /// Parses the layer() / layer / supports() part of the import header, as per
+-    /// https://drafts.csswg.org/css-cascade-5/#at-import:
++    /// Parses the layer() / layer / scope() / supports() part of the import header, as per
++    /// https://drafts.csswg.org/css-cascade-6/#at-import:
+     ///
+     ///     [ layer | layer(<layer-name>) ]?
++    ///     [ scope( [ <scope-start> ]? [ to ( <scope-end> ) ]? ) ]?
+     ///     [ supports([ <supports-condition> | <declaration> ]) ]?
+     ///
+     /// We do this here so that the import preloader can look at this without having to parse the
+@@ -180,7 +185,7 @@
+     pub fn parse_layer_and_supports(
+         input: &mut Parser,
+         context: &mut ParserContext,
+-    ) -> (ImportLayer, Option<ImportSupportsCondition>) {
++    ) -> (ImportLayer, Option<ScopeBounds>, Option<ImportSupportsCondition>) {
+         let layer = if input
+             .try_parse(|input| input.expect_ident_matching("layer"))
+             .is_ok()
+@@ -197,6 +202,17 @@
+                 .ok()
+                 .unwrap_or(ImportLayer::None)
+         };
++
++        let scope = input
++            .try_parse(|input| {
++                input.expect_function_matching("scope")?;
++                input.parse_nested_block(|input| {
++                    let bounds = ScopeBounds::parse(context, input, ParseRelative::No)?;
++                    input.expect_exhausted()?;
++                    Ok(bounds)
++                })
++            })
++            .ok();
+ 
+         let supports = input
+             .try_parse(SupportsCondition::parse_for_import)
+@@ -207,7 +223,7 @@
+             })
+             .ok();
+ 
+-        (layer, supports)
++        (layer, scope, supports)
+     }
+ }
+ 
+@@ -226,6 +242,7 @@
+             stylesheet: self.stylesheet.deep_clone_with_lock(lock, guard),
+             supports: self.supports.clone(),
+             layer: self.layer.clone(),
++            scope: self.scope.clone(),
+             source_location: self.source_location,
+         }
+     }
+@@ -241,6 +258,27 @@
+             self.layer.to_css(&mut CssWriter::new(dest))?;
+         }
+ 
++        if let Some(ref scope) = self.scope {
++            dest.write_str(" scope(")?;
++            let mut writer = CssWriter::new(dest);
++            let mut need_space = false;
++            if let Some(ref start) = scope.start {
++                writer.write_char('(')?;
++                cssparser::ToCss::to_css(start, &mut writer)?;
++                writer.write_char(')')?;
++                need_space = true;
++            }
++            if let Some(ref end) = scope.end {
++                if need_space {
++                    writer.write_char(' ')?;
++                }
++                writer.write_str("to (")?;
++                cssparser::ToCss::to_css(end, &mut writer)?;
++                writer.write_char(')')?;
++            }
++            dest.write_char(')')?;
++        }
++
+         if let Some(ref supports) = self.supports {
+             dest.write_str(" supports(")?;
+             supports.condition.to_css(&mut CssWriter::new(dest))?;
 diff -ruN a/stylesheets/keyframes_rule.rs b/stylesheets/keyframes_rule.rs
 --- a/stylesheets/keyframes_rule.rs	2026-11-11 19:55:57
 +++ b/stylesheets/keyframes_rule.rs	2026-12-07 05:41:31
@@ -14807,6 +14917,24 @@ diff -ruN a/stylesheets/keyframes_rule.rs b/stylesheets/keyframes_rule.rs
              let error = ContextualParseError::InvalidKeyframeRule(
                  input.slice_from(start_position),
                  e.clone(),
+diff -ruN a/stylesheets/loader.rs b/stylesheets/loader.rs
+--- a/stylesheets/loader.rs	2026-11-11 19:55:57
++++ b/stylesheets/loader.rs	2026-12-08 04:18:31
+@@ -8,6 +8,7 @@
+ use crate::media_queries::MediaList;
+ use crate::shared_lock::{Locked, SharedRwLock};
+ use crate::stylesheets::import_rule::{ImportLayer, ImportRule, ImportSupportsCondition};
++use crate::stylesheets::scope_rule::ScopeBounds;
+ use crate::values::CssUrl;
+ use cssparser::SourceLocation;
+ use servo_arc::Arc;
+@@ -25,5 +26,6 @@
+         media: Arc<Locked<MediaList>>,
+         supports: Option<ImportSupportsCondition>,
+         layer: ImportLayer,
++        scope: Option<ScopeBounds>,
+     ) -> Arc<Locked<ImportRule>>;
+ }
 diff -ruN a/stylesheets/location_rule.rs b/stylesheets/location_rule.rs
 --- a/stylesheets/location_rule.rs	1970-01-01 00:00:00.000000000 +0000
 +++ b/stylesheets/location_rule.rs	2026-12-05 22:09:43
@@ -15341,7 +15469,7 @@ diff -ruN a/stylesheets/page_rule.rs b/stylesheets/page_rule.rs
  
 diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
 --- a/stylesheets/rule_parser.rs	2026-11-11 19:55:57
-+++ b/stylesheets/rule_parser.rs	2026-12-07 11:33:42
++++ b/stylesheets/rule_parser.rs	2026-12-08 04:18:31
 @@ -30,9 +30,9 @@
  use crate::stylesheets::{
      AllowImportRules, AppearanceBaseRule, CorsMode, CssRule, CssRuleType, CssRuleTypes, CssRules,
@@ -15426,7 +15554,15 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
      /// A @counter-style rule prelude, with its counter style name.
      CounterStyle(CustomIdent),
      /// A @media rule prelude, with its media queries.
-@@ -372,6 +390,8 @@
+@@ -353,6 +371,7 @@
+         Arc<Locked<MediaList>>,
+         Option<ImportSupportsCondition>,
+         ImportLayer,
++        Option<ScopeBounds>,
+     ),
+     /// A @margin rule prelude.
+     Margin(MarginRuleType),
+@@ -372,6 +391,8 @@
      CustomMedia(DashedIdent, CustomMediaCondition),
      /// A @view-transition prelude.
      ViewTransition,
@@ -15435,7 +15571,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
  }
  
  impl<'a, 'i> AtRuleParser<'i> for TopLevelRuleParser<'a, 'i> {
-@@ -422,9 +442,17 @@
+@@ -422,17 +443,25 @@
                      ));
                  }
  
@@ -15454,9 +15590,36 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
 +                    },
 +                };
  
-                 let (layer, supports) =
+-                let (layer, supports) =
++                let (layer, scope, supports) =
                      ImportRule::parse_layer_and_supports(input, &mut self.context);
-@@ -622,6 +650,7 @@
+ 
+                 let media = MediaList::parse(&mut self.context, input);
+                 let media = Arc::new(self.shared_lock.wrap(media));
+ 
+-                return Ok(AtRulePrelude::Import(url, media, supports, layer));
++                return Ok(AtRulePrelude::Import(url, media, supports, layer, scope));
+             },
+             AtRuleType::Namespace => {
+                 if !self.check_state(State::Namespaces) {
+@@ -503,7 +532,7 @@
+         start: &ParserState,
+     ) -> Result<Self::AtRule, ()> {
+         match prelude {
+-            AtRulePrelude::Import(url, media, supports, layer) => {
++            AtRulePrelude::Import(url, media, supports, layer, scope) => {
+                 let loader = self
+                     .loader
+                     .expect("Expected a stylesheet loader for @import");
+@@ -515,6 +544,7 @@
+                     media,
+                     supports,
+                     layer,
++                    scope,
+                 );
+ 
+                 self.state = State::Imports;
+@@ -622,6 +652,7 @@
                      .unwrap_or_default();
                  AtRulePrelude::Layer(names)
              },
@@ -15464,7 +15627,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::FontFeatureValues => {
                  let family_names = parse_family_name_list(&self.context, input)?;
                  AtRulePrelude::FontFeatureValues(family_names)
-@@ -630,6 +659,10 @@
+@@ -630,6 +661,10 @@
                  let name = DashedIdent::parse(&self.context, input)?;
                  AtRulePrelude::FontPaletteValues(name)
              },
@@ -15475,7 +15638,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::CounterStyle => {
                  let name = parse_counter_style_name_definition(input)?;
                  AtRulePrelude::CounterStyle(name)
-@@ -639,9 +672,11 @@
+@@ -639,9 +674,11 @@
                  AtRulePrelude::Keyframes(name, prefix)
              },
              AtRuleType::Page => AtRulePrelude::Page(
@@ -15490,7 +15653,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              ),
              AtRuleType::Property => {
                  let name = input.expect_ident_cloned()?;
-@@ -657,7 +692,11 @@
+@@ -657,7 +694,11 @@
                  let bounds = ScopeBounds::parse(&self.context, input, self.parse_relative())?;
                  AtRulePrelude::Scope(bounds)
              },
@@ -15503,7 +15666,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::AppearanceBase => {
                  // We allow parsing this in chrome sheets mostly just so that
                  // browser_parsable_css.js checks UA sheets properly.
-@@ -680,6 +719,10 @@
+@@ -680,6 +721,10 @@
                  AtRulePrelude::CustomMedia(name, condition)
              },
              AtRuleType::ViewTransition => AtRulePrelude::ViewTransition,
@@ -15514,7 +15677,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::Margin(rule_type) => AtRulePrelude::Margin(rule_type),
              AtRuleType::Import | AtRuleType::Namespace | AtRuleType::FontFeatureValuesBlock => {
                  // @import and @namespace are only valid and handled at the
-@@ -714,15 +757,18 @@
+@@ -714,15 +759,18 @@
  
              AtRulePrelude::Namespace(..)
              | AtRulePrelude::FontFace
@@ -15534,7 +15697,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRulePrelude::Margin(..) => self.in_page_rule(),
          }
      }
-@@ -913,6 +959,7 @@
+@@ -913,6 +961,7 @@
                      source_location,
                  ))))
              }),
@@ -15542,7 +15705,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRulePrelude::FontFeatureValues(family_names) => {
                  self.nest_for_rule(CssRuleType::FontFeatureValues, |p| {
                      CssRule::FontFeatureValues(Arc::new(FontFeatureValuesRule::parse(
-@@ -926,6 +973,16 @@
+@@ -926,6 +975,16 @@
              AtRulePrelude::FontPaletteValues(name) => {
                  self.nest_for_rule(CssRuleType::FontPaletteValues, |p| {
                      CssRule::FontPaletteValues(Arc::new(FontPaletteValuesRule::parse(
@@ -15559,22 +15722,21 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
                          &p.context,
                          input,
                          name,
-@@ -1067,7 +1124,15 @@
-             },
-             AtRulePrelude::ViewTransition => self.nest_for_rule(CssRuleType::ViewTransition, |p| {
-                 CssRule::ViewTransition(Arc::new(ViewTransitionRule::parse(
+@@ -1072,6 +1131,14 @@
+                     source_location,
+                 )))
+             }),
++            AtRulePrelude::Location(name) => self.nest_for_rule(CssRuleType::Location, |p| {
++                CssRule::Location(Arc::new(LocationRule::parse(
 +                    &p.context,
++                    name,
 +                    input,
 +                    source_location,
 +                )))
 +            }),
-+            AtRulePrelude::Location(name) => self.nest_for_rule(CssRuleType::Location, |p| {
-+                CssRule::Location(Arc::new(LocationRule::parse(
-                     &p.context,
-+                    name,
-                     input,
-                     source_location,
-                 )))
+         };
+         self.rules.push(rule);
+         Ok(())
 diff -ruN a/stylesheets/rules_iterator.rs b/stylesheets/rules_iterator.rs
 --- a/stylesheets/rules_iterator.rs	2026-11-11 19:55:57
 +++ b/stylesheets/rules_iterator.rs	2026-12-06 18:41:58
@@ -15724,7 +15886,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-08 01:55:30
++++ b/stylist.rs	2026-12-08 04:20:21
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -15777,17 +15939,17 @@ diff -ruN a/stylist.rs b/stylist.rs
      }
  
      fn custom_media_for_sheet(
-@@ -676,6 +691,10 @@
+@@ -675,6 +690,10 @@
+     /// The set of registered custom properties from script.
      /// <https://drafts.css-houdini.org/css-properties-values-api-1/#dom-window-registeredpropertyset-slot>
      script_custom_properties: CustomPropertyScriptRegistry,
- 
++
 +    /// Global `@property` registrations collected from shadow root stylesheets.
 +    #[cfg_attr(feature = "servo", ignore_malloc_size_of = "Arc")]
 +    shadow_custom_property_registrations: PrecomputedHashMap<Atom, Arc<PropertyRegistration>>,
-+
+ 
      /// Initial values for registered custom properties.
      #[cfg_attr(feature = "servo", ignore_malloc_size_of = "Arc")]
-     initial_values_for_custom_properties: ComputedCustomProperties,
 @@ -906,6 +925,7 @@
              author_styles_enabled: AuthorStylesEnabled::Yes,
              rule_tree: RuleTree::new(),
@@ -15796,7 +15958,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              initial_values_for_custom_properties: Default::default(),
              initial_values_for_custom_properties_flags: Default::default(),
              num_rebuilds: 0,
-@@ -947,7 +967,26 @@
+@@ -947,9 +967,28 @@
                  return &registration.descriptors;
              }
          }
@@ -15804,8 +15966,8 @@ diff -ruN a/stylist.rs b/stylist.rs
 +            return &registration.descriptors;
 +        }
          PropertyDescriptors::unregistered()
-+    }
-+
+     }
+ 
 +    /// Updates global `@property` registrations collected from shadow trees.
 +    /// Returns true if the set of registrations changed.
 +    pub fn set_shadow_custom_property_registrations(
@@ -15820,13 +15982,17 @@ diff -ruN a/stylist.rs b/stylist.rs
 +            self.shadow_custom_property_registrations = map;
 +        }
 +        changed
-     }
- 
++    }
++
      /// Returns custom properties with their registered initial values.
-@@ -1003,6 +1042,19 @@
+     pub fn get_custom_property_initial_values(&self) -> &ComputedCustomProperties {
+         &self.initial_values_for_custom_properties
+@@ -1001,6 +1040,19 @@
+                         };
+                         map.insert(k, value);
                      }
-                 }
-             }
++                }
++            }
 +            for (k, v) in self.shadow_custom_property_registrations.iter() {
 +                if seen_names.insert(k.clone()) {
 +                    let Ok(value) = v.compute_initial_value(&context) else {
@@ -15838,11 +16004,9 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                        &mut initial_values.non_inherited
 +                    };
 +                    map.insert(k, value);
-+                }
-+            }
+                 }
+             }
              initial_values_flags = context.builder.flags();
-         }
-         self.initial_values_for_custom_properties_flags = initial_values_flags;
 @@ -1042,6 +1094,13 @@
          ExtraStyleDataIterator(self.cascade_data.iter_origins_rev())
      }
@@ -15857,10 +16021,12 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// Returns the number of selectors.
      pub fn num_selectors(&self) -> usize {
          self.cascade_data
-@@ -1219,6 +1278,74 @@
-         doc_author_rules_apply && f(&self.cascade_data.author)
-     }
+@@ -1217,6 +1276,74 @@
+         }
  
+         doc_author_rules_apply && f(&self.cascade_data.author)
++    }
++
 +    /// pyro: whether any rule of any origin, or of a shadow tree that applies to `element`, is
 +    /// filed under `pseudo`'s rule map key: a cheap test that a lazy cascade of `pseudo` on
 +    /// `element` can find nothing when false (rules reached through a host's shadow tree, as
@@ -15927,27 +16093,13 @@ diff -ruN a/stylist.rs b/stylist.rs
 +            }
 +        }
 +        false
-+    }
-+
+     }
+ 
      /// Execute callback for all applicable style rule data.
-     pub fn for_each_cascade_data_with_scope<'a, E, F>(&'a self, element: E, mut f: F)
+@@ -1352,6 +1479,65 @@
      where
-@@ -1340,12 +1467,71 @@
-     /// Check the documentation on lazy pseudo-elements in
-     /// docs/components/style.md
-     pub fn lazily_compute_pseudo_element_style<E>(
-+        &self,
-+        guards: &StylesheetGuards,
-+        element: E,
-+        pseudo: &PseudoElement,
-+        rule_inclusion: RuleInclusion,
-+        originating_element_style: &ComputedValues,
-+        is_probe: bool,
-+        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
-+    ) -> Option<Arc<ComputedValues>>
-+    where
-+        E: TElement,
-+    {
+         E: TElement,
+     {
 +        self.lazily_compute_pseudo_element_style_in_tree(
 +            guards, element, pseudo, rule_inclusion, originating_element_style, is_probe, matching_fn, false,
 +        )
@@ -15994,17 +16146,23 @@ diff -ruN a/stylist.rs b/stylist.rs
 +    /// style for inheritance (e.g. `meter::slider-fill` inheriting from `meter::slider-track` while
 +    /// matching rules against the originating `<meter>` element).
 +    pub fn lazily_compute_pseudo_element_style_with_parent<E>(
-         &self,
-         guards: &StylesheetGuards,
-         element: E,
-         pseudo: &PseudoElement,
-         rule_inclusion: RuleInclusion,
-         originating_element_style: &ComputedValues,
++        &self,
++        guards: &StylesheetGuards,
++        element: E,
++        pseudo: &PseudoElement,
++        rule_inclusion: RuleInclusion,
++        originating_element_style: &ComputedValues,
 +        parent_style: &ComputedValues,
-         is_probe: bool,
-         matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
-     ) -> Option<Arc<ComputedValues>>
-@@ -1360,11 +1546,108 @@
++        is_probe: bool,
++        matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
++    ) -> Option<Arc<ComputedValues>>
++    where
++        E: TElement,
++    {
+         let cascade_inputs = self.lazy_pseudo_rules(
+             guards,
+             element,
+@@ -1360,12 +1546,109 @@
              is_probe,
              rule_inclusion,
              matching_fn,
@@ -16014,7 +16172,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          Some(self.compute_pseudo_element_style_with_inputs(
              cascade_inputs,
              pseudo,
-+            guards,
+             guards,
 +            Some(parent_style),
 +            Some(element),
 +        ))
@@ -16110,9 +16268,10 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        Some(self.compute_pseudo_element_style_with_inputs(
 +            inputs,
 +            &pseudo,
-             guards,
++            guards,
              Some(originating_element_style),
              Some(element),
+         ))
 @@ -1583,12 +1866,41 @@
          is_probe: bool,
          rule_inclusion: RuleInclusion,
@@ -16322,20 +16481,19 @@ diff -ruN a/stylist.rs b/stylist.rs
  
          let mut result = ScopeRevalidationResult::default();
          let matches_document_rules =
-@@ -2407,7 +2776,13 @@
+@@ -2407,6 +2776,12 @@
  
      /// A list of effective font-palette-values rules.
      pub font_palette_values: LayerOrderedVec<Arc<FontPaletteValuesRule>>,
 +
 +    /// A list of effective color-profile rules.
 +    pub color_profiles: LayerOrderedVec<Arc<ColorProfileRule>>,
- 
++
 +    /// Effective custom functions by dashed name.
 +    pub functions: LayerOrderedMap<Arc<crate::stylesheets::FunctionRule>>,
-+
+ 
      /// A map of effective counter-style rules.
      pub counter_styles: LayerOrderedMap<Arc<Locked<CounterStyleRule>>>,
- 
 @@ -2419,6 +2794,8 @@
  
      /// A list of effective @view-transition rules.
@@ -16345,18 +16503,18 @@ diff -ruN a/stylist.rs b/stylist.rs
  }
  
  impl ExtraStyleData {
-@@ -2437,6 +2814,11 @@
+@@ -2435,6 +2812,11 @@
+     /// Add the given @font-palette-values rule.
+     fn add_font_palette_values(&mut self, rule: &Arc<FontPaletteValuesRule>, layer: LayerId) {
          self.font_palette_values.push(rule.clone(), layer);
-     }
- 
++    }
++
 +    /// Add the given @color-profile rule.
 +    fn add_color_profile(&mut self, rule: &Arc<ColorProfileRule>, layer: LayerId) {
 +        self.color_profiles.push(rule.clone(), layer);
-+    }
-+
+     }
+ 
      /// Add the given @counter-style rule.
-     fn add_counter_style(
-         &mut self,
 @@ -2487,23 +2869,33 @@
          self.view_transitions.push(rule.clone(), layer)
      }
@@ -16410,17 +16568,17 @@ diff -ruN a/stylist.rs b/stylist.rs
          | Component::AttributeInNoNamespace { .. }
          | Component::AttributeOther(_)
          | Component::Empty
-@@ -2828,6 +3222,10 @@
+@@ -2826,6 +3220,10 @@
+             current = current.pseudos_map.get(pseudo)?;
+         }
          Some(&current.element_map)
-     }
- 
-+    fn has_any_rules(&self, empty: &impl Fn(&Map) -> bool) -> bool {
-+        !empty(&self.element_map) || self.pseudos_map.iter().any(|sub| sub.has_any_rules(empty))
 +    }
 +
++    fn has_any_rules(&self, empty: &impl Fn(&Map) -> bool) -> bool {
++        !empty(&self.element_map) || self.pseudos_map.iter().any(|sub| sub.has_any_rules(empty))
+     }
+ 
      /// Measures heap usage.
-     #[cfg(feature = "gecko")]
-     fn add_size_of(&self, ops: &mut MallocSizeOfOps, sizes: &mut ServoStyleSetSizes) {
 @@ -2863,7 +3261,83 @@
      fn clear(&mut self) {
          self.element_map.clear();
@@ -16471,7 +16629,7 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                )
 +            ),
 +        })
-     }
++    }
 +
 +    fn map(&self, pseudo: &PseudoElement) -> Option<&SelectorMap<Rule>> {
 +        if pseudo.is_before() {
@@ -16481,7 +16639,7 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        } else {
 +            None
 +        }
-+    }
+     }
 +
 +    fn map_mut(&mut self, pseudo: &PseudoElement) -> Option<&mut SelectorMap<Rule>> {
 +        if pseudo.is_before() {
@@ -16513,17 +16671,17 @@ diff -ruN a/stylist.rs b/stylist.rs
      Cached(usize),
  }
  // Should be safe, only mutated through mutable methods in `Stylist`.
-@@ -3361,6 +3836,10 @@
+@@ -3360,6 +3835,10 @@
+     /// The data coming from normal style rules that apply to elements at this
      /// cascade level.
      normal_rules: ElementAndPseudoRules,
- 
++
 +    /// pyro: the rules of `normal_rules` that can make a `::before` or `::after`
 +    /// generate a box.
 +    box_generating_pseudo_rules: BoxGeneratingPseudoRules,
-+
+ 
      /// The `:host` pseudo rules that are the rightmost selector (without
      /// accounting for pseudo-elements), or `:scope` rules that may match
-     /// the featureless host.
 @@ -3522,10 +4001,22 @@
  }
  
@@ -16668,11 +16826,10 @@ diff -ruN a/stylist.rs b/stylist.rs
                  let rules = if matches_featureless_host_only {
                      self.featureless_host_rules.get_or_insert_with(Box::default)
                  } else if rule.selector.is_slotted() {
-@@ -4248,6 +4812,47 @@
-                     // (Same elsewhere)
+@@ -4249,6 +4813,47 @@
                      self.extra_data
                          .add_font_face(rule, containing_rule_state.layer_id);
-+                },
+                 },
 +                CssRule::Function(ref rule) => {
 +                    if rebuild_kind.should_rebuild_invalidation() {
 +                        fn record_function_media(
@@ -16713,9 +16870,10 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                        );
 +                    }
 +                    self.extra_data.functions.try_insert(&rule.name, rule.clone(), containing_rule_state.layer_id)?;
-                 },
++                },
                  CssRule::FontFeatureValues(ref rule) => {
                      self.extra_data
+                         .add_font_feature_values(rule, containing_rule_state.layer_id);
 @@ -4257,6 +4862,10 @@
                      self.extra_data
                          .add_font_palette_values(rule, containing_rule_state.layer_id);
@@ -16738,22 +16896,225 @@ diff -ruN a/stylist.rs b/stylist.rs
                  _ => {
                      handled = false;
                  },
-@@ -4476,7 +5089,14 @@
-                                 | ImplicitScopeRoot::DocumentElement => {
-                                     StylistImplicitScopeRoot::Normal(root)
-                                 },
-+                                // pyro: (servo) a sheet with an implicit scope root is its
-+                                // owner's alone (Blitz parses it for that element: its cascade
-+                                // data is not shared between shadow trees).
-+                                #[cfg(feature = "servo")]
-                                 ImplicitScopeRoot::ShadowHost(_)
-+                                | ImplicitScopeRoot::InShadowTree(_) => StylistImplicitScopeRoot::Normal(root),
-+                                #[cfg(not(feature = "servo"))]
-+                                ImplicitScopeRoot::ShadowHost(_)
-                                 | ImplicitScopeRoot::InShadowTree(_) => {
-                                     // Style data can be shared between shadow trees, so we must
-                                     // query the implicit root for that specific tree.
-@@ -4708,13 +5328,15 @@
+@@ -4376,6 +4989,104 @@
+                         maybe_register_layer(data, &containing_rule_state.layer_name);
+                 }
+                 debug_assert_ne!(containing_rule_state.layer_id, LayerId::root());
++            }
++
++            fn enter_scope<S: StylesheetInDocument>(
++                data: &mut CascadeData,
++                bounds: &crate::stylesheets::scope_rule::ScopeBounds,
++                stylesheet: &S,
++                sheet_index: usize,
++                quirks_mode: QuirksMode,
++                containing_rule_state: &mut ContainingRuleState,
++                children_len: usize,
++            ) {
++                if data.scope_conditions.len() > u16::MAX.into() {
++                    return;
++                }
++                let _ = sheet_index;
++                containing_rule_state.nested_declarations_context =
++                    NestedDeclarationsContext::Scope;
++                let id = ScopeConditionId(data.scope_conditions.len() as u16);
++                let mut matches_shadow_host = false;
++                let implicit_scope_root = if let Some(start) = bounds.start.as_ref() {
++                    matches_shadow_host = scope_start_matches_shadow_host(start);
++                    // Would be unused, but use the default as fallback.
++                    StylistImplicitScopeRoot::default()
++                } else {
++                    containing_rule_state.saw_implicit_scope_root = true;
++                    // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
++                    // root here should be safe.
++                    if let Some(root) = stylesheet.implicit_scope_root() {
++                        matches_shadow_host = root.matches_shadow_host();
++                        match root {
++                            ImplicitScopeRoot::InLightTree(_)
++                            | ImplicitScopeRoot::Constructed
++                            | ImplicitScopeRoot::DocumentElement => {
++                                StylistImplicitScopeRoot::Normal(root)
++                            },
++                            // pyro: (servo) a sheet with an implicit scope root is its
++                            // owner's alone (Blitz parses it for that element: its cascade
++                            // data is not shared between shadow trees).
++                            #[cfg(feature = "servo")]
++                            ImplicitScopeRoot::ShadowHost(_)
++                            | ImplicitScopeRoot::InShadowTree(_) => StylistImplicitScopeRoot::Normal(root),
++                            #[cfg(not(feature = "servo"))]
++                            ImplicitScopeRoot::ShadowHost(_)
++                            | ImplicitScopeRoot::InShadowTree(_) => {
++                                // Style data can be shared between shadow trees, so we must
++                                // query the implicit root for that specific tree.
++                                // Shared stylesheet means shared sheet indices, so we can
++                                // use that to locate the implicit root.
++                                // Technically, this can also be applied to the light tree,
++                                // but that requires also knowing about what cascade level we're at.
++                                StylistImplicitScopeRoot::Cached(sheet_index)
++                            },
++                        }
++                    } else {
++                        // Could not find implicit scope root, but use the default as fallback.
++                        StylistImplicitScopeRoot::default()
++                    }
++                };
++
++                let replaced = {
++                    let start = bounds.start.as_ref().map(|selector| {
++                        match containing_rule_state.ancestor_selector_lists.last() {
++                            Some(s) => selector.replace_parent_selector(s),
++                            None => selector.clone(),
++                        }
++                    });
++                    let implicit_scope_selector = &*IMPLICIT_SCOPE;
++                    let end = bounds.end.as_ref().map(|selector| {
++                        selector.replace_parent_selector(implicit_scope_selector)
++                    });
++                    containing_rule_state
++                        .ancestor_selector_lists
++                        .push(implicit_scope_selector.clone());
++                    ScopeBoundsWithHashes::new(quirks_mode, start, end)
++                };
++
++                if let Some(selectors) = replaced.start.as_ref() {
++                    data.scope_subject_map
++                        .add_bound_start(&selectors.selectors, quirks_mode);
++                }
++
++                let is_trivial = replaced.is_trivial();
++                data.scope_conditions.push(ScopeConditionReference {
++                    parent: containing_rule_state.containing_scope_rule_state.id,
++                    condition: Some(replaced),
++                    implicit_scope_root,
++                    is_trivial,
++                });
++
++                containing_rule_state
++                    .containing_scope_rule_state
++                    .matches_shadow_host
++                    .nest_for_scope(matches_shadow_host);
++                containing_rule_state.containing_scope_rule_state.id = id;
++                containing_rule_state
++                    .containing_scope_rule_state
++                    .inner_dependencies
++                    .reserve(children_len);
+             }
+ 
+             let saved_containing_rule_state = containing_rule_state.save();
+@@ -4395,6 +5106,17 @@
+                         },
+                         ImportLayer::None => {},
+                     }
++                    if let Some(ref bounds) = import_rule.scope {
++                        enter_scope(
++                            self,
++                            bounds,
++                            stylesheet,
++                            sheet_index,
++                            quirks_mode,
++                            containing_rule_state,
++                            children.iter().len(),
++                        );
++                    }
+                 },
+                 CssRule::Media(ref media_rule) => {
+                     if rebuild_kind.should_rebuild_invalidation() {
+@@ -4455,84 +5177,16 @@
+                         .cascade_flags
+                         .insert(RuleCascadeFlags::APPEARANCE_BASE);
+                 },
+-                CssRule::Scope(ref rule) if self.scope_conditions.len() <= u16::MAX.into() => {
+-                    containing_rule_state.nested_declarations_context =
+-                        NestedDeclarationsContext::Scope;
+-                    let id = ScopeConditionId(self.scope_conditions.len() as u16);
+-                    let mut matches_shadow_host = false;
+-                    let implicit_scope_root = if let Some(start) = rule.bounds.start.as_ref() {
+-                        matches_shadow_host = scope_start_matches_shadow_host(start);
+-                        // Would be unused, but use the default as fallback.
+-                        StylistImplicitScopeRoot::default()
+-                    } else {
+-                        containing_rule_state.saw_implicit_scope_root = true;
+-                        // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
+-                        // root here should be safe.
+-                        if let Some(root) = stylesheet.implicit_scope_root() {
+-                            matches_shadow_host = root.matches_shadow_host();
+-                            match root {
+-                                ImplicitScopeRoot::InLightTree(_)
+-                                | ImplicitScopeRoot::Constructed
+-                                | ImplicitScopeRoot::DocumentElement => {
+-                                    StylistImplicitScopeRoot::Normal(root)
+-                                },
+-                                ImplicitScopeRoot::ShadowHost(_)
+-                                | ImplicitScopeRoot::InShadowTree(_) => {
+-                                    // Style data can be shared between shadow trees, so we must
+-                                    // query the implicit root for that specific tree.
+-                                    // Shared stylesheet means shared sheet indices, so we can
+-                                    // use that to locate the implicit root.
+-                                    // Technically, this can also be applied to the light tree,
+-                                    // but that requires also knowing about what cascade level we're at.
+-                                    StylistImplicitScopeRoot::Cached(sheet_index)
+-                                },
+-                            }
+-                        } else {
+-                            // Could not find implicit scope root, but use the default as fallback.
+-                            StylistImplicitScopeRoot::default()
+-                        }
+-                    };
+-
+-                    let replaced =
+-                        {
+-                            let start = rule.bounds.start.as_ref().map(|selector| {
+-                                match containing_rule_state.ancestor_selector_lists.last() {
+-                                    Some(s) => selector.replace_parent_selector(s),
+-                                    None => selector.clone(),
+-                                }
+-                            });
+-                            let implicit_scope_selector = &*IMPLICIT_SCOPE;
+-                            let end = rule.bounds.end.as_ref().map(|selector| {
+-                                selector.replace_parent_selector(implicit_scope_selector)
+-                            });
+-                            containing_rule_state
+-                                .ancestor_selector_lists
+-                                .push(implicit_scope_selector.clone());
+-                            ScopeBoundsWithHashes::new(quirks_mode, start, end)
+-                        };
+-
+-                    if let Some(selectors) = replaced.start.as_ref() {
+-                        self.scope_subject_map
+-                            .add_bound_start(&selectors.selectors, quirks_mode);
+-                    }
+-
+-                    let is_trivial = replaced.is_trivial();
+-                    self.scope_conditions.push(ScopeConditionReference {
+-                        parent: containing_rule_state.containing_scope_rule_state.id,
+-                        condition: Some(replaced),
+-                        implicit_scope_root,
+-                        is_trivial,
+-                    });
+-
+-                    containing_rule_state
+-                        .containing_scope_rule_state
+-                        .matches_shadow_host
+-                        .nest_for_scope(matches_shadow_host);
+-                    containing_rule_state.containing_scope_rule_state.id = id;
+-                    containing_rule_state
+-                        .containing_scope_rule_state
+-                        .inner_dependencies
+-                        .reserve(children.iter().len());
++                CssRule::Scope(ref rule) => {
++                    enter_scope(
++                        self,
++                        &rule.bounds,
++                        stylesheet,
++                        sheet_index,
++                        quirks_mode,
++                        containing_rule_state,
++                        children.iter().len(),
++                    );
+                 },
+                 // We don't care about any other rule.
+                 _ => {},
+@@ -4708,13 +5362,15 @@
                  | CssRule::LayerBlock(..)
                  | CssRule::LayerStatement(..)
                  | CssRule::FontPaletteValues(..)
@@ -16770,7 +17131,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                      // Not affected by device changes. @custom-media is handled by the potential
                      // @media rules referencing it being handled.
                      continue;
-@@ -4746,6 +5368,53 @@
+@@ -4746,6 +5402,53 @@
                          iter.skip_children();
                      }
                  },
@@ -16824,7 +17185,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  CssRule::Media(ref media_rule) => {
                      let mq = media_rule.media_queries.read_with(guard);
                      let effective_now = mq.evaluate(
-@@ -4817,6 +5486,7 @@
+@@ -4817,6 +5520,7 @@
      /// Clears the cascade data, but not the invalidation data.
      fn clear_cascade_data(&mut self) {
          self.normal_rules.clear();
