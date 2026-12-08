@@ -3826,7 +3826,12 @@ impl Browser {
                 Ok(())
             } else {
                 // The container's `referrerpolicy`, else its document's policy (the request's client).
-                if url.split('#').next() != Some("about:blank") {
+                // Only block ancestor-URL navigation once the frame has left its initial
+                // `about:blank` document (so freshly created nested iframes like `A1 -> B1 -> B2`
+                // still load `B2.src`, while `src-repeated-in-ancestor` does not re-navigate).
+                if !host.nav(key).is_none_or(|nav| nav.is_initial_blank())
+                    && url.split('#').next() != Some("about:blank")
+                {
                     let mut ancestor = host.parent_key(key);
                     loop {
                         if host.nav(ancestor).is_some_and(|nav| nav.url().split('#').next() == url.split('#').next()) {
