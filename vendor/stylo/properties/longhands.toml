@@ -1449,6 +1449,14 @@ spec = "https://drafts.csswg.org/css-images/#propdef-image-rendering"
 animation_type = "discrete"
 affects = "paint"
 
+[image-resolution]
+type = "ImageResolution"
+initial = "computed::ImageResolution::initial()"
+struct = "inherited_box"
+spec = "https://drafts.csswg.org/css-images-4/#propdef-image-resolution"
+animation_type = "discrete"
+affects = "paint"
+
 [image-animation]
 type = "ImageAnimation"
 initial = "computed::ImageAnimation::Normal"

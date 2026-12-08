@@ -119,7 +119,7 @@ pub use self::position::{
 pub use self::position::{PositionArea, PositionAreaKeyword};
 pub use self::ratio::Ratio;
 pub use self::rect::NonNegativeLengthOrNumberRect;
-pub use self::resolution::Resolution;
+pub use self::resolution::{ImageResolution, Resolution};
 pub use self::svg::{
     ColorInterpolation, DProperty, MaskComposite, MaskMode, MaskType, MozContextProperties,
     ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,

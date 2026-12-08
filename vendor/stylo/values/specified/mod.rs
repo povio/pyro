@@ -110,7 +110,7 @@ pub use self::position::{
 pub use self::random::{RandomCacheKey, RandomUaIdent};
 pub use self::ratio::Ratio;
 pub use self::rect::NonNegativeLengthOrNumberRect;
-pub use self::resolution::{NoCalcResolution, Resolution};
+pub use self::resolution::{ImageResolution, NoCalcResolution, Resolution};
 pub use self::svg::{
     ColorInterpolation, DProperty, MaskComposite, MaskMode, MaskType, MozContextProperties,
     ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
