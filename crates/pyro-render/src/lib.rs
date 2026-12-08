@@ -1989,13 +1989,22 @@ impl Renderer {
         let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
         let Some(id) = m.node(key) else { return Vec::new() };
         m.doc
-            .column_fragments(id)
-            .map(|columns| {
+            .get_node(id)
+            .and_then(|node| node.columns_with_axes())
+            .map(|(columns, axes)| {
                 columns
                     .fragments
                     .iter()
                     .filter(|f| !f.spanner)
-                    .map(|f| [f.x as f64, f.top as f64, f.width as f64, f.height as f64])
+                    .map(|f| {
+                        let r = axes.transform_rect_bbox(kurbo::Rect::new(
+                            f.x as f64,
+                            f.top as f64,
+                            (f.x + f.width) as f64,
+                            (f.top + f.height) as f64,
+                        ));
+                        [r.x0, r.y0, r.width(), r.height()]
+                    })
                     .collect()
             })
             .unwrap_or_default()
