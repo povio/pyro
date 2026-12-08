@@ -5779,17 +5779,14 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
         page.text_drag.set(Some(drag));
     }
     let anchor_editable = crate::editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
-    if !anchor_editable && page.layout().user_select_none(&page.dom.borrow(), target) {
-        return;
-    }
     let (hit, _) = caret_in(page, target, m, false);
     let focus = {
         let dom = page.dom.borrow();
         let layout = page.layout();
         if !layout.user_select_none(&dom, hit.0) {
             Some(hit)
-        } else if anchor_editable {
-            let host = crate::editing::editing_host(&dom, anchor.0);
+        } else {
+            let host = anchor_editable.then(|| crate::editing::editing_host(&dom, anchor.0)).flatten();
             let after = crate::editing::compare(page, (hit.0, 0), anchor) > 0;
             let result = layout.text_result(&dom);
             let runs = result.text_runs.iter().filter(|r| {
@@ -5806,8 +5803,6 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
                     .map(|r| (r.node, r.start))
                     .min_by(|a, b| crate::editing::compare(page, *a, *b).cmp(&0))
             }
-        } else {
-            None
         }
     };
     let live = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
@@ -7855,26 +7850,18 @@ use crate::data_transfer::{Mode, NativeTransfer};
 /// found before the link around it.
 fn drag_source(dom: &Dom, target: NodeId) -> Option<NodeId> {
     let mut cur = Some(target);
-    let mut in_option = false;
     while let Some(c) = cur {
         if let Ok(e) = dom.element(c) {
-            if e.is_html() {
-                match &*e.name.local {
-                    "option" | "optgroup" => in_option = true,
-                    // Chrome never starts an element drag from a press in a drop-down select (its
-                    // press opens the picker), nor from an option of a list box (the press picks
-                    // it); only the border of a list box still drags an element (WPT
-                    // html/editing/dnd/interactiveelements/*select*, measured in Chrome).
-                    "select" => {
-                        let multiple = dom.has_attribute(c, "multiple").unwrap_or(false);
-                        let size = dom.get_attribute(c, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
-                        let listbox = multiple || size.is_some_and(|s| s > 1);
-                        if !listbox || in_option {
-                            return None;
-                        }
-                    }
-                    _ => {}
-                }
+            // Interactive controls (text inputs, textarea, select) and editing hosts are not
+            // dragged by an author `draggable=true` (nor by an ancestor's), so dragging from
+            // their border or body interacts with or selects inside the control instead (WPT
+            // html/editing/dnd/interactiveelements/*). A `draggable` descendant strictly inside
+            // an editing host is found before reaching the host and still drags normally.
+            if (e.is_html() && matches!(&*e.name.local, "select" | "textarea"))
+                || is_text_control(dom, c)
+                || crate::editing::editing_host(dom, c) == Some(c)
+            {
+                return None;
             }
             let draggable = e.attr("draggable");
             if draggable.is_some_and(|d| d.eq_ignore_ascii_case("true")) {
