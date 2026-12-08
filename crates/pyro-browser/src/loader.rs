@@ -5671,7 +5671,8 @@ impl Browser {
         match (ty, src_url) {
             (ScriptType::Classic, None) => {
                 self.note_inline_script_nonce(page, node, nonce.as_deref());
-                self.execute_at_insertion_point(page, &info.inline_text, &base, info.start_line, &element)
+                let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or_else(|| base.clone());
+                self.execute_at_insertion_point(page, &info.inline_text, &script_base, info.start_line, &element)
             }
             (ScriptType::Classic, Some(url)) if info.async_ => {
                 self.fetch_async(page, ty, url, element, ScriptFetch::of(&info))
@@ -6539,11 +6540,12 @@ impl Browser {
             // there is none.
             (ScriptType::Classic, None) => {
                 self.note_inline_script_nonce(page, node, None);
+                let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or_else(|| base.clone());
                 let parsing = self.load_mut(page).is_some_and(|l| l.parser.is_some() && !l.blocked);
                 if parsing {
-                    self.execute_at_insertion_point(page, &info.inline_text, &base, info.start_line, &element);
+                    self.execute_at_insertion_point(page, &info.inline_text, &script_base, info.start_line, &element);
                 } else {
-                    self.execute_classic(page, &info.inline_text, &base, info.start_line, &element);
+                    self.execute_classic(page, &info.inline_text, &script_base, info.start_line, &element);
                 }
                 // Scripts it inserted are prepared before the drain returns.
                 self.drain_dom_resources(page);
@@ -8219,18 +8221,18 @@ pub(crate) fn prepare_inserted_script(
     if info.src.is_none() && info.inline_text.is_empty() {
         return;
     }
-    let (text, line) = {
+    let (text, line, base_url) = {
         let Ok(mut dom) = bindings.dom.try_borrow_mut() else { return };
         let _ = dom.mark_script_started(node);
+        let base = dom
+            .node_document(node)
+            .ok()
+            .and_then(|doc| dom.document_base_url(doc).ok().map(str::to_owned))
+            .unwrap_or_else(|| frame.base_url.clone());
         // An inline import map is registered as the script is prepared, before the inserting call
         // returns (HTML "prepare the script element": "register an import map"): an `import()`
         // right after the insertion already sees it. Its CSP inline check is the other scripts'.
         if info.src.is_none() && info.kind == ScriptKind::ImportMap {
-            let base = dom
-                .node_document(node)
-                .ok()
-                .and_then(|doc| dom.document_base_url(doc).ok().map(str::to_owned))
-                .unwrap_or_else(|| frame.base_url.clone());
             drop(dom);
             let nonce = pyro_webapi::csp::element_nonce(&bindings, node);
             if !pyro_webapi::csp::inserted_script_allowed(&bindings, &nonce, &info.inline_text, node) {
@@ -8271,7 +8273,7 @@ pub(crate) fn prepare_inserted_script(
             let _ = dom.stash_prepared_script(node, info, document);
             return;
         }
-        (info.inline_text, i32::try_from(info.start_line).unwrap_or(i32::MAX))
+        (info.inline_text, i32::try_from(info.start_line).unwrap_or(i32::MAX), base)
     };
     // CSP `script-src-elem` (its nonce, a hash of its text, 'unsafe-inline'; 'strict-dynamic'
     // trusts a script-inserted script): blocked, it does not run (no event; the violation at the
@@ -8292,8 +8294,8 @@ pub(crate) fn prepare_inserted_script(
         None,
     );
     realm.reenter_native_callback_hook(|| {
-        if let Err(e) = scope.eval(&text, Some(&frame.base_url), line) {
-            scope.report_exception_with_source(&e, Some(&frame.base_url), Some(line.max(1) as u32));
+        if let Err(e) = scope.eval(&text, Some(&base_url), line) {
+            scope.report_exception_with_source(&e, Some(&base_url), Some(line.max(1) as u32));
         }
     });
     drop(span);

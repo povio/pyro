@@ -1653,8 +1653,10 @@ fn aria_reference_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
 /// whole value is one id).
 fn aria_elements(page: &PageDom, el: NodeId, attr: &'static str, single: bool) -> Vec<NodeId> {
     let dom = page.dom.borrow();
-    let value = dom.get_attribute(el, attr).ok().flatten().map(str::to_owned);
-    if value.as_deref().is_none_or(str::is_empty) {
+    let Some(value) = dom.get_attribute(el, attr).ok().flatten().map(str::to_owned) else {
+        return Vec::new();
+    };
+    if value.is_empty() {
         if let Some(explicit) = page.aria_refs.borrow().get(&(el, attr)).and_then(|r| r.explicit.clone()) {
             return explicit
                 .into_iter()
@@ -1662,7 +1664,6 @@ fn aria_elements(page: &PageDom, el: NodeId, attr: &'static str, single: bool) -
                 .collect();
         }
     }
-    let Some(value) = value else { return Vec::new() };
     let Ok(root) = dom.root_node(el, false) else { return Vec::new() };
     let lookup = |id: &str| dom.get_element_by_id(root, id).ok().flatten();
     if single {
@@ -1761,8 +1762,10 @@ pub(crate) fn aria_notify<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>, where_name: &
 /// `FrozenArray<Element>?` getter: null without the attribute (or explicit IDL elements);
 /// the same frozen array while the elements stay the same.
 fn aria_elements_get<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, attr: &'static str) -> JsResult<Value<'s>> {
-    let has_explicit = page.aria_refs.borrow().get(&(el, attr)).and_then(|r| r.explicit.as_ref()).is_some();
-    if !has_explicit && page.dom.borrow().get_attribute(el, attr).ok().flatten().is_none() {
+    if page.dom.borrow().get_attribute(el, attr).ok().flatten().is_none() {
+        if let Some(r) = page.aria_refs.borrow_mut().get_mut(&(el, attr)) {
+            r.explicit = None;
+        }
         return Ok(s.null());
     }
     let elements = aria_elements(page, el, attr, false);

@@ -823,12 +823,25 @@ fn set_timer<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>, repeat: bool) -> Js
     // and checked now (Trusted Types, then CSP's string compilation check, as Chrome: blocked, it
     // returns 0 and sets nothing), compiled when the timer runs (HTML "timer initialization
     // steps"), so a SyntaxError is reported then and does not throw from setTimeout.
-    let cb = if handler.is_function() {
-        Persistent::new(s, handler)
+    let (cb, source_url) = if handler.is_function() {
+        (Persistent::new(s, handler), None)
     } else {
         let sink = if repeat { "Window setInterval" } else { "Window setTimeout" };
         match pyro_webapi::trusted_types::timer_handler_source(s, &w.target.page, handler, sink)? {
-            Some(source) => Persistent::new(s, s.string(&source)),
+            Some(source) => {
+                let url = pyro_webapi::csp::running_script_location(s)
+                    .map(|(url, _, _)| url)
+                    .or_else(|| {
+                        w.target
+                            .page
+                            .dom
+                            .borrow()
+                            .document_base_url(w.target.page.document())
+                            .ok()
+                            .map(str::to_owned)
+                    });
+                (Persistent::new(s, s.string(&source)), url)
+            }
             None => return Ok(s.number(0.0)),
         }
     };
@@ -836,7 +849,7 @@ fn set_timer<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>, repeat: bool) -> Js
     let delay = webidl_long(a.get(1).to_number()?);
     let delay = u64::try_from(delay).unwrap_or(0);
     let args: Vec<Persistent> = a.iter().skip(2).map(|v| Persistent::new(s, v)).collect();
-    schedule(s, w, cb, args, delay, repeat)
+    schedule(s, w, cb, source_url, args, delay, repeat)
 }
 
 /// Web IDL "invoke a callback function": an exception the callback throws is reported in the
@@ -869,6 +882,7 @@ fn schedule<'s>(
     s: &Scope<'s>,
     w: &WindowData,
     cb: Persistent,
+    source_url: Option<String>,
     args: Vec<Persistent>,
     delay_ms: u64,
     repeat: bool,
@@ -881,7 +895,7 @@ fn schedule<'s>(
     // The running task's nesting level (0 outside a timer task).
     let nesting = w.timer_nesting.get();
     let delay_ms = if nesting > TIMER_NESTING_LIMIT { delay_ms.max(NESTED_TIMER_MIN_MS) } else { delay_ms };
-    let timer = JsTimer { handle, cb, args, delay_ms, repeat };
+    let timer = JsTimer { handle, cb, source_url, args, delay_ms, repeat };
     let id = arm_timer(s.realm().downgrade(), w, timer, nesting.saturating_add(1));
     let due = (!repeat).then(|| crate::clock::now() + Duration::from_millis(delay_ms));
     w.timers.borrow_mut().insert(handle, (id, due));
@@ -892,6 +906,7 @@ fn schedule<'s>(
 struct JsTimer {
     handle: u32,
     cb: Persistent,
+    source_url: Option<String>,
     args: Vec<Persistent>,
     delay_ms: u64,
     repeat: bool,
@@ -915,7 +930,9 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
         // scope; a SyntaxError is reported like the callback's own exception.
         let cb = timer.cb.get(&scope);
         let compiled = if cb.is_string() {
-            cb.to_string().and_then(|src| scope.eval(&format!("(function () {{\n{src}\n}})"), Some(&w.url()), 1))
+            let fallback = w.url();
+            let url = timer.source_url.as_deref().unwrap_or(&fallback);
+            cb.to_string().and_then(|src| scope.eval(&format!("(function () {{\n{src}\n}})"), Some(url), 1))
         } else {
             Ok(cb)
         };
@@ -970,6 +987,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                 let clamped = JsTimer {
                     handle,
                     cb: timer.cb.clone(),
+                    source_url: timer.source_url.clone(),
                     args: timer.args.clone(),
                     delay_ms: NESTED_TIMER_MIN_MS,
                     repeat: true,
