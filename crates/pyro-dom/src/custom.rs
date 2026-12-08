@@ -229,8 +229,16 @@ impl Dom {
         if name.local == markup5ever::local_name!("selected") && name.ns == markup5ever::ns!() {
             self.option_selected_attr_changed(i);
         }
-        if self.select_seen && name.ns == markup5ever::ns!() && name.local == markup5ever::local_name!("multiple") {
-            self.select_multiple_changed(i, new.is_some());
+        if self.select_seen && name.ns == markup5ever::ns!() {
+            if name.local == markup5ever::local_name!("multiple") {
+                self.select_multiple_changed(i, new.is_some());
+            }
+            if matches!(name.local, markup5ever::local_name!("multiple") | markup5ever::local_name!("size"))
+                && self.is_select_picker_open_idx(i)
+                && !self.is_select_dropdown_box_idx(i)
+            {
+                let _ = self.set_select_picker_open(self.id_of(i), false);
+            }
         }
         if self.selectedcontent_seen && name.ns == markup5ever::ns!() {
             self.selectedcontent_after_attr(i, &name.local);

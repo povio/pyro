@@ -1503,6 +1503,27 @@ impl Dom {
     fn is_multiple(&self, select: u32) -> bool {
         self.n(select).element().unwrap().attr_local(&local_name!("multiple")).is_some()
     }
+    /// Whether `el` is an HTML `<select>` rendering as a drop-down box (not
+    /// `multiple` and display size <= 1), so it can have a `::picker(select)`
+    /// popover.
+    pub fn is_select_dropdown_box(&self, el: NodeId) -> bool {
+        self.check(el).is_ok_and(|i| self.is_select_dropdown_box_idx(i))
+    }
+    pub(crate) fn is_select_dropdown_box_idx(&self, select: u32) -> bool {
+        if self.html_local(select) != Some(&local_name!("select")) {
+            return false;
+        }
+        let Some(e) = self.n(select).element() else { return false };
+        if e.attr_local(&local_name!("multiple")).is_some() {
+            return false;
+        }
+        let size = e
+            .attr_local(&local_name!("size"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        size <= 1
+    }
     /// Selectedness setting algorithm applied on read: single selects with
     /// display size 1 select their first non-disabled option when none is.
     pub(crate) fn selected_options_idx(&self, select: u32) -> Vec<u32> {

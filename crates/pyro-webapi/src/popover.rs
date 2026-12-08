@@ -841,21 +841,9 @@ pub(crate) fn source_option<'s>(s: &pyro_js::Scope<'s>, v: pyro_js::Value<'s>) -
 /// connected (so it has a picker that can open and match `:open`).
 pub(crate) fn is_dropdown_select(page: &PageDom, select: NodeId) -> bool {
     let dom = page.dom.borrow();
-    if !is_html(&dom, select, "select")
-        || !dom.is_connected(select).unwrap_or(false)
-        || dom.is_disabled(select).unwrap_or(true)
-    {
-        return false;
-    }
-    let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
-    let size = dom
-        .get_attribute(select, "size")
-        .ok()
-        .flatten()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(if multiple { 4 } else { 1 });
-    size <= 1
+    dom.is_connected(select).unwrap_or(false)
+        && !dom.is_disabled(select).unwrap_or(true)
+        && dom.is_select_dropdown_box(select)
 }
 
 /// Whether `select` shows a customizable picker of its own (computed `appearance: base-select`)

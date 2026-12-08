@@ -1203,8 +1203,8 @@ impl Dom {
         if anc == node {
             return true;
         }
-        if !stop_at_select_picker && self.top_layer().is_empty() {
-            return self.shadow_including_inclusive_ancestor(anc, node);
+        if !stop_at_select_picker && self.top_layer().is_empty() && self.shadow_root_count() == 0 {
+            return self.is_inclusive_ancestor(anc, node);
         }
         let mut cur = node;
         loop {
@@ -1213,6 +1213,12 @@ impl Dom {
             }
             if self.n(cur).is_element() && self.top_layer_rank(self.id_of(cur)).is_some() {
                 return false;
+            }
+            if self.shadow_root_count() != 0 {
+                if let Some(slot) = self.find_slot(cur, false) {
+                    cur = slot;
+                    continue;
+                }
             }
             let p = self.n(cur).parent;
             if stop_at_select_picker
