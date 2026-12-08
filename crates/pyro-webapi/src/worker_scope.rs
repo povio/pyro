@@ -129,7 +129,7 @@ pub(crate) struct WorkerStart {
     name: String,
     /// The bytes of a `blob:` URL, captured at construction like a download's:
     /// the store is the owner document's and the page may revoke the URL at once.
-    script: Option<Bytes>,
+    pub(crate) script: Option<Bytes>,
     script_mime: Option<String>,
     /// Result of an early script fetch started while the owner document was prerendering.
     pub(crate) prefetched: Option<Result<PrefetchedScript, String>>,
