@@ -98,6 +98,7 @@ pub enum TargetHint {
 pub enum Action {
     Prefetch,
     Prerender,
+    PrerenderUntilScript,
     /// The legacy `prefetch_with_subresources` list.
     PrefetchWithSubresources,
 }
@@ -153,6 +154,7 @@ pub struct Rule {
 pub struct RuleSet {
     pub prefetch: Vec<Rule>,
     pub prerender: Vec<Rule>,
+    pub prerender_until_script: Vec<Rule>,
     pub prefetch_with_subresources: Vec<Rule>,
     /// The set's `tag` (an invalid one fails the whole parse).
     pub tag: Option<String>,
@@ -166,6 +168,7 @@ impl RuleSet {
         match action {
             Action::Prefetch => &self.prefetch,
             Action::Prerender => &self.prerender,
+            Action::PrerenderUntilScript => &self.prerender_until_script,
             Action::PrefetchWithSubresources => &self.prefetch_with_subresources,
         }
     }
@@ -217,9 +220,12 @@ pub fn parse(text: &str, ctx: &ParseContext<'_>) -> Result<RuleSet, ParseError> 
             None => return Err(ParseError("Invalid speculation rules: \"tag\" must be a string of printable ASCII".into())),
         }
     }
-    for (key, action) in
-        [("prefetch", Action::Prefetch), ("prerender", Action::Prerender), ("prefetch_with_subresources", Action::PrefetchWithSubresources)]
-    {
+    for (key, action) in [
+        ("prefetch", Action::Prefetch),
+        ("prerender", Action::Prerender),
+        ("prerender_until_script", Action::PrerenderUntilScript),
+        ("prefetch_with_subresources", Action::PrefetchWithSubresources),
+    ] {
         let Some(rules) = top.get(key) else { continue };
         let Value::Array(rules) = rules else {
             set.warnings.push(format!("\"{key}\" must be an array of rules: ignored."));
@@ -230,6 +236,7 @@ pub fn parse(text: &str, ctx: &ParseContext<'_>) -> Result<RuleSet, ParseError> 
                 Ok(rule) => match action {
                     Action::Prefetch => set.prefetch.push(rule),
                     Action::Prerender => set.prerender.push(rule),
+                    Action::PrerenderUntilScript => set.prerender_until_script.push(rule),
                     Action::PrefetchWithSubresources => set.prefetch_with_subresources.push(rule),
                 },
                 Err(why) => set.warnings.push(format!("A rule of \"{key}\" was ignored: {why}.")),
@@ -678,7 +685,7 @@ impl SpeculationRules {
 fn candidates_of(entries: &[RuleSetEntry]) -> Vec<Candidate> {
     let mut out = Vec::new();
     for entry in entries {
-        for action in [Action::Prefetch, Action::Prerender, Action::PrefetchWithSubresources] {
+        for action in [Action::Prefetch, Action::Prerender, Action::PrerenderUntilScript, Action::PrefetchWithSubresources] {
             for rule in entry.set.rules(action) {
                 let RuleSource::List(urls) = &rule.source else { continue };
                 let tag = rule.tag.clone().or_else(|| entry.set.tag.clone());
@@ -717,7 +724,7 @@ impl Browser {
         let Some(doc) = self.doc(page) else { return Vec::new() };
         let mut out = Vec::new();
         for entry in doc.speculation.entries() {
-            for action in [Action::Prefetch, Action::Prerender, Action::PrefetchWithSubresources] {
+            for action in [Action::Prefetch, Action::Prerender, Action::PrerenderUntilScript, Action::PrefetchWithSubresources] {
                 for rule in entry.set.rules(action) {
                     if matches!(rule.source, RuleSource::Document(_)) {
                         out.push(DocumentRule {

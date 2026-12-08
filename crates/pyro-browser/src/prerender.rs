@@ -104,6 +104,8 @@ pub(crate) struct PrerenderTag {
     /// The initiator's CSP / Connection-Allowlist guard of the first document request (it checks
     /// the redirect hops too) with the document that reports its violations.
     guard: RefCell<Option<(Rc<pyro_webapi::PageDom>, Arc<pyro_net::csp::RequestCsp>)>>,
+    /// Whether this prerender was started with `prerender_until_script` and still pauses JS.
+    pub(crate) until_script: std::cell::Cell<bool>,
 }
 
 /// What the embedder had set on the tab when the prerender started: a prerender is activated
@@ -197,6 +199,10 @@ impl PrerenderTag {
     pub(crate) fn take_tags(&self) -> Option<String> {
         self.tags.borrow_mut().take()
     }
+
+    pub(crate) fn is_until_script(&self) -> bool {
+        self.until_script.get()
+    }
 }
 
 /// A prerender in flight or ready.
@@ -268,7 +274,7 @@ impl Browser {
         let mut candidates: Vec<Candidate> =
             self.speculation_candidates(page).into_iter().filter(|c| c.eagerness == Eagerness::Immediate).collect();
         candidates.extend(self.document_rule_candidates(page));
-        candidates.retain(|c| c.action == Action::Prerender);
+        candidates.retain(|c| matches!(c.action, Action::Prerender | Action::PrerenderUntilScript));
         candidates
     }
 
@@ -376,6 +382,27 @@ impl Browser {
         let policy = candidate.referrer_policy.or_else(|| frame.page_dom.as_ref().map(|d| d.referrer_policy())).unwrap_or_default();
         self.sweep_prerenders();
         let loader = frame.loader_id.0.clone();
+        if candidate.action == Action::Prerender {
+            if let Some(upgrade_page) = self
+                .prerenders
+                .entries
+                .iter()
+                .find(|e| {
+                    e.initiator == page.page
+                        && e.initiator_loader == loader
+                        && e.url == url
+                        && !e.doomed
+                        && self.page(e.page).and_then(|p| p.prerender.as_ref()).is_some_and(PrerenderTag::is_until_script)
+                })
+                .map(|e| e.page)
+            {
+                if let Some(tag) = self.page(upgrade_page).and_then(|p| p.prerender.as_ref()) {
+                    tag.until_script.set(false);
+                }
+                self.resume_prerender_until_script(upgrade_page);
+                return;
+            }
+        }
         if self.prerenders.entries.len() >= MAX_LIVE
             || self.prerenders.entries.iter().filter(|e| e.initiator == page.page && e.initiator_loader == loader).count() >= MAX_PER_DOCUMENT
         {
@@ -425,7 +452,13 @@ impl Browser {
             .map(|src| src.session_storage.clone_snapshot())
             .unwrap_or_default();
         if let Some(state) = self.page_mut(p) {
-            state.prerender = Some(PrerenderTag { id, tags: RefCell::new(tags), origin: url.origin(), guard: RefCell::new(guard) });
+            state.prerender = Some(PrerenderTag {
+                id,
+                tags: RefCell::new(tags),
+                origin: url.origin(),
+                guard: RefCell::new(guard),
+                until_script: std::cell::Cell::new(candidate.action == Action::PrerenderUntilScript),
+            });
             // What the tab had set when the prerender started runs in the prerender's documents too
             // (init scripts, bindings, script and CSP switches); what is set later does not reach a
             // document that already ran, so activation checks the tab still has exactly this.
@@ -1010,6 +1043,7 @@ impl Browser {
         if !self.speculation_sets(FrameKey::from(p)).is_empty() {
             self.speculation_changed(FrameKey::from(p), SpeculationChange::Added(RuleSetId(0)));
         }
+        self.resume_prerender_until_script(p);
         // The embedder learns the tab shows a new document (the prerender's page was silent).
         let page_state = self.page(p)?;
         let (frame_id, loader_id) = (page_state.main_frame.id.clone(), page_state.main_frame.loader_id.clone());
@@ -1127,6 +1161,7 @@ mod tests {
             tags: RefCell::new(Some("\"a\"".into())),
             origin: url::Url::parse("https://a.test/").unwrap().origin(),
             guard: RefCell::new(None),
+            until_script: std::cell::Cell::new(false),
         };
         assert_eq!(tag.take_tags().as_deref(), Some("\"a\""));
         assert_eq!(tag.take_tags(), None);

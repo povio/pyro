@@ -3178,6 +3178,10 @@ pub(crate) struct DocumentLoad {
     /// its cryptographic nonce then (CSP's inline check is part of "prepare
     /// the script element", at the end tag).
     stylesheet_blocked_script: Option<(Rc<ResourceNode>, Option<String>, Option<String>)>,
+    /// A parser-blocking script paused by `prerender_until_script`.
+    prerender_paused_script: Option<(Rc<ResourceNode>, Option<String>, Option<String>)>,
+    /// Async scripts whose fetch finished while `prerender_until_script` paused execution.
+    prerender_paused_async: Vec<Box<dyn FnOnce(&mut Browser)>>,
     /// The frame's `PageNav::stop_count` when this load began: a different
     /// count means `document.open()` aborted it (HTML "abort" stops "the end",
     /// so no deferred script of it runs and it fires no DOMContentLoaded).
@@ -5800,6 +5804,8 @@ impl Browser {
             stream_eof: stream_id.is_none(),
             blocked: false,
             stylesheet_blocked_script: None,
+            prerender_paused_script: None,
+            prerender_paused_async: Vec::new(),
             deferred: VecDeque::new(),
             awaiting_module: false,
             parsing_done: false,
@@ -5984,7 +5990,9 @@ impl Browser {
                 .and_then(|p| p.main_frame.page_dom.clone())
                 .is_some_and(|p| p.dom.borrow().node_document(node).ok() != Some(p.document()))
         };
-        if blocks && !moved_away() && self.stylesheets_block_scripts(page) {
+        let css_blocked = self.stylesheets_block_scripts(page);
+        let pus_paused = self.prerender_until_script_active(page);
+        if blocks && !moved_away() && (css_blocked || pus_paused) {
             // The nonce CSP checks an inline script with is the one it has now.
             let end_tag_nonce =
                 self.doc(page).and_then(|p| p.main_frame.page_dom.clone()).map(|b| pyro_webapi::csp::element_nonce(&b, node));
@@ -5993,8 +6001,12 @@ impl Browser {
                 let source =
                     load.dom.borrow().script_info(node).ok().filter(|s| s.src.is_none()).map(|s| s.inline_text);
                 let nonce = end_tag_nonce.filter(|_| source.is_some());
-                load.stylesheet_blocked_script =
-                    Some((Rc::new(ResourceNode { dom: load.dom.clone(), node }), source, nonce));
+                let entry = Some((Rc::new(ResourceNode { dom: load.dom.clone(), node }), source, nonce));
+                if css_blocked {
+                    load.stylesheet_blocked_script = entry;
+                } else {
+                    load.prerender_paused_script = entry;
+                }
                 load.blocked = true;
                 drop(load);
                 // The script's fetch, and the requests after it, overlap the
@@ -6727,31 +6739,43 @@ impl Browser {
             if b.frame_loader(page) != loader_id {
                 return;
             }
-            match res {
-                _ if b.script_moved(page, &element) => {}
-                Ok(text) if ty == ScriptType::Classic => {
-                    b.execute_external(page, &text, &u, &element);
-                    b.script_loaded(page, &element, true);
+            let run = move |b: &mut Browser| {
+                if b.frame_loader(page) != loader_id {
+                    return;
                 }
-                Ok(text) => {
-                    b.execute_module(page, &text, &u, false, Some(element), true);
+                match res {
+                    _ if b.script_moved(page, &element) => {}
+                    Ok(text) if ty == ScriptType::Classic => {
+                        b.execute_external(page, &text, &u, &element);
+                        b.script_loaded(page, &element, true);
+                    }
+                    Ok(text) => {
+                        b.execute_module(page, &text, &u, false, Some(element), true);
+                    }
+                    Err(e) => {
+                        b.report_load_error(page, &e);
+                        b.script_loaded(page, &element, false);
+                    }
                 }
-                Err(e) => {
-                    b.report_load_error(page, &e);
-                    b.script_loaded(page, &element, false);
+                // The script or its `load`/`error` handler may have replaced the
+                // document: its load is not the one counted.
+                if b.frame_loader(page) != loader_id {
+                    return;
                 }
-            }
-            // The script or its `load`/`error` handler may have replaced the
-            // document: its load is not the one counted.
-            if b.frame_loader(page) != loader_id {
-                return;
-            }
-            if counted {
+                if counted {
+                    if let Some(mut l) = b.load_mut(page) {
+                        l.async_pending -= 1;
+                    }
+                }
+                b.maybe_fire_load(page);
+            };
+            if b.prerender_until_script_active(page) {
                 if let Some(mut l) = b.load_mut(page) {
-                    l.async_pending -= 1;
+                    l.prerender_paused_async.push(Box::new(run));
+                    return;
                 }
             }
-            b.maybe_fire_load(page);
+            run(b);
         });
     }
 
@@ -7092,6 +7116,9 @@ impl Browser {
     /// Runs ready deferred scripts in order once parsing is done, then fires
     /// `DOMContentLoaded`.
     fn run_deferred(&mut self, page: FrameKey) {
+        if self.prerender_until_script_active(page) {
+            return;
+        }
         self.flush_pending_import_maps(page);
         loop {
             self.drain_dom_resources(page);
@@ -7635,13 +7662,52 @@ impl Browser {
             }
             let pending = self.load_mut(page).and_then(|mut l| l.stylesheet_blocked_script.take());
             if let Some((element, source, nonce)) = pending {
-                self.load_mut(page).expect("load").blocked = false;
-                self.prepare_script_with(page, element.node, source, nonce);
-                self.continue_parsing(page);
+                if self.prerender_until_script_active(page) {
+                    self.load_mut(page).expect("load").prerender_paused_script = Some((element, source, nonce));
+                } else {
+                    self.load_mut(page).expect("load").blocked = false;
+                    self.prepare_script_with(page, element.node, source, nonce);
+                    self.continue_parsing(page);
+                }
             }
             self.run_deferred(page);
         }
         self.maybe_fire_load(page);
+    }
+
+    /// Whether `page` is a `prerender_until_script` prerender that has not yet
+    /// been upgraded to a full prerender or activated.
+    pub(crate) fn prerender_until_script_active(&self, page: FrameKey) -> bool {
+        self.page(page.page)
+            .and_then(|p| p.prerender.as_ref())
+            .is_some_and(crate::prerender::PrerenderTag::is_until_script)
+    }
+
+    /// Resumes any scripts paused while `page` was a `prerender_until_script`
+    /// prerender (upon upgrade to full `prerender` or activation).
+    pub(crate) fn resume_prerender_until_script(&mut self, page: PageId) {
+        let Some(host) = self.page(page).map(|p| p.frames.clone()) else { return };
+        for key in host.keys() {
+            let paused_async = self
+                .load_mut(key)
+                .map(|mut l| std::mem::take(&mut l.prerender_paused_async))
+                .unwrap_or_default();
+            for run in paused_async {
+                run(self);
+            }
+            let pending = self.load_mut(key).and_then(|mut l| l.prerender_paused_script.take());
+            if let Some((element, source, nonce)) = pending {
+                if let Some(mut l) = self.load_mut(key) {
+                    l.blocked = l.stylesheet_blocked_script.is_some();
+                }
+                if !self.stylesheets_block_scripts(key) {
+                    self.prepare_script_with(key, element.node, source, nonce);
+                    self.continue_parsing(key);
+                }
+            }
+            self.run_deferred(key);
+            self.maybe_fire_load(key);
+        }
     }
 
     fn main_realm(&self, page: FrameKey) -> Option<Realm> {
