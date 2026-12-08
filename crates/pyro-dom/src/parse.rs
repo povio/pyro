@@ -2100,6 +2100,9 @@ fn parse_fragment_with(
     }
     // Temporary document for the parser; nodes are adopted into `owner`.
     let tmp_id = dom.create_document(crate::node::DocumentKind::Html, "about:blank");
+    if let Ok(owner_base) = dom.document_base_url(owner_id).map(str::to_owned) {
+        let _ = dom.set_document_base_url(tmp_id, Some(&owner_base));
+    }
     dom.set_allow_declarative_shadow_roots(tmp_id, matches!(mode, FragmentMode::Modern { .. }))?;
     let tmp = tmp_id.idx;
     let registry = if dom.n(ctx).element().is_some_and(|e| e.template_contents() != NIL) {

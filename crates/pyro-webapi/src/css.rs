@@ -508,19 +508,67 @@ impl StyleData {
         Ok(true)
     }
 
+    /// Computes an updated cascade-only declaration block and current document base URL
+    /// when an incremental inline style mutation preserves older declarations' base URLs.
+    fn compute_inline_url_cascade(&self, name: &str, value: &str, important: bool) -> Option<(String, String)> {
+        let StyleSource::Inline(el) = &self.source else {
+            return None;
+        };
+        let (source, cascade, old_base, cur_base) = el.page.dom.borrow().inline_style_url_state(el.id).ok()?;
+        let base_differs = old_base.as_deref().is_some_and(|b| b != cur_base);
+        if cascade.is_none() && !base_differs {
+            return None;
+        }
+        let prev = cascade.as_deref().or(source.as_deref()).unwrap_or("");
+        let frozen_prev = match old_base.as_deref() {
+            Some(b) if b != cur_base => pyro_dom::stylo::declarations::freeze_css_urls(prev, b),
+            _ => prev.to_owned(),
+        };
+        let mut block = Block::parse(&frozen_prev);
+        if value.is_empty() {
+            if unparsed(name) {
+                block.kept.retain(|d| d.name != name);
+            } else {
+                block.parsed.remove(name);
+            }
+        } else {
+            let frozen_val = if pyro_dom::Dom::contains_css_url_icase(value) {
+                pyro_dom::stylo::declarations::freeze_css_urls(value, &cur_base)
+            } else {
+                value.to_owned()
+            };
+            if unparsed(name) {
+                match block.kept.iter_mut().find(|d| d.name == name) {
+                    Some(d) => {
+                        d.value = frozen_val;
+                        d.important = important;
+                    }
+                    None => block.kept.push(Declaration { name: name.into(), value: frozen_val, important }),
+                }
+            } else {
+                block.parsed.set(name, &frozen_val, important)?;
+            }
+        }
+        let new_cascade = block.parsed.css_for_reparse().map(|v| block.with_kept(v)).unwrap_or_else(|| block.css_text());
+        Some((new_cascade, cur_base))
+    }
+
     /// Serializes `block` back into the attribute or the rule.
     fn write(&self, block: &Block) -> JsResult<()> {
+        self.write_with_url(block, None)
+    }
+    fn write_with_url(&self, block: &Block, inline_cascade: Option<(String, String)>) -> JsResult<()> {
         let canonical = block.css_text();
         let semantic = block.parsed.css_for_reparse().map(|css| block.with_kept(css)).filter(|css| *css != canonical);
-        self.write_semantic(canonical, semantic)
+        self.write_origins_with_url(canonical, semantic, None, inline_cascade)
     }
     /// Writes `text` unless it is what the block already holds (`before`):
     /// an unchanged block is no attribute mutation.
-    fn write_text(&self, before: &str, text: String) -> JsResult<()> {
-        if text == before {
+    fn write_text(&self, before: &str, text: String, inline_cascade: Option<(String, String)>) -> JsResult<()> {
+        if text == before && inline_cascade.is_none() {
             return Ok(());
         }
-        self.write_raw(text)
+        self.write_raw_with_url(text, inline_cascade)
     }
     /// Rule blocks are the renderer's input. CSSOM reads serialize that input canonically.
     fn write_semantic(&self, canonical: String, semantic: Option<String>) -> JsResult<()> {
@@ -528,8 +576,28 @@ impl StyleData {
     }
 
     fn write_origins(&self, canonical: String, semantic: Option<String>, typed: Option<TypedStyleValues>) -> JsResult<()> {
+        self.write_origins_with_url(canonical, semantic, typed, None)
+    }
+
+    fn write_origins_with_url(
+        &self,
+        canonical: String,
+        semantic: Option<String>,
+        typed: Option<TypedStyleValues>,
+        inline_cascade: Option<(String, String)>,
+    ) -> JsResult<()> {
         match &self.source {
-            StyleSource::Inline(el) => el.page.dom.borrow_mut().set_cssom_inline_style_with_typed_values(el.id, canonical, semantic, typed).js(),
+            StyleSource::Inline(el) => {
+                if let Some((new_cascade, cur_base)) = inline_cascade {
+                    let cssom_src = semantic.as_deref().unwrap_or(&canonical);
+                    let cascade = (new_cascade != cssom_src).then_some(new_cascade);
+                    let base_url = (cascade.is_some() || pyro_dom::Dom::contains_css_url_icase(cssom_src))
+                        .then(|| std::sync::Arc::<str>::from(cur_base.as_str()));
+                    el.page.dom.borrow_mut().set_cssom_inline_style_full(el.id, canonical, semantic, typed, cascade, base_url).js()
+                } else {
+                    el.page.dom.borrow_mut().set_cssom_inline_style_with_typed_values(el.id, canonical, semantic, typed).js()
+                }
+            }
             StyleSource::Rule { node, .. } => match &node.kind {
                 RuleKind::Style { .. } | RuleKind::Declarations(_) => {
                     let signed = semantic.is_some();
@@ -543,8 +611,20 @@ impl StyleData {
         }
     }
     fn write_raw(&self, text: String) -> JsResult<()> {
+        self.write_raw_with_url(text, None)
+    }
+    fn write_raw_with_url(&self, text: String, inline_cascade: Option<(String, String)>) -> JsResult<()> {
         match &self.source {
-            StyleSource::Inline(el) => el.page.dom.borrow_mut().set_cssom_inline_style(el.id, text, None).js(),
+            StyleSource::Inline(el) => {
+                if let Some((new_cascade, cur_base)) = inline_cascade {
+                    let cascade = (new_cascade != text).then_some(new_cascade);
+                    let base_url = (cascade.is_some() || pyro_dom::Dom::contains_css_url_icase(&text))
+                        .then(|| std::sync::Arc::<str>::from(cur_base.as_str()));
+                    el.page.dom.borrow_mut().set_cssom_inline_style_full(el.id, text, None, None, cascade, base_url).js()
+                } else {
+                    el.page.dom.borrow_mut().set_cssom_inline_style(el.id, text, None).js()
+                }
+            }
             StyleSource::Rule { owner, node } => {
                 owner.access()?;
                 match &node.kind {
@@ -657,13 +737,14 @@ impl StyleData {
         &self, text: &str, name: &str, value: &str, important: bool,
         prior: Option<TypedStyleValues>, from_object: bool,
     ) -> JsResult<String> {
+        let inline_cascade = self.compute_inline_url_cascade(name, value, important);
         let mut block = Block::parse(text);
         let mut typed = prior.as_ref().map_or_else(Vec::new, |v| v.as_ref().clone());
         let old = typed.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap_or_else(|| block.parsed.value(name));
         let changed = if unparsed(name) {
             let i = block.kept.iter().position(|d| d.name == name);
             if value.is_empty() {
-                if let Some(i) = i { let old = block.kept.remove(i).value; self.publish_typed(&block, typed)?; return Ok(old) }
+                if let Some(i) = i { let old = block.kept.remove(i).value; self.publish_typed(&block, typed, inline_cascade)?; return Ok(old) }
                 return Ok(old);
             }
             let decl = Declaration { name: name.into(), value: value.into(), important };
@@ -683,17 +764,17 @@ impl StyleData {
                 typed.push((name.to_owned(), value.to_owned()));
             }
         }
-        if changed || typed.as_slice() != prior.as_ref().map_or(&[][..], |v| v.as_slice()) {
-            self.publish_typed(&block, typed)?;
+        if changed || typed.as_slice() != prior.as_ref().map_or(&[][..], |v| v.as_slice()) || inline_cascade.is_some() {
+            self.publish_typed(&block, typed, inline_cascade)?;
         }
         Ok(old)
     }
 
-    fn publish_typed(&self, block: &Block, values: Vec<(String, String)>) -> JsResult<()> {
+    fn publish_typed(&self, block: &Block, values: Vec<(String, String)>, inline_cascade: Option<(String, String)>) -> JsResult<()> {
         let typed = (!values.is_empty()).then(|| std::sync::Arc::new(values));
         let canonical = block.css_with_typed(typed.as_ref());
         let semantic = block.parsed.css_for_reparse().map(|v| block.with_kept(v)).filter(|v| *v != canonical);
-        self.write_origins(canonical, semantic, typed)
+        self.write_origins_with_url(canonical, semantic, typed, inline_cascade)
     }
 
     pub(crate) fn set_typed(&self, name: &str, value: &str) -> JsResult<()> {
@@ -748,6 +829,7 @@ impl StyleData {
                 el.page.note_image_animation(el.id, value);
             }
         }
+        let inline_cascade = self.compute_inline_url_cascade(name, value, important);
         let (text, known, typed) = self.text_and_backing();
         if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
         let may_need_backing = declarations::may_need_signed_zero_backing(value)
@@ -755,10 +837,12 @@ impl StyleData {
                 || name.eq_ignore_ascii_case("page-break-after")
                 || name.eq_ignore_ascii_case("page-break-inside"))
                 && value.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var(")));
-        if let Some(signed) = known {
-            if !may_need_backing && text.len() <= 8192 && !unparsed(name)
-                && self.replace_independent(&text, signed, name, value, important)? {
-                return Ok(());
+        if inline_cascade.is_none() {
+            if let Some(signed) = known {
+                if !may_need_backing && text.len() <= 8192 && !unparsed(name)
+                    && self.replace_independent(&text, signed, name, value, important)? {
+                    return Ok(());
+                }
             }
         }
         let mut incoming = None;
@@ -772,14 +856,22 @@ impl StyleData {
         if let Some(mut block) = signed {
             if unparsed(name) {
                 match block.kept.iter_mut().find(|d| d.name == name) {
-                    Some(d) if d.value == value && d.important == important => return Ok(()),
+                    Some(d) if d.value == value && d.important == important => {
+                        if inline_cascade.is_none() {
+                            return Ok(());
+                        }
+                    }
                     Some(d) => { d.value = value.into(); d.important = important; }
                     None => block.kept.push(Declaration { name: name.into(), value: value.into(), important }),
                 }
-            } else if block.parsed.set(name, value, important) != Some(true) {
-                return Ok(());
+            } else {
+                match block.parsed.set(name, value, important) {
+                    Some(true) => {}
+                    Some(false) if inline_cascade.is_some() => {}
+                    _ => return Ok(()),
+                }
             }
-            return self.write(&block);
+            return self.write_with_url(&block, inline_cascade);
         }
         if unparsed(name) {
             let mut decls = Self::written(&text);
@@ -790,13 +882,14 @@ impl StyleData {
                 }
                 None => decls.push(Declaration { name: name.to_owned(), value: value.to_owned(), important }),
             }
-            return self.write_text(&text, serialize_declarations(&decls));
+            return self.write_text(&text, serialize_declarations(&decls), inline_cascade);
         }
         let decls = Self::written(&text);
         if decls.iter().any(|d| d.name != name && !unparsed(&d.name) && declarations::overlaps(&d.name, name)) {
             let mut block = Block::parse(&text);
             return match block.parsed.set(name, value, important) {
-                Some(true) => self.write(&block),
+                Some(true) => self.write_with_url(&block, inline_cascade),
+                Some(false) if inline_cascade.is_some() => self.write_with_url(&block, inline_cascade),
                 _ => Ok(()),
             };
         }
@@ -822,7 +915,7 @@ impl StyleData {
         if !replaced {
             out.push(declaration);
         }
-        self.write_text(&text, out.join(" "))
+        self.write_text(&text, out.join(" "), inline_cascade)
     }
     /// `removeProperty(name)`: the value it had.
     fn remove(&self, name: &str) -> JsResult<String> {
@@ -848,6 +941,7 @@ impl StyleData {
         if !text.contains(':') {
             return Ok(String::new());
         }
+        let inline_cascade = self.compute_inline_url_cascade(name, "", false);
         if let Some(mut block) = Self::signed_block(&text, known) {
             let old = if unparsed(name) {
                 let Some(i) = block.kept.iter().position(|d| d.name == name) else { return Ok(String::new()) };
@@ -857,14 +951,14 @@ impl StyleData {
                 if !block.parsed.remove(name) { return Ok(old); }
                 old
             };
-            self.write(&block)?;
+            self.write_with_url(&block, inline_cascade)?;
             return Ok(old);
         }
         let mut decls = Self::written(&text);
         if unparsed(name) {
             let Some(i) = decls.iter().position(|d| d.name == name) else { return Ok(String::new()) };
             let old = decls.remove(i).value;
-            self.write_text(&text, serialize_declarations(&decls))?;
+            self.write_text(&text, serialize_declarations(&decls), inline_cascade)?;
             return Ok(old);
         }
         if !decls.iter().any(|d| declarations::overlaps(&d.name, name)) {
@@ -873,13 +967,13 @@ impl StyleData {
         if decls.iter().all(|d| d.name == name || unparsed(&d.name) || !declarations::overlaps(&d.name, name)) {
             let old = Self::relevant(&text, name).map(|t| DeclarationBlock::parse(&t).value(name)).unwrap_or_default();
             decls.retain(|d| d.name != name);
-            self.write_text(&text, serialize_declarations(&decls))?;
+            self.write_text(&text, serialize_declarations(&decls), inline_cascade)?;
             return Ok(old);
         }
         let mut block = Block::parse(&text);
         let old = block.parsed.value(name);
         if block.parsed.remove(name) {
-            self.write(&block)?;
+            self.write_with_url(&block, inline_cascade)?;
         }
         Ok(old)
     }

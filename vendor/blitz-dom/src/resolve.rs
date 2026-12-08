@@ -70,7 +70,7 @@ impl BaseDocument {
             device_changed || root.has_damaged_descendants() || root.damage().is_none_or(|damage| !damage.is_empty());
         // A size query is the exceptional style read which needs geometry.
         // Ordinary style reads leave construction/layout and damage untouched.
-        let has_queries = self.stylist.has_container_queries();
+        let has_queries = self.has_container_queries();
         if !has_queries {
             self.nodes.anchor_query_choices.lock().unwrap().clear();
             self.nodes.scroll_state_queries.lock().unwrap().clear();
@@ -108,6 +108,16 @@ impl BaseDocument {
         } else {
             self.nodes.container_query_sizes.lock().unwrap().clear();
         }
+    }
+
+    fn has_container_queries(&self) -> bool {
+        self.stylist.has_container_queries()
+            || (self.nodes.has_shadow_hosts
+                && self
+                    .nodes
+                    .shadow_roots
+                    .values()
+                    .any(|root| root.styles.data.has_container_queries()))
     }
 
     fn has_queried_container_units(&self) -> bool {
@@ -246,7 +256,7 @@ impl BaseDocument {
             // pyro: counters and quotes in generated content, before damage propagates.
             self.resolve_generated_content();
             timer.record_time("style");
-            if !self.stylist.has_container_queries() && !self.has_queried_container_units() {
+            if !self.has_container_queries() && !self.has_queried_container_units() {
                 self.nodes.container_query_sizes.lock().unwrap().clear();
             }
             phase_profile::mark(0, &mut phase_t);

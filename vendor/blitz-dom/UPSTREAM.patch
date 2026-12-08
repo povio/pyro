@@ -87447,7 +87447,7 @@ new file mode 100644
 diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
 --- a/packages/blitz-dom/src/resolve.rs
 +++ b/packages/blitz-dom/src/resolve.rs
-@@ -1,47 +1,169 @@
+@@ -1,47 +1,179 @@
  //! Resolve style and layout
  
 +use stylo_taffy::CopyStyleGetters;
@@ -87532,7 +87532,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            device_changed || root.has_damaged_descendants() || root.damage().is_none_or(|damage| !damage.is_empty());
 +        // A size query is the exceptional style read which needs geometry.
 +        // Ordinary style reads leave construction/layout and damage untouched.
-+        let has_queries = self.stylist.has_container_queries();
++        let has_queries = self.has_container_queries();
 +        if !has_queries {
 +            self.nodes.anchor_query_choices.lock().unwrap().clear();
 +            self.nodes.scroll_state_queries.lock().unwrap().clear();
@@ -87570,6 +87570,16 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        } else {
 +            self.nodes.container_query_sizes.lock().unwrap().clear();
 +        }
++    }
++
++    fn has_container_queries(&self) -> bool {
++        self.stylist.has_container_queries()
++            || (self.nodes.has_shadow_hosts
++                && self
++                    .nodes
++                    .shadow_roots
++                    .values()
++                    .any(|root| root.styles.data.has_container_queries()))
 +    }
 +
 +    fn has_queried_container_units(&self) -> bool {
@@ -87633,7 +87643,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
              #[cfg(feature = "tracing")]
              tracing::warn!("No DOM - not resolving");
              return;
-@@ -63,74 +185,250 @@
+@@ -63,74 +195,250 @@
              return;
          }
  
@@ -87703,7 +87713,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            // pyro: counters and quotes in generated content, before damage propagates.
 +            self.resolve_generated_content();
 +            timer.record_time("style");
-+            if !self.stylist.has_container_queries() && !self.has_queried_container_units() {
++            if !self.has_container_queries() && !self.has_queried_container_units() {
 +                self.nodes.container_query_sizes.lock().unwrap().clear();
 +            }
 +            phase_profile::mark(0, &mut phase_t);
@@ -87921,7 +87931,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +441,4367 @@
+@@ -143,326 +451,4367 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -88712,55 +88722,11 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
 -    pub fn resolve_deferred_tasks(&mut self) {
 -        let mut deferred_construction_nodes = std::mem::take(&mut self.deferred_construction_nodes);
-+    /// pyro: whether some element may remember a size (`contain-intrinsic-size: auto` in an axis,
-+    /// or `content-visibility: auto`), as of the last style traversal.
-+    pub fn has_remembered_size_candidates(&self) -> bool {
-+        if !self.cis_auto.is_empty() {
-+            return true;
-+        }
-+        self.nodes.iter().any(|(_, node)| {
-+            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
-+        })
-+    }
- 
+-
 -        // Deduplicate deferred tasks by node_id to avoid redundant work
 -        deferred_construction_nodes.sort_unstable_by_key(|task| task.node_id);
 -        deferred_construction_nodes.dedup_by_key(|task| task.node_id);
-+    /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
-+    /// it in each logical axis whose `contain-intrinsic-size` lost `auto`, at once (WPT css-sizing
-+    /// `contain-intrinsic-size/auto-006`, "Losing cis:auto removes last remembered size
-+    /// immediately"); one with `auto` in neither axis, or removed, leaves the set. One not styled
-+    /// (in a `display: none` subtree) keeps its sizes: they survive its box (`auto-006`).
-+    pub(crate) fn retain_contain_intrinsic_auto(&mut self) {
-+        if self.cis_auto.is_empty() {
-+            return;
-+        }
-+        // (As `sticky_nodes`: one lookup per element of the set.)
-+        let nodes = &mut self.nodes;
-+        self.cis_auto.retain(|&id| {
-+            let Some(node) = nodes.get_mut(id) else { return false };
-+            // pyro: a disconnected element keeps its sizes until the next rendering update, which
-+            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
-+            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
-+            if !node.flags.is_in_document() {
-+                return true;
-+            }
-+            let Some(styles) = node.primary_styles() else { return true };
-+            let (width, height) = contain_intrinsic_auto(&styles);
-+            let vertical = styles.writing_mode.is_vertical();
-+            drop(styles);
-+            let (inline, block) = if vertical { (height, width) } else { (width, height) };
-+            let remembered = &mut node.layout_data_mut().remembered_size;
-+            if !inline {
-+                remembered[0] = None;
-+            }
-+            if !block {
-+                remembered[1] = None;
-+            }
-+            inline || block
-+        });
-+    }
- 
+-
 -        #[cfg(feature = "parallel-construct")]
 -        let iter = deferred_construction_nodes.into_par_iter();
 -        #[cfg(not(feature = "parallel-construct"))]
@@ -88798,6 +88764,61 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 -                        self.viewport.scale(),
 -                        task.node_id,
 -                    );
++    /// pyro: whether some element may remember a size (`contain-intrinsic-size: auto` in an axis,
++    /// or `content-visibility: auto`), as of the last style traversal.
++    pub fn has_remembered_size_candidates(&self) -> bool {
++        if !self.cis_auto.is_empty() {
++            return true;
++        }
++        self.nodes.iter().any(|(_, node)| {
++            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
++        })
++    }
+ 
+-                    #[cfg(feature = "parallel-construct")]
+-                    {
+-                        LAYOUT_CTX.set(Some(layout_ctx));
+-                    }
++    /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
++    /// it in each logical axis whose `contain-intrinsic-size` lost `auto`, at once (WPT css-sizing
++    /// `contain-intrinsic-size/auto-006`, "Losing cis:auto removes last remembered size
++    /// immediately"); one with `auto` in neither axis, or removed, leaves the set. One not styled
++    /// (in a `display: none` subtree) keeps its sizes: they survive its box (`auto-006`).
++    pub(crate) fn retain_contain_intrinsic_auto(&mut self) {
++        if self.cis_auto.is_empty() {
++            return;
++        }
++        // (As `sticky_nodes`: one lookup per element of the set.)
++        let nodes = &mut self.nodes;
++        self.cis_auto.retain(|&id| {
++            let Some(node) = nodes.get_mut(id) else { return false };
++            // pyro: a disconnected element keeps its sizes until the next rendering update, which
++            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
++            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
++            if !node.flags.is_in_document() {
++                return true;
++            }
++            let Some(styles) = node.primary_styles() else { return true };
++            let (width, height) = contain_intrinsic_auto(&styles);
++            let vertical = styles.writing_mode.is_vertical();
++            drop(styles);
++            let (inline, block) = if vertical { (height, width) } else { (width, height) };
++            let remembered = &mut node.layout_data_mut().remembered_size;
++            if !inline {
++                remembered[0] = None;
++            }
++            if !block {
++                remembered[1] = None;
++            }
++            inline || block
++        });
++    }
+ 
+-                    // If layout doesn't contain any inline boxes, then it is safe to populate the content_widths
+-                    // cache during this parallelized stage.
+-                    // if layout.layout.inline_boxes().is_empty() {
+-                    //     layout.content_widths();
+-                    // }
 +    /// pyro: the last remembered sizes (CSS Sizing 4 § 5.1), at a rendering update, after its
 +    /// animation frame callbacks and immediately before its ResizeObserver callbacks (WPT
 +    /// css-sizing `contain-intrinsic-size/auto-008`), never at a layout alone (`auto-006`: sized
@@ -88825,10 +88846,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            }
 +        }
 +    }
- 
--                    #[cfg(feature = "parallel-construct")]
--                    {
--                        LAYOUT_CTX.set(Some(layout_ctx));
++
 +    /// pyro: the rendering update's ResizeObserver step found this document's layout stale: the
 +    /// sizes are remembered at the end of its next layout (`resolve`), not by laying it out now
 +    /// (an idle page lays nothing out for them).
@@ -88894,7 +88912,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                        .is_some_and(|el| crate::layout::replaced::is_replaced(el) || crate::layout::replaced::is_inline_box(el));
 +                    if display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow && !atomic {
 +                        return work;
-                     }
++                    }
 +                }
 +            }
 +            at = node.parent;
@@ -89028,12 +89046,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        });
 +        cleared
 +    }
- 
--                    // If layout doesn't contain any inline boxes, then it is safe to populate the content_widths
--                    // cache during this parallelized stage.
--                    // if layout.layout.inline_boxes().is_empty() {
--                    //     layout.content_widths();
--                    // }
++
 +    /// pyro: renders the contents of the `content-visibility: auto` ancestors of `node` that skip
 +    /// them, for a query that needs its layout (a geometry read, `scrollIntoView`): they are
 +    /// relevant at the next determination (CSS Contain 2 § 4.1, as Chromium forces them).
@@ -89591,7 +89604,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        if let Some(cells_overflow) = self.table_cells_overflow(node_id, scale, resolve_all, contents) {
 +            if let Some(cells_overflow) = cells_overflow {
 +                overflow = overflow.union(cells_overflow);
-+            }
+             }
 +        } else if let Some(ref children) = layout_children {
 +            // pyro: a `line-clamp` container clips its floats at its block-end content edge: they
 +            // overflow no further (CSS Overflow 4 § 5.2; WPT css-overflow `line-clamp-with-floats-010`).
@@ -89839,7 +89852,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                let x = layout.size.width as f64;
 +                let top = (layout.border.top + layout.padding.top) as f64;
 +                overflow = overflow.union(Rect::new(x * scale, top * scale, (x + width) * scale, (top + height) * scale));
-             }
++            }
 +        }
 +        *self.nodes[node_id].scrollable_overflow_mut() = overflow;
 +        let has_ink_overflow = {

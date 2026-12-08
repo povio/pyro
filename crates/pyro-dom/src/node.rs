@@ -429,6 +429,10 @@ pub type Atom = style::Atom;
 pub(crate) struct InlineStyleBacking {
     pub semantic: Option<String>,
     pub typed: Option<crate::stylo::declarations::TypedStyleValues>,
+    /// Cascade-only style declarations when prior declarations retain an older base URL.
+    pub cascade: Option<String>,
+    /// Base URL in effect when the non-frozen declarations in this inline style were parsed.
+    pub base_url: Option<std::sync::Arc<str>>,
 }
 
 /// Inline storage for parsed `class` attribute tokens: zero heap allocation
@@ -743,6 +747,12 @@ impl ElementData {
     }
     /// Override for the style parser. DOM attribute access and selector matching use `attrs`.
     pub fn semantic_inline_style(&self) -> Option<&str> { self.semantic_style().and_then(|s| s.semantic.as_deref()) }
+    /// Cascade-only override when declarations preserve differing parse-time base URLs.
+    pub fn cascade_inline_style(&self) -> Option<&str> { self.semantic_style().and_then(|s| s.cascade.as_deref()) }
+    /// Base URL in effect when this inline style's declarations were parsed.
+    pub fn inline_style_base_url(&self) -> Option<&str> { self.semantic_style().and_then(|s| s.base_url.as_deref()) }
+    /// True when the element tracks any inline style cascade or base URL backing.
+    pub fn has_inline_style_backing(&self) -> bool { self.semantic_style().is_some() }
     /// Specified representations assigned as Typed OM objects rather than parsed CSS strings.
     pub fn typed_style_values(&self) -> Option<&crate::stylo::declarations::TypedStyleValues> {
         self.semantic_style()?.typed.as_ref()

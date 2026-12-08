@@ -4227,8 +4227,41 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "text-emphasis-position",
 diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 --- a/properties/declaration_block.rs	2026-11-11 19:55:57
-+++ b/properties/declaration_block.rs	2026-12-07 13:32:55
-@@ -588,6 +588,14 @@
++++ b/properties/declaration_block.rs	2026-12-08 05:26:41
+@@ -524,6 +524,12 @@
+         }
+         self.declaration_importance_iter()
+             .find(|(declaration, _)| declaration.id() == property)
++    }
++
++    #[cfg(feature = "servo")]
++    #[inline]
++    fn has_system_font(&self) -> bool {
++        self.declarations().iter().any(|d| d.get_system().is_some())
+     }
+ 
+     /// Tries to serialize a given shorthand from the declarations in this
+@@ -565,7 +571,18 @@
+         // We don't print !important when serializing individual properties,
+         // so we treat this as a normal-importance property
+         match shorthand.get_shorthand_appendable_value(&list) {
+-            Some(appendable_value) => append_declaration_value(dest, appendable_value),
++            Some(appendable_value) => {
++                #[cfg(feature = "servo")]
++                if shorthand == ShorthandId::FontVariant && self.has_system_font() {
++                    let mut s = CssString::new();
++                    append_declaration_value(&mut s, appendable_value)?;
++                    if &*s == "normal" {
++                        return Ok(());
++                    }
++                    return std::fmt::Write::write_str(dest, &s);
++                }
++                append_declaration_value(dest, appendable_value)
++            },
+             None => Ok(()),
+         }
+     }
+@@ -588,6 +605,25 @@
  
          if let Some((value, _importance)) = self.get(longhand_or_custom) {
              // Step 2
@@ -4240,10 +4273,21 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +                }
 +                return std::fmt::Write::write_str(dest, &s);
 +            }
++            #[cfg(feature = "servo")]
++            if let PropertyDeclarationId::Longhand(id) = longhand_or_custom {
++                if ShorthandId::FontVariant.longhands().any(|l| l == id) && self.has_system_font() {
++                    let mut s = String::new();
++                    value.to_css(&mut s)?;
++                    if s == "normal" {
++                        return Ok(());
++                    }
++                    return std::fmt::Write::write_str(dest, &s);
++                }
++            }
              value.to_css(dest)
          } else {
              // Step 3
-@@ -1099,6 +1107,97 @@
+@@ -1099,6 +1135,97 @@
      ///
      /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
      pub fn to_css(&self, dest: &mut CssStringWriter) -> fmt::Result {
@@ -4341,10 +4385,11 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          let mut is_first_serialization = true; // trailing serializations should have a prepended space
  
          // Step 1 -> dest = result list
-@@ -1112,6 +1211,22 @@
+@@ -1111,6 +1238,22 @@
+         // shorthand) appear here. For shorthands, all the shorthands that we've
          // attempted to serialize appear here.
          let mut already_serialized = NonCustomPropertyIdSet::new();
- 
++
 +        #[cfg(feature = "servo")]
 +        if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
 +            let mut shorthand = CssString::new();
@@ -4360,11 +4405,10 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +                }
 +            }
 +        }
-+
+ 
          // Step 3
          'declaration_loop: for (declaration, importance) in self.declaration_importance_iter() {
-             // Step 3.1
-@@ -1134,6 +1249,12 @@
+@@ -1134,6 +1277,12 @@
                  },
              };
  
@@ -4377,7 +4421,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
              // Step 3.2
              if already_serialized.contains(longhand_id.into()) {
                  continue;
-@@ -1141,15 +1262,33 @@
+@@ -1141,15 +1290,33 @@
  
              // Steps 3.3 & 3.4
              for shorthand in longhand_id.shorthands() {
@@ -4391,7 +4435,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
                      continue;
                  }
                  already_serialized.insert(shorthand.into());
- 
++
 +                // Per CSS Sizing 4 (w3c/csswg-drafts#820), min-size and max-size
 +                // never collapse their longhands back into the shorthand when
 +                // serializing a declaration block (while getPropertyValue()
@@ -4402,7 +4446,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +                {
 +                    continue;
 +                }
-+
+ 
                  if shorthand.is_legacy_shorthand()
                      && !(shorthand.allows_disabled_subproperties()
                          && !NonCustomPropertyId::from(longhand_id).enabled_for_all_content())
@@ -4411,7 +4455,7 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
                  {
                      // TODO(Bug 1540681): Remove when shipping line-clamp.
                      continue;
-@@ -1784,7 +1923,25 @@
+@@ -1784,7 +1951,25 @@
          state: &mut state,
      };
      let mut iter = RuleBodyParser::new(input, &mut parser);
@@ -16179,7 +16223,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-08 04:20:21
++++ b/stylist.rs	2026-12-08 05:37:33
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -16314,12 +16358,10 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// Returns the number of selectors.
      pub fn num_selectors(&self) -> usize {
          self.cascade_data
-@@ -1217,6 +1276,74 @@
-         }
- 
+@@ -1219,6 +1278,74 @@
          doc_author_rules_apply && f(&self.cascade_data.author)
-+    }
-+
+     }
+ 
 +    /// pyro: whether any rule of any origin, or of a shadow tree that applies to `element`, is
 +    /// filed under `pseudo`'s rule map key: a cheap test that a lazy cascade of `pseudo` on
 +    /// `element` can find nothing when false (rules reached through a host's shadow tree, as
@@ -16386,9 +16428,11 @@ diff -ruN a/stylist.rs b/stylist.rs
 +            }
 +        }
 +        false
-     }
- 
++    }
++
      /// Execute callback for all applicable style rule data.
+     pub fn for_each_cascade_data_with_scope<'a, E, F>(&'a self, element: E, mut f: F)
+     where
 @@ -1352,6 +1479,65 @@
      where
          E: TElement,
@@ -16861,24 +16905,21 @@ diff -ruN a/stylist.rs b/stylist.rs
          | Component::AttributeInNoNamespace { .. }
          | Component::AttributeOther(_)
          | Component::Empty
-@@ -2826,6 +3220,10 @@
-             current = current.pseudos_map.get(pseudo)?;
-         }
+@@ -2828,6 +3222,10 @@
          Some(&current.element_map)
-+    }
-+
-+    fn has_any_rules(&self, empty: &impl Fn(&Map) -> bool) -> bool {
-+        !empty(&self.element_map) || self.pseudos_map.iter().any(|sub| sub.has_any_rules(empty))
      }
  
-     /// Measures heap usage.
-@@ -2863,7 +3261,83 @@
-     fn clear(&mut self) {
-         self.element_map.clear();
-         self.pseudos_map.clear();
++    fn has_any_rules(&self, empty: &impl Fn(&Map) -> bool) -> bool {
++        !empty(&self.element_map) || self.pseudos_map.iter().any(|sub| sub.has_any_rules(empty))
 +    }
-+}
 +
+     /// Measures heap usage.
+     #[cfg(feature = "gecko")]
+     fn add_size_of(&self, ops: &mut MallocSizeOfOps, sizes: &mut ServoStyleSetSizes) {
+@@ -2866,6 +3264,82 @@
+     }
+ }
+ 
 +/// pyro: the `::before` and `::after` rules (one pseudo-element level, in
 +/// `normal_rules`) whose declarations can make the pseudo-element generate a box: they declare
 +/// `content`, `display` or `animation-name`, looked up on the block's longhand set, so `all`,
@@ -16932,7 +16973,7 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        } else {
 +            None
 +        }
-     }
++    }
 +
 +    fn map_mut(&mut self, pseudo: &PseudoElement) -> Option<&mut SelectorMap<Rule>> {
 +        if pseudo.is_before() {
@@ -16953,9 +16994,11 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        self.before.shrink_if_needed();
 +        self.after.shrink_if_needed();
 +    }
- }
- 
++}
++
  /// The id of a given layer, a sequentially-increasing identifier.
+ #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, PartialOrd, Ord)]
+ pub struct LayerId(u16);
 @@ -3261,6 +3735,7 @@
  #[derive(Copy, Clone, Debug, MallocSizeOf)]
  enum StylistImplicitScopeRoot {
@@ -16975,7 +17018,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
      /// The `:host` pseudo rules that are the rightmost selector (without
      /// accounting for pseudo-elements), or `:scope` rules that may match
-@@ -3522,10 +4001,22 @@
+@@ -3522,10 +4001,27 @@
  }
  
  impl CascadeData {
@@ -16983,6 +17026,11 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        self.extra_data.functions.get(name)
 +    }
 +
++
++    /// Whether active cascade data contains a container condition.
++    pub fn has_container_queries(&self) -> bool {
++        self.container_conditions.len() > 1
++    }
 +
 +    /// pyro: the `@counter-style` rule named `name` in this cascade data (an embedder resolving a
 +    /// counter style name in a shadow tree before the document's).
@@ -16998,7 +17046,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              featureless_host_rules: None,
              slotted_rules: None,
              part_rules: None,
-@@ -3732,6 +4223,38 @@
+@@ -3732,6 +4228,38 @@
          self.normal_rules.rules(pseudo_elements)
      }
  
@@ -17037,7 +17085,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// Returns the featureless pseudo rule map for a given pseudo-element.
      #[inline]
      pub fn featureless_host_rules(
-@@ -3794,12 +4317,33 @@
+@@ -3794,12 +4322,33 @@
              if condition_ref.conditions.is_empty() {
                  return true;
              }
@@ -17073,7 +17121,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                          &mut context.extra_data.cascade_input_flags,
                      )
                      .to_bool(/* unknown = */ false)
-@@ -3850,6 +4394,7 @@
+@@ -3850,6 +4399,7 @@
  
      fn shrink_maps_if_needed(&mut self) {
          self.normal_rules.shrink_if_needed();
@@ -17081,7 +17129,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          if let Some(ref mut host_rules) = self.featureless_host_rules {
              host_rules.shrink_if_needed();
          }
-@@ -3955,10 +4500,20 @@
+@@ -3955,10 +4505,20 @@
          quirks_mode: QuirksMode,
          mut collected_scope_dependencies: Option<&mut Vec<Dependency>>,
      ) -> Result<(), AllocErr> {
@@ -17103,7 +17151,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              let pseudo_elements = selector.pseudo_elements();
              let inner_pseudo_element = pseudo_elements.first();
              if let Some(pseudo) = inner_pseudo_element {
-@@ -4102,6 +4657,15 @@
+@@ -4102,6 +4662,15 @@
                  // :scope may match featureless shadow host if the scope
                  // root is the shadow root.
                  // See https://github.com/w3c/csswg-drafts/issues/9025
@@ -17119,10 +17167,11 @@ diff -ruN a/stylist.rs b/stylist.rs
                  let rules = if matches_featureless_host_only {
                      self.featureless_host_rules.get_or_insert_with(Box::default)
                  } else if rule.selector.is_slotted() {
-@@ -4249,6 +4813,47 @@
+@@ -4248,6 +4817,47 @@
+                     // (Same elsewhere)
                      self.extra_data
                          .add_font_face(rule, containing_rule_state.layer_id);
-                 },
++                },
 +                CssRule::Function(ref rule) => {
 +                    if rebuild_kind.should_rebuild_invalidation() {
 +                        fn record_function_media(
@@ -17163,11 +17212,10 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                        );
 +                    }
 +                    self.extra_data.functions.try_insert(&rule.name, rule.clone(), containing_rule_state.layer_id)?;
-+                },
+                 },
                  CssRule::FontFeatureValues(ref rule) => {
                      self.extra_data
-                         .add_font_feature_values(rule, containing_rule_state.layer_id);
-@@ -4257,6 +4862,10 @@
+@@ -4257,6 +4867,10 @@
                      self.extra_data
                          .add_font_palette_values(rule, containing_rule_state.layer_id);
                  },
@@ -17178,7 +17226,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  CssRule::CounterStyle(ref rule) => {
                      self.extra_data.add_counter_style(
                          guard,
-@@ -4284,6 +4893,10 @@
+@@ -4284,6 +4898,10 @@
                      self.extra_data
                          .add_view_transition(rule, containing_rule_state.layer_id);
                  },
@@ -17189,12 +17237,10 @@ diff -ruN a/stylist.rs b/stylist.rs
                  _ => {
                      handled = false;
                  },
-@@ -4376,6 +4989,104 @@
-                         maybe_register_layer(data, &containing_rule_state.layer_name);
-                 }
+@@ -4378,6 +4996,104 @@
                  debug_assert_ne!(containing_rule_state.layer_id, LayerId::root());
-+            }
-+
+             }
+ 
 +            fn enter_scope<S: StylesheetInDocument>(
 +                data: &mut CascadeData,
 +                bounds: &crate::stylesheets::scope_rule::ScopeBounds,
@@ -17291,10 +17337,12 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                    .containing_scope_rule_state
 +                    .inner_dependencies
 +                    .reserve(children_len);
-             }
- 
++            }
++
              let saved_containing_rule_state = containing_rule_state.save();
-@@ -4395,6 +5106,17 @@
+             match *rule {
+                 CssRule::Import(ref lock) => {
+@@ -4395,6 +5111,17 @@
                          },
                          ImportLayer::None => {},
                      }
@@ -17312,7 +17360,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  },
                  CssRule::Media(ref media_rule) => {
                      if rebuild_kind.should_rebuild_invalidation() {
-@@ -4455,84 +5177,16 @@
+@@ -4455,84 +5182,16 @@
                          .cascade_flags
                          .insert(RuleCascadeFlags::APPEARANCE_BASE);
                  },
@@ -17407,7 +17455,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  },
                  // We don't care about any other rule.
                  _ => {},
-@@ -4708,13 +5362,15 @@
+@@ -4708,13 +5367,15 @@
                  | CssRule::LayerBlock(..)
                  | CssRule::LayerStatement(..)
                  | CssRule::FontPaletteValues(..)
@@ -17424,7 +17472,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                      // Not affected by device changes. @custom-media is handled by the potential
                      // @media rules referencing it being handled.
                      continue;
-@@ -4746,6 +5402,53 @@
+@@ -4746,6 +5407,53 @@
                          iter.skip_children();
                      }
                  },
@@ -17478,7 +17526,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  CssRule::Media(ref media_rule) => {
                      let mq = media_rule.media_queries.read_with(guard);
                      let effective_now = mq.evaluate(
-@@ -4817,6 +5520,7 @@
+@@ -4817,6 +5525,7 @@
      /// Clears the cascade data, but not the invalidation data.
      fn clear_cascade_data(&mut self) {
          self.normal_rules.clear();

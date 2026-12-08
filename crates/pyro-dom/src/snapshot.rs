@@ -978,10 +978,39 @@ impl Dom {
                     // Only the declaration parser consumes this private snapshot value.
                     // pyro: a `style` attribute CSP blocked declares nothing in the renderer too.
                     let blocked_style = self.style_attribute_blocked_idx(n);
-                    if let Some(style) = if blocked_style { Some("") } else { e.semantic_inline_style() } {
+                    let cascade_style: Option<Cow<'_, str>> = if blocked_style {
+                        Some(Cow::Borrowed(""))
+                    } else if let Some(cascade) = e.cascade_inline_style() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        match (e.inline_style_base_url(), doc_base) {
+                            (Some(b), Some(cur)) if b != cur => {
+                                Some(Cow::Owned(crate::stylo::declarations::freeze_css_urls(cascade, b)))
+                            }
+                            _ => Some(Cow::Borrowed(cascade)),
+                        }
+                    } else if let Some(style) = e.semantic_inline_style() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        match (e.inline_style_base_url(), doc_base) {
+                            (Some(b), Some(cur)) if b != cur => {
+                                Some(Cow::Owned(crate::stylo::declarations::freeze_css_urls(style, b)))
+                            }
+                            _ => Some(Cow::Borrowed(style)),
+                        }
+                    } else if let Some(b) = e.inline_style_base_url() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        if doc_base.is_some_and(|cur| b != cur) {
+                            e.attr_local(&markup5ever::local_name!("style"))
+                                .map(|attr| Cow::Owned(crate::stylo::declarations::freeze_css_urls(attr, b)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(style) = cascade_style {
                         attrs.push(RAttr {
                             name: Cow::Owned(QualName::new(None, STATE_NS.into(), "inline-declarations".into())),
-                            value: Cow::Borrowed(style),
+                            value: style,
                             valueless: false,
                         });
                     }
@@ -1300,7 +1329,7 @@ impl Dom {
         {
             return false;
         }
-        !(e.semantic_inline_style().is_some()
+        !(e.has_inline_style_backing()
             || self.style_attribute_blocked_idx(idx)
             || self.render_states(idx).is_some()
             || self.render_custom_states(idx).is_some()

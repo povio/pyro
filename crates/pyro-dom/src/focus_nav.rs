@@ -114,6 +114,25 @@ impl Dom {
     ) -> Option<NodeId> {
         FocusNavigation::new(self, Some(layout)).next(doc, current, backward, area)
     }
+
+    /// Tab traversal from `current`, placing `current` at `start_tabindex` in its scope's
+    /// tabindex order when `current` is an anchor left behind by removing a focused positive-tabindex node.
+    pub fn sequential_focus_target_with_tabindex(
+        &self,
+        doc: NodeId,
+        current: Option<NodeId>,
+        start_tabindex: Option<i32>,
+        backward: bool,
+        area: &dyn Fn(NodeId) -> bool,
+        layout: &crate::layout::Layout,
+    ) -> Option<NodeId> {
+        let mut nav = FocusNavigation::new(self, Some(layout));
+        nav.start_tabindex = current
+            .zip(start_tabindex)
+            .filter(|&(_, t)| t > 0)
+            .and_then(|(c, t)| self.check(c).ok().map(|i| (i, t)));
+        nav.next(doc, current, backward, area)
+    }
 }
 
 /// The reading-flow order of an element's children, as sequential
@@ -151,6 +170,9 @@ struct FocusNavigation<'a> {
     grid_contents: std::cell::RefCell<rustc_hash::FxHashSet<u32>>,
     /// Each radio group's tab stop, by member (one group scan per group).
     radio_targets: std::cell::RefCell<FxHashMap<u32, Option<u32>>>,
+    /// Virtual `(node_idx, positive_tabindex)` for a sequential-focus starting anchor
+    /// left behind when a focused element with positive `tabindex` was removed.
+    start_tabindex: Option<(u32, i32)>,
 }
 
 impl std::ops::Deref for FocusNavigation<'_> {
@@ -166,6 +188,7 @@ impl<'a> FocusNavigation<'a> {
             flows: Default::default(),
             grid_contents: Default::default(),
             radio_targets: Default::default(),
+            start_tabindex: None,
         }
     }
 
@@ -389,9 +412,16 @@ impl<'a> FocusNavigation<'a> {
         // Stable: equal keys keep tree order.
         if flow != ReadingFlow::Normal { return self.place_invoked_popovers(out); }
         if sort_tabindex {
-            out.sort_by_key(|&i| match self.tabindex_attr(i) {
-                Some(t) if t > 0 => (0, t),
-                _ => (1, 0),
+            out.sort_by_key(|&i| {
+                if let Some((start_node, t)) = self.start_tabindex {
+                    if i == start_node {
+                        return (0, t);
+                    }
+                }
+                match self.tabindex_attr(i) {
+                    Some(t) if t > 0 => (0, t),
+                    _ => (1, 0),
+                }
             });
         }
         self.place_invoked_popovers(out)
@@ -558,7 +588,8 @@ impl<'a> FocusNavigation<'a> {
         }
         loop {
             let owner = self.scope_of(cur)?;
-            let negative = self.tabindex_attr(cur).is_some_and(|t| t < 0);
+            let negative = !self.start_tabindex.is_some_and(|(s, _)| s == cur)
+                && self.tabindex_attr(cur).is_some_and(|t| t < 0);
             let items = self.scope_items_ordered(owner, !negative);
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {

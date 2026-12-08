@@ -403,6 +403,102 @@ pub fn normalized_value(name: &str, value: &str) -> Option<String> {
     Some(block.value(name))
 }
 
+/// Rewrites relative CSS `url(...)` references in `css` against `base`, keeping `#fragment`
+/// and invalid/empty URLs intact. Used for cascade-only inline declarations when `<base>` changes.
+pub fn freeze_css_urls(css: &str, base: &str) -> String {
+    if !crate::Dom::contains_css_url_icase(css) {
+        return css.to_owned();
+    }
+    let Ok(base_url) = url::Url::parse(base) else {
+        return css.to_owned();
+    };
+    let mut parser = cssparser::Parser::new(css);
+    let mut out = String::new();
+    let mut last = 0usize;
+    rewrite_urls_in_block(css, &base_url, &mut parser, &mut last, &mut out);
+    if out.is_empty() {
+        return css.to_owned();
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn rewrite_urls_in_block(
+    css: &str,
+    base_url: &url::Url,
+    parser: &mut cssparser::Parser<'_>,
+    last: &mut usize,
+    out: &mut String,
+) {
+    use cssparser::Token;
+    loop {
+        let token_start = parser.position().byte_index();
+        let Ok(token) = parser.next_including_whitespace_and_comments().cloned() else {
+            break;
+        };
+        match token {
+            Token::UnquotedUrl(raw) => {
+                if !raw.is_empty() && !raw.starts_with('#') {
+                    if let Ok(resolved) = base_url.join(&raw) {
+                        if out.is_empty() {
+                            out.reserve(css.len() + 64);
+                        }
+                        out.push_str(&css[*last..token_start]);
+                        out.push_str("url(");
+                        let _ = cssparser::serialize_string(resolved.as_str(), out);
+                        out.push(')');
+                        *last = parser.position().byte_index();
+                    }
+                }
+            },
+            Token::Function(ref name) if name.eq_ignore_ascii_case("url") => {
+                let mut replacement: Option<(String, usize)> = None;
+                let _ = parser.parse_nested_block(|nested| {
+                    while let Ok(t) = nested.next_including_whitespace_and_comments().cloned() {
+                        match t {
+                            Token::WhiteSpace(_) | Token::Comment(_) => continue,
+                            Token::QuotedString(raw) => {
+                                let after_str = nested.position().byte_index();
+                                if !raw.is_empty() && !raw.starts_with('#') {
+                                    if let Ok(resolved) = base_url.join(&raw) {
+                                        let mut serialized = String::from("url(");
+                                        let _ = cssparser::serialize_string(resolved.as_str(), &mut serialized);
+                                        replacement = Some((serialized, after_str));
+                                    }
+                                }
+                                break;
+                            },
+                            _ => break,
+                        }
+                    }
+                    while nested.next_including_whitespace_and_comments().is_ok() {}
+                    Ok::<_, cssparser::ParseError<()>>(())
+                });
+                if let Some((serialized, after_str)) = replacement {
+                    if out.is_empty() {
+                        out.reserve(css.len() + 64);
+                    }
+                    out.push_str(&css[*last..token_start]);
+                    out.push_str(&serialized);
+                    let end = parser.position().byte_index();
+                    out.push_str(&css[after_str..end]);
+                    *last = end;
+                }
+            },
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                let _ = parser.parse_nested_block(|nested| {
+                    rewrite_urls_in_block(css, base_url, nested, last, out);
+                    Ok::<_, cssparser::ParseError<()>>(())
+                });
+            },
+            _ => {},
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

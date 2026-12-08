@@ -50,7 +50,7 @@ pub(crate) struct NonceState {
     /// blocked it (it then has no sheet).
     style_element_checks: FxHashMap<NodeId, (u32, bool)>,
     /// A CSSOM write of an inline style is under way: it records no check.
-    cssom_style_write: bool,
+    pub(crate) cssom_style_write: bool,
     /// Documents whose first `<base href>` (or its fallback base URL) changed while a policy of
     /// theirs has a `base-uri` directive: its check waits for the embedder
     /// ([`Dom::take_pending_base_checks`]).
@@ -181,6 +181,26 @@ impl Dom {
     /// document: in a document with policies, its `style-src-attr` check is recorded (not for a
     /// CSSOM write).
     pub(crate) fn note_inline_style(&mut self, i: u32) {
+        if !self.nonces.cssom_style_write
+            && self
+                .n(i)
+                .element()
+                .is_some_and(|e| e.semantic_style().is_none() && e.attr_local(&markup5ever::local_name!("style")).is_some_and(Self::contains_css_url_icase))
+        {
+            let doc_id = self.id_of(self.n(i).owner_doc);
+            if let Ok(base) = self.document_base_url(doc_id) {
+                let base = std::sync::Arc::<str>::from(base);
+                self.n_mut(i)
+                    .element_mut()
+                    .unwrap()
+                    .set_semantic_style(Some(std::sync::Arc::new(crate::node::InlineStyleBacking {
+                        semantic: None,
+                        typed: None,
+                        cascade: None,
+                        base_url: Some(base),
+                    })));
+            }
+        }
         if self.nonces.policies.is_empty() || self.nonces.cssom_style_write {
             return;
         }

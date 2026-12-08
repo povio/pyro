@@ -4006,6 +4006,11 @@ impl CascadeData {
     }
 
 
+    /// Whether active cascade data contains a container condition.
+    pub fn has_container_queries(&self) -> bool {
+        self.container_conditions.len() > 1
+    }
+
     /// pyro: the `@counter-style` rule named `name` in this cascade data (an embedder resolving a
     /// counter style name in a shadow tree before the document's).
     pub fn counter_style(&self, name: &Atom) -> Option<&Arc<Locked<CounterStyleRule>>> {

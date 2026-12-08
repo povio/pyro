@@ -167,7 +167,7 @@ impl Dom {
         self.enqueue_custom_reactions(root, CustomReaction::Adopted { old, new });
     }
 
-    pub(crate) fn contains_css_url_icase(s: &str) -> bool {
+    pub fn contains_css_url_icase(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 4 {
         return false;

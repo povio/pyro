@@ -526,6 +526,12 @@ impl PropertyDeclarationBlock {
             .find(|(declaration, _)| declaration.id() == property)
     }
 
+    #[cfg(feature = "servo")]
+    #[inline]
+    fn has_system_font(&self) -> bool {
+        self.declarations().iter().any(|d| d.get_system().is_some())
+    }
+
     /// Tries to serialize a given shorthand from the declarations in this
     /// block.
     pub fn shorthand_to_css(
@@ -565,7 +571,18 @@ impl PropertyDeclarationBlock {
         // We don't print !important when serializing individual properties,
         // so we treat this as a normal-importance property
         match shorthand.get_shorthand_appendable_value(&list) {
-            Some(appendable_value) => append_declaration_value(dest, appendable_value),
+            Some(appendable_value) => {
+                #[cfg(feature = "servo")]
+                if shorthand == ShorthandId::FontVariant && self.has_system_font() {
+                    let mut s = CssString::new();
+                    append_declaration_value(&mut s, appendable_value)?;
+                    if &*s == "normal" {
+                        return Ok(());
+                    }
+                    return std::fmt::Write::write_str(dest, &s);
+                }
+                append_declaration_value(dest, appendable_value)
+            },
             None => Ok(()),
         }
     }
@@ -595,6 +612,17 @@ impl PropertyDeclarationBlock {
                     return std::fmt::Write::write_char(dest, ' ');
                 }
                 return std::fmt::Write::write_str(dest, &s);
+            }
+            #[cfg(feature = "servo")]
+            if let PropertyDeclarationId::Longhand(id) = longhand_or_custom {
+                if ShorthandId::FontVariant.longhands().any(|l| l == id) && self.has_system_font() {
+                    let mut s = String::new();
+                    value.to_css(&mut s)?;
+                    if s == "normal" {
+                        return Ok(());
+                    }
+                    return std::fmt::Write::write_str(dest, &s);
+                }
             }
             value.to_css(dest)
         } else {

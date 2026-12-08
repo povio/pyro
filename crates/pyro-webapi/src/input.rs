@@ -519,6 +519,7 @@ fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>
     // The element focus leaves for nothing is the sequential focus navigation starting point.
     if related.is_none() {
         page.sequential_start.set(Some(el));
+        page.sequential_start_tabindex.set(None);
         page.sequential_start_column.set(None);
     }
     let held = page.space_target.take().is_some();
@@ -586,7 +587,7 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
 /// Firefox and the spec's focus fixup rule fire nothing; Chromium-based
 /// browsers do (MDN, "Element: blur event").
 pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool) {
-    let (focused, prev_anchor) = {
+    let (focused, prev_anchor, focused_tabindex) = {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let inside = dom.is_connected(node).unwrap_or(false)
@@ -595,6 +596,7 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
         if !inside {
             return;
         }
+        let focused_tabindex = dom.tab_index(f).ok().filter(|&t| t > 0);
         // HTML "sequential focus navigation starting point": remember a connected element immediately
         // before the removed subtree so pressing Tab continues from where the focused element was.
         let prev = if children_only {
@@ -630,7 +632,7 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
             }
             found.or_else(|| dom.parent_element(node).ok().flatten())
         };
-        (f, prev)
+        (f, prev, focused_tabindex)
     };
     blur_element(page, focused);
     // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
@@ -642,6 +644,7 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
             dom.queue_focus_reset(doc);
             if prev_anchor.is_some() {
                 page.sequential_start.set(prev_anchor);
+                page.sequential_start_tabindex.set(focused_tabindex);
                 page.sequential_start_column.set(None);
             }
         }
@@ -4003,15 +4006,17 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
             set_active(page, doc, None);
         }
     }
-    let current = {
+    let (current, start_tabindex) = {
         let dom = page.dom.borrow();
         let doc = page.document();
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
         // text directive scrolled to (still in the document) is where the Tab starts from.
         let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
-        dom.focused(doc).ok().flatten().or(start)
+        let start_tabindex = page.sequential_start_tabindex.take().filter(|_| start.is_some());
+        let focused = dom.focused(doc).ok().flatten();
+        (focused.or(start), if focused.is_some() { None } else { start_tabindex })
     };
-    if !focus_next_from(page, current, backward) {
+    if !focus_next_from_with(page, current, start_tabindex, backward) {
         // Past the last (or first) focusable area focus moves to the
         // browser's UI (the page keeps its focused element): a Space held
         // on the control no longer activates it, as when it blurs.
@@ -4028,12 +4033,25 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
 /// Advances sequential focus navigation in `page` from `current`, descending into non-inert
 /// child frames and exiting child frames back to their container when reaching the scope's end.
 pub fn focus_next_from(page: &Rc<PageDom>, current: Option<NodeId>, backward: bool) -> bool {
+    focus_next_from_with(page, current, None, backward)
+}
+
+fn focus_next_from_with(page: &Rc<PageDom>, current: Option<NodeId>, start_tabindex: Option<i32>, backward: bool) -> bool {
     let next = {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let doc = page.document();
         let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_scroller_tab_stop(&layout, &dom, n);
-        let step = |cur: Option<NodeId>| dom.sequential_focus_target_with_layout(doc, cur, backward, &area, &layout);
+        let step = |cur: Option<NodeId>| {
+            dom.sequential_focus_target_with_tabindex(
+                doc,
+                cur,
+                start_tabindex.filter(|_| cur == current),
+                backward,
+                &area,
+                &layout,
+            )
+        };
         let start_col = page.sequential_start_column.take().filter(|&(n, _)| dom.is_connected(n).unwrap_or(false));
         let owner_of = |n: NodeId| dom.focusgroup_owner_of(n).map(|(o, _)| o);
         let leaving = current.and_then(owner_of);

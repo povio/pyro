@@ -4987,11 +4987,46 @@ impl Dom {
     pub fn set_cssom_inline_style_with_typed_values(
         &mut self, id: NodeId, canonical: String, semantic: Option<String>, typed: Option<crate::stylo::declarations::TypedStyleValues>,
     ) -> DomResult<()> {
+        let doc_id = self.id_of(self.n(self.el(id)?.0).owner_doc);
+        let source = semantic.as_deref().unwrap_or(&canonical);
+        let base_url = Self::contains_css_url_icase(source)
+            .then(|| self.document_base_url(doc_id).ok().map(std::sync::Arc::<str>::from))
+            .flatten();
+        self.set_cssom_inline_style_full(id, canonical, semantic, typed, None, base_url)
+    }
+
+    /// Reads `(source_text, cascade_override, stored_base_url, current_doc_base_url)` for an
+    /// element's inline style when checking base URL preservation across incremental CSSOM edits.
+    pub fn inline_style_url_state(
+        &self,
+        id: NodeId,
+    ) -> DomResult<(Option<String>, Option<String>, Option<std::sync::Arc<str>>, String)> {
+        let (i, el) = self.el(id)?;
+        let doc_id = self.id_of(self.n(i).owner_doc);
+        let cur_base = self.document_base_url(doc_id).unwrap_or("about:blank").to_owned();
+        let source = el
+            .semantic_inline_style()
+            .or_else(|| el.attr_local(&local_name!("style")))
+            .map(str::to_owned);
+        let cascade = el.cascade_inline_style().map(str::to_owned);
+        let old_base = el.semantic_style().and_then(|s| s.base_url.clone());
+        Ok((source, cascade, old_base, cur_base))
+    }
+
+    pub fn set_cssom_inline_style_full(
+        &mut self,
+        id: NodeId,
+        canonical: String,
+        semantic: Option<String>,
+        typed: Option<crate::stylo::declarations::TypedStyleValues>,
+        cascade: Option<String>,
+        base_url: Option<std::sync::Arc<str>>,
+    ) -> DomResult<()> {
         let (i, el) = self.el(id)?;
         let local = local_name!("style");
         let slot = el.attrs.iter().position(|a| a.name.local == local && a.name.ns == ns!());
-        let backing = (semantic.is_some() || typed.is_some()).then(|| {
-            std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed })
+        let backing = (semantic.is_some() || typed.is_some() || cascade.is_some() || base_url.is_some()).then(|| {
+            std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed, cascade, base_url })
         });
         let semantic_only = el.semantic_style() != backing.as_ref() && slot.is_some_and(|k| *el.attrs[k].value == *canonical);
         // pyro: a CSSOM write is no `style` attribute CSP checks (as Chrome).
@@ -5296,6 +5331,16 @@ impl Dom {
             // custom element reactions, named items, and resource hooks.
             let name = self.n(i).element().unwrap().attrs[k].name.clone();
             if name.ns == ns!() && name.local == local_name!("style") {
+                if !self.nonces.cssom_style_write {
+                    let had_cascade = self.n(i).element().is_some_and(|e| e.cascade_inline_style().is_some());
+                    let el = self.n_mut(i).element_mut().unwrap();
+                    el.set_semantic_style(None);
+                    el.set_checked_style_backing(false);
+                    if had_cascade {
+                        self.bump();
+                        self.note(Change::attr(i, &name));
+                    }
+                }
                 self.note_inline_style(i);
             }
             self.tree_version = self.tree_version.wrapping_add(1);
