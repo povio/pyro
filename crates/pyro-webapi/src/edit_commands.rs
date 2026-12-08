@@ -2518,6 +2518,18 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
                 let style = if !use_css { None } else if mixed_run && matches!(tag, "strike" | "u") {
                     Some(("text-decoration", if tag == "u" { "underline" } else { "line-through" }))
                 } else { inline_css(tag) };
+                if let Some((property, value)) = style {
+                    if href.is_none()
+                        && unit != t
+                        && local_html(&dom, unit, "span")
+                        && dom.attributes(unit).is_ok_and(|a| a.is_empty())
+                        && last_wrapper.is_none_or(|w| dom.parent(w).ok().flatten() != Some(parent))
+                    {
+                        let _ = dom.set_attribute(unit, "style", &format!("{property}: {value};"));
+                        last_wrapper = Some(unit);
+                        continue;
+                    }
+                }
                 let Ok(w) = dom.create_element(doc, if style.is_some() { "span" } else { tag }) else {
                     continue;
                 };
@@ -3657,6 +3669,31 @@ fn split_br_block_for_format(
     Some(SplitBrFormat { first: first_point, wrapper: Some(wrapper) })
 }
 
+fn remove_empty_prev_blocks(
+    dom: &mut Dom,
+    anchor: NodeId,
+    parent: NodeId,
+    start: Point,
+    end: Point,
+) {
+    while let Ok(Some(prev)) = dom.prev_sibling(anchor) {
+        let tag = editing::local(dom, prev);
+        if !(FORMAT_BLOCKS.contains(&tag.as_str())
+            && !matches!(tag.as_str(), "blockquote" | "td" | "th" | "li")
+            && dom.element(prev).is_ok_and(|el| el.is_html())
+            && dom.first_child(prev).ok().flatten().is_none())
+        {
+            break;
+        }
+        let Ok(idx) = dom.index_in_parent(prev) else { break };
+        let in_start = crate::range::compare_points_in(dom, start, (parent, idx)).is_ok_and(|o| o <= 0);
+        let in_end = crate::range::compare_points_in(dom, (parent, idx + 1), end).is_ok_and(|o| o <= 0);
+        if !in_start || !in_end || dom.remove_child(parent, prev).is_err() {
+            break;
+        }
+    }
+}
+
 fn format_block(page: &Rc<PageDom>, host: NodeId, tag: &str) -> bool {
     let (start, end) = editing::host_range(page, host);
     {
@@ -3682,16 +3719,46 @@ fn format_block(page: &Rc<PageDom>, host: NodeId, tag: &str) -> bool {
             let mut group = None;
             let mut dl_group: Option<NodeId> = None;
             let mut first_content = None;
+            let mut pending_ws: Vec<(NodeId, NodeId, Vec<NodeId>)> = Vec::new();
             let is_def = matches!(tag, "dt" | "dd");
             for line in lines {
                 let (parent, before, children, remove, from_dl) = match line {
                     FormatLine::Block(b) => {
                         let kids: Vec<_> = dom.children(b).map(|v| v.collect()).unwrap_or_default();
                         let old_tag = editing::local(&dom, b);
-                        if FORMAT_BLOCKS.contains(&old_tag.as_str()) && start != end && kids.iter().all(|&n| {
-                            dom.char_data(n).is_ok_and(|s| s.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r')))
-                        }) { continue; }
+                        if FORMAT_BLOCKS.contains(&old_tag.as_str())
+                            && !matches!(old_tag.as_str(), "blockquote" | "td" | "th" | "li")
+                            && start != end
+                            && kids.iter().all(|&n| {
+                                dom.char_data(n).is_ok_and(|s| s.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r')))
+                            })
+                        {
+                            if let Some(p) = dom.parent(b).ok().flatten() {
+                                pending_ws.push((p, b, kids));
+                            }
+                            continue;
+                        }
                         if old_tag == tag || (old_tag == "li" && format_block_tag_at(&dom, b, host).as_deref() == Some(tag)) {
+                            if let Some(p) = dom.parent(b).ok().flatten() {
+                                if !pending_ws.is_empty() && old_tag == tag {
+                                    let insert_before = kids.first().copied();
+                                    let mut moved_any = false;
+                                    pending_ws.retain(|(pw_p, pw_b, pw_kids)| {
+                                        if *pw_p != p { return true; }
+                                        for &k in pw_kids {
+                                            let _ = dom.insert_before(b, k, insert_before);
+                                        }
+                                        let _ = dom.remove_child(*pw_p, *pw_b);
+                                        moved_any = true;
+                                        false
+                                    });
+                                    if moved_any && first_content.is_none() {
+                                        first_content = Some(editing::deep_forward(&dom, (b, 0)));
+                                    }
+                                }
+                                remove_empty_prev_blocks(&mut dom, b, p, start, end);
+                            }
+                            pending_ws.clear();
                             first_content.get_or_insert_with(|| editing::deep_forward(&dom, (b, 0)));
                             group = None;
                             dl_group = None;
@@ -3792,6 +3859,25 @@ fn format_block(page: &Rc<PageDom>, host: NodeId, tag: &str) -> bool {
                     }
                     w
                 };
+                if !pending_ws.is_empty() {
+                    let mut first_moved = None;
+                    pending_ws.retain(|(pw_p, pw_b, pw_kids)| {
+                        if *pw_p != parent { return true; }
+                        for &k in pw_kids {
+                            first_moved.get_or_insert(k);
+                            let _ = dom.append_child(wrapper, k);
+                        }
+                        let _ = dom.remove_child(*pw_p, *pw_b);
+                        false
+                    });
+                    pending_ws.clear();
+                    if let Some(k) = first_moved {
+                        first_content = Some((k, 0));
+                    } else if before.is_some() {
+                        first_content = Some(editing::deep_forward(&dom, (wrapper, 0)));
+                    }
+                }
+                remove_empty_prev_blocks(&mut dom, wrapper, parent, start, end);
                 for n in children { let _ = dom.append_child(wrapper, n); }
                 if let Some(b) = remove { let _ = dom.remove_child(parent, b); }
                 group = Some(wrapper);
@@ -5157,7 +5243,14 @@ pub(crate) fn query_indeterm(page: &PageDom, command: &str) -> bool {
             let tag = format_block_tag_at(&dom, n, host);
             match &first_tag {
                 None => first_tag = Some(tag),
-                Some(prev) if prev != &tag => return true,
+                Some(prev) if prev != &tag => {
+                    if !(matches!(
+                        (prev.as_deref(), tag.as_deref()),
+                        (Some("dt"), Some("dd")) | (Some("dd"), Some("dt"))
+                    ) && format_block_value(page).as_deref() == Some("dl")) {
+                        return true;
+                    }
+                }
                 _ => {}
             }
         }

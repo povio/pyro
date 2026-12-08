@@ -57,7 +57,7 @@ fn line_end_at(page: &PageDom, dom: &Dom, node: NodeId, host: NodeId) -> Result<
     if local(dom, node) == "br" {
         return Ok(Some(LineEnd::Break(node)));
     }
-    if !formatting_element(dom, node) {
+    if is_container(dom, node) && !formatting_element(dom, node) {
         return Err(());
     }
     Ok(None)

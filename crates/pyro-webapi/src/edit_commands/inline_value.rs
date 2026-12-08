@@ -813,6 +813,10 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
                 matches!(kind, Kind::Foreground | Kind::Background)
                     || needs.contains(&true)
                     || editing::local(&dom, carrier) == "span"
+                        && (css
+                            || dom.child_count(carrier).ok() == Some(1)
+                                && (n != start.0 || start.1 == 0)
+                                && (n != end.0 || end.1 == editing::len(&dom, n)))
                     || editing::local(&dom, carrier) == "font"
                         && (css
                             || kind == Kind::Size
@@ -862,6 +866,10 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
             }
         }
     }
+    if !rewrite_runs && kind == Kind::Family && nodes.len() > 1 {
+        let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+        coalesce_family_wrappers(page, &mut dom, host, &nodes, &fmt, css);
+    }
     // Preserve element-offset endpoints when their container survives.
     // Moving a selected child into a wrapper must not anchor the selection
     // in a text node which a later innerHTML assignment will remove.
@@ -897,6 +905,111 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
         editing::input_event(page, host, "input", fmt.input_type(), (!fmt.hashless).then_some(data), false);
     }
     true
+}
+
+/// Merge adjacent matching font-family wrappers in the same parent across
+/// wholly-selected inline phrasing elements (such as `<code>` and `<kbd>`).
+fn coalesce_family_wrappers(
+    page: &PageDom,
+    dom: &mut Dom,
+    host: NodeId,
+    nodes: &[NodeId],
+    fmt: &Format,
+    style_with_css: bool,
+) {
+    let legacy = fmt.legacy(style_with_css);
+    let expected_tag = if legacy.is_some() { "font" } else { "span" };
+    let expected_css = if legacy.is_none() {
+        let mut decl = DeclarationBlock::parse("");
+        decl.set(fmt.kind.property(), &fmt.css, false);
+        decl.css_text()
+    } else {
+        String::new()
+    };
+    let is_matching_wrapper = |dom: &Dom, node: NodeId| -> bool {
+        if node == host || dom.element(node).is_err_and(|_| true) || editing::local(dom, node) != expected_tag {
+            return false;
+        }
+        let Ok(attrs) = dom.attributes(node) else { return false };
+        match (attrs, legacy) {
+            ([attr], Some((attr_name, face))) => {
+                attr.name.ns.is_empty() && &*attr.name.local == attr_name && &*attr.value == face
+            }
+            ([attr], None) if attr.name.local == markup5ever::local_name!("style") => {
+                &*attr.value == expected_css
+            }
+            _ => false,
+        }
+    };
+    let all_texts_selected = |dom: &Dom, el: NodeId| -> bool {
+        let mut stack = vec![el];
+        let mut saw_text = false;
+        while let Some(cur) = stack.pop() {
+            if editing::is_text(dom, cur) {
+                if !nodes.contains(&cur) { return false; }
+                saw_text = true;
+            } else if let Ok(kids) = dom.children(cur) {
+                stack.extend(kids);
+            }
+        }
+        saw_text
+    };
+    let mut parents = Vec::new();
+    for &n in nodes {
+        let mut cur = dom.parent_element(n).ok().flatten();
+        while let Some(el) = cur {
+            if is_matching_wrapper(dom, el) {
+                if let Some(p) = dom.parent_element(el).ok().flatten() {
+                    if !parents.contains(&p) { parents.push(p); }
+                }
+                break;
+            }
+            if el == host { break; }
+            cur = dom.parent_element(el).ok().flatten();
+        }
+    }
+    let layout = page.layout();
+    for p in parents {
+        let Some(mut cur) = dom.first_child(p).ok().flatten() else { continue };
+        loop {
+            if is_matching_wrapper(dom, cur) {
+                let mut between = Vec::new();
+                let mut scan = dom.next_sibling(cur).ok().flatten();
+                let mut target = None;
+                while let Some(sib) = scan {
+                    if is_matching_wrapper(dom, sib) {
+                        target = Some(sib);
+                        break;
+                    }
+                    if sib != host
+                        && dom.element(sib).is_ok_and(|el| el.is_html())
+                        && layout.computed_style_value(dom, sib, "display") == "inline"
+                        && all_texts_selected(dom, sib)
+                    {
+                        between.push(sib);
+                        scan = dom.next_sibling(sib).ok().flatten();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(right) = target {
+                    if !between.is_empty() {
+                        for mid in between {
+                            let _ = dom.append_child(cur, mid);
+                        }
+                        let right_kids: Vec<_> = dom.children(right).map(|c| c.collect()).unwrap_or_default();
+                        for child in right_kids {
+                            let _ = dom.append_child(cur, child);
+                        }
+                        let _ = dom.remove_child(p, right);
+                        continue;
+                    }
+                }
+            }
+            let Some(next) = dom.next_sibling(cur).ok().flatten() else { break };
+            cur = next;
+        }
+    }
 }
 
 /// Locate the element providing the caret's superscript or subscript.

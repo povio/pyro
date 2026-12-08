@@ -797,6 +797,11 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         break (candidate, edge);
     };
     if layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host) {
+        if local(dom, edge.0) == "hr" && editing_host(dom, edge.0) == Some(host) {
+            let parent = dom.parent(edge.0).ok()??;
+            let offset = dom.index_in_parent(edge.0).ok()?;
+            return Some(((parent, offset), (parent, offset + 1)));
+        }
         let edge = if backward
             && super::is_user_input()
             && !is_text(dom, edge.0)

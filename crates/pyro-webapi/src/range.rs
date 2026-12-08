@@ -107,7 +107,7 @@ fn compare_points(page: &PageDom, a: Point, b: Point) -> JsResult<i8> {
     compare_points_in(&dom, a, b)
 }
 
-fn compare_points_in(dom: &Dom, a: Point, b: Point) -> JsResult<i8> {
+pub(crate) fn compare_points_in(dom: &Dom, a: Point, b: Point) -> JsResult<i8> {
     if a.0 == b.0 {
         return Ok(a.1.cmp(&b.1) as i8);
     }

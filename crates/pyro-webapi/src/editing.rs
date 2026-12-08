@@ -1301,13 +1301,54 @@ fn insert_at_point_in(page: Option<&PageDom>, dom: &mut Dom, (n, off): Point, te
 
 /// A DOM selection can be inside a void element. Place typed text at its
 /// editable parent boundary, retaining preceding inline formatting if possible.
+fn link_formatting_edge(dom: &Dom, host: NodeId, link: NodeId, forward: bool) -> Option<Point> {
+    if !dom.element(link).is_ok_and(|el| el.is_html())
+        || local(dom, link) != "a"
+        || !dom.has_attribute(link, "href").unwrap_or(false)
+    {
+        return None;
+    }
+    let start = if forward { (link, 0) } else { (link, len(dom, link)) };
+    let edge = editable_edge(dom, start, forward);
+    if edge.0 == link || editing_host(dom, edge.0) != Some(host) {
+        return None;
+    }
+    let mut cur = if is_text(dom, edge.0) { dom.parent_element(edge.0).ok().flatten() } else { Some(edge.0) };
+    let mut saw_fmt = false;
+    while let Some(el) = cur {
+        if el == link {
+            return saw_fmt.then_some(edge);
+        }
+        if !paragraph_join::formatting_element(dom, el) && local(dom, el) != "font" {
+            return None;
+        }
+        saw_fmt = true;
+        cur = dom.parent_element(el).ok().flatten();
+    }
+    None
+}
+
 fn typing_point(page: &PageDom, dom: &Dom, host: NodeId, caret: Point) -> Option<Point> {
     if dom.child_at(caret.0, caret.1).ok().flatten().is_some_and(|n| html_select(dom, n)) {
         return Some(text_before_control(dom, host, caret).unwrap_or(caret));
     }
     let Ok(element) = dom.element(caret.0) else { return Some(insertion_point(dom, caret)) };
     if !element.is_html() || !pyro_dom::serialize::is_void(element.local_name()) {
-        return Some(insertion_point(dom, caret));
+        if !is_text(dom, caret.0) {
+            if let Some(next) = dom.child_at(caret.0, caret.1).ok().flatten().filter(|&n| is_text(dom, n) && editing_host(dom, n) == Some(host)) {
+                return Some((next, 0));
+            }
+            if let Some(prev) = caret.1.checked_sub(1).and_then(|i| dom.child_at(caret.0, i).ok().flatten()).filter(|&n| is_text(dom, n) && editing_host(dom, n) == Some(host)) {
+                return Some((prev, len(dom, prev)));
+            }
+            if let Some(link) = dom.child_at(caret.0, caret.1).ok().flatten().and_then(|n| link_formatting_edge(dom, host, n, true)) {
+                return Some(link);
+            }
+            if let Some(link) = caret.1.checked_sub(1).and_then(|i| dom.child_at(caret.0, i).ok().flatten()).and_then(|n| link_formatting_edge(dom, host, n, false)) {
+                return Some(link);
+            }
+        }
+        return Some(caret);
     }
     if caret.0 == host {
         return None;
@@ -2041,6 +2082,7 @@ fn delete_content(
         if let Ok(Some(child)) = dom.child_at(from.0, from.1) {
             if !is_container(dom, child) || is_atomic_replaced(dom, child) || !is_editable(dom, child) || dom.child_count(child).ok() == Some(0) {
                 let removed_block = is_layout_block(page, dom, child);
+                let removed_hr = local(dom, child) == "hr";
                 let replaced = matches!(
                     local(dom, child).as_str(),
                     "img" | "canvas" | "video" | "iframe" | "object" | "meter" | "progress" | "audio"
@@ -2052,7 +2094,7 @@ fn delete_content(
                 if from.0 != host && dom.child_count(from.0).ok() == Some(0) {
                     prune_empty_ancestors(dom, host, host, from.0);
                 }
-                if removed_block && dom.is_connected(start.0).unwrap_or(false) {
+                if removed_block && !removed_hr && dom.is_connected(start.0).unwrap_or(false) {
                     let left = if dom.is_connected(from.0).unwrap_or(false) {
                         editable_edge(dom, from, false)
                     } else {
@@ -2080,7 +2122,7 @@ fn delete_content(
                     let (a, b) = if backward { (from, start) } else { (start, from) };
                     remove_skipped_between(page, dom, host, block, a, b, true, false);
                 }
-                if backward && crossed_block && dom.is_connected(start.0).unwrap_or(false) {
+                if (backward || removed_hr) && crossed_block && dom.is_connected(start.0).unwrap_or(false) {
                     return start;
                 }
                 let block = layout_block_of(page, dom, anchor.0, host);
@@ -2712,7 +2754,14 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         while top != host {
             let Some(p) = dom.parent(top).ok()? else { at_end = false; break };
             if p == host { break; }
-            if dom.next_sibling(top).ok()?.is_some() { at_end = false; break; }
+            let mut next = dom.next_sibling(top).ok()?;
+            while let Some(sib) = next {
+                if is_text(dom, sib) || dom.node_type(sib).ok() == Some(NodeType::Element) {
+                    break;
+                }
+                next = dom.next_sibling(sib).ok()?;
+            }
+            if next.is_some() { at_end = false; break; }
             top = p;
         }
         if at_end && dom.parent(top).ok()? == Some(host) {
