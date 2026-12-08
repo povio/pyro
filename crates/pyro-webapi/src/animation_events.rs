@@ -708,7 +708,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
         let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = has_containers.then_some(&ccheck);
         for el in rules.animation_candidates(&dom, page.document()) {
-            if dom.is_connected(el).unwrap_or(false) && !animation_display_suppressed(&dom, style, el, &may_sample_display) {
+            if dom.is_connected(el).unwrap_or(false) && dom.in_flat_tree(el) && !animation_display_suppressed(&dom, style, el, &may_sample_display) {
                 wanted.extend(rules.element_in(&dom, el, &style_of, container_fn).animations.into_iter().map(|a| (el, None, a)));
                 // Its `::before`/`::after`/`::marker`/`::picker(select)`, while it generates a box.
                 if pseudo_rules {
