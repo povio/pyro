@@ -364,13 +364,45 @@ pub(super) fn delete_after_spaces(
     if end != text.len() || !text[..cut].ends_with(' ') || text[cut..].chars().any(char::is_whitespace) {
         return None;
     }
-    if !collapses(page, dom, node) || !matches!(adjacent(page, dom, host, node, true), Next::Boundary) {
+    if !collapses(page, dom, node) {
         return None;
     }
+    let trailing_br = match adjacent(page, dom, host, node, true) {
+        Next::Boundary => None,
+        Next::Break => {
+            let mut cur = node;
+            let br = loop {
+                if let Ok(Some(next)) = dom.next_sibling(cur) {
+                    if editing::local(dom, next) == "br" && dom.next_sibling(next).ok().flatten().is_none() {
+                        break Some(next);
+                    }
+                    break None;
+                }
+                let Ok(Some(p)) = dom.parent(cur) else { break None };
+                if p == host || editing::is_block(dom, p) { break None; }
+                cur = p;
+            };
+            let Some(br) = br.filter(|&b| {
+                dom.parent(b).ok().flatten().is_some_and(|p| p == host || editing::is_block(dom, p))
+            }) else {
+                return None;
+            };
+            Some(br)
+        }
+        _ => return None,
+    };
     let prefix = text[..cut].trim_end_matches(' ');
     let begin = pyro_dom::dom::utf16_len(prefix);
+    let remove_trailing_br = |dom: &mut Dom| {
+        if let Some(br) = trailing_br {
+            if let Ok(Some(p)) = dom.parent(br) {
+                let _ = dom.remove_child(p, br);
+            }
+        }
+    };
     if begin != 0 && !prefix.ends_with(char::is_whitespace) {
         dom.replace_data(node, begin, to.1 - begin, " ").ok()?;
+        remove_trailing_br(dom);
         return Some((node, begin + 1));
     }
     if begin == 0 {
@@ -383,6 +415,7 @@ pub(super) fn delete_after_spaces(
         };
         if preceded_by_visible {
             dom.replace_data(node, 0, to.1, " ").ok()?;
+            remove_trailing_br(dom);
             return Some((node, 1));
         }
     }

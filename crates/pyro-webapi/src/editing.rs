@@ -1016,6 +1016,7 @@ fn delete_range_with_merging_in(
                             .is_some_and(|t| Some(t) == start_table || Some(t) == end_table))
             })
             .collect();
+        let start_at_block_begin = start == editable_edge(dom, (start_block, 0), true);
         if is_text(dom, start.0) {
             let _ = dom.replace_data(start.0, start.1, u32::MAX, "");
         }
@@ -1091,6 +1092,17 @@ fn delete_range_with_merging_in(
                     }
                     next = dom.next_sibling(child).ok().flatten();
                     if dom.append_child(start_block, child).is_err() { break; }
+                }
+                let start_emptied = dom
+                    .children(start_block)
+                    .ok()
+                    .is_some_and(|mut cs| cs.all(|c| is_text(dom, c) && len(dom, c) == 0));
+                if start_at_block_begin
+                    && end_block == host
+                    && start_emptied
+                    && dom.child_count(host).ok() == Some(1)
+                {
+                    let _ = dom.remove_child(host, start_block);
                 }
             } else {
                 let is_item = |n| matches!(local(dom, n).as_str(), "li" | "dt" | "dd");
