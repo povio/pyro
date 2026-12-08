@@ -319,6 +319,7 @@ fn animation_effect(e: &pyro_dom::animation::Effect) -> pyro_render::animation::
                         easing: f.easing.clone(),
                         composite: f.composite.map(composite),
                         declarations: f.declarations.clone(),
+                        attr_tainted: f.attr_tainted,
                     })
                     .collect(),
             })),
@@ -1643,7 +1644,7 @@ impl GeometrySource for BlitzGeometry {
         &self,
         key: u64,
         pseudo: Option<&style::selector_parser::PseudoElement>,
-        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)],
+        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String, bool)>)],
         size: Option<&style::properties::ComputedValues>,
         line_height: Option<&style::properties::ComputedValues>,
         root_size: Option<&style::properties::ComputedValues>,

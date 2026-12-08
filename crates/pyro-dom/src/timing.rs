@@ -1552,7 +1552,14 @@ pub fn changed_longhands<'a>(before: &StyleSnapshot, after: &StyleSnapshot, prop
 pub fn changed_custom_properties(before: &StyleSnapshot, after: &StyleSnapshot, allow_discrete: bool) -> Vec<String> {
     let old = before.custom_properties();
     let new = after.custom_properties();
-    if old == new { return Vec::new(); }
+    let has_tainted = |props: &style::custom_properties::ComputedCustomProperties| {
+        props
+            .inherited
+            .iter()
+            .chain(props.non_inherited.iter())
+            .any(|(_, v)| v.as_ref().is_some_and(|v| v.attr_tainted))
+    };
+    if old == new && !has_tainted(&old) && !has_tainted(&new) { return Vec::new(); }
     let mut names = FxHashSet::default();
     for (name, _) in old.inherited.iter().chain(old.non_inherited.iter()).chain(new.inherited.iter()).chain(new.non_inherited.iter()) {
         names.insert(name);
@@ -1639,8 +1646,10 @@ pub fn changed_longhands_with<'a>(
                 Err(PropertyDeclarationId::Longhand(longhand)) => {
                     return if differs(longhand) { vec![longhand.name()] } else { Vec::new() };
                 }
-                Err(id @ PropertyDeclarationId::Custom(_)) => {
-                    if AnimationValue::is_different_for(id, before, after)
+                Err(id @ PropertyDeclarationId::Custom(custom_name)) => {
+                    let taint_differs = before.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted)
+                        != after.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted);
+                    if (taint_differs || AnimationValue::is_different_for(id, before, after))
                         && (allow_discrete || AnimationValue::from_computed_values(id, before)
                             .zip(AnimationValue::from_computed_values(id, after))
                             .is_some_and(|(from, to)| from.animate_with_size_policy(&to, Procedure::Interpolate { progress: 0.5 }, false).is_ok()))
@@ -1673,6 +1682,13 @@ pub fn end_value_differs(end: &StyleSnapshot, now: &StyleSnapshot, longhand: &st
         Err(custom) => custom,
         Ok(_) => return false,
     };
+    if let PropertyDeclarationId::Custom(custom_name) = physical {
+        if end.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted)
+            != now.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted)
+        {
+            return true;
+        }
+    }
     crate::animation::transition_endpoint_css(physical, end) != crate::animation::transition_endpoint_css(physical, now)
 }
 
@@ -1693,13 +1709,21 @@ pub fn transition_keyframes(
     let value = |style: &StyleSnapshot| crate::animation::transition_endpoint_css(physical, style);
     let mut name = String::new();
     cssparser::serialize_identifier(match physical { PropertyDeclarationId::Longhand(id) => id.name(), _ => longhand }, &mut name).ok()?;
-    let frame = |offset: f64, value: String| crate::animation::TextKeyframe {
-        offset,
-        easing: None,
-        composite: None,
-        declarations: format!("{name}: {value}"),
+    let frame = |offset: f64, style: &StyleSnapshot| {
+        let attr_tainted = matches!(
+            physical,
+            PropertyDeclarationId::Custom(custom_name)
+                if style.custom_properties().get_for_cssom(custom_name).is_some_and(|v| v.attr_tainted)
+        );
+        crate::animation::TextKeyframe {
+            offset,
+            easing: None,
+            composite: None,
+            declarations: format!("{name}: {}", value(style)),
+            attr_tainted,
+        }
     };
-    Some(crate::animation::TextKeyframes { frames: vec![frame(0.0, value(before)), frame(1.0, value(after))] })
+    Some(crate::animation::TextKeyframes { frames: vec![frame(0.0, before), frame(1.0, after)] })
 }
 
 /// Whether `text` can declare one of the properties.

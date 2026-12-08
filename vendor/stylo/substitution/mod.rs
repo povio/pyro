@@ -1094,18 +1094,25 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         // Easy case: no references involved.
         if references.is_empty() {
             let result = &css[start..end];
-            return Ok(Substitution::new(
+            if source.explicitly_attr_tainted {
+                if let Some(taint) = attr_taint {
+                    taint.push(0, result.len());
+                }
+            }
+            let mut sub = Substitution::new(
                 Cow::Borrowed(result),
                 first_token_type,
                 last_token_type,
                 Default::default(),
-            ));
+            );
+            sub.attr_tainted = source.explicitly_attr_tainted;
+            return Ok(sub);
         }
 
         let mut substituted = ComputedValue::empty(&source.url_data);
         let mut next_token_type = first_token_type;
         let mut cur_pos = start;
-        let mut attr_tainted = false;
+        let mut attr_tainted = source.explicitly_attr_tainted;
         for reference in references {
             if reference.start != cur_pos {
                 // A comment beside a substituted value is not part of the result (its tokens are

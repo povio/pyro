@@ -1709,7 +1709,7 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
             timeline: None,
         };
         let constant = |v: &str| {
-            let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: declaration(v) };
+            let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: declaration(v), attr_tainted: false };
             effect(vec![frame(0.0), frame(1.0)], 0.0)
         };
         let e = if let Some(colors) = css.colors.as_ref() {
@@ -1740,6 +1740,7 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
                     easing: css.key_splines.as_ref().and_then(|s| s.get(i).cloned()),
                     composite: None,
                     declarations: declaration(v),
+                    attr_tainted: false,
                 })
                 .collect();
             effect(frames, progress)
@@ -1810,7 +1811,7 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
     }
     for (target, [a, b, c, d, e, f]) in combined_motion {
         let decl = format!("transform: matrix({a}, {b}, {c}, {d}, {e}, {f})");
-        let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: decl.clone() };
+        let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: decl.clone(), attr_tainted: false };
         visit(
             target,
             Effect {

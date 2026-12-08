@@ -1219,7 +1219,7 @@ impl StyleEngine {
         el: NodeId,
         pseudo: Option<PseudoElement>,
         property: &str,
-        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)],
+        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String, bool)>)],
         size: Option<&style::properties::ComputedValues>,
         line_height: Option<&style::properties::ComputedValues>,
         root_size: Option<&style::properties::ComputedValues>,
@@ -1229,7 +1229,7 @@ impl StyleEngine {
             None => self.stylo_style(dom, el)?,
         };
         let stylo_pseudo = pseudo.map(Self::to_stylo_pseudo);
-        let chain: Vec<(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)> = custom_chain
+        let chain: Vec<(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String, bool)>)> = custom_chain
             .iter()
             .map(|(nid, p, vars)| (crate::snapshot::render_key(*nid), p.map(Self::to_stylo_pseudo), vars.clone()))
             .collect();

@@ -495,6 +495,7 @@ pub(crate) fn keyframes(frames: Vec<(f64, Option<String>, Option<String>, String
                 easing: easing.filter(|e| e != "linear"),
                 composite: composite.as_deref().and_then(Composite::parse),
                 declarations,
+                attr_tainted: false,
             })
             .collect(),
     })
@@ -1480,19 +1481,25 @@ impl Source {
             && transitions.iter().any(|t| t.is_live() && t.name().starts_with("--"))
         {
             if let Ok(dom) = page.dom.try_borrow() {
-                let mut steps: Vec<(NodeId, Option<pyro_dom::style::PseudoElement>, Vec<(String, String)>)> = Vec::new();
+                let mut steps: Vec<(NodeId, Option<pyro_dom::style::PseudoElement>, Vec<(String, String, bool)>)> = Vec::new();
                 let mut cur = Some((el, pseudo));
                 let mut highest_non_empty = None;
                 while let Some((cur_el, cur_pseudo)) = cur {
-                    let mut vars: Vec<(String, String)> = Vec::new();
+                    let mut vars: Vec<(String, String, bool)> = Vec::new();
                     for t in transitions.iter().filter(|t| {
                         t.is_live() && t.el() == cur_el && t.pseudo() == cur_pseudo && t.name().starts_with("--")
                     }) {
-                        if let Some(pyro_dom::animation::TransitionValue::Text(val)) = self.sample_timeline(&page, t) {
-                            if let Some((_, existing)) = vars.iter_mut().find(|(n, _)| n == t.name()) {
+                        let sampled = match self.sample_timeline(&page, t) {
+                            Some(pyro_dom::animation::TransitionValue::Text(val)) => Some((val, false)),
+                            Some(pyro_dom::animation::TransitionValue::TaintedText(val)) => Some((val, true)),
+                            _ => None,
+                        };
+                        if let Some((val, tainted)) = sampled {
+                            if let Some((_, existing, existing_tainted)) = vars.iter_mut().find(|(n, _, _)| n == t.name()) {
                                 *existing = val;
+                                *existing_tainted = tainted;
                             } else {
-                                vars.push((t.name().to_owned(), val));
+                                vars.push((t.name().to_owned(), val, tainted));
                             }
                         }
                     }

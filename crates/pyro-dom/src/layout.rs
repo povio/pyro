@@ -8760,7 +8760,7 @@ impl Layout {
         // none), in the after-change style.
         if let Some(p) = timing_pseudo {
             match self.style.pseudo_transition_value(el, p, &name) {
-                Some(crate::animation::TransitionValue::Text(v)) => return v,
+                Some(crate::animation::TransitionValue::Text(v) | crate::animation::TransitionValue::TaintedText(v)) => return v,
                 Some(crate::animation::TransitionValue::Style(style)) => {
                     return crate::stylo::serialize(&style, &name).unwrap_or_default();
                 }
@@ -8877,7 +8877,7 @@ impl Layout {
         };
         if !self.style.style_overridden() {
             match self.style.transition_value(el, name) {
-                Some(crate::animation::TransitionValue::Text(value)) => return Some(value),
+                Some(crate::animation::TransitionValue::Text(value) | crate::animation::TransitionValue::TaintedText(value)) => return Some(value),
                 Some(crate::animation::TransitionValue::Style(sample)) => {
                     return self.style.with_style_override(el, sample, computed).flatten();
                 }
@@ -8909,7 +8909,7 @@ impl Layout {
         // as this function serializes the after-change style with that value in it
         if !self.style.style_overridden() {
             match self.style.transition_value(el, name) {
-                Some(crate::animation::TransitionValue::Text(v)) => return v,
+                Some(crate::animation::TransitionValue::Text(v) | crate::animation::TransitionValue::TaintedText(v)) => return v,
                 Some(crate::animation::TransitionValue::Style(style)) => {
                     if let Some(v) = self.style.with_style_override(el, style, || self.computed_style_value(dom, el, name)) {
                         return v;

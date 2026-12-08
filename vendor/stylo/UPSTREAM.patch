@@ -9692,7 +9692,7 @@ diff -ruN a/properties_and_values/syntax/data_type.rs b/properties_and_values/sy
      }
 diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
 --- a/properties_and_values/value.rs	2026-11-11 19:55:57
-+++ b/properties_and_values/value.rs	2026-12-08 05:16:08
++++ b/properties_and_values/value.rs	2026-12-08 12:33:35
 @@ -94,9 +94,8 @@
  
  /// A generic enum used for both specified value components and computed value components.
@@ -9727,8 +9727,8 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
      /// A <string> value
 -    #[animation(error)]
      String(OwnedStr),
-+}
-+
+ }
+ 
 +impl Animate for ComputedValueComponent {
 +    fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
 +        match (self, other) {
@@ -9779,8 +9779,8 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
 +            _ => Err(()),
 +        }
 +    }
- }
- 
++}
++
 +impl animated::ToAnimatedValue for ComputedValueComponent {
 +    type AnimatedValue = Self;
 +
@@ -9819,7 +9819,7 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
  }
  
  impl<Component: PartialEq> PartialEq for Value<Component> {
-@@ -230,11 +305,41 @@
+@@ -230,9 +305,39 @@
          Ok(Value {
              v,
              url_data: self.url_data.clone(),
@@ -9827,9 +9827,9 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
 +            attr_tainted: self.attr_tainted || other.attr_tainted,
 +            viewport_dependent: self.viewport_dependent || other.viewport_dependent,
          })
-     }
- }
- 
++    }
++}
++
 +impl animated::ToAnimatedValue for ComputedValue {
 +    type AnimatedValue = Self;
 +
@@ -9852,16 +9852,14 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
 +            attr_tainted: self.attr_tainted,
 +            viewport_dependent: self.viewport_dependent,
 +        }
-+    }
+     }
 +
 +    fn from_animated_value(animated: Self::AnimatedValue) -> Self {
 +        animated
 +    }
-+}
-+
+ }
+ 
  impl<Component> Value<Component> {
-     /// Creates a new registered custom property value.
-     pub fn new(v: ValueInner<Component>, url_data: UrlExtraData) -> Self {
 @@ -242,6 +347,7 @@
              v,
              url_data,
@@ -9985,10 +9983,17 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
  pub struct CustomAnimatedValue {
      /// The name of the custom property.
      pub(crate) name: crate::custom_properties::Name,
-@@ -641,12 +776,30 @@
+@@ -641,12 +776,37 @@
      pub(crate) value: Option<ComputedValue>,
  }
  
++impl CustomAnimatedValue {
++    /// Whether this custom animated value is `attr()`-tainted.
++    pub fn is_attr_tainted(&self) -> bool {
++        self.value.as_ref().is_some_and(|v| v.attr_tainted)
++    }
++}
++
 +impl PartialEq for CustomAnimatedValue {
 +    fn eq(&self, other: &Self) -> bool {
 +        // The sampled value goes back into the cascade. A change in its taint alone
@@ -10016,7 +10021,7 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
          Ok(Self {
              name: self.name.clone(),
              value,
-@@ -658,10 +811,12 @@
+@@ -658,10 +818,12 @@
      pub(crate) fn from_computed(
          name: &crate::custom_properties::Name,
          value: Option<&ComputedValue>,
@@ -10030,6 +10035,34 @@ diff -ruN a/properties_and_values/value.rs b/properties_and_values/value.rs
          }
      }
  
+@@ -685,16 +847,24 @@
+                     ComputedValue::universal(Arc::clone(value))
+                 } else {
+                     let mut input = CSSParser::new(&value.css);
+-                    SpecifiedValue::compute(
++                    let tainted = value.is_attr_tainted();
++                    let attr_taint = if tainted {
++                        crate::substitution::AttrTaint::new_fully_tainted(value.css.len())
++                    } else {
++                        Default::default()
++                    };
++                    let mut computed = SpecifiedValue::compute(
+                         &mut input,
+                         registration,
+                         &value.url_data,
+                         context,
+                         AllowComputationallyDependent::Yes,
+-                        /* attr_taint */ Default::default(),
++                        attr_taint,
+                         Some(PropertyIdRef::from(&declaration.name)),
+                     )
+-                    .unwrap_or_else(|_| ComputedValue::universal(Arc::clone(value)))
++                    .unwrap_or_else(|_| ComputedValue::universal(Arc::clone(value)));
++                    computed.attr_tainted |= tainted;
++                    computed
+                 }
+             }),
+             properties::CustomDeclarationValue::Parsed(ref v) => Some(v.to_computed_value(context)),
 diff -ruN a/queries/anchored.rs b/queries/anchored.rs
 --- a/queries/anchored.rs	1970-01-01 00:00:00.000000000 +0000
 +++ b/queries/anchored.rs	2026-11-23 06:58:46
@@ -18757,7 +18790,7 @@ diff -ruN a/substitution/ident.rs b/substitution/ident.rs
 +}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-12-08 05:11:56
++++ b/substitution/mod.rs	2026-12-08 12:12:25
 @@ -6,7 +6,11 @@
  //! https://drafts.csswg.org/css-values-5/#arbitrary-substitution-function
  
@@ -19234,7 +19267,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              variable_value,
              /* start = */ 0,
              /* end = */ variable_value.css.len(),
-@@ -788,16 +980,68 @@
+@@ -788,16 +980,47 @@
              variable_value.last_token_type,
              &variable_value.references.refs,
              attr_taint,
@@ -19281,17 +19314,17 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      ) -> Result<Substitution<'a>, ()> {
 -        self.substitute_chunk(
 +        self.substitute_chunk_with(
-+            source,
-+            value.start.get(),
-+            value.end.get(),
-+            value.first_token_type,
-+            value.last_token_type,
-+            &value.references.refs,
-+            /* attr_taint */ None,
+             source,
+             value.start.get(),
+             value.end.get(),
+@@ -805,9 +1028,31 @@
+             value.last_token_type,
+             &value.references.refs,
+             /* attr_taint */ None,
 +            /* preserve_failed_in_style */ false,
-+        )
-+    }
-+
+         )
+     }
+ 
 +    /// Like `substitute_declaration_value`, for an `if()` condition: a failed
 +    /// substitution inside a `style(...)` query feature is preserved verbatim so
 +    /// `StyleFeaturePlain::matches_element` evaluates that feature to `false`
@@ -19302,17 +19335,20 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +        source: &'a VariableValue,
 +    ) -> Result<Substitution<'a>, ()> {
 +        self.substitute_chunk_with(
-             source,
-             value.start.get(),
-             value.end.get(),
-@@ -805,6 +1049,7 @@
-             value.last_token_type,
-             &value.references.refs,
-             /* attr_taint */ None,
++            source,
++            value.start.get(),
++            value.end.get(),
++            value.first_token_type,
++            value.last_token_type,
++            &value.references.refs,
++            /* attr_taint */ None,
 +            /* preserve_failed_in_style */ true,
-         )
-     }
- 
++        )
++    }
++
+     fn substitute_chunk(
+         &mut self,
+         source: &'a VariableValue,
 @@ -816,7 +1061,30 @@
          first_token_type: TokenSerializationType,
          last_token_type: TokenSerializationType,
@@ -19344,8 +19380,32 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      ) -> Result<Substitution<'a>, ()> {
          if start == end {
              // Empty string. Easy.
-@@ -840,15 +1108,29 @@
-         let mut attr_tainted = false;
+@@ -826,29 +1094,50 @@
+         // Easy case: no references involved.
+         if references.is_empty() {
+             let result = &css[start..end];
+-            return Ok(Substitution::new(
++            if source.explicitly_attr_tainted {
++                if let Some(taint) = attr_taint {
++                    taint.push(0, result.len());
++                }
++            }
++            let mut sub = Substitution::new(
+                 Cow::Borrowed(result),
+                 first_token_type,
+                 last_token_type,
+                 Default::default(),
+-            ));
++            );
++            sub.attr_tainted = source.explicitly_attr_tainted;
++            return Ok(sub);
+         }
+ 
+         let mut substituted = ComputedValue::empty(&source.url_data);
+         let mut next_token_type = first_token_type;
+         let mut cur_pos = start;
+-        let mut attr_tainted = false;
++        let mut attr_tainted = source.explicitly_attr_tainted;
          for reference in references {
              if reference.start != cur_pos {
 +                // A comment beside a substituted value is not part of the result (its tokens are
@@ -19376,7 +19436,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  
              // Optimize the property: var(--...) case to avoid allocating at all.
              if reference.start == start && reference.end == end {
-@@ -873,7 +1155,7 @@
+@@ -873,7 +1162,7 @@
          // Push the rest of the value if needed.
          if cur_pos != end {
              substituted.push(
@@ -19385,7 +19445,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                  next_token_type,
                  last_token_type,
                  /* attr_taint */ None,
-@@ -932,3 +1214,61 @@
+@@ -932,3 +1221,61 @@
          attr_taint,
      })
  }

@@ -464,7 +464,7 @@ impl crate::document::BaseDocument {
         &self,
         id: NodeId,
         pseudo: Option<&PseudoElement>,
-        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)],
+        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String, bool)>)],
         size: Option<&ComputedValues>,
         line_height: Option<&ComputedValues>,
         root_size: Option<&ComputedValues>,
@@ -485,7 +485,7 @@ impl crate::document::BaseDocument {
             }
         }
         let default_chain;
-        let chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String)>)] = if custom_chain.is_empty() {
+        let chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String, bool)>)] = if custom_chain.is_empty() {
             default_chain = [(id, pseudo.cloned(), Vec::new())];
             &default_chain
         } else {
@@ -569,7 +569,7 @@ impl crate::document::BaseDocument {
                 if !vars.is_empty() {
                     use std::fmt::Write as _;
                     let mut var_css = String::new();
-                    for (name, val) in vars {
+                    for (name, val, _) in vars {
                         let _ = write!(&mut var_css, "{name}: {val};");
                     }
                     let parsed = style::properties::declaration_block::parse_style_attribute(
@@ -579,8 +579,21 @@ impl crate::document::BaseDocument {
                         style::context::QuirksMode::NoQuirks,
                         style::stylesheets::CssRuleType::Style,
                     );
+                    let tainted_names: Vec<&str> = vars
+                        .iter()
+                        .filter(|(_, _, tainted)| *tainted)
+                        .map(|(name, _, _)| name.strip_prefix("--").unwrap_or(name.as_str()))
+                        .collect();
                     for decl in parsed.normal_declaration_iter() {
-                        block.push(decl.clone(), Importance::Normal);
+                        let mut decl = decl.clone();
+                        if let style::properties::PropertyDeclaration::Custom(ref mut custom) = decl {
+                            if tainted_names.iter().any(|n| &*custom.name == *n) {
+                                if let style::properties::CustomDeclarationValue::Unparsed(ref mut u) = custom.value {
+                                    style::servo_arc::Arc::make_mut(u).explicitly_attr_tainted = true;
+                                }
+                            }
+                        }
+                        block.push(decl, Importance::Normal);
                     }
                 }
                 let block = Arc::new(self.guard.wrap(block));

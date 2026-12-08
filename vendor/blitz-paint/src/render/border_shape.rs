@@ -429,6 +429,47 @@ impl ElementCx<'_, '_> {
             }
             return super::clip_path::path_contains(&self.frame.padding_box_path(), Fill::NonZero, p);
         };
+        use style::values::generics::box_::OverflowClipMarginBox;
+        let clip_margin = &self.style.get_margin().overflow_clip_margin;
+        if clip_margin.offset.px() != 0.0 || clip_margin.visual_box != OverflowClipMarginBox::PaddingBox {
+            let item = match &self.style.get_border().border_shape {
+                GenericBorderShape::Double(_, inner) => Some(inner),
+                GenericBorderShape::Single(item) => Some(item),
+                GenericBorderShape::None => None,
+            };
+            if let Some(item) = item {
+                let device = match clip_margin.visual_box {
+                    OverflowClipMarginBox::BorderBox => self.frame.border_box,
+                    OverflowClipMarginBox::PaddingBox => self.frame.padding_box,
+                    OverflowClipMarginBox::ContentBox => self.frame.content_box,
+                };
+                let to_css = 1.0 / self.scale;
+                let css_rect = Rect::new(
+                    device.x0 * to_css,
+                    device.y0 * to_css,
+                    device.x1 * to_css,
+                    device.y1 * to_css,
+                );
+                let offset = f64::from(clip_margin.offset.px())
+                    .max(-css_rect.width() / 2.0)
+                    .max(-css_rect.height() / 2.0);
+                let expanded_rect = css_rect.inflate(offset, offset);
+                if let ElementClip::Shape(mut path, _) =
+                    self.basic_shape_clip_with(&item.shape, expanded_rect, false)
+                {
+                    path.apply_affine(kurbo::Affine::scale(self.scale));
+                    let expanded_path = if matches!(
+                        *item.shape,
+                        GenericBasicShape::Circle(_) | GenericBasicShape::Ellipse(_)
+                    ) {
+                        oval_path(path.bounding_box()).unwrap_or_else(|| closed(&path))
+                    } else {
+                        closed(&path)
+                    };
+                    return super::clip_path::path_contains(&expanded_path, Fill::NonZero, p);
+                }
+            }
+        }
         super::clip_path::path_contains(&shape.inner_path(), Fill::NonZero, p)
     }
 

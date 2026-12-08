@@ -101,6 +101,8 @@ pub struct TextKeyframe {
     pub composite: Option<Composite>,
     /// Declarations, as in a `style` attribute.
     pub declarations: String,
+    /// Whether this keyframe's custom property value is `attr()`-tainted.
+    pub attr_tainted: bool,
 }
 
 /// One keyframe effect in effect now.
@@ -599,7 +601,7 @@ impl BaseDocument {
                 Keyframes::Css { name:name.clone(),easing:Some(easing.into()),composite:Composite::Replace }
             } else if let Some((_,css)) = generated.filter(|(id,_)| id == name) {
                 *budget = budget.checked_sub(2)?;
-                Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone() },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new()}] }))
+                Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone(),attr_tainted:false },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new(),attr_tainted:false}] }))
             } else { continue; };
             state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,None,&mut context,&mut easings)));
             state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,iteration_accumulate:0,timeline:None,range_offsets:None});
@@ -1591,6 +1593,14 @@ fn keyframe_block(
     block: &PropertyDeclarationBlock,
     base: &ComputedValues,
 ) -> PropertyDeclarationBlock {
+    keyframe_block_with(block, base, false)
+}
+
+fn keyframe_block_with(
+    block: &PropertyDeclarationBlock,
+    base: &ComputedValues,
+    attr_tainted: bool,
+) -> PropertyDeclarationBlock {
     let mut out = PropertyDeclarationBlock::new();
     for declaration in block.normal_declaration_iter() {
         if let PropertyDeclarationId::Longhand(id) = declaration.id() {
@@ -1598,10 +1608,15 @@ fn keyframe_block(
                 continue;
             }
         }
-        out.push(
-            declaration.to_physical(base.writing_mode),
-            Importance::Normal,
-        );
+        let mut physical = declaration.to_physical(base.writing_mode);
+        if attr_tainted {
+            if let PropertyDeclaration::Custom(c) = &mut physical {
+                if let style::properties::CustomDeclarationValue::Unparsed(u) = &mut c.value {
+                    ServoArc::make_mut(u).explicitly_attr_tainted = true;
+                }
+            }
+        }
+        out.push(physical, Importance::Normal);
     }
     out
 }
@@ -1744,9 +1759,10 @@ fn resolve<'a>(
             implicit_easing = None;
             let url = doc.url.url_extra_data();
             for frame in &text.frames {
-                let block = keyframe_block(
+                let block = keyframe_block_with(
                     &parse_declarations_at(&frame.declarations, &url),
                     &base.base_style,
+                    frame.attr_tainted,
                 );
                 let easing = frame
                     .easing

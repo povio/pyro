@@ -4731,7 +4731,7 @@ impl Renderer {
         page: u64,
         key: u64,
         pseudo: Option<&style::selector_parser::PseudoElement>,
-        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)],
+        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String, bool)>)],
         size: Option<&style::properties::ComputedValues>,
         line_height: Option<&style::properties::ComputedValues>,
         root_size: Option<&style::properties::ComputedValues>,

@@ -63,6 +63,8 @@ pub struct TextKeyframe {
     pub composite: Option<Composite>,
     /// Declarations, as in a `style` attribute.
     pub declarations: String,
+    /// Whether this keyframe's custom property value is `attr()`-tainted.
+    pub attr_tainted: bool,
 }
 
 /// One keyframe effect in effect.
@@ -187,6 +189,8 @@ pub type SharedAnimationSource = Rc<dyn AnimationSource>;
 pub enum TransitionValue {
     /// The serialized value (`display`, whose computed value the caller does not read from a style).
     Text(String),
+    /// A serialized custom property value that is `attr()`-tainted.
+    TaintedText(String),
     /// The after-change style with the transitioning longhand set to its value now, for the caller
     /// to serialize as it serializes any computed style.
     Style(crate::timing::StyleSnapshot),
@@ -362,9 +366,14 @@ pub fn transition_value(
             let to = AnimationValue::from_computed_values(custom, after)?;
             let value = from.animate_with_size_policy(&to, Procedure::Interpolate { progress: eased }, false)
                 .unwrap_or_else(|_| if eased < 0.5 { from } else { to });
+            let attr_tainted = matches!(&value, AnimationValue::Custom(c) if c.is_attr_tainted());
             let mut text = String::new();
             value.uncompute().to_css(&mut text).ok()?;
-            return Some(TransitionValue::Text(text));
+            return Some(if attr_tainted {
+                TransitionValue::TaintedText(text)
+            } else {
+                TransitionValue::Text(text)
+            });
         }
     };
     let physical = PropertyDeclarationId::Longhand(id.to_physical(after.writing_mode));
@@ -536,6 +545,13 @@ pub fn with_longhand_of(
 pub fn same_computed_value(longhand: &str, a: &crate::timing::StyleSnapshot, b: &crate::timing::StyleSnapshot) -> bool {
     let Some(id) = crate::stylo::property_id(longhand) else { return false };
     let Some(id) = id.as_shorthand().err() else { return false };
+    if let style::properties::PropertyDeclarationId::Custom(custom_name) = id {
+        let taint_a = a.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted);
+        let taint_b = b.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted);
+        if taint_a != taint_b {
+            return false;
+        }
+    }
     transition_endpoint_css(id, a) == transition_endpoint_css(id, b)
 }
 

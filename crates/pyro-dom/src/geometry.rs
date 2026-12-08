@@ -1165,7 +1165,7 @@ pub trait GeometrySource {
     /// and font-relative values.
     fn sampled_transition_style(
         &self, _key: u64, _pseudo: Option<&style::selector_parser::PseudoElement>,
-        _custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String)>)],
+        _custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String, bool)>)],
         _size: Option<&style::properties::ComputedValues>, _line_height: Option<&style::properties::ComputedValues>,
         _root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<crate::timing::StyleSnapshot> { None }

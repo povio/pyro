@@ -776,6 +776,13 @@ pub struct CustomAnimatedValue {
     pub(crate) value: Option<ComputedValue>,
 }
 
+impl CustomAnimatedValue {
+    /// Whether this custom animated value is `attr()`-tainted.
+    pub fn is_attr_tainted(&self) -> bool {
+        self.value.as_ref().is_some_and(|v| v.attr_tainted)
+    }
+}
+
 impl PartialEq for CustomAnimatedValue {
     fn eq(&self, other: &Self) -> bool {
         // The sampled value goes back into the cascade. A change in its taint alone
@@ -840,16 +847,24 @@ impl CustomAnimatedValue {
                     ComputedValue::universal(Arc::clone(value))
                 } else {
                     let mut input = CSSParser::new(&value.css);
-                    SpecifiedValue::compute(
+                    let tainted = value.is_attr_tainted();
+                    let attr_taint = if tainted {
+                        crate::substitution::AttrTaint::new_fully_tainted(value.css.len())
+                    } else {
+                        Default::default()
+                    };
+                    let mut computed = SpecifiedValue::compute(
                         &mut input,
                         registration,
                         &value.url_data,
                         context,
                         AllowComputationallyDependent::Yes,
-                        /* attr_taint */ Default::default(),
+                        attr_taint,
                         Some(PropertyIdRef::from(&declaration.name)),
                     )
-                    .unwrap_or_else(|_| ComputedValue::universal(Arc::clone(value)))
+                    .unwrap_or_else(|_| ComputedValue::universal(Arc::clone(value)));
+                    computed.attr_tainted |= tainted;
+                    computed
                 }
             }),
             properties::CustomDeclarationValue::Parsed(ref v) => Some(v.to_computed_value(context)),
