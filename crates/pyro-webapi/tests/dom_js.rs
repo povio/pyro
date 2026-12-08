@@ -8328,3 +8328,38 @@ fn blob_urls_of_an_opaque_origin_navigate_only_for_that_origin() {
     // A tuple origin's URL still needs the URL's own origin.
     assert!(a.page.blob_url_for_navigation("blob:https://x.test/none", "https://x.test", true).is_none());
 }
+
+#[test]
+fn resnap_to_focused_preserves_peers_across_focus_reveal() {
+    let e = env(
+        "<!doctype html><style>\
+         #snapper { width: 200px; scroll-snap-type: block mandatory; overflow: hidden; height: 100px; }\
+         .child { width: 100px; height: 100px; float: left; }\
+         .child.f { scroll-snap-align: center; }\
+         </style>\
+         <div id=snapper>\
+           <div class='child no-snap' tabindex=-1></div>\
+           <div class=child></div>\
+           <div class='child f' tabindex=-1></div>\
+           <div class='child f' tabindex=-1></div>\
+           <div class=child></div>\
+           <div class=child></div>\
+         </div>",
+    );
+    let out = eval(
+        &e.main,
+        "(() => {
+            const c = snapper, [one, two] = document.querySelectorAll('.f'), u = document.querySelector('.no-snap');
+            const run = (ch) => {
+                u.focus(); c.style.width = '200px';
+                const s = c.scrollTop / 100 + 1;
+                ch.focus(); c.style.width = '100px';
+                const end = c.scrollTop / 100 + 1;
+                return [s, end, document.activeElement === ch].join(',');
+            };
+            return [run(one), run(two), run(one)].join(' | ');
+        })()",
+    );
+    assert_eq!(out, "2,3,true | 2,4,true | 2,3,true");
+    e.page.dispose();
+}

@@ -411,6 +411,9 @@ pub struct Layout {
     snap_focus: FxHashMap<Option<NodeId>, (Option<NodeId>, Option<NodeId>)>,
     /// pyro: whether any snapped box from the last [`Self::snap_positions`] call is visible in the snapport.
     last_snap_visible: std::cell::Cell<bool>,
+    /// pyro: true once this layout has observed scroll-snap usage so disabling and re-enabling
+    /// `scroll-snap-type` still schedules re-snapping before the next layout sync.
+    ever_used_scroll_snap: std::cell::Cell<bool>,
     /// pyro: the scrollers (`None`: the viewport) a smooth scroll is moving
     /// ([`Self::set_smooth_scrolling`]): they neither re-snap nor snap while it runs, which would
     /// pull each step back to the snap position it leaves.
@@ -776,6 +779,7 @@ impl Layout {
             last_peers: RefCell::default(),
             snap_focus: FxHashMap::default(),
             last_snap_visible: std::cell::Cell::new(true),
+            ever_used_scroll_snap: std::cell::Cell::new(false),
             snapped_generation: 0,
             snap_suspended: false,
             snapped_pushed_at: std::cell::Cell::new(None),
@@ -5784,7 +5788,7 @@ impl Layout {
         ty: Option<i64>,
         dir: Option<[i64; 2]>,
     ) -> (Option<i64>, Option<i64>) {
-        if self.snap_suspended {
+        if self.snap_suspended || (tx.is_none() && ty.is_none()) {
             return (tx, ty);
         }
         let (x, y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, None, dir, false);
@@ -6458,6 +6462,17 @@ impl Layout {
     /// to (or, when that box no longer has a snap position, to the nearest one), as Chromium
     /// re-snaps (CSS Scroll Snap 1 § 6.2.3). Adds the scrollers that moved to `moved`.
     fn resnap(&mut self, dom: &Dom, moved: &mut Vec<ScrollTarget>) {
+        let contains = |ancestor: NodeId, desc: NodeId| {
+            let mut cur = Some(desc);
+            for _ in 0..256 {
+                let Some(id) = cur else { break };
+                if id == ancestor {
+                    return true;
+                }
+                cur = dom.parent(id).ok().flatten().or_else(|| dom.fragment_host(id).ok().flatten());
+            }
+            false
+        };
         let mut snapped: Vec<(Option<NodeId>, [Option<SnapBox>; 2])> = self.snapped.iter().map(|(k, v)| (*k, *v)).collect();
         snapped.sort_by_key(|(k, _)| k.map(|k| (k.idx, k.gen)));
         for (scroller, targets) in snapped {
@@ -6483,17 +6498,6 @@ impl Layout {
             let focus_changed = self.snap_focus.get(&scroller) != Some(&(focused, url_target));
             if focus_changed {
                 if let Some(peers) = self.snap_peers.get(&scroller) {
-                    let contains = |ancestor: NodeId, desc: NodeId| {
-                        let mut cur = Some(desc);
-                        for _ in 0..256 {
-                            let Some(id) = cur else { break };
-                            if id == ancestor {
-                                return true;
-                            }
-                            cur = dom.parent(id).ok().flatten().or_else(|| dom.fragment_host(id).ok().flatten());
-                        }
-                        false
-                    };
                     for axis in 0..2 {
                         if peers[axis].len() <= 1 {
                             continue;
@@ -6550,7 +6554,15 @@ impl Layout {
                     if prior[axis].is_empty() {
                         fresh_peers[axis].clone()
                     } else {
-                        fresh_peers[axis].iter().copied().filter(|p| prior[axis].contains(p)).collect()
+                        fresh_peers[axis]
+                            .iter()
+                            .copied()
+                            .filter(|p| {
+                                prior[axis].contains(p)
+                                    || (!focused.is_some_and(|f| contains(p.0, f))
+                                        && !url_target.is_some_and(|u| contains(p.0, u)))
+                            })
+                            .collect()
                     }
                 });
                 self.snap_peers.insert(scroller, kept);
@@ -6589,7 +6601,11 @@ impl Layout {
     /// sync): its scroll offsets are re-clamped after DOM changes though none is scrolled, for
     /// [`Self::snap_unsnapped`].
     pub fn snap_owed(&self) -> bool {
-        self.external.as_ref().filter(|s| s.active()).is_some_and(|s| s.uses_scroll_snap())
+        if self.external.as_ref().filter(|s| s.active()).is_some_and(|s| s.uses_scroll_snap()) || !self.snapped.is_empty() {
+            self.ever_used_scroll_snap.set(true);
+            return true;
+        }
+        self.ever_used_scroll_snap.get()
     }
 
     /// pyro: CSS Scroll Snap 1 § 6.2.3: a mandatory snap container that is not snapped (it had no
@@ -7446,13 +7462,13 @@ impl Layout {
     pub fn clamp_scroll_offsets(&mut self, dom: &Dom) -> Vec<ScrollTarget> {
         let mut moved = Vec::new();
         self.snap_unsnapped(dom, &mut moved);
+        if !self.snapped.is_empty() {
+            self.resnap(dom, &mut moved);
+        }
         if !self.has_scroll_offsets() {
             return moved;
         }
         self.apply_scroll_anchors(dom, &mut moved);
-        if !self.snapped.is_empty() {
-            self.resnap(dom, &mut moved);
-        }
         // Restore saved scroll offsets for elements that became scrollable again.
         if !self.saved_element_scroll.is_empty() {
             let saved: Vec<(NodeId, (i32, i32))> = self.saved_element_scroll.iter().map(|(&k, &v)| (k, v)).collect();
@@ -7937,7 +7953,7 @@ impl Layout {
                     .y
                     .then(|| focus_scroll_offset(y, height, port_height, self.scroll_top(node) as i64, pad_top, pad_bottom))
                     .flatten();
-                if self.element_scroll_to(dom, node, left, top) {
+                if (left.is_some() || top.is_some()) && self.element_scroll_to(dom, node, left, top) {
                     moved.push(ScrollTarget::Container(node));
                 }
             }
