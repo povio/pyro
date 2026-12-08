@@ -3688,6 +3688,10 @@
       a.alignedStart = false;
       if (a.startTime !== null) a.holdTime = null;
       silentlySetCurrentTime(a, progress * endOf(a));
+      if (a.pending === 'pause' && next !== null) {
+        a.holdTime = progress * endOf(a);
+        a.startTime = null;
+      }
     } else {
       a.unresolvedProgress = null;
     }
