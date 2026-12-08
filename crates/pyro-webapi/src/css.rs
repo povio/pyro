@@ -15,9 +15,10 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pyro_dom::cssom::{
-    format_function_head, normalize_relative_selector, parse_one_rule_in_function, parse_rules,
-    CounterDescriptor, CounterRule, FeatureRule, FunctionDescriptorBlock, FunctionInsertError,
-    FunctionParam, Namespaces, PaletteRule, ParsedRule, ParseRelative, PropertyRule,
+    format_apply_head, format_function_head, format_mixin_head, normalize_relative_selector,
+    parse_one_rule_in_context, parse_one_rule_in_function, parse_rules, CounterDescriptor,
+    CounterRule, FeatureRule, FunctionDescriptorBlock, FunctionInsertError, FunctionParam,
+    Namespaces, NestingKind, PaletteRule, ParsedRule, ParseRelative, PrivateBlock, PropertyRule,
 };
 use pyro_dom::stylo::declarations::{self, CssRuleType, DeclarationBlock, TypedStyleValues};
 use pyro_dom::NodeId;
@@ -396,6 +397,10 @@ impl StyleData {
         matches!(&self.source, StyleSource::Rule { node, .. } if matches!(node.kind, RuleKind::FunctionDeclarations(_)))
     }
 
+    fn is_private_block(&self) -> bool {
+        matches!(&self.source, StyleSource::Rule { node, .. } if matches!(node.kind, RuleKind::Private { .. } | RuleKind::PrivateDeclarations(_)))
+    }
+
     fn font_block(&self, text: &str) -> Option<pyro_dom::font_face::DescriptorBlock> {
         let StyleSource::Rule { owner, node } = &self.source else { return None };
         if !matches!(node.kind, RuleKind::Other { rule_type: 5, .. }) { return None; }
@@ -405,6 +410,7 @@ impl StyleData {
     fn names(&self) -> Vec<String> {
         let text = self.text();
         if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).names(); }
+        if self.is_private_block() { return PrivateBlock::parse(&text).names(); }
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).names(); }
         self.font_block(&text).map_or_else(|| Block::parse(&text).names(), |block| block.names())
     }
@@ -412,6 +418,7 @@ impl StyleData {
     fn css_text(&self) -> String {
         let (text, _, typed) = self.text_and_backing();
         if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).css_text(); }
+        if self.is_private_block() { return PrivateBlock::parse(&text).css_text(); }
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).css_text(); }
         self.font_block(&text).map_or_else(|| Block::parse(&text).css_with_typed(typed.as_ref()), |block| block.css_text())
     }
@@ -434,7 +441,7 @@ impl StyleData {
     /// and background properties, `pagerule.style.paddingLeft` in css/css-page/parsing/margin-rules-002),
     /// not the rest (`style.cssFloat` is `undefined` there, css/cssom/page-descriptors).
     fn exposes(&self, name: &str) -> bool {
-        if self.is_function_descriptors() { return false; }
+        if self.is_function_descriptors() || self.is_private_block() { return false; }
         !self.is_page_rule()
             || matches!(name, "size" | "page-orientation" | "marks" | "bleed")
             || ["margin", "padding", "border", "outline", "background"].iter().any(|group| name.strip_prefix(group).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
@@ -442,6 +449,7 @@ impl StyleData {
 
     fn allows(&self, name: &str) -> bool {
         if self.is_function_descriptors() { return name.eq_ignore_ascii_case("result") || name.starts_with("--"); }
+        if self.is_private_block() { return PrivateBlock::is_valid_name(name); }
         if self.is_font_face() { return pyro_dom::font_face::DescriptorBlock::supports(name); }
         self.declaration_rule().is_none_or(|rule| DeclarationBlock::allowed_in_rule(name, rule))
     }
@@ -466,7 +474,9 @@ impl StyleData {
             StyleSource::Rule { node, .. } => match &node.kind {
                 RuleKind::Style { block, .. } | RuleKind::Declarations(block) =>
                     (block.borrow().clone(), node.checked_style_backing.get(), node.typed_values.borrow().clone()),
-                RuleKind::FunctionDeclarations(block) => (block.borrow().clone(), None, None),
+                RuleKind::FunctionDeclarations(block)
+                | RuleKind::PrivateDeclarations(block)
+                | RuleKind::Private { block, .. } => (block.borrow().clone(), None, None),
                 RuleKind::Other { text, .. } => {
                     let text = text.borrow();
                     let Some((_, body)) = split_block(&text) else { return (String::new(), None, None) };
@@ -632,7 +642,9 @@ impl StyleData {
                         node.checked_style_backing.set(Some(false));
                         node.typed_values.borrow_mut().take();
                     }
-                    RuleKind::FunctionDeclarations(block) => {
+                    RuleKind::FunctionDeclarations(block)
+                    | RuleKind::PrivateDeclarations(block)
+                    | RuleKind::Private { block, .. } => {
                         *block.borrow_mut() = text;
                     }
                     RuleKind::Other { .. } if is_page(node) => write_page(&*owner.rules()?, node, Some(&text)),
@@ -646,7 +658,7 @@ impl StyleData {
                             write_page(&*owner.rules()?, &page, None);
                         }
                     }
-                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::ViewTransition { .. } => return Ok(()),
+                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Mixin { .. } | RuleKind::Result { .. } | RuleKind::Apply { .. } | RuleKind::Contents { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::ViewTransition { .. } => return Ok(()),
                 }
                 owner.commit(&*owner.rules()?);
                 Ok(())
@@ -678,6 +690,7 @@ impl StyleData {
     fn get(&self, name: &str) -> String {
         let (text, _, typed) = self.text_and_backing();
         if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).get(name); }
+        if self.is_private_block() { return PrivateBlock::parse(&text).get(name); }
         if let Some((_, value)) = typed.as_ref().and_then(|v| v.iter().find(|(n, _)| n == name)) {
             return value.clone();
         }
@@ -693,7 +706,7 @@ impl StyleData {
     }
     /// `getPropertyPriority(name) == "important"`.
     fn important(&self, name: &str) -> bool {
-        if self.is_function_descriptors() { return false; }
+        if self.is_function_descriptors() || self.is_private_block() { return false; }
         let text = self.text();
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).important(name); }
         if self.is_font_face() { return false; }
@@ -798,6 +811,17 @@ impl StyleData {
                 return Ok(());
             }
             let mut block = FunctionDescriptorBlock::parse(&self.text());
+            if block.set(name, value) {
+                self.write_raw(block.css_text())?;
+            }
+            return Ok(());
+        }
+        if self.is_private_block() {
+            if value.is_empty() {
+                self.remove(name)?;
+                return Ok(());
+            }
+            let mut block = PrivateBlock::parse(&self.text());
             if block.set(name, value) {
                 self.write_raw(block.css_text())?;
             }
@@ -925,6 +949,12 @@ impl StyleData {
             self.write_raw(block.css_text())?;
             return Ok(old);
         }
+        if self.is_private_block() {
+            let mut block = PrivateBlock::parse(&text);
+            let old = block.remove(name);
+            self.write_raw(block.css_text())?;
+            return Ok(old);
+        }
         if typed.is_some() { return self.edit_typed(&text, name, "", false, typed, false) }
         if let Some(rule) = self.declaration_rule() {
             let mut block = DeclarationBlock::parse_in_rule(&text, rule);
@@ -980,6 +1010,9 @@ impl StyleData {
     fn set_css_text(&self, text: &str) -> JsResult<()> {
         if self.is_function_descriptors() {
             return self.write_raw(FunctionDescriptorBlock::parse(text).css_text());
+        }
+        if self.is_private_block() {
+            return self.write_raw(PrivateBlock::parse(text).css_text());
         }
         if let Some(rule) = self.declaration_rule() {
             return self.write_raw(DeclarationBlock::parse_in_rule(text, rule).source_text());
@@ -1131,12 +1164,34 @@ enum RuleKind {
     ViewTransition { navigation: String, types: Vec<String>, text: String },
     Declarations(RefCell<String>),
     FunctionDeclarations(RefCell<String>),
+    PrivateDeclarations(RefCell<String>),
     Function { name: String, params: Vec<FunctionParam>, return_type: String, list: RuleList },
+    Mixin { name: String, params: Vec<FunctionParam>, has_parens: bool, list: RuleList },
+    Result { list: RuleList },
+    Apply { name: String, args: Vec<String>, has_parens: bool, list: RuleList, has_contents: bool },
+    Contents { list: RuleList, has_fallback: bool },
+    Private { block: RefCell<String>, list: RuleList },
     Property(PropertyRule),
     Palette(PaletteRule),
     Style { selector: RefCell<String>, block: RefCell<String>, list: RuleList },
     Group { name: String, condition: RefCell<String>, list: RuleList, bounds: Option<(Option<String>, Option<String>)> },
     Other { rule_type: u16, text: RefCell<String> },
+}
+
+impl RuleKind {
+    fn child_list(&self) -> Option<&RuleList> {
+        match self {
+            RuleKind::Group { list, .. }
+            | RuleKind::Style { list, .. }
+            | RuleKind::Function { list, .. }
+            | RuleKind::Mixin { list, .. }
+            | RuleKind::Result { list }
+            | RuleKind::Apply { list, .. }
+            | RuleKind::Contents { list, .. }
+            | RuleKind::Private { list, .. } => Some(list),
+            _ => None,
+        }
+    }
 }
 
 struct RuleNode {
@@ -1156,10 +1211,42 @@ impl RuleNode {
                 ParsedRule::ViewTransition { navigation, types, text } => RuleKind::ViewTransition { navigation, types, text },
                 ParsedRule::Declarations(text) => RuleKind::Declarations(RefCell::new(text)),
                 ParsedRule::FunctionDeclarations(text) => RuleKind::FunctionDeclarations(RefCell::new(text)),
+                ParsedRule::PrivateDeclarations(text) => RuleKind::PrivateDeclarations(RefCell::new(text)),
                 ParsedRule::Function { name, params, return_type, rules } => {
                     let list = RuleList::default();
                     list.replace(rules.into_iter().map(|r| RuleNode::new(r, me.clone())).collect());
                     RuleKind::Function { name, params, return_type, list }
+                }
+                ParsedRule::Mixin { name, params, has_parens, rules } => {
+                    let list = RuleList::default();
+                    list.replace(rules.into_iter().map(|r| RuleNode::new(r, me.clone())).collect());
+                    RuleKind::Mixin { name, params, has_parens, list }
+                }
+                ParsedRule::Result { rules } => {
+                    let list = RuleList::default();
+                    list.replace(rules.into_iter().map(|r| RuleNode::new(r, me.clone())).collect());
+                    RuleKind::Result { list }
+                }
+                ParsedRule::Apply { name, args, has_parens, contents } => {
+                    let list = RuleList::default();
+                    let has_contents = contents.is_some();
+                    if let Some(rules) = contents {
+                        list.replace(rules.into_iter().map(|r| RuleNode::new(r, me.clone())).collect());
+                    }
+                    RuleKind::Apply { name, args, has_parens, list, has_contents }
+                }
+                ParsedRule::Contents { fallback } => {
+                    let list = RuleList::default();
+                    let has_fallback = fallback.is_some();
+                    if let Some(rules) = fallback {
+                        list.replace(rules.into_iter().map(|r| RuleNode::new(r, me.clone())).collect());
+                    }
+                    RuleKind::Contents { list, has_fallback }
+                }
+                ParsedRule::Private { block, rules } => {
+                    let list = RuleList::default();
+                    list.replace(rules.into_iter().map(|r| RuleNode::new(r, me.clone())).collect());
+                    RuleKind::Private { block: RefCell::new(block), list }
                 }
                 ParsedRule::Scope { start, end, rules } => {
                     let mut parts = Vec::new();
@@ -1193,11 +1280,43 @@ impl RuleNode {
     fn source_text(&self) -> String {
         match &self.kind {
             RuleKind::ViewTransition { text, .. } => text.clone(),
-            RuleKind::Declarations(text) | RuleKind::FunctionDeclarations(text) => text.borrow().clone(),
+            RuleKind::Declarations(text) | RuleKind::FunctionDeclarations(text) | RuleKind::PrivateDeclarations(text) => text.borrow().clone(),
             RuleKind::Function { name, params, return_type, list } => {
                 let head = format_function_head(name, params, return_type);
                 let body = list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
                 format!("{head} {{\n{body}\n}}")
+            }
+            RuleKind::Mixin { name, params, has_parens, list } => {
+                let head = format_mixin_head(name, params, *has_parens);
+                let body = list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+                format!("{head} {{\n{body}\n}}")
+            }
+            RuleKind::Result { list } => {
+                let body = list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+                format!("@result {{\n{body}\n}}")
+            }
+            RuleKind::Apply { name, args, has_parens, list, has_contents } => {
+                let head = format_apply_head(name, args, *has_parens);
+                if !*has_contents {
+                    format!("{head};")
+                } else {
+                    let body = list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+                    format!("{head} {{\n{body}\n}}")
+                }
+            }
+            RuleKind::Contents { list, has_fallback } => {
+                if !*has_fallback {
+                    "@contents;".into()
+                } else {
+                    let body = list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+                    format!("@contents {{\n{body}\n}}")
+                }
+            }
+            RuleKind::Private { block, list } => {
+                let children = list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+                let b = block.borrow();
+                let sep = if !children.is_empty() && !b.trim_end().ends_with(';') { ";" } else { "" };
+                format!("@private {{{b}{sep}{children}}}")
             }
             RuleKind::Counter(rule) => rule.borrow().text(),
             RuleKind::Features(rule) => rule.borrow().text(),
@@ -1260,6 +1379,7 @@ impl RuleNode {
             }
             RuleKind::Declarations(text) => Block::parse(&text.borrow()).css_with_typed(self.typed_values.borrow().as_ref()),
             RuleKind::FunctionDeclarations(text) => FunctionDescriptorBlock::parse(&text.borrow()).css_text(),
+            RuleKind::PrivateDeclarations(text) => PrivateBlock::parse(&text.borrow()).css_text(),
             RuleKind::Function { name, params, return_type, list } => {
                 let head = format_function_head(name, params, return_type);
                 let lines: Vec<String> = list.rules.borrow().iter()
@@ -1270,6 +1390,76 @@ impl RuleNode {
                     format!("{head} {{ }}")
                 } else {
                     format!("{head} {{ {} }}", lines.join(" "))
+                }
+            }
+            RuleKind::Mixin { name, params, has_parens, list } => {
+                let head = format_mixin_head(name, params, *has_parens);
+                let lines: Vec<String> = list.rules.borrow().iter()
+                    .map(|rule| rule.css_text(owner))
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    format!("{head} {{ }}")
+                } else {
+                    format!("{head} {{\n  {}\n}}", lines.join("\n  "))
+                }
+            }
+            RuleKind::Result { list } => {
+                let lines: Vec<String> = list.rules.borrow().iter()
+                    .map(|rule| rule.css_text(owner))
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    "@result { }".into()
+                } else {
+                    format!("@result {{\n  {}\n}}", lines.join("\n  "))
+                }
+            }
+            RuleKind::Apply { name, args, has_parens, list, has_contents } => {
+                let head = format_apply_head(name, args, *has_parens);
+                if !*has_contents {
+                    format!("{head};")
+                } else {
+                    let rules = list.rules.borrow();
+                    let lines: Vec<String> = rules.iter()
+                        .map(|rule| rule.css_text(owner))
+                        .filter(|text| !text.is_empty())
+                        .collect();
+                    if lines.is_empty() {
+                        format!("{head} {{ }}")
+                    } else if lines.len() == 1 && rules.len() == 1 && matches!(rules[0].kind, RuleKind::Declarations(_)) {
+                        format!("{head} {{ {} }}", lines[0])
+                    } else {
+                        format!("{head} {{\n  {}\n}}", lines.join("\n  "))
+                    }
+                }
+            }
+            RuleKind::Contents { list, has_fallback } => {
+                if !*has_fallback {
+                    "@contents;".into()
+                } else {
+                    let lines: Vec<String> = list.rules.borrow().iter()
+                        .map(|rule| rule.css_text(owner))
+                        .filter(|text| !text.is_empty())
+                        .collect();
+                    if lines.is_empty() {
+                        "@contents { }".into()
+                    } else {
+                        format!("@contents {{\n  {}\n}}", lines.join("\n  "))
+                    }
+                }
+            }
+            RuleKind::Private { block, list } => {
+                let decls = PrivateBlock::parse(&block.borrow()).css_text();
+                if !list.rules.borrow().is_empty() {
+                    let mut lines = Vec::new();
+                    if !decls.is_empty() { lines.push(decls); }
+                    lines.extend(list.rules.borrow().iter().map(|rule| rule.css_text(owner)).filter(|t| !t.is_empty()));
+                    format!("@private {{\n  {}\n}}", lines.join("\n  "))
+                } else if decls.is_empty() {
+                    "@private { }".into()
+                } else {
+                    format!("@private {{ {decls} }}")
                 }
             }
             RuleKind::Counter(rule) => rule.borrow().text(),
@@ -1391,6 +1581,19 @@ fn in_function(parent: &Weak<RuleNode>) -> bool {
         .any(|node| matches!(node.kind, RuleKind::Function { .. }))
 }
 
+fn nesting_kind(parent: &Weak<RuleNode>) -> NestingKind {
+    for node in std::iter::successors(parent.upgrade(), |node| node.parent.borrow().upgrade()) {
+        match &node.kind {
+            RuleKind::Mixin { .. } => return NestingKind::Mixin,
+            RuleKind::Result { .. } | RuleKind::Apply { .. } | RuleKind::Contents { .. } => return NestingKind::MixinResult,
+            RuleKind::Private { .. } => return NestingKind::Private,
+            RuleKind::Style { .. } => return NestingKind::Normal,
+            _ => {}
+        }
+    }
+    NestingKind::Normal
+}
+
 fn insert_into(
     list: &RuleList,
     namespaces: &Namespaces,
@@ -1405,6 +1608,7 @@ fn insert_into(
     let mut scoped = namespaces.clone();
     // CSSOM "parse a CSS rule": one rule, and nothing after it but whitespace.
     let invalid = || JsError::dom("SyntaxError", format!("Failed to parse the rule '{rule}'."));
+    let nest_kind = nesting_kind(&parent);
     let mut parsed = if in_function(&parent) {
         vec![parse_one_rule_in_function(rule).map_err(|err| match err {
             FunctionInsertError::Syntax => invalid(),
@@ -1412,11 +1616,43 @@ fn insert_into(
                 JsError::dom("HierarchyRequestError", "This rule cannot be inserted inside an @function rule.")
             }
         })?]
+    } else if nest_kind == NestingKind::Private {
+        vec![parse_one_rule_in_context(rule, &mut scoped, ParseRelative::ForNesting, NestingKind::Private).or_else(|_| {
+            if pyro_dom::cssom::parse_one_rule(rule, &mut namespaces.clone()).is_ok()
+                || parse_one_rule_in_context(rule, &mut namespaces.clone(), ParseRelative::ForNesting, NestingKind::Normal).is_ok()
+            {
+                return Err(JsError::dom("HierarchyRequestError", "This rule cannot be inserted inside an @private rule."));
+            }
+            let pb = PrivateBlock::parse(rule);
+            if pb.is_empty() { return Err(invalid()); }
+            Ok(ParsedRule::PrivateDeclarations(pb.css_text()))
+        })?]
+    } else if nest_kind == NestingKind::Mixin {
+        vec![parse_one_rule_in_context(rule, &mut scoped, ParseRelative::ForNesting, NestingKind::Mixin).or_else(|_| {
+            if pyro_dom::cssom::parse_one_rule(rule, &mut namespaces.clone()).is_ok()
+                || parse_one_rule_in_context(rule, &mut namespaces.clone(), ParseRelative::ForNesting, NestingKind::Normal).is_ok()
+            {
+                return Err(JsError::dom("HierarchyRequestError", "This rule cannot be inserted inside an @mixin rule."));
+            }
+            let decls = DeclarationBlock::parse(rule);
+            if decls.is_empty() { return Err(invalid()); }
+            let pb = PrivateBlock::parse(rule);
+            if pb.is_empty() { return Err(invalid()); }
+            Ok(ParsedRule::Declarations(decls.source_text()))
+        })?]
     } else {
         let relative = selector_context(&parent);
-        vec![pyro_dom::cssom::parse_one_rule_in_scope(rule, &mut scoped, relative).or_else(|_| {
-            if relative == ParseRelative::No { return Err(invalid()); }
-            if relative == ParseRelative::ForNesting && matches!(pyro_dom::cssom::parse_one_rule(rule, &mut namespaces.clone()), Ok(parsed) if !matches!(parsed, ParsedRule::Style { .. })) {
+        let ctx_kind = if nest_kind == NestingKind::MixinResult {
+            NestingKind::MixinResult
+        } else {
+            NestingKind::Normal
+        };
+        let eff_rel = if ctx_kind == NestingKind::MixinResult { ParseRelative::ForNesting } else { relative };
+        vec![parse_one_rule_in_context(rule, &mut scoped, eff_rel, ctx_kind).or_else(|_| {
+            if eff_rel == ParseRelative::No {
+                return Err(invalid());
+            }
+            if eff_rel == ParseRelative::ForNesting && matches!(pyro_dom::cssom::parse_one_rule(rule, &mut namespaces.clone()), Ok(parsed) if !matches!(parsed, ParsedRule::Style { .. })) {
                 return Err(JsError::dom("HierarchyRequestError", "This rule cannot be nested inside a style rule."));
             }
             let declarations = DeclarationBlock::parse(rule);
@@ -1505,7 +1741,9 @@ impl RuleListData {
         let model = self.owner.rules()?;
         Ok(match &self.group {
             Some(node) => match &node.kind {
-                RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. } if is_attached(&model, node) => list.rules.borrow().clone(),
+                _ if is_attached(&model, node) && node.kind.child_list().is_some() => {
+                    node.kind.child_list().unwrap().rules.borrow().clone()
+                }
                 _ if is_page(node) && is_attached(&model, node) => page_margins(&model, node),
                 _ => Vec::new(),
             },
@@ -1549,9 +1787,14 @@ fn rule_wrapper<'s>(s: &Scope<'s>, rule: &Rc<RuleNode>, owner: &SheetOwner) -> J
     let data = RuleData { owner: owner.hold()?, rule_node: rule.clone() };
     let key = Some(rule.identity);
     match &rule.kind {
-        RuleKind::Declarations(_) => s.wrap::<CssNestedDeclarations>(data, key),
+        RuleKind::Declarations(_) | RuleKind::PrivateDeclarations(_) => s.wrap::<CssNestedDeclarations>(data, key),
         RuleKind::FunctionDeclarations(_) => s.wrap::<CssFunctionDeclarations>(data, key),
         RuleKind::Function { .. } => s.wrap::<CssFunctionRule>(data, key),
+        RuleKind::Mixin { .. } => s.wrap::<CssMixinRule>(data, key),
+        RuleKind::Result { .. } => s.wrap::<CssResultRule>(data, key),
+        RuleKind::Apply { .. } => s.wrap::<CssApplyBlockRule>(data, key),
+        RuleKind::Contents { .. } => s.wrap::<CssContentsRule>(data, key),
+        RuleKind::Private { .. } => s.wrap::<CssPrivateRule>(data, key),
         RuleKind::Property(_) => s.wrap::<CssPropertyRule>(data, key),
         RuleKind::Palette(_) => s.wrap::<CssFontPaletteValuesRule>(data, key),
         RuleKind::ViewTransition { .. } => s.wrap::<CssViewTransitionRule>(data, key),
@@ -1679,7 +1922,7 @@ fn define_rule<C: JsClass<Data = RuleData>>(def: &mut ClassDef<C>) {
             RuleKind::Group { name, .. } if matches!(name.as_str(), "keyframes" | "-webkit-keyframes") => 7.0,
             RuleKind::Group { name, .. } if name == "media" => 4.0,
             RuleKind::Group { name, .. } if name == "supports" => 12.0,
-            RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::FunctionDeclarations(_) | RuleKind::ViewTransition { .. } => 0.0,
+            RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Mixin { .. } | RuleKind::Result { .. } | RuleKind::Apply { .. } | RuleKind::Contents { .. } | RuleKind::Private { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::FunctionDeclarations(_) | RuleKind::PrivateDeclarations(_) | RuleKind::ViewTransition { .. } => 0.0,
             RuleKind::Other { rule_type, .. } => f64::from(*rule_type),
         }))
     });
@@ -1735,7 +1978,8 @@ impl JsClass for CssStyleRule {
                 }
             };
             let page = crate::target::page_of(s)?;
-            crate::typed_om::declaration_map(s, &page, style)
+            let private_only = r.node().is_ok_and(|n| matches!(n.kind, RuleKind::Private { .. } | RuleKind::PrivateDeclarations(_)));
+            crate::typed_om::declaration_map(s, &page, style, private_only)
         });
         def.accessor(
             "selectorText",
@@ -1777,7 +2021,7 @@ impl JsClass for CssGroupRule {
                 r.owner.commit(&model);
                 return Ok(s.number(index as f64));
             }
-            let (RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. }) = &r.node()?.kind else { return Ok(s.undefined()) };
+            let Some(list) = r.node()?.kind.child_list() else { return Ok(s.undefined()) };
             let model = r.owner.rules()?;
             let namespaces = model.namespaces.borrow().clone();
             insert_into(list, &namespaces, Rc::downgrade(r.node()?), &rule, index, r.owner.is_constructed())?;
@@ -1793,7 +2037,7 @@ impl JsClass for CssGroupRule {
                 r.owner.commit(&model);
                 return Ok(s.undefined());
             }
-            let (RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. }) = &r.node()?.kind else { return Ok(s.undefined()) };
+            let Some(list) = r.node()?.kind.child_list() else { return Ok(s.undefined()) };
             delete_from(list, index)?;
             r.owner.commit(&*r.owner.rules()?);
             Ok(s.undefined())
@@ -2555,6 +2799,51 @@ rule_class!(CssFunctionRule, "CSSFunctionRule", CssGroupRule, |def| {
     });
 });
 
+rule_class!(CssMixinRule, "CSSMixinRule", CssGroupRule, |def| {
+    def.getter("name", |s, r| match &r.node()?.kind {
+        RuleKind::Mixin { name, .. } => Ok(s.string(name)),
+        _ => unreachable!(),
+    });
+    def.method("getParameters", 0, |s, r, _| {
+        let RuleKind::Mixin { params, .. } = &r.node()?.kind else { unreachable!() };
+        let mut items = Vec::with_capacity(params.len());
+        for p in params {
+            let obj = s.object();
+            obj.set_atom("name", s.string(&p.name))?;
+            obj.set_atom("type", s.string(&p.kind))?;
+            if let Some(def) = &p.default_value {
+                obj.set_atom("defaultValue", s.string(def))?;
+            }
+            items.push(obj.value());
+        }
+        Ok(s.array(&items)?.value())
+    });
+});
+
+rule_class!(CssResultRule, "CSSResultRule", CssGroupRule);
+
+rule_class!(CssApplyBlockRule, "CSSApplyBlockRule", CssGroupRule, |def| {
+    def.getter("name", |s, r| match &r.node()?.kind {
+        RuleKind::Apply { name, .. } => Ok(s.string(name)),
+        _ => unreachable!(),
+    });
+    def.method("getArguments", 0, |s, r, _| {
+        let RuleKind::Apply { args, .. } = &r.node()?.kind else { unreachable!() };
+        let items: Vec<Value<'_>> = args.iter().map(|a| s.string(a)).collect();
+        Ok(s.array(&items)?.value())
+    });
+});
+
+rule_class!(CssContentsRule, "CSSContentsRule", CssGroupRule);
+
+rule_class!(CssPrivateRule, "CSSPrivateRule", CssStyleRule, |def| {
+    def.accessor(
+        "selectorText",
+        |s, _r| Ok(s.string("")),
+        |_s, _r, _v| Ok(()),
+    );
+});
+
 rule_class!(CssPropertyRule, "CSSPropertyRule", CssRule, |def| {
     def.getter("name", |s, r| Ok(s.string(&property_rule(r)?.name)));
     def.getter("syntax", |s, r| Ok(s.string(&property_rule(r)?.syntax)));
@@ -2932,7 +3221,7 @@ fn is_attached(model: &SheetModel, node: &Rc<RuleNode>) -> bool {
     fn within(rules: &[Rc<RuleNode>], node: &Rc<RuleNode>) -> bool {
         rules.iter().any(|r| {
             Rc::ptr_eq(r, node)
-                || matches!(&r.kind, RuleKind::Group { list, .. } | RuleKind::Style { list, .. } | RuleKind::Function { list, .. } if within(&list.rules.borrow(), node))
+                || r.kind.child_list().is_some_and(|list| within(&list.rules.borrow(), node))
         })
     }
     within(&model.list.rules.borrow(), node)
@@ -3078,7 +3367,7 @@ impl MediaList {
                         let media = if text.is_empty() { String::new() } else { format!(" {text}") };
                         *rule.borrow_mut() = format!("@import {head}{media};");
                     }
-                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Style { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::FunctionDeclarations(_) | RuleKind::Function { .. } | RuleKind::ViewTransition { .. } => return Ok(()),
+                    _ => return Ok(()),
                 }
                 r.owner.commit(&*r.owner.rules()?);
                 return Ok(());
@@ -3980,6 +4269,11 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<CssFunctionDeclarations>();
     engine.register::<CssFunctionDescriptors>();
     engine.register::<CssFunctionRule>();
+    engine.register::<CssMixinRule>();
+    engine.register::<CssResultRule>();
+    engine.register::<CssApplyBlockRule>();
+    engine.register::<CssContentsRule>();
+    engine.register::<CssPrivateRule>();
     engine.register::<CssFontPaletteValuesRule>();
     engine.register::<CssStartingStyleRule>();
     engine.register::<CssScopeRule>();

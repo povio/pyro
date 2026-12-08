@@ -154,7 +154,10 @@ impl<'a, 'i> TopLevelRuleParser<'a, 'i> {
         // Scope rules can have direct declarations, behaving as if `:where(:scope)`.
         // See https://drafts.csswg.org/css-cascade-6/#scoped-declarations
         self.in_specified_rule(
-            CssRuleType::Style.bit() | CssRuleType::Page.bit() | CssRuleType::Scope.bit(),
+            CssRuleType::Style.bit()
+                | CssRuleType::Page.bit()
+                | CssRuleType::Scope.bit()
+                | CssRuleType::Mixin.bit(),
         )
     }
 
@@ -175,9 +178,25 @@ impl<'a, 'i> TopLevelRuleParser<'a, 'i> {
     }
 
     #[inline]
-    fn in_specified_rule(&self, bits: u32) -> bool {
+    fn in_specified_rule(&self, bits: u64) -> bool {
         let types = CssRuleTypes::from_bits(bits);
         self.context.nesting_context.rule_types.intersects(types)
+    }
+
+    #[inline]
+    fn in_mixin_rule(&self) -> bool {
+        self.context
+            .nesting_context
+            .rule_types
+            .contains(CssRuleType::Mixin)
+    }
+
+    #[inline]
+    fn in_mixin_result_rule(&self) -> bool {
+        self.context
+            .nesting_context
+            .rule_types
+            .contains(CssRuleType::Result)
     }
 
     #[inline]
@@ -273,6 +292,11 @@ pub enum AtRuleType {
     PositionTry,
     ViewTransition,
     Location,
+    Mixin,
+    Result,
+    Apply,
+    Contents,
+    Private,
     Margin(MarginRuleType),
 }
 
@@ -305,6 +329,11 @@ impl AtRuleType {
             "position-try" if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => Self::PositionTry,
             "view-transition" if crate::pref!("dom.viewTransitions.cross-document.enabled") => Self::ViewTransition,
             "location" => Self::Location,
+            "mixin" => Self::Mixin,
+            "result" => Self::Result,
+            "apply" => Self::Apply,
+            "contents" => Self::Contents,
+            "private" => Self::Private,
             _ => {
                 // The margin at-rules supported within @page.
                 if cfg!(feature = "gecko") && crate::pref!("layout.css.margin-rules.enabled")
@@ -393,6 +422,16 @@ pub enum AtRulePrelude {
     ViewTransition,
     /// A @location prelude.
     Location(DashedIdent),
+    /// A `@mixin` rule prelude.
+    Mixin(crate::stylesheets::mixin_rule::MixinPrelude),
+    /// A `@result` rule prelude.
+    Result,
+    /// An `@apply` rule prelude.
+    Apply(crate::stylesheets::mixin_rule::ApplyPrelude),
+    /// A `@contents` rule prelude.
+    Contents,
+    /// A `@private` rule prelude.
+    Private,
 }
 
 impl<'a, 'i> AtRuleParser<'i> for TopLevelRuleParser<'a, 'i> {
@@ -653,6 +692,32 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
                 AtRulePrelude::Layer(names)
             },
             AtRuleType::Function => AtRulePrelude::Function(crate::stylesheets::FunctionRule::prelude(&self.context, input)?),
+            AtRuleType::Mixin => AtRulePrelude::Mixin(
+                crate::stylesheets::mixin_rule::MixinRule::parse_prelude(
+                    &self.context,
+                    input,
+                    input.current_source_location(),
+                )?,
+            ),
+            AtRuleType::Result => {
+                input.expect_exhausted()?;
+                AtRulePrelude::Result
+            },
+            AtRuleType::Apply => AtRulePrelude::Apply(
+                crate::stylesheets::mixin_rule::ApplyRule::parse_prelude(
+                    &self.context,
+                    input,
+                    input.current_source_location(),
+                )?,
+            ),
+            AtRuleType::Contents => {
+                input.expect_exhausted()?;
+                AtRulePrelude::Contents
+            },
+            AtRuleType::Private => {
+                input.expect_exhausted()?;
+                AtRulePrelude::Private
+            },
             AtRuleType::FontFeatureValues => {
                 let family_names = parse_family_name_list(&self.context, input)?;
                 AtRulePrelude::FontFeatureValues(family_names)
@@ -751,15 +816,17 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
             | AtRulePrelude::Supports(..)
             | AtRulePrelude::Container(..)
             | AtRulePrelude::Document(..)
-            | AtRulePrelude::Layer(..)
             | AtRulePrelude::CustomMedia(..)
             | AtRulePrelude::Scope(..)
             | AtRulePrelude::StartingStyle
             | AtRulePrelude::AppearanceBase => true,
 
+            AtRulePrelude::Layer(..) => !self.in_mixin_rule(),
+
             AtRulePrelude::Namespace(..)
             | AtRulePrelude::FontFace
             | AtRulePrelude::Function(..)
+            | AtRulePrelude::Mixin(..)
             | AtRulePrelude::FontFeatureValues(..)
             | AtRulePrelude::FontPaletteValues(..)
             | AtRulePrelude::ColorProfile(..)
@@ -770,13 +837,21 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
             | AtRulePrelude::Import(..)
             | AtRulePrelude::PositionTry(..)
             | AtRulePrelude::ViewTransition
-            | AtRulePrelude::Location(..) => !self.in_style_or_page_rule(),
+            | AtRulePrelude::Location(..) => !self.in_style_or_page_rule() && !self.in_mixin_rule(),
             AtRulePrelude::Margin(..) => self.in_page_rule(),
+            AtRulePrelude::Result => self.in_mixin_rule() && !self.in_mixin_result_rule(),
+            AtRulePrelude::Apply(..) => self.in_style_rule() || self.in_mixin_rule(),
+            AtRulePrelude::Contents => self.in_mixin_result_rule(),
+            AtRulePrelude::Private => self.in_style_rule() && !self.in_mixin_rule(),
         }
     }
 
     fn nest_for_rule<R>(&mut self, rule_type: CssRuleType, cb: impl FnOnce(&mut Self) -> R) -> R {
         let old = self.context.nesting_context.save(rule_type);
+        if rule_type == CssRuleType::Result {
+            self.context.nesting_context.rule_types.insert(CssRuleType::Style);
+            self.context.nesting_context.parse_relative = ParseRelative::ForNesting;
+        }
         let r = cb(self);
         self.context.nesting_context.restore(old);
         r
@@ -962,6 +1037,94 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
                 ))))
             }),
             AtRulePrelude::Function(rule) => CssRule::Function(Arc::new(rule.parse_body(&self.context, input))),
+            AtRulePrelude::Mixin(prelude) => {
+                let rules = self.parse_nested_rules(input, CssRuleType::Mixin);
+                CssRule::Mixin(Arc::new(crate::stylesheets::MixinRule {
+                    name: prelude.name,
+                    parameters: prelude.parameters,
+                    rules,
+                    url_data: prelude.url_data,
+                    source_location,
+                }))
+            },
+            AtRulePrelude::Result => {
+                let rules = self.parse_nested_rules(input, CssRuleType::Result);
+                CssRule::Result(Arc::new(crate::stylesheets::ResultRule {
+                    rules,
+                    source_location,
+                }))
+            },
+            AtRulePrelude::Apply(prelude) => {
+                let rules = self.parse_nested_rules(input, CssRuleType::Apply);
+                CssRule::Apply(Arc::new(crate::stylesheets::ApplyRule {
+                    name: prelude.name,
+                    arguments: prelude.arguments,
+                    has_parens: prelude.has_parens,
+                    contents: Some(rules),
+                    source_location,
+                }))
+            },
+            AtRulePrelude::Contents => {
+                let rules = self.parse_nested_rules(input, CssRuleType::Contents);
+                CssRule::Contents(Arc::new(crate::stylesheets::ContentsRule {
+                    fallback: Some(rules),
+                    source_location,
+                }))
+            },
+            AtRulePrelude::Private => {
+                let mut block = crate::stylesheets::PrivateDeclarationBlock::default();
+                let mut child_rules = Vec::new();
+                self.nest_for_rule(CssRuleType::Private, |p| {
+                    while !input.is_exhausted() {
+                        input.skip_whitespace();
+                        if input.is_exhausted() {
+                            break;
+                        }
+                        let state = input.state();
+                        if let Ok(at_name) = input.try_parse(|i| match i.next()? {
+                            cssparser::Token::AtKeyword(kw) => Ok(kw.clone()),
+                            _ => Err(cssparser::ParseError::<()>::custom(())),
+                        }) {
+                            if let Ok(sub_prelude) = AtRuleParser::parse_prelude(p, at_name, input) {
+                                let at_start = state;
+                                if input.try_parse(|i| i.expect_curly_bracket_block()).is_ok() {
+                                    let old_len = p.rules.len();
+                                    let _ = input.parse_nested_block(|body| {
+                                        AtRuleParser::parse_block(p, sub_prelude, &at_start, body)
+                                    });
+                                    if p.rules.len() > old_len {
+                                        child_rules.extend(p.rules.drain(old_len..));
+                                    }
+                                } else {
+                                    let _ = input.try_parse(|i| i.expect_semicolon());
+                                    let old_len = p.rules.len();
+                                    let _ = AtRuleParser::rule_without_block(p, sub_prelude, &at_start);
+                                    if p.rules.len() > old_len {
+                                        child_rules.extend(p.rules.drain(old_len..));
+                                    }
+                                }
+                            } else {
+                                let _ = input.parse_until_after(cssparser::Delimiter::Semicolon | cssparser::Delimiter::CurlyBracketBlock, |_| Ok::<(), cssparser::ParseError<()>>(()));
+                            }
+                            continue;
+                        }
+                        input.reset(&state);
+                        let _ = input.parse_until_after(cssparser::Delimiter::Semicolon, |decl_input| {
+                            if let Ok(decl) = crate::stylesheets::PrivateDeclarationBlock::parse_one(&p.context, decl_input) {
+                                if decl_input.expect_exhausted().is_ok() {
+                                    block.set(decl);
+                                }
+                            }
+                            Ok::<(), cssparser::ParseError<()>>(())
+                        });
+                    }
+                });
+                CssRule::Private(Arc::new(crate::stylesheets::PrivateRule {
+                    block: Arc::new(self.shared_lock.wrap(block)),
+                    rules: CssRules::new(child_rules, self.shared_lock),
+                    source_location,
+                }))
+            },
             AtRulePrelude::FontFeatureValues(family_names) => {
                 self.nest_for_rule(CssRuleType::FontFeatureValues, |p| {
                     CssRule::FontFeatureValues(Arc::new(FontFeatureValuesRule::parse(
@@ -1150,10 +1313,36 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
         prelude: AtRulePrelude,
         start: &ParserState,
     ) -> Result<(), ()> {
-        if self.in_style_rule() {
+        if !self.at_rule_allowed(&prelude) {
+            self.dom_error = Some(RulesMutateError::HierarchyRequest);
             return Err(());
         }
         let source_location = start.source_location();
+        match prelude {
+            AtRulePrelude::Apply(prelude) => {
+                self.flush_declarations();
+                self.rules.push(CssRule::Apply(Arc::new(crate::stylesheets::ApplyRule {
+                    name: prelude.name,
+                    arguments: prelude.arguments,
+                    has_parens: prelude.has_parens,
+                    contents: None,
+                    source_location,
+                })));
+                return Ok(());
+            },
+            AtRulePrelude::Contents => {
+                self.flush_declarations();
+                self.rules.push(CssRule::Contents(Arc::new(crate::stylesheets::ContentsRule {
+                    fallback: None,
+                    source_location,
+                })));
+                return Ok(());
+            },
+            _ => {},
+        }
+        if self.in_style_rule() {
+            return Err(());
+        }
         let rule = match prelude {
             AtRulePrelude::CustomMedia(name, condition) => {
                 CssRule::CustomMedia(Arc::new(CustomMediaRule {
@@ -1237,6 +1426,9 @@ impl<'a, 'i> DeclarationParser<'i> for NestedRuleParser<'a, 'i> {
         declaration_start: &ParserState,
     ) -> Result<(), ParseError> {
         let top = &mut **self;
+        if top.in_mixin_rule() && !top.in_mixin_result_rule() && !name.starts_with("--") {
+            return Err(ParseError::custom(StyleParseErrorKind::UnknownProperty));
+        }
         top.declaration_parser_state
             .parse_value(&mut top.context, name, input, declaration_start)
     }

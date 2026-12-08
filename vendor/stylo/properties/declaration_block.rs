@@ -240,6 +240,10 @@ pub struct PropertyDeclarationBlock {
     /// Set when a declaration is shared across elements and needs to be copied, even when not in
     /// the rule tree, e.g. via the style attribute or the XUL prototype caches.
     pub immutable: AtomicBool,
+
+    /// Optional mixin call context when expanded from `@apply`.
+    #[ignore_malloc_size_of = "Arc"]
+    pub(crate) mixin_call: Option<servo_arc::Arc<crate::stylesheets::MixinCallSpec>>,
 }
 
 impl to_shmem::ToShmem for PropertyDeclarationBlock {
@@ -255,6 +259,7 @@ impl to_shmem::ToShmem for PropertyDeclarationBlock {
             declarations_importance: ManuallyDrop::into_inner(declarations_importance),
             property_ids: ManuallyDrop::into_inner(property_ids),
             immutable,
+            mixin_call: self.mixin_call.clone(),
         }))
     }
 }
@@ -266,6 +271,7 @@ impl Clone for PropertyDeclarationBlock {
             declarations_importance: self.declarations_importance.clone(),
             property_ids: self.property_ids.clone(),
             immutable: AtomicBool::new(false),
+            mixin_call: self.mixin_call.clone(),
         }
     }
 }
@@ -419,6 +425,7 @@ impl PropertyDeclarationBlock {
             declarations_importance: SmallBitVec::new(),
             property_ids: PropertyDeclarationIdSet::default(),
             immutable: AtomicBool::new(false),
+            mixin_call: None,
         }
     }
 
@@ -433,6 +440,7 @@ impl PropertyDeclarationBlock {
             declarations_importance: SmallBitVec::from_elem(1, importance.important()),
             property_ids,
             immutable: AtomicBool::new(false),
+            mixin_call: None,
         }
     }
 
@@ -1102,6 +1110,7 @@ impl PropertyDeclarationBlock {
             property_ids,
             declarations_importance: SmallBitVec::from_elem(len, false),
             immutable: AtomicBool::new(false),
+            mixin_call: None,
         }
     }
 

@@ -1475,10 +1475,12 @@
   }
 
   // ---------- StylePropertyMap ----------
-  const nameOf = (property, what, iface) => {
+  const nameOf = (property, what, iface, src) => {
     property = `${property}`;
     const k = kind(property);
-    if (!k) throw new TypeError(`Failed to execute '${what}' on '${iface}': Invalid propertyName: ${property}`);
+    if (!k || (src?.privateOnly && k[1] !== 2)) {
+      throw new TypeError(`Failed to execute '${what}' on '${iface}': Invalid propertyName: ${property}`);
+    }
     return k;
   };
   let mapSource;
@@ -1498,19 +1500,19 @@
     get(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'get' on 'StylePropertyMapReadOnly': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'get', 'StylePropertyMapReadOnly');
+      const [name] = nameOf(property, 'get', 'StylePropertyMapReadOnly', src);
       return reifyMapValue(src, name, false)[0];
     }
     getAll(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'getAll' on 'StylePropertyMapReadOnly': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'getAll', 'StylePropertyMapReadOnly');
+      const [name] = nameOf(property, 'getAll', 'StylePropertyMapReadOnly', src);
       return reifyMapValue(src, name, true);
     }
     has(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'has' on 'StylePropertyMapReadOnly': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'has', 'StylePropertyMapReadOnly');
+      const [name] = nameOf(property, 'has', 'StylePropertyMapReadOnly', src);
       return src.get(name) !== '' || !!(src.computed && name.startsWith('--') && src.components(name)) || !!src.hasCustomEmpty?.(name);
     }
     get size() { return mapSource(this).names().length; }
@@ -1614,7 +1616,7 @@
     set(property, ...values) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': 1 argument required, but only 0 present.");
-      const [name, which] = nameOf(property, 'set', 'StylePropertyMap');
+      const [name, which] = nameOf(property, 'set', 'StylePropertyMap', src);
       const isList = LIST_VALUED.has(name) || SPACE_LIST_VALUED.has(name);
       if (values.length !== 1 && (which !== 0 || !isList)) {
         if (values.length === 0 || which === 2 || !isList) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
@@ -1635,7 +1637,7 @@
     append(property, ...values) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': 1 argument required, but only 0 present.");
-      const [name, which] = nameOf(property, 'append', 'StylePropertyMap');
+      const [name, which] = nameOf(property, 'append', 'StylePropertyMap', src);
       const isList = LIST_VALUED.has(name) || SPACE_LIST_VALUED.has(name);
       if (which !== 0 || !isList) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values");
       if (!values.length) return;
@@ -1655,7 +1657,7 @@
     delete(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'delete' on 'StylePropertyMap': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'delete', 'StylePropertyMap');
+      const [name] = nameOf(property, 'delete', 'StylePropertyMap', src);
       src.set(name, '');
     }
     clear() { mapSource(this).clear(); }
@@ -1671,10 +1673,11 @@
     return null;
   };
   // A declaration block's map (`element.attributeStyleMap`, `CSSStyleRule.styleMap`): one per block.
-  const declarationMap = (d) => {
+  const declarationMap = (d, privateOnly = false) => {
     let m = styleMaps.get(d);
     if (m) return m;
     m = new StylePropertyMap(ILLEGAL, {
+      privateOnly,
       get: (name) => d.getPropertyValue(name),
       typedText: (name) => native.typedNumericText(d, name),
       setTyped: (name, text) => native.setTypedNumeric(d, name, text),

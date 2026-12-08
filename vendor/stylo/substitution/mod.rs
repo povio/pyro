@@ -931,6 +931,7 @@ pub struct SubstitutionReplacementContext<'a, 'b, 'c, 't> {
     /// Number of random functions parsed during substitution of this declaration.
     pub(crate) early_random_count: i32,
     pub(crate) function_frame: Option<std::rc::Rc<function::Frame>>,
+    pub(crate) mixin_frame: Option<std::rc::Rc<function::Frame>>,
     /// Units consumed by typed function slots on the value's active substitution path.
     pub(crate) function_units: ReferenceFlags,
     pub(crate) function_dependencies: Option<std::rc::Rc<std::cell::RefCell<Vec<Name>>>>,
@@ -960,6 +961,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             consulted_attr_taint: false,
             early_random_count: 0,
             function_frame: None,
+            mixin_frame: computed_context.mixin_frame.clone(),
             function_units: ReferenceFlags::empty(),
             function_dependencies: None,
         }
@@ -1002,6 +1004,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             consulted_attr_taint: false,
             early_random_count: self.early_random_count,
             function_frame: self.function_frame.clone(),
+            mixin_frame: self.mixin_frame.clone(),
             function_units: ReferenceFlags::empty(),
             function_dependencies: self.function_dependencies.clone(),
             seen: self.seen.clone(),

@@ -385,7 +385,12 @@ impl SanitizationKind {
             CssRule::Margin(..) |
             CssRule::Property(..) |
             CssRule::FontFeatureValues(..) |
-            CssRule::Function(..) |
+            CssRule::Function(..)
+            | CssRule::Mixin(..)
+            | CssRule::Result(..)
+            | CssRule::Apply(..)
+            | CssRule::Contents(..)
+            | CssRule::Private(..) |
             CssRule::FontPaletteValues(..) |
             CssRule::ColorProfile(..) |
             CssRule::CounterStyle(..) |

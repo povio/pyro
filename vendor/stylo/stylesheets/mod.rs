@@ -63,6 +63,11 @@ pub use self::document_rule::DocumentRule;
 pub use self::font_face_rule::FontFaceRule;
 pub mod function_rule;
 pub use self::function_rule::FunctionRule;
+pub mod mixin_rule;
+pub use self::mixin_rule::{
+    ApplyRule, ContentsRule, MixinCallSpec, MixinRule, PrivateDeclaration,
+    PrivateDeclarationBlock, PrivateRule, ResultRule,
+};
 pub use self::font_feature_values_rule::FontFeatureValuesRule;
 pub use self::font_palette_values_rule::FontPaletteValuesRule;
 pub use self::import_rule::ImportRule;
@@ -351,6 +356,11 @@ pub enum CssRule {
     FontFace(Arc<Locked<FontFaceRule>>),
     FontFeatureValues(Arc<FontFeatureValuesRule>),
     Function(Arc<FunctionRule>),
+    Mixin(Arc<MixinRule>),
+    Result(Arc<ResultRule>),
+    Apply(Arc<ApplyRule>),
+    Contents(Arc<ContentsRule>),
+    Private(Arc<PrivateRule>),
     FontPaletteValues(Arc<FontPaletteValuesRule>),
     CounterStyle(Arc<Locked<CounterStyleRule>>),
     Keyframes(Arc<Locked<KeyframesRule>>),
@@ -401,7 +411,12 @@ impl CssRule {
             },
             CssRule::FontFace(_) => 0,
             CssRule::FontFeatureValues(_) => 0,
-            CssRule::Function(_) => 0,
+            CssRule::Function(_)
+            | CssRule::Mixin(_)
+            | CssRule::Result(_)
+            | CssRule::Apply(_)
+            | CssRule::Contents(_)
+            | CssRule::Private(_) => 0,
             CssRule::FontPaletteValues(_) => 0,
             CssRule::ColorProfile(_) => 0,
             CssRule::CounterStyle(_) => 0,
@@ -473,6 +488,11 @@ impl CssRule {
             | CssRule::LayerStatement(_)
             | CssRule::FontFeatureValues(_)
             | CssRule::Function(_)
+            | CssRule::Mixin(_)
+            | CssRule::Result(_)
+            | CssRule::Apply(_)
+            | CssRule::Contents(_)
+            | CssRule::Private(_)
             | CssRule::FontPaletteValues(_)
             | CssRule::NestedDeclarations(_)
             | CssRule::PositionTry(_)
@@ -542,6 +562,11 @@ pub enum CssRuleRef<'a> {
     FontFace(&'a LockedFontFaceRule),
     FontFeatureValues(&'a FontFeatureValuesRule),
     Function(&'a FunctionRule),
+    Mixin(&'a MixinRule),
+    Result(&'a ResultRule),
+    Apply(&'a ApplyRule),
+    Contents(&'a ContentsRule),
+    Private(&'a PrivateRule),
     FontPaletteValues(&'a FontPaletteValuesRule),
     CounterStyle(&'a LockedCounterStyleRule),
     Keyframes(&'a LockedKeyframesRule),
@@ -576,6 +601,11 @@ impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
             CssRule::FontFace(r) => CssRuleRef::FontFace(r.as_ref()),
             CssRule::FontFeatureValues(r) => CssRuleRef::FontFeatureValues(r.as_ref()),
             CssRule::Function(r) => CssRuleRef::Function(r.as_ref()),
+            CssRule::Mixin(r) => CssRuleRef::Mixin(r.as_ref()),
+            CssRule::Result(r) => CssRuleRef::Result(r.as_ref()),
+            CssRule::Apply(r) => CssRuleRef::Apply(r.as_ref()),
+            CssRule::Contents(r) => CssRuleRef::Contents(r.as_ref()),
+            CssRule::Private(r) => CssRuleRef::Private(r.as_ref()),
             CssRule::FontPaletteValues(r) => CssRuleRef::FontPaletteValues(r.as_ref()),
             CssRule::CounterStyle(r) => CssRuleRef::CounterStyle(r.as_ref()),
             CssRule::Keyframes(r) => CssRuleRef::Keyframes(r.as_ref()),
@@ -649,19 +679,29 @@ pub enum CssRuleType {
     Location = 29,
     /// `@color-profile` rule.
     ColorProfile = 30,
+    /// `@mixin` rule.
+    Mixin = 31,
+    /// `@result` rule.
+    Result = 32,
+    /// `@apply` rule.
+    Apply = 33,
+    /// `@contents` rule.
+    Contents = 34,
+    /// `@private` rule.
+    Private = 35,
 }
 
 impl CssRuleType {
     /// Returns a bit that identifies this rule type.
     #[inline]
-    pub const fn bit(self) -> u32 {
-        1 << self as u32
+    pub const fn bit(self) -> u64 {
+        1u64 << (self as u32)
     }
 }
 
 /// Set of rule types.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CssRuleTypes(u32);
+pub struct CssRuleTypes(u64);
 
 impl From<CssRuleType> for CssRuleTypes {
     fn from(ty: CssRuleType) -> Self {
@@ -707,13 +747,13 @@ impl CssRuleTypes {
 
     /// Returns all the rules specified in the set.
     #[inline]
-    pub fn bits(self) -> u32 {
+    pub fn bits(self) -> u64 {
         self.0
     }
 
     /// Creates a raw CssRuleTypes bitfield.
     #[inline]
-    pub const fn from_bits(bits: u32) -> Self {
+    pub const fn from_bits(bits: u64) -> Self {
         Self(bits)
     }
 
@@ -766,6 +806,11 @@ impl CssRule {
             CssRule::FontFace(_) => CssRuleType::FontFace,
             CssRule::FontFeatureValues(_) => CssRuleType::FontFeatureValues,
             CssRule::Function(_) => CssRuleType::Function,
+            CssRule::Mixin(_) => CssRuleType::Mixin,
+            CssRule::Result(_) => CssRuleType::Result,
+            CssRule::Apply(_) => CssRuleType::Apply,
+            CssRule::Contents(_) => CssRuleType::Contents,
+            CssRule::Private(_) => CssRuleType::Private,
             CssRule::FontPaletteValues(_) => CssRuleType::FontPaletteValues,
             CssRule::CounterStyle(_) => CssRuleType::CounterStyle,
             CssRule::Keyframes(_) => CssRuleType::Keyframes,
@@ -899,6 +944,11 @@ impl DeepCloneWithLock for CssRule {
             },
             CssRule::FontFeatureValues(ref arc) => CssRule::FontFeatureValues(arc.clone()),
             CssRule::Function(ref arc) => CssRule::Function(arc.clone()),
+            CssRule::Mixin(ref arc) => CssRule::Mixin(arc.clone()),
+            CssRule::Result(ref arc) => CssRule::Result(Arc::new(arc.deep_clone_with_lock(lock, guard))),
+            CssRule::Apply(ref arc) => CssRule::Apply(Arc::new(arc.deep_clone_with_lock(lock, guard))),
+            CssRule::Contents(ref arc) => CssRule::Contents(Arc::new(arc.deep_clone_with_lock(lock, guard))),
+            CssRule::Private(ref arc) => CssRule::Private(Arc::new(arc.deep_clone_with_lock(lock, guard))),
             CssRule::Location(ref arc) => CssRule::Location(arc.clone()),
             CssRule::ColorProfile(ref arc) => CssRule::ColorProfile(arc.clone()),
             CssRule::FontPaletteValues(ref arc) => CssRule::FontPaletteValues(arc.clone()),
@@ -966,6 +1016,11 @@ impl ToCssWithGuard for CssRule {
             CssRule::FontFace(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::FontFeatureValues(ref rule) => rule.to_css(guard, dest),
             CssRule::Function(ref rule) => rule.to_css(guard, dest),
+            CssRule::Mixin(ref rule) => rule.to_css(guard, dest),
+            CssRule::Result(ref rule) => rule.to_css(guard, dest),
+            CssRule::Apply(ref rule) => rule.to_css(guard, dest),
+            CssRule::Contents(ref rule) => rule.to_css(guard, dest),
+            CssRule::Private(ref rule) => rule.to_css(guard, dest),
             CssRule::FontPaletteValues(ref rule) => rule.to_css(guard, dest),
             CssRule::ColorProfile(ref rule) => rule.to_css(guard, dest),
             CssRule::CounterStyle(ref lock) => lock.read_with(guard).to_css(guard, dest),

@@ -700,6 +700,10 @@ impl StylesheetInvalidationSet {
                 // TODO: Maybe track referenced custom-media rules like we do for @keyframe?
                 self.invalidate_fully();
             },
+            Mixin(..) | Apply(..) => {
+                self.invalidate_fully();
+            },
+            Result(..) | Contents(..) | Private(..) => {},
         }
     }
 }

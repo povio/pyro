@@ -29,7 +29,7 @@ impl NestingContext {
     fn parse_relative_for(rule_type: CssRuleType) -> ParseRelative {
         match rule_type {
             CssRuleType::Scope => ParseRelative::ForScope,
-            CssRuleType::Style => ParseRelative::ForNesting,
+            CssRuleType::Style | CssRuleType::Result => ParseRelative::ForNesting,
             _ => ParseRelative::No,
         }
     }
@@ -307,10 +307,10 @@ impl<'a> ParserContext<'a> {
     /// Returns whether !important declarations are forbidden.
     #[inline]
     pub fn allows_important_declarations(&self) -> bool {
-        !self
-            .nesting_context
-            .rule_types
-            .intersects(CssRuleTypes::IMPORTANT_FORBIDDEN)
+        let types = self.nesting_context.rule_types;
+        !types.intersects(CssRuleTypes::IMPORTANT_FORBIDDEN)
+            && !(types.contains(CssRuleType::Mixin) && !types.contains(CssRuleType::Result))
+            && !types.contains(CssRuleType::Private)
     }
 
     /// Returns whether we can parse element-dependent values.

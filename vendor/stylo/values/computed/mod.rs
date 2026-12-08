@@ -264,6 +264,9 @@ pub struct Context<'a> {
 
     /// Caches for evaluation of tree-counting functions.
     pub tree_counting_caches: RefCell<&'a mut TreeCountingCaches>,
+
+    /// Active mixin frame when resolving `@result` declarations expanded from `@apply`.
+    pub(crate) mixin_frame: Option<std::rc::Rc<crate::substitution::function::Frame>>,
 }
 
 impl<'a> Context<'a> {
@@ -298,6 +301,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(ContainerSizeQuery::none()),
             element_context: &DummyElementContext {},
             tree_counting_caches: RefCell::new(&mut tree_counting_caches),
+            mixin_frame: None,
         };
         f(&context)
     }
@@ -341,6 +345,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(container_size_query),
             element_context,
             tree_counting_caches: RefCell::new(&mut tree_counting_caches),
+            mixin_frame: None,
         };
 
         f(&context)
@@ -378,6 +383,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(container_size_query),
             element_context,
             tree_counting_caches: RefCell::new(tree_counting_caches),
+            mixin_frame: None,
         }
     }
 
@@ -407,6 +413,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(container_size_query),
             element_context,
             tree_counting_caches: RefCell::new(tree_counting_caches),
+            mixin_frame: None,
         }
     }
 
@@ -435,6 +442,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(ContainerSizeQuery::none()),
             element_context: &DummyElementContext {},
             tree_counting_caches: RefCell::new(tree_counting_caches),
+            mixin_frame: None,
         }
     }
 

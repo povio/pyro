@@ -1258,7 +1258,17 @@ impl IfPredicate<'_> {
     ) -> KleeneValue {
         match self {
             Self::Style(feature) => {
-                if let Some(frame) = cx.function_frame.clone() {
+                let active_frame = cx.function_frame.clone().or_else(|| {
+                    cx.mixin_frame.clone().filter(|f| match feature {
+                        StyleFeature::Plain(p) => f.has_binding(&p.name),
+                        StyleFeature::Range(r) => {
+                            let mut found = false;
+                            r.for_each_custom_property(&mut |n| found |= f.has_binding(&n));
+                            found
+                        },
+                    })
+                });
+                if let Some(frame) = active_frame {
                     return match feature {
                         StyleFeature::Plain(p) => {
                             if frame.guarded(&p.name) {

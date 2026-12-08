@@ -84,7 +84,7 @@ impl RandomItemFunction {
         let sub_key = context.substitute_declaration_value(&self.key, source)?;
         let parser_context = context.parser_context(&source.url_data);
         let mut indices = EarlyRandomIndices::new(context.early_random_count, context.stylist);
-        indices.function_rule = context.function_frame.as_ref().map(|f| f.rule.as_ref());
+        indices.function_rule = context.function_frame.as_ref().and_then(|f| f.rule.as_deref());
         let parsed_key = parser_context.with_random_scope(context.property_id, Some(&indices), |cx| {
             cx.property_declaration_context
                 .increment_random_count(self.position);

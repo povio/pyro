@@ -157,25 +157,28 @@ impl crate::document::BaseDocument {
         // pyro: the primary styles highlight styles inherit through are about to change.
         self.highlight_style_cache.get_mut().clear();
 
-        // pyro: shadow roots' sheets (`crate::shadow`).
-        self.flush_shadow_styles();
-
         let guard = self.guard.clone();
         let guards = StylesheetGuards {
             author: &guard.read(),
             ua_or_user: &guard.read(),
         };
+        let rebuilds = self.stylist.num_rebuilds();
+        let invalidations = self.stylist.flush(&guards);
+        let doc_rebuilt = self.stylist.num_rebuilds() != rebuilds;
+
+        // pyro: shadow roots' sheets (`crate::shadow`), flushed after document stylist so
+        // shadow `@apply` sees updated document `@mixin`s.
+        self.flush_shadow_styles(doc_rebuilt);
+
         let root = TDocument::as_node(&&self.nodes[self.root_node_id])
             .first_element_child()
             .unwrap()
             .as_element()
             .unwrap();
 
-        let rebuilds = self.stylist.num_rebuilds();
-        let invalidations = self.stylist.flush(&guards);
         // pyro: a rule `counter()` reads may have come, gone or moved between layers
         // (`layout::counters::Lookup`): the walk's texts are made again.
-        if self.generated_counters && self.stylist.num_rebuilds() != rebuilds {
+        if self.generated_counters && doc_rebuilt {
             self.counters_dirty = true;
         }
         invalidations.process_style(root, Some(&self.snapshots));

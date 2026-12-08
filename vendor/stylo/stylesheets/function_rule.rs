@@ -66,7 +66,7 @@ fn invalid() -> ParseError {
     ParseError::custom(StyleParseErrorKind::UnspecifiedError)
 }
 
-fn parse_type(input: &mut Parser) -> Result<Descriptor, ParseError> {
+pub(crate) fn parse_type(input: &mut Parser) -> Result<Descriptor, ParseError> {
     if input.try_parse(|i| i.expect_function_matching("type")).is_ok() {
         return input.parse_nested_block(Descriptor::from_css_parser);
     }

@@ -412,7 +412,7 @@ impl BaseDocument {
     /// Rebuilds the cascade data of the shadow roots whose sheets changed (the shadow trees,
     /// hosts and assigned nodes are restyled), and drops the styles of hosts no longer in the
     /// document.
-    pub(crate) fn flush_shadow_styles(&mut self) {
+    pub(crate) fn flush_shadow_styles(&mut self, doc_rebuilt: bool) {
         if self.nodes.shadow_roots.is_empty() {
             return;
         }
@@ -436,12 +436,53 @@ impl BaseDocument {
         let guard = self.guard.read();
         let mut restyle = Vec::new();
         let mut changed_rules = Vec::new();
-        for (&host, root) in self.nodes.shadow_roots.iter_mut() {
+        if doc_rebuilt {
+            for root in self.nodes.shadow_roots.values_mut() {
+                if root.styles.data.has_apply_or_mixins {
+                    root.styles.stylesheets.force_dirty();
+                }
+            }
+        }
+        let mut hosts: Vec<NodeId> = self.nodes.shadow_roots.keys().copied().collect();
+        hosts.sort_by_key(|&h| {
+            let mut depth = 0usize;
+            let mut cur = self.nodes.get(h).and_then(|n| n.containing_shadow_host_id());
+            while let Some(p) = cur {
+                depth += 1;
+                cur = self.nodes.get(p).and_then(|n| n.containing_shadow_host_id());
+            }
+            depth
+        });
+        let mut rebuilt_hosts: Vec<NodeId> = Vec::new();
+        for host in hosts {
+            let Some(mut root) = self.nodes.shadow_roots.remove(&host) else {
+                continue;
+            };
+            let mut ancestors = Vec::new();
+            let mut cur = self.nodes.get(host).and_then(|n| n.containing_shadow_host_id());
+            while let Some(p) = cur {
+                ancestors.push(p);
+                cur = self.nodes.get(p).and_then(|n| n.containing_shadow_host_id());
+            }
+            if root.styles.data.has_apply_or_mixins
+                && ancestors.iter().any(|h| rebuilt_hosts.contains(h))
+            {
+                root.styles.stylesheets.force_dirty();
+            }
             if root.styles.stylesheets.dirty() {
-                changed_rules.extend(root.styles.flush(&mut self.stylist, &guard).cascade_data_difference.changed_position_try_names);
+                let outer_data: Vec<&style::stylist::CascadeData> = ancestors
+                    .iter()
+                    .filter_map(|h| self.nodes.shadow_roots.get(h).map(|r| &*r.styles.data))
+                    .collect();
+                let inv = style::stylist::with_outer_mixin_maps(&outer_data, &mut self.stylist, |stylist| {
+                    root.styles.flush(stylist, &guard)
+                });
+                changed_rules.extend(inv.cascade_data_difference.changed_position_try_names);
                 restyle.push(host);
+                rebuilt_hosts.push(host);
                 changed_shadow_props = true;
             }
+            self.nodes.shadow_roots.insert(host, root);
         }
         drop(guard);
         if changed_shadow_props {

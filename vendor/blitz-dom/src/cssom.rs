@@ -187,6 +187,11 @@ fn css_rule_interface(rule: &CssRule) -> &'static str {
         CssRule::ViewTransition(_) => "CSSViewTransitionRule",
         CssRule::Location(_) => "CSSLocationRule",
         CssRule::ColorProfile(_) => "CSSColorProfileRule",
+        CssRule::Mixin(_) => "CSSMixinRule",
+        CssRule::Result(_) => "CSSResultRule",
+        CssRule::Apply(_) => "CSSApplyBlockRule",
+        CssRule::Contents(_) => "CSSContentsRule",
+        CssRule::Private(_) => "CSSPrivateRule",
     }
 }
 
