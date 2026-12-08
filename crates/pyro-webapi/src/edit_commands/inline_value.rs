@@ -626,9 +626,11 @@ fn format_run(page: &PageDom, dom: &mut Dom, host: NodeId, text: NodeId, range: 
         }
         if fmt.kind == Kind::Background {
             let style = DeclarationBlock::parse(dom.get_attribute(carrier, "style").ok()?.unwrap_or(""));
-            if style.value("background-color").is_empty() && dom.child_count(carrier).ok()? != 1 {
-                // A partial size carrier keeps
-                // its own extent; paint the selected text inside it.
+            let in_run = |p: Point| p.0 == carrier || dom.contains(carrier, p.0).unwrap_or(false);
+            if dom.child_count(carrier).ok()? != 1
+                && (style.value("background-color").is_empty() || !in_run(range.0) || !in_run(range.1))
+            {
+                // Keep a partial carrier intact and paint the selected text inside it.
                 return wrap(dom, text, fmt);
             }
         }

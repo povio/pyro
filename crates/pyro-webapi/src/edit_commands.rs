@@ -2809,10 +2809,16 @@ fn clear_remaining_font(page: &PageDom, dom: &mut Dom, font: FontToggle, host: N
             alignment::split_edge(dom, outer, text, true, &mut edges)?;
             if declarations.is_empty() {
                 dom.remove_attribute(middle, "style").ok()?;
+                if dom.attributes(middle).ok()?.is_empty() {
+                    indentation::unwrap(dom, middle, &mut edges)?;
+                    parent = outer;
+                } else {
+                    parent = middle;
+                }
             } else {
                 dom.set_attribute(middle, "style", &declarations.css_text()).ok()?;
+                parent = middle;
             }
-            parent = middle;
             if !font.active(&layout.computed_style_value(dom, parent, property)) {
                 return Some(());
             }
