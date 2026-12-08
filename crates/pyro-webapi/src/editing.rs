@@ -1315,6 +1315,7 @@ fn typing_point(page: &PageDom, dom: &Dom, host: NodeId, caret: Point) -> Option
     let parent = dom.parent(caret.0).ok()??;
     let index = dom.index_in_parent(caret.0).ok()?;
     let boundary = (parent, index);
+    let tag = element.local_name().as_ref();
     let layout = page.layout();
     if layout.computed_style_value(dom, caret.0, "display") == "block" {
         return Some(boundary);
@@ -1323,12 +1324,24 @@ fn typing_point(page: &PageDom, dom: &Dom, host: NodeId, caret: Point) -> Option
     // Empty editable inline boxes between the caret and preceding text do
     // not interrupt its formatting. Stop before other hosts or inline boxes
     // that reserve space, such as inline-blocks.
+    let skip_empty_span = matches!(tag, "embed" | "img" | "wbr");
+    let skip_invisible_ws = matches!(tag, "br" | "embed" | "wbr");
+    let mut empty_boundary = None;
     let mut previous = dom.prev_sibling(caret.0).ok().flatten();
     while let Some(node) = previous {
         if editing_host(dom, node) != Some(host) {
             break;
         }
         if is_text(dom, node) {
+            let collapsible_ws = skip_invisible_ws
+                && (whitespace::invisible_formatting_space(page, dom, host, node)
+                    || (matches!(tag, "embed" | "wbr")
+                        && whitespace::collapses(page, dom, node)
+                        && dom.char_data(node).is_ok_and(|s| s.bytes().all(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r')))));
+            if collapsible_ws {
+                previous = dom.prev_sibling(node).ok().flatten();
+                continue;
+            }
             return Some((node, len(dom, node)));
         }
         if !is_container(dom, node) || dom.shadow_root(node).ok().flatten().is_some()
@@ -1345,9 +1358,14 @@ fn typing_point(page: &PageDom, dom: &Dom, host: NodeId, caret: Point) -> Option
             }
             break;
         }
+        if skip_empty_span {
+            if let Ok(idx) = dom.index_in_parent(node) {
+                empty_boundary = Some((parent, idx));
+            }
+        }
         previous = dom.prev_sibling(node).ok().flatten();
     }
-    Some(boundary)
+    Some(empty_boundary.unwrap_or(boundary))
 }
 
 fn enclosing_link(dom: &Dom, host: NodeId, mut node: NodeId) -> Option<NodeId> {
@@ -2703,6 +2721,16 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                 source = dom.parent(source).ok()??;
             }
             if source == host {
+                if let Ok(Some(br)) = dom.child_at(host, to.1) {
+                    if local(dom, br) == "br" && editing_host(dom, br) == Some(host) {
+                        let _ = dom.remove_child(host, br);
+                        return Some(if placeholder_block_in(page, dom, first) {
+                            (first, 0)
+                        } else {
+                            deep_backward(dom, (first, len(dom, first)))
+                        });
+                    }
+                }
                 return None;
             }
             let mut seam = from;
@@ -2932,6 +2960,13 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         dom.remove_node(second).ok()?;
         if let Some(p) = second_parent {
             prune_empty_ancestors(dom, host, first, p);
+        }
+        if !is_text(dom, from.0) && from.1 > 0 && from.1 == len(dom, from.0) {
+            if let Ok(Some(last)) = dom.child_at(from.0, from.1 - 1) {
+                if local(dom, last) == "br" && editing_host(dom, last) == Some(host) {
+                    from = deep_backward(dom, (from.0, from.1 - 1));
+                }
+            }
         }
         whitespace::after_join(page, dom, host, from);
         return Some(from);

@@ -995,9 +995,23 @@ pub(crate) fn selectstart_if_collapsed(page: &Rc<PageDom>, target: NodeId) -> bo
 }
 
 fn select_document(page: &Rc<PageDom>) {
-    let Some(body) = scope_of(page, page.document()) else { return };
-    let n = page.dom.borrow().child_count(body).unwrap_or(0);
-    editing::set_selection(page, (body, 0), (body, n));
+    let target = {
+        let dom = page.dom.borrow();
+        let shadow = dom
+            .focused(page.document())
+            .ok()
+            .flatten()
+            .filter(|_| dom.shadow_root_count() != 0)
+            .and_then(|f| dom.root_node(f, false).ok())
+            .filter(|&r| dom.is_shadow_root(r).unwrap_or(false));
+        shadow.or_else(|| {
+            drop(dom);
+            scope_of(page, page.document())
+        })
+    };
+    let Some(target) = target else { return };
+    let n = page.dom.borrow().child_count(target).unwrap_or(0);
+    editing::set_selection(page, (target, 0), (target, n));
 }
 
 // ----- double and triple click ------------------------------------------------------
@@ -1339,6 +1353,11 @@ fn command_target(page: &PageDom) -> Option<Target> {
         }
         if let Some(h) = editing::editing_host(&dom, f) {
             return Some(Target::Host(h));
+        }
+        if dom.shadow_root_count() != 0
+            && dom.root_node(f, false).is_ok_and(|r| dom.is_shadow_root(r).unwrap_or(false))
+        {
+            return None;
         }
     }
     drop(dom);

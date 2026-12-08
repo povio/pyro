@@ -1030,9 +1030,9 @@ pub(crate) fn range_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, start: Point, e
 /// clipboard-copy-selection-style-opacity): pasted elsewhere, content that faded in its source
 /// would stay faded.
 pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<String> {
-    // Preserve inline styles declared on enclosing inline ancestors (e.g. selecting the text
-    // inside `<span style="font-weight: bold;">`) with their computed values.
-    let wrapper_style = {
+    // Preserve inline styles and inline formatting tags declared on enclosing inline ancestors
+    // (e.g. selecting the text inside `<span style="font-weight: bold;">` or `<b>`) with their computed values.
+    let (wrapper_style, wrapper_tags) = {
         let dom = page.dom.borrow();
         let layout = page.try_layout();
         let common = common_ancestor(&dom, start.0, end.0).ok();
@@ -1041,10 +1041,15 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
             if dom.node_type(c).ok() == Some(NodeType::Element) { Some(c) } else { dom.parent_element(c).ok().flatten() }
         });
         let mut decls = Vec::new();
+        let mut tags = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(cur) = el {
             if crate::editing::is_block(&dom, cur) || Some(cur) == host {
                 break;
+            }
+            let tag = crate::editing::local(&dom, cur);
+            if matches!(tag.as_str(), "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "code" | "mark" | "small" | "sub" | "sup") {
+                tags.push(tag);
             }
             if let Ok(Some(raw)) = dom.get_attribute(cur, "style") {
                 for part in split_style_decls(&raw) {
@@ -1063,7 +1068,7 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
             }
             el = dom.parent_element(cur).ok().flatten();
         }
-        if decls.is_empty() { None } else { Some(format!("{};", decls.join("; "))) }
+        (if decls.is_empty() { None } else { Some(format!("{};", decls.join("; "))) }, tags)
     };
     let mut dom = page.dom.borrow_mut();
     let frag = contents(&mut dom, start, end, false).ok()?;
@@ -1076,11 +1081,16 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
     for (n, style) in restyled {
         let _ = if style.is_empty() { dom.remove_attribute(n, "style").map(|_| ()) } else { dom.set_attribute(n, "style", &style) };
     }
-    let html = dom.inner_html(frag).ok()?;
-    Some(match wrapper_style {
-        Some(style) if !html.is_empty() => format!("<span style=\"{}\">{html}</span>", style.replace('&', "&amp;").replace('"', "&quot;")),
-        _ => html,
-    })
+    let mut html = dom.inner_html(frag).ok()?;
+    if !html.is_empty() {
+        if let Some(style) = wrapper_style {
+            html = format!("<span style=\"{}\">{html}</span>", style.replace('&', "&amp;").replace('"', "&quot;"));
+        }
+        for tag in wrapper_tags {
+            html = format!("<{tag}>{html}</{tag}>");
+        }
+    }
+    Some(html)
 }
 
 /// Declarations split at the `;`s outside strings and parentheses.

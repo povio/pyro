@@ -341,6 +341,14 @@ pub(super) fn deletion_plan(
     // from an anonymous line's end into a child block (`foo{}<p><br>`).
     if p != caret && !rendered(page, dom, p.0) {
         p = caret;
+    } else if backward
+        && !is_text(dom, caret.0)
+        && layout_block_of(page, dom, p.0, host) != layout_block_of(page, dom, caret.0, host)
+        && dom.child_at(caret.0, caret.1).ok().flatten().is_some_and(|n| {
+            local(dom, n) == "br" && editing_host(dom, n) == Some(host)
+        })
+    {
+        p = caret;
     } else if !backward
         && !is_text(dom, caret.0)
         && layout_block_of(page, dom, p.0, host) != layout_block_of(page, dom, caret.0, host)

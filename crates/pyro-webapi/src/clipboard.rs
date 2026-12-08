@@ -199,6 +199,9 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
             } else if action == Action::Cut && matches!(src, Source::Document) {
                 // Chromium cuts only editable content.
                 acted = false;
+            } else if action == Action::Copy && origin == EditSource::Script && !page.hooks().is_none_or(|h| h.is_focused()) {
+                // Scripted `execCommand("copy")` in an unfocused document fires `copy` but does not copy.
+                acted = false;
             } else if action == Action::Cut && matches!(src, Source::EditContext(_)) {
                 // In EditContext, cut leaves DOM and clipboard unchanged and returns true.
                 acted = true;

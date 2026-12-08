@@ -5344,6 +5344,9 @@ fn control_select_move(page: &Rc<PageDom>, m: &MouseInput) {
         if prev != Some((s, e)) || prev_dir != Some(backward) {
             drop(dom);
             crate::editing::queue_control_selectionchange(page, ctrl);
+            if s != e {
+                queue_simple(page, ctrl, "select", true, false);
+            }
         }
     }
 }
