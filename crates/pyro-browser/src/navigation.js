@@ -504,8 +504,9 @@
   // focus away and back still counts as having moved it: `focusEpoch` counts the focus changes.
   let focusEpoch = 0;
   const countFocus = (e) => {
-    // Disabling a focused control blurs it via focus fixup (not a script/user focus move).
-    if (e.type === 'focusout' && e.relatedTarget === null && e.target && e.target.disabled === true) return;
+    // Disabling a focused control or losing window focus to another frame blurs it without the
+    // page moving focus itself.
+    if (e.type === 'focusout' && e.relatedTarget === null && ((e.target && e.target.disabled === true) || !document.hasFocus())) return;
     focusEpoch++;
   };
   addListener.call(window, 'focusin', countFocus, true);
@@ -513,8 +514,10 @@
   const resetFocus = (o) => {
     if (o.handlers.length === 0 || o.event.focusReset === 'manual' || !native.active()) return;
     const active = document.activeElement;
-    const disabledBlur = o.focused && o.focused.disabled === true && (active === null || active === document.body || active === document.documentElement);
-    if (focusEpoch !== o.focusEpoch || (active !== o.focused && !disabledBlur)) return;
+    const bodyActive = active === null || active === document.body || active === document.documentElement;
+    const disabledBlur = o.focused && o.focused.disabled === true && bodyActive;
+    const windowBlur = !document.hasFocus() && bodyActive;
+    if (focusEpoch !== o.focusEpoch || (active !== o.focused && !disabledBlur && !windowBlur)) return;
     // HTML "potentially reset the focus": the document's first autofocus element that can take focus
     // (the autofocus candidates, whatever the document's autofocus processed flag says) gets it;
     // else the focus goes back to the document and the sequential focus navigation starting point
@@ -522,7 +525,8 @@
     for (const el of querySelectorAllF.call(document, '[autofocus]')) {
       if (el.closest('dialog') !== null) continue;
       try {
-        el.focus();
+        if (o.event.userInitiated) native.focusElement(el);
+        else el.focus();
       } catch (e) {
         continue;
       }

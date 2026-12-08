@@ -333,6 +333,15 @@ pub fn focus_element(page: &Rc<PageDom>, el: NodeId) {
     focus_element_with_options(page, el, false);
 }
 
+/// HTML focusing steps for a JS `Element` without script `allow_focus_steps` checks (used by
+/// Navigation API `potentially reset the focus` when the navigation was user-initiated).
+pub fn focus_js_element(s: &pyro_js::Scope<'_>, val: pyro_js::Value<'_>) {
+    let Ok(page) = crate::target::page_of(s) else { return };
+    if let Some(n) = s.unwrap::<crate::node::Node>(val) {
+        focus_element(&page, n.id);
+    }
+}
+
 /// Focus with the already-converted preventScroll option.
 pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll: bool) {
     if let Some(owner) = sibling_page_of(page, el) {

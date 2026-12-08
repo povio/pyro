@@ -2445,6 +2445,54 @@ impl PageNav {
         decision
     }
 
+    /// Same as [`Self::navigation_committed`], but runs `after` in the same JS entry frame as the
+    /// final hook so JSC's microtask checkpoint does not settle intercept handlers before `popstate`.
+    pub(crate) fn navigation_committed_with(&self, navigation_type: &'static str, after: impl FnOnce() + 'static) {
+        if self.navigation_hooks.borrow().is_empty() || self.navigation_api_call.get() || self.navigation_disabled() {
+            after();
+            return;
+        }
+        let hooks = self.navigation_hooks();
+        let after_slot = Rc::new(RefCell::new(Some(after)));
+        let total = hooks.len();
+        for (i, (realm, hook)) in hooks.into_iter().enumerate() {
+            let is_last = i + 1 == total;
+            let Some(realm) = realm.upgrade() else { continue };
+            let Ok(s) = realm.scope() else { continue };
+            let Some(f) = hook.get(&s).as_object() else { continue };
+            if is_last {
+                let slot = after_slot.clone();
+                if let (Ok(wrapper), Ok(after_fn)) = (
+                    s.eval(
+                        "(commit, ty, after) => { try { commit('commit', ty); } finally { after(); } }",
+                        Some("pyro://internal/nav_commit.js"),
+                        1,
+                    ),
+                    s.function("afterCommit", move |s, _this, _a| {
+                        if let Some(cb) = slot.borrow_mut().take() {
+                            cb();
+                        }
+                        Ok(s.undefined())
+                    }),
+                ) {
+                    if let Some(wf) = wrapper.as_object() {
+                        if let Err(e) = wf.call(None, &[f.value(), s.string(navigation_type), after_fn.value()]) {
+                            s.report_exception(&e);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = f.call(None, &[s.string("commit"), s.string(navigation_type)]) {
+                s.report_exception(&e);
+            }
+        }
+        let leftover = after_slot.borrow_mut().take();
+        if let Some(cb) = leftover {
+            cb();
+        }
+    }
+
     /// The navigation the last `navigate` event was for committed in this
     /// document (its URL and entry changed, or an intercepted reload):
     /// `currententrychange`, then the intercept handlers or
@@ -2589,26 +2637,6 @@ impl Browser {
         self.emit(page.page, PageEvent::FrameNavigatedWithinDocument { frame_id, url, kind });
     }
 
-    /// Same-document traversal: `popstate` with the entry's state, then a
-    /// queued `hashchange` when only the fragment changed (HTML "update
-    /// document for history step application").
-    fn fire_popstate(&mut self, page: crate::frames::FrameKey, state: bool, old_url: &str, new_url: &str) {
-        let Some(p) = self.doc(page) else { return };
-        let Some(dom) = p.main_frame.page_dom.clone() else { return };
-        // The event's state is the history state object itself (browsers:
-        // `event.state === history.state`).
-        let nav = p.nav.clone();
-        let state = match (state, p.main_frame.main_realm().and_then(|r| r.scope().ok())) {
-            (true, Some(scope)) => PageNav::state_value(&nav, &scope).ok().map(|v| pyro_js::Persistent::new(&scope, v)),
-            _ => None,
-        };
-        drop(p);
-        pyro_webapi::lifecycle::popstate(&dom, state);
-        if let Some(nav) = self.doc(page).map(|p| p.nav.clone()) {
-            nav.queue_hashchange(old_url, new_url);
-        }
-    }
-
     fn report_navigation_error(&mut self, page: crate::frames::FrameKey, e: &JsError) {
         if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
             if let Ok(scope) = realm.scope() {
@@ -2747,13 +2775,27 @@ fn apply_traversal(
         if pyro_webapi::perf::softnav::ENABLED && pyro_runtime::ambient() != 0 && old_url != entry.url {
             nav.softnav_url_changed(&entry.url, "traverse");
         }
-        nav.navigation_committed("traverse");
-        // HTML "update document for history step application": popstate fires, then the
-        // persisted scroll position is restored, then hashchange (queued) fires. A traversal
-        // the Navigation API intercepted suppresses that restore: navigation.js restores after
-        // its handlers ("process scroll behavior", `scroll: "after-transition"`) or on
-        // `event.scroll()`.
-        b.fire_popstate(page, entry.state.is_some(), &old_url, &entry.url);
+        let pop_dom = b.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        let pop_realm = b.doc(page).and_then(|p| p.main_frame.main_realm().cloned());
+        let pop_state = match (
+            entry.state.is_some(),
+            pop_realm.as_ref().and_then(|r| r.scope().ok()),
+        ) {
+            (true, Some(scope)) => PageNav::state_value(&nav, &scope).ok().map(|v| pyro_js::Persistent::new(&scope, v)),
+            _ => None,
+        };
+        let pop_slot = Rc::new(RefCell::new((pop_dom, pop_state)));
+        let pop_slot_cb = pop_slot.clone();
+        nav.navigation_committed_with("traverse", move || {
+            let (dom, state) = {
+                let mut g = pop_slot_cb.borrow_mut();
+                (g.0.take(), g.1.take())
+            };
+            if let Some(dom) = dom {
+                pyro_webapi::lifecycle::popstate(&dom, state);
+            }
+        });
+        nav.queue_hashchange(&old_url, &entry.url);
         if !intercepted {
             nav.restore_scroll(&entry);
         }
@@ -4278,6 +4320,10 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
         if let Some(page) = nav.page_dom.borrow().upgrade() {
             page.clear_sequential_focus_start();
         }
+        Ok(s.undefined())
+    });
+    native!("focusElement", |s, _nav, a| {
+        pyro_webapi::input::focus_js_element(s, a.get(0));
         Ok(s.undefined())
     });
     // cancelEvent(event): the canceled flag of an event the Navigation API fired (a frame removed
