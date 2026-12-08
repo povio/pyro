@@ -5261,14 +5261,19 @@ pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), N
         }),
         report_only,
     };
-    if let Some(report) = report.filter(|r| r.report_only != EmbedderPolicy::UnsafeNone) {
-        if cors::corp_blocks_under(req, url, headers, report.report_only) {
-            (report.sink)(violation(report, true));
+    let blocked_without_coep = cors::corp_blocks_under(req, url, headers, EmbedderPolicy::UnsafeNone);
+    if !blocked_without_coep {
+        if let Some(report) = report.filter(|r| r.report_only != EmbedderPolicy::UnsafeNone) {
+            if cors::corp_blocks_under(req, url, headers, report.report_only) {
+                (report.sink)(violation(report, true));
+            }
         }
     }
     if cors::corp_blocks(req, url, headers) {
-        if let Some(report) = report {
-            (report.sink)(violation(report, false));
+        if !blocked_without_coep {
+            if let Some(report) = report {
+                (report.sink)(violation(report, false));
+            }
         }
         return Err(corp_blocked());
     }

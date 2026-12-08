@@ -711,6 +711,10 @@ pub struct DocumentState {
     pub(crate) load: Option<loader::DocumentLoad>,
     /// HTML "list of scripts that will execute in order as soon as possible".
     pub(crate) in_order_scripts: loader::InOrderScripts,
+    /// Deferred scripts written via `document.write()` before `document.close()`.
+    pub(crate) written_deferred: std::collections::VecDeque<Rc<RefCell<loader::PendingScript>>>,
+    /// Whether `document.close()` has finished the current script-created parser.
+    pub(crate) written_closed: bool,
     pub(crate) stylesheets: stylesheets::Stylesheets,
     pub(crate) images: images::Images,
     pub(crate) preloads: preload::Preloads,
@@ -2332,6 +2336,8 @@ impl Browser {
                 refresh: Default::default(),
                 _owner_pin: None,
                 in_order_scripts: Default::default(),
+                written_deferred: Default::default(),
+                written_closed: false,
                 required_csp: None,
                 committing_required_csp: None,
                 committing_csp_sandbox: None,
@@ -3240,6 +3246,17 @@ impl Browser {
             }
             None => None,
         };
+        if page.child.is_some()
+            && embedder.as_ref().is_some_and(|(policy, _)| *policy == pyro_net::EmbedderPolicy::UnsafeNone)
+            && self.embedder_policy_blocks_parent(
+                page,
+                &opts.url,
+                self.doc(page).is_some_and(|d| d.main_frame.fullscreen_container.credentialless),
+            )
+        {
+            self.commit_error_document(page, opts, loader_id.clone(), crate::loader::BLOCKED_BY_RESPONSE.into(), history);
+            return Ok(loader_id);
+        }
         // The cross-origin opener policy the new document has, asked before the commit replaces the
         // document that has the current one.
         let coop_blank = self.blank_initiator.take_if(|(target, _)| *target == page && page.child.is_none()).map(|(_, initiator)| {

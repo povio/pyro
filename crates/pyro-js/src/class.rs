@@ -1427,6 +1427,8 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
         jsdef.getProperty = Some(get_property_hook);
         jsdef.setProperty = Some(set_property_hook);
         jsdef.deleteProperty = Some(delete_property_hook);
+    } else if def.hooks.legacy && def.hooks.indexed.is_some() {
+        jsdef.deleteProperty = Some(delete_property_hook);
     }
     if has_hooks {
         jsdef.getPropertyNames = Some(property_names_hook);

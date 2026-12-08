@@ -3026,7 +3026,7 @@ impl Drop for ResourceNode {
     }
 }
 
-struct PendingScript {
+pub(crate) struct PendingScript {
     element: Rc<ResourceNode>,
     ty: ScriptType,
     url: String,
@@ -3847,7 +3847,7 @@ pub(crate) fn integrity_error(
 }
 
 /// Chrome's error for a response that refuses to be framed (CSP `frame-ancestors`).
-const BLOCKED_BY_RESPONSE: &str = "net::ERR_BLOCKED_BY_RESPONSE";
+pub(crate) const BLOCKED_BY_RESPONSE: &str = "net::ERR_BLOCKED_BY_RESPONSE";
 
 /// Whether a document request that failed with `error` (a loader error)
 /// shows Chrome's error document: any network error (`net::ERR_...`) but an
@@ -4209,21 +4209,21 @@ impl Browser {
                         b.navigation_failed(page, &opts, loader_id, BLOCKED_BY_RESPONSE.into());
                         b.close_blocked_popup(page);
                     }
-                    Ok(resource) if b.embedder_policy_blocks(page, &resource) => {
-                        // HTML "check a navigation response's adherence to its embedder policy": a
-                        // frame of a `require-corp` or `credentialless` document refuses a response
-                        // without a COEP of its own; as for `frame-ancestors`, Chrome commits its
-                        // opaque-origin error document.
-                        let required_doc_policy = required_doc_policy.clone();
+                    Ok(resource) if b.frame_ancestors_block(page, &resource) => {
+                        // CSP `frame-ancestors` refuses this frame's ancestors: Chrome commits
+                        // its (opaque-origin) error document instead, and the frame loads.
                         b.prepare_required_csp(page, required_csp, None);
                         if let Some(mut p) = b.doc_mut(page) {
                             p.committing_required_document_policy = required_doc_policy.clone();
                         }
                         b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
                     }
-                    Ok(resource) if b.frame_ancestors_block(page, &resource) => {
-                        // CSP `frame-ancestors` refuses this frame's ancestors: Chrome commits
-                        // its (opaque-origin) error document instead, and the frame loads.
+                    Ok(resource) if b.embedder_policy_blocks(page, &opts, &resource) => {
+                        // HTML "check a navigation response's adherence to its embedder policy": a
+                        // frame of a `require-corp` or `credentialless` document refuses a response
+                        // without a COEP of its own; as for `frame-ancestors`, Chrome commits its
+                        // opaque-origin error document.
+                        let required_doc_policy = required_doc_policy.clone();
                         b.prepare_required_csp(page, required_csp, None);
                         if let Some(mut p) = b.doc_mut(page) {
                             p.committing_required_document_policy = required_doc_policy.clone();
@@ -4488,20 +4488,53 @@ impl Browser {
         }
     }
 
+    /// The embedder policy a local-scheme navigation (`about:blank`, `blob:`, `data:`) inherits
+    /// when `opts` navigates `page` to `url`. Returns `None` when it falls back to the parent's own
+    /// policy container (e.g. `about:srcdoc` or non-document-initiated initial loads), which matches
+    /// the parent and therefore never triggers a parent COEP mismatch.
+    fn local_scheme_embedder_policy(&self, page: FrameKey, opts: &NavigateOpts, url: &str) -> Option<pyro_net::EmbedderPolicy> {
+        if url.starts_with("about:srcdoc") {
+            return None;
+        }
+        if url.starts_with("blob:") {
+            if let Some(dom) = blob_creator(self, page.page, url).and_then(|(host, key)| host.page_dom(key)) {
+                return Some(dom.embedder_policy());
+            }
+        }
+        opts.initiator_csp
+            .as_ref()
+            .filter(|_| self.initiator_owns_origin(page, url, opts.initiator_origin.as_deref()))
+            .map(|csp| csp.embedder_policy)
+    }
+
     /// HTML "check a navigation response's adherence to its embedder policy": whether `resource`, the
     /// response of child frame `page`'s navigation, is refused because the embedding document's
-    /// cross-origin embedder policy is `require-corp` or `credentialless` and the response's is
-    /// `unsafe-none`. A local-scheme document inherits its creator's policy and is not checked.
-    fn embedder_policy_blocks(&self, page: FrameKey, resource: &Resource) -> bool {
-        if page.child.is_none() || resource.embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone || is_local_scheme(&resource.url) {
+    /// cross-origin embedder policy is `require-corp` or `credentialless` and the response's (or
+    /// inherited local-scheme document's) is `unsafe-none`.
+    fn embedder_policy_blocks(&self, page: FrameKey, opts: &NavigateOpts, resource: &Resource) -> bool {
+        if page.child.is_none() {
             return false;
         }
+        let doc_policy = if is_local_scheme(&resource.url) {
+            self.local_scheme_embedder_policy(page, opts, &resource.url)
+        } else {
+            Some(resource.embedder_policy)
+        };
+        if doc_policy != Some(pyro_net::EmbedderPolicy::UnsafeNone) {
+            return false;
+        }
+        self.embedder_policy_blocks_parent(page, &resource.url, resource.ephemeral_jar)
+    }
+
+    /// Parent COEP check and `"navigation"` violation reporting once a child frame navigation's own
+    /// (or inherited) embedder policy is known to be `unsafe-none`.
+    pub(crate) fn embedder_policy_blocks_parent(&self, page: FrameKey, url: &str, ephemeral_jar: bool) -> bool {
         let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return false };
         // A credentialless frame (its container's attribute, or an ancestor's) may embed a document
         // without a COEP under a `require-corp` or `credentialless` parent: its storage and
         // credentials are ephemeral already. That holds only when this navigation really went out with
         // the ephemeral jar, not when the container's attribute changed since the request was made.
-        if resource.ephemeral_jar {
+        if ephemeral_jar {
             return false;
         }
         let parent = host.parent_key(page);
@@ -4516,11 +4549,11 @@ impl Browser {
         // (A Document-Isolation-Policy constrains subresources, not the frames it embeds.)
         let reporting = dom.embedder_reporting();
         if reporting.report_only != pyro_net::EmbedderPolicy::UnsafeNone && !reporting.report_only_dip {
-            queue_violation(&dom, None, "navigation", &resource.url, None, true);
+            queue_violation(&dom, None, "navigation", url, None, true);
         }
         let blocks = dom.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone && !reporting.dip;
         if blocks {
-            queue_violation(&dom, None, "navigation", &resource.url, None, false);
+            queue_violation(&dom, None, "navigation", url, None, false);
         }
         blocks
     }
@@ -7108,6 +7141,8 @@ impl Browser {
         }
         state.main_frame.dom_content_loaded = false;
         state.main_frame.loaded = false;
+        state.written_deferred.clear();
+        state.written_closed = false;
         if let Some(load) = &mut state.load {
             load.dcl_queued = false;
             load.dcl_fired = false;
@@ -7202,6 +7237,8 @@ impl Browser {
             load.dcl_fired = true;
             load.load_fired = true;
         }
+        state.written_deferred.clear();
+        state.written_closed = false;
         state.main_frame.dom_content_loaded = true;
         state.main_frame.loaded = true;
         drop(state);
@@ -7218,6 +7255,45 @@ impl Browser {
     pub(crate) fn finish_written_document(&mut self, page: FrameKey) {
         let Some(mut state) = self.doc_mut(page) else { return };
         if state.main_frame.dom_content_loaded {
+            return;
+        }
+        state.written_closed = true;
+        drop(state);
+        self.run_written_deferred(page);
+    }
+
+    fn run_written_deferred(&mut self, page: FrameKey) {
+        loop {
+            let Some(mut state) = self.doc_mut(page) else { return };
+            if !state.written_closed || state.main_frame.dom_content_loaded {
+                return;
+            }
+            let Some(next) = state.written_deferred.front().cloned() else { break };
+            let source = next.borrow().source.clone();
+            let Some(source) = source else { return };
+            state.written_deferred.pop_front();
+            drop(state);
+            let (ty, url, element, external) = {
+                let n = next.borrow();
+                (n.ty, n.url.clone(), n.element.clone(), n.external)
+            };
+            match source {
+                _ if self.script_moved(page, &element) => {}
+                Ok(text) if ty == ScriptType::Classic => {
+                    self.execute_external(page, &text, &url, &element);
+                    self.script_loaded(page, &element, true);
+                }
+                Ok(text) => {
+                    self.execute_module(page, &text, &url, false, Some(element), external);
+                }
+                Err(e) => {
+                    self.report_load_error(page, &e);
+                    self.script_loaded(page, &element, false);
+                }
+            }
+        }
+        let Some(mut state) = self.doc_mut(page) else { return };
+        if !state.written_closed || state.main_frame.dom_content_loaded {
             return;
         }
         if let Some(load) = &mut state.load {
@@ -7747,8 +7823,26 @@ impl Browser {
         let element = Rc::new(ResourceNode { dom, node });
         let module = info.kind == ScriptKind::Module;
         let kind = if module { ResourceKind::ModuleScript } else { ResourceKind::Script };
+        let defer = !info.async_ && (info.defer || module);
         let u = url.clone();
         let current = bindings.clone();
+        if defer {
+            let ty = if module { ScriptType::Module } else { ScriptType::Classic };
+            let ps = Rc::new(RefCell::new(PendingScript { element, ty, url: u, source: None, external: true }));
+            if let Some(mut state) = self.doc_mut(page) {
+                state.written_deferred.push_back(ps.clone());
+            }
+            self.fetch_element_script(page, url, kind, ScriptFetch::of(&info), move |b, res| {
+                if !b.doc(page).and_then(|p| p.main_frame.page_dom.clone()).is_some_and(|d| Rc::ptr_eq(&d, &current)) {
+                    return;
+                }
+                ps.borrow_mut().source = Some(res);
+                if b.doc(page).is_some_and(|p| p.written_closed) {
+                    b.run_written_deferred(page);
+                }
+            });
+            return;
+        }
         self.fetch_element_script(page, url, kind, ScriptFetch::of(&info), move |b, res| {
             if !b.doc(page).and_then(|p| p.main_frame.page_dom.clone()).is_some_and(|d| Rc::ptr_eq(&d, &current)) {
                 return;

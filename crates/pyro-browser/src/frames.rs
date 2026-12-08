@@ -1498,6 +1498,8 @@ impl FrameHost {
                 committing_required_document_policy: None,
                 nav_required_document_policy: None,
                 in_order_scripts: Default::default(),
+                written_deferred: Default::default(),
+                written_closed: false,
             },
         );
         self.refresh_indices(parent);
@@ -2572,7 +2574,7 @@ impl FrameHost {
     pub(crate) fn owns_realm(&self, key: FrameKey, realm: pyro_js::RealmId) -> bool {
         self.with_frame(key, |f| f.realms.iter().any(|r| r.realm.id() == realm)).unwrap_or(false)
     }
-    fn world_of(&self, source: FrameKey, realm: pyro_js::RealmId) -> Result<Option<String>, JsError> {
+    pub(crate) fn world_of(&self, source: FrameKey, realm: pyro_js::RealmId) -> Result<Option<String>, JsError> {
         self.frame(source)
             .and_then(|f| f.realms.into_iter().find(|r| r.realm.id() == realm))
             .map(|r| r.world)

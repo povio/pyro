@@ -892,6 +892,7 @@ fn buffer_to_response<'s>(
         head.timing.timing_allow_failed,
         body,
         internal_head.as_ref(),
+        None,
     )
     .map_err(|_| format!("The service worker {label} response could not be made"))
 }
@@ -1211,11 +1212,21 @@ fn respond_head(
     // An opaque response hides its headers and URL from script; the ones it came with decide the
     // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
-    if let Some((corp, source_url)) = info.source.as_ref().filter(|_| kind == ResponseKind::Opaque) {
+    let mut report_first_url: Option<pyro_net::Url> = None;
+    if let Some((corp, source_url, first_url)) = info.source.as_ref().filter(|_| kind == ResponseKind::Opaque) {
         if let Some(value) = corp.as_deref().and_then(|c| HeaderValue::from_str(c).ok()) {
             headers.insert(HeaderName::from_static("cross-origin-resource-policy"), value);
         }
         checked = pyro_net::Url::parse(source_url).ok();
+        report_first_url = first_url
+            .as_deref()
+            .and_then(|u| pyro_net::Url::parse(u).ok())
+            .or_else(|| checked.clone());
+    } else if let Some((_, source_url, first_url)) = info.source.as_ref() {
+        report_first_url = first_url
+            .as_deref()
+            .and_then(|u| pyro_net::Url::parse(u).ok())
+            .or_else(|| pyro_net::Url::parse(source_url).ok());
     }
     // Fetch "main fetch": a service worker response whose URL differs from the request's must pass
     // the request's CSP check (as a redirect, ignoring path components), and a no-cors request's
@@ -1227,13 +1238,18 @@ fn respond_head(
         }
         // HTML COEP/DIP `credentialless`: an opaque response loaded with credentials (e.g. by an
         // `unsafe-none` service worker) must still satisfy `Cross-Origin-Resource-Policy`.
-        let corp_request = if kind == ResponseKind::Opaque
+        let credentialless_upgrade = kind == ResponseKind::Opaque
             && !info.credentialless_opaque
-            && request.defaults.embedder_policy == pyro_net::EmbedderPolicy::Credentialless
-        {
-            let mut strict = request.clone();
-            strict.defaults.embedder_policy = pyro_net::EmbedderPolicy::RequireCorp;
-            Some(strict)
+            && request.defaults.embedder_policy == pyro_net::EmbedderPolicy::Credentialless;
+        let corp_request = if credentialless_upgrade || (report_first_url.is_some() && request.defaults.corp_report.is_some()) {
+            let mut adjusted = request.clone();
+            if credentialless_upgrade {
+                adjusted.defaults.embedder_policy = pyro_net::EmbedderPolicy::RequireCorp;
+            }
+            if let (Some(first), Some(report)) = (report_first_url, adjusted.defaults.corp_report.as_mut()) {
+                report.first_url = Some(first);
+            }
+            Some(adjusted)
         } else {
             None
         };

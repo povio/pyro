@@ -253,6 +253,9 @@ struct Stored {
     timing_allow_failed: bool,
     used_credentials: bool,
     internal_head: Option<(u16, Vec<(String, String)>)>,
+    /// Internal response final URL and pre-redirect request URL for network responses.
+    source_url: Option<String>,
+    first_url: Option<String>,
     /// In the pieces the network delivered it in, which whatever else keeps
     /// the response's bytes (the protocol's body store) shares.
     body: Option<Vec<Bytes>>,
@@ -372,6 +375,8 @@ fn begin_put<'s>(
                     timing_allow_failed: snap.timing_allow_failed,
                     used_credentials,
                     internal_head: snap.internal_head,
+                    source_url: snap.source_url,
+                    first_url: snap.first_url,
                     body,
                 };
                 finish(s, Ok(Entry { url, request_url, method, headers, is_reload_navigation, is_history_navigation, response: Arc::new(stored) }));
@@ -493,9 +498,9 @@ fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<V
         s,
         stored.corp.as_deref(),
         &stored.kind,
-        // An opaque response has no URL of its own to read; the request's is where it came from
-        // (what the embedder policy check compares), and `response.url` still reads empty.
-        if stored.kind == "opaque" { request_url } else { &stored.url },
+        // An opaque response has no URL of its own to read; its internal network URL (or the
+        // request's fallback) is kept for CORP checks while `response.url` still reads empty.
+        if stored.kind == "opaque" { stored.source_url.as_deref().unwrap_or(request_url) } else { &stored.url },
         stored.status,
         stored.status_text.clone(),
         stored.headers.clone(),
@@ -503,6 +508,7 @@ fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<V
         stored.timing_allow_failed,
         stored.body.clone(),
         stored.internal_head.as_ref(),
+        stored.first_url.as_deref(),
     )
 }
 
@@ -521,7 +527,8 @@ fn embedder_policy_check(s: &Scope<'_>, page: &Rc<PageDom>, request_url: &str, s
     if enforced == UnsafeNone && report_only == UnsafeNone {
         return Ok(());
     }
-    let Ok(url) = pyro_net::Url::parse(request_url) else { return Ok(()) };
+    let check_url = stored.source_url.as_deref().unwrap_or(request_url);
+    let Ok(url) = pyro_net::Url::parse(check_url) else { return Ok(()) };
     let mut request = pyro_net::Request::get(url.clone(), pyro_net::Destination::Fetch);
     request.mode = pyro_net::RequestMode::NoCors;
     request.origin = s.realm().origin();
@@ -536,12 +543,15 @@ fn embedder_policy_check(s: &Scope<'_>, page: &Rc<PageDom>, request_url: &str, s
             policy
         }
     };
+    let blocked_without_coep = pyro_net::cors::corp_blocks_under(&request, &url, &headers, UnsafeNone);
     let (eff_ro, eff_enforced) = (effective(report_only), effective(enforced));
-    if eff_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_ro) {
+    if !blocked_without_coep && eff_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_ro) {
         crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), true);
     }
     if eff_enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_enforced) {
-        crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), false);
+        if !blocked_without_coep {
+            crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), false);
+        }
         return Err(JsError::Type("Failed to execute 'match' on 'Cache': the cached response is blocked by the Cross-Origin-Embedder-Policy".into()));
     }
     Ok(())
@@ -894,6 +904,8 @@ mod tests {
                 timing_allow_failed: false,
                 used_credentials: false,
                 internal_head: None,
+                source_url: None,
+                first_url: None,
                 body: Some(vec![Bytes::from_static(body)]),
             }),
         })

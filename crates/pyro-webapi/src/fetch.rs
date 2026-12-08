@@ -150,6 +150,8 @@ struct Job {
     held_head: RefCell<Option<ResponseHead>>,
     /// The request's CSP guard: what its redirect checks found is reported as it progresses.
     csp: Option<Arc<pyro_net::csp::RequestCsp>>,
+    /// The pre-redirect URL the fetch started with (for Service Worker CORP `blockedURL`).
+    first_url: pyro_net::Url,
 }
 
 /// Fetch's keepalive quota: the body bytes of a document's keepalive
@@ -1345,6 +1347,7 @@ fn fetch_call<'s>(
                 signature_keys: extras.signature_keys,
                 held_head: RefCell::new(None),
                 csp: request.csp.clone(),
+                first_url: request.url.clone(),
             });
             if job.integrity.is_some() || !job.signature_keys.is_empty() {
                 // Nothing is delivered before the whole body is checked.
@@ -1725,6 +1728,7 @@ fn pump(page_id: u64, id: RequestId) {
             let result = crate::response::wrap(
                 &s,
                 &head,
+                Some(job.first_url.as_str()),
                 job.body.clone(),
                 job.credentials,
                 job.signal.as_ref().map(|v| v.get(&s)),
