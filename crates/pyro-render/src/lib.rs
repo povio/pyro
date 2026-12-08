@@ -3367,6 +3367,11 @@ impl Renderer {
         self.mirrors.get(&page).is_some_and(|m| m.doc.has_content_visibility_auto())
     }
 
+    /// pyro: whether `page`'s document has anchor positioning in use (`BaseDocument::has_anchor_sources`).
+    pub fn has_anchor_sources(&self, page: u64) -> bool {
+        self.mirrors.get(&page).is_some_and(|m| m.doc.has_anchor_sources())
+    }
+
     /// pyro: the nodes (by key) the selection of `page` spans, first and last in tree order: the
     /// `content-visibility: auto` elements holding any of them are relevant to the user
     /// (`BaseDocument::set_cv_selection`); applied by the next [`Self::set_interaction_states`].

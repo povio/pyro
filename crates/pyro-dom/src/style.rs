@@ -2238,6 +2238,11 @@ impl StyleEngine {
         self.external.borrow().as_ref().is_some_and(|(source, _)| source.has_content_visibility_auto())
     }
 
+    /// Whether the layout engine's document has anchor positioning in use (as of its last sync).
+    pub fn has_anchor_sources(&self) -> bool {
+        self.external.try_borrow().ok().is_some_and(|external| external.as_ref().is_some_and(|(source, _)| source.has_anchor_sources()))
+    }
+
     /// pyro: whether `el` skips its own contents (CSS Contain 2 § 4.1): `content-visibility: hidden`
     /// on it, or `auto` while the layout engine finds it not relevant to the user.
     pub fn skips_own_contents(&self, dom: &Dom, el: NodeId) -> bool {

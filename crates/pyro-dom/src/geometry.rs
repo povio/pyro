@@ -1303,6 +1303,11 @@ pub trait GeometrySource {
     fn has_content_visibility_auto(&self) -> bool {
         false
     }
+    /// pyro: whether the document has anchor positioning in use (a named anchor or a popover
+    /// anchor), as of the last sync: an anchor's moving transform then moves what is placed by it.
+    fn has_anchor_sources(&self) -> bool {
+        false
+    }
     /// pyro: whether the element keyed `key` skips its contents as of the last sync, because it
     /// is a `content-visibility: auto` element not relevant to the user (`ancestors`: or an
     /// ancestor skips them, `auto` or `hidden`). One lookup, not a scan of the document.

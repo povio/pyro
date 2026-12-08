@@ -1130,6 +1130,13 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         }
         visit(el, level, effect);
     }
+    // pyro: a moving transform (or other box-moving value) of an anchor moves what is positioned
+    // by it, which can change that box's size (`position-area`): where anchor positioning is in
+    // use, such motion is observed by a ResizeObserver as well (WPT css-anchor-position
+    // `transform-010` to `-017`).
+    if motion.geometry && !motion.resizing && page.layout.try_borrow().is_ok_and(|layout| layout.style().has_anchor_sources()) {
+        motion.resizing = true;
+    }
     motion
 }
 
