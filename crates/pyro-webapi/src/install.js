@@ -859,13 +859,14 @@
   // before the source is); instantiate checks only bytes with a valid import
   // object, so its argument TypeErrors come first (as Chrome) and a compiled
   // Module passes.
-  const wasmStreaming = (read, allowed) => {
+  const wasmStreaming = (read, allowed, wrapImportFn) => {
     const wasm = typeof WebAssembly === 'object' && WebAssembly !== null ? WebAssembly : undefined;
     if (wasm === undefined) return undefined;
     const compile = wasm.compile, instantiate = wasm.instantiate;
     const Module = wasm.Module, CompileError = wasm.CompileError;
     const Promise_ = Promise, then = Promise.prototype.then, construct = Reflect.construct;
     let armed = false;
+    let isWasmFunc = () => false;
     const refusal = (method) => new CompileError(
       `${method}: Refused to compile or instantiate WebAssembly module because neither 'wasm-unsafe-eval' nor 'unsafe-eval' is an allowed source of script in the Content Security Policy`);
     const rejection = (method) => {
@@ -879,6 +880,47 @@
       if (value === null || typeof value !== 'object') return false;
       try { apply(bufferLength, value, []); return true; } catch (_) { return false; }
     };
+    const wrapImports = (importObject) => {
+      if (typeof wrapImportFn !== 'function' || importObject === null || (typeof importObject !== 'object' && typeof importObject !== 'function')) {
+        return importObject;
+      }
+      let out = null;
+      for (const modName of ownKeys(importObject)) {
+        if (typeof modName !== 'string') continue;
+        const modDesc = getOwnPropertyDescriptor(importObject, modName);
+        if (!modDesc || !modDesc.enumerable || !('value' in modDesc)) continue;
+        const modVal = modDesc.value;
+        if (modVal === null || (typeof modVal !== 'object' && typeof modVal !== 'function')) continue;
+        let modOut = null;
+        for (const impName of ownKeys(modVal)) {
+          if (typeof impName !== 'string') continue;
+          const impDesc = getOwnPropertyDescriptor(modVal, impName);
+          if (!impDesc || !impDesc.enumerable || !('value' in impDesc)) continue;
+          const fn = impDesc.value;
+          if (typeof fn === 'function' && !isWasmFunc(fn)) {
+            if (!modOut) {
+              modOut = { __proto__: null };
+              for (const k of ownKeys(modVal)) {
+                const d = getOwnPropertyDescriptor(modVal, k);
+                if (d && d.enumerable && 'value' in d) defineProperty(modOut, k, { __proto__: null, value: d.value, writable: true, enumerable: true, configurable: true });
+              }
+            }
+            defineProperty(modOut, impName, { __proto__: null, value: wrapImportFn(fn), writable: true, enumerable: true, configurable: true });
+          }
+        }
+        if (modOut) {
+          if (!out) {
+            out = { __proto__: null };
+            for (const k of ownKeys(importObject)) {
+              const d = getOwnPropertyDescriptor(importObject, k);
+              if (d && d.enumerable && 'value' in d) defineProperty(out, k, { __proto__: null, value: d.value, writable: true, enumerable: true, configurable: true });
+            }
+          }
+          defineProperty(out, modName, { __proto__: null, value: modOut, writable: true, enumerable: true, configurable: true });
+        }
+      }
+      return out || importObject;
+    };
 
     // `compile` and `instantiate` as they record the modules they make.
     const tracking = {
@@ -889,7 +931,8 @@
       },
       instantiate() {
         const bytes = sourceBytes(arguments[0]);
-        const promise = apply(instantiate, this, arguments);
+        const args = arguments.length >= 2 ? [arguments[0], wrapImports(arguments[1]), ...Array.prototype.slice.call(arguments, 2)] : arguments;
+        const promise = apply(instantiate, this, args);
         return apply(then, promise, [(result) => {
           if (result !== null && typeof result === 'object') {
             if (bytes !== undefined && result.module) track(result.module, bytes);
@@ -1164,6 +1207,7 @@
       setPrototypeOf(WasmFunctionProto, FuncProto);
       defineProperty(WasmFunction, 'length', { __proto__: null, value: 2, configurable: true });
       defineProperty(WasmFunctionProto, toStringTag, { __proto__: null, value: 'WebAssembly.Function', configurable: true });
+      isWasmFunc = (v) => getPrototypeOf(v) === WasmFunctionProto;
       defineProtoMethod(WasmFunctionProto, 'type', function type() {
         const m = apply(wmGet, funcMeta, [this]);
         if (m === undefined) throw new TypeError_('WebAssembly.Function.prototype.type called on incompatible object');

@@ -1551,8 +1551,32 @@ pub(crate) fn install_wasm_streaming(s: &Scope<'_>, factory: Value<'_>) -> JsRes
         let allowed = crate::target::page_of(s).map_or(true, |page| crate::csp::wasm_allowed(&page));
         Ok(s.boolean(allowed))
     })?;
+    let wrap_import_fn = s.function("wrapWasmImport", |s, _, a| {
+        let val = a.get(0);
+        let Some(obj) = val.as_object() else { return Ok(val) };
+        let Some(realm) = s.object_realm(obj.clone()) else { return Ok(val) };
+        let weak_realm = realm.downgrade();
+        let target = pyro_js::Persistent::new(s, obj.value());
+        let wrapped = s.function("wasmImport", move |cs, _this, args| {
+            let arg_vals: Vec<Value<'_>> = (0..args.len()).map(|i| args.get(i)).collect();
+            if let Some(r) = weak_realm.upgrade() {
+                if let Ok(rs) = r.scope() {
+                    let rehomed: Vec<Value<'_>> = arg_vals.iter().map(|v| rs.rehome(*v)).collect();
+                    if let Some(t) = target.get(&rs).as_object() {
+                        let res = t.call(None, &rehomed)?;
+                        return Ok(cs.rehome(res));
+                    }
+                }
+            }
+            if let Some(t) = target.get(cs).as_object() {
+                return t.call(None, &arg_vals);
+            }
+            Ok(cs.undefined())
+        })?;
+        Ok(wrapped.value())
+    })?;
     let factory = factory.as_object().ok_or_else(|| JsError::Type("install.js wasmStreaming".into()))?;
-    let arm = factory.call(None, &[read.value(), allowed.value()])?;
+    let arm = factory.call(None, &[read.value(), allowed.value(), wrap_import_fn.value()])?;
     // Kept on the realm's module holder (its navigator): the global is a JSAPIGlobalObject,
     // which takes no hidden properties.
     if arm.as_object().is_some() {

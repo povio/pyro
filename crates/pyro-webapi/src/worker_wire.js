@@ -240,6 +240,11 @@
                     if (forStorage) fail('SharedArrayBuffer cannot be serialized for storage');
                     return '["B",' + host(source, 32) + ']';
                 }
+                case '[object WebAssembly.Memory]': {
+                    if (call(objectTag, source.buffer) !== '[object SharedArrayBuffer]') fail('Object type is not supported');
+                    if (forStorage) fail('SharedArrayBuffer cannot be serialized for storage');
+                    return '["B",' + host(source, 32) + ']';
+                }
                 case '[object DOMPoint]': case '[object DOMPointReadOnly]':
                 case '[object DOMRect]': case '[object DOMRectReadOnly]':
                 case '[object DOMMatrix]': case '[object DOMMatrixReadOnly]': case '[object DOMQuad]': {

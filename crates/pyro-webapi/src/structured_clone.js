@@ -286,6 +286,16 @@
                     if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 1, true);
                     return remember(source, source);
                 }
+                if (kind === '[object WebAssembly.Memory]') {
+                    if (call(objectTag, source.buffer) !== '[object SharedArrayBuffer]')
+                        fail('Object type is not supported');
+                    if (forStorage)
+                        fail('Object cannot be serialized for storage');
+                    if (!globalThis.crossOriginIsolated)
+                        fail('Shared WebAssembly.Memory cannot be cloned without cross-origin isolation');
+                    if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 1, true);
+                    return remember(source, source);
+                }
                 // A WebAssembly.Module is serializable within its agent cluster (HTML "serializable
                 // objects"): the copy is a new module of the same bytes. The message then stays
                 // serialized until it is delivered (`clusterBound`), where deserializing it checks
