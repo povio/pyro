@@ -4668,6 +4668,25 @@ impl Renderer {
         }).collect()
     }
 
+    /// Placed in-flow `grid-lanes` items with track starts and unfragmented local coordinates.
+    pub fn grid_lanes_items(&self, page: u64, owner: u64) -> Vec<(u64, u16, u16, f32, f32)> {
+        let Some(mirror) = self.mirrors.get(&page) else { return Vec::new() };
+        let items = mirror.node(owner).and_then(|id| mirror.doc.get_node(id)).and_then(|node| node.placed_grid_items());
+        items.into_iter().flatten().filter_map(|item| {
+            let child_id = blitz_dom::NodeId::from_u64(item.node.into());
+            let key = mirror.key_of(child_id)?;
+            let loc = mirror.doc.get_node(child_id)?.final_layout().location;
+            Some((key, item.row_start, item.column_start, loc.x, loc.y))
+        }).collect()
+    }
+
+    /// Vertical inset (CSS px) past a scrolling `<fieldset>`'s top border occupied by its rendered `<legend>`.
+    pub fn fieldset_legend_extra(&self, page: u64, owner: u64) -> f64 {
+        let Some(mirror) = self.mirrors.get(&page) else { return 0.0 };
+        let Some(id) = mirror.node(owner) else { return 0.0 };
+        crate::geometry::fieldset_legend_extra(&mirror.doc, id)
+    }
+
     pub fn css_animation_frames(&self, page: u64, key: u64, name: &str) -> Option<Vec<pyro_dom::animation::CssKeyframeStep>> {
         let mirror = self.mirrors.get(&page)?;
         mirror.doc.css_animation_frames(mirror.node(key)?, name)

@@ -1614,6 +1614,14 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.grid_item_starts(self.page, owner))).unwrap_or_default())
     }
 
+    fn grid_lanes_items(&self, owner: u64) -> Vec<(u64, u16, u16, f32, f32)> {
+        RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.grid_lanes_items(self.page, owner))).unwrap_or_default())
+    }
+
+    fn fieldset_legend_extra(&self, owner: u64) -> f64 {
+        RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.fieldset_legend_extra(self.page, owner))).unwrap_or(0.0))
+    }
+
     fn css_animation_frames(&self, key: u64, name: &str) -> Option<Vec<pyro_dom::animation::CssKeyframeStep>> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.css_animation_frames(self.page, key, name))
     }

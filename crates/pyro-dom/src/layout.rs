@@ -7619,10 +7619,15 @@ impl Layout {
         let (width, height) = self.untransformed_size(dom, node);
         let sx = scale(container.width, width);
         let sy = scale(container.height, height);
+        let legend_extra = if dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "fieldset") {
+            self.synced_geometry_source(dom).map_or(0.0, |s| s.fieldset_legend_extra(crate::snapshot::render_key(node)))
+        } else {
+            0.0
+        };
         (
             (target.left() - container.left()) / sx - self.client_left(dom, node),
             target.width / sx,
-            (target.top() - container.top()) / sy - self.client_top(dom, node),
+            (target.top() - container.top()) / sy - self.client_top(dom, node) - legend_extra,
             target.height / sy,
         )
     }

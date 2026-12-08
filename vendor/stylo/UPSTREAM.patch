@@ -26202,7 +26202,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +}
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-12-08 10:29:59
++++ b/values/specified/box.rs	2026-12-08 10:43:52
 @@ -11,11 +11,11 @@
  pub use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
  use crate::values::CustomIdent;
@@ -27081,7 +27081,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,29 +1181,105 @@
+@@ -801,31 +1181,107 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -27135,8 +27135,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[cfg(feature = "servo")]
 +    #[css(skip)]
 +    WebkitBaselineMiddle,
-+}
-+
+ }
+ 
 +#[cfg(feature = "servo")]
 +impl AlignmentBaseline {
 +    /// pyro: the value `vertical-align` sets for a keyword of this longhand (see
@@ -27189,9 +27189,11 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            Self::WebkitBaselineMiddle => "-webkit-baseline-middle",
 +        })
 +    }
- }
- 
++}
++
  /// A specified value for the `baseline-source` property.
+ /// https://drafts.csswg.org/css-inline-3/#baseline-source
+ #[derive(
 @@ -889,6 +1345,8 @@
      Block,
      Inline,
@@ -27210,15 +27212,34 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1093,6 +1551,35 @@
- pub enum ScrollSnapStop {
-     Normal,
+@@ -1095,6 +1553,9 @@
      Always,
-+}
-+
+ }
+ 
 +/// pyro: the `scroll-initial-target` property (CSS Scroll Snap 2): `none | nearest`. With
 +/// `nearest`, the element's nearest scroll container starts scrolled to it.
 +/// https://drafts.csswg.org/css-scroll-snap-2/#scroll-initial-target
+ #[allow(missing_docs)]
+ #[derive(
+     Clone,
+@@ -1102,6 +1563,8 @@
+     Debug,
+     Deserialize,
+     Eq,
++    FromPrimitive,
++    Hash,
+     MallocSizeOf,
+     Parse,
+     PartialEq,
+@@ -1114,6 +1577,30 @@
+     ToTyped,
+ )]
+ #[repr(u8)]
++pub enum ScrollInitialTarget {
++    None,
++    Nearest,
++}
++
 +#[allow(missing_docs)]
 +#[derive(
 +    Clone,
@@ -27226,8 +27247,6 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    Debug,
 +    Deserialize,
 +    Eq,
-+    FromPrimitive,
-+    Hash,
 +    MallocSizeOf,
 +    Parse,
 +    PartialEq,
@@ -27240,19 +27259,14 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    ToTyped,
 +)]
 +#[repr(u8)]
-+pub enum ScrollInitialTarget {
-+    None,
-+    Nearest,
- }
- 
- #[allow(missing_docs)]
+ pub enum OverscrollBehavior {
+     Auto,
+     Contain,
 @@ -1336,11 +1823,17 @@
      ToShmem,
      ToTyped,
  )]
 -#[css(bitflags(single = "none,auto,manipulation", mixed = "pan-x,pan-y,pinch-zoom"))]
--#[repr(C)]
--pub struct TouchAction(u8);
 +// pyro: `pan-left`, `pan-right`, `pan-up` and `pan-down` too (Pointer Events 3, as Chromium):
 +// `[pan-x | pan-left | pan-right] || [pan-y | pan-up | pan-down] || pinch-zoom`.
 +#[css(bitflags(
@@ -27260,7 +27274,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    mixed = "pan-x,pan-left,pan-right,pan-y,pan-up,pan-down,pinch-zoom",
 +    validate_mixed = "Self::validate_mixed_flags",
 +))]
-+#[repr(C)]
+ #[repr(C)]
+-pub struct TouchAction(u8);
 +pub struct TouchAction(u16);
  bitflags! {
 -    impl TouchAction: u8 {
@@ -27648,10 +27663,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToComputedValue,
      ToCss,
      ToResolvedValue,
-@@ -2293,6 +3005,15 @@
+@@ -2291,6 +3003,15 @@
+ pub enum ScrollBehavior {
+     Auto,
      Smooth,
- }
- 
++}
++
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq,
 +         Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27659,11 +27676,9 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum ScrollAxisLock {
 +    Auto,
 +    None,
-+}
-+
+ }
+ 
  /// https://drafts.fxtf.org/compositing/#isolation
- #[allow(missing_docs)]
- #[derive(
 @@ -2320,6 +3041,48 @@
      Isolate,
  }
@@ -27722,10 +27737,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2488,6 +3251,39 @@
+@@ -2486,8 +3249,44 @@
+ pub enum ImageOrientation {
+     FromImage,
      None,
- }
- 
++}
++
 +/// CSS Display 4 reading-flow keyword selected on a container.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27738,6 +27755,9 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    GridRows,
 +    GridColumns,
 +    GridOrder,
++    GridLanesFlow,
++    GridLanesTrack,
++    GridLanesOrder,
 +}
 +
 +/// Whether the element's text is rendered aurally (CSS Speech Level 1).
@@ -27748,8 +27768,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    Auto,
 +    Never,
 +    Always,
-+}
-+
+ }
+ 
 +/// Controls interpolation between intrinsic sizing keywords and numeric sizes.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq, Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27762,7 +27782,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
  #[allow(missing_docs)]
  #[derive(
-@@ -2629,3 +3425,131 @@
+@@ -2629,3 +3428,131 @@
      Ltr,
      Rtl,
  }

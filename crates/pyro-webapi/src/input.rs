@@ -2283,6 +2283,13 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             {
                 return;
             }
+            // A tabs-mode `::scroll-marker` group also takes arrow keys before Playwright's macOS
+            // editing commands (`moveRight`, ...) turn them into viewport/container scrolls.
+            if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
+                && scroll_marker_key_action(page, target, &k.key)
+            {
+                return;
+            }
             // So do the value-changing keys of form controls (radio buttons, range and number
             // inputs, selects): those commands would move a caret instead.
             if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) && control_key_action(page, target, &k.key) {
@@ -2501,11 +2508,6 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
         && focusgroup_key_action(page, target, &k.key)
-    {
-        return;
-    }
-    if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
-        && scroll_marker_key_action(page, target, &k.key)
     {
         return;
     }

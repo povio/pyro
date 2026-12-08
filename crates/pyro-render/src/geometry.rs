@@ -1188,16 +1188,7 @@ impl Geometry {
         // pyro: HTML § 15.3.13: a scrolling `<fieldset>`'s anonymous scrollable content box
         // excludes its rendered `<legend>`, so the legend's height past the top border is not
         // part of `scrollHeight`.
-        let legend_extra = if node.primary_styles().is_some_and(|s| {
-            !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
-        }) {
-            doc.fieldset_rendered_legend(id).and_then(|lid| doc.get_node(lid)).map_or(0.0, |legend| {
-                let ll = legend.unrounded_layout();
-                ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
-            })
-        } else {
-            0.0
-        };
+        let legend_extra = fieldset_legend_extra(doc, id);
         let scroll_height = if measure_height_from_bottom {
             client_height.max((l.size.height - l.border.bottom - g.3) as f64 - o.y0)
         } else {
@@ -3266,4 +3257,20 @@ pub(crate) fn hidden_by_clamp(doc: &blitz_dom::BaseDocument, id: blitz_dom::Node
         current = node.layout_parent.get().and_then(|parent| doc.get_node(parent));
     }
     false
+}
+
+/// pyro: HTML § 15.3.13: vertical offset past a scrolling `<fieldset>`'s top border occupied
+/// by its rendered `<legend>`.
+pub(crate) fn fieldset_legend_extra(doc: &BaseDocument, id: NodeId) -> f64 {
+    let Some(node) = doc.get_node(id) else { return 0.0 };
+    if !node.primary_styles().is_some_and(|s| {
+        !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
+    }) {
+        return 0.0;
+    }
+    let l = doc.physical_unrounded_layout(id);
+    doc.fieldset_rendered_legend(id).and_then(|lid| doc.get_node(lid)).map_or(0.0, |legend| {
+        let ll = legend.unrounded_layout();
+        ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
+    })
 }

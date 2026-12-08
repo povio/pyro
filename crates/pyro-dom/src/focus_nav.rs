@@ -162,6 +162,10 @@ use style::values::computed::ReadingFlow;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use rustc_hash::FxHashMap;
 
+fn is_order_flow(flow: ReadingFlow) -> bool {
+    matches!(flow, ReadingFlow::GridOrder | ReadingFlow::GridLanesOrder)
+}
+
 /// Per-navigation readback. It expires before listeners can mutate the DOM or styles.
 struct FocusNavigation<'a> {
     dom: &'a Dom,
@@ -209,9 +213,10 @@ impl<'a> FocusNavigation<'a> {
                 let display = s.get_box().display;
                 match (s.get_position().reading_flow, display.inside()) {
                     (ReadingFlow::SourceOrder, DisplayInside::Flow) if display.outside() == DisplayOutside::Block => ReadingFlow::SourceOrder,
-                    (ReadingFlow::SourceOrder, DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid) => ReadingFlow::SourceOrder,
+                    (ReadingFlow::SourceOrder, DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) => ReadingFlow::SourceOrder,
                     (f @ (ReadingFlow::FlexFlow | ReadingFlow::FlexVisual), DisplayInside::Flex) => f,
                     (f @ (ReadingFlow::GridOrder | ReadingFlow::GridRows | ReadingFlow::GridColumns), DisplayInside::Grid) => f,
+                    (f @ (ReadingFlow::GridLanesOrder | ReadingFlow::GridLanesTrack), DisplayInside::GridLanes) => f,
                     _ => ReadingFlow::Normal,
                 }
             });
@@ -219,10 +224,10 @@ impl<'a> FocusNavigation<'a> {
             break flow;
         };
         if contents.is_empty() { return result; }
-        let inherited = if result == ReadingFlow::GridOrder { result } else { ReadingFlow::Normal };
+        let inherited = if is_order_flow(result) { result } else { ReadingFlow::Normal };
         for item in contents {
             self.flows.borrow_mut().insert(item, inherited);
-            if inherited == ReadingFlow::GridOrder { self.grid_contents.borrow_mut().insert(item); }
+            if is_order_flow(inherited) { self.grid_contents.borrow_mut().insert(item); }
         }
         inherited
     }
@@ -239,7 +244,7 @@ impl<'a> FocusNavigation<'a> {
     }
 
     fn is_grid_contents(&self, i: u32) -> bool {
-        self.flow(i) == ReadingFlow::GridOrder && self.grid_contents.borrow().contains(&i)
+        is_order_flow(self.flow(i)) && self.grid_contents.borrow().contains(&i)
     }
 
     fn roots(&self, owner: u32) -> Vec<u32> {
@@ -295,20 +300,47 @@ impl<'a> FocusNavigation<'a> {
                 }
             }
         }
+        if flow == ReadingFlow::GridLanesTrack {
+            let container = self.id_of(owner);
+            if let (Some(style), Some(source)) = (layout.style().stylo_style(self.dom, container), layout.synced_geometry_source(self.dom)) {
+                use style::values::specified::position::GridLanesDirection;
+                let pos = style.get_position();
+                let is_rows = if pos.grid_lanes_direction.contains(GridLanesDirection::ROW) {
+                    true
+                } else if pos.grid_lanes_direction.contains(GridLanesDirection::COLUMN) {
+                    false
+                } else {
+                    matches!(pos.grid_template_columns, style::values::computed::GridTemplateComponent::None)
+                        && !matches!(pos.grid_template_rows, style::values::computed::GridTemplateComponent::None)
+                };
+                let ltr = style.writing_mode.is_bidi_ltr();
+                for (key, row, column, x, y) in source.grid_lanes_items(crate::snapshot::render_key(container)) {
+                    let track = usize::from(if is_rows { row } else { column });
+                    let coord = if is_rows {
+                        if ltr { f64::from(x) } else { -f64::from(x) }
+                    } else {
+                        f64::from(y)
+                    };
+                    let stack = ((coord * 16.0) + 1e7).clamp(0.0, usize::MAX as f64 - 1.0).round() as usize;
+                    placements.insert(key, (track, stack));
+                }
+            }
+        }
         roots.sort_by_cached_key(|&i| {
             let id = self.id_of(i);
             let style = layout.style().stylo_style(self.dom, id);
-            if flow == ReadingFlow::GridOrder && style.as_ref().is_some_and(|s| s.get_box().display.inside() == DisplayInside::Contents) {
+            if is_order_flow(flow) && style.as_ref().is_some_and(|s| s.get_box().display.inside() == DisplayInside::Contents) {
                 if let Some((reading, order)) = self.contents_order(i, layout) { return (false, reading, (0, 0), order); }
             }
             let reading = style.as_ref().map_or(0, |s| s.get_position().reading_order);
             // CSS Display 4 reading-flow: a box out of the grid's flow (absolutely positioned) is
             // no grid item: it is visited after every item that is in flow, in DOM order within
             // its `reading-order` (its `order` does not place it).
-            let out_of_flow = flow == ReadingFlow::GridOrder
+            let out_of_flow = is_order_flow(flow)
                 && style.as_ref().is_some_and(|s| s.get_box().position.is_absolutely_positioned());
             let order = if flow == ReadingFlow::SourceOrder || out_of_flow { 0 } else { style.as_ref().map_or(0, |s| s.get_position().order) };
-            let position = placements.get(&crate::snapshot::render_key(id)).copied().unwrap_or_default();
+            let default_pos = if flow == ReadingFlow::GridLanesTrack { (usize::MAX, usize::MAX) } else { (0, 0) };
+            let position = placements.get(&crate::snapshot::render_key(id)).copied().unwrap_or(default_pos);
             (out_of_flow, reading, position, order)
         });
     }
@@ -316,7 +348,7 @@ impl<'a> FocusNavigation<'a> {
     fn is_scope_owner(&self, i: u32) -> bool {
         self.n(i).element().is_some_and(|e| e.shadow_root != NIL) || self.is_slot(i)
             || self.flow(i) != ReadingFlow::Normal || self.flow(self.n(i).parent) != ReadingFlow::Normal
-            || self.flow(self.flat_parent(i)) == ReadingFlow::GridOrder
+            || is_order_flow(self.flow(self.flat_parent(i)))
             || self.invoked_popover(i).is_some()
     }
 
@@ -376,7 +408,7 @@ impl<'a> FocusNavigation<'a> {
     fn scope_items_ordered(&self, owner: u32, sort_tabindex: bool) -> Vec<u32> {
         let flow = self.flow(owner);
         let mut roots = self.roots(owner);
-        if flow == ReadingFlow::GridOrder && roots.iter().any(|&i| self.is_slot(i) && self.is_grid_contents(i)) {
+        if is_order_flow(flow) && roots.iter().any(|&i| self.is_slot(i) && self.is_grid_contents(i)) {
             let mut expanded = Vec::new();
             let mut pending = roots.into_iter().rev().collect::<Vec<_>>();
             while let Some(i) = pending.pop() {

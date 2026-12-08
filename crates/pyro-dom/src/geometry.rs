@@ -1133,6 +1133,10 @@ pub trait GeometrySource {
 
     fn grid_item_starts(&self, _owner: u64) -> Vec<(u64, u16, u16)> { Vec::new() }
 
+    fn grid_lanes_items(&self, _owner: u64) -> Vec<(u64, u16, u16, f32, f32)> { Vec::new() }
+
+    fn fieldset_legend_extra(&self, _owner: u64) -> f64 { 0.0 }
+
     fn css_animation_frames(&self, _key: u64, _name: &str) -> Option<Vec<crate::animation::CssKeyframeStep>> { None }
 
     /// The keyframes of `name` on the view-transition pseudo-element `pseudo` (as script spells it) of the transition rooted at `root`.

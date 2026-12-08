@@ -3263,6 +3263,9 @@ pub enum ReadingFlow {
     GridRows,
     GridColumns,
     GridOrder,
+    GridLanesFlow,
+    GridLanesTrack,
+    GridLanesOrder,
 }
 
 /// Whether the element's text is rendered aurally (CSS Speech Level 1).
