@@ -359,6 +359,11 @@ pub struct PageNav {
     /// when it was asked for. HTML "navigate" clears the lazy load
     /// resumption steps then, so a `src` set after it still lazy loads.
     pub(crate) lazy_cancel_limit: Cell<Option<u64>>,
+    /// Highest `attributes_queued` ordinal cancelled by a synchronous fragment
+    /// navigation on this frame.
+    pub(crate) lazy_cancel_before: Cell<u64>,
+    /// `attributes_run` ordinal of the most recent `defer_lazy_frame` deferral.
+    pub(crate) lazy_deferred_run: Cell<u64>,
     /// A traversal to another document's entry under way: the index it left,
     /// the document it left and the page's step before it, restored if no
     /// document commits.
@@ -487,6 +492,8 @@ impl PageNav {
             attributes_queued: Cell::new(0),
             attributes_run: Cell::new(0),
             lazy_cancel_limit: Cell::new(None),
+            lazy_cancel_before: Cell::new(0),
+            lazy_deferred_run: Cell::new(0),
             traversal_from: Cell::new(None),
             container_policy_pending: Cell::new(None),
             container_policy: Cell::new(None),
@@ -1656,7 +1663,10 @@ impl PageNav {
             // load resumption steps are kept, so the check's navigation to `src` still happens
             // (WPT iframe-loading-lazy-reload-location-reload, -navigation-reload).
             if history == HistoryHandling::Reload
-                && b.page(page.page).is_some_and(|p| p.frames.lazy_frames.borrow().iter().any(|(k, _)| *k == page))
+                && b.page(page.page).is_some_and(|p| {
+                    p.frames.lazy_frames.borrow().iter().any(|(k, _)| *k == page)
+                        || p.frames.lazy_approved.borrow().iter().any(|(k, _)| *k == page)
+                })
             {
                 return;
             }
@@ -2124,11 +2134,31 @@ impl PageNav {
             NavigateDecision::Proceed => {}
         }
         self.same_document(target.as_str(), None, kind);
+        self.cancel_lazy_fragment();
         self.scroll_to_fragment_or_text(&target, directives.as_deref());
         self.navigation_committed(navigation_type);
         self.fire_fragment_popstate();
         self.queue_hashchange(current.as_str(), target.as_str());
         true
+    }
+
+    fn cancel_lazy_fragment(&self) {
+        let attributes_queued = self.attributes_queued.get();
+        if attributes_queued > self.lazy_cancel_before.get() {
+            self.lazy_cancel_before.set(attributes_queued);
+        }
+        let page = self.page;
+        let frame_id = self.frame_id.clone();
+        self.sched.post(TaskSource::Navigation, move |b| {
+            let Some(key) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
+            if let Some(d) = b.doc(key) {
+                d.nav.lazy_cancel_limit.set(Some(attributes_queued));
+            }
+            b.cancel_lazy_frame(key);
+            if let Some(d) = b.doc(key) {
+                d.nav.lazy_cancel_limit.set(None);
+            }
+        });
     }
 
     /// URL Fragment Text Directives: a same-document navigation's directive (`:~:text=...`)
@@ -3130,6 +3160,7 @@ fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source: NavSo
             // HTML "navigate": the document's own URL is a replace.
             let kind = if replace || same_url { SameDocumentKind::Replace } else { SameDocumentKind::Fragment };
             nav.same_document(target.as_str(), None, kind);
+            nav.cancel_lazy_fragment();
             nav.scroll_to_fragment_or_text(&target, directives.as_deref());
             nav.navigation_committed(navigation_type);
             nav.fire_fragment_popstate();

@@ -692,6 +692,9 @@ pub struct DocumentState {
     pub(crate) pending_loader: Option<LoaderId>,
     /// Container attribute processing queued before its navigation has a loader.
     pub(crate) pending_frame_attributes: usize,
+    /// Current/pending navigation was deferred as `loading="lazy"`, so it does
+    /// not delay the parent document's `load` event.
+    pub(crate) lazy_navigation: bool,
     pub(crate) pending_cancel: Option<ResourceCancellation>,
     /// The loader and URL of `pending_loader` when the frame's scripts
     /// started it, which `document.open()` stops (HTML "stop loading").
@@ -2270,6 +2273,7 @@ impl Browser {
                 main_frame: frame,
                 pending_loader: None,
                 pending_frame_attributes: 0,
+                lazy_navigation: false,
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,

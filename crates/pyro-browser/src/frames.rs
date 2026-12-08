@@ -1408,6 +1408,7 @@ impl FrameHost {
                 nav: nav.clone(),
                 pending_loader: None,
                 pending_frame_attributes: 0,
+                lazy_navigation: false,
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,
@@ -1523,7 +1524,9 @@ impl FrameHost {
                 self.emit(PageEvent::FrameLoaded { frame_id, loader_id: lid.clone(), timestamp });
                 nav.notify_timeline("navigation");
                 if let Some(parent_dom) = ancestor.page_dom {
-                    document.run_iframe_load(|| pyro_webapi::lifecycle::resource_loaded(&parent_dom, node, true));
+                    if explicit || !is_lazy_iframe(&self.dom.borrow(), node) {
+                        document.run_iframe_load(|| pyro_webapi::lifecycle::resource_loaded(&parent_dom, node, true));
+                    }
                 }
                 self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| b.watch_network_idle(key, lid));
             } else {
@@ -3602,11 +3605,19 @@ impl Browser {
         let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
         // The cancel marker belongs to this queued processing: taken before any early return, so
         // a stale one cannot swallow a later lazy navigation of the frame.
-        let lazy_cancelled = {
+        let (lazy_cancelled, from_fragment) = {
             let mut cancelled = host.lazy_cancelled.borrow_mut();
-            cancelled.iter().position(|k| *k == key).map(|i| cancelled.remove(i)).is_some()
+            let from_list = cancelled.iter().position(|k| *k == key).map(|i| cancelled.remove(i)).is_some();
+            let from_fragment = self.doc(key).is_some_and(|d| d.nav.attributes_run.get() <= d.nav.lazy_cancel_before.get());
+            (from_list || from_fragment, from_fragment)
         };
-        let Some(frame) = host.frame(key).filter(|f| &f.loader_id == loader || f.unreachable.is_some()) else { return };
+        let Some(frame) = host.frame(key).filter(|f| {
+            &f.loader_id == loader
+                || f.unreachable.is_some()
+                || host.lazy_approved.borrow().iter().any(|(k, _)| *k == key)
+        }) else {
+            return;
+        };
         let Some(owner) = frame.owner else { return };
         let Some(parent) = frame.parent.as_ref().and_then(|id| host.key(id)).and_then(|key| host.frame(key)) else {
             return;
@@ -3615,6 +3626,9 @@ impl Browser {
             return;
         }
         let Some(lazy_request) = self.defer_lazy_frame(&host, key, owner, parent.page_dom.as_deref(), lazy_cancelled) else {
+            if from_fragment && self.doc(key).is_some_and(|d| !d.main_frame.dom_content_loaded && d.nav.is_initial_blank()) {
+                self.finish_blank_document(key);
+            }
             return;
         };
         host.attribute_navigation.borrow_mut().push(key);
@@ -3802,6 +3816,19 @@ impl Browser {
                 Ok(())
             } else {
                 // The container's `referrerpolicy`, else its document's policy (the request's client).
+                if url.split('#').next() != Some("about:blank") {
+                    let mut ancestor = host.parent_key(key);
+                    loop {
+                        if host.nav(ancestor).is_some_and(|nav| nav.url().split('#').next() == url.split('#').next()) {
+                            return;
+                        }
+                        let next = host.parent_key(ancestor);
+                        if next == ancestor {
+                            break;
+                        }
+                        ancestor = next;
+                    }
+                }
                 let referrer_policy = match &lazy_request {
                     Some(r) => r.referrer_policy,
                     None => crate::loader::container_referrer_policy(&host.dom.borrow(), owner, parent.page_dom.as_deref()),
@@ -3885,14 +3912,12 @@ impl Browser {
         parent_dom: Option<&pyro_webapi::PageDom>,
         cancelled: bool,
     ) -> Option<Option<LazyFrameRequest>> {
-        // HTML "process the iframe attributes": only the navigation to a `src` URL (not srcdoc,
-        // not about:blank) waits on the lazy loading steps.
         let lazy = {
             let dom = host.dom.borrow();
             let attr = |name| dom.get_attribute(owner, name).ok().flatten().map(str::trim);
             is_lazy_iframe(&dom, owner)
-                && attr("srcdoc").is_none()
-                && attr("src").is_some_and(|src| !src.is_empty() && !src.eq_ignore_ascii_case("about:blank"))
+                && (attr("srcdoc").is_some()
+                    || attr("src").is_some_and(|src| !src.is_empty() && !src.eq_ignore_ascii_case("about:blank")))
         } && parent_dom.is_some_and(|d| !d.scripting_disabled());
         // A deferred frame that stopped being lazy (`loading` set to eager) was approved by
         // `resume_lazy_frames`: it navigates to the request it fixed, not to the live attributes.
@@ -3912,15 +3937,25 @@ impl Browser {
             host.lazy_approved.borrow().iter().any(|(k, ordinal)| *k == key && run < *ordinal)
         };
         if !lazy {
-            return Some(take_request(&**host).flatten());
+            let req = take_request(&**host).flatten();
+            if let Some(mut d) = self.doc_mut(key) {
+                d.lazy_navigation = req.is_some();
+            }
+            return Some(req);
         }
         // Navigated otherwise first (before this queued processing ran): no lazy load, and this
         // processing navigates nowhere.
         if cancelled {
+            if let Some(mut d) = self.doc_mut(key) {
+                d.lazy_navigation = false;
+            }
             return None;
         }
         if !approval_pending {
             if let Some(request) = take_request(&**host) {
+                if let Some(mut d) = self.doc_mut(key) {
+                    d.lazy_navigation = true;
+                }
                 return Some(request);
             }
         }
@@ -3945,6 +3980,9 @@ impl Browser {
             return None;
         }
         {
+            if let Some(d) = self.doc(key) {
+                d.nav.lazy_deferred_run.set(d.nav.attributes_run.get());
+            }
             let mut pending = host.lazy_frames.borrow_mut();
             match pending.iter_mut().find(|(k, _)| *k == key) {
                 // A new navigation while deferred: checked again.
@@ -3952,9 +3990,13 @@ impl Browser {
                 None => pending.push((key, None)),
             }
         }
-        if let Some(mut doc) = self.doc_mut(key) {
+        let loader = self.doc_mut(key).map(|mut doc| {
             doc.main_frame.dom_content_loaded = true;
             doc.main_frame.loaded = true;
+            doc.main_frame.loader_id.clone()
+        });
+        if let Some(loader) = loader {
+            self.start_pending_refresh(key, loader);
         }
         None
     }
@@ -3975,17 +4017,27 @@ impl Browser {
             return;
         }
         host.lazy_frames.borrow_mut().retain(|(k, _)| *k != key);
-        host.lazy_approved.borrow_mut().retain(|(k, _)| *k != key);
+        let was_approved = {
+            let mut approved = host.lazy_approved.borrow_mut();
+            let had = approved.iter().any(|(k, _)| *k == key);
+            approved.retain(|(k, _)| *k != key);
+            had
+        };
         host.lazy_requests.borrow_mut().retain(|(k, _)| *k != key);
+        if let Some(mut d) = self.doc_mut(key) {
+            d.lazy_navigation = false;
+        }
         // A script navigation cancels the processings queued when it was asked for (not one a
         // `src` set since queued: WPT iframe-loading-lazy-nav-location-replace-set-src). Tasks
         // run in order, so those have usually run (and deferred into `lazy_frames`, cleared
         // above) by the time its task navigates.
-        let pending = self.doc(key).is_some_and(|d| match d.nav.lazy_cancel_limit.get() {
-            Some(limit) => d.nav.attributes_run.get() < limit,
-            None => d.pending_frame_attributes > 0,
+        let (pending, approved_in_limit) = self.doc(key).map_or((false, false), |d| {
+            match d.nav.lazy_cancel_limit.get() {
+                Some(limit) => (d.nav.attributes_run.get() < limit, d.nav.lazy_deferred_run.get() <= limit),
+                None => (d.pending_frame_attributes > 0, false),
+            }
         });
-        if pending {
+        if pending || (was_approved && approved_in_limit) {
             let mut cancelled = host.lazy_cancelled.borrow_mut();
             if !cancelled.contains(&key) {
                 cancelled.push(key);
@@ -4007,8 +4059,10 @@ impl Browser {
                 continue;
             };
             let Some(owner) = frame.owner else { continue };
-            let Some((parent_loaded, Some(parent_dom))) =
-                self.doc(host.parent_key(key)).map(|d| (d.main_frame.loaded, d.main_frame.page_dom.clone()))
+            let parent_key = host.parent_key(key);
+            let Some((parent_loaded, parent_dcl, Some(parent_dom))) = self
+                .doc(parent_key)
+                .map(|d| (d.main_frame.loaded, d.main_frame.dom_content_loaded, d.main_frame.page_dom.clone()))
             else {
                 continue;
             };
@@ -4019,12 +4073,22 @@ impl Browser {
             if !connected {
                 continue;
             }
+            if lazy && !parent_loaded {
+                if self.stylesheets_block_scripts(parent_key) {
+                    continue;
+                }
+                if !parent_dcl
+                    && !parent_dom.dom.try_borrow().is_ok_and(|dom| parent_dom.layout().style().engine_current(&dom))
+                {
+                    continue;
+                }
+            }
             // Checked again only when the parent's DOM, style, viewport or scroll offsets changed.
             let stamp = (parent_dom.layout().observation_stamp(&parent_dom.dom.borrow()), parent_loaded, lazy);
             if checked == Some(stamp) {
                 continue;
             }
-            let go = !lazy || (parent_loaded && pyro_webapi::intersection_observer::lazy_load_intersects(&parent_dom, owner));
+            let go = !lazy || pyro_webapi::intersection_observer::lazy_load_intersects(&parent_dom, owner);
             if !go {
                 let stamp = (parent_dom.layout().observation_stamp(&parent_dom.dom.borrow()), parent_loaded, lazy);
                 if let Some(entry) = host.lazy_frames.borrow_mut().iter_mut().find(|(k, _)| *k == key) {
