@@ -492,6 +492,8 @@ pub(crate) fn link_header_fetches<'a>(values: impl Iterator<Item = &'a str>, bas
             }
         } else if has("prefetch") {
             (ResourceKind::Prefetch, None)
+        } else if has("preconnect") {
+            (ResourceKind::Preconnect, None)
         } else if has("stylesheet") {
             (ResourceKind::Stylesheet, None)
         } else if has("icon") {
@@ -1557,6 +1559,10 @@ impl Browser {
                     request.csp = Some(pyro_net::csp::RequestCsp::new(list.clone(), check));
                 }
             }
+            if link.kind == ResourceKind::Preconnect {
+                resource_loader.preconnect(self, request);
+                continue;
+            }
             if link.kind == ResourceKind::ModuleScript {
                 let mod_ty = link.module.unwrap_or(pyro_js::ModuleType::JavaScript);
                 let mod_key = (url.clone(), mod_ty);
@@ -1907,6 +1913,35 @@ impl Browser {
                 continue;
             }
             match link.kind {
+                ResourceKind::Preconnect => {
+                    let request = FetchRequest {
+                        purpose: None,
+                        csp: None,
+                        required_csp: None,
+                        required_connection_allowlist: None,
+                        initiator_origin: None,
+                        parser_priority: false,
+                        render_blocking: false,
+                        credentials: None,
+                        post: None,
+                        url,
+                        kind: ResourceKind::Preconnect,
+                        page: page.page,
+                        referrer: None,
+                        referrer_policy: link.referrer_policy,
+                        frame_id: Some(frame.id.0.clone()),
+                        loader_id: Some(frame.loader_id.0.clone()),
+                        crossorigin: link.crossorigin,
+                        initiator: None,
+                        module: None,
+                        part: None,
+                        accept_signature: None,
+                        ch_width: None,
+                        integrity: None,
+                        initiator_url: None,
+                    };
+                    resource_loader.preconnect(self, request);
+                }
                 ResourceKind::Prefetch => self.prefetch_header(page, &frame, url, link.crossorigin),
                 ResourceKind::ModuleScript => {
                     // Integrity Policy: the header preload is a script request with the link's metadata.

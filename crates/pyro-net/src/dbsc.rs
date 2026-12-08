@@ -621,6 +621,29 @@ pub(crate) struct Session {
     /// answer, or answers with an error, is not asked again for every request).
     failures: u32,
     retry_after: Option<std::time::Instant>,
+    created_at: std::time::Instant,
+}
+
+/// Snapshot of a Device Bound Session exposed to `DeviceBoundSessionRegistrationObserver`.
+#[derive(Clone, Debug)]
+pub struct DbscObservedSession {
+    pub site: String,
+    pub id: String,
+    pub scope_origin: Url,
+    pub include_site: bool,
+    pub refresh_url: Url,
+    pub creation_time_ms: f64,
+}
+
+impl DbscObservedSession {
+    /// Whether a document at `doc_url` is within this session's observable scope.
+    pub fn visible_to(&self, doc_url: &Url) -> bool {
+        if self.include_site {
+            same_site(doc_url, &self.scope_origin)
+        } else {
+            crate::cors::same_origin(doc_url, &self.scope_origin)
+        }
+    }
 }
 
 pub(crate) fn build_session(
@@ -645,10 +668,24 @@ pub(crate) fn build_session(
         refreshing: false,
         failures: 0,
         retry_after: None,
+        created_at: std::time::Instant::now(),
     })
 }
 
 impl Session {
+    pub(crate) fn observed(&self, epoch: std::time::Instant) -> DbscObservedSession {
+        let creation_time_ms =
+            (self.created_at.saturating_duration_since(epoch).as_secs_f64() * 1000.0).max(0.001);
+        DbscObservedSession {
+            site: self.site.clone(),
+            id: self.id.clone(),
+            scope_origin: self.scope_origin.clone(),
+            include_site: self.include_site,
+            refresh_url: self.refresh_url.clone(),
+            creation_time_ms,
+        }
+    }
+
     /// A refresh's instructions replace the configuration; the key, the id and the site stay.
     ///
     /// The scope may narrow but not widen: a refresh went through none of the registration's checks
@@ -965,9 +1002,10 @@ impl State {
         self.sessions.retain(|s| !(s.site == site && s.id == id));
     }
 
-    /// `Clear-Site-Data "cookies"`: every session of the site goes.
+    /// `Clear-Site-Data "cookies"`: every session of the site goes, along with its burst bucket.
     pub(crate) fn end_site(&mut self, site: &str) {
         self.sessions.retain(|s| s.site != site);
+        self.rate.retain(|(s, _, _)| s != site);
     }
 
     /// `Clear-Site-Data "storage"`: the sessions whose scope is this origin go.

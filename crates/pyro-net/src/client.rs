@@ -311,6 +311,7 @@ enum Cmd {
     /// The request, its sink, when the caller started it, and what the
     /// caller's thread already did of its first hop ([`Staged`]).
     Fetch(RequestId, Box<Request>, ResponseSink, Instant, Option<Staged>),
+    Preconnect(Box<Request>),
     Cancel(RequestId),
     WebSocket(Box<websocket::Start>),
     WebTransport(Box<webtransport::Start>),
@@ -470,10 +471,14 @@ struct Shared {
     /// Where `Clear-Site-Data: "storage"` goes (called on the network thread with the serialized origin of the
     /// response; the embedder posts the clearing to wherever the storage lives).
     clear_storage: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
+    clear_storage_partition: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Device Bound Session Credentials: this context's sessions and the key maker.
     dbsc: Mutex<crate::dbsc::State>,
     /// Whether `dbsc` holds a session: until then no request looks at it.
     dbsc_active: std::sync::atomic::AtomicBool,
+    /// Called when a DBSC registration stores a session (`DeviceBoundSessionRegistrationObserver`).
+    dbsc_observer: Mutex<Option<Arc<dyn Fn(crate::dbsc::DbscObservedSession) + Send + Sync>>>,
     epoch: Instant,
     /// `Security.setIgnoreCertificateErrors`: HTTPS requests skip certificate
     /// verification (handshake signatures are still checked).
@@ -1030,8 +1035,10 @@ impl NetClient {
             prefetch_clears: Mutex::default(),
             bfcache_clears: Mutex::default(),
             clear_storage: Mutex::default(),
+            clear_storage_partition: Mutex::default(),
             dbsc: Mutex::default(),
             dbsc_active: std::sync::atomic::AtomicBool::new(false),
+            dbsc_observer: Mutex::default(),
             epoch: Instant::now(),
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
             network_changed: tokio::sync::Notify::new(),
@@ -1209,10 +1216,28 @@ impl NetClient {
     pub fn set_clear_storage_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
         *self.inner.shared.clear_storage.lock().unwrap() = sink;
     }
+    /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
+    pub fn set_clear_storage_partition_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.inner.shared.clear_storage_partition.lock().unwrap() = sink;
+    }
     /// Where the key pairs of Device Bound Session Credentials come from; `None` (the default):
     /// `Secure-Session-Registration` is ignored.
     pub fn set_dbsc_keys(&self, keys: Option<Arc<dyn crate::dbsc::KeyFactory>>) {
         self.inner.shared.dbsc.lock().unwrap_or_else(|e| e.into_inner()).keys = keys;
+    }
+    /// Sets the callback invoked when a new DBSC session is registered.
+    pub fn set_dbsc_observer_sink(&self, sink: Option<Arc<dyn Fn(crate::dbsc::DbscObservedSession) + Send + Sync>>) {
+        *self.inner.shared.dbsc_observer.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+    /// Existing DBSC sessions visible to a document at `doc_url`.
+    pub fn dbsc_sessions_for(&self, doc_url: &Url) -> Vec<crate::dbsc::DbscObservedSession> {
+        let state = self.inner.shared.dbsc.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sessions
+            .iter()
+            .map(|s| s.observed(self.inner.shared.epoch))
+            .filter(|s| s.visible_to(doc_url))
+            .collect()
     }
     /// Network.clearBrowserCache: drops every HTTP cache entry of this context.
     pub fn clear_http_cache(&self) {
@@ -1250,6 +1275,14 @@ impl NetClient {
         let id = self.next_request_id();
         self.fetch_with_id(id, req, sink);
         id
+    }
+
+    /// Initiates an HTTP/TLS preconnect for `req` (when allowed by policy and scheme).
+    pub fn preconnect(&self, req: Request) {
+        if req.csp.as_ref().is_some_and(|csp| csp.blocks_request()) {
+            return;
+        }
+        let _ = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Preconnect(Box::new(req)));
     }
 
     pub fn fetch_with_id(&self, id: RequestId, req: Request, sink: ResponseSink) {
@@ -1633,7 +1666,9 @@ fn fail_local(shared: &Shared, id: RequestId, req: &Request, sink: &mut Response
 // ---------------------------------------------------------------------------
 // I/O thread
 
-type HttpClient = Client<ProbeConnector<hyper_rustls::HttpsConnector<ProxyConnector>>, Full<Bytes>>;
+type BaseConnector = hyper_rustls::HttpsConnector<ProxyConnector>;
+type HttpClient = Client<ProbeConnector<BaseConnector>, Full<Bytes>>;
+type PoolEntry = (HttpClient, Arc<H2Sessions>, ProbeConnector<BaseConnector>);
 
 /// How many server names one TLS session store remembers (rustls' own default).
 const TLS_SESSION_SERVERS: usize = 256;
@@ -1751,7 +1786,7 @@ fn http_client(
     tls: &rustls::ClientConfig,
     proxy: Option<Arc<ProxyState>>,
     sessions: Arc<H2Sessions>,
-) -> HttpClient {
+) -> (HttpClient, ProbeConnector<BaseConnector>) {
     let mut connector = HttpConnector::new_with_resolver(crate::timing::TimedResolver::new());
     connector.set_connect_timeout(Some(config.connect_timeout));
     connector.set_nodelay(true);
@@ -1769,11 +1804,12 @@ fn http_client(
     // lowercases every `HeaderName`, so without this hyper writes `origin:`; HTTP/2 lowercases on the wire anyway.
     // hyper stops at 100 response headers ("message head is too large"); Chrome limits the head's bytes only, and WPT
     // fetch/api/headers/header-values reads 254 echoed headers back. The head is still capped by the 400 KB buffer.
-    Client::builder(TokioExecutor::new())
+    let client = Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .http1_title_case_headers(true)
         .http1_max_headers(1024)
-        .build(connector)
+        .build(connector.clone());
+    (client, connector)
 }
 
 /// Whether a header value holds NUL, CR or LF, the bytes that end or corrupt a header line. A caller that
@@ -1930,10 +1966,11 @@ struct Io {
     shared: Arc<Shared>,
     cookies: Arc<Mutex<CookieJar>>,
     client: HttpClient,
+    connector: ProbeConnector<BaseConnector>,
     /// Built at the first request made while certificate errors are ignored.
-    insecure: std::cell::OnceCell<HttpClient>,
+    insecure: std::cell::OnceCell<(HttpClient, ProbeConnector<BaseConnector>)>,
     /// Partitioned connection pools keyed by Fetch network partition key + credentials mode.
-    partitions: std::cell::RefCell<HashMap<PoolKey, (HttpClient, Arc<H2Sessions>)>>,
+    partitions: std::cell::RefCell<HashMap<PoolKey, PoolEntry>>,
     /// The HTTP/2 connections of `client` and of `insecure`.
     sessions: Arc<H2Sessions>,
     insecure_sessions: Arc<H2Sessions>,
@@ -1971,13 +2008,14 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let sessions = Arc::new(H2Sessions::default());
-        let client = http_client(&shared.config, &shared.tls.verified(), shared.proxy.clone(), sessions.clone());
+        let (client, connector) = http_client(&shared.config, &shared.tls.verified(), shared.proxy.clone(), sessions.clone());
         let io = std::rc::Rc::new_cyclic(|me| Io {
             me: me.clone(),
             background_revalidations: Mutex::new(HashSet::new()),
             shared,
             cookies,
             client,
+            connector,
             insecure: std::cell::OnceCell::new(),
             partitions: std::cell::RefCell::new(HashMap::new()),
             sessions,
@@ -2040,6 +2078,9 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
                         }
                     });
                     tasks.borrow_mut().insert(id, Task { handle, sink, destination });
+                }
+                Cmd::Preconnect(req) => {
+                    tokio::task::spawn_local(io.clone().run_preconnect(*req));
                 }
                 Cmd::WebSocket(start) => {
                     tokio::task::spawn_local(io.clone().websocket(*start));
@@ -2986,7 +3027,7 @@ impl Io {
             } else {
                 self.sessions.clone()
             };
-            http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions)
+            http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions).0
         });
         let retry_client = fresh_421.as_ref().unwrap_or(&client);
         let mut retry = build(again.0, again.1)?;
@@ -3026,11 +3067,9 @@ impl Io {
         Ok(resp)
     }
 
-    /// The pooled client for the context's current certificate mode, and the
-    /// registry of its HTTP/2 connections.
-    fn pooled(&self) -> (&HttpClient, &Arc<H2Sessions>) {
+    fn pooled_entry(&self) -> (&HttpClient, &Arc<H2Sessions>, &ProbeConnector<BaseConnector>) {
         if self.shared.ignore_certificate_errors.load(Ordering::Relaxed) {
-            let client = self.insecure.get_or_init(|| {
+            let (client, connector) = self.insecure.get_or_init(|| {
                 http_client(
                     &self.shared.config,
                     &self.shared.tls.insecure(),
@@ -3038,16 +3077,28 @@ impl Io {
                     self.insecure_sessions.clone(),
                 )
             });
-            (client, &self.insecure_sessions)
+            (client, &self.insecure_sessions, connector)
         } else {
-            (&self.client, &self.sessions)
+            (&self.client, &self.sessions, &self.connector)
         }
     }
 
+    /// The pooled client for the context's current certificate mode, and the
+    /// registry of its HTTP/2 connections.
+    fn pooled(&self) -> (&HttpClient, &Arc<H2Sessions>) {
+        let (client, sessions, _) = self.pooled_entry();
+        (client, sessions)
+    }
+
     fn pooled_for(&self, key: Option<&PoolKey>) -> (HttpClient, Arc<H2Sessions>) {
+        let (client, sessions, _) = self.pooled_entry_for(key);
+        (client, sessions)
+    }
+
+    fn pooled_entry_for(&self, key: Option<&PoolKey>) -> PoolEntry {
         let Some(key) = key else {
-            let (c, s) = self.pooled();
-            return (c.clone(), s.clone());
+            let (c, s, conn) = self.pooled_entry();
+            return (c.clone(), s.clone(), conn.clone());
         };
         let mut partitions = self.partitions.borrow_mut();
         if let Some(existing) = partitions.get(key) {
@@ -3058,9 +3109,27 @@ impl Io {
         }
         let sessions = Arc::new(H2Sessions::default());
         let tls = if key.insecure { self.shared.tls.insecure() } else { self.shared.tls.verified() };
-        let client = http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions.clone());
-        partitions.insert(key.clone(), (client.clone(), sessions.clone()));
-        (client, sessions)
+        let (client, connector) = http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions.clone());
+        let entry = (client, sessions, connector);
+        partitions.insert(key.clone(), entry.clone());
+        entry
+    }
+
+    async fn run_preconnect(self: std::rc::Rc<Self>, mut req: Request) {
+        if !matches!(req.url.scheme(), "http" | "https") || self.shared.settings.lock().unwrap().offline {
+            return;
+        }
+        match crate::secure_context::insecure_step(req.defaults.insecure, req.destination, req.is_imageset, &req.url) {
+            crate::secure_context::InsecureStep::Allow => {}
+            crate::secure_context::InsecureStep::Upgrade => {
+                let _ = req.url.set_scheme("https");
+            }
+            crate::secure_context::InsecureStep::Block => return,
+        }
+        let Ok(uri) = req.url.as_str().parse::<http::Uri>() else { return };
+        let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+        let (_, _, connector) = self.pooled_entry_for(pool_key.as_ref());
+        connector.preconnect(uri).await;
     }
 
     async fn run(
@@ -4205,10 +4274,18 @@ impl Io {
                 if !cross_site && req.defaults.ephemeral_cookies.is_none() && self.shared.dbsc_active.load(Ordering::Relaxed) {
                     self.dbsc_end_sessions(&url, clear.cookies, clear.storage);
                 }
-                if clear.storage && !cross_site && req.defaults.ephemeral_cookies.is_none() {
-                    let sink = self.shared.clear_storage.lock().unwrap().clone();
-                    if let Some(sink) = sink {
-                        sink(&url.origin().ascii_serialization());
+                if clear.storage && req.defaults.ephemeral_cookies.is_none() {
+                    let origin = url.origin().ascii_serialization();
+                    if !cross_site {
+                        let sink = self.shared.clear_storage.lock().unwrap().clone();
+                        if let Some(sink) = sink {
+                            sink(&origin);
+                        }
+                    } else if let Some(top) = req.top_level_site.as_deref() {
+                        let sink = self.shared.clear_storage_partition.lock().unwrap().clone();
+                        if let Some(sink) = sink {
+                            sink(&format!("{origin}^{top}"));
+                        }
                     }
                 }
             }

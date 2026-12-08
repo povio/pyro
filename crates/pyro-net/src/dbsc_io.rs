@@ -285,9 +285,15 @@ impl Io {
         if !state.make_room(&session.site, &session.id) {
             return true;
         }
+        let observed = session.observed(self.shared.epoch);
         state.put(session);
         state.cache_challenges(&endpoint, answer.ctx, &answer.headers);
         self.dbsc_sync(&state);
+        drop(state);
+        let observer = self.shared.dbsc_observer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(observer) = observer {
+            observer(observed);
+        }
         true
     }
 

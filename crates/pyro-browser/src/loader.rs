@@ -95,6 +95,9 @@ pub enum ResourceKind {
     SvgImage,
     /// A `<link rel=preload as=fetch>` (destination "", CORS mode).
     Fetch,
+    /// A `<link rel=preconnect>` / Early Hints `preconnect`: warms a TCP+TLS connection to the
+    /// target origin without sending an HTTP request.
+    Preconnect,
     /// A `<link rel=prefetch>`: destination "" (`Sec-Fetch-Dest: empty`), initiator "prefetch"
     /// (CSP: `default-src`, as Chrome), no-cors unless the link has `crossorigin`. Low
     /// priority, never speculated, and it does not delay the document's load event.
@@ -483,6 +486,9 @@ pub trait ResourceLoader {
         self.fetch(browser, request, done);
         None
     }
+
+    /// Optional transport+TLS preconnect without issuing an HTTP request.
+    fn preconnect(&self, _browser: &mut Browser, _request: FetchRequest) {}
 }
 
 /// Browser-thread cancellation of an in-flight resource. Custom loaders may
@@ -592,6 +598,110 @@ impl NetLoader {
     }
 }
 
+fn prepare_net_request(
+    browser: &Browser,
+    request: &FetchRequest,
+    url: url::Url,
+    destination: pyro_net::Destination,
+    document: Option<&Rc<pyro_webapi::PageDom>>,
+) -> pyro_net::Request {
+    let mut req = pyro_net::Request::get(url, destination);
+    req.parser_priority = request.parser_priority;
+    req.csp = request.csp.clone();
+    if let Some(integrity) = &request.integrity {
+        req.integrity.clone_from(integrity);
+    }
+    // Signature-based SRI: the request asks for a signature by the keys of its integrity metadata.
+    if let Some(value) = request.accept_signature.as_deref().and_then(|v| v.parse().ok()) {
+        req.headers.insert(http::header::HeaderName::from_static("accept-signature"), value);
+    }
+    if let Some(page) = browser.page(request.page) {
+        req.defaults = page.request_defaults.clone();
+        req.defaults.ch_viewport = Some((page.viewport.width, page.viewport.height));
+        // Mixed Content / Upgrade Insecure Requests: the requesting document's state (for a
+        // nested navigation the embedding document's); a top-level navigation has none.
+        if request.kind != ResourceKind::Document {
+            if let Some(d) = document {
+                req.defaults.insecure = d.insecure_policy();
+                // Its cross-origin embedder policy: a no-cors subresource's response check, and
+                // for a nested navigation the embedding document's (HTML § 7.1.4).
+                if request.kind == ResourceKind::Iframe {
+                    d.apply_embedder_navigation_defaults(&mut req.defaults);
+                } else {
+                    d.apply_embedder_defaults(&mut req.defaults);
+                }
+                // Its `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` hints, for this request.
+                req.defaults.ch_meta = d.client_hints_meta();
+                req.defaults.ch_delegation = pyro_webapi::permissions_policy::client_hint_delegation(d);
+                let vp = d.device_viewport();
+                req.defaults.ch_viewport = Some((vp.width, vp.height));
+                req.defaults.ch_width = request.ch_width;
+                if request.kind != ResourceKind::WebBundle {
+                    req.defaults.web_bundles = d.web_bundles();
+                    req.web_bundle_pin = req.defaults.web_bundles.as_ref().and_then(|wb| wb.pin(&req.url));
+                }
+            }
+            // A credentialless document's requests (and its frames' navigations) use the
+            // cookie jar of its anonymous partition, never the normal one. Taken from the frame
+            // (its container and ancestors) when the requesting document cannot be resolved: such
+            // a request must not fall back to the normal jar.
+            req.defaults.ephemeral_cookies = anonymous_cookies(browser, request, document);
+            // A credentialless frame's navigation response needs no `Cross-Origin-Resource-Policy`
+            // of its own under the embedder's `require-corp` (`embedder_policy_blocks`, which
+            // checks `Resource::ephemeral_jar`: the navigation really carried the ephemeral jar).
+            if request.kind == ResourceKind::Iframe && req.defaults.ephemeral_cookies.is_some() {
+                req.defaults.embedder_policy = pyro_net::EmbedderPolicy::UnsafeNone;
+            }
+            // Storage Access API: the embedding document's third-party cookie decision (none
+            // unless its context has a blocking rule), and for a frame's navigation that keeps
+            // the frame's storage access its grant. Without a resolvable document the page's top-level
+            // document decides, with no grant (never "no decision").
+            req.defaults.cookie_blocking = match document {
+                Some(d) => d.cookie_blocking().map(|b| {
+                    if request.kind != ResourceKind::Iframe {
+                        return b;
+                    }
+                    std::sync::Arc::new(if keeps_storage_access(browser, request, &req.url) { b.granted_for(&req.url) } else { b.without_grant() })
+                }),
+                None => browser
+                    .page(request.page)
+                    .and_then(|p| p.frames.page_dom(crate::frames::FrameKey { page: request.page, child: None }))
+                    .and_then(|root| root.cookie_blocking())
+                    .map(|b| std::sync::Arc::new(b.without_grant())),
+            };
+        }
+        if request.kind == ResourceKind::Document {
+            req.top_level_site = pyro_net::cookies::partition_key(&req.url);
+            req.pool_partition = req.top_level_site.clone().or_else(|| Some(format!("opaque-page:{}", request.page.0)));
+        } else {
+            // Nested navigations use their embedding document. Other
+            // resources use the initiating document's complete frame chain.
+            req.top_level_site = document.and_then(|d| d.cookie_partition_key());
+            req.pool_partition = document.map(|d| {
+                if d.has_opaque_origin() || d.main_world_realm().is_some_and(|r| r.origin().is_none()) {
+                    d.origin_key()
+                } else {
+                    d.cookie_partition_key().unwrap_or_else(|| format!("opaque:{}", d.storage_top_id()))
+                }
+            });
+            req.cross_site_ancestor = document.is_none_or(|d| d.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite);
+        }
+    }
+    if matches!(request.kind, ResourceKind::ModuleScript | ResourceKind::Dictionary | ResourceKind::SpeculationRules | ResourceKind::WebBundle) || request.crossorigin.is_some() {
+        req.mode = pyro_net::RequestMode::Cors;
+    } else if request.kind == ResourceKind::Track {
+        req.mode = pyro_net::RequestMode::SameOrigin;
+    } else if matches!(request.kind, ResourceKind::Fetch | ResourceKind::Prefetch) {
+        // `<link rel=preload as=fetch>` or `<link rel=prefetch>` without `crossorigin`: HTML
+        // "create a potential-CORS request" makes it no-cors (even when `PrefetchAs` sets a
+        // destination such as `fetch` or `document`), so a service worker may answer with an
+        // opaque response, as in Chrome.
+        req.mode = pyro_net::RequestMode::NoCors;
+    }
+    req.credentials = request.effective_credentials();
+    req
+}
+
 impl Browser {
     fn fetch_ready(&mut self, priority: Option<(String, bool)>, id: u64, result: Result<Resource, String>) {
         let Some((document, blocking)) = priority else { return self.complete_fetch(id, result) };
@@ -609,6 +719,29 @@ impl ResourceLoader for NetLoader {
         if let Some(cancel) = self.fetch_cancellable(browser, request, done) {
             cancel.disarm();
         }
+    }
+
+    fn preconnect(&self, browser: &mut Browser, request: FetchRequest) {
+        let Some((request, _done)) = csp_precheck(browser, request, Box::new(|_, _| {})) else { return };
+        let Ok(url) = url::Url::parse(&request.url) else { return };
+        let document = requesting_document(browser, &request);
+        let mut req = prepare_net_request(browser, &request, url, pyro_net::Destination::Other, document.as_ref());
+        // An Early Hints preconnect on a top-level navigation targets the pending document's own
+        // network partition (its referrer holds the hint-carrying document URL), even before it commits.
+        if request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints) {
+            if let Some(top) = request
+                .referrer
+                .as_deref()
+                .and_then(|u| url::Url::parse(u).ok())
+                .as_ref()
+                .and_then(pyro_net::cookies::partition_key)
+            {
+                req.top_level_site = Some(top.clone());
+                req.pool_partition = Some(top);
+                req.cross_site_ancestor = false;
+            }
+        }
+        self.client.preconnect(req);
     }
 
     fn fetch_cancellable(
@@ -651,6 +784,7 @@ impl ResourceLoader for NetLoader {
             // Opaque Response Blocking judges what its decoder would be given.
             ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
+            ResourceKind::Preconnect => pyro_net::Destination::Other,
             ResourceKind::Icon => pyro_net::Destination::Other,
             // Destination "": `<link rel=prefetch>` always sends `Sec-Fetch-Dest: empty`
             // regardless of its `as` attribute.
@@ -679,100 +813,8 @@ impl ResourceLoader for NetLoader {
         let render_blocking = request.render_blocking;
         let priority = request.loader_id.as_ref().filter(|_| request.parser_priority || request.kind == ResourceKind::Image)
             .map(|document| (document.clone(), request.parser_priority));
-        let mut req = pyro_net::Request::get(url, destination);
-        req.parser_priority = request.parser_priority;
-        req.csp = request.csp.clone();
-        if let Some(integrity) = &request.integrity {
-            req.integrity.clone_from(integrity);
-        }
-        // Signature-based SRI: the request asks for a signature by the keys of its integrity metadata.
-        if let Some(value) = request.accept_signature.as_deref().and_then(|v| v.parse().ok()) {
-            req.headers.insert(http::header::HeaderName::from_static("accept-signature"), value);
-        }
-        if let Some(page) = browser.page(request.page) {
-            req.defaults = page.request_defaults.clone();
-            req.defaults.ch_viewport = Some((page.viewport.width, page.viewport.height));
-            // Mixed Content / Upgrade Insecure Requests: the requesting document's state (for a
-            // nested navigation the embedding document's); a top-level navigation has none.
-            if request.kind != ResourceKind::Document {
-                if let Some(d) = &document {
-                    req.defaults.insecure = d.insecure_policy();
-                    // Its cross-origin embedder policy: a no-cors subresource's response check, and
-                    // for a nested navigation the embedding document's (HTML § 7.1.4).
-                    if request.kind == ResourceKind::Iframe {
-                        d.apply_embedder_navigation_defaults(&mut req.defaults);
-                    } else {
-                        d.apply_embedder_defaults(&mut req.defaults);
-                    }
-                    // Its `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` hints, for this request.
-                    req.defaults.ch_meta = d.client_hints_meta();
-                    req.defaults.ch_delegation = pyro_webapi::permissions_policy::client_hint_delegation(d);
-                    let vp = d.device_viewport();
-                    req.defaults.ch_viewport = Some((vp.width, vp.height));
-                    req.defaults.ch_width = request.ch_width;
-                    if request.kind != ResourceKind::WebBundle {
-                        req.defaults.web_bundles = d.web_bundles();
-                        req.web_bundle_pin = req.defaults.web_bundles.as_ref().and_then(|wb| wb.pin(&req.url));
-                    }
-                }
-                // A credentialless document's requests (and its frames' navigations) use the
-                // cookie jar of its anonymous partition, never the normal one. Taken from the frame
-                // (its container and ancestors) when the requesting document cannot be resolved: such
-                // a request must not fall back to the normal jar.
-                req.defaults.ephemeral_cookies = anonymous_cookies(browser, &request, document.as_ref());
-                // A credentialless frame's navigation response needs no `Cross-Origin-Resource-Policy`
-                // of its own under the embedder's `require-corp` (`embedder_policy_blocks`, which
-                // checks `Resource::ephemeral_jar`: the navigation really carried the ephemeral jar).
-                if request.kind == ResourceKind::Iframe && req.defaults.ephemeral_cookies.is_some() {
-                    req.defaults.embedder_policy = pyro_net::EmbedderPolicy::UnsafeNone;
-                }
-                // Storage Access API: the embedding document's third-party cookie decision (none
-                // unless its context has a blocking rule), and for a frame's navigation that keeps
-                // the frame's storage access its grant. Without a resolvable document the page's top-level
-                // document decides, with no grant (never "no decision").
-                req.defaults.cookie_blocking = match &document {
-                    Some(d) => d.cookie_blocking().map(|b| {
-                        if request.kind != ResourceKind::Iframe {
-                            return b;
-                        }
-                        std::sync::Arc::new(if keeps_storage_access(browser, &request, &req.url) { b.granted_for(&req.url) } else { b.without_grant() })
-                    }),
-                    None => browser
-                        .page(request.page)
-                        .and_then(|p| p.frames.page_dom(crate::frames::FrameKey { page: request.page, child: None }))
-                        .and_then(|root| root.cookie_blocking())
-                        .map(|b| std::sync::Arc::new(b.without_grant())),
-                };
-            }
-            if request.kind == ResourceKind::Document {
-                req.top_level_site = pyro_net::cookies::partition_key(&req.url);
-                req.pool_partition = req.top_level_site.clone().or_else(|| Some(format!("opaque-page:{}", request.page.0)));
-            } else {
-                // Nested navigations use their embedding document. Other
-                // resources use the initiating document's complete frame chain.
-                req.top_level_site = document.as_ref().and_then(|d| d.cookie_partition_key());
-                req.pool_partition = document.as_ref().map(|d| {
-                    if d.has_opaque_origin() || d.main_world_realm().is_some_and(|r| r.origin().is_none()) {
-                        d.origin_key()
-                    } else {
-                        d.cookie_partition_key().unwrap_or_else(|| format!("opaque:{}", d.storage_top_id()))
-                    }
-                });
-                req.cross_site_ancestor = document.is_none_or(|d| d.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite);
-            }
-        }
-        if matches!(request.kind, ResourceKind::ModuleScript | ResourceKind::Dictionary | ResourceKind::SpeculationRules | ResourceKind::WebBundle) || request.crossorigin.is_some() {
-            req.mode = pyro_net::RequestMode::Cors;
-        } else if request.kind == ResourceKind::Track {
-            req.mode = pyro_net::RequestMode::SameOrigin;
-        } else if matches!(request.kind, ResourceKind::Fetch | ResourceKind::Prefetch) {
-            // `<link rel=preload as=fetch>` or `<link rel=prefetch>` without `crossorigin`: HTML
-            // "create a potential-CORS request" makes it no-cors (even when `PrefetchAs` sets a
-            // destination such as `fetch` or `document`), so a service worker may answer with an
-            // opaque response, as in Chrome.
-            req.mode = pyro_net::RequestMode::NoCors;
-        }
-        req.credentials = request.effective_credentials();
+        let req = prepare_net_request(browser, &request, url.clone(), destination, document.as_ref());
+        let mut req = req;
         if req.url.scheme() == "blob" {
             // File API "blob URL store" lookup in the context's store (documents and workers
             // share it): a navigation resolves it (a frame's only within its embedding
@@ -2500,7 +2542,7 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
         ResourceKind::Object => RequestDest::Object,
         ResourceKind::Embed => RequestDest::Embed,
         // `<link rel=preload as=fetch>`: the empty destination, connect-src.
-        ResourceKind::Fetch => RequestDest::Empty,
+        ResourceKind::Fetch | ResourceKind::Preconnect => RequestDest::Empty,
         // `<link rel=prefetch>`: default-src, or any fetch directive that allows it (Chrome).
         ResourceKind::Prefetch => RequestDest::Prefetch,
         // A compression dictionary: connect-src (Fetch's "compression-dictionary" destination).

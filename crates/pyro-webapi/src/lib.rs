@@ -46,6 +46,7 @@ mod wasm_esm;
 pub mod csp;
 pub mod custom;
 pub mod data_transfer;
+pub mod dbsc_observer;
 pub mod dom_rect;
 pub mod dom_parser;
 mod edit_commands;
@@ -327,6 +328,7 @@ pub fn register(engine: &pyro_js::Engine) {
     form_data::register(engine);
     dom_parser::register(engine);
     resize_observer::register(engine);
+    dbsc_observer::register(engine);
     html_in_canvas::register(engine);
     xpath::register(engine);
     engine.register::<storage::Storage>();

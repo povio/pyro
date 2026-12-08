@@ -99,6 +99,8 @@ const GLOBALS: &[&str] = &[
     "caches",
     // `[SecureContext]` WebTransport (webtransport.js).
     "WebTransport", "WebTransportError", "WebTransportBidirectionalStream", "WebTransportDatagramDuplexStream", "WebTransportSendStream", "WebTransportReceiveStream", "WebTransportSendGroup", "WebTransportDatagramsWritable",
+    // `[SecureContext]` Device Bound Session Credentials.
+    "DeviceBoundSessionRegistrationObserver",
     // `[SecureContext]` WebXR (webxr.rs).
     "XRSystem", "XRSession", "XRRenderState", "XRFrame", "XRSpace", "XRReferenceSpace", "XRBoundedReferenceSpace", "XRView", "XRViewport", "XRRigidTransform", "XRPose", "XRViewerPose", "XRInputSource", "XRInputSourceArray", "XRLayer", "XRWebGLLayer", "XRWebGLBinding", "XRSessionEvent", "XRInputSourceEvent", "XRInputSourcesChangeEvent", "XRReferenceSpaceEvent", "XRRay", "XRHitTestSource", "XRTransientInputHitTestSource", "XRHitTestResult", "XRTransientInputHitTestResult", "XRAnchor", "XRAnchorSet", "XRPlane", "XRPlaneSet", "XRLightProbe", "XRLightEstimate", "XRDepthInformation", "XRCPUDepthInformation", "XRWebGLDepthInformation", "XRCamera", "XRHand", "XRJointSpace", "XRJointPose", "XRCompositionLayer", "XRProjectionLayer", "XRQuadLayer", "XRCylinderLayer", "XREquirectLayer", "XRCubeLayer", "XRSubImage", "XRWebGLSubImage", "XRMediaBinding", "XRMediaQuadLayer", "XRMediaCylinderLayer", "XRMediaEquirectLayer", "XRDOMOverlayState", "XRVisibilityMaskChangeEvent", "XRPermissionStatus", "XRLayerEvent",
     // `[SecureContext]` Web Preferences API (preferences.rs).

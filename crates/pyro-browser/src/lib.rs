@@ -1873,13 +1873,39 @@ impl Browser {
             let origin = origin.to_owned();
             let _ = handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &origin));
         })));
+        let part_handle = self.loop_handle();
+        client.set_clear_storage_partition_sink(Some(std::sync::Arc::new(move |key: &str| {
+            let key = key.to_owned();
+            let _ = part_handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &key));
+        })));
         client.set_dbsc_keys(Some(pyro_webapi::dbsc_keys()));
+        let dbsc_handle = self.loop_handle();
+        client.set_dbsc_observer_sink(Some(std::sync::Arc::new(move |session| {
+            let _ = dbsc_handle.post(move |browser: &mut Browser| browser.dispatch_dbsc_registration(id, session));
+        })));
         if let Some(c) = self.contexts.iter_mut().find(|c| c.id == id) {
             c.loader = Some(Rc::new(NetLoader::new(client.clone())));
             c.net = Some(client);
             c.layout_bodies = layout_bodies;
         }
         Ok(())
+    }
+
+    pub(crate) fn dispatch_dbsc_registration(&self, context: ContextId, session: pyro_net::DbscObservedSession) {
+        let mut doms = Vec::new();
+        for page in &self.pages {
+            if page.context != context {
+                continue;
+            }
+            for key in page.frames.keys() {
+                if let Some(dom) = page.frames.page_dom(key) {
+                    doms.push(dom);
+                }
+            }
+        }
+        for dom in doms {
+            pyro_webapi::dbsc_observer::notify_registration(&dom, &session);
+        }
     }
 
     /// The layout bodies of a context going out with `config` (see

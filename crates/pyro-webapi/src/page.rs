@@ -352,6 +352,7 @@ pub struct PageDom {
     pub(crate) animation_events: crate::animation_events::State,
     pub net: RefCell<Option<pyro_net::NetClient>>,
     pub(crate) cookie_observers: RefCell<Vec<crate::cookie_store::events::WindowObserver>>,
+    pub(crate) dbsc_observers: crate::dbsc_observer::BindingState,
     pub(crate) intersections: crate::intersection_observer::BindingState,
     /// Performance timeline buffers and observer queues of the entry types in `perf/`.
     timeline: crate::perf::timeline::TimelineBuffers,
@@ -1841,6 +1842,7 @@ impl PageDom {
             animation_events: Default::default(),
             net: RefCell::new(None),
             cookie_observers: Default::default(),
+            dbsc_observers: Default::default(),
             identity: RefCell::new(Default::default()),
             csp_reports: Default::default(),
             context_services: Default::default(),
@@ -2583,6 +2585,7 @@ impl PageDom {
         crate::websocket::dispose(self);
         crate::webtransport::dispose(self);
         self.cookie_observers.borrow_mut().clear();
+        crate::dbsc_observer::dispose(self);
         if self.disposed.get() {
             crate::xhr::dispose(self);
         } else {
