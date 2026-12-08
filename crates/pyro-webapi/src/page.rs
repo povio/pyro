@@ -1533,6 +1533,10 @@ pub trait PageHooks {
     fn opener_window<'s>(&self, scope: &pyro_js::Scope<'s>) -> pyro_js::JsResult<pyro_js::Value<'s>> {
         Ok(scope.null())
     }
+    /// Whether this top-level browsing context is an auxiliary one (opened by `window.open`).
+    fn is_auxiliary_browsing_context(&self) -> bool {
+        false
+    }
     /// Whether a popup this document creates must have no opener (HTML "obtain a browsing context
     /// to use for a navigation response", Cross-Origin-Opener-Policy): the document is a frame
     /// whose origin differs from its top-level document's, whose COOP is `same-origin` (or

@@ -318,6 +318,7 @@ pub(crate) fn construct<'s>(
     let mut module = false;
     let mut credentials = Credentials::SameOrigin;
     let mut extended_lifetime = false;
+    let mut same_site_cookies_none = false;
     let mut allow: Option<String> = None;
     let options = a.get(1);
     if let Some(options) = options.as_object().filter(|_| !options.is_null()) {
@@ -330,7 +331,9 @@ pub(crate) fn construct<'s>(
         let value = options.get_atom("sameSiteCookies")?;
         if !value.is_undefined() {
             match dom_string(value)?.as_str() {
-                "none" => {}
+                "none" => {
+                    same_site_cookies_none = true;
+                }
                 "all" => {
                     if unpartitioned || page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
                         return Err(JsError::dom(
@@ -466,7 +469,8 @@ pub(crate) fn construct<'s>(
     let resolved_url = resolved.clone();
     let key = WorkerKey {
         network_context,
-        cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
+        cross_site_ancestor: same_site_cookies_none
+            || (!unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite),
         top_level_site: (if unpartitioned {
             crate::storage_access::first_party_partition(&page)
         } else {
@@ -527,6 +531,8 @@ pub(crate) fn construct<'s>(
                     start.cookie_site_context = pyro_net::cookies::SiteContext::CrossSite;
                     start.storage_top = None;
                     start.storage_top_id = 0;
+                } else if same_site_cookies_none {
+                    start.cookie_site_context = pyro_net::cookies::SiteContext::CrossSite;
                 }
                 // A Document-Isolation-Policy does not apply to a shared worker: it does not start with
                 // its creator's (a `blob:` one inherits the creator's COEP, which a DIP is not).

@@ -1178,6 +1178,13 @@ impl PageHooks for Hooks {
             _ => Ok(scope.null()),
         }
     }
+    fn is_auxiliary_browsing_context(&self) -> bool {
+        self.page.child.is_none()
+            && self
+                .frames
+                .upgrade()
+                .is_some_and(|host| host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some())
+    }
 
     fn coop_side(&self) -> Option<Rc<dyn std::any::Any>> {
         let host = self.frames.upgrade()?;
@@ -2494,9 +2501,6 @@ pub(crate) fn create(
         frame_id: Some(frame.id.0),
         loader_id: Some(loader.0.clone()),
     });
-    // After the frame id: a navigation a service worker handled reserved
-    // the new client's id under it.
-    bindings.set_context_services(settings.services);
     bindings.create_window_target(doc);
     bindings.set_ready_state(doc, "loading");
     *bindings.net.borrow_mut() = settings.net;
@@ -2509,6 +2513,9 @@ pub(crate) fn create(
         observer: host.observer.clone(),
         frames: Rc::downgrade(host),
     })));
+    // After hooks and the frame id: `document_created` checks `page.hooks()`, and a navigation a
+    // service worker handled reserved the new client's id under the frame id.
+    bindings.set_context_services(settings.services);
     Ok(bindings)
 }
 

@@ -311,6 +311,19 @@ fn compile(s: &Scope<'_>, source: &str, resolver: Value<'_>) -> JsResult<Compile
             match res {
                 Ok(uri) => bound.push((p, uri)),
                 Err(err) => {
+                    // A revoked Proxy throws TypeError in the caller realm when inspected/called,
+                    // whereas WebIDL callback conversion expects TypeError from the callback's realm.
+                    let err = match &err {
+                        JsError::Thrown(_) => {
+                            let details = err.details(s);
+                            if details.name.as_deref() == Some("TypeError") && details.message.contains("revoked") {
+                                JsError::Type(details.message.into())
+                            } else {
+                                err
+                            }
+                        }
+                        _ => err,
+                    };
                     if let Some(target_scope) = report_target.as_ref().and_then(|r| r.scope().ok()) {
                         target_scope.report_exception(&err);
                     } else {

@@ -473,9 +473,9 @@ fn len_attr(dom: &Dom, style: &StyleEngine, el: NodeId, name: &str) -> Option<f6
             };
             if let style::values::generics::length::GenericSize::LengthPercentage(lp) = size {
                 if let Some(len) = lp.0.to_length() {
-                    let zoom = f64::from(computed.effective_zoom.value());
-                    let px = f64::from(len.px());
-                    return Some(if zoom > 0.0 { px / zoom } else { px });
+                    let zoom = computed.effective_zoom.value();
+                    let px = len.px();
+                    return Some(f64::from(if zoom > 0.0 { px / zoom } else { px }));
                 }
             }
         }
@@ -556,9 +556,9 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
                     return match size {
                         style::values::generics::length::GenericSize::LengthPercentage(lp) => {
                             lp.0.to_length().map(|len| {
-                                let zoom = f64::from(computed.effective_zoom.value());
-                                let px = f64::from(len.px());
-                                if zoom > 0.0 { px / zoom } else { px }
+                                let zoom = computed.effective_zoom.value();
+                                let px = len.px();
+                                f64::from(if zoom > 0.0 { px / zoom } else { px })
                             })
                         }
                         _ => None,

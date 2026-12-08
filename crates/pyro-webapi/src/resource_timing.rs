@@ -487,6 +487,21 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
             e.decoded_body_size = r.decoded;
         }
         e.fetch_start = e.start.max(e.worker_start);
+        if e.worker_start > 0.0 {
+            e.domain_lookup_start = e.fetch_start;
+            e.domain_lookup_end = e.fetch_start;
+            e.connect_start = e.fetch_start;
+            e.connect_end = e.fetch_start;
+            e.request_start = e.fetch_start;
+            e.response_start = e.fetch_start;
+            e.final_response_headers_start = e.fetch_start;
+            if r.final_is_https.unwrap_or_else(|| report.url.starts_with("https:")) {
+                e.secure_connection_start = e.fetch_start;
+            }
+            if !r.from_cache {
+                e.transfer_size = HEADER_SIZE;
+            }
+        }
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
         e.redirect_count = 0;

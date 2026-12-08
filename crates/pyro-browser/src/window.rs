@@ -827,8 +827,9 @@ fn document_trustworthy(host: &crate::frames::FrameHost, key: crate::frames::Fra
     match origin {
         Some(origin) => pyro_net::is_potentially_trustworthy_origin(&origin),
         None => {
-            // A `data:` document has an opaque origin and is NOT a secure context (Secure Contexts §3.1/§3.2).
-            if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+            // A top-level `data:` document has an opaque origin and is NOT a secure context (Secure Contexts §3.1/§3.2).
+            // Embedded `data:` iframes are checked via `frame_chain_secure` against their creator/parent.
+            if key.child.is_none() && url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
                 return false;
             }
             trustworthy_url(url)

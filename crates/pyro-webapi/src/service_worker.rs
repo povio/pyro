@@ -472,6 +472,7 @@ pub(crate) struct ClientInner {
     partition: Option<String>,
     site: SiteContext,
     nested: bool,
+    auxiliary: bool,
     controller: RefCell<Option<Rc<Version>>>,
 }
 
@@ -1210,6 +1211,7 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
         partition: page.cookie_partition_key(),
         site: page.cookie_site_context(),
         nested: page.is_nested_frame(),
+        auxiliary: !page.is_nested_frame() && page.hooks().is_some_and(|h| h.is_auxiliary_browsing_context()),
         controller: RefCell::new(None),
     });
     *page.sw_client.borrow_mut() = Some(client.clone());
@@ -1905,7 +1907,7 @@ fn client_json(client: &ClientInner) -> String {
         "{{\"id\":{},\"url\":{},\"type\":\"window\",\"frameType\":\"{}\",\"visibilityState\":\"{}\",\"focused\":{},\"ancestorOrigins\":[{}]}}",
         quote(&client.id),
         quote(&client.url),
-        if client.nested { "nested" } else { "top-level" },
+        if client.nested { "nested" } else if client.auxiliary { "auxiliary" } else { "top-level" },
         if hidden { "hidden" } else { "visible" },
         focused,
         ancestors,

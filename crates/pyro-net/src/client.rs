@@ -4443,14 +4443,20 @@ impl Io {
             // Before the head takes the headers: the coding borrows them.
             let mut decoder = Decoder::for_encoding(encoding.as_deref(), offered.as_ref());
             let mut dictionary_body: Option<Vec<u8>> = registration.as_ref().map(|_| Vec::new());
-            let (store, mut max_entry) = {
+            let (store, mut max_entry) = if clear.cache && !speculative {
+                (None, 0)
+            } else {
                 let cache = self.shared.cache.lock().unwrap();
                 let store = sent.as_ref().is_some_and(|s| cache.storable_request(&method, &url, status, &resp_headers, s, cache_mode));
                 (store.then(|| resp_headers.clone()), if store { cache.max_entry_bytes() } else { 0 })
             };
-            let shared_store = shared_assets.filter(|s| {
-                sent.as_ref().is_some_and(|sent| s.with(|c| c.storable(status, &resp_headers, sent, cache_mode)))
-            });
+            let shared_store = if clear.cache && !speculative {
+                None
+            } else {
+                shared_assets.filter(|s| {
+                    sent.as_ref().is_some_and(|sent| s.with(|c| c.storable(status, &resp_headers, sent, cache_mode)))
+                })
+            };
             if let Some(s) = shared_store {
                 max_entry = max_entry.max(s.with(|c| c.max_entry_bytes()));
             }

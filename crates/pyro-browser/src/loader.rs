@@ -5000,8 +5000,17 @@ impl Browser {
             // the group (WPT navigation-timing/response-start-after-coop-bcg-switch).
             if page.child.is_none() && !resource.coop.is_empty() {
                 let switched = self.page(page.page).is_some_and(|p| p.frames.coop_requires_switch(&resource.coop, p.frames.coop_initial_blank_now()));
-                if let Some(response) = incoming.as_mut().filter(|_| switched).and_then(|f| f.response.as_mut()) {
-                    response.redirects_exposed = false;
+                if let Some(fetch) = incoming.as_mut().filter(|_| switched) {
+                    if let Some(response) = fetch.response.as_mut() {
+                        response.redirects_exposed = false;
+                        // A COOP browsing context group switch isolates the new group's time origin from
+                        // pre-switch cross-origin redirect timing when redirects are not exposed.
+                        if response.timing.cross_origin_redirect {
+                            if let Some(fetch_start) = response.timing.fetch_start {
+                                fetch.start = fetch_start;
+                            }
+                        }
+                    }
                 }
             }
             nav.set_incoming_fetch(incoming);
