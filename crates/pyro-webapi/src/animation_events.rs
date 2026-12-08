@@ -704,9 +704,12 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     .map(|element| element.key).collect::<FxHashSet<_>>()
             }).contains(&pyro_dom::snapshot::render_key(target))
         };
+        let has_containers = rules.has_containers();
+        let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+        let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = has_containers.then_some(&ccheck);
         for el in rules.animation_candidates(&dom, page.document()) {
             if dom.is_connected(el).unwrap_or(false) && !animation_display_suppressed(&dom, style, el, &may_sample_display) {
-                wanted.extend(rules.element(&dom, el, &style_of).animations.into_iter().map(|a| (el, None, a)));
+                wanted.extend(rules.element_in(&dom, el, &style_of, container_fn).animations.into_iter().map(|a| (el, None, a)));
                 // Its `::before`/`::after`/`::marker`/`::picker(select)`, while it generates a box.
                 if pseudo_rules {
                     for pseudo in [
@@ -719,7 +722,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                         if pseudo == PseudoElement::Backdrop && !dom.in_top_layer(el) {
                             continue;
                         }
-                        let timing = rules.element_for(&dom, el, Some(pseudo), &style_of);
+                        let timing = rules.element_for_in(&dom, el, Some(pseudo), &style_of, container_fn);
                         if !timing.animations.is_empty() && style.pseudo_style(&dom, el, pseudo, pseudo == PseudoElement::Backdrop).is_some() {
                             wanted.extend(timing.animations.into_iter().map(|a| (el, Some(pseudo), a)));
                         }
@@ -1123,6 +1126,9 @@ pub(crate) fn runs(page: &Rc<PageDom>) -> Vec<Run> {
         let Ok(dom) = page.dom.try_borrow() else { return Vec::new() };
         let Some(layout) = page.try_layout() else { return Vec::new() };
         let style = layout.style();
+        if state.rules(&dom, style).has_containers() {
+            layout.sync_before_rect_query(&dom);
+        }
         track_style_changes(state, &dom, style);
         style.engine_styled(&dom);
         state.stamp.get() == Some(style.observation_stamp(&dom))
@@ -1219,24 +1225,34 @@ pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
     // Fast path: repeated style/layout reads (`getComputedStyle`, `getBoundingClientRect`)
     // within the same unchanged DOM/style stamp when no animations or transitions are
     // tracked skip double-borrowing `dom` and calling `take_anchor_evals`.
-    let current_stamp = {
+    let (stamp, pending, has_containers) = {
         let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else { return };
         if page.is_disposed() || page.scripting_disabled() {
             return;
         }
         let style = layout.style();
+        let has_containers = state.rules(&dom, style).has_containers();
+        if has_containers {
+            layout.sync_before_rect_query(&dom);
+        }
         let stamp = style.observation_stamp(&dom);
         if state.idle_flush_stamp.get() == Some(stamp) && !dom.smil_seen() && !state.listed.get() {
             return;
         }
         let pending = (dom.smil_seen() || state.tracking(&dom, style, page.document()))
-            && state.stamp.get() != Some(stamp);
-        (stamp, pending)
+            && (state.stamp.get() != Some(stamp) || has_containers);
+        (stamp, pending, has_containers)
     };
-    let (stamp, pending) = current_stamp;
     if pending {
         state.idle_flush_stamp.set(None);
         update(page, true);
+        if has_containers {
+            {
+                let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else { return };
+                layout.sync_before_rect_query(&dom);
+            }
+            update(page, true);
+        }
     }
     let mut planned = Vec::new();
     {
@@ -2124,9 +2140,11 @@ fn keep_hidden_content(
     state.hidden_roots.borrow_mut().insert(root);
     let Ok(descendants) = dom.descendants(root) else { return };
     let mut kept = state.hidden_content.borrow_mut();
+    let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+    let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = rules.has_containers().then_some(&ccheck);
     for d in descendants.filter(|d| *d != root) {
         let style_of = |e: NodeId| style.stylo_style(dom, e);
-        if kept.contains_key(&d) || dom.element(d).is_err() || rules.element(dom, d, &style_of).transitions.is_empty() {
+        if kept.contains_key(&d) || dom.element(d).is_err() || rules.element_in(dom, d, &style_of, container_fn).transitions.is_empty() {
             continue;
         }
         if let Some(snapshot) = style.stylo_style(dom, d) {
@@ -2168,9 +2186,11 @@ fn style_read_hidden_content(state: &State, dom: &pyro_dom::Dom, style: &pyro_do
         return;
     }
     let style_of = |e: NodeId| style.stylo_style(dom, e);
+    let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+    let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = rules.has_containers().then_some(&ccheck);
     if el == top
         || state.hidden_content.borrow().contains_key(&el)
-        || rules.element(dom, el, &style_of).transitions.is_empty()
+        || rules.element_in(dom, el, &style_of, container_fn).transitions.is_empty()
     {
         return;
     }
@@ -2409,8 +2429,10 @@ fn start_transitions_of(
     // The after-change style's custom properties resolve `var()` (a pseudo-element's: the
     // element's).
     let style_of = |e: NodeId| if e == el && pseudo.is_none() { Some(now.clone()) } else { style.stylo_style(dom, e) };
+    let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+    let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = rules.has_containers().then_some(&ccheck);
     let ElementTiming { transitions, transition_properties, transition_claims, .. } =
-        rules.element_for(dom, el, pseudo, &style_of);
+        rules.element_for_in(dom, el, pseudo, &style_of, container_fn);
     if !state.transitions.borrow().is_empty() {
         if let Some(properties) = transition_properties {
             starting.changed.insert((el, pseudo), (now.clone(), properties));

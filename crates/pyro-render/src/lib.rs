@@ -5381,6 +5381,12 @@ impl Renderer {
         m.geometry.element_box(&m.doc, m.node(key)?)
     }
 
+    /// Whether a `@container` condition prelude matches for the element keyed `key`.
+    pub fn container_matches(&self, page: u64, key: u64, condition: &str) -> Option<bool> {
+        let m = self.mirrors.get(&page)?;
+        Some(m.doc.container_matches(m.node(key)?, condition))
+    }
+
     /// The CSS boxes of the element keyed `key` in `page`'s persistent
     /// document as quads, as of the last [`Renderer::sync_layout`] (see
     /// [`BoxQuads`]).

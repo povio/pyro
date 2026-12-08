@@ -224,6 +224,8 @@ struct Rule {
     pseudo: Option<PseudoElement>,
     /// Which elements of the shadow tree `scope` the selectors stand for ([`Shadow`]).
     shadow: Shadow,
+    /// Enclosing `@container` condition preludes, outermost first.
+    containers: Vec<String>,
 }
 
 impl Rule {
@@ -332,13 +334,19 @@ fn shadow_selector(selector: &str) -> Option<(Shadow, String)> {
 
 /// Pushes the rules `selectors` (one rule's selector list, split) stand for: the `:host` and
 /// `::slotted()` ones each as a rule of their own ([`Shadow`]), the others together.
-fn push_selector_rules(out: &mut TimingRules, selectors: &[&str], declarations: &[Declared], pseudo: Option<PseudoElement>) {
+fn push_selector_rules(
+    out: &mut TimingRules,
+    selectors: &[&str],
+    declarations: &[Declared],
+    pseudo: Option<PseudoElement>,
+    containers: &[String],
+) {
     let mut own: Vec<&str> = Vec::new();
     for &selector in selectors {
         match shadow_selector(selector) {
             Some((shadow, text)) => {
                 if let Some(list) = crate::stylo::select::parse(&text) {
-                    out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow });
+                    out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow, containers: containers.to_vec() });
                 }
             }
             None => own.push(selector),
@@ -346,7 +354,7 @@ fn push_selector_rules(out: &mut TimingRules, selectors: &[&str], declarations: 
     }
     if !own.is_empty() {
         if let Some(list) = crate::stylo::select::parse(&own.join(",")) {
-            out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow: Shadow::Own });
+            out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow: Shadow::Own, containers: containers.to_vec() });
         }
     }
 }
@@ -580,7 +588,7 @@ impl TimingRules {
         let mut out = TimingRules::default();
         for text in sheets {
             if mentions(text) || contains_ignore_case(text, "keyframes") {
-                rule_list(&mut Parser::new(text), text, viewport, &mut out);
+                rule_list(&mut Parser::new(text), text, viewport, &[], &mut out);
             }
         }
         out
@@ -595,7 +603,7 @@ impl TimingRules {
             if mentions(text) || contains_ignore_case(text, "keyframes") {
                 let first = out.rules.len();
                 out.sheet_keyframes.clear();
-                rule_list(&mut Parser::new(text), text, viewport, &mut out);
+                rule_list(&mut Parser::new(text), text, viewport, &[], &mut out);
                 for rule in &mut out.rules[first..] {
                     rule.scope = Some(scope);
                 }
@@ -669,6 +677,10 @@ impl TimingRules {
 
     pub fn has_keyframes(&self, name: &str) -> bool {
         Self::is_ua_keyframes(name) || self.keyframes.contains(name)
+    }
+
+    pub fn has_containers(&self) -> bool {
+        self.rules.iter().any(|r| !r.containers.is_empty())
     }
 
     /// Whether `@keyframes` `name` is visible to `el`: defined in the tree `el` is in or in a tree
@@ -979,6 +991,17 @@ impl TimingRules {
     /// [`Self::lists`] of `el`'s `pseudo` (`None`: of `el`): the rules for that pseudo-element
     /// apply, its inline style is none, and it inherits from `el`.
     pub fn lists_for(&self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> TimingLists {
+        self.lists_for_in(dom, el, pseudo, style_of, None)
+    }
+
+    pub fn lists_for_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> TimingLists {
         let mut out = TimingLists::default();
         let Ok(idx) = dom.check(el) else { return out };
         if !dom.n(idx).is_element() {
@@ -1024,6 +1047,9 @@ impl TimingRules {
                     (host, dom.id_of(dom.root_idx(host)))
                 };
                 if !rule.scope.is_none_or(|scope| scope == target_tree) {
+                    return None;
+                }
+                if !rule.containers.is_empty() && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c))) {
                     return None;
                 }
                 let specificity = rule
@@ -1193,10 +1219,31 @@ impl TimingRules {
         self.element_for(dom, el, None, style_of)
     }
 
+    pub fn element_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> ElementTiming {
+        self.element_for_in(dom, el, None, style_of, container_check)
+    }
+
     /// [`Self::element`] for `el`'s `pseudo` (`None`: `el`).
     pub fn element_for(&self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> ElementTiming {
+        self.element_for_in(dom, el, pseudo, style_of, None)
+    }
+
+    pub fn element_for_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> ElementTiming {
         let mut out = ElementTiming::default();
-        let lists = self.lists_for(dom, el, pseudo, style_of);
+        let lists = self.lists_for_in(dom, el, pseudo, style_of, container_check);
         if lists.is_empty() {
             return out;
         }
@@ -1282,6 +1329,18 @@ impl TimingRules {
         name: &str,
         style_of: StyleOf<'_>,
     ) -> Option<String> {
+        self.computed_value_for_in(dom, el, pseudo, name, style_of, None)
+    }
+
+    pub fn computed_value_for_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        name: &str,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> Option<String> {
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
         if name != "transition" && name != "animation" && Longhand::by_name(name).is_none() {
             return None;
@@ -1290,7 +1349,7 @@ impl TimingRules {
         if Longhand::by_name(name).is_some_and(Longhand::is_trigger) {
             return None;
         }
-        let lists = self.lists_for(dom, el, pseudo, style_of);
+        let lists = self.lists_for_in(dom, el, pseudo, style_of, container_check);
         Some(match name {
             "transition" => transition_shorthand(&lists),
             // (A timeline or range the shorthand resets but cannot write: no shorthand value.)
@@ -1768,7 +1827,7 @@ fn skip_block(p: &mut Parser<'_>, t: &Token<'_>) {
 }
 
 /// The rules of a rule list (`src` is the whole sheet: positions index it).
-fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut TimingRules) {
+fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, containers: &[String], out: &mut TimingRules) {
     loop {
         let start = p.position().byte_index();
         let Some(first) = next_tok(p) else { return };
@@ -1805,17 +1864,22 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
         let prelude = src.get(prelude_start..prelude_end).unwrap_or("").trim();
         let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
             match at.as_deref() {
-                Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, out),
+                Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, containers, out),
                 // (`@supports` only when its condition holds: a `not (animation-timeline: --x)` block
                 // is not a rule of the page; the other conditional rules still count as applying.)
-                Some("supports") if crate::stylo::supports_condition(prelude) => rule_list(n, src, viewport, out),
-                Some("layer" | "container" | "scope") => rule_list(n, src, viewport, out),
+                Some("supports") if crate::stylo::supports_condition(prelude) => rule_list(n, src, viewport, containers, out),
+                Some("container") => {
+                    let mut next_containers = containers.to_vec();
+                    next_containers.push(prelude.to_owned());
+                    rule_list(n, src, viewport, &next_containers, out);
+                }
+                Some("layer" | "scope") => rule_list(n, src, viewport, containers, out),
                 // pyro: only the names `@starting-style` defines count here (`@keyframes` inside it are
                 // the document's, css-transitions-2 § 3.2); its style rules are the starting style's
                 // alone, not the element's own rules.
                 Some("starting-style") => {
                     let mut inner = TimingRules::default();
-                    rule_list(n, src, viewport, &mut inner);
+                    rule_list(n, src, viewport, containers, &mut inner);
                     out.keyframes.extend(inner.keyframes);
                     out.sheet_keyframes.extend(inner.sheet_keyframes);
                     for (name, longhands) in inner.keyframe_longhands {
@@ -1838,7 +1902,7 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                     let body_end = n.position().byte_index();
                     let body = src.get(body_start..body_end).unwrap_or("");
                     if mentions(body) {
-                        push_style_rule(prelude, body, viewport, out);
+                        push_style_rule(prelude, body, viewport, containers, out);
                     }
                 }
             }
@@ -1848,7 +1912,7 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
     }
 }
 
-fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut TimingRules) {
+fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, containers: &[String], out: &mut TimingRules) {
     let declarations = declarations(body);
     if !declarations.is_empty() {
         // `::part()` selectors become rules of their own on the host.
@@ -1870,6 +1934,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
                             part,
                             pseudo: None,
                             shadow: Shadow::Own,
+                            containers: containers.to_vec(),
                         });
                     }
                 }
@@ -1887,9 +1952,9 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
         .zip(&pseudos)
         {
             let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-            push_selector_rules(out, &hosts, &declarations, Some(pseudo));
+            push_selector_rules(out, &hosts, &declarations, Some(pseudo), containers);
         }
-        push_selector_rules(out, &plain, &declarations, None);
+        push_selector_rules(out, &plain, &declarations, None, containers);
     }
     if !body.contains('{') {
         return;
@@ -1940,13 +2005,18 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
             if mentions(inner_body) {
                 match at.as_deref() {
                     Some("media") if crate::media::matches(sub_prelude, viewport) => {
-                        push_style_rule(prelude, inner_body, viewport, out);
+                        push_style_rule(prelude, inner_body, viewport, containers, out);
                     }
                     Some("supports") if crate::stylo::supports_condition(sub_prelude) => {
-                        push_style_rule(prelude, inner_body, viewport, out);
+                        push_style_rule(prelude, inner_body, viewport, containers, out);
                     }
-                    Some("layer" | "container" | "scope") => {
-                        push_style_rule(prelude, inner_body, viewport, out);
+                    Some("container") => {
+                        let mut next_containers = containers.to_vec();
+                        next_containers.push(sub_prelude.to_owned());
+                        push_style_rule(prelude, inner_body, viewport, &next_containers, out);
+                    }
+                    Some("layer" | "scope") => {
+                        push_style_rule(prelude, inner_body, viewport, containers, out);
                     }
                     Some(_) => {}
                     None => {
@@ -1966,7 +2036,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
                                 }
                             })
                             .collect();
-                        push_style_rule(&combined.join(", "), inner_body, viewport, out);
+                        push_style_rule(&combined.join(", "), inner_body, viewport, containers, out);
                     }
                 }
             }

@@ -1402,6 +1402,10 @@ impl GeometrySource for BlitzGeometry {
         Some(external_quads(q))
     }
 
+    fn container_matches(&self, key: u64, condition: &str) -> Option<bool> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.container_matches(self.page, key, condition))
+    }
+
     fn transition_pseudo_quads(&self, key: u64, pseudo: &style::selector_parser::PseudoElement) -> Option<pyro_dom::layout::ExternalQuads> {
         let q = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.transition_pseudo_quads(self.page, key, pseudo))?;
         Some(external_quads(q))

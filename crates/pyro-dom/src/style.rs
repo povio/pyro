@@ -1625,6 +1625,12 @@ impl StyleEngine {
         self.timing_rules.borrow_mut().take();
     }
 
+    pub fn container_matches(&self, el: NodeId, condition: &str) -> bool {
+        let ext = self.external.borrow();
+        let Some((source, _)) = ext.as_ref() else { return false };
+        source.container_matches(crate::snapshot::render_key(el), condition).unwrap_or(false)
+    }
+
     /// The layout engine synced `dom` (styles and layout).
     pub fn engine_synced(&self, dom: &Dom) {
         // An engine that samples no animations is not asked again for them.
@@ -2957,7 +2963,12 @@ impl StyleEngine {
         // A style flush first: it registers the `<style>` sheets inserted since.
         self.engine_styled(dom)?;
         let style_of = |e: NodeId| self.stylo_style(dom, e);
-        self.timing_rules(dom).computed_value_for(dom, el, pseudo, name, &style_of)
+        let rules = self.timing_rules(dom);
+        if rules.has_containers() {
+            rules.computed_value_for_in(dom, el, pseudo, name, &style_of, Some(&|id, cond| self.container_matches(id, cond)))
+        } else {
+            rules.computed_value_for(dom, el, pseudo, name, &style_of)
+        }
     }
 
     /// A property the engine's Stylo does not parse ([`crate::gecko_only`]),

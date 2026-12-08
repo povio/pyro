@@ -1041,6 +1041,10 @@ pub trait GeometrySource {
     fn has_fragmented_boxes(&self) -> bool {
         false
     }
+    /// Whether a `@container` condition prelude matches for the element keyed `key`.
+    fn container_matches(&self, _key: u64, _condition: &str) -> Option<bool> {
+        None
+    }
     /// The whole document's boxes as of the last sync.
     fn geometry(&self) -> Option<ExternalGeometry>;
     /// Every word of every text node as of the last sync, in layout order

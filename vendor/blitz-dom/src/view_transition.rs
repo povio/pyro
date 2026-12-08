@@ -1038,6 +1038,32 @@ impl BaseDocument {
         Some((item.id, is_root))
     }
 
+    /// pyro: whether a `@container` condition prelude matches for `id` in this document.
+    pub fn container_matches(&self, id: NodeId, condition: &str) -> bool {
+        use style::computed_value_flags::ComputedValueFlags;
+        use style::stylesheets::container_rule::ContainerCondition;
+        use style::stylesheets::{CssRuleType, Origin};
+        let Some(node) = self.nodes.get(id) else { return false };
+        let url = self.url.url_extra_data();
+        let parser_context = style::parser::ParserContext::new(
+            Origin::Author,
+            &url,
+            Some(CssRuleType::Container),
+            style_traits::ParsingMode::DEFAULT,
+            self.stylist.quirks_mode(),
+            Default::default(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut parser = cssparser::Parser::new(condition);
+        let Ok(cond) = ContainerCondition::parse(&parser_context, &mut parser) else {
+            return false;
+        };
+        let mut flags = ComputedValueFlags::empty();
+        cond.matches(&self.stylist, node, None, &mut flags).to_bool(false)
+    }
+
     fn transition_hit_node(&mut self, x: f32, y: f32) -> Option<(NodeId, NodeId)> {
         let roots: Vec<(NodeId, NodeId)> = self.transition_trees.as_ref()?.iter().filter_map(|(origin, tree)| Some((*origin, tree.nodes.first()?.id))).collect();
         let scale = self.viewport().scale_f64();

@@ -1177,7 +1177,7 @@ impl Layout {
     /// sync (it stamps the style engine) instead of running a style-only
     /// pass first and the full sync right after. Without an active
     /// geometry source this does nothing.
-    fn sync_before_rect_query(&self, dom: &Dom) {
+    pub fn sync_before_rect_query(&self, dom: &Dom) {
         self.synced_geometry_source(dom);
     }
 
