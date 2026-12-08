@@ -2372,6 +2372,7 @@ impl Browser {
     /// context even when the initiating script requested no opener handle.
     pub fn configure_popup(&mut self, page: PageId, opener: PageId, window_name: &str, features: pyro_webapi::window_features::WindowFeatures) {
         let Some(mut viewport) = self.page(opener).map(|p| frames::popup_viewport(&p.viewport)) else { return };
+        let script_sizable = features.sizable;
         let chrome = frames::apply_window_features(&mut viewport, features);
         if let Some(p) = self.page_mut(page) {
             // The target name belongs to the new navigable independently of
@@ -2382,9 +2383,11 @@ impl Browser {
             let mut settings = p.frames.settings.borrow_mut();
             p.native_viewport = viewport.clone();
             settings.window_chrome = chrome;
+            settings.script_sizable = script_sizable;
             settings.viewport = viewport.clone();
             if let Some(dom) = &p.main_frame.page_dom {
                 dom.set_window_chrome(chrome.0, chrome.1, chrome.2);
+                dom.set_script_sizable(script_sizable);
             }
         }
         self.sync_root(page);

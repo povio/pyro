@@ -1142,6 +1142,7 @@ impl Browser {
             net: self.context_net(state.context).cloned(),
             viewport: state.viewport.clone(),
             window_chrome: state.frames.settings.borrow().window_chrome,
+            script_sizable: state.frames.settings.borrow().script_sizable,
             user_agent: state.user_agent_override.clone(),
             extra_headers: state.extra_http_headers.clone(),
             cache_disabled: state.cache_disabled,
@@ -2132,6 +2133,7 @@ pub(crate) fn create(
     }));
     let (is_popup, left, top) = settings.window_chrome;
     bindings.set_window_chrome(is_popup, left, top);
+    bindings.set_script_sizable(settings.script_sizable);
     // HTML "credentialless": a frame whose container has the attribute, and every frame below a
     // credentialless one, is in the anonymous partition of its top-level document: its own cookies
     // and storage areas, shared by the credentialless frames of that document alone.

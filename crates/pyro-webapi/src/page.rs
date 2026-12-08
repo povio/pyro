@@ -291,6 +291,7 @@ pub struct PageDom {
     /// The document is shown in a child frame (a client's `frameType`).
     nested_frame: Cell<bool>,
     window_chrome: Cell<(bool, i32, i32)>,
+    script_sizable: Cell<bool>,
     script_closable: Cell<bool>,
     window_closed: Cell<bool>,
     pub(crate) bar_props: Rc<RefCell<[Option<Persistent>; 6]>>,
@@ -1456,6 +1457,7 @@ impl PageDom {
             sw_controller_epoch: Cell::new(0),
             nested_frame: Cell::new(false),
             window_chrome: Cell::default(),
+            script_sizable: Cell::new(false),
             script_closable: Cell::new(false),
             window_closed: Cell::new(false),
             bar_props: Rc::new(RefCell::new([None, None, None, None, None, None])),
@@ -2024,6 +2026,9 @@ impl PageDom {
     }
     pub fn set_window_chrome(&self, is_popup: bool, left: i32, top: i32) {
         self.window_chrome.set((is_popup, left, top));
+    }
+    pub fn set_script_sizable(&self, sizable: bool) {
+        self.script_sizable.set(sizable);
     }
     pub fn set_script_closable(&self, closable: bool) {
         self.script_closable.set(closable);
@@ -4527,9 +4532,13 @@ impl PageDom {
     /// A popup (a top-level context a script opened with window features) may be resized and moved
     /// by script; other windows ignore it (CSSOM View `resizeTo`, Chrome).
     pub(crate) fn is_script_sizable_window(&self) -> bool {
-        self.window_chrome.get().0 && !self.nested_frame.get()
+        (self.window_chrome.get().0 || self.script_sizable.get()) && !self.nested_frame.get()
     }
     pub(crate) fn resize_window(&self, width: u32, height: u32) {
+        let mut vp = self.device_viewport();
+        vp.width = width;
+        vp.height = height;
+        self.set_viewport(vp);
         if let Some(h) = self.hooks() {
             h.resize_window(width, height);
         }

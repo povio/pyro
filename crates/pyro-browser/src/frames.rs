@@ -140,6 +140,7 @@ pub(crate) struct Settings {
     pub net: Option<pyro_net::NetClient>,
     pub viewport: pyro_dom::media::Viewport,
     pub window_chrome: (bool, i32, i32),
+    pub script_sizable: bool,
     pub user_agent: Option<pyro_webapi::UserAgentOverride>,
     pub extra_headers: pyro_net::http::HeaderMap,
     pub cache_disabled: bool,
@@ -586,6 +587,7 @@ impl FrameHost {
         let mut settings = self.settings.borrow().clone();
         settings.session = session;
         settings.viewport = popup_viewport(&settings.viewport);
+        settings.script_sizable = features.sizable;
         settings.window_chrome = apply_window_features(&mut settings.viewport, features);
         settings.user_agent = None;
         settings.extra_headers = Default::default();
@@ -729,6 +731,7 @@ impl FrameHost {
                 net: browser.context_net(context).cloned(),
                 viewport: Default::default(),
                 window_chrome: Default::default(),
+                script_sizable: false,
                 user_agent: None,
                 extra_headers: Default::default(),
                 cache_disabled: false,

@@ -1132,7 +1132,9 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
         };
         let mut cur = page.clone();
         while let (Some(r), crate::page::FrameContainer::Frame(parent, owner)) = (rect, cur.container()) {
-            if !crate::geometry_utils::same_origin(&cur, &parent) {
+            if !crate::geometry_utils::same_origin(&cur, &parent)
+                || !crate::permissions_policy::feature_allowed(&cur, "vertical-scroll")
+            {
                 break;
             }
             let placement = cur.frame_viewport_placement();

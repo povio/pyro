@@ -7,6 +7,8 @@ pub struct WindowFeatures {
     pub noopener: bool,
     pub noreferrer: bool,
     pub is_popup: bool,
+    /// Popup features or geometry were requested (preserved even when `noopener` clears `is_popup`).
+    pub sizable: bool,
     resizing_disabled: bool,
     /// CDP distinguishes an explicitly requested zero size from an omitted feature.
     width_specified: bool,
@@ -53,9 +55,7 @@ impl WindowFeatures {
         let noopener = features.remove("noopener").is_some_and(boolean) || noreferrer;
 
         let is_set = |name, default| features.get(name).map_or(default, |value| boolean(value));
-        let is_popup = if noopener {
-            false
-        } else if let Some(value) = features.get("popup") {
+        let sizable = if let Some(value) = features.get("popup") {
             boolean(value)
         } else if features.get("split").is_some_and(|value| boolean(value)) {
             false
@@ -67,11 +67,13 @@ impl WindowFeatures {
                     || !is_set("scrollbars", false)
                     || !is_set("status", false))
         };
+        let is_popup = if noopener { false } else { sizable };
         let geometry = |name| features.get(name).map(|value| integer(value));
         Self {
             noopener,
             noreferrer,
             is_popup,
+            sizable,
             resizing_disabled: !is_set("resizable", true),
             width_specified: features.contains_key("width"),
             height_specified: features.contains_key("height"),
@@ -174,7 +176,9 @@ mod tests {
         assert_eq!(WindowFeatures::parse(" == , "), WindowFeatures::default());
         assert_eq!(WindowFeatures::parse("noreferrer=0,noopener=no"), WindowFeatures::default());
         let n = WindowFeatures::parse("noopener=0,noreferrer");
-        assert!(n.noreferrer && n.noopener && !n.is_popup);
+        assert!(n.noreferrer && n.noopener && !n.is_popup && !n.sizable);
+        let p = WindowFeatures::parse("width=400,height=300,noopener");
+        assert!(p.noopener && !p.is_popup && p.sizable && p.width == Some(400) && p.height == Some(300));
         assert!(WindowFeatures::parse("unrecognized").is_popup);
         assert!(!WindowFeatures::parse("unrecognized,popup=0").is_popup);
         assert!(!WindowFeatures::parse("toolbar,menubar,scrollbars,status").is_popup);

@@ -441,8 +441,7 @@ impl Browser {
         // names as its referrer.
         let Some(document_url) = self.document_url_of(page) else { return };
         let initiator = without_fragment(document_url.clone());
-        let trustworthy = pyro_net::cookies::is_trustworthy;
-        if !trustworthy(&document_url) || !trustworthy(&candidate.url) {
+        if !pyro_net::cookies::is_trustworthy(&candidate.url) {
             return;
         }
         let mut url = candidate.url.clone();

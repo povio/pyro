@@ -366,7 +366,8 @@ impl ModuleRequest {
     /// module's `CSSStyleSheet`).
     pub fn resolve_object(mut self, scope: &Scope<'_>, value: Object<'_>) -> JsResult<()> {
         self.done = true;
-        self.resolve.get(scope).as_object().expect("resolve fn").call(None, &[value.value()]).map(|_| ())
+        let f = self.resolve.get(scope).as_object().expect("resolve fn");
+        crate::engine::timed_settle(scope.ctx, false, || f.call(None, &[value.value()]).map(|_| ()))
     }
 
     fn resolve_source(mut self, scope: &Scope<'_>, source: &str, module_type: std::os::raw::c_int) -> JsResult<()> {
@@ -390,17 +391,20 @@ impl ModuleRequest {
                 unsafe { JsString::from_raw_owned(err) }.to_string()
             };
             let e = JsError::Type(msg.into()).to_value(scope);
-            return self.reject.get(scope).as_object().expect("reject fn").call(None, &[e]).map(|_| ());
+            let f = self.reject.get(scope).as_object().expect("reject fn");
+            return crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[e]).map(|_| ()));
         }
         let script = unsafe { Value::from_raw(scope.ctx, script) };
-        self.resolve.get(scope).as_object().expect("resolve fn").call(None, &[script]).map(|_| ())
+        let f = self.resolve.get(scope).as_object().expect("resolve fn");
+        crate::engine::timed_settle(scope.ctx, false, || f.call(None, &[script]).map(|_| ()))
     }
 
     /// Fails the import with `error` (e.g. network error, MIME mismatch).
     pub fn reject(mut self, scope: &Scope<'_>, error: &JsError) -> JsResult<()> {
         self.done = true;
         let e = error.to_value(scope);
-        self.reject.get(scope).as_object().expect("reject fn").call(None, &[e]).map(|_| ())
+        let f = self.reject.get(scope).as_object().expect("reject fn");
+        crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[e]).map(|_| ()))
     }
 }
 
@@ -415,7 +419,7 @@ impl Drop for ModuleRequest {
         let scope = Scope::new(ctx as sys::JSContextRef, &realm);
         let e = JsError::Type(format!("Failed to fetch dynamically imported module: {}", self.url).into()).to_value(&scope);
         if let Some(f) = self.reject.get(&scope).as_object() {
-            let _ = f.call(None, &[e]);
+            let _ = crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[e]));
         }
     }
 }

@@ -1051,6 +1051,7 @@ impl Browser {
             settings.scripts = p.init_scripts.clone();
             settings.bindings = p.bindings.clone();
             settings.window_chrome = old.frames.settings.borrow().window_chrome;
+            settings.script_sizable = old.frames.settings.borrow().script_sizable;
             settings.session = old_session.clone();
         }
         for key in p.frames.keys() {
