@@ -1070,13 +1070,15 @@ pub type MaxLinesProp = GenericMaxLinesProp<PositiveInteger>;
 
 impl Parse for BlockEllipsisProp {
     fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
-            || input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
+        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
+            || input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
         {
-            return Ok(Self::None);
+            return Ok(Self::NoEllipsis);
         }
-        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
-            return Ok(Self::Auto);
+        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok()
+            || input.try_parse(|i| i.expect_ident_matching("auto")).is_ok()
+        {
+            return Ok(Self::Ellipsis);
         }
         let s = input.expect_string()?.as_ref();
         Ok(Self::String(crate::values::AtomString::from(s)))
@@ -1982,14 +1984,19 @@ impl Parse for LineClamp {
             return Ok(Self::none());
         }
 
-        let mut max_lines = None;
+        let mut lines = None;
+        let mut auto = false;
         let mut block_ellipsis = None;
 
         loop {
-            if max_lines.is_none()
-                && let Ok(value) = input.try_parse(|i| MaxLines::parse(context, i))
+            if lines.is_none()
+                && let Ok(value) = input.try_parse(|i| PositiveInteger::parse(context, i))
             {
-                max_lines = Some(value);
+                lines = Some(value);
+                continue;
+            }
+            if !auto && input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+                auto = true;
                 continue;
             }
             if block_ellipsis.is_none()
@@ -2002,7 +2009,7 @@ impl Parse for LineClamp {
             break;
         }
 
-        if max_lines.is_none() && block_ellipsis.is_none() {
+        if lines.is_none() && !auto && block_ellipsis.is_none() {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
@@ -2011,7 +2018,10 @@ impl Parse for LineClamp {
             .is_ok();
 
         let block_ellipsis = block_ellipsis.unwrap_or(BlockEllipsis::Ellipsis);
-        let max_lines = max_lines.unwrap_or_else(MaxLines::auto);
+        let max_lines = match lines {
+            Some(value) => MaxLines::lines(value, auto),
+            None => MaxLines::auto(),
+        };
 
         Ok(Self {
             max_lines,

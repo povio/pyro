@@ -218,6 +218,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                     box_style.slow_clone_continue_(),
                     crate::values::computed::Continue::Collapse
                         | crate::values::computed::Continue::Discard
+                        | crate::values::computed::Continue::WebkitLegacy
                 ));
         let new_display = match (clamps, block) {
             (true, true) => Display::FlowRoot,

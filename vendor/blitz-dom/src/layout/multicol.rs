@@ -1256,9 +1256,9 @@ impl Multicol {
         let box_style = style.get_box();
         let block_ellipsis = {
             use style::values::computed::BlockEllipsisProp;
-            match &box_style.block_ellipsis {
-                BlockEllipsisProp::None => String::new(),
-                BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
+            match &style.get_inherited_box().block_ellipsis {
+                BlockEllipsisProp::NoEllipsis => String::new(),
+                BlockEllipsisProp::Ellipsis => "\u{2026}".to_owned(),
                 BlockEllipsisProp::String(text) => text.to_string(),
             }
         };

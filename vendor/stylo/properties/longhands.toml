@@ -107,7 +107,7 @@ affects = "layout"
 
 [continue]
 type = "Continue"
-initial = "computed::Continue::Auto"
+initial = "computed::Continue::Normal"
 struct = "box"
 servo_pref = "layout.css.line-clamp.enabled"
 spec = "https://drafts.csswg.org/css-overflow-4/#continue"
@@ -115,8 +115,8 @@ affects = "layout"
 
 [block-ellipsis]
 type = "BlockEllipsisProp"
-initial = "computed::BlockEllipsisProp::None"
-struct = "box"
+initial = "computed::BlockEllipsisProp::NoEllipsis"
+struct = "inherited_box"
 aliases = ["block-overflow"]
 animation_type = "none"
 servo_pref = "layout.css.line-clamp.enabled"
@@ -125,7 +125,7 @@ affects = "layout"
 
 [max-lines]
 type = "MaxLinesProp"
-initial = "computed::MaxLinesProp::None"
+initial = "computed::MaxLinesProp::auto()"
 struct = "box"
 servo_pref = "layout.css.line-clamp.enabled"
 spec = "https://drafts.csswg.org/css-overflow-4/#max-lines"

@@ -5017,14 +5017,14 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-12-07 12:07:06
++++ b/properties/longhands.toml	2026-12-08 08:37:55
 @@ -105,6 +105,63 @@
  spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
  affects = "layout"
  
 +[continue]
 +type = "Continue"
-+initial = "computed::Continue::Auto"
++initial = "computed::Continue::Normal"
 +struct = "box"
 +servo_pref = "layout.css.line-clamp.enabled"
 +spec = "https://drafts.csswg.org/css-overflow-4/#continue"
@@ -5032,8 +5032,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +
 +[block-ellipsis]
 +type = "BlockEllipsisProp"
-+initial = "computed::BlockEllipsisProp::None"
-+struct = "box"
++initial = "computed::BlockEllipsisProp::NoEllipsis"
++struct = "inherited_box"
 +aliases = ["block-overflow"]
 +animation_type = "none"
 +servo_pref = "layout.css.line-clamp.enabled"
@@ -5042,7 +5042,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +
 +[max-lines]
 +type = "MaxLinesProp"
-+initial = "computed::MaxLinesProp::None"
++initial = "computed::MaxLinesProp::auto()"
 +struct = "box"
 +servo_pref = "layout.css.line-clamp.enabled"
 +spec = "https://drafts.csswg.org/css-overflow-4/#max-lines"
@@ -13057,11 +13057,13 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-07 15:23:19
-@@ -186,6 +186,105 @@
++++ b/style_adjuster.rs	2026-12-08 08:37:56
+@@ -184,8 +184,108 @@
+         self.style
+             .mutate_box()
              .set_adjusted_display(new_display, false);
-     }
- 
++    }
++
 +    /// pyro: `display: -webkit-box` in the servo engine, which has no legacy box layout. With
 +    /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
 +    /// are clamped, as in Blink and Gecko (above); the style keeps that in
@@ -13094,6 +13096,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +                    box_style.slow_clone_continue_(),
 +                    crate::values::computed::Continue::Collapse
 +                        | crate::values::computed::Continue::Discard
++                        | crate::values::computed::Continue::WebkitLegacy
 +                ));
 +        let new_display = match (clamps, block) {
 +            (true, true) => Display::FlowRoot,
@@ -13143,8 +13146,8 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-+    }
-+
+     }
+ 
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
@@ -13164,7 +13167,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// CSS 2.1 section 9.7:
      ///
      ///    If 'position' has the value 'absolute' or 'fixed', [...] the computed
-@@ -197,6 +296,37 @@
+@@ -197,6 +297,37 @@
          }
      }
  
@@ -13202,7 +13205,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -231,8 +361,25 @@
+@@ -231,8 +362,25 @@
  
          blockify_if!(self.style.is_root_element);
          if !self.skip_item_display_fixup(element) {
@@ -13230,7 +13233,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
  
          let is_item_or_root = blockify;
-@@ -240,12 +387,19 @@
+@@ -240,12 +388,19 @@
          blockify_if!(self.style.is_floating());
          blockify_if!(self.style.is_absolutely_positioned());
  
@@ -13251,7 +13254,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          if display != blockified_display {
              self.style
                  .mutate_box()
-@@ -275,6 +429,11 @@
+@@ -275,6 +430,11 @@
              .is_item_container()
              || self
                  .style
@@ -13263,7 +13266,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
                  .get_parent_flags()
                  .contains(ComputedValueFlags::DISPLAY_CONTENTS_IN_ITEM_CONTAINER)
          {
-@@ -392,7 +551,8 @@
+@@ -392,7 +552,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -13273,7 +13276,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -406,6 +566,51 @@
+@@ -406,6 +567,51 @@
          }
      }
  
@@ -13325,7 +13328,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
      /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
      /// "Computed value: as specified, except with `visible`/`clip` computing to
-@@ -419,9 +624,14 @@
+@@ -419,9 +625,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -13342,7 +13345,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -502,6 +712,31 @@
+@@ -502,6 +713,31 @@
          }
      }
  
@@ -13374,7 +13377,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Handles the relevant sections in:
      ///
      /// https://drafts.csswg.org/css-display/#unbox-html
-@@ -547,6 +782,7 @@
+@@ -547,6 +783,7 @@
          let new_collapse = match old_collapse {
              WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => old_collapse,
              WhiteSpaceCollapse::Collapse
@@ -13382,7 +13385,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              | WhiteSpaceCollapse::PreserveSpaces
              | WhiteSpaceCollapse::PreserveBreaks => WhiteSpaceCollapse::Preserve,
          };
-@@ -602,7 +838,6 @@
+@@ -602,7 +839,6 @@
              .set_text_align(TextAlign::Start)
      }
  
@@ -13390,7 +13393,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      fn should_suppress_linebreak<E>(&self, element: Option<E>) -> bool
      where
          E: TElement,
-@@ -627,17 +862,21 @@
+@@ -627,17 +863,21 @@
                  return true;
              }
          }
@@ -13420,7 +13423,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              Display::RubyBaseContainer | Display::RubyTextContainer
                  if element.is_none_or(|e| e.is_html_element()) =>
              {
-@@ -655,13 +894,10 @@
+@@ -655,13 +895,10 @@
      /// * inlinify block descendants,
      /// * suppress border and padding for ruby level containers,
      /// * correct unicode-bidi.
@@ -13434,7 +13437,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          let self_display = *self.style.get_box().get_display();
          // Check whether line break should be suppressed for this element.
          if self.should_suppress_linebreak(element) {
-@@ -681,14 +917,19 @@
+@@ -681,14 +918,19 @@
          // This is actually not part of the spec. It is currently unspecified
          // how border and padding should be handled for ruby level container,
          // and suppressing them here make it easier for layout to handle.
@@ -13455,7 +13458,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              let new_value = match *self.style.get_text().get_unicode_bidi() {
                  UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                  UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
-@@ -793,7 +1034,9 @@
+@@ -793,7 +1035,9 @@
              a => a,
          };
  
@@ -13466,7 +13469,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1064,242 @@
+@@ -821,6 +1065,242 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -13709,7 +13712,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1032,6 +1511,31 @@
+@@ -1032,6 +1512,31 @@
          }
      }
  
@@ -13741,7 +13744,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
      #[allow(unused_variables)]
      pub fn adjust<E>(
-@@ -1064,7 +1568,20 @@
+@@ -1064,7 +1569,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -13762,7 +13765,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1589,15 @@
+@@ -1072,6 +1590,15 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -13778,7 +13781,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1608,25 @@
+@@ -1082,14 +1609,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }
@@ -22828,13 +22831,11 @@ diff -ruN a/values/generics/border.rs b/values/generics/border.rs
  }
 diff -ruN a/values/generics/box.rs b/values/generics/box.rs
 --- a/values/generics/box.rs	2026-11-11 19:55:57
-+++ b/values/generics/box.rs	2026-12-05 11:43:50
-@@ -347,8 +347,93 @@
-         }
-         Ok(())
++++ b/values/generics/box.rs	2026-12-08 08:37:55
+@@ -349,6 +349,71 @@
      }
-+}
-+
+ }
+ 
 +/// CSS Overflow 4 `continue` property.
 +#[derive(
 +    Animate,
@@ -22858,13 +22859,16 @@ diff -ruN a/values/generics/box.rs b/values/generics/box.rs
 +#[repr(u8)]
 +pub enum Continue {
 +    /// Normal overflow behavior.
-+    Auto,
++    Normal,
 +    /// Clamp content at block-size / max-lines (collapsing remaining content).
 +    Collapse,
 +    /// Discard overflowing content (e.g. overflow columns in multicol).
 +    Discard,
- }
- 
++    /// Legacy `-webkit-line-clamp` continuation behavior.
++    #[css(keyword = "-webkit-legacy")]
++    WebkitLegacy,
++}
++
 +/// CSS Overflow 4 `block-ellipsis` / `block-overflow` property.
 +#[derive(
 +    Clone,
@@ -22881,10 +22885,11 @@ diff -ruN a/values/generics/box.rs b/values/generics/box.rs
 +)]
 +#[repr(C, u8)]
 +pub enum BlockEllipsisProp {
-+    /// Do not display an ellipsis (`none` / `no-ellipsis`).
-+    None,
-+    /// Display the default ellipsis (`auto`).
-+    Auto,
++    /// Do not display an ellipsis (`no-ellipsis` / `none`).
++    #[css(keyword = "no-ellipsis")]
++    NoEllipsis,
++    /// Display the default ellipsis (`ellipsis` / `auto`).
++    Ellipsis,
 +    /// Display the given string.
 +    String(crate::values::AtomString),
 +}
@@ -22892,31 +22897,7 @@ diff -ruN a/values/generics/box.rs b/values/generics/box.rs
 +impl crate::typed_om::ToTyped for BlockEllipsisProp {}
 +
 +/// CSS Overflow 4 `max-lines` property.
-+#[derive(
-+    Animate,
-+    Clone,
-+    ComputeSquaredDistance,
-+    Debug,
-+    Eq,
-+    MallocSizeOf,
-+    Parse,
-+    PartialEq,
-+    SpecifiedValueInfo,
-+    ToAnimatedValue,
-+    ToAnimatedZero,
-+    ToComputedValue,
-+    ToCss,
-+    ToResolvedValue,
-+    ToShmem,
-+    ToTyped,
-+)]
-+#[repr(C, u8)]
-+pub enum GenericMaxLinesProp<I> {
-+    /// No line limit.
-+    None,
-+    /// Maximum number of lines.
-+    Lines(I),
-+}
++pub type GenericMaxLinesProp<I> = GenericMaxLines<I>;
 +
 +pub use self::GenericMaxLinesProp as MaxLinesProp;
 +
@@ -26022,7 +26003,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +}
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-12-07 11:36:26
++++ b/values/specified/box.rs	2026-12-08 08:37:55
 @@ -11,11 +11,11 @@
  pub use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
  use crate::values::CustomIdent;
@@ -26246,13 +26227,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      );
      pub const Flex: Self =
 -        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u16);
--    pub const InlineFlex: Self =
--        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u16);
 +        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
-+    pub const InlineFlex: Self =
-+        Self(((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
-     pub const Grid: Self =
+     pub const InlineFlex: Self =
+-        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u16);
+-    pub const Grid: Self =
 -        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u16);
++        Self(((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
++    pub const Grid: Self =
 +        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u32);
      pub const InlineGrid: Self =
 -        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u16);
@@ -26820,12 +26801,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +                },
                  _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
              }
-+        }
-+
-+        if got_run_in && (outside.is_some() || got_math || got_ruby || layout_name.is_some()) {
-+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
++        if got_run_in && (outside.is_some() || got_math || got_ruby || layout_name.is_some()) {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++
          let inside = inside.unwrap_or(DisplayInside::Flow);
 -        let outside = outside.unwrap_or_else(|| inside.default_display_outside());
 -        if got_list_item && !inside.is_valid_for_list_item() {
@@ -26855,7 +26836,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -713,6 +1063,26 @@
+@@ -713,6 +1063,28 @@
  /// A specified value for the `line-clamp` property.
  pub type LineClamp = GenericLineClamp<PositiveInteger>;
  
@@ -26866,13 +26847,15 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +
 +impl Parse for BlockEllipsisProp {
 +    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
-+            || input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
++        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
++            || input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
 +        {
-+            return Ok(Self::None);
++            return Ok(Self::NoEllipsis);
 +        }
-+        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
-+            return Ok(Self::Auto);
++        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok()
++            || input.try_parse(|i| i.expect_ident_matching("auto")).is_ok()
++        {
++            return Ok(Self::Ellipsis);
 +        }
 +        let s = input.expect_string()?.as_ref();
 +        Ok(Self::String(crate::values::AtomString::from(s)))
@@ -26882,7 +26865,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// A specified value for the `baseline-shift` property.
  pub type BaselineShift = GenericBaselineShift<LengthPercentage>;
  
-@@ -788,7 +1158,6 @@
+@@ -788,7 +1160,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -26890,7 +26873,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,29 +1170,105 @@
+@@ -801,31 +1172,107 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -26944,8 +26927,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[cfg(feature = "servo")]
 +    #[css(skip)]
 +    WebkitBaselineMiddle,
-+}
-+
+ }
+ 
 +#[cfg(feature = "servo")]
 +impl AlignmentBaseline {
 +    /// pyro: the value `vertical-align` sets for a keyword of this longhand (see
@@ -26998,10 +26981,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            Self::WebkitBaselineMiddle => "-webkit-baseline-middle",
 +        })
 +    }
- }
- 
++}
++
  /// A specified value for the `baseline-source` property.
-@@ -889,6 +1334,8 @@
+ /// https://drafts.csswg.org/css-inline-3/#baseline-source
+ #[derive(
+@@ -889,6 +1336,8 @@
      Block,
      Inline,
      Both,
@@ -27010,7 +26995,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// https://drafts.csswg.org/css-scroll-snap-1/#snap-strictness
-@@ -953,7 +1400,7 @@
+@@ -953,7 +1402,7 @@
  }
  
  impl Parse for ScrollSnapType {
@@ -27019,7 +27004,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1093,6 +1540,35 @@
+@@ -1093,6 +1542,35 @@
  pub enum ScrollSnapStop {
      Normal,
      Always,
@@ -27055,11 +27040,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  #[allow(missing_docs)]
-@@ -1336,11 +1812,17 @@
+@@ -1336,11 +1814,17 @@
      ToShmem,
      ToTyped,
  )]
 -#[css(bitflags(single = "none,auto,manipulation", mixed = "pan-x,pan-y,pinch-zoom"))]
+-#[repr(C)]
+-pub struct TouchAction(u8);
 +// pyro: `pan-left`, `pan-right`, `pan-up` and `pan-down` too (Pointer Events 3, as Chromium):
 +// `[pan-x | pan-left | pan-right] || [pan-y | pan-up | pan-down] || pinch-zoom`.
 +#[css(bitflags(
@@ -27067,8 +27054,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    mixed = "pan-x,pan-left,pan-right,pan-y,pan-up,pan-down,pinch-zoom",
 +    validate_mixed = "Self::validate_mixed_flags",
 +))]
- #[repr(C)]
--pub struct TouchAction(u8);
++#[repr(C)]
 +pub struct TouchAction(u16);
  bitflags! {
 -    impl TouchAction: u8 {
@@ -27076,7 +27062,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          /// `none` variant
          const NONE = 1 << 0;
          /// `auto` variant
-@@ -1353,10 +1835,25 @@
+@@ -1353,10 +1837,25 @@
          const MANIPULATION = 1 << 4;
          /// `pinch-zoom` variant
          const PINCH_ZOOM = 1 << 5;
@@ -27102,7 +27088,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      #[inline]
      /// Get default `touch-action` as `auto`
      pub fn auto() -> TouchAction {
-@@ -1373,7 +1870,6 @@
+@@ -1373,7 +1872,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -27110,7 +27096,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToCss,
      ToResolvedValue,
      ToShmem,
-@@ -1381,7 +1877,7 @@
+@@ -1381,7 +1879,7 @@
  )]
  #[css(bitflags(
      single = "none,strict,content",
@@ -27119,13 +27105,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      overlapping_bits
  ))]
  #[repr(C)]
-@@ -1407,7 +1903,26 @@
-         const CONTENT = 1 << 6 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits();
-         /// `strict` variant, turns on all types of containment
-         const STRICT = 1 << 7 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits() | Contain::SIZE.bits();
-+    }
-+}
-+
+@@ -1410,6 +1908,25 @@
+     }
+ }
+ 
 +impl crate::values::computed::ToComputedValue for Contain {
 +    type ComputedValue = Self;
 +
@@ -27138,15 +27121,64 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        } else {
 +            *self
 +        }
-     }
++    }
 +
 +    fn from_computed_value(value: &Self) -> Self {
 +        *value
 +    }
- }
- 
++}
++
  impl Parse for ContainIntrinsicSize {
-@@ -1593,7 +2108,7 @@
+     /// none | <length> | auto <length>
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+@@ -1467,16 +1984,21 @@
+             return Ok(Self::none());
+         }
+ 
+-        let mut max_lines = None;
++        let mut lines = None;
++        let mut auto = false;
+         let mut block_ellipsis = None;
+ 
+         loop {
+-            if max_lines.is_none()
+-                && let Ok(value) = input.try_parse(|i| MaxLines::parse(context, i))
++            if lines.is_none()
++                && let Ok(value) = input.try_parse(|i| PositiveInteger::parse(context, i))
+             {
+-                max_lines = Some(value);
++                lines = Some(value);
+                 continue;
+             }
++            if !auto && input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
++                auto = true;
++                continue;
++            }
+             if block_ellipsis.is_none()
+                 && let Ok(value) = input.try_parse(|i| BlockEllipsis::parse(context, i))
+             {
+@@ -1487,7 +2009,7 @@
+             break;
+         }
+ 
+-        if max_lines.is_none() && block_ellipsis.is_none() {
++        if lines.is_none() && !auto && block_ellipsis.is_none() {
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
+ 
+@@ -1496,7 +2018,10 @@
+             .is_ok();
+ 
+         let block_ellipsis = block_ellipsis.unwrap_or(BlockEllipsis::Ellipsis);
+-        let max_lines = max_lines.unwrap_or_else(MaxLines::auto);
++        let max_lines = match lines {
++            Some(value) => MaxLines::lines(value, auto),
++            None => MaxLines::auto(),
++        };
+ 
+         Ok(Self {
+             max_lines,
+@@ -1593,7 +2118,7 @@
  )]
  #[css(bitflags(
      single = "normal",
@@ -27155,7 +27187,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      validate_mixed = "Self::validate_mixed_flags",
  ))]
  #[repr(C)]
-@@ -1614,6 +2129,8 @@
+@@ -1614,6 +2139,8 @@
          const SIZE = 1 << 1;
          /// The `scroll-state` variant.
          const SCROLL_STATE = 1 << 2;
@@ -27164,10 +27196,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -1789,6 +2306,63 @@
+@@ -1787,6 +2314,63 @@
+     // https://drafts.csswg.org/css-logical-props/#float-clear
+     InlineStart,
      InlineEnd,
- }
- 
++}
++
 +/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow
 +#[allow(missing_docs)]
 +#[derive(
@@ -27223,12 +27257,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum WrapThrough {
 +    Wrap,
 +    None,
-+}
-+
+ }
+ 
  /// https://drafts.csswg.org/css-ui/#propdef-resize
- #[allow(missing_docs)]
- #[derive(
-@@ -2013,8 +2587,20 @@
+@@ -2013,8 +2597,20 @@
      Auto,
      Page,
      Avoid,
@@ -27249,7 +27281,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakBetween {
-@@ -2030,7 +2616,14 @@
+@@ -2030,7 +2626,14 @@
              BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                  Ok(break_value)
              },
@@ -27265,7 +27297,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  
-@@ -2047,7 +2640,14 @@
+@@ -2047,7 +2650,14 @@
                  self.to_css(dest)
              },
              BreakBetween::Page => dest.write_str("always"),
@@ -27281,7 +27313,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  }
-@@ -2078,6 +2678,7 @@
+@@ -2078,6 +2688,7 @@
      Avoid,
      AvoidPage,
      AvoidColumn,
@@ -27289,7 +27321,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakWithin {
-@@ -2090,7 +2691,7 @@
+@@ -2090,7 +2701,7 @@
          let break_value = BreakWithin::parse(input)?;
          match break_value {
              BreakWithin::Auto | BreakWithin::Avoid => Ok(break_value),
@@ -27298,7 +27330,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
                  Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
              },
          }
-@@ -2106,11 +2707,102 @@
+@@ -2106,11 +2717,102 @@
      {
          match *self {
              BreakWithin::Auto | BreakWithin::Avoid => self.to_css(dest),
@@ -27402,7 +27434,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// The value for the `overflow-x` / `overflow-y` properties.
  #[allow(missing_docs)]
  #[derive(
-@@ -2254,6 +2946,7 @@
+@@ -2254,6 +2956,7 @@
      PartialEq,
      Serialize,
      SpecifiedValueInfo,
@@ -27410,10 +27442,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToComputedValue,
      ToCss,
      ToResolvedValue,
-@@ -2293,6 +2986,15 @@
+@@ -2291,6 +2994,15 @@
+ pub enum ScrollBehavior {
+     Auto,
      Smooth,
- }
- 
++}
++
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq,
 +         Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27421,17 +27455,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum ScrollAxisLock {
 +    Auto,
 +    None,
-+}
-+
+ }
+ 
  /// https://drafts.fxtf.org/compositing/#isolation
- #[allow(missing_docs)]
- #[derive(
-@@ -2318,8 +3020,50 @@
- pub enum Isolation {
-     Auto,
+@@ -2320,6 +3032,48 @@
      Isolate,
-+}
-+
+ }
+ 
 +/// Which view transition names are scoped to this element (`none | all`, initially `none`,
 +/// as in Chrome).
 +#[allow(missing_docs)]
@@ -27440,8 +27470,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum ViewTransitionScope {
 +    None,
 +    All,
- }
- 
++}
++
 +/// pyro: CSS View Transitions 2 `view-transition-group`: `normal | contain | nearest | <custom-ident>`.
 +#[allow(missing_docs)]
 +#[derive(Clone, Debug, Default, Eq, Hash, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27477,7 +27507,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
  #[allow(missing_docs)]
  #[derive(
-@@ -2457,7 +3201,7 @@
+@@ -2457,7 +3211,7 @@
  pub enum TextOrientation {
      Mixed,
      Upright,
@@ -27486,12 +27516,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2486,6 +3230,39 @@
- pub enum ImageOrientation {
-     FromImage,
+@@ -2488,6 +3242,39 @@
      None,
-+}
-+
+ }
+ 
 +/// CSS Display 4 reading-flow keyword selected on a container.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27523,10 +27551,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum InterpolateSize {
 +    NumericOnly,
 +    AllowKeywords,
- }
- 
++}
++
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
-@@ -2629,3 +3406,131 @@
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2629,3 +3416,131 @@
      Ltr,
      Rtl,
  }

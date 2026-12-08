@@ -31765,7 +31765,7 @@ diff --git a/packages/blitz-dom/src/layout/line_clamp.rs b/packages/blitz-dom/sr
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/line_clamp.rs
-@@ -0,0 +1,1067 @@
+@@ -0,0 +1,1065 @@
 +//! pyro: the legacy line clamp (`-webkit-line-clamp` on a `display: -webkit-box` box with
 +//! `-webkit-box-orient: vertical`; Stylo's `WEBKIT_LINE_CLAMP_APPLIES`), as Blink lays it out.
 +//!
@@ -31841,11 +31841,9 @@ new file mode 100644
 +                        style::values::computed::Continue::Collapse | style::values::computed::Continue::Discard
 +                    )
 +                {
-+                    let max_lines = match &box_style.max_lines {
-+                        style::values::computed::MaxLinesProp::Lines(lines) => {
-+                            u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?
-+                        }
-+                        style::values::computed::MaxLinesProp::None => u32::MAX,
++                    let max_lines = match box_style.max_lines.lines.clone().into_rust() {
++                        Some(lines) => u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?,
++                        None => u32::MAX,
 +                    };
 +                    return Some(ClampSpec { lines: max_lines, auto: true });
 +                }
@@ -32453,9 +32451,9 @@ new file mode 100644
 +            }
 +        } else {
 +            use style::values::computed::BlockEllipsisProp;
-+            match &box_style.block_ellipsis {
-+                BlockEllipsisProp::None => String::new(),
-+                BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
++            match &style.get_inherited_box().block_ellipsis {
++                BlockEllipsisProp::NoEllipsis => String::new(),
++                BlockEllipsisProp::Ellipsis => "\u{2026}".to_owned(),
 +                BlockEllipsisProp::String(text) => text.to_string(),
 +            }
 +        }
@@ -44769,9 +44767,9 @@ new file mode 100644
 +        let box_style = style.get_box();
 +        let block_ellipsis = {
 +            use style::values::computed::BlockEllipsisProp;
-+            match &box_style.block_ellipsis {
-+                BlockEllipsisProp::None => String::new(),
-+                BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
++            match &style.get_inherited_box().block_ellipsis {
++                BlockEllipsisProp::NoEllipsis => String::new(),
++                BlockEllipsisProp::Ellipsis => "\u{2026}".to_owned(),
 +                BlockEllipsisProp::String(text) => text.to_string(),
 +            }
 +        };

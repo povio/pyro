@@ -73,11 +73,9 @@ impl LayoutPassState<'_> {
                         style::values::computed::Continue::Collapse | style::values::computed::Continue::Discard
                     )
                 {
-                    let max_lines = match &box_style.max_lines {
-                        style::values::computed::MaxLinesProp::Lines(lines) => {
-                            u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?
-                        }
-                        style::values::computed::MaxLinesProp::None => u32::MAX,
+                    let max_lines = match box_style.max_lines.lines.clone().into_rust() {
+                        Some(lines) => u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?,
+                        None => u32::MAX,
                     };
                     return Some(ClampSpec { lines: max_lines, auto: true });
                 }
@@ -685,9 +683,9 @@ impl LayoutPassState<'_> {
             }
         } else {
             use style::values::computed::BlockEllipsisProp;
-            match &box_style.block_ellipsis {
-                BlockEllipsisProp::None => String::new(),
-                BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
+            match &style.get_inherited_box().block_ellipsis {
+                BlockEllipsisProp::NoEllipsis => String::new(),
+                BlockEllipsisProp::Ellipsis => "\u{2026}".to_owned(),
                 BlockEllipsisProp::String(text) => text.to_string(),
             }
         }

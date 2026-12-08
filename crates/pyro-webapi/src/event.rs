@@ -1726,12 +1726,13 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
     }
     let target = e.state.borrow().target;
     let layout = e.page.layout();
+    let (scroll_x, scroll_y) = (f64::from(layout.scroll_x()), f64::from(layout.scroll_y()));
     let dom = e.page.dom.borrow();
     let Some(el) = target.and_then(|key| dom.key_node(key)).filter(|&node| dom.element(node).is_ok()) else {
-        return (x, y);
+        return (x + scroll_x, y + scroll_y);
     };
     if !layout.is_visible(&dom, el) {
-        return (x, y);
+        return (x + scroll_x, y + scroll_y);
     }
     // CSSOM View: inside an `<svg>`, the position is relative to the outermost `<svg>` (a shape or
     // text has no CSS box of its own; a `<foreignObject>`'s HTML content begins again; WPT cssom-view
@@ -1771,6 +1772,14 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
     }
     let rect = layout.bounding_client_rect(&dom, el);
     (x - rect.left() - layout.client_left(&dom, el), y - rect.top() - layout.client_top(&dom, el))
+}
+
+/// `pageX`/`pageY` (CSSOM View §10.1): `clientX`/`clientY` plus the initial containing block
+/// scroll offset (`scrollX`/`scrollY`).
+fn mouse_page(e: &EventData) -> (f64, f64) {
+    let f = e.fields.borrow();
+    let layout = e.page.layout();
+    (f.client_x + f64::from(layout.scroll_x()), f.client_y + f64::from(layout.scroll_y()))
 }
 
 /// Legacy `layerX`/`layerY` (Chrome, Firefox and Safari; UI Events issue 398): the event's position
@@ -1816,9 +1825,8 @@ impl JsClass for MouseEvent {
         def.getter("clientY", |s, e| Ok(s.number(e.fields.borrow().client_y)));
         def.getter("x", |s, e| Ok(s.number(e.fields.borrow().client_x)));
         def.getter("y", |s, e| Ok(s.number(e.fields.borrow().client_y)));
-        // No scrolling offset model beyond the viewport origin: page == client.
-        def.getter("pageX", |s, e| Ok(s.number(e.fields.borrow().client_x)));
-        def.getter("pageY", |s, e| Ok(s.number(e.fields.borrow().client_y)));
+        def.getter("pageX", |s, e| Ok(s.number(mouse_page(e).0)));
+        def.getter("pageY", |s, e| Ok(s.number(mouse_page(e).1)));
         def.getter("layerX", |s, e| Ok(s.number(mouse_layer(e).0)));
         def.getter("layerY", |s, e| Ok(s.number(mouse_layer(e).1)));
         def.getter("offsetX", |s, e| Ok(s.number(mouse_offset(e).0)));
