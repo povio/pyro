@@ -2955,6 +2955,9 @@ impl Layout {
     /// element one rect.
     pub fn client_rects(&self, dom: &Dom, el: NodeId) -> Vec<Rect> {
         let Some(rect) = self.client_rect(dom, el) else { return Vec::new() };
+        if self.computed_style_value(dom, el, "display") == "contents" {
+            return Vec::new();
+        }
         match self.box_quads(dom, el) {
             Some(q) if q.fragments.len() > 1 => q
                 .fragments
