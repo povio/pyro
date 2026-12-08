@@ -663,6 +663,9 @@ fn before_edit(
     data: Option<&str>,
     transfer: Option<&crate::data_transfer::NativeTransfer>,
 ) -> bool {
+    if selection_range(page).is_none() {
+        return false;
+    }
     let doc = page.document();
     if !input_event_with(page, host, "beforeinput", input_type, data, transfer, true)
         || page.document() != doc
