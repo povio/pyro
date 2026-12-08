@@ -111,6 +111,7 @@ struct PreloadSlot {
 /// Pending HTTP 103 Early Hints preloads and timing entries for an in-flight navigation.
 #[derive(Default)]
 pub(crate) struct EarlyHintsBundle {
+    pub(crate) coep: pyro_net::EmbedderPolicy,
     pub(crate) preloads: Preloads,
     pub(crate) timing_reports: Vec<pyro_webapi::resource_timing::FetchReport>,
     pub(crate) committed_dom: Option<Rc<pyro_webapi::PageDom>>,
@@ -436,9 +437,18 @@ pub(crate) fn link_header_fetches<'a>(values: impl Iterator<Item = &'a str>, bas
         let rel = link_param(params, "rel").unwrap_or_default();
         let has = |name: &str| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case(name));
         let (kind, module) = if has("modulepreload") {
-            let Some(ty) = modulepreload_type(link_param(params, "as")) else {
+            let as_param = link_param(params, "as");
+            let Some(ty) = modulepreload_type(as_param) else {
                 continue;
             };
+            if as_param.is_some_and(|a| {
+                a.eq_ignore_ascii_case("worker")
+                    || a.eq_ignore_ascii_case("sharedworker")
+                    || a.eq_ignore_ascii_case("serviceworker")
+            }) && base.join(target.trim()).ok().is_none_or(|u| u.origin() != base.origin())
+            {
+                continue;
+            }
             (ResourceKind::ModuleScript, Some(ty))
         } else if has("preload") {
             match preload_destination(link_param(params, "as")) {
@@ -1376,8 +1386,12 @@ impl Browser {
         csp_headers: Vec<String>,
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
         eh_allowlist: Option<std::sync::Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
+        eh_coep: pyro_net::EmbedderPolicy,
     ) {
         let Some(frame_key) = self.page(page_id).and_then(|p| p.frames.key_of(&frame_id)) else { return };
+        if frame_key.child.is_some() {
+            return;
+        }
         if !self.doc(frame_key).is_some_and(|d| d.pending_loader.as_ref().is_some_and(|l| l.0 == loader_id)) {
             return;
         }
@@ -1404,7 +1418,10 @@ impl Browser {
                 allowlist: eh_allowlist,
             }))
         };
-        let bundle = Rc::new(RefCell::new(EarlyHintsBundle::default()));
+        let bundle = Rc::new(RefCell::new(EarlyHintsBundle {
+            coep: eh_coep,
+            ..EarlyHintsBundle::default()
+        }));
         self.early_hints.insert((frame_key, loader_id.clone()), bundle.clone());
         let policy = referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin);
         let origin_str = eh_url.origin().ascii_serialization();
@@ -1559,6 +1576,9 @@ impl Browser {
     /// into the newly committed document.
     pub(crate) fn adopt_early_hints(&mut self, page: FrameKey, loader_id: &str, page_dom: &Rc<pyro_webapi::PageDom>) {
         let Some(bundle) = self.early_hints.remove(&(page, loader_id.to_owned())) else { return };
+        if bundle.borrow().coep != page_dom.embedder_policy() {
+            return;
+        }
         let epoch = page_dom.service_worker_epoch();
         let (fetched, fetched_bytes, modules, reports) = {
             let mut bd = bundle.borrow_mut();

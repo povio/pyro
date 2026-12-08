@@ -1367,9 +1367,10 @@ impl ResourceLoader for NetLoader {
                             )
                         }
                     };
+                    let eh_coep = obtain_embedder(&eh_headers, &eh_url).0;
                     if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
                         let _ = handle.post(move |b: &mut Browser| {
-                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy, eh_allowlist);
+                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy, eh_allowlist, eh_coep);
                         });
                     }
                 }

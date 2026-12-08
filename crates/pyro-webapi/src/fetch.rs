@@ -1351,25 +1351,167 @@ fn fetch_call<'s>(
                 // Nothing is delivered before the whole body is checked.
                 job.body.wire.lock().unwrap().streaming = false;
             }
+            let no_integrity = job.integrity.is_none() && job.signature_keys.is_empty();
             page.fetch_state.jobs.borrow_mut().insert(id, job);
             let page_id = page.id();
             PAGES.with(|pages| pages.borrow_mut().insert(page_id, Rc::downgrade(&page)));
-            let mut keepalive = extras.keepalive;
-            let sink: pyro_net::ResponseSink = Box::new(move |event| {
-                if matches!(event, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
-                    keepalive.take();
+            let start_fetch = move |page: Rc<PageDom>,
+                                    net: pyro_net::NetClient,
+                                    request: Request,
+                                    wire: Arc<Mutex<Wire>>,
+                                    poster: RemotePoster,
+                                    mut keepalive: Option<KeepaliveGuard>| {
+                let sink: pyro_net::ResponseSink = Box::new(move |event| {
+                    if matches!(event, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
+                        keepalive.take();
+                    }
+                    receive(&wire, page_id, id, &poster, limits, event)
+                });
+                let sink = crate::resource_timing::timed_sink_carried(
+                    &page,
+                    crate::resource_timing::Initiator::Fetch,
+                    &request.url,
+                    sink,
+                );
+                // A controlled page's request goes to its service worker
+                // first; any other is one flag test away from the network.
+                crate::service_worker::route(&page, &net, id, request, sink);
+            };
+            let can_claim = csp_dest.is_none()
+                && request.method == Method::GET
+                && request.body.is_none()
+                && request.headers.is_empty()
+                && request.cache == pyro_net::CacheMode::Default
+                && request.redirect == RedirectMode::Follow
+                && matches!(request.mode, RequestMode::Cors | RequestMode::SameOrigin)
+                && no_integrity
+                && !request.csp.as_ref().is_some_and(|c| c.blocks_request())
+                && !page.sw_controlled.get()
+                && crate::service_worker::subresource_route(&page, &request).is_none();
+            let keepalive = extras.keepalive;
+            if can_claim {
+                let same_origin = request
+                    .origin
+                    .as_deref()
+                    .is_some_and(|o| o != "null" && o == request.url.origin().ascii_serialization());
+                let claim_req = crate::page::PreloadClaimRequest {
+                    url: request.url.to_string(),
+                    destination: pyro_net::csp::RequestDest::Empty,
+                    crossorigin: (request.credentials == Credentials::Include)
+                        .then(|| "use-credentials".to_owned()),
+                    credentials: request.credentials,
+                    referrer: request.referrer.as_ref().map(|u| u.to_string()),
+                    referrer_policy: request.referrer_policy,
+                    integrity: None,
+                    csp: request.csp.clone(),
+                };
+                let state = Rc::new(RefCell::new(Some((page.clone(), net, request, wire, poster, keepalive))));
+                let state_cb = state.clone();
+                if page.claim_preload_resource(
+                    claim_req,
+                    Box::new(move |claimed| {
+                        let Some((page, net, request, wire, poster, mut keepalive)) = state_cb.borrow_mut().take()
+                        else {
+                            return;
+                        };
+                        if wire.lock().unwrap().closed {
+                            keepalive.take();
+                            return;
+                        }
+                        match claimed {
+                            None => start_fetch(page, net, request, wire, poster, keepalive),
+                            Some(Ok(resp)) => {
+                                if resp.opaque || (!same_origin && !resp.cors_same_origin) {
+                                    keepalive.take();
+                                    receive(
+                                        &wire,
+                                        page_id,
+                                        id,
+                                        &poster,
+                                        limits,
+                                        ResponseEvent::Failed(NetError::Cors(
+                                            "preload response failed CORS check".into(),
+                                        )),
+                                    );
+                                    return;
+                                }
+                                let mut headers = pyro_net::http::HeaderMap::new();
+                                if !resp.mime.is_empty() {
+                                    let ct = match &resp.charset {
+                                        Some(cs) if !cs.is_empty() => format!("{}; charset={cs}", resp.mime),
+                                        _ => resp.mime.clone(),
+                                    };
+                                    if let Ok(val) = HeaderValue::from_str(&ct) {
+                                        headers.insert(header::CONTENT_TYPE, val);
+                                    }
+                                }
+                                let status = pyro_net::http::StatusCode::from_u16(resp.status)
+                                    .unwrap_or(pyro_net::http::StatusCode::OK);
+                                let head = ResponseHead {
+                                    url: pyro_net::Url::parse(&resp.url).unwrap_or_else(|_| request.url.clone()),
+                                    status,
+                                    status_text: status.canonical_reason().unwrap_or("").to_owned(),
+                                    headers,
+                                    mime: resp.mime,
+                                    charset: resp.charset,
+                                    redirected: resp.url != request.url.as_str(),
+                                    from_cache: true,
+                                    from_prefetch_cache: false,
+                                    kind: if resp.cors_same_origin {
+                                        pyro_net::ResponseKind::Cors
+                                    } else {
+                                        pyro_net::ResponseKind::Basic
+                                    },
+                                    remote_addr: None,
+                                    protocol: pyro_net::http::Version::HTTP_11,
+                                    timing: Default::default(),
+                                };
+                                let body_len = resp.body.len() as u64;
+                                receive(&wire, page_id, id, &poster, limits, ResponseEvent::Response(head));
+                                if !resp.body.is_empty() {
+                                    receive(
+                                        &wire,
+                                        page_id,
+                                        id,
+                                        &poster,
+                                        limits,
+                                        ResponseEvent::Data(Bytes::from(resp.body)),
+                                    );
+                                }
+                                keepalive.take();
+                                receive(
+                                    &wire,
+                                    page_id,
+                                    id,
+                                    &poster,
+                                    limits,
+                                    ResponseEvent::Finished {
+                                        encoded_len: body_len,
+                                        decoded_len: body_len,
+                                    },
+                                );
+                            }
+                            Some(Err(err)) => {
+                                let net_err = if err.starts_with(pyro_net::csp::BLOCKED_BY_CSP) {
+                                    NetError::Blocked(err)
+                                } else {
+                                    NetError::Other(err)
+                                };
+                                keepalive.take();
+                                receive(&wire, page_id, id, &poster, limits, ResponseEvent::Failed(net_err));
+                            }
+                        }
+                    }),
+                ) {
+                    return Ok(promise);
                 }
-                receive(&wire, page_id, id, &poster, limits, event)
-            });
-            let sink = crate::resource_timing::timed_sink_carried(
-                &page,
-                crate::resource_timing::Initiator::Fetch,
-                &request.url,
-                sink,
-            );
-            // A controlled page's request goes to its service worker
-            // first; any other is one flag test away from the network.
-            crate::service_worker::route(&page, &net, id, request, sink);
+                let pending = state.borrow_mut().take();
+                if let Some((page, net, request, wire, poster, keepalive)) = pending {
+                    start_fetch(page, net, request, wire, poster, keepalive);
+                }
+            } else {
+                start_fetch(page, net, request, wire, poster, keepalive);
+            }
         }
     }
     Ok(promise)
