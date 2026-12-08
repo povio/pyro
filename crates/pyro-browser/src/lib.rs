@@ -848,6 +848,7 @@ struct BfCacheEntry {
     csp_sandbox: Option<frames::Sandbox>,
     nav_hooks: Vec<(pyro_js::RealmId, pyro_js::WeakRealm, Rc<pyro_js::Persistent>)>,
     nav_modules: Vec<(pyro_js::RealmId, Rc<pyro_js::Persistent>)>,
+    children: std::collections::BTreeMap<u64, DocumentState>,
 }
 
 fn dispose_bfcache_entry(entry: BfCacheEntry) {
@@ -857,6 +858,19 @@ fn dispose_bfcache_entry(entry: BfCacheEntry) {
         window::cancel_timers(&r.realm);
         pyro_webapi::lifecycle::realm_disposed(&entry.page_dom, r.realm.id());
         r.realm.dispose();
+    }
+    for (_, child) in entry.children {
+        if let Some(cd) = &child.main_frame.page_dom {
+            cd.dispose();
+            let _ = cd.dom.borrow_mut().set_document_active(cd.document(), false);
+        }
+        for r in &child.main_frame.realms {
+            window::cancel_timers(&r.realm);
+            if let Some(cd) = &child.main_frame.page_dom {
+                pyro_webapi::lifecycle::realm_disposed(cd, r.realm.id());
+            }
+            r.realm.dispose();
+        }
     }
 }
 
@@ -3494,7 +3508,21 @@ impl Browser {
                         pyro_webapi::lifecycle::enter_bfcache(&old_dom);
                         pagehide_ran_for_bfcache = true;
                     }
-                    if try_closable_in_pagehide {
+                    let child_doms: Vec<Rc<pyro_webapi::PageDom>> = self
+                        .page(page.page)
+                        .map(|p| {
+                            p.frames
+                                .children
+                                .borrow()
+                                .values()
+                                .filter_map(|c| c.main_frame.page_dom.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for child_dom in child_doms {
+                        pyro_webapi::lifecycle::enter_bfcache(&child_dom);
+                    }
+                    if pagehide_ran_for_bfcache {
                         let recheck = self.evaluate_bfcache_and_nrr(page.page, history);
                         eligible = recheck.0;
                         nrr = recheck.1;
@@ -3548,8 +3576,13 @@ impl Browser {
                 d.nav.save_leaving_child_histories(child_snaps, history == HistoryHandling::Reload || same_url_replace);
             }
         }
-        host.retire_children(page);
-        host.drain_retired();
+        let mut parked_children = if bfcache_meta.is_some() {
+            std::mem::take(&mut *host.children.borrow_mut())
+        } else {
+            host.retire_children(page);
+            host.drain_retired();
+            std::collections::BTreeMap::new()
+        };
         if page.child.is_none() {
             let p = self.page_mut(page.page).expect("page");
             p.main_frame.realms = host.root.borrow().realms.clone();
@@ -3741,6 +3774,15 @@ impl Browser {
                         window::suspend_timers(&r.realm);
                     }
                     let (nav_hooks, nav_modules) = p.nav.take_navigation_hooks_for_bfcache();
+                    let children = std::mem::take(&mut parked_children);
+                    for child in children.values() {
+                        if let Some(cd) = &child.main_frame.page_dom {
+                            cd.bfcache_gate().enter();
+                        }
+                        for r in &child.main_frame.realms {
+                            window::suspend_timers(&r.realm);
+                        }
+                    }
                     let dom_ref = dom_rc.dom.clone();
                     let doc_node = dom_rc.document();
                     Some(BfCacheEntry {
@@ -3769,6 +3811,7 @@ impl Browser {
                         csp_sandbox: old_csp_sandbox,
                         nav_hooks,
                         nav_modules,
+                        children,
                     })
                 }
                 _ => None,
@@ -3855,8 +3898,9 @@ impl Browser {
         }
         if page.child.is_none() {
             if history == HistoryHandling::Traverse {
+                let redirected = self.doc(page).is_some_and(|d| d.nav.had_redirect());
                 let nrr = self.page_mut(page.page).and_then(|p| p.not_restored.remove(&target_entry_key));
-                page_dom.set_not_restored_reasons(nrr);
+                page_dom.set_not_restored_reasons(if redirected { None } else { nrr });
             } else if history == HistoryHandling::Reload {
                 page_dom.set_not_restored_reasons(None);
             }
@@ -4248,7 +4292,6 @@ impl Browser {
             && is_http
             && loaded
             && reasons.is_empty()
-            && children.is_empty()
             && !any_child_blocked;
         let nrr = NotRestoredReasons {
             src: None,
@@ -4284,10 +4327,21 @@ impl Browser {
         };
         let evicted_reason = if cached.page_dom.bfcache_gate().is_evicted() {
             Some(cached.page_dom.bfcache_gate().eviction_reason().unwrap_or_else(|| "evicted".to_owned()))
+        } else if let Some(reason) = cached
+            .children
+            .values()
+            .filter_map(|c| c.main_frame.page_dom.as_ref())
+            .find(|d| d.bfcache_gate().is_evicted())
+            .map(|d| d.bfcache_gate().eviction_reason().unwrap_or_else(|| "evicted".to_owned()))
+        {
+            Some(reason)
         } else {
             let ctx = self.page(page_id).map(|p| p.context);
             let cleared = ctx.and_then(|c| self.context_net(c)).is_some_and(|net| {
                 net.bfcache_cleared_since(&cached.origin, cached.partition_site.as_deref(), cached.parked_at)
+                    || cached.children.values().any(|c| {
+                        net.bfcache_cleared_since(&c.main_frame.origin, cached.partition_site.as_deref(), cached.parked_at)
+                    })
             });
             cleared.then(|| "cache-cleared".to_owned())
         };
@@ -4378,6 +4432,19 @@ impl Browser {
             r.realm.dispose();
             self.emit(page_id, PageEvent::RealmDestroyed { frame_id: frame_id.clone(), realm: id });
         }
+        let mut child_doms = Vec::with_capacity(cached.children.len());
+        let mut child_realms = Vec::new();
+        for child in cached.children.values() {
+            if let Some(cd) = &child.main_frame.page_dom {
+                cd.bfcache_gate().exit();
+                child_doms.push(cd.clone());
+            }
+            for r in &child.main_frame.realms {
+                window::resume_timers(&r.realm);
+                child_realms.push(r.realm.clone());
+            }
+        }
+        *host.children.borrow_mut() = cached.children;
         cached.page_dom.bfcache_gate().exit();
         nav.restore_from_bfcache(index, entry, leaving_entry.as_ref(), cached.nav_hooks, cached.nav_modules);
         nav.set_navigation_destination_url(None);
@@ -4392,7 +4459,13 @@ impl Browser {
             window::resume_timers(realm);
         }
         pyro_webapi::lifecycle::restore_from_bfcache(&cached.page_dom);
+        for cd in &child_doms {
+            pyro_webapi::lifecycle::restore_from_bfcache(cd);
+        }
         for realm in &restored_realms {
+            window::resume_frames(realm);
+        }
+        for realm in &child_realms {
             window::resume_frames(realm);
         }
         true

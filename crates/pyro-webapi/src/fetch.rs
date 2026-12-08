@@ -392,6 +392,10 @@ impl PageDom {
     pub fn fetch_usage(&self) -> (usize, usize) {
         (self.fetch_state.jobs.borrow().len(), self.fetch_state.budget.used.load(Ordering::Acquire))
     }
+
+    pub(crate) fn has_inflight_keepalive_fetch(&self) -> bool {
+        self.fetch_state.jobs.borrow().values().any(|job| job.body.keepalive)
+    }
 }
 
 pub(crate) fn option<'s>(s: &Scope<'s>, init: Value<'s>, key: &str) -> JsResult<Value<'s>> {

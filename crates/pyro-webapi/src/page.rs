@@ -5434,6 +5434,9 @@ impl PageDom {
         if self.keyboard_locked.get() {
             push("keyboard-lock");
         }
+        if self.has_inflight_keepalive_fetch() {
+            push("fetch");
+        }
         reasons
     }
 

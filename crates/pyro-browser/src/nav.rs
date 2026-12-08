@@ -809,6 +809,10 @@ impl PageNav {
         st.entries.get(st.index).map(|e| e.key).unwrap_or(0)
     }
 
+    pub(crate) fn had_redirect(&self) -> bool {
+        self.fetch_timing.borrow().as_ref().is_some_and(|f| f.redirect_count > 0)
+    }
+
     pub(crate) fn take_traversal_from_entry(&self) -> Option<Entry> {
         let (prev_index, _, _) = self.traversal_from.take()?;
         self.state.borrow().entries.get(prev_index).cloned()
