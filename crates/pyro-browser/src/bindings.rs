@@ -1564,6 +1564,10 @@ impl Browser {
                 if image_nodes.insert(event.node) {
                     self.embed_event(target, event.node);
                 }
+            } else if event.kind == pyro_dom::script::ResourceKind::Template {
+                if event.reason != pyro_dom::script::ResourceReason::Removed {
+                    self.template_src_event(target, event.node);
+                }
             } else if event.kind == pyro_dom::script::ResourceKind::Preload {
                 if preload_nodes.insert(event.node) {
                     self.preload_event(target, event.node);

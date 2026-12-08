@@ -111,6 +111,8 @@ pub enum ResourceKind {
     /// SVG `<image>`: fetched for its `load`/`error` events (the renderer
     /// draws the image itself).
     SvgImage,
+    /// `<template for="..." src="...">`: external partial update fragment.
+    Template,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -480,6 +482,13 @@ impl Dom {
             local_name!("img") => ResourceKind::Img,
             local_name!("object") if e.is_html() => ResourceKind::Object,
             local_name!("embed") if e.is_html() => ResourceKind::Embed,
+            local_name!("template")
+                if e.is_html()
+                    && e.attr_local(&local_name!("for")).is_some()
+                    && e.attr_local(&local_name!("src")).is_some() =>
+            {
+                ResourceKind::Template
+            }
             // HTML: refresh, default-style, and referrer `<meta>` pragmas act in post-insertion
             // steps when inserted into the document tree (connected, not in a shadow tree).
             local_name!("meta")

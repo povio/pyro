@@ -24,7 +24,7 @@ use crate::node::{
     element_flags, shadow_flags, ElementData, FragmentData, NodeId, NodeKind, QuirksMode, ShadowRootMode, NIL,
 };
 
-mod streaming;
+pub mod streaming;
 pub use streaming::StreamingFragmentParser;
 
 /// Shared handle to a page's DOM store.
@@ -2142,12 +2142,13 @@ fn parse_fragment_with(
         // The detached parser cannot see markers outside its output. Without
         // a PI opener in the input there can be no target, so keep the ordinary
         // parser path for fragments without processing instructions.
-        let patches_enabled = matches!(
+        let patches_enabled = ((matches!(
             mode,
-            FragmentMode::Setter | FragmentMode::Insertion | FragmentMode::Range | FragmentMode::Modern { run_scripts: false }
-        ) && filter.is_none()
+            FragmentMode::Setter | FragmentMode::Insertion | FragmentMode::Range
+        ) && filter.is_none())
+            || mode == FragmentMode::Modern { run_scripts: false })
             && (!scripts || mode == FragmentMode::Range)
-            && html.contains("<?")
+            && (html.contains("<?") || html.contains("for"))
             && !dom.is_xml_document(owner_id);
         let document_registry = dom.registry_idx(owner);
         let mut sink = Sink::new(Borrowed(RefCell::new(&mut *dom)), tmp, flags, false);

@@ -112,6 +112,8 @@ pub enum ResourceKind {
     SpeculationRules,
     /// A `<script type="webbundle">` bundle fetch (`Sec-Fetch-Dest: webbundle`, CORS mode).
     WebBundle,
+    /// `<template for="..." src="...">` external partial update fragment.
+    Template { stream: bool },
 }
 
 /// What a request is for beyond its kind: a request that says so in `Sec-Purpose`.
@@ -792,6 +794,7 @@ impl ResourceLoader for NetLoader {
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
             ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
+            ResourceKind::Template { .. } => pyro_net::Destination::Script,
         };
         // Resource Timing: the document that gets this fetch's entry.
         let document = requesting_document(browser, &request);
@@ -1027,6 +1030,7 @@ impl ResourceLoader for NetLoader {
         req.frame_id = request.frame_id;
         req.loader_id = request.loader_id;
         let document = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
+        let stream_template = matches!(request.kind, ResourceKind::Template { stream: true });
         // A service worker's `fetch` event first, in a context with
         // registrations; one emptiness test otherwise.
         let mut service_worker = service_worker_route(browser, request.page, &req, document);
@@ -1592,12 +1596,12 @@ impl ResourceLoader for NetLoader {
                     }
                     return;
                 }
-                if document
+                if (document || stream_template)
                     && part.is_none()
                     && prefetch_meta.is_none()
                     && !chunk.is_empty()
                     && head.as_ref().is_some_and(|h| {
-                        h.mime == "text/html"
+                        (!document || h.mime == "text/html")
                             && h.status.is_success()
                             && h.status.as_u16() != 204
                             && h.status.as_u16() != 205
@@ -2551,6 +2555,7 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
         // A header-supplied rule set is exempt from the document's CSP (WPT's
         // `out-of-document-rule-set` CSPExemption case).
         ResourceKind::SpeculationRules | ResourceKind::WebBundle => return None,
+        ResourceKind::Template { .. } => RequestDest::Script,
     })
 }
 
@@ -2816,7 +2821,8 @@ pub(crate) fn element_referrer_policy(dom: &pyro_dom::Dom, node: NodeId) -> Opti
     // (An image button is requested as an `<img>` is: `images.rs` makes its page-side request.)
     let image_button = name == "input"
         && dom.get_attribute(node, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"));
-    (image_button || matches!(name.as_str(), "a" | "area" | "img" | "iframe" | "link" | "script"))
+    let template_src = name == "template" && dom.get_attribute(node, "for").ok().flatten().is_some();
+    (image_button || template_src || matches!(name.as_str(), "a" | "area" | "img" | "iframe" | "link" | "script"))
         .then(|| pyro_net::ReferrerPolicy::from_attribute(Some(value)))
         .flatten()
 }
@@ -5831,7 +5837,10 @@ impl Browser {
     }
 
     pub(crate) fn stream_document_chunk(&mut self, id: u64, chunk: Vec<u8>) {
-        let Some(&page) = self.streaming_docs.get(&id) else { return };
+        let Some(&page) = self.streaming_docs.get(&id) else {
+            self.stream_template_chunk(id, chunk);
+            return;
+        };
         let resume = {
             let Some(mut load) = self.load_mut(page) else {
                 self.streaming_docs.remove(&id);
@@ -5854,7 +5863,10 @@ impl Browser {
     }
 
     pub(crate) fn stream_document_eof(&mut self, id: u64, sizes: Option<(u64, u64)>) {
-        let Some(page) = self.streaming_docs.remove(&id) else { return };
+        let Some(page) = self.streaming_docs.remove(&id) else {
+            self.stream_template_eof(id);
+            return;
+        };
         if let Some(nav) = self.doc(page).map(|p| p.nav.clone()) {
             nav.finish_streaming_fetch(sizes);
         }

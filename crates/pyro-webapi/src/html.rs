@@ -4109,8 +4109,9 @@ simple_class!(HtmlTemplateElement, "HTMLTemplateElement", HtmlElement, |def| {
         let c = n.page().dom.borrow().template_contents(n.id).js()?;
         node_value(s, n.page(), c)
     });
-    // Declarative partial updates: `htmlFor` reflects `for`.
+    // Declarative partial updates: `htmlFor` reflects `for`, `buffer` reflects `buffer`.
     reflect_str!(def, "htmlFor", "for");
+    reflect_bool!(def, "buffer", "buffer");
     def.accessor(
         "shadowRootMode",
         |s, n| {

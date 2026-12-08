@@ -3555,6 +3555,12 @@ impl PageDom {
                             }
                         }
                     }
+                    IframeChange::RemoveTemplate => {
+                        let parent = self.dom.borrow().parent(event.node).ok().flatten();
+                        if let Some(parent) = parent {
+                            let _ = self.dom.borrow_mut().remove_child(parent, event.node);
+                        }
+                    }
                     _ => (),
                 }
             }

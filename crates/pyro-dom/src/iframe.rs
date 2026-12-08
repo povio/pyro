@@ -51,6 +51,9 @@ pub enum IframeChange {
     SelectedContent,
     /// An `<option>` became connected: its post-connection steps update its `<select>`'s `<selectedcontent>` if pending.
     Option,
+    /// A buffered `<template for>` finished closing in a live document parse: remove it after its
+    /// inserted `<script>` elements have run (`IframeChange::Script`).
+    RemoveTemplate,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IframeEvent {
@@ -345,6 +348,12 @@ impl Dom {
                 true
             }
             None => false,
+        }
+    }
+    pub(crate) fn queue_remove_template(&mut self, node: NodeId) {
+        let Ok(idx) = self.check(node) else { return };
+        if let Some(document) = self.iframe_document(idx) {
+            self.iframe_event(document, idx, IframeChange::RemoveTemplate);
         }
     }
     /// Queues [`IframeChange::Policy`] for the CSP `<meta>` `idx` that just joined its document's

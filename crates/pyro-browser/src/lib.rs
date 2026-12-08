@@ -30,6 +30,7 @@ mod speculation_document_rules;
 mod speculation_rules;
 mod speculation_tags;
 mod stylesheets;
+mod template_src;
 mod viewport;
 mod web_bundle;
 mod window;
@@ -1167,6 +1168,8 @@ pub struct Browser {
     pub(crate) delivering_stream_id: Option<u64>,
     /// Active streaming HTML document loads, mapping fetch completion id to its frame.
     pub(crate) streaming_docs: std::collections::HashMap<u64, FrameKey>,
+    pub(crate) streaming_templates: std::collections::HashMap<u64, template_src::TemplateStream>,
+    pub(crate) template_fetches: std::collections::HashMap<pyro_dom::NodeId, (LoaderId, String)>,
     ready_responses: loader::ReadyResponses,
     /// The speculation-rules prefetches of this browser's documents (`prefetch`).
     prefetches: prefetch::PrefetchCache,
@@ -1611,6 +1614,8 @@ impl BrowserThread {
             completions: std::collections::HashMap::new(),
             delivering_stream_id: None,
             streaming_docs: std::collections::HashMap::new(),
+            streaming_templates: std::collections::HashMap::new(),
+            template_fetches: std::collections::HashMap::new(),
             ready_responses: Default::default(),
             prefetches: Default::default(),
             csp_inherit_next: None,
