@@ -588,7 +588,11 @@ fn is_base_appearance(context: &computed::Context) -> bool {
                 Appearance::Listbox | Appearance::Menulist
             )
         },
-        Appearance::Base => *box_style.get__moz_default_appearance() != Appearance::None,
+        Appearance::Base => {
+            *box_style.get__moz_default_appearance() != Appearance::None
+                || (context.builder.pseudo.is_some_and(|p| *p == crate::selector_parser::PseudoElement::FileSelectorButton)
+                    && *context.builder.get_parent_box().get_appearance() == Appearance::Base)
+        }
         _ => false,
     }
 }

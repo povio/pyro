@@ -235,10 +235,18 @@ input {
 /* pyro: Chromium's html.css: hidden, file and image inputs have no native appearance (HTML
    "Widgets": they are not native-appearance controls), whatever `input` above gives. */
 input[type="hidden" i],
-input[type="file" i],
 input[type="image" i] {
     -moz-default-appearance: none;
     appearance: none;
+}
+
+input[type="file" i] {
+    -moz-default-appearance: auto;
+    appearance: none;
+}
+
+label {
+    cursor: default;
 }
 
 textarea {
@@ -573,6 +581,10 @@ input[type="file" i]::file-selector-button {
         background-color: transparent;
         color: inherit;
         font: inherit;
+        line-height: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        text-shadow: inherit;
         border: 1px solid currentColor;
     }
 
@@ -716,6 +728,40 @@ input[type="file" i]::file-selector-button {
 
     meter:even-less-good::slider-fill {
         background-color: red;
+    }
+
+    input[type="file" i]::file-selector-button {
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+        border-radius: 0.5em;
+        padding-block: 0.25em;
+        padding-inline: 0.5em;
+        display: inline-flex;
+    }
+
+    button,
+    input,
+    select,
+    input::file-selector-button,
+    ::picker(select) {
+        cursor: default;
+    }
+
+    textarea,
+    input:where([type="text" i], [type="search" i], [type="tel" i], [type="url" i], [type="email" i], [type="password" i], [type="number" i], :not([type])) {
+        cursor: text;
+    }
+
+    button:disabled,
+    input:disabled,
+    textarea:disabled,
+    select:disabled,
+    select:disabled::picker(select),
+    input:disabled::file-selector-button {
+        cursor: not-allowed;
     }
 }
 

@@ -1067,7 +1067,8 @@ impl BaseDocument {
             // value of `line-height` on a text-entry `<input>` is no smaller than
             // `normal`.
             "line-height"
-                if node.element_data().is_some_and(|e| {
+                if *styles.get_box().get_appearance() != style::values::computed::Appearance::Base
+                    && node.element_data().is_some_and(|e| {
                     *e.name.local == local_name!("input")
                         && !e.attr(local_name!("type")).is_some_and(|ty| {
                             matches!(
