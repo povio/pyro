@@ -3861,6 +3861,14 @@ impl LayoutPassState<'_> {
                 })
             })
             .flatten();
+            let orthogonal_min_content = orthogonal
+                && self.nodes[caption]
+                    .layout_style_in(self.layout_wm_of(caption))
+                    .size()
+                    .width
+                    .into_raw()
+                    .tag()
+                    == taffy::CompactLength::MIN_CONTENT_TAG;
             let caption_inputs = taffy::tree::LayoutInput {
                 run_mode: inputs.run_mode,
                 sizing_mode: taffy::SizingMode::InherentSize,
@@ -3873,7 +3881,11 @@ impl LayoutPassState<'_> {
                 parent_size: taffy::Size { width: Some(width), height: None },
                 available_space: taffy::Size {
                     width: taffy::AvailableSpace::Definite(inner),
-                    height: taffy::AvailableSpace::MaxContent,
+                    height: if orthogonal_min_content {
+                        taffy::AvailableSpace::MinContent
+                    } else {
+                        taffy::AvailableSpace::MaxContent
+                    },
                 },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
                 extra_padding: taffy::Rect::ZERO,

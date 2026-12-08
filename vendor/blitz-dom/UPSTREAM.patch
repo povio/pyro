@@ -40889,7 +40889,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                              // A canvas's content attributes determine its intrinsic size,
                              // overriding the widget-reported one; the widget-reported size
                              // in turn overrides the tag's fallback.
-@@ -472,142 +3019,1002 @@
+@@ -472,142 +3019,1014 @@
                          _ => unreachable!(),
                      };
  
@@ -41835,6 +41835,14 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                })
 +            })
 +            .flatten();
++            let orthogonal_min_content = orthogonal
++                && self.nodes[caption]
++                    .layout_style_in(self.layout_wm_of(caption))
++                    .size()
++                    .width
++                    .into_raw()
++                    .tag()
++                    == taffy::CompactLength::MIN_CONTENT_TAG;
 +            let caption_inputs = taffy::tree::LayoutInput {
 +                run_mode: inputs.run_mode,
 +                sizing_mode: taffy::SizingMode::InherentSize,
@@ -41847,7 +41855,11 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                parent_size: taffy::Size { width: Some(width), height: None },
 +                available_space: taffy::Size {
 +                    width: taffy::AvailableSpace::Definite(inner),
-+                    height: taffy::AvailableSpace::MaxContent,
++                    height: if orthogonal_min_content {
++                        taffy::AvailableSpace::MinContent
++                    } else {
++                        taffy::AvailableSpace::MaxContent
++                    },
 +                },
 +                vertical_margins_are_collapsible: taffy::Line::FALSE,
 +                extra_padding: taffy::Rect::ZERO,
@@ -41992,7 +42004,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl TraversePartialTree for LayoutPassState<'_> {
      type ChildIter<'a>
          = RefCellChildIter<'a>
-@@ -650,172 +4057,1726 @@
+@@ -650,172 +4069,1726 @@
  
      type CustomIdent = Atom;
  
@@ -43813,7 +43825,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      type GridContainerStyle<'a>
          = TaffyStyloStyle<ComputedStyleRef<'a>>
      where
-@@ -827,22 +5788,17 @@
+@@ -827,22 +5800,17 @@
          Self: 'a;
  
      fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
@@ -43842,7 +43854,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -852,7 +5808,19 @@
+@@ -852,7 +5820,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -43863,7 +43875,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +5836,30 @@
+@@ -868,6 +5848,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -43894,7 +43906,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +5964,435 @@
+@@ -972,3 +5976,435 @@
          })
      }
  }
