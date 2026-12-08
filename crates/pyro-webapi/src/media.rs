@@ -1140,17 +1140,25 @@ fn resource_selection(page: &Rc<PageDom>, node: NodeId) {
         st.generation
     });
     set_delaying(page, node, true);
-    queue(page, node, generation, move |page| {
+    // "Await a stable state" is the microtask checkpoint after the running script, not a task: the
+    // synchronous section of the algorithm (the empty check, the `<source>` candidate loop and its
+    // pointer) runs there, so a later script already sees its result (WPT resource-selection-*).
+    let weak = Rc::downgrade(page);
+    removed_at_stable_state(page, move || {
+        let Some(page) = weak.upgrade() else { return };
+        if page.is_disposed() || peek(&page, node, |st| st.generation) != generation {
+            return;
+        }
         // After "await a stable state" the element's `loading` is what script left it as: a
         // `src` set before `loading=lazy` in one task is a lazy element too (WPT
         // video-loading-lazy-below-viewport-load-event). An element the lazy load check let go
         // is not deferred again.
-        if !approved && defer_lazy(page, node) {
-            with(page, node, |st| st.network = NETWORK_EMPTY);
-            set_delaying(page, node, false);
+        if !approved && defer_lazy(&page, node) {
+            with(&page, node, |st| st.network = NETWORK_EMPTY);
+            set_delaying(&page, node, false);
             return;
         }
-        select(page, node, generation)
+        select(&page, node, generation)
     });
 }
 
