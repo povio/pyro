@@ -376,6 +376,10 @@ pub enum CollectionKind {
     SectionRows,
     Labels,
     MapAreas,
+    /// `document.all`: every element in light-tree document order.
+    All,
+    /// `document.all[name]` when multiple elements match: a live `HTMLCollection`.
+    AllNamed(String),
 }
 
 pub struct CollectionData {
@@ -415,6 +419,8 @@ fn watch(kind: &CollectionKind) -> Option<CollectionWatch> {
         CollectionKind::Links => subtree(&["href"]),
         CollectionKind::Anchors => subtree(&["name"]),
         CollectionKind::MapAreas => subtree(&[]),
+        CollectionKind::All => subtree(&[]),
+        CollectionKind::AllNamed(_) => subtree(&["id", "name"]),
         _ => return None,
     })
 }
@@ -460,6 +466,10 @@ fn matches_kind(dom: &Dom, root: NodeId, id: NodeId, kind: &CollectionKind) -> b
         CollectionKind::Links => html && matches!(local, "a" | "area") && e.attr("href").is_some(),
         CollectionKind::Anchors => html && local == "a" && e.attr("name").is_some(),
         CollectionKind::MapAreas => html && local == "area",
+        CollectionKind::All => true,
+        CollectionKind::AllNamed(n) => {
+            e.id() == Some(n.as_str()) || (html && is_all_named_html(local) && e.attr("name") == Some(n.as_str()))
+        }
         CollectionKind::Empty => false,
         CollectionKind::FormElements => {
             let listed = html
@@ -655,6 +665,118 @@ impl JsClass for HtmlCollection {
         def.indexed_iterator();
         def.legacy_platform_object();
     }
+}
+
+/// HTML §2.7.2.2 `"all"-exposed` element local names.
+fn is_all_named_html(local: &str) -> bool {
+    matches!(
+        local,
+        "a" | "button"
+            | "embed"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "iframe"
+            | "img"
+            | "input"
+            | "map"
+            | "meta"
+            | "object"
+            | "select"
+            | "textarea"
+    )
+}
+
+pub struct HtmlAllCollection;
+impl JsClass for HtmlAllCollection {
+    const NAME: &'static str = "HTMLAllCollection";
+    type Data = CollectionData;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.pure_getter_typed("length", pyro_js::GetterResult::Number, |s, c| {
+            Ok(s.number(c.with_items(|v| v.len()) as f64))
+        });
+        def.pure_method("item", 0, all_item);
+        def.pure_method("namedItem", 1, |s, c, a| {
+            a.require(1, "HTMLAllCollection.namedItem")?;
+            let name = dom_string(a.get(0))?;
+            Ok(all_named(s, c, &name)?.unwrap_or_else(|| s.null()))
+        });
+        def.indexed(|s, c, i| match c.with_items(|v| v.get(i as usize).copied()) {
+            Some(id) => Ok(Some(wrap_node(s, &c.root.page, id)?.value())),
+            None => Ok(None),
+        });
+        def.named(false, |s, c, name| all_named(s, c, name));
+        def.unenumerable_property_names(|_s, c| Ok(all_supported_names(c)));
+        def.indexed_iterator();
+        def.legacy_platform_object();
+        def.call(all_item);
+    }
+}
+
+fn all_item<'s>(s: &Scope<'s>, c: &CollectionData, a: Args<'s>) -> JsResult<Value<'s>> {
+    let arg0 = a.get(0);
+    if a.len() == 0 || arg0.is_undefined() {
+        return Ok(s.null());
+    }
+    let name = dom_string(arg0)?;
+    if let Some(i) = parse_array_index(&name) {
+        let id = c.with_items(|v| v.get(i as usize).copied());
+        return match id {
+            Some(id) => Ok(wrap_node(s, &c.root.page, id)?.value()),
+            None => Ok(s.null()),
+        };
+    }
+    Ok(all_named(s, c, &name)?.unwrap_or_else(|| s.null()))
+}
+
+fn all_named<'s>(s: &Scope<'s>, c: &CollectionData, name: &str) -> JsResult<Option<Value<'s>>> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let items = c.items();
+    let matches: Vec<NodeId> = {
+        let dom = c.root.page.dom.borrow();
+        items
+            .iter()
+            .copied()
+            .filter(|&n| {
+                dom.element(n).is_ok_and(|e| {
+                    e.id() == Some(name) || (e.is_html() && is_all_named_html(&e.name.local) && e.attr("name") == Some(name))
+                })
+            })
+            .collect()
+    };
+    match matches[..] {
+        [] => Ok(None),
+        [one] => Ok(Some(wrap_node(s, &c.root.page, one)?.value())),
+        _ => {
+            let page = page_rc(s)?;
+            let data = CollectionData {
+                root: NodeHold::new(&page, c.root.id)?,
+                kind: CollectionKind::AllNamed(name.to_owned()),
+                cache: RefCell::new((u64::MAX, Rc::default())),
+            };
+            Ok(Some(s.wrap::<HtmlCollection>(data, None)?.value()))
+        }
+    }
+}
+
+fn all_supported_names(c: &CollectionData) -> Vec<String> {
+    let items = c.items();
+    let dom = c.root.page.dom.borrow();
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
+    for id in items {
+        let Ok(e) = dom.element(id) else { continue };
+        let name = if e.is_html() && is_all_named_html(&e.name.local) { e.attr("name") } else { None };
+        for n in [e.id(), name].into_iter().flatten() {
+            if !n.is_empty() && seen.insert(n) {
+                names.push(n.to_owned());
+            }
+        }
+    }
+    names
 }
 
 /// `HTMLOptionsCollection.add(element, before)` and `HTMLSelectElement.add`
@@ -889,6 +1011,7 @@ fn kind_slot(kind: &CollectionKind) -> Option<u64> {
         // pyro: `document.anchors` and `document.applets` are [SameObject].
         CollectionKind::Anchors => 62,
         CollectionKind::Empty => 63,
+        CollectionKind::All => 64,
         _ => return None,
     })
 }
@@ -934,6 +1057,7 @@ pub fn collection<'s>(s: &Scope<'s>, page: &PageDom, root: NodeId, kind: Collect
     }
     let page = page_rc(s)?;
     let options = kind == CollectionKind::Options;
+    let all = kind == CollectionKind::All;
     // HTML: form.elements is an HTMLFormControlsCollection, fieldset.elements a plain HTMLCollection.
     let controls = kind == CollectionKind::FormElements && !is_fieldset(&page.dom.borrow(), root);
     let kind = match kind {
@@ -960,6 +1084,8 @@ pub fn collection<'s>(s: &Scope<'s>, page: &PageDom, root: NodeId, kind: Collect
         CollectionData { root: NodeHold::new(&page, root)?, kind, cache: RefCell::new((u64::MAX, Rc::default())) };
     if options {
         s.wrap::<HtmlOptionsCollection>(data, key)
+    } else if all {
+        s.wrap::<HtmlAllCollection>(data, key)
     } else if controls {
         s.wrap::<HtmlFormControlsCollection>(data, key)
     } else {
@@ -3726,6 +3852,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<NodeList>();
     engine.register::<RadioNodeList>();
     engine.register::<HtmlCollection>();
+    engine.register::<HtmlAllCollection>();
     engine.register::<HtmlOptionsCollection>();
     engine.register::<HtmlFormControlsCollection>();
     engine.register::<DomTokenList>();

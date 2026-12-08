@@ -2543,6 +2543,7 @@ impl JsClass for Document {
         });
         def.getter("anchors", |s, n| Ok(collections::collection(s, n.page(), n.id, CollectionKind::Anchors)?.value()));
         def.getter("applets", |s, n| Ok(collections::collection(s, n.page(), n.id, CollectionKind::Empty)?.value()));
+        def.getter("all", |s, n| Ok(collections::collection(s, n.page(), n.id, CollectionKind::All)?.value()));
         def.property_names(|_s, n| {
             let dom = n.page().dom.borrow();
             let mut names: Vec<String> = Vec::new();

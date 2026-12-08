@@ -39699,7 +39699,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                  // unreachable!();
  
                  // compute_leaf_layout(inputs, &node.style, |known_dimensions, available_space| {
-@@ -278,24 +2297,100 @@
+@@ -278,24 +2297,116 @@
              NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                  // TODO: deduplicate with single-line text input
                  if *element_data.name.local == *"textarea" {
@@ -39781,7 +39781,23 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                }
 +                                return taffy::Size { width: 1.0, height: line_height };
 +                            }
-+                            let default_cols_width = cols.map(|cols| cols * font_size.unwrap_or(16.0) * 0.6).unwrap_or(300.0);
++                            let cols_char_ratio = if node.primary_styles().is_some_and(|s| {
++                                s.get_font()
++                                    .font_family
++                                    .families
++                                    .iter()
++                                    .next()
++                                    .is_some_and(|f| {
++                                        use style::values::computed::font::SingleFontFamily;
++                                        matches!(f, SingleFontFamily::FamilyName(name) if str::eq_ignore_ascii_case(&name.name, "ahem"))
++                                    })
++                            }) {
++                                1.0
++                            } else {
++                                0.6
++                            };
++                            let default_cols_width =
++                                cols.map(|cols| cols * font_size.unwrap_or(16.0) * cols_char_ratio).unwrap_or(300.0);
 +                            let default_width = compressible_min_content.unwrap_or(default_cols_width + scrollbar_room);
 +                            let default_height = line_height * rows;
 +                            if (max_content_w || max_content_h)
@@ -39811,7 +39827,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          },
                      );
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -308,94 +2403,475 @@
+@@ -308,94 +2419,475 @@
                                      .border()
                                      .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
                          };
@@ -40331,7 +40347,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                                  (
                                      IntrinsicSizes {
                                          width: Some(width),
-@@ -407,39 +2883,94 @@
+@@ -407,39 +2899,94 @@
                              }
                              #[cfg(feature = "svg")]
                              ImageData::Svg(svg) => {
@@ -40449,7 +40465,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                              // A canvas's content attributes determine its intrinsic size,
                              // overriding the widget-reported one; the widget-reported size
                              // in turn overrides the tag's fallback.
-@@ -472,142 +3003,1002 @@
+@@ -472,142 +3019,1002 @@
                          _ => unreachable!(),
                      };
  
@@ -40643,7 +40659,15 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                            width: intrinsic_sizes.height,
 +                            height: intrinsic_sizes.width,
 +                            ratio: intrinsic_sizes.ratio.map(|ratio| 1.0 / ratio),
-+                        }
+                         }
+-                        .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
+-                        let in_flow_count = context.cells.len();
+-                        for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
+-                            output.oof_candidates.push(OofCandidate {
+-                                node: taffy_node_id(*child_id),
+-                                order: (in_flow_count + idx) as u32,
+-                                position: *position,
+-                                static_position,
 +                    } else {
 +                        intrinsic_sizes
 +                    };
@@ -40659,15 +40683,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                },
 +                                None => intrinsic_sizes,
 +                            }
-                         }
--                        .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
--                        let in_flow_count = context.cells.len();
--                        for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
--                            output.oof_candidates.push(OofCandidate {
--                                node: taffy_node_id(*child_id),
--                                order: (in_flow_count + idx) as u32,
--                                position: *position,
--                                static_position,
++                        }
 +                        _ => intrinsic_sizes,
 +                    };
 +
@@ -40780,12 +40796,12 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                        height: 0.0,
 +                    }));
 +                }
- 
--                    return output;
++
 +                if node.flags.is_table_root() {
 +                    return ChildLayout::Table;
 +                }
-+
+ 
+-                    return output;
 +                // pyro: an ordinary MathML fraction, built as one (`math::construct_fraction`).
 +                if node.flags.contains(NodeFlags::IS_MATH_FRACTION) {
 +                    return ChildLayout::MathFraction;
@@ -41552,7 +41568,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl TraversePartialTree for LayoutPassState<'_> {
      type ChildIter<'a>
          = RefCellChildIter<'a>
-@@ -650,172 +4041,1693 @@
+@@ -650,172 +4057,1693 @@
  
      type CustomIdent = Atom;
  
@@ -43340,7 +43356,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      type GridContainerStyle<'a>
          = TaffyStyloStyle<ComputedStyleRef<'a>>
      where
-@@ -827,22 +5739,17 @@
+@@ -827,22 +5755,17 @@
          Self: 'a;
  
      fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
@@ -43369,7 +43385,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -852,7 +5759,19 @@
+@@ -852,7 +5775,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -43390,7 +43406,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +5787,30 @@
+@@ -868,6 +5803,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -43421,7 +43437,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +5915,435 @@
+@@ -972,3 +5931,435 @@
          })
      }
  }

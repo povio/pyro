@@ -565,9 +565,6 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
         cookie_store::exposure::install(scope, false)?;
         fetch_later::install(scope)?;
     }
-    if page.max_touch_points() > 0 {
-        handlers::define_touch_handlers(scope)?;
-    }
     let global = scope.global();
     // A window's `document` and `window` ([LegacyUnforgeable]) never change:
     // they are the global's own constant attributes (not members of

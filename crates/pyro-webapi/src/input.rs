@@ -5821,12 +5821,13 @@ fn control_caret_offset(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64) -> O
     let layout = page.layout();
     let mut best: Option<((f64, f64), u32)> = None;
     for i in 0..=utf16_len {
-        let Some(r) = layout.value_range_rects(&dom, target, i, i).into_iter().next() else { continue };
-        let dy = if y < r.y { r.y - y } else if y > r.y + r.height { y - (r.y + r.height) } else { 0.0 };
-        let dx = (x - r.x).abs();
-        let key = (dy, dx);
-        if best.is_none_or(|(b, _)| key < b) {
-            best = Some((key, i));
+        for r in layout.value_range_rects(&dom, target, i, i) {
+            let dy = if y < r.y { r.y - y } else if y > r.y + r.height { y - (r.y + r.height) } else { 0.0 };
+            let dx = (x - r.x).abs();
+            let key = (dy, dx);
+            if best.is_none_or(|(b, _)| key < b) {
+                best = Some((key, i));
+            }
         }
     }
     best.map(|(_, i)| i)
@@ -6626,6 +6627,7 @@ fn dispatch_mouse_inner(
                 f.related_target = Some(tkey);
                 f.pseudo_hit = pseudo.map(|hit| (tkey, hit));
             }
+            ev.state.borrow_mut().composed = true;
             if !crate::target::fire(page, tkey, &ev)
                 || page.is_disposed()
                 || page.document() != doc
@@ -6654,7 +6656,7 @@ fn dispatch_mouse_inner(
 /// Chrome's touch slop (`max_touch_move_in_pixels_for_click`), CSS px: a
 /// single touch that stays within it is a tap and gets no touchmove; one that
 /// leaves it starts a scroll unless the touchmove is canceled.
-const TOUCH_SLOP: f64 = 15.0;
+const TOUCH_SLOP: f64 = 8.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TouchKind {
@@ -7601,6 +7603,8 @@ pub fn dispatch_touch(
             };
             seq.last_tap = Some((now, t.input.x, t.input.y, click_count));
             tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed, *captured_up, click_count));
+        } else if seq.active.is_empty() {
+            seq.last_tap = None;
         }
     }
     if kind == TouchKind::Cancel {

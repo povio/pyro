@@ -2364,7 +2364,23 @@ impl LayoutPassState<'_> {
                                 }
                                 return taffy::Size { width: 1.0, height: line_height };
                             }
-                            let default_cols_width = cols.map(|cols| cols * font_size.unwrap_or(16.0) * 0.6).unwrap_or(300.0);
+                            let cols_char_ratio = if node.primary_styles().is_some_and(|s| {
+                                s.get_font()
+                                    .font_family
+                                    .families
+                                    .iter()
+                                    .next()
+                                    .is_some_and(|f| {
+                                        use style::values::computed::font::SingleFontFamily;
+                                        matches!(f, SingleFontFamily::FamilyName(name) if str::eq_ignore_ascii_case(&name.name, "ahem"))
+                                    })
+                            }) {
+                                1.0
+                            } else {
+                                0.6
+                            };
+                            let default_cols_width =
+                                cols.map(|cols| cols * font_size.unwrap_or(16.0) * cols_char_ratio).unwrap_or(300.0);
                             let default_width = compressible_min_content.unwrap_or(default_cols_width + scrollbar_room);
                             let default_height = line_height * rows;
                             if (max_content_w || max_content_h)

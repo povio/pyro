@@ -207,6 +207,8 @@ async function actions(env, sources) {
   for (let i = 0; i < ticks; i++) {
     let wait = 0;
     const moves = [];
+    let hasDown = false;
+    const ups = [];
     for (const s of sources) {
       const a = s.actions[i];
       if (!a) continue;
@@ -235,12 +237,10 @@ async function actions(env, sources) {
           else { tp.x = t.x; tp.y = t.y; }
           wait = Math.max(wait, d);
         } else if (a.type === 'pointerDown') {
-          if (!tp.down) { tp.down = true; await touch('touchStart', points()); }
+          if (!tp.down) { tp.down = true; hasDown = true; }
         } else if (a.type === 'pointerUp') {
           if (tp.down) {
-            // The released touch alone; none at all when it was the last one.
-            const rest = points().filter((p) => p.id !== tp.id);
-            await touch('touchEnd', rest.length ? [{ x: tp.x, y: tp.y, id: tp.id }] : []);
+            ups.push({ x: tp.x, y: tp.y, id: tp.id });
             tp.down = false;
           }
         } else if (points().length) {
@@ -306,6 +306,7 @@ async function actions(env, sources) {
           throw new Error(`testdriver: action ${a.type} is not supported`);
       }
     }
+    if (hasDown) await touch('touchStart', points());
     if (moves.length) {
       const d = Math.max(...moves.map((m) => m.d));
       const steps = Math.max(1, Math.round(d / 16));
@@ -319,6 +320,10 @@ async function actions(env, sources) {
         if (k < steps) await sleep(d / steps);
       }
       wait = Math.max(0, wait - (d - d / steps));
+    }
+    if (ups.length) {
+      const rest = points();
+      await touch('touchEnd', rest.length ? ups : []);
     }
     if (wait) await sleep(wait);
   }

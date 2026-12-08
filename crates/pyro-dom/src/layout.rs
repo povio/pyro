@@ -2053,6 +2053,18 @@ impl Layout {
         } else {
             self.content_size(dom, el).map(|(_, h)| h).filter(|h| *h > 0.0).unwrap_or(size * 1.2)
         };
+        let ahem = self
+            .computed_style_value(dom, el, "font-family")
+            .split(',')
+            .next()
+            .is_some_and(|f| f.trim().trim_matches(|c| c == '"' || c == '\'').eq_ignore_ascii_case("ahem"));
+        let measure = |s: &str| {
+            if ahem {
+                s.chars().map(|c| if matches!(c, '\n' | '\r') { 0.0 } else { size }).sum()
+            } else {
+                crate::text_metrics::text_width(s, size, weight)
+            }
+        };
         // The width of the first `units` UTF-16 code units of `line`.
         let width_to = |line: &str, units: u32| {
             let mut seen = 0u32;
@@ -2064,7 +2076,7 @@ impl Layout {
                 }
                 seen += c.len_utf16() as u32;
             }
-            crate::text_metrics::text_width(&line[..at], size, weight)
+            measure(&line[..at])
         };
         let wraps = textarea
             && !matches!(self.computed_style_value(dom, el, "white-space").as_str(), "pre" | "nowrap");
@@ -2075,12 +2087,12 @@ impl Layout {
         for line in value.split('\n') {
             let mut rest = line;
             loop {
-                let seg = if let Some(max_w) = avail_w.filter(|&w| crate::text_metrics::text_width(rest, size, weight) > w) {
+                let seg = if let Some(max_w) = avail_w.filter(|&w| measure(rest) > w) {
                     let mut last_space = None;
                     let mut last_fit = None;
                     for (i, c) in rest.char_indices() {
                         let end_i = i + c.len_utf8();
-                        if crate::text_metrics::text_width(&rest[..end_i], size, weight) > max_w {
+                        if measure(&rest[..end_i]) > max_w {
                             break;
                         }
                         last_fit = Some(end_i);
@@ -2101,7 +2113,7 @@ impl Layout {
                 if covers {
                     let (x0, x1) = (width_to(seg, lo - base), width_to(seg, hi.max(lo) - base));
                     rects.push(Rect { x: rect.x + ox + x0, y: rect.y + oy + row as f64 * line_height, width: x1 - x0, height: line_height });
-                    if start == end || !textarea {
+                    if !textarea || (start == end && (start < base + len || seg.len() == rest.len())) {
                         return rects;
                     }
                 }
