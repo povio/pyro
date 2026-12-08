@@ -9576,11 +9576,24 @@ impl Layout {
                 .and_then(|v| v.strip_suffix("px").and_then(|n| n.parse::<f64>().ok()))
                 .unwrap_or(0.0)
         };
+        let is_inline_flow = |id: NodeId| -> bool {
+            let replaced = dom
+                .tag_name(id)
+                .ok()
+                .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "img" | "input" | "textarea" | "select" | "button" | "video" | "canvas" | "iframe" | "svg" | "object" | "embed" | "audio"));
+            !replaced
+                && style.stylo_style(dom, id).is_some_and(|s| {
+                    let d = s.get_box().display;
+                    d.outside() == style::values::specified::box_::DisplayOutside::Inline
+                        && d.inside() == style::values::specified::box_::DisplayInside::Flow
+                })
+        };
         match position {
             Position::Relative | Position::Sticky => {
-                // The containing block: the nearest ancestor that generates a box.
+                // The containing block: the nearest block-container ancestor (skipping `display:
+                // contents` and non-replaced `display: inline`, CSS 2.1 § 10.1 / CSS Position 3).
                 let mut parent = dom.parent_element(el).ok().flatten()?;
-                while self.computed(dom, parent).display_contents {
+                while self.computed(dom, parent).display_contents || is_inline_flow(parent) {
                     parent = dom.parent_element(parent).ok().flatten()?;
                 }
                 // A sticky box's percentages resolve against the content box of its
@@ -9645,11 +9658,24 @@ impl Layout {
                 let block = match ancestor {
                     Some(a) => {
                         let r = self.bounding_client_rect(dom, a);
-                        Rect {
-                            x: r.x + self.client_left(dom, a),
-                            y: r.y + self.client_top(dom, a),
-                            width: self.client_width(dom, a),
-                            height: self.client_height(dom, a),
+                        if is_inline_flow(a) {
+                            let bl = length(a, "border-left-width");
+                            let bt = length(a, "border-top-width");
+                            let br = length(a, "border-right-width");
+                            let bb = length(a, "border-bottom-width");
+                            Rect {
+                                x: r.x + bl,
+                                y: r.y + bt,
+                                width: (r.width - bl - br).max(0.0),
+                                height: (r.height - bt - bb).max(0.0),
+                            }
+                        } else {
+                            Rect {
+                                x: r.x + self.client_left(dom, a),
+                                y: r.y + self.client_top(dom, a),
+                                width: self.client_width(dom, a),
+                                height: self.client_height(dom, a),
+                            }
                         }
                     }
                     None => {
