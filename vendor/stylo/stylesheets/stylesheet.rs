@@ -364,6 +364,7 @@ impl SanitizationKind {
             CssRule::Supports(..) |
             CssRule::Import(..) |
             CssRule::Container(..) |
+            CssRule::Navigation(..) |
             // TODO(emilio): Perhaps Layer should not be always sanitized? But
             // we sanitize @media and co, so this seems safer for now.
             CssRule::LayerStatement(..) |

@@ -125,6 +125,7 @@ fn child_rule_list(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Option<Rule
         CssRule::Media(r) => r.rules.clone(),
         CssRule::Supports(r) => r.rules.clone(),
         CssRule::Container(r) => r.rules.clone(),
+        CssRule::Navigation(r) => r.rules.clone(),
         CssRule::Page(r) => r.read_with(guard).rules.clone(),
         CssRule::Document(r) => r.rules.clone(),
         CssRule::LayerBlock(r) => r.rules.clone(),
@@ -166,6 +167,7 @@ fn css_rule_interface(rule: &CssRule) -> &'static str {
         CssRule::Media(_) => "CSSMediaRule",
         CssRule::CustomMedia(_) => "CSSCustomMediaRule",
         CssRule::Container(_) => "CSSContainerRule",
+        CssRule::Navigation(_) => "CSSNavigationRule",
         CssRule::FontFace(_) => "CSSFontFaceRule",
         CssRule::FontFeatureValues(_) => "CSSFontFeatureValuesRule",
         CssRule::Function(_) => "CSSFunctionRule",
@@ -238,6 +240,7 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
         )],
         CssRule::Supports(r) => vec![("conditionText", r.condition.to_css_string())],
         CssRule::Container(r) => vec![("conditionText", r.conditions.to_css_string())],
+        CssRule::Navigation(r) => vec![("conditionText", r.condition.to_css_string())],
         CssRule::Page(r) => vec![("selectorText", r.read_with(guard).selectors.to_css_string())],
         CssRule::Keyframes(r) => vec![("name", r.read_with(guard).name.to_css_string())],
         CssRule::LayerBlock(r) => vec![(

@@ -514,6 +514,7 @@ impl BlitzGeometry {
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
             vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            navigation_urls: dom.navigation_urls().clone(),
             active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
             visited_urls: Vec::new(),
             focus_visible: dom.focus_visible(style.document()),
@@ -610,6 +611,7 @@ impl BlitzGeometry {
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
             vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            navigation_urls: dom.navigation_urls().clone(),
             active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
             visited_urls: Vec::new(),
             focus_visible: dom.focus_visible(style.document()),
@@ -647,6 +649,7 @@ impl BlitzGeometry {
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
         let vertical_scroll_disabled = dom.vertical_scroll_disabled(doc);
+        let navigation_urls = dom.navigation_urls().clone();
         let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
         // pyro: what the selection holds relevant to the user (`content-visibility: auto`).
         let selection = dom
@@ -659,7 +662,7 @@ impl BlitzGeometry {
                     // (A selection change is journaled for the engine only while an element follows it.)
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
-                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, style_only);
+                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, navigation_urls, style_only);
                     let target_states = r.scroll_target_states(self.page);
                     dom.set_scroll_target_states(
                         doc,

@@ -578,6 +578,53 @@ impl Dom {
         !self.top_layer.tool_submits.is_empty() && self.top_layer.tool_submits.contains(&self.id_of(idx))
     }
 
+    /// Sets the active `@navigation` transition URLs `(at, from, to)`; returns true if changed.
+    pub fn set_navigation_urls(
+        &mut self,
+        urls: (Option<String>, Option<String>, Option<String>),
+    ) -> bool {
+        if self.navigation_urls == urls {
+            return false;
+        }
+        self.navigation_urls = urls;
+        self.bump();
+        true
+    }
+
+    /// Active `@navigation` transition URLs `(at, from, to)`.
+    pub fn navigation_urls(&self) -> &(Option<String>, Option<String>, Option<String>) {
+        &self.navigation_urls
+    }
+
+    /// Sets the active `:navigation-source` element (link, submitter, or form).
+    pub fn set_navigation_source(&mut self, el: Option<NodeId>) {
+        if self.navigation_source == el {
+            return;
+        }
+        let old = self.navigation_source.take();
+        self.navigation_source = el;
+        self.bump();
+        if let Some(id) = old {
+            if let Ok(idx) = self.check(id) {
+                self.note(crate::dom::Change::State(idx));
+            }
+        }
+        if let Some(id) = el {
+            if let Ok(idx) = self.check(id) {
+                self.note(crate::dom::Change::State(idx));
+            }
+        }
+    }
+
+    /// Active `:navigation-source` element (link, submitter, or form).
+    pub fn navigation_source(&self) -> Option<NodeId> {
+        self.navigation_source
+    }
+
+    pub(crate) fn is_navigation_source_idx(&self, idx: u32) -> bool {
+        self.navigation_source == Some(self.id_of(idx))
+    }
+
     /// The target `invoker` has interest in.
     pub fn interest_target_of(&self, invoker: NodeId) -> Option<NodeId> {
         self.top_layer.interest.get(&invoker).copied()

@@ -250,6 +250,9 @@ pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
         }
         page.note_timing(|t| &mut t.load_end);
     }
+    if doc == page.document() {
+        page.mark_load_complete();
+    }
 }
 
 /// SVG 2 "svg element load event": the outermost `<svg>` element's `load` (non-bubbling, not
@@ -670,16 +673,19 @@ pub fn reveal(page: &Rc<PageDom>, scope: &Scope<'_>) {
     if let Some(transition) = transition {
         crate::view_transition::reveal_done(scope, page, &transition);
     }
+    page.clear_crossdoc_if_done();
 }
 
-/// Whether the document is still to be revealed and its Window listens for `pagereveal`: the
-/// embedder then asks for a rendering opportunity once the document has loaded, so a document that
-/// never requests an animation frame is revealed too.
+/// Whether the document is still to be revealed and its Window listens for `pagereveal` (or
+/// holds an inbound transition / cross-document navigation state): the embedder then asks for a
+/// rendering opportunity once the document has loaded, so a document that never requests an
+/// animation frame is revealed too.
 pub fn reveal_pending(page: &PageDom) -> bool {
     !page.revealed.get()
         && !page.is_prerendering()
         && !page.is_disposed()
         && (page.has_inbound_transition()
+            || page.has_crossdoc_navigation()
             || page.window_target().is_some_and(|w| page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(w))))
 }
 

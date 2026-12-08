@@ -1827,6 +1827,7 @@ fn rule_wrapper<'s>(s: &Scope<'s>, rule: &Rc<RuleNode>, owner: &SheetOwner) -> J
         RuleKind::Group { name, .. } if name == "supports" => s.wrap::<CssSupportsRule>(data, key),
         RuleKind::Group { name, .. } if name == "layer" => s.wrap::<CssLayerBlockRule>(data, key),
         RuleKind::Group { name, .. } if name == "container" => s.wrap::<CssContainerRule>(data, key),
+        RuleKind::Group { name, .. } if name == "navigation" => s.wrap::<CssNavigationRule>(data, key),
         RuleKind::Group { bounds: Some(_), .. } => s.wrap::<CssScopeRule>(data, key),
         RuleKind::Group { .. } => s.wrap::<CssConditionRule>(data, key),
         RuleKind::Features(_) => s.wrap::<CssFontFeatureValuesRule>(data, key),
@@ -2392,6 +2393,7 @@ rule_class!(CssContainerRule, "CSSContainerRule", CssConditionRule, |def| {
         freeze.as_object().expect("Object.freeze").call(None, &[array.value()])
     });
 });
+rule_class!(CssNavigationRule, "CSSNavigationRule", CssConditionRule, |_def| {});
 rule_class!(CssSupportsConditionRule, "CSSSupportsConditionRule", CssGroupRule, |def| {
     def.getter("name", |s, r| Ok(s.string(&rule_prelude(r))));
 });
@@ -4293,6 +4295,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<CssSupportsRule>();
     engine.register::<CssSupportsConditionRule>();
     engine.register::<CssContainerRule>();
+    engine.register::<CssNavigationRule>();
     engine.register::<CssImportRule>();
     engine.register::<CssFontFaceRule>();
     engine.register::<CssFontFaceDescriptors>();

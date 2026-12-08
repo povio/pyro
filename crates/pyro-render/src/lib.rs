@@ -398,6 +398,8 @@ pub struct Snapshot {
     pub visited_urls: Vec<String>,
     /// Permissions-Policy `vertical-scroll` is disabled for this document.
     pub vertical_scroll_disabled: bool,
+    /// Active navigation transition URLs `(at, from, to)` for `@navigation` / `if(navigation(...))`.
+    pub navigation_urls: (Option<String>, Option<String>, Option<String>),
     /// The page as a keyed tree, rendered with the page's persistent
     /// document instead of `html` (see [`Live`]).
     pub live: Option<Live>,
@@ -1386,6 +1388,7 @@ struct CachedFramebuffer {
     visited_urls: Vec<String>,
     focus_visible: bool,
     vertical_scroll_disabled: bool,
+    navigation_urls: (Option<String>, Option<String>, Option<String>),
     element_scroll: Option<Vec<(u64, (f64, f64))>>,
     sticky_offsets: Option<Vec<(u64, (f64, f64))>>,
     scroll_targets: Option<Vec<(u64, u64)>>,
@@ -2507,6 +2510,7 @@ impl Renderer {
                     m.doc.set_classic_scrollbars(classic);
                     m.viewport = key;
                 }
+                m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 m.doc.set_frame_table(snap.frames.clone());
                 let res = match &snap.delta {
                     Some(ops) => m.apply_delta(ops),
@@ -2556,6 +2560,7 @@ impl Renderer {
         match built {
             Ok(mut m) => {
                 m.doc.set_classic_scrollbars(classic);
+                m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 m.has_system_fonts = !style_only;
                 if let Some(placeholders) = self.canvas_placeholders.get(&live.page) {
                     m.apply_canvas_placeholders(placeholders);
@@ -2697,6 +2702,7 @@ impl Renderer {
                 match self.mirrors.get_mut(&live.page) {
                     Some(m) => {
                         m.doc.set_vertical_scroll_disabled(snap.vertical_scroll_disabled);
+                        m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                         if let Some(offsets) = &snap.element_scroll {
                             m.set_element_scroll(offsets);
                             // pyro: a `::before` / `::after` box may be made anew by the settle
@@ -2836,6 +2842,7 @@ impl Renderer {
                 let mut doc = doc.into_inner();
                 doc.set_url_query_encoder(snap.charset.as_deref().and_then(pyro_dom::Dom::url_query_encoder));
                 doc.set_visited_urls(&snap.visited_urls);
+                doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 // pyro: the scrolled elements and stuck sticky boxes, by their engine attributes
                 // (with this snapshot's nonce: `engine_nodes`; selectors never see the reserved
                 // family). Sticky shifts too: this markup path has no other source of them (the
@@ -3483,7 +3490,8 @@ impl Renderer {
         focused: Option<u64>,
         active: Option<u64>,
         focus_visible: bool,
-    vertical_scroll_disabled: bool,
+        vertical_scroll_disabled: bool,
+        navigation_urls: (Option<String>, Option<String>, Option<String>),
         style_only: bool,
     ) {
         // The ring first, so a newly focused node gets it as it is focused.
@@ -3492,7 +3500,8 @@ impl Renderer {
                 let active = active.and_then(|k| m.node(k));
                 let ring = m.doc.set_focus_ring(focus_visible);
                 let vscroll = m.doc.set_vertical_scroll_disabled(vertical_scroll_disabled);
-                m.doc.set_active_to(active) || ring || vscroll
+                let nav = m.doc.set_navigation_urls(navigation_urls_of(&navigation_urls));
+                m.doc.set_active_to(active) || ring || vscroll || nav
             }
             None => false,
         };
@@ -6640,6 +6649,7 @@ impl Renderer {
                 || fb.visited_urls != snap.visited_urls
                 || fb.focus_visible != snap.focus_visible
                 || fb.vertical_scroll_disabled != snap.vertical_scroll_disabled
+                || fb.navigation_urls != snap.navigation_urls
                 || fb.element_scroll != snap.element_scroll
                 || fb.sticky_offsets != snap.sticky_offsets
                 || fb.scroll_targets != snap.scroll_targets
@@ -6971,6 +6981,7 @@ impl Renderer {
             visited_urls: snap.visited_urls.clone(),
             focus_visible: snap.focus_visible,
             vertical_scroll_disabled: snap.vertical_scroll_disabled,
+            navigation_urls: snap.navigation_urls.clone(),
             element_scroll: snap.element_scroll.clone(),
             sticky_offsets: snap.sticky_offsets.clone(),
             scroll_targets: snap.scroll_targets.clone(),
@@ -8533,6 +8544,17 @@ fn node_ink_screen_bbox(
         doc_bbox.y1 - scroll_y * dpr,
     );
     screen.x0.is_finite().then_some(screen).filter(|r| r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite())
+}
+
+fn navigation_urls_of(
+    urls: &(Option<String>, Option<String>, Option<String>),
+) -> style::device::servo::NavigationUrls {
+    let parse = |u: Option<&str>| u.and_then(|s| url::Url::parse(s).ok()).map(style::servo_arc::Arc::new);
+    style::device::servo::NavigationUrls {
+        at: parse(urls.0.as_deref()),
+        from: parse(urls.1.as_deref()),
+        to: parse(urls.2.as_deref()),
+    }
 }
 
 fn viewport_of(snap: &Snapshot) -> BlitzViewport {

@@ -704,15 +704,15 @@ fn parse_at_rule_with(
         }
         NestingKind::Normal => matches!(
             lower.as_str(),
-            "media" | "supports" | "container" | "layer" | "scope" | "starting-style" | "apply" | "private"
+            "media" | "supports" | "container" | "navigation" | "layer" | "scope" | "starting-style" | "apply" | "private"
         ),
         NestingKind::Mixin => matches!(
             lower.as_str(),
-            "media" | "supports" | "container" | "result" | "apply" | "scope" | "starting-style"
+            "media" | "supports" | "container" | "navigation" | "result" | "apply" | "scope" | "starting-style"
         ),
         NestingKind::MixinResult => matches!(
             lower.as_str(),
-            "media" | "supports" | "container" | "scope" | "starting-style" | "apply" | "contents"
+            "media" | "supports" | "container" | "navigation" | "scope" | "starting-style" | "apply" | "contents"
         ),
         NestingKind::Private => matches!(lower.as_str(), "media" | "supports" | "container"),
     };
@@ -724,6 +724,12 @@ fn parse_at_rule_with(
         let mut inner = namespaces.clone();
         let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind));
         let condition = if lower == "media" { serialize_media_list(&condition) } else { serialize_at_rule_conditions(&collapse(&condition)) };
+        return Some(ParsedRule::Group { name: lower, condition, rules: rules? });
+    }
+    if lower == "navigation" {
+        let mut inner = namespaces.clone();
+        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind));
+        let condition = crate::stylo::navigation_condition(&condition)?;
         return Some(ParsedRule::Group { name: lower, condition, rules: rules? });
     }
     let (prelude, block) = parse_prelude_and_block(p, start, raw_block);
@@ -1597,6 +1603,14 @@ fn parse_function_statements(stmts: &[style::stylesheets::function_rule::Functio
                 rules.push(ParsedRule::Group {
                     name: "container".into(),
                     condition,
+                    rules: parse_function_statements(body),
+                });
+            }
+            FunctionStatement::Navigation(cond, body) => {
+                flush(&mut decls, &mut rules);
+                rules.push(ParsedRule::Group {
+                    name: "navigation".into(),
+                    condition: cond.to_css_string(),
                     rules: parse_function_statements(body),
                 });
             }

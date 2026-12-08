@@ -34,6 +34,7 @@ mod stylesheet;
 pub mod supports_rule;
 pub mod view_transition_rule;
 pub mod location_rule;
+pub mod navigation_rule;
 
 use crate::derives::*;
 #[cfg(feature = "gecko")]
@@ -99,6 +100,7 @@ pub use self::stylesheet::{StylesheetContents, StylesheetInDocument};
 pub use self::supports_rule::SupportsRule;
 pub use self::view_transition_rule::{NavigationType, ViewTransitionRule};
 pub use self::location_rule::LocationRule;
+pub use self::navigation_rule::{NavigationCondition, NavigationRule};
 
 /// The CORS mode used for a CSS load.
 #[repr(u8)]
@@ -379,6 +381,8 @@ pub enum CssRule {
     ViewTransition(Arc<ViewTransitionRule>),
     /// A `@location` rule.
     Location(Arc<LocationRule>),
+    /// A `@navigation` rule.
+    Navigation(Arc<NavigationRule>),
     /// A `@color-profile` rule.
     ColorProfile(Arc<ColorProfileRule>),
 }
@@ -427,6 +431,7 @@ impl CssRule {
             CssRule::Supports(ref arc) => {
                 arc.unconditional_shallow_size_of(ops) + arc.size_of(guard, ops)
             },
+            CssRule::Navigation(..) => 0,
             CssRule::Page(ref lock) => {
                 lock.unconditional_shallow_size_of(ops) + lock.read_with(guard).size_of(guard, ops)
             },
@@ -523,6 +528,7 @@ impl CssRule {
             CssRule::Supports(ref supports_rule) => {
                 supports_rule.rules.read_with(guard).0.as_slice()
             },
+            CssRule::Navigation(ref nav_rule) => nav_rule.rules.read_with(guard).0.as_slice(),
             CssRule::LayerBlock(ref layer_rule) => layer_rule.rules.read_with(guard).0.as_slice(),
             CssRule::Scope(ref rule) => rule.rules.read_with(guard).0.as_slice(),
             CssRule::StartingStyle(ref rule) => rule.rules.read_with(guard).0.as_slice(),
@@ -585,6 +591,8 @@ pub enum CssRuleRef<'a> {
     ViewTransition(&'a ViewTransitionRule),
     /// A `@location` rule.
     Location(&'a LocationRule),
+    /// A `@navigation` rule.
+    Navigation(&'a NavigationRule),
     /// A `@color-profile` rule.
     ColorProfile(&'a ColorProfileRule),
 }
@@ -623,6 +631,7 @@ impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
             CssRule::NestedDeclarations(r) => CssRuleRef::NestedDeclarations(r.as_ref()),
             CssRule::ViewTransition(r) => CssRuleRef::ViewTransition(r.as_ref()),
             CssRule::Location(r) => CssRuleRef::Location(r.as_ref()),
+            CssRule::Navigation(r) => CssRuleRef::Navigation(r.as_ref()),
             CssRule::ColorProfile(r) => CssRuleRef::ColorProfile(r.as_ref()),
         }
     }
@@ -689,6 +698,8 @@ pub enum CssRuleType {
     Contents = 34,
     /// `@private` rule.
     Private = 35,
+    /// `@navigation` rule.
+    Navigation = 36,
 }
 
 impl CssRuleType {
@@ -830,6 +841,7 @@ impl CssRule {
             CssRule::NestedDeclarations(_) => CssRuleType::NestedDeclarations,
             CssRule::ViewTransition(_) => CssRuleType::ViewTransition,
             CssRule::Location(_) => CssRuleType::Location,
+            CssRule::Navigation(_) => CssRuleType::Navigation,
             CssRule::ColorProfile(_) => CssRuleType::ColorProfile,
         }
     }
@@ -950,6 +962,9 @@ impl DeepCloneWithLock for CssRule {
             CssRule::Contents(ref arc) => CssRule::Contents(Arc::new(arc.deep_clone_with_lock(lock, guard))),
             CssRule::Private(ref arc) => CssRule::Private(Arc::new(arc.deep_clone_with_lock(lock, guard))),
             CssRule::Location(ref arc) => CssRule::Location(arc.clone()),
+            CssRule::Navigation(ref arc) => {
+                CssRule::Navigation(Arc::new(arc.deep_clone_with_lock(lock, guard)))
+            },
             CssRule::ColorProfile(ref arc) => CssRule::ColorProfile(arc.clone()),
             CssRule::FontPaletteValues(ref arc) => CssRule::FontPaletteValues(arc.clone()),
             CssRule::CounterStyle(ref arc) => {
@@ -1042,6 +1057,7 @@ impl ToCssWithGuard for CssRule {
             CssRule::NestedDeclarations(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::ViewTransition(ref rule) => rule.to_css(guard, dest),
             CssRule::Location(ref rule) => rule.to_css(guard, dest),
+            CssRule::Navigation(ref rule) => rule.to_css(guard, dest),
         }
     }
 }

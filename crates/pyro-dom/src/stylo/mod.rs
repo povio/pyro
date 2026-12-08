@@ -520,6 +520,30 @@ pub fn supports_condition(text: &str) -> bool {
     }
 }
 
+/// Parses an `@navigation` prelude using Stylo and returns its canonical serialization.
+pub fn navigation_condition(text: &str) -> Option<String> {
+    use style::stylesheets::{CssRuleType, NavigationCondition, Origin};
+    use style_traits::ToCss;
+    ensure_parse_prefs();
+    let url = url_data();
+    let context = style::parser::ParserContext::new(
+        Origin::Author,
+        &url,
+        Some(CssRuleType::Navigation),
+        style_traits::ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    let mut parser = cssparser::Parser::new(text);
+    let cond = parser
+        .parse_entirely(|p| NavigationCondition::parse_prelude(&context, p))
+        .ok()?;
+    Some(cond.to_css_string())
+}
+
 /// A lone `selector(<selector>)` that names WebVTT's `::cue` or `::cue(...)`: Stylo's selector parser does
 /// not know that pseudo-element, the DOM's own selector parser (the one `querySelector` and style rules
 /// use, `select.rs`) does, so it decides. `None` for any other condition.

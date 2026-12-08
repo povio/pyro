@@ -506,6 +506,10 @@ pub struct Dom {
     /// view transition is active, with the transition's types that `:active-view-transition-type()`
     /// can match (`Dom::set_view_transition_active`).
     pub(crate) view_transition_actives: rustc_hash::FxHashMap<NodeId, Box<[Box<str>]>>,
+    /// Active navigation URLs `(at, from, to)` for `@navigation` / `if(navigation(...))`.
+    pub(crate) navigation_urls: (Option<String>, Option<String>, Option<String>),
+    /// Active `:navigation-source` element, if any.
+    pub(crate) navigation_source: Option<NodeId>,
     /// Queued `<details>` toggles and whether accordions are in use.
     pub(crate) details: crate::details::DetailsState,
     /// Nonces hidden from content attributes (`nonce`).
@@ -661,6 +665,8 @@ impl Dom {
             validation_bubble: None,
             view_transition_scopes: Default::default(),
             view_transition_actives: Default::default(),
+            navigation_urls: Default::default(),
+            navigation_source: None,
             details: Default::default(),
             nonces: Default::default(),
             natural_sizes: Default::default(),

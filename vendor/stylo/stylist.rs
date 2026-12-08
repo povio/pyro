@@ -852,6 +852,7 @@ struct ContainingRuleState {
     layer_name: LayerName,
     layer_id: LayerId,
     container_condition_id: ContainerConditionId,
+    navigation_condition_id: NavigationConditionId,
     cascade_flags: RuleCascadeFlags,
     containing_scope_rule_state: ContainingScopeRuleState,
     ancestor_selector_lists: SmallVec<[SelectorList<SelectorImpl>; 2]>,
@@ -868,6 +869,7 @@ impl Default for ContainingRuleState {
             layer_name: LayerName::new_empty(),
             layer_id: LayerId::root(),
             container_condition_id: ContainerConditionId::none(),
+            navigation_condition_id: NavigationConditionId::none(),
             cascade_flags: RuleCascadeFlags::empty(),
             ancestor_selector_lists: Default::default(),
             containing_scope_rule_state: Default::default(),
@@ -882,6 +884,7 @@ struct SavedContainingRuleState {
     layer_name_len: usize,
     layer_id: LayerId,
     container_condition_id: ContainerConditionId,
+    navigation_condition_id: NavigationConditionId,
     cascade_flags: RuleCascadeFlags,
     saved_containing_scope_rule_state: SavedContainingScopeRuleState,
     nested_declarations_context: NestedDeclarationsContext,
@@ -894,6 +897,7 @@ impl ContainingRuleState {
             layer_name_len: self.layer_name.0.len(),
             layer_id: self.layer_id,
             container_condition_id: self.container_condition_id,
+            navigation_condition_id: self.navigation_condition_id,
             cascade_flags: self.cascade_flags,
             saved_containing_scope_rule_state: self.containing_scope_rule_state.save(),
             nested_declarations_context: self.nested_declarations_context,
@@ -912,6 +916,7 @@ impl ContainingRuleState {
         self.layer_name.0.truncate(saved.layer_name_len);
         self.layer_id = saved.layer_id;
         self.container_condition_id = saved.container_condition_id;
+        self.navigation_condition_id = saved.navigation_condition_id;
         self.cascade_flags = saved.cascade_flags;
         self.nested_declarations_context = saved.nested_declarations_context;
 
@@ -2245,15 +2250,24 @@ impl Stylist {
             .or_else(|| self.cascade_data.user_agent.cascade_data.animations.get(name))
     }
 
-        /// Returns the last @view-transition rule
+    /// Returns the last @view-transition rule
     /// <https://drafts.csswg.org/css-view-transitions-2/#resolve-view-transition-rule>
     #[inline]
     pub fn last_view_transition_rule(&self) -> Option<&Arc<ViewTransitionRule>> {
         // Iterate the effective rules sorted by origin and level
-        self.iter_extra_data_origins()
-            .flat_map(|(d, _)| d.view_transitions.iter())
+        self.cascade_data
+            .iter_origins()
+            .flat_map(|(d, _)| {
+                d.extra_data
+                    .view_transitions
+                    .iter()
+                    .filter(move |((nav_id, _), _)| {
+                        *nav_id == NavigationConditionId::none()
+                            || d.navigation_condition_matches(*nav_id, self)
+                    })
+                    .map(|((_, rule), _)| rule)
+            })
             .last()
-            .map(|(rule, _)| rule)
     }
 
     /// Returns the registered `@position-try-rule` animation for the specified name.
@@ -2825,7 +2839,7 @@ pub struct ExtraStyleData {
     pub pages: PageRuleMap,
 
     /// A list of effective @view-transition rules.
-    pub view_transitions: LayerOrderedVec<Arc<ViewTransitionRule>>,
+    pub view_transitions: LayerOrderedVec<(NavigationConditionId, Arc<ViewTransitionRule>)>,
     /// `@location` rules.
     pub locations: LayerOrderedVec<Arc<LocationRule>>,
 }
@@ -2897,8 +2911,14 @@ impl ExtraStyleData {
         Ok(())
     }
 
-    fn add_view_transition(&mut self, rule: &Arc<ViewTransitionRule>, layer: LayerId) {
-        self.view_transitions.push(rule.clone(), layer)
+    fn add_view_transition(
+        &mut self,
+        rule: &Arc<ViewTransitionRule>,
+        layer: LayerId,
+        navigation_condition_id: NavigationConditionId,
+    ) {
+        self.view_transitions
+            .push((navigation_condition_id, rule.clone()), layer)
     }
 
     fn add_location(&mut self, rule: &Arc<LocationRule>, layer: LayerId) {
@@ -3431,6 +3451,33 @@ impl ContainerConditionReference {
         Self {
             parent: ContainerConditionId::none(),
             conditions: ArcSlice::default(),
+        }
+    }
+}
+
+/// The id of a given `@navigation` condition, a sequentially-increasing identifier
+/// for a given style set.
+#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, PartialOrd, Ord)]
+pub struct NavigationConditionId(u16);
+
+impl NavigationConditionId {
+    /// A special id that represents no navigation rule.
+    pub const fn none() -> Self {
+        Self(0)
+    }
+}
+
+#[derive(Clone, Debug, MallocSizeOf)]
+struct NavigationConditionReference {
+    parent: NavigationConditionId,
+    condition: Option<crate::stylesheets::NavigationCondition>,
+}
+
+impl NavigationConditionReference {
+    fn none() -> Self {
+        Self {
+            parent: NavigationConditionId::none(),
+            condition: None,
         }
     }
 }
@@ -3975,6 +4022,9 @@ pub struct CascadeData {
     /// The list of container conditions, indexed by their id.
     container_conditions: SmallVec<[ContainerConditionReference; 1]>,
 
+    /// The list of `@navigation` conditions, indexed by their id.
+    navigation_conditions: SmallVec<[NavigationConditionReference; 1]>,
+
     /// A map of attributes that are referenced by `attr()` functions in container queries.
     /// The attribute exists as a key if it is referenced inside a style container query.
     /// The enum value tells us whether or not the container query condition is named.
@@ -4135,6 +4185,16 @@ impl CascadeData {
         self.extra_data.counter_styles.get(name)
     }
 
+    /// Look up the highest-precedence `@location` rule by `--name` in this `CascadeData`.
+    pub(crate) fn lookup_location(&self, name: &Atom) -> Option<&Arc<LocationRule>> {
+        self.extra_data
+            .locations
+            .iter()
+            .filter(|(rule, _)| rule.name.0 == *name)
+            .last()
+            .map(|(rule, _)| rule)
+    }
+
     /// Creates an empty `CascadeData`.
     pub fn new() -> Self {
         Self {
@@ -4163,6 +4223,7 @@ impl CascadeData {
             custom_media: Default::default(),
             layers: CascadeLayers::default(),
             container_conditions: smallvec::smallvec![ContainerConditionReference::none()],
+            navigation_conditions: smallvec::smallvec![NavigationConditionReference::none()],
             container_attr_function_dependencies: PrecomputedHashMap::default(),
             container_unparsed_attr_function_dependency: ContainerAttributeDependencyKind::None,
             scope_conditions: smallvec::smallvec![ScopeConditionReference::none()],
@@ -4481,6 +4542,30 @@ impl CascadeData {
         self.layers.layer_by_id[id.0 as usize].order
     }
 
+    pub(crate) fn navigation_condition_matches(
+        &self,
+        mut id: NavigationConditionId,
+        stylist: &Stylist,
+    ) -> bool {
+        loop {
+            let condition_ref = &self.navigation_conditions[id.0 as usize];
+            let Some(ref condition) = condition_ref.condition else {
+                return true;
+            };
+            if !condition.matches_in_cascade_data(
+                stylist.device(),
+                self,
+                Some(stylist.cascade_data()),
+            ) {
+                return false;
+            }
+            id = condition_ref.parent;
+            if id == NavigationConditionId::none() {
+                return true;
+            }
+        }
+    }
+
     pub(crate) fn container_condition_matches<E>(
         &self,
         mut id: ContainerConditionId,
@@ -4737,6 +4822,7 @@ impl CascadeData {
                 self.rules_source_order,
                 containing_rule_state.layer_id,
                 containing_rule_state.container_condition_id,
+                containing_rule_state.navigation_condition_id,
                 containing_rule_state.cascade_flags(),
                 containing_rule_state.containing_scope_rule_state.id,
             );
@@ -4904,6 +4990,9 @@ impl CascadeData {
                 CssRule::Container(ref c) => {
                     Self::record_mixin_media(&c.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
                 },
+                CssRule::Navigation(ref n) => {
+                    Self::record_mixin_media(&n.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
                 CssRule::Result(ref r) => {
                     Self::record_mixin_media(&r.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
                 },
@@ -4960,6 +5049,11 @@ impl CascadeData {
                 },
                 CssRule::Container(ref c) => {
                     if !Self::mixin_media_matches(&c.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::Navigation(ref n) => {
+                    if !Self::mixin_media_matches(&n.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
                         return false;
                     }
                 },
@@ -5184,6 +5278,20 @@ impl CascadeData {
                         layers,
                         custom_media,
                         &c.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        guard,
+                        layer_name,
+                        layer_id,
+                        saw_mixin_or_apply,
+                    )?;
+                },
+                CssRule::Navigation(ref n) => {
+                    Self::collect_mixins_from_rules(
+                        mixins,
+                        layers,
+                        custom_media,
+                        &n.rules.read_with(guard).0,
                         device,
                         quirks_mode,
                         guard,
@@ -5694,6 +5802,32 @@ impl CascadeData {
                     )?;
                     containing_rule_state.restore(&saved);
                 },
+                CssRule::Navigation(ref rule) => {
+                    let saved = containing_rule_state.save();
+                    let id = NavigationConditionId(self.navigation_conditions.len() as u16);
+                    self.navigation_conditions.push(NavigationConditionReference {
+                        parent: containing_rule_state.navigation_condition_id,
+                        condition: Some(rule.condition.clone()),
+                    });
+                    containing_rule_state.navigation_condition_id = id;
+                    self.expand_mixin_rules(
+                        &rule.rules.read_with(guard).0,
+                        in_result,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                    containing_rule_state.restore(&saved);
+                },
                 CssRule::StartingStyle(ref rule) if in_result => {
                     let saved = containing_rule_state.save();
                     containing_rule_state
@@ -5930,7 +6064,8 @@ impl CascadeData {
                                         record_function_media(body, device, quirks_mode, custom_media, guard, results);
                                     },
                                     crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
-                                    | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
+                                    | crate::stylesheets::function_rule::FunctionStatement::Container(_, body)
+                                    | crate::stylesheets::function_rule::FunctionStatement::Navigation(_, body) => {
                                         record_function_media(body, device, quirks_mode, custom_media, guard, results);
                                     },
                                     _ => {},
@@ -5984,8 +6119,11 @@ impl CascadeData {
                     handled = false;
                 },
                 CssRule::ViewTransition(ref rule) => {
-                    self.extra_data
-                        .add_view_transition(rule, containing_rule_state.layer_id);
+                    self.extra_data.add_view_transition(
+                        rule,
+                        containing_rule_state.layer_id,
+                        containing_rule_state.navigation_condition_id,
+                    );
                 },
                 CssRule::Mixin(ref rule) => {
                     self.has_apply_or_mixins = true;
@@ -6293,6 +6431,14 @@ impl CascadeData {
                         }
                     }
                 },
+                CssRule::Navigation(ref rule) => {
+                    let id = NavigationConditionId(self.navigation_conditions.len() as u16);
+                    self.navigation_conditions.push(NavigationConditionReference {
+                        parent: containing_rule_state.navigation_condition_id,
+                        condition: Some(rule.condition.clone()),
+                    });
+                    containing_rule_state.navigation_condition_id = id;
+                },
                 CssRule::StartingStyle(..) => {
                     containing_rule_state
                         .cascade_flags
@@ -6478,6 +6624,7 @@ impl CascadeData {
                 | CssRule::Namespace(..)
                 | CssRule::FontFace(..)
                 | CssRule::Container(..)
+                | CssRule::Navigation(..)
                 | CssRule::CounterStyle(..)
                 | CssRule::Supports(..)
                 | CssRule::Keyframes(..)
@@ -6570,7 +6717,8 @@ impl CascadeData {
                                     }
                                 },
                                 crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
-                                | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
+                                | crate::stylesheets::function_rule::FunctionStatement::Container(_, body)
+                                | crate::stylesheets::function_rule::FunctionStatement::Navigation(_, body) => {
                                     if !function_media_matches(body, device, quirks_mode, custom_media, guard, results) {
                                         return false;
                                     }
@@ -6679,6 +6827,9 @@ impl CascadeData {
         self.container_conditions.clear();
         self.container_conditions
             .push(ContainerConditionReference::none());
+        self.navigation_conditions.clear();
+        self.navigation_conditions
+            .push(NavigationConditionReference::none());
         self.scope_conditions.clear();
         self.scope_conditions.push(ScopeConditionReference::none());
         self.extra_data.clear();
@@ -6871,6 +7022,9 @@ pub struct Rule {
     /// The current @container rule id.
     pub container_condition_id: ContainerConditionId,
 
+    /// The current @navigation rule id.
+    pub navigation_condition_id: NavigationConditionId,
+
     /// Flags for special cascade behaviors.
     pub cascade_flags: RuleCascadeFlags,
 
@@ -6928,6 +7082,7 @@ impl Rule {
         source_order: u32,
         layer_id: LayerId,
         container_condition_id: ContainerConditionId,
+        navigation_condition_id: NavigationConditionId,
         cascade_flags: RuleCascadeFlags,
         scope_condition_id: ScopeConditionId,
     ) -> Self {
@@ -6938,6 +7093,7 @@ impl Rule {
             source_order,
             layer_id,
             container_condition_id,
+            navigation_condition_id,
             cascade_flags,
             scope_condition_id,
             bucket_matches: BucketMatches::Unknown,
@@ -7001,7 +7157,7 @@ impl Rule {
 // microbenchmark.
 // When iterating over a large Rule array, we want to be able to fast-reject
 // selectors (with the inline hashes) with as few cache misses as possible.
-size_of_test!(Rule, 40);
+size_of_test!(Rule, 48);
 
 /// A function to be able to test the revalidation stuff.
 pub fn needs_revalidation_for_testing(s: &Selector<SelectorImpl>) -> bool {

@@ -853,6 +853,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                     flatten(supports.rules.read_with(guard).0.iter(), guard, device, out)
                 }
                 CssRule::LayerBlock(layer) => flatten(layer.rules.read_with(guard).0.iter(), guard, device, out),
+                CssRule::Navigation(nav) => flatten(nav.rules.read_with(guard).0.iter(), guard, device, out),
                 // pyro: `@font-face` defines a name globally wherever it is nested, in `@starting-style` too
                 // (css-transitions-2 § 3.2; WPT css-transitions starting-style-name-defining-rules).
                 CssRule::StartingStyle(starting) => flatten(starting.rules.read_with(guard).0.iter(), guard, device, out),

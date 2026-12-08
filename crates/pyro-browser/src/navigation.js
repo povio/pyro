@@ -576,6 +576,7 @@
       o.transitionFinished.reject(error);
       if (transition === o.transition) transition = null;
     }
+    if (o.exposeCss && ongoing === null && transition === null) native.clearNavigation();
   };
 
   // The same-document commit of the ongoing navigation. The native side commits only a URL the
@@ -649,6 +650,7 @@
         o.commitState = state;
         destination.state = state;
       }
+      if (o.exposeCss) native.setNavigation(o.fromUrl, o.fromUrl, o.url, o.sourceElement);
     }
     addHandler(handler) {
       if (arguments.length === 0) {
@@ -748,12 +750,16 @@
     });
     const d = eventData.get(event);
     d.trusted = true;
+    const fromUrl = from !== null ? from.url : location.href;
+    const exposeCss = sameDocument || native.canRewrite(url);
     const o = {
       type, from, result, controller, handlers: [], transition: null, transitionFinished: null, transitionCommitted: null, state, event: d, eventObject: event, href: location.href, focused: document.activeElement, focusEpoch,
       // A navigation with precommit handlers: not committed while `pending`; `url`, `type` and `commitState` can be redirected.
       precommit: [], pending: false, url, key, commitState: state, transitionData: null,
+      fromUrl, sourceElement: sourceElement || null, exposeCss,
     };
     ongoing = o;
+    if (exposeCss) native.setNavigation(fromUrl, fromUrl, url, o.sourceElement);
     d.dispatching = true;
     try {
       dispatch(navigation, event);
@@ -789,7 +795,11 @@
     }
     // A download (`<a download>`) is not a navigation that commits or fails: once its event was not
     // canceled or intercepted, nothing is ongoing, and neither `navigatesuccess` nor `navigateerror` follows.
-    if (downloadRequest !== null && ongoing === o) ongoing = null;
+    if (downloadRequest !== null && ongoing === o) {
+      ongoing = null;
+      if (o.exposeCss && transition === null) native.clearNavigation();
+    }
+    if (o.exposeCss && !sameDocument && transition === null) native.clearNavigation();
     return 'proceed';
   };
 
@@ -798,6 +808,9 @@
     const entry = current();
     const from = o !== null && o.from !== null ? o.from : lastEntry;
     lastEntry = entry;
+    if (o !== null && o.exposeCss) {
+      native.setNavigation(o.url, o.fromUrl, o.url, o.sourceElement);
+    }
     // The navigation committed: `committed` (and `transition.committed`) fulfill before any listener
     // runs, so a navigation a `currententrychange` or `dispose` listener starts aborts this one's
     // `finished` only (WPT intercept-and-navigate, dispose-same-document-navigate-during).
@@ -842,6 +855,7 @@
         if (o.result !== null) o.result.finished.resolve(entry);
         if (o.transitionFinished !== null) o.transitionFinished.resolve();
         if (o.transition !== null && transition === o.transition) transition = null;
+        if (o.exposeCss && ongoing === null && transition === null) native.clearNavigation();
     };
     if (o.handlers.length === 0) {
       PromiseC.resolve().then(succeed);

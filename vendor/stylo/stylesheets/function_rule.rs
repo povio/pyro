@@ -35,6 +35,8 @@ pub enum FunctionStatement {
     Media(MediaList, Vec<FunctionStatement>),
     /// A nested `@container` condition list and body statements.
     Container(Vec<Arc<ContainerCondition>>, Vec<FunctionStatement>),
+    /// A nested `@navigation` condition and body statements.
+    Navigation(crate::stylesheets::NavigationCondition, Vec<FunctionStatement>),
 }
 
 /// A parsed function definition, including its signature and descriptors.
@@ -192,6 +194,7 @@ enum ConditionalPrelude {
     Supports(String, bool),
     Media(MediaList),
     Container(Vec<Arc<ContainerCondition>>),
+    Navigation(crate::stylesheets::NavigationCondition),
 }
 
 struct BodyParser<'a, 'b, 'c> {
@@ -223,6 +226,10 @@ impl<'i> AtRuleParser<'i> for BodyParser<'_, '_, '_> {
             }
             return Ok(ConditionalPrelude::Container(conditions));
         }
+        if name.eq_ignore_ascii_case("navigation") {
+            let cond = crate::stylesheets::NavigationCondition::parse_prelude(self.context, input)?;
+            return Ok(ConditionalPrelude::Navigation(cond));
+        }
         Err(invalid())
     }
 
@@ -238,6 +245,7 @@ impl<'i> AtRuleParser<'i> for BodyParser<'_, '_, '_> {
             ConditionalPrelude::Supports(text, ok) => FunctionStatement::Supports(text, ok, nested),
             ConditionalPrelude::Media(media) => FunctionStatement::Media(media, nested),
             ConditionalPrelude::Container(conds) => FunctionStatement::Container(conds, nested),
+            ConditionalPrelude::Navigation(cond) => FunctionStatement::Navigation(cond, nested),
         };
         self.statements.push(stmt);
         Ok(())

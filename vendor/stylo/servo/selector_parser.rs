@@ -765,6 +765,8 @@ pub const INTEREST_TARGET: ElementState = ElementState::SUPPRESS_FOR_PRINT_SELEC
 
 // pyro: permission elements (WICG PEPC, tentative; html/semantics/permission-element), a block of
 // its own: `:granted` matches an element whose permission is granted.
+/// pyro: the element state `:navigation-source` matches (originating link/form/submitter).
+pub const NAVIGATION_SOURCE: ElementState = ElementState::from_bits_retain(1u64 << 61);
 /// pyro: the element state `:granted` matches.
 pub const GRANTED: ElementState = ElementState::from_bits_retain(1u64 << 62);
 
@@ -894,6 +896,8 @@ pub enum NonTSPseudoClass {
     Filtered,
     /// pyro: `:active-option` (customizable combobox / filterable select).
     ActiveOption,
+    /// pyro: `:navigation-source` (CSS Navigation 1).
+    NavigationSource,
     Open,
     Optional,
     OutOfRange,
@@ -1098,6 +1102,7 @@ impl ToCss for NonTSPseudoClass {
             Self::ToolSubmitActive => ":tool-submit-active",
             Self::Filtered => ":filtered",
             Self::ActiveOption => ":active-option",
+            Self::NavigationSource => ":navigation-source",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
             Self::ReadWrite => ":read-write",
@@ -1172,6 +1177,7 @@ impl NonTSPseudoClass {
             Self::ToolSubmitActive => TOOL_SUBMIT_ACTIVE,
             Self::Filtered => FILTERED,
             Self::ActiveOption => ACTIVE_OPTION,
+            Self::NavigationSource => NAVIGATION_SOURCE,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -1334,6 +1340,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "tool-submit-active" => NonTSPseudoClass::ToolSubmitActive,
             "filtered" => NonTSPseudoClass::Filtered,
             "active-option" => NonTSPseudoClass::ActiveOption,
+            "navigation-source" => NonTSPseudoClass::NavigationSource,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,

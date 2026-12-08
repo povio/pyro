@@ -463,6 +463,14 @@ fn collect_statements(
                     collect_statements(nested, cx, locals, result);
                 }
             }
+            FunctionStatement::Navigation(condition, nested) => {
+                if condition
+                    .evaluate(cx.stylist.device(), Some(cx.stylist.cascade_data()))
+                    .to_bool(false)
+                {
+                    collect_statements(nested, cx, locals, result);
+                }
+            }
         }
     }
 }

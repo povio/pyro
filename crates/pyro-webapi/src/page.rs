@@ -211,6 +211,11 @@ pub struct PageDom {
     js_profiling: Cell<bool>,
     /// HTML "has been revealed": the document's `pagereveal` event fired (`lifecycle::reveal`).
     pub(crate) revealed: Cell<bool>,
+    /// Whether the document's cross-document arrival `@navigation` state is active
+    /// until both `load` and `pagereveal` have finished.
+    crossdoc_nav_active: Cell<bool>,
+    /// Whether the document's window `load` event has completed (`lifecycle::load_event`).
+    load_complete: Cell<bool>,
     /// The old state of the document this one replaced, when a same-origin navigation started an
     /// outbound view transition: the document's `pagereveal` takes it
     /// (`view_transition::start_inbound`).
@@ -1800,6 +1805,8 @@ impl PageDom {
             executed_scripts: RefCell::new(FxHashSet::default()),
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
+            crossdoc_nav_active: Cell::new(false),
+            load_complete: Cell::new(false),
             inbound_transition: Cell::new(None),
             kept_opener_popups: Cell::new(0),
             next_navigation_user_activated: Cell::new(None),
@@ -2409,6 +2416,63 @@ impl PageDom {
     /// Whether the document was revealed (its `pagereveal` fired: HTML "has been revealed").
     pub fn is_revealed(&self) -> bool {
         self.revealed.get()
+    }
+
+    /// Updates active `@navigation` URLs and `:navigation-source` element on the document,
+    /// invalidating styles so `getComputedStyle` and renders observe the change immediately.
+    pub fn set_navigation_state(
+        &self,
+        urls: Option<(Option<String>, Option<String>, Option<String>)>,
+        source: Option<NodeId>,
+    ) {
+        let mut changed = false;
+        if let Ok(mut dom) = self.dom.try_borrow_mut() {
+            let next_urls = urls.unwrap_or((None, None, None));
+            if dom.set_navigation_urls(next_urls) {
+                changed = true;
+            }
+            if dom.navigation_source() != source {
+                dom.set_navigation_source(source);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(mut layout) = self.layout.try_borrow_mut() {
+                layout.style_mut().invalidate();
+            }
+        }
+    }
+
+    /// Clears active `@navigation` URLs and `:navigation-source` element.
+    pub fn clear_navigation_state(&self) {
+        self.crossdoc_nav_active.set(false);
+        self.set_navigation_state(None, None);
+    }
+
+    /// Marks the inbound cross-document `@navigation` URLs active until both `load` and
+    /// `pagereveal` have finished on this document.
+    pub fn set_crossdoc_navigation(&self, urls: (Option<String>, Option<String>, Option<String>)) {
+        self.crossdoc_nav_active.set(true);
+        self.set_navigation_state(Some(urls), None);
+    }
+
+    /// Whether an inbound cross-document `@navigation` state is active waiting for reveal.
+    pub fn has_crossdoc_navigation(&self) -> bool {
+        self.crossdoc_nav_active.get()
+    }
+
+    /// Records that the document's `load` event completed and clears any inbound
+    /// cross-document `@navigation` state if `pagereveal` already fired.
+    pub fn mark_load_complete(&self) {
+        self.load_complete.set(true);
+        self.clear_crossdoc_if_done();
+    }
+
+    /// Clears inbound cross-document `@navigation` state once both `revealed` and `load` finished.
+    pub fn clear_crossdoc_if_done(&self) {
+        if self.crossdoc_nav_active.get() && self.revealed.get() && self.load_complete.get() {
+            self.clear_navigation_state();
+        }
     }
 
     pub fn is_disposed(&self) -> bool {

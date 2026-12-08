@@ -1783,6 +1783,7 @@ impl Dom {
                 || self.is_animated_image_idx(n)
                 || self.is_tool_form_active_idx(n)
                 || self.is_tool_submit_active_idx(n)
+                || self.is_navigation_source_idx(n)
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1847,6 +1848,7 @@ impl Dom {
             (ToolSubmitActive, "tool-submit-active"),
             (Filtered, "filtered"),
             (ActiveOption, "active-option"),
+            (NavigationSource, "navigation-source"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),

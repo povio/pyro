@@ -33,6 +33,7 @@ use crate::stylesheets::{
     ColorProfileName, ColorProfileRule, FontPaletteValuesRule, KeyframesRule, MarginRule, MarginRuleType, MediaRule, NamespaceRule,
     NestedDeclarationsRule, PageRule, PageSelectors, PositionTryRule, RulesMutateError,
     StartingStyleRule, StyleRule, StylesheetLoader, SupportsRule, ViewTransitionRule, LocationRule,
+    NavigationCondition, NavigationRule,
 };
 use crate::values::computed::font::FamilyName;
 use crate::values::{CssUrl, CustomIdent, DashedIdent, KeyframesName};
@@ -292,6 +293,7 @@ pub enum AtRuleType {
     PositionTry,
     ViewTransition,
     Location,
+    Navigation,
     Mixin,
     Result,
     Apply,
@@ -329,6 +331,7 @@ impl AtRuleType {
             "position-try" if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => Self::PositionTry,
             "view-transition" if crate::pref!("dom.viewTransitions.cross-document.enabled") => Self::ViewTransition,
             "location" => Self::Location,
+            "navigation" => Self::Navigation,
             "mixin" => Self::Mixin,
             "result" => Self::Result,
             "apply" => Self::Apply,
@@ -422,6 +425,8 @@ pub enum AtRulePrelude {
     ViewTransition,
     /// A @location prelude.
     Location(DashedIdent),
+    /// A @navigation prelude.
+    Navigation(NavigationCondition),
     /// A `@mixin` rule prelude.
     Mixin(crate::stylesheets::mixin_rule::MixinPrelude),
     /// A `@result` rule prelude.
@@ -790,6 +795,12 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
                 let name = DashedIdent::parse(&self.context, input)?;
                 AtRulePrelude::Location(name)
             },
+            AtRuleType::Navigation => {
+                let cond = self.nest_for_rule(CssRuleType::Navigation, |p| {
+                    NavigationCondition::parse_prelude(&p.context, input)
+                })?;
+                AtRulePrelude::Navigation(cond)
+            },
             AtRuleType::Margin(rule_type) => AtRulePrelude::Margin(rule_type),
             AtRuleType::Import | AtRuleType::Namespace | AtRuleType::FontFeatureValuesBlock => {
                 // @import and @namespace are only valid and handled at the
@@ -815,6 +826,7 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
             AtRulePrelude::Media(..)
             | AtRulePrelude::Supports(..)
             | AtRulePrelude::Container(..)
+            | AtRulePrelude::Navigation(..)
             | AtRulePrelude::Document(..)
             | AtRulePrelude::CustomMedia(..)
             | AtRulePrelude::Scope(..)
@@ -1302,6 +1314,11 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
                     source_location,
                 )))
             }),
+            AtRulePrelude::Navigation(condition) => CssRule::Navigation(Arc::new(NavigationRule {
+                condition,
+                rules: self.parse_nested_rules(input, CssRuleType::Navigation),
+                source_location,
+            })),
         };
         self.rules.push(rule);
         Ok(())

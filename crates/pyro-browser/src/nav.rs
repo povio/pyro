@@ -1298,6 +1298,15 @@ impl PageNav {
     /// Seeds a prerendering page's navigation state from its initiator tab so
     /// `navigation.activation.from` matches the initiator's current entry before activation and
     /// entry UUIDs stay identical across activation.
+    /// Active cross-document `(at, from, to)` URLs when this document was reached by a
+    /// same-origin cross-document navigation (`navigation.activation.from.is_some()`).
+    pub(crate) fn crossdoc_navigation_urls(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        let st = self.state.borrow();
+        let act = st.activation.as_ref()?;
+        let from = act.from.as_ref()?;
+        Some((Some(act.entry.2.clone()), from.2.clone(), Some(act.entry.2.clone())))
+    }
+
     pub(crate) fn seed_prerender_from(&self, initiator: &PageNav) {
         self.salt.set(initiator.salt.get());
         let init_st = initiator.state.borrow();
@@ -4851,6 +4860,30 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     // dispatchTrusted(target, event): the user agent's own event, `isTrusted` true.
     native!("dispatchTrusted", |s, _nav, a| {
         pyro_webapi::dispatch_trusted_event(s, a.get(0), a.get(1))?;
+        Ok(s.undefined())
+    });
+    // setNavigation(at, from, to, sourceElement): updates active `@navigation` transition URLs and
+    // `:navigation-source` element for same-document navigations.
+    native!("setNavigation", |s, nav, a| {
+        if let Some(page) = nav.page_dom.borrow().upgrade() {
+            let opt_str = |idx: usize| -> JsResult<Option<String>> {
+                Ok(a.opt(idx).filter(|v| !v.is_undefined() && !v.is_null()).map(|v| v.to_string()).transpose()?)
+            };
+            let at = opt_str(0)?;
+            let from = opt_str(1)?;
+            let to = opt_str(2)?;
+            let source = a
+                .opt(3)
+                .filter(|v| !v.is_undefined() && !v.is_null())
+                .and_then(|v| s.unwrap::<pyro_webapi::node::Node>(v).map(|n| n.id));
+            page.set_navigation_state(Some((at, from, to)), source);
+        }
+        Ok(s.undefined())
+    });
+    native!("clearNavigation", |s, nav, _a| {
+        if let Some(page) = nav.page_dom.borrow().upgrade() {
+            page.clear_navigation_state();
+        }
         Ok(s.undefined())
     });
     // resetFocusStart(): HTML "potentially reset the focus" leaves no sequential focus navigation

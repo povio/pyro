@@ -5110,6 +5110,21 @@ impl BaseDocument {
         }
     }
 
+    /// Updates active `@navigation` transition URLs (`None`s when no navigation is active)
+    /// and schedules subtree restyle when they changed. Returns `true` if changed.
+    pub fn set_navigation_urls(&mut self, urls: style::device::servo::NavigationUrls) -> bool {
+        if *self.stylist.device().navigation_urls() == urls {
+            return false;
+        }
+        self.stylist.device_mut().set_navigation_urls(urls);
+        if let Some(root) = self.try_root_element() {
+            let id = root.id;
+            self.nodes[id].set_restyle_hint(RestyleHint::restyle_subtree());
+        }
+        self.mark_all_damaged();
+        true
+    }
+
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
     }
@@ -7168,6 +7183,7 @@ fn stylesheet_needs_implicit_scope(
             CssRule::Supports(s) => any_rule(&s.rules.read_with(guard).0, guard),
             CssRule::LayerBlock(l) => any_rule(&l.rules.read_with(guard).0, guard),
             CssRule::Container(c) => any_rule(&c.rules.read_with(guard).0, guard),
+            CssRule::Navigation(n) => any_rule(&n.rules.read_with(guard).0, guard),
             CssRule::Document(d) => any_rule(&d.rules.read_with(guard).0, guard),
             CssRule::StartingStyle(s) => any_rule(&s.rules.read_with(guard).0, guard),
             CssRule::AppearanceBase(a) => any_rule(&a.rules.read_with(guard).0, guard),

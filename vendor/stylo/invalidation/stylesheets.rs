@@ -642,7 +642,7 @@ impl StylesheetInvalidationSet {
                 // Layer insertions might alter styling order, but are dealt via
                 // cascade_data_difference.
             },
-            Document(..) | Import(..) | Media(..) | Supports(..) | Container(..)
+            Document(..) | Import(..) | Media(..) | Supports(..) | Container(..) | Navigation(..)
             | LayerBlock(..) | StartingStyle(..) | AppearanceBase(..) => {
                 // Do nothing, relevant nested rules are visited as part of rule iteration.
             },

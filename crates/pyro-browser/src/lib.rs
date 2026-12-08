@@ -3425,8 +3425,8 @@ impl Browser {
         if self.pageswap_fired.take() == Some(frame) {
             return None;
         }
-        let (dom, old_origin, realm) = self.doc(frame).and_then(|d| {
-            Some((d.main_frame.page_dom.clone()?, d.main_frame.origin.clone(), d.main_frame.main_realm().cloned()?))
+        let (dom, old_origin, old_url, realm) = self.doc(frame).and_then(|d| {
+            Some((d.main_frame.page_dom.clone()?, d.main_frame.origin.clone(), d.main_frame.url.clone(), d.main_frame.main_realm().cloned()?))
         })?;
         let local = matches_about_blank(url) || matches_about_srcdoc(url);
         let same_origin = navigation_same_origin(url, &old_origin, origin, cross_redirect);
@@ -3450,6 +3450,12 @@ impl Browser {
             }
         }
         let scope = if transitions { realm.scope().ok() } else { None };
+        if same_origin && !local {
+            dom.set_navigation_state(
+                Some((Some(old_url.clone()), Some(old_url), Some(url.to_owned()))),
+                None,
+            );
+        }
         let outbound = pyro_webapi::lifecycle::page_swap(
             &dom,
             scope.as_ref().filter(|_| transitions),
@@ -3467,6 +3473,9 @@ impl Browser {
                 }
             },
         );
+        if same_origin && !local {
+            dom.clear_navigation_state();
+        }
         outbound
     }
 
@@ -3952,6 +3961,9 @@ impl Browser {
             }
             p.nav.set_document(Some((page_dom.dom.clone(), page_dom.document())));
             p.nav.set_page_dom(&page_dom);
+            if let Some(urls) = p.nav.crossdoc_navigation_urls() {
+                page_dom.set_crossdoc_navigation(urls);
+            }
             (
                 p.main_frame.id.clone(),
                 old,
