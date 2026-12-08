@@ -502,6 +502,12 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("destroyWorkletAnimator", destroy_worklet.value())?;
+    let has_worklet_animator = s.function("hasWorkletAnimator", |s, _this, a| {
+        let name = a.get(0).to_string()?;
+        let ok = page_of(s).is_ok_and(|page| crate::animation_worklet::has_animator(&page, &name));
+        Ok(s.boolean(ok))
+    })?;
+    natives.set_atom("hasWorkletAnimator", has_worklet_animator.value())?;
     let has_browsing_context = s.function("hasBrowsingContext", |s, _this, args| {
         let Some(id) = crate::node::opt_node_arg(s, args.get(0), "hasBrowsingContext")? else {
             return Ok(s.boolean(false));

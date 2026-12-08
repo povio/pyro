@@ -3854,6 +3854,9 @@
       } else {
         throw new TypeError("Failed to construct 'WorkletAnimation': The provided value is not of type 'AnimationEffect'.");
       }
+      if (!native.hasWorkletAnimator(name)) {
+        throw new DOMException(`Failed to construct 'WorkletAnimation': The animator '${name}' has not been registered.`, 'InvalidStateError');
+      }
       super(effectList[0] ?? null, timeline);
       const a = animations.get(this);
       let optionsJson = '';

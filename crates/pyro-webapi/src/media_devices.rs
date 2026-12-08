@@ -50,6 +50,23 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
     })?;
     native.set_atom("whenActivated", when_activated.value())?;
+    let resolve_in_task = s.function("resolveInTask", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let deferred = s.deferred()?;
+        let promise = deferred.promise.get(s);
+        let value = pyro_js::Persistent::new(s, a.get(0));
+        let realm = s.realm().downgrade();
+        page.post_task(Box::new(move || {
+            let _keep = &value;
+            if let Some(realm) = realm.upgrade() {
+                if let Ok(s) = realm.scope() {
+                    let _ = deferred.resolve(&s, value.get(&s));
+                }
+            }
+        }));
+        Ok(promise)
+    })?;
+    native.set_atom("resolveInTask", resolve_in_task.value())?;
     Ok(native)
 }
 
