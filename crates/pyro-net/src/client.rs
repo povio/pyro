@@ -3088,9 +3088,6 @@ impl Io {
                 t.first_interim_response_start = None;
                 t.response_start = None;
             });
-            if tainted {
-                req.origin = Some("null".into());
-            }
             // Upgrade Insecure Requests / Mixed Content autoupgrade, on the first hop and on every
             // redirect target: before anything below derives from the URL (origin, site, cookies, cache).
             if crate::secure_context::insecure_step(req.defaults.insecure, req.destination, req.is_imageset, &req.url)
@@ -3543,6 +3540,14 @@ impl Io {
                     req.headers.remove(header::COOKIE);
                     if cors_cross {
                         tainted = true;
+                        // Fetch §4.4 "HTTP-redirect fetch" step 15: only replace request's origin
+                        // with an opaque origin when both locationURL and actualResponse's URL are
+                        // cross-origin to request's origin (a cross-origin redirect back to the
+                        // requester's origin taints `Origin` on the wire to "null" while keeping
+                        // request's origin for the CORS check).
+                        if origin_url.as_ref().is_some_and(|o| !cors::same_origin(o, &target) && !cors::same_origin(o, &url)) {
+                            req.origin = Some("null".into());
+                        }
                     }
                 }
                 referrer.redirect(&url, &head.headers);
@@ -4064,6 +4069,9 @@ impl Io {
                         req.headers.remove(header::COOKIE);
                         if cors_cross || (!same_origin && !matches!(req.method, Method::GET | Method::HEAD)) {
                             tainted = true;
+                            if origin_url.as_ref().is_some_and(|o| !cors::same_origin(o, &target) && !cors::same_origin(o, &url)) {
+                                req.origin = Some("null".into());
+                            }
                         }
                     }
                     // Referrer Policy: the next hop's referrer is the one this

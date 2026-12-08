@@ -25,6 +25,7 @@ struct Load {
     generation: u64,
     ready: u16,
     fetch: Option<MediaFetchHandle>,
+    blob: Option<(bytes::Bytes, String)>,
 }
 
 #[derive(Default)]
@@ -162,7 +163,11 @@ pub(crate) fn check_track_resource(page: &Rc<PageDom>, node: NodeId) {
             tracks.retain(|node, _| dom.is_alive(*node));
             loads.sweep_at.set((tracks.len() * 2).max(64));
         }
-        tracks.insert(node, Load { source: key, generation, ready: NONE, fetch: None });
+        let blob = url::Url::parse(&key.url)
+            .ok()
+            .filter(|u| u.scheme() == "blob")
+            .and_then(|_| page.blob_url(&key.url));
+        tracks.insert(node, Load { source: key, generation, ready: NONE, fetch: None, blob });
     }
     // Keep detached `<track>` and its `<video>`/`<audio>` parent wrappers alive
     // while the track resource load is in flight so GC cannot drop `onload`.
@@ -208,7 +213,22 @@ pub(crate) fn check_track_resource(page: &Rc<PageDom>, node: NodeId) {
             crate::media::text_tracks_settled(&page, parent);
             return;
         }
-        page.media.track_loads.tracks.borrow_mut().get_mut(&node).unwrap().ready = LOADING;
+        let blob = {
+            let mut tracks = page.media.track_loads.tracks.borrow_mut();
+            let load = tracks.get_mut(&node).unwrap();
+            load.ready = LOADING;
+            load.blob.take()
+        };
+        if let Some((bytes, mime)) = blob {
+            finish(&page, node, parent, generation, Ok(MediaResponse {
+                status: 200,
+                mime,
+                body: bytes.to_vec(),
+                partial: None,
+                clean: true,
+            }));
+            return;
+        }
         let Some(hooks) = page.hooks().filter(|_| !key.url.is_empty()) else {
             finish(&page, node, parent, generation, Err("no text track resource".into()));
             return;

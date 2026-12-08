@@ -174,7 +174,7 @@ pub(crate) struct Images {
     /// Lazy images whose source was selected while they were not being rendered (detached, or
     /// `display: none`): their fetch waits (HTML: they never intersect the viewport) until they
     /// are rendered, or until `loading` stops being lazy, which fetches the source selected then.
-    deferred: HashMap<NodeId, Option<pyro_dom::picture::Candidate>>,
+    deferred: HashMap<NodeId, (Option<pyro_dom::picture::Candidate>, String)>,
     /// Each lazy image's last `sizes="auto"` width while it was rendered: what `auto` stays when
     /// it stops being rendered.
     auto_widths: HashMap<NodeId, f64>,
@@ -727,7 +727,11 @@ impl Browser {
         let stored = self.doc_mut(page).and_then(|mut p| if deferred_now { None } else { p.images.deferred.remove(&node) });
         // A lazy image, or one let go from deferral (`loading` became eager), never delays `load`.
         let from_deferral = stored.is_some();
-        let candidate = match stored {
+        let (stored_candidate, stored_base) = match stored {
+            Some((selected, b)) => (Some(selected), Some(b)),
+            None => (None, None),
+        };
+        let candidate = match stored_candidate {
             // `loading` stopped being lazy: the source selected while deferred is fetched.
             Some(selected) if !lazy && !restart => selected,
             _ => bindings.dom.borrow().picture_candidate_auto(node, &bindings.viewport(), auto_width),
@@ -783,8 +787,17 @@ impl Browser {
                 dom.set_image_deferred(node, true);
                 dom.set_image_lazy(node, true);
             }
+            let deferred_base = if !restart {
+                self.doc(page).and_then(|p| p.images.deferred.get(&node).map(|(_, b)| b.clone()))
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                let dom = bindings.dom.borrow();
+                pyro_webapi::html::resolve_url(&dom, node, "")
+            });
             if let Some(mut p) = self.doc_mut(page) {
-                p.images.deferred.insert(node, candidate);
+                p.images.deferred.insert(node, (candidate, deferred_base));
                 p.images.lazy_checked = None;
             }
             return;
@@ -806,8 +819,14 @@ impl Browser {
             match picture_source.as_deref().or(dom.get_attribute(node, "src").ok().flatten()) {
                 None => Source::None,
                 Some(v) if v.trim().is_empty() => Source::Invalid,
-                // `<base href>` aware; the referrer stays the frame's URL.
-                Some(v) => resolve_image_url(&dom, node, &base, v.trim())
+                // `<base href>` aware (captured at deferral time if deferred); the referrer stays the frame's URL.
+                Some(v) => stored_base
+                    .as_deref()
+                    .filter(|_| !restart)
+                    .map_or_else(
+                        || resolve_image_url(&dom, node, &base, v.trim()),
+                        |b| url::Url::parse(b).ok().and_then(|u| u.join(v.trim()).ok()).or_else(|| url::Url::parse(v.trim()).ok()),
+                    )
                     .filter(|u| {
                         // Fetch "potentially dangling markup" (as Chrome): an HTTP(S) URL written with a
                         // newline or tab (which the URL parser strips) and a `<` is blocked.
