@@ -5233,6 +5233,64 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     }
 }
 
+fn control_caret_offset(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64) -> Option<u32> {
+    let dom = page.dom.borrow();
+    if !crate::editing::is_text_entry_control(&dom, target) {
+        return None;
+    }
+    let value = dom.value(target).unwrap_or_default();
+    let utf16_len = pyro_dom::dom::utf16_len(&value);
+    let layout = page.layout();
+    let mut best: Option<((f64, f64), u32)> = None;
+    for i in 0..=utf16_len {
+        let Some(r) = layout.value_range_rects(&dom, target, i, i).into_iter().next() else { continue };
+        let dy = if y < r.y { r.y - y } else if y > r.y + r.height { y - (r.y + r.height) } else { 0.0 };
+        let dx = (x - r.x).abs();
+        let key = (dy, dx);
+        if best.is_none_or(|(b, _)| key < b) {
+            best = Some((key, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+fn collapse_control_caret_at_point(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64) -> Option<u32> {
+    let off = control_caret_offset(page, target, x, y)?;
+    let mut dom = page.dom.borrow_mut();
+    let prev = dom.selection(target).ok();
+    if dom.set_selection_range(target, off, off).is_ok() && prev != Some((off, off)) {
+        drop(dom);
+        crate::editing::queue_selectionchange(page);
+    }
+    Some(off)
+}
+
+fn control_select_move(page: &Rc<PageDom>, m: &MouseInput) {
+    let Some((ctrl, anchor)) = page.control_drag.get() else { return };
+    let valid = {
+        let dom = page.dom.borrow();
+        dom.is_connected(ctrl).unwrap_or(false)
+            && crate::editing::is_text_entry_control(&dom, ctrl)
+            && dom.focused(page.document()).ok().flatten() == Some(ctrl)
+    };
+    if !valid {
+        page.control_drag.set(None);
+        return;
+    }
+    let Some(off) = control_caret_offset(page, ctrl, m.x, m.y) else { return };
+    let (s, e, backward) = if off < anchor { (off, anchor, true) } else { (anchor, off, false) };
+    let mut dom = page.dom.borrow_mut();
+    let prev = dom.selection(ctrl).ok();
+    let prev_dir = dom.selection_direction(ctrl).ok().flatten();
+    if dom.set_selection_range(ctrl, s, e).is_ok() {
+        let _ = dom.set_selection_direction(ctrl, Some(backward));
+        if prev != Some((s, e)) || prev_dir != Some(backward) {
+            drop(dom);
+            crate::editing::queue_control_selectionchange(page, ctrl);
+        }
+    }
+}
+
 pub fn dispatch_mouse_intercepting_drags(
     page: &Rc<PageDom>,
     kind: MouseKind,
@@ -5462,6 +5520,7 @@ fn dispatch_mouse_inner(
             }
             if m.buttons & 1 != 0 && locked.is_none() {
                 if !resize_drag_move(page, m) {
+                    control_select_move(page, m);
                     text_select_move(page, target, m);
                     range_drag_move(page, m);
                 }
@@ -5582,8 +5641,13 @@ fn dispatch_mouse_inner(
             // A press on the selected text of a text control drags that selection (Blink checks the
             // selection before any `draggable` element), whatever its own `draggable` says.
             // (A double or triple press and a shift press select, they do not drag.)
-            let source = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
+            let ctl_drag = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
                 control_selection_drag(page, drag_hit, m)
+            } else {
+                None
+            };
+            let source = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
+                ctl_drag
                     .or_else(|| doc_selection_drag(page, drag_hit, m.x, m.y).map(|_| drag_hit))
                     .or(source)
             } else {
@@ -5680,6 +5744,7 @@ fn dispatch_mouse_inner(
                     fire(page, k, &ev);
                 }
             }
+            page.control_drag.set(None);
             if place_caret || caret_only {
                 let extended = m.modifiers.shift && closest_link(page, target).is_none() && crate::editing::extend_on_press(page, target);
                 if !extended {
@@ -5687,36 +5752,13 @@ fn dispatch_mouse_inner(
                         crate::editing::set_selection(page, p, p);
                     }
                     // A press inside a text entry control places its caret at the clicked offset
-                    // regardless of `user-select` (used `user-select` is always `contain` on controls).
-                    let control_offset = {
-                        let dom = page.dom.borrow();
-                        if crate::editing::is_text_entry_control(&dom, target)
-                            && dom.control_selection_generation(target) == focus_sel_gen
-                        {
-                            let value = dom.value(target).unwrap_or_default();
-                            let utf16_len = pyro_dom::dom::utf16_len(&value);
-                            let layout = page.layout();
-                            let mut best: Option<((f64, f64), u32)> = None;
-                            for i in 0..=utf16_len {
-                                let Some(r) = layout.value_range_rects(&dom, target, i, i).into_iter().next() else { continue };
-                                let dy = if m.y < r.y { r.y - m.y } else if m.y > r.y + r.height { m.y - (r.y + r.height) } else { 0.0 };
-                                let dx = (m.x - r.x).abs();
-                                let key = (dy, dx);
-                                if best.is_none_or(|(b, _)| key < b) {
-                                    best = Some((key, i));
-                                }
+                    // regardless of `user-select` (used `user-select` is always `contain` on controls),
+                    // unless it is waiting to drag an existing selection inside the control.
+                    if ctl_drag.is_none() && page.dom.borrow().control_selection_generation(target) == focus_sel_gen {
+                        if let Some(off) = collapse_control_caret_at_point(page, target, m.x, m.y) {
+                            if place_caret && source.is_none() && m.button == MouseButton::Left && m.click_count <= 1 {
+                                page.control_drag.set(Some((target, off)));
                             }
-                            best.map(|(_, i)| i)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(off) = control_offset {
-                        let mut dom = page.dom.borrow_mut();
-                        let prev = dom.selection(target).ok();
-                        if dom.set_selection_range(target, off, off).is_ok() && prev != Some((off, off)) {
-                            drop(dom);
-                            crate::editing::queue_selectionchange(page);
                         }
                     }
                 }
@@ -5756,13 +5798,18 @@ fn dispatch_mouse_inner(
             if m.button == MouseButton::Left {
                 range_release(page);
                 page.resize_drag.borrow_mut().take();
+                page.control_drag.set(None);
             }
-            // A press on selected document text that did not become a drag is a click in it: the
-            // selection collapses to the caret there (it waited, for the drag, at the press).
+            // A press on selected document or text-control text that did not become a drag is a
+            // click in it: the selection collapses to the caret there (it waited at the press).
             if let Some((src, x0, y0)) = page.drag_candidate.take() {
                 let plain = drag_source(&page.dom.borrow(), src).is_none();
-                if plain && !page.is_disposed() && doc_selection_drag(page, src, x0, y0).is_some() {
-                    text_select_press(page, src, &MouseInput { x: x0, y: y0, ..m.clone() });
+                if !page.is_disposed() {
+                    if control_selection_drag(page, src, &MouseInput { x: x0, y: y0, ..m.clone() }).is_some() {
+                        collapse_control_caret_at_point(page, src, x0, y0);
+                    } else if plain && doc_selection_drag(page, src, x0, y0).is_some() {
+                        text_select_press(page, src, &MouseInput { x: x0, y: y0, ..m.clone() });
+                    }
                 }
             }
             page.text_drag.set(None);

@@ -1347,7 +1347,14 @@ fn command_target(page: &PageDom) -> Option<Target> {
     if crate::edit_context::effective_host(&dom, start.0).is_some() {
         return None;
     }
-    editing::editing_host(&dom, start.0).map(Target::Host)
+    editing::editing_host(&dom, start.0)
+        .or_else(|| {
+            let doc = page.document();
+            (start.0 == doc && dom.design_mode(doc))
+                .then(|| dom.body(doc).ok().flatten().or_else(|| dom.document_element(doc).ok().flatten()))
+                .flatten()
+        })
+        .map(Target::Host)
 }
 
 /// Inline formatting commands: (element made, elements that carry it).

@@ -569,6 +569,8 @@ pub struct PageDom {
     pub(crate) drag_candidate: Cell<Option<(NodeId, f64, f64)>>,
     /// Native text selection under a primary press (`crate::input`).
     pub(crate) text_drag: Cell<Option<crate::input::TextDrag>>,
+    /// Active drag-selection inside a text entry control `(control, anchor_offset)`.
+    pub(crate) control_drag: Cell<Option<(NodeId, u32)>>,
     /// The document selection (`crate::editing`), shared by every world.
     pub(crate) selection: RefCell<Option<crate::editing::DocSelection>>,
     pub(crate) selectionchange_pending: RefCell<FxHashSet<NodeId>>,
@@ -1664,6 +1666,7 @@ impl PageDom {
             compat_mouse_suppressed: Cell::new(false),
             drag_candidate: Cell::new(None),
             text_drag: Cell::new(None),
+            control_drag: Cell::new(None),
             drag: RefCell::new(None),
             selection: RefCell::new(None),
             selectionchange_pending: RefCell::new(FxHashSet::default()),
