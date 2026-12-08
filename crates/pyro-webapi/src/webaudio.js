@@ -2605,7 +2605,7 @@
         ? { ok: false, handle: undefined, deliver: () => {}, error: badClone }
         : host.construct(nodeName, serialized, send, () => { far.close(); });
       n.deliver = created.deliver;
-      far.onmessage = (event) => { n.deliver(event.data); };
+      far.onmessage = (event) => { n.deliver(host.cloneToGlobal ? host.cloneToGlobal(event.data) : event.data); };
       n.worklet = { host, handle: created.handle, processing: true, dead: false };
       // Outputs and inputs follow what the processor reports; its tail is its own business.
       c.trackConvolverActivity = true;

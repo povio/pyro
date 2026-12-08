@@ -4,6 +4,22 @@ use pyro_js::{JsError, JsResult, Persistent, Scope};
 
 /// `factory` is structured_clone.js (install.js `structuredClone`).
 pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_js::Value<'_>) -> JsResult<()> {
+    install_with_global(s, page, factory, true)
+}
+
+/// Installs only the internal clone function (used by `MessagePort` / `clone_into`) in realms
+/// like `AudioWorkletGlobalScope` that do not expose `globalThis.structuredClone`.
+pub(crate) fn install_internal(s: &Scope<'_>, page: &crate::page::PageDom) -> JsResult<()> {
+    let factory = s.eval(include_str!("structured_clone.js"), Some("pyro://internal/structured_clone.js"), 1)?;
+    install_with_global(s, page, factory, false)
+}
+
+fn install_with_global(
+    s: &Scope<'_>,
+    page: &crate::page::PageDom,
+    factory: pyro_js::Value<'_>,
+    expose_global: bool,
+) -> JsResult<()> {
     // One native function serves the JS clone: `guard(value)` says whether
     // `value` is an ordinary object (no proxy, no host wrapper); with a mode
     // it is structured_clone.js's `host` (serializable/transferable hosts).
@@ -147,6 +163,8 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // A DOMException of the poster's realm during clone_into's second pass: `[name, message]` read by
                 // that realm's own accessors (the receiver's do not know its slots), else undefined.
                 23 => dom_exception_parts(s, value),
+                // A QuotaExceededError of the poster's realm during clone_into's second pass.
+                31 => quota_exceeded_parts(s, value),
                 // The recorded bytes of a WebAssembly.Module of another realm of this VM.
                 24 => module_bytes_of_other_realm(s, value),
                 // `structuredClone` called on another realm's window: HTML "structured clone" deserializes in
@@ -225,6 +243,9 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
     // Native users (MessagePort, postMessage) keep the original, unaffected
     // by page reassignment of `structuredClone`; released with the realm/page.
     page.structured_clones.borrow_mut().insert(s.realm_id(), Persistent::new(s, internal));
+    if !expose_global {
+        return Ok(());
+    }
     if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
         || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
         || s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_some()
@@ -473,6 +494,26 @@ fn dom_exception_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult
     let Some(parts) = parts.as_object() else { return Ok(s.undefined()) };
     let (name, message) = (parts.get_index(0)?.to_string()?, parts.get_index(1)?.to_string()?);
     Ok(s.array(&[s.string(&name), s.string(&message)])?.value())
+}
+
+/// Clone mode 31: `[message, quota, requested]` of `value` if it is a QuotaExceededError of the
+/// poster's realm; undefined otherwise.
+fn quota_exceeded_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
+    let source = value
+        .as_object()
+        .and_then(|object| s.object_realm(object))
+        .or_else(|| CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())));
+    let Some(source) = source.filter(|r| r.id() != s.realm_id()) else { return Ok(s.undefined()) };
+    let ss = source.scope()?;
+    let Some(read) = realm_clone(&ss)?.get_atom("qeeParts")?.as_object() else { return Ok(s.undefined()) };
+    let parts = read.call(None, &[ss.rehome(value)])?;
+    let Some(parts) = parts.as_object() else { return Ok(s.undefined()) };
+    let message = parts.get_index(0)?.to_string()?;
+    let quota = parts.get_index(1)?;
+    let requested = parts.get_index(2)?;
+    let q_val = if quota.is_null() { s.null() } else { s.number(quota.to_number()?) };
+    let r_val = if requested.is_null() { s.null() } else { s.number(requested.to_number()?) };
+    Ok(s.array(&[s.string(&message), q_val, r_val])?.value())
 }
 
 /// Clone mode 6: pipes `value` through new channels in its realm, whose

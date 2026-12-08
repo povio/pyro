@@ -340,12 +340,9 @@
                 // A QuotaExceededError (a DOMException subclass) is serializable with its message,
                 // quota and requested (HTML; WPT structuredclone_0).
                 if (kind === '[object QuotaExceededError]') {
-                    let message, quota, requested;
-                    try {
-                        message = call(domMessage, source);
-                        quota = call(qeeQuota, source);
-                        requested = call(qeeRequested, source);
-                    } catch (_) { fail('Object type is not supported'); }
+                    const parts = qeeParts(source) || host(source, 31);
+                    if (!parts) fail('Object type is not supported');
+                    const message = parts[0], quota = parts[1], requested = parts[2];
                     const options = {};
                     if (quota !== null) options.quota = quota;
                     if (requested !== null) options.requested = requested;
@@ -497,6 +494,12 @@
         try { return [call(domName, source), call(domMessage, source)]; } catch (_) { return undefined; }
     }
     clone.domParts = domParts;
+    // [message, quota, requested] of a QuotaExceededError of this realm, else undefined.
+    function qeeParts(source) {
+        if (!QEEC) return undefined;
+        try { return [call(domMessage, source), call(qeeQuota, source), call(qeeRequested, source)]; } catch (_) { return undefined; }
+    }
+    clone.qeeParts = qeeParts;
     function structuredClone(value, options = undefined) {
         if (!arguments.length) throw new TE('structuredClone requires a value');
         // Called on another realm's window (`otherWindow.structuredClone.call(window, v)`), the value is
