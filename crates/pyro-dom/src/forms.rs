@@ -1648,14 +1648,12 @@ impl Dom {
             return false;
         }
         let Some(e) = self.n(select).element() else { return false };
-        if e.attr_local(&local_name!("multiple")).is_some() {
-            return false;
-        }
+        let multiple = e.attr_local(&local_name!("multiple")).is_some();
         let size = e
             .attr_local(&local_name!("size"))
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or(1);
+            .unwrap_or(if multiple { 4 } else { 1 });
         size <= 1
     }
     /// Selectedness setting algorithm applied on read: single selects with

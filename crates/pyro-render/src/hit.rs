@@ -426,37 +426,38 @@ impl Descent<'_> {
                 }
             }
         }
-        if let (Some(key), Some(ib)) = (key, node.interest_button()) {
-            if let Some(ib_node) = self.doc.get_node(ib) {
-                let ib_visible = !ib_node.hidden_by_anchor()
-                    && !geometry::hidden_by_clamp(self.doc, ib)
-                    && ib_node.primary_styles().is_some_and(|s| {
-                        !s.clone_display().is_none()
-                            && matches!(s.clone_visibility(), style::computed_values::visibility::T::Visible)
-                            && s.clone_pointer_events() != style::computed_values::pointer_events::T::None
-                    });
-                if ib_visible {
-                    if let Some((ib_t, ib_fixed, _)) = self.transform_and_planes(ib) {
-                        let ib_l = self.doc.physical_unrounded_layout(ib);
-                        let (ib_w, ib_h) = (ib_l.size.width as f64, ib_l.size.height as f64);
-                        if ib_w > 0.0 || ib_h > 0.0 {
-                            let ib_own = self.placed(ib, &ib_t, Rect::new(0.0, 0.0, ib_w, ib_h));
-                            let ib_own = Rect::new(ib_own.x0 - EPS, ib_own.y0 - EPS, ib_own.x1 + EPS, ib_own.y1 + EPS);
-                            let ib_p = self.point(ib_fixed, shift);
-                            if self.contains(&ib_own, ib_p) {
-                                if let Some(ib_box) = self.g.element_box(self.doc, ib) {
-                                    self.out.push(HitVisit { key, order, bounds: ib_box, hit: true });
-                                    for p in self.path.iter_mut().rev() {
-                                        if p.needed {
-                                            break;
-                                        }
-                                        p.needed = true;
-                                    }
-                                    self.path.last_mut().expect("the node's own path entry").reported = true;
-                                }
-                            }
+        for p_id in [node.interest_button(), node.picker()].into_iter().flatten() {
+            let Some(p_node) = self.doc.get_node(p_id) else { continue };
+            let visible = !p_node.hidden_by_anchor()
+                && !geometry::hidden_by_clamp(self.doc, p_id)
+                && p_node.primary_styles().is_some_and(|s| {
+                    !s.clone_display().is_none()
+                        && matches!(s.clone_visibility(), style::computed_values::visibility::T::Visible)
+                        && s.clone_pointer_events() != style::computed_values::pointer_events::T::None
+                });
+            if !visible {
+                continue;
+            }
+            let Some((pt, pfixed, _)) = self.transform_and_planes(p_id) else { continue };
+            let pl = self.doc.physical_unrounded_layout(p_id);
+            let (pw, ph) = (pl.size.width as f64, pl.size.height as f64);
+            if pw <= 0.0 && ph <= 0.0 {
+                continue;
+            }
+            let pown = self.placed(p_id, &pt, Rect::new(0.0, 0.0, pw, ph));
+            let pown = Rect::new(pown.x0 - EPS, pown.y0 - EPS, pown.x1 + EPS, pown.y1 + EPS);
+            let pp = self.point(pfixed, shift);
+            if self.contains(&pown, pp) {
+                if let (Some(key), Some(pbox)) = (key, self.g.element_box(self.doc, p_id)) {
+                    self.out.push(HitVisit { key, order, bounds: pbox, hit: true });
+                    for p in self.path.iter_mut().rev() {
+                        if p.needed {
+                            break;
                         }
+                        p.needed = true;
                     }
+                    self.path.last_mut().expect("the node's own path entry").reported = true;
+                    break;
                 }
             }
         }

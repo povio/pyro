@@ -632,9 +632,17 @@ impl SubresourceBodies {
     }
 
     fn fail_request_with(&self, key: &LayoutBodyKey, generation: Option<u64>, blocked: bool) {
-        let mut slots = locked(&self.slots);
-        if matches!(slots.get(key), Some(Slot::Pending(id)) if generation.is_none_or(|expected| expected == *id)) {
-            slots.insert(key.clone(), Slot::Failed { blocked });
+        let transitioned = {
+            let mut slots = locked(&self.slots);
+            if matches!(slots.get(key), Some(Slot::Pending(id)) if generation.is_none_or(|expected| expected == *id)) {
+                slots.insert(key.clone(), Slot::Failed { blocked });
+                true
+            } else {
+                false
+            }
+        };
+        if transitioned {
+            self.arrived();
         }
     }
 

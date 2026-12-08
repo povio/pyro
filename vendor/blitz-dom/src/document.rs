@@ -147,6 +147,8 @@ pub(crate) fn init_stylo_prefs() {
         // Properties that were previously enabled by the `layout.unimplemented` pref
         style_config::set_pref!("layout.css.appearance.enabled", true);
         style_config::set_pref!("layout.css.appearance-base.enabled", true);
+        // pyro: `appearance: base-select` (customizable select), matching pyro-dom's `enable_features`.
+        style_config::set_pref!("dom.select.customizable_select.enabled", true);
         style_config::set_pref!("layout.css.backdrop-filter.enabled", true);
         style_config::set_pref!("layout.css.contain.enabled", true);
         style_config::set_pref!("layout.css.content.alt-text.enabled", true);
@@ -4489,11 +4491,79 @@ impl BaseDocument {
             tracing::warn!("No DOM - not resolving hit test");
             return (None, None);
         }
+        let scale = self.viewport().scale_f64();
+        if self.has_top_layer()
+            && let Some((hit, tl_scrollbar)) = self.hit_top_layer(x, y, scale)
+        {
+            return (hit, tl_scrollbar);
+        }
         let mut scrollbar = None;
         let hit = self
             .root_element()
-            .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+            .hit_inner(x, y, scale, &mut scrollbar);
         (hit, scrollbar)
+    }
+
+    fn top_layer_ancestors_rendered(&self, id: NodeId) -> bool {
+        let mut cur = self.get_node(id);
+        while let Some(node) = cur {
+            if node.is_element() {
+                match node.primary_styles() {
+                    Some(s) if s.get_box().display.is_none() => return false,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+            cur = node.parent.and_then(|p| self.get_node(p));
+        }
+        true
+    }
+
+    fn hit_top_layer(
+        &self,
+        x: f32,
+        y: f32,
+        scale: f64,
+    ) -> Option<(Option<HitResult>, Option<crate::node::ScrollbarRef>)> {
+        let root = self.root_element();
+        let root_id = root.id;
+        let root_loc = root.final_layout().location;
+        let mut rx = x - root_loc.x;
+        let mut ry = y - root_loc.y;
+        if let Some(t) = root.transform().as_deref() {
+            let p = t.inverse() * kurbo::Point::new(rx as f64 * scale, ry as f64 * scale);
+            rx = (p.x / scale) as f32;
+            ry = (p.y / scale) as f32;
+        }
+        rx += root.scroll_offset().x as f32;
+        ry += root.scroll_offset().y as f32;
+
+        for id in self.top_layer_nodes().rev() {
+            let Some(node) = self.get_node(id) else {
+                continue;
+            };
+            if matches!(node.taffy_display(), taffy::Display::None)
+                || node.primary_styles().is_none()
+                || !self.top_layer_ancestors_rendered(id)
+                || (id != root_id
+                    && node.layout_parent.get().is_none()
+                    && node.oof_containing_block().is_none())
+            {
+                continue;
+            }
+            let (tx, ty) = if id == root_id {
+                (x, y)
+            } else {
+                let pos = self.top_layer_position(id);
+                (rx - pos.x, ry - pos.y)
+            };
+            let mut scrollbar = None;
+            let hit = node.hit_inner(tx, ty, scale, &mut scrollbar);
+            if hit.is_some() || scrollbar.is_some() {
+                return Some((hit, scrollbar));
+            }
+        }
+        None
     }
 
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {

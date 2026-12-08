@@ -456,6 +456,7 @@ impl DocumentMutator<'_> {
         if el.element_state.contains(ElementState::OPEN) != open {
             node.insert_damage(ALL_DAMAGE);
             node.mark_ancestors_dirty();
+            node.mark_damaged();
         }
     }
 

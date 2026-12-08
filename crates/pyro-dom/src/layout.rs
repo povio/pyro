@@ -2544,7 +2544,7 @@ impl Layout {
         if !(b.width > 0.0 && b.height > 0.0) {
             return None;
         }
-        let (dx, dy) = self.ancestor_scroll_offset(dom, el);
+        let (dx, dy) = if b.fixed { (0.0, 0.0) } else { self.ancestor_scroll_offset(dom, el) };
         let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
         Some(Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height })
     }
@@ -4602,6 +4602,12 @@ impl Layout {
             }
             els.push(el);
             rects.push(r);
+            if dom.is_select_picker_open(el) {
+                if let Some(prect) = self.pseudo_client_rect(dom, el, 3) {
+                    els.push(el);
+                    rects.push(prect);
+                }
+            }
             if r.width == 0.0 || r.height == 0.0 {
                 for &text in &*self.overflowing_text_hits(el, result.boxes[&el].rect, r, &mut geometry) {
                     els.push(el);
@@ -4838,180 +4844,180 @@ impl Layout {
                             && self.overflowing_text_hits(el, b.rect, r, geometry).iter().any(inside))
                 }
             };
-            if b.hidden || !hit || !self.is_visible(dom, el) {
+            if b.hidden || !self.is_visible(dom, el) {
                 continue;
             }
             let svg_viewport = !ignore_x && dom.element(el).is_ok_and(|e| {
                 e.name.ns == markup5ever::ns!(svg) && e.name.local == local_name!("svg")
             });
-            let self_hit = geometry.ignore_pointer_events || self.style.is_hit_testable(dom, el);
-            if !self_hit && (!svg_viewport || self.computed(dom, el).inert) {
+            let picker_hit = !hit
+                && !ignore_x
+                && !svg_viewport
+                && dom.is_select_picker_open(el)
+                && self.pseudo_client_rect(dom, el, 3).is_some_and(|pr| inside(&pr));
+            if !hit && !picker_hit {
                 continue;
             }
-            // A table column or column group has a box (its tracks, for getBoundingClientRect) but
-            // is never hit: Chrome's elementFromPoint answers the cell or table under it.
-            if self.style.computed(dom, el).is_some_and(|c| c.box_kind == crate::style::BoxKind::TableColumn) {
-                continue;
-            }
-            if self.is_table_row_box(dom, el) {
-                continue;
-            }
-            // pyro: a box under a transform (`layout_origin`: it or a box it is laid out in has
-            // one, or is a plane of a 3D rendering context; nothing else asks the engine) holds
-            // the points that map back into it through the inverse of its transforms, not those
-            // of the bounds of the transformed box: a rotated box is not hit in the corners of
-            // its bounds. A box a 3D transform hides (its back face with `backface-visibility:
-            // hidden`) is not hit; the planes of a 3D rendering context are ordered by their
-            // depth at the point below.
-            let mut plane_depth = None;
-            if !ignore_x && b.layout_origin.is_some() && b.rect.width > 0.0 && b.rect.height > 0.0 {
-                if let Some(plane) = self.external.as_ref().and_then(|source| {
-                    source.hit_plane(crate::snapshot::render_key(el), x - (r.x - b.rect.x), y - (r.y - b.rect.y))
-                }) {
-                    if !plane.inside {
-                        continue;
-                    }
-                    plane_depth = plane.depth;
-                }
-            }
-            if self.outside_inset_clip_path(dom, el, x, y, ignore_x, |node| {
-                let rect = self.hit_test_client_rect(dom, result, node, geometry);
-                let moved = result.get(node).map_or((0.0, 0.0), |b| (rect.x - b.rect.x, rect.y - b.rect.y));
-                (rect, moved)
-            }) {
-                continue;
-            }
-            let mut key = self.paint_key(dom, result, el);
-            if self_hit && !svg_viewport {
-                if let Some(tkey) = self.inline_text_paint_key(dom, result, el, geometry, x, y, ignore_x) {
-                    if tkey > key {
-                        key = tkey;
-                    }
-                }
-            }
-            if let (None, Some((top_key, top_node))) = (&all, &best) {
-                match depth_over(plane_depth, best_depth) {
-                    Some(true) => {}
-                    Some(false) => continue,
-                    None => {
-                        let same_layer = same_paint_layer(&key, top_key);
-                        // Shadow-including: a host's shadow content paints over it.
-                        if same_layer && dom.shadow_including_contains(el, *top_node) {
-                            continue;
+            if hit {
+                let self_hit = geometry.ignore_pointer_events || self.style.is_hit_testable(dom, el);
+                if self_hit || (svg_viewport && !self.computed(dom, el).inert) {
+                    let skip_table = self.style.computed(dom, el).is_some_and(|c| c.box_kind == crate::style::BoxKind::TableColumn)
+                        || self.is_table_row_box(dom, el);
+                    if !skip_table {
+                        let mut plane_depth = None;
+                        let mut plane_inside = true;
+                        if !ignore_x && b.layout_origin.is_some() && b.rect.width > 0.0 && b.rect.height > 0.0 {
+                            if let Some(plane) = self.external.as_ref().and_then(|source| {
+                                source.hit_plane(crate::snapshot::render_key(el), x - (r.x - b.rect.x), y - (r.y - b.rect.y))
+                            }) {
+                                plane_inside = plane.inside;
+                                plane_depth = plane.depth;
+                            }
                         }
-                        if *top_key > key && !(same_layer && dom.shadow_including_contains(*top_node, el)) {
-                            continue;
-                        }
-                    }
-                }
-            }
-            let clipped = self.hit_test_clips(dom, result, el).iter().any(|&(a, clips)| {
-                let Some(ab) = result.get(a) else {
-                    return false;
-                };
-                let ar = self.hit_test_client_rect(dom, result, a, geometry);
-                let clip_rect = self.apply_overflow_clip_margin(dom, a, ar, ar, ab);
-                let out_x = clips.x && !ignore_x && (x < clip_rect.x || x > clip_rect.x + clip_rect.width);
-                let out_y = clips.y && (y < clip_rect.y || y > clip_rect.y + clip_rect.height);
-                out_x || out_y
-            });
-            if !clipped {
-                // SVG graphics are painted inside the viewport's CSS box and have no CSS boxes of
-                // their own. Hit them in local user space: the viewport's size and the point in it.
-                let svg_probe = svg_viewport.then(|| {
-                    let left = b.border[LEFT] + b.padding[LEFT];
-                    let top = b.border[TOP] + b.padding[TOP];
-                    let viewport = self.nested_svg_root_viewport(dom, el).unwrap_or((
-                        b.client_width - b.padding[LEFT] - b.padding[RIGHT],
-                        b.client_height - b.padding[TOP] - b.padding[BOTTOM],
-                    ));
-                    let text = self.text_cells.as_deref().map(|source| crate::svg_geometry::TextHit { source, layout: self });
-                    (viewport, x - r.x - left, y - r.y - top, text)
-                });
-                let target = svg_probe.as_ref().and_then(|(viewport, px, py, text)| {
-                    crate::svg_geometry::hit_test(dom, &self.style, el, *viewport, *px, *py, text.as_ref())
-                });
-                if let Some(list) = all.as_deref_mut() {
-                    // Every SVG element the point hits, topmost first (a shape under another is listed;
-                    // an SVG ancestor only where its own `pointer-events: bounding-box` hits), then the viewport.
-                    let mut chain = Vec::new();
-                    if let Some((viewport, px, py, text)) = svg_probe.as_ref().filter(|_| target.is_some()) {
-                        let graphics = crate::svg_geometry::hit_test_all(dom, &self.style, el, *viewport, *px, *py, text.as_ref());
-                        for (i, n) in graphics.into_iter().enumerate() {
-                            if (i == 0 || self.style.is_hit_testable(dom, n)) && !chain.contains(&n) {
-                                chain.push(n);
+                        if plane_inside
+                            && !self.outside_inset_clip_path(dom, el, x, y, ignore_x, |node| {
+                                let rect = self.hit_test_client_rect(dom, result, node, geometry);
+                                let moved = result.get(node).map_or((0.0, 0.0), |b| (rect.x - b.rect.x, rect.y - b.rect.y));
+                                (rect, moved)
+                            })
+                        {
+                            let mut key = self.paint_key(dom, result, el);
+                            if self_hit && !svg_viewport {
+                                if let Some(tkey) = self.inline_text_paint_key(dom, result, el, geometry, x, y, ignore_x) {
+                                    if tkey > key {
+                                        key = tkey;
+                                    }
+                                }
+                            }
+                            let mut wins = true;
+                            if let (None, Some((top_key, top_node))) = (&all, &best) {
+                                wins = match depth_over(plane_depth, best_depth) {
+                                    Some(over) => over,
+                                    None => {
+                                        let same_layer = same_paint_layer(&key, top_key);
+                                        !(same_layer && dom.shadow_including_contains(el, *top_node))
+                                            && (*top_key <= key || (same_layer && dom.shadow_including_contains(*top_node, el)))
+                                    }
+                                };
+                            }
+                            if wins {
+                                let clipped = self.hit_test_clips(dom, result, el).iter().any(|&(a, clips)| {
+                                    let Some(ab) = result.get(a) else {
+                                        return false;
+                                    };
+                                    let ar = self.hit_test_client_rect(dom, result, a, geometry);
+                                    let clip_rect = self.apply_overflow_clip_margin(dom, a, ar, ar, ab);
+                                    let out_x = clips.x && !ignore_x && (x < clip_rect.x || x > clip_rect.x + clip_rect.width);
+                                    let out_y = clips.y && (y < clip_rect.y || y > clip_rect.y + clip_rect.height);
+                                    out_x || out_y
+                                });
+                                if !clipped {
+                                    let svg_probe = svg_viewport.then(|| {
+                                        let left = b.border[LEFT] + b.padding[LEFT];
+                                        let top = b.border[TOP] + b.padding[TOP];
+                                        let viewport = self.nested_svg_root_viewport(dom, el).unwrap_or((
+                                            b.client_width - b.padding[LEFT] - b.padding[RIGHT],
+                                            b.client_height - b.padding[TOP] - b.padding[BOTTOM],
+                                        ));
+                                        let text = self.text_cells.as_deref().map(|source| crate::svg_geometry::TextHit { source, layout: self });
+                                        (viewport, x - r.x - left, y - r.y - top, text)
+                                    });
+                                    let target = svg_probe.as_ref().and_then(|(viewport, px, py, text)| {
+                                        crate::svg_geometry::hit_test(dom, &self.style, el, *viewport, *px, *py, text.as_ref())
+                                    });
+                                    if let Some(list) = all.as_deref_mut() {
+                                        let mut chain = Vec::new();
+                                        if let Some((viewport, px, py, text)) = svg_probe.as_ref().filter(|_| target.is_some()) {
+                                            let graphics = crate::svg_geometry::hit_test_all(dom, &self.style, el, *viewport, *px, *py, text.as_ref());
+                                            for (i, n) in graphics.into_iter().enumerate() {
+                                                if (i == 0 || self.style.is_hit_testable(dom, n)) && !chain.contains(&n) {
+                                                    chain.push(n);
+                                                }
+                                            }
+                                        }
+                                        if self_hit || target == Some(el) {
+                                            chain.push(el);
+                                        }
+                                        if !chain.is_empty() {
+                                            let at = list
+                                                .iter()
+                                                .position(|e| {
+                                                    if let Some(over) = depth_over(plane_depth, e.depth) {
+                                                        return over;
+                                                    }
+                                                    let same_layer = same_paint_layer(&key, &e.key);
+                                                    !(same_layer && dom.shadow_including_contains(el, e.el))
+                                                        && (key >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
+                                                })
+                                                .unwrap_or(list.len());
+                                            list.insert(at, ListHit { key: key.clone(), el, chain, is_pseudo: false, depth: plane_depth });
+                                        }
+                                    }
+                                    if let Some(target) = target.or_else(|| self_hit.then_some(el)) {
+                                        best = Some((key, target));
+                                        best_depth = plane_depth;
+                                    }
+                                }
                             }
                         }
                     }
-                    if self_hit || target == Some(el) {
-                        chain.push(el);
+                }
+            }
+            if !ignore_x && !svg_viewport {
+                for (which, pseudo) in [
+                    (1u8, style::selector_parser::PseudoElement::Before),
+                    (2u8, style::selector_parser::PseudoElement::After),
+                    (3u8, style::selector_parser::PseudoElement::PickerSelect),
+                ] {
+                    if pseudo == style::selector_parser::PseudoElement::PickerSelect
+                        && !dom.is_select_picker_open(el)
+                    {
+                        continue;
                     }
-                    if !chain.is_empty() {
-                        // Before the first entry it paints over (as the single hit's best is
-                        // replaced: a later candidate in tree order wins a tie).
+                    let Some(prect) = self.pseudo_client_rect(dom, el, which) else { continue };
+                    if !inside(&prect) {
+                        continue;
+                    }
+                    let generated_only = pseudo == style::selector_parser::PseudoElement::PickerSelect;
+                    let Some(pstyle) = self.style.stylo_pseudo_style(dom, el, &pseudo, generated_only) else { continue };
+                    if pstyle.get_inherited_ui().pointer_events == style::computed_values::pointer_events::T::None
+                        || pstyle.get_inherited_box().visibility != style::computed_values::visibility::T::Visible
+                    {
+                        continue;
+                    }
+                    let pkey = if pseudo == style::selector_parser::PseudoElement::PickerSelect {
+                        self.paint_key(dom, result, el)
+                    } else {
+                        self.pseudo_paint_key(dom, result, el, b.order, &pstyle)
+                    };
+                    if let Some(list) = all.as_deref_mut() {
                         let at = list
                             .iter()
                             .position(|e| {
-                                if let Some(over) = depth_over(plane_depth, e.depth) {
+                                if let Some(over) = depth_over(None, e.depth) {
                                     return over;
                                 }
-                                let same_layer = same_paint_layer(&key, &e.key);
+                                let same_layer = same_paint_layer(&pkey, &e.key);
                                 !(same_layer && dom.shadow_including_contains(el, e.el))
-                                    && (key >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
+                                    && (pkey >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
                             })
                             .unwrap_or(list.len());
-                        list.insert(at, ListHit { key: key.clone(), el, chain, is_pseudo: false, depth: plane_depth });
-                    }
-                }
-                if let Some(target) = target.or_else(|| self_hit.then_some(el)) {
-                    best = Some((key, target));
-                    best_depth = plane_depth;
-                }
-                if !ignore_x && !svg_viewport {
-                    for (which, pseudo) in [
-                        (1u8, style::selector_parser::PseudoElement::Before),
-                        (2u8, style::selector_parser::PseudoElement::After),
-                    ] {
-                        let Some(prect) = self.pseudo_client_rect(dom, el, which) else { continue };
-                        if !inside(&prect) {
-                            continue;
-                        }
-                        let Some(pstyle) = self.style.stylo_pseudo_style(dom, el, &pseudo, false) else { continue };
-                        if pstyle.get_inherited_ui().pointer_events == style::computed_values::pointer_events::T::None
-                            || pstyle.get_inherited_box().visibility != style::computed_values::visibility::T::Visible
-                        {
-                            continue;
-                        }
-                        let pkey = self.pseudo_paint_key(dom, result, el, b.order, &pstyle);
-                        if let Some(list) = all.as_deref_mut() {
-                            let at = list
-                                .iter()
-                                .position(|e| {
-                                    if let Some(over) = depth_over(plane_depth, e.depth) {
-                                        return over;
-                                    }
-                                    let same_layer = same_paint_layer(&pkey, &e.key);
-                                    !(same_layer && dom.shadow_including_contains(el, e.el))
-                                        && (pkey >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
-                                })
-                                .unwrap_or(list.len());
-                            list.insert(at, ListHit { key: pkey.clone(), el, chain: vec![el], is_pseudo: true, depth: plane_depth });
-                        } else {
-                            let wins = match &best {
-                                None => true,
-                                Some((top_key, top_node)) => match depth_over(plane_depth, best_depth) {
-                                    Some(over) => over,
-                                    None => {
-                                        let same_layer = same_paint_layer(&pkey, top_key);
-                                        !(same_layer && dom.shadow_including_contains(el, *top_node))
-                                            && (pkey >= *top_key || (same_layer && dom.shadow_including_contains(*top_node, el)))
-                                    }
-                                },
-                            };
-                            if wins {
-                                best = Some((pkey, el));
-                                best_depth = plane_depth;
-                            }
+                        list.insert(at, ListHit { key: pkey.clone(), el, chain: vec![el], is_pseudo: true, depth: None });
+                    } else {
+                        let wins = match &best {
+                            None => true,
+                            Some((top_key, top_node)) => match depth_over(None, best_depth) {
+                                Some(over) => over,
+                                None => {
+                                    let same_layer = same_paint_layer(&pkey, top_key);
+                                    !(same_layer && dom.shadow_including_contains(el, *top_node))
+                                        && (pkey >= *top_key || (same_layer && dom.shadow_including_contains(*top_node, el)))
+                                }
+                            },
+                        };
+                        if wins {
+                            best = Some((pkey, el));
+                            best_depth = None;
                         }
                     }
                 }
