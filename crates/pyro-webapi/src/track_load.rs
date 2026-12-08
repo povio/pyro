@@ -226,6 +226,7 @@ pub(crate) fn check_track_resource(page: &Rc<PageDom>, node: NodeId) {
                 body: bytes.to_vec(),
                 partial: None,
                 clean: true,
+                opaque: false,
             }));
             return;
         }

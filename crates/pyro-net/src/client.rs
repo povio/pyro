@@ -937,6 +937,7 @@ fn response_head(
 ) -> ResponseHead {
     // Fetch "extract a MIME type" over every Content-Type value, not just the first line.
     let (mime, charset) = extract_mime_type(&headers);
+    let multipart_boundary = crate::request::extract_mime_boundary(&headers);
     ResponseHead {
         url: url.clone(),
         status,
@@ -944,6 +945,7 @@ fn response_head(
         headers,
         mime,
         charset,
+        multipart_boundary,
         redirected,
         from_cache: false,
         from_prefetch_cache: false,
@@ -5575,6 +5577,7 @@ impl NetClient {
             headers,
             mime,
             charset,
+            multipart_boundary: crate::request::parse_content_type_boundary(hit.file.content_type),
             redirected: false,
             from_cache: false,
             from_prefetch_cache: false,

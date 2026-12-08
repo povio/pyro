@@ -2546,7 +2546,11 @@
           bcEnqueue(c, r.value);
           const next = apply(read, source, []);
           ahead = next;
-          then(next, noop, (e) => {
+          then(next, (nr) => {
+            if (ahead !== next || !nr.done) return;
+            ahead = undefined;
+            if (rcCanClose(c)) bcSourceClose(c);
+          }, (e) => {
             if (ahead !== next) return; // a pull took it and reports its failure
             ahead = undefined;
             rcError(c, e);

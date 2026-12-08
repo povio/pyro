@@ -204,6 +204,10 @@ struct MediaState {
     audio_bytes: Option<Bytes>,
     /// Official playback position timestamp frozen within a single JS entry turn for MediaStream elements.
     stream_turn_now: Option<(u64, f64)>,
+    /// Prefix bytes accumulated across sequential 206 Partial Content range responses for this load.
+    range_buf: Vec<u8>,
+    /// `(opaque, clean)` of the first response of this load: mixed opaque/non-opaque range responses fail.
+    range_mode: Option<(bool, bool)>,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -285,6 +289,8 @@ impl Default for MediaState {
             response_clean: true,
             audio_bytes: None,
             stream_turn_now: None,
+            range_buf: Vec::new(),
+            range_mode: None,
         }
     }
 }
@@ -1492,6 +1498,8 @@ fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: R
 struct Seek {
     start: u64,
     count: u8,
+    appending: bool,
+    hops: u8,
 }
 
 fn start_fetch(
@@ -1502,7 +1510,13 @@ fn start_fetch(
     source: Option<NodeId>,
     seek: Seek,
 ) {
-    with(page, node, |st| st.fetching = true);
+    with(page, node, |st| {
+        st.fetching = true;
+        if seek.start == 0 && !seek.appending {
+            st.range_buf.clear();
+            st.range_mode = None;
+        }
+    });
     update_pin(page, node);
     let weak = Rc::downgrade(page);
     let done = move |result: Result<MediaResponse, String>| {
@@ -1515,7 +1529,7 @@ fn start_fetch(
     match resource {
         Resource::Bytes(body) => {
             let response =
-                MediaResponse { status: 200, mime: String::new(), body: body.to_vec(), partial: None, clean: true };
+                MediaResponse { status: 200, mime: String::new(), body: body.to_vec(), partial: None, clean: true, opaque: false };
             page.post_task(Box::new(move || done(Ok(response))));
         }
         Resource::Unreadable | Resource::MediaSourceHandle(_) => {
@@ -1542,6 +1556,7 @@ fn start_fetch(
                     body: bytes.to_vec(),
                     partial: None,
                     clean: true,
+                    opaque: false,
                 })
                 .ok_or_else(|| "revoked or unknown blob URL".to_owned());
             page.post_task(Box::new(move || done(result)));
@@ -1671,33 +1686,98 @@ fn fetched(
         // A server that ignored the `Range` answers 200 from the start.
         Ok(r) if seek.start > 0 && r.status != 206 => Err(FORMAT_ERROR),
         Ok(r) if (200..300).contains(&r.status) && !r.body.is_empty() => {
-            let received = r.body.len() as u64;
-            match media_format::probe_part(&r.body, r.partial.map(|p| p.total), seek.start) {
-                PartProbe::Done(probe) => {
-                    if probe.is_err()
-                        && r.status == 206
-                        && seek.count < media_format::MAX_SEEKS
-                        && r.partial.and_then(|p| p.total).is_some_and(|t| seek.start.saturating_add(received) < t)
-                    {
+            let mode = (r.opaque, r.clean);
+            let mode_ok = with(page, node, |st| *st.range_mode.get_or_insert(mode) == mode);
+            if !mode_ok {
+                with(page, node, |st| st.range_buf.clear());
+                Err(FORMAT_ERROR)
+            } else if seek.appending || (seek.start == 0 && r.status == 206 && r.partial.is_none()) {
+                let (buf, buf_len) = with(page, node, |st| {
+                    let take = media_format::PREFIX_LIMIT.saturating_sub(st.range_buf.len()).min(r.body.len());
+                    st.range_buf.extend_from_slice(&r.body[..take]);
+                    (st.range_buf.clone(), st.range_buf.len())
+                });
+                match media_format::probe_part(&buf, r.partial.map(|p| p.total), 0) {
+                    PartProbe::Done(Ok(info)) => {
+                        with(page, node, |st| st.range_buf.clear());
+                        body = Some((buf, r.clean));
+                        Ok(info)
+                    }
+                    PartProbe::Done(Err(e)) => {
+                        if r.status == 206
+                            && r.partial.is_none()
+                            && buf_len < media_format::PREFIX_LIMIT
+                            && seek.hops < 16
+                        {
+                            let url = peek(page, node, |st| st.current_src.clone());
+                            let next = Seek {
+                                start: buf_len as u64,
+                                count: seek.count,
+                                appending: true,
+                                hops: seek.hops + 1,
+                            };
+                            start_fetch(page, node, generation, Resource::Url(url), source, next);
+                            return;
+                        }
+                        with(page, node, |st| st.range_buf.clear());
+                        Err(e.message())
+                    }
+                    PartProbe::Seek(offset) if seek.count < media_format::MAX_SEEKS => {
+                        with(page, node, |st| st.range_buf.clear());
                         let url = peek(page, node, |st| st.current_src.clone());
-                        let next = Seek { start: seek.start.saturating_add(received), count: seek.count + 1 };
+                        let next = Seek {
+                            start: offset,
+                            count: seek.count + 1,
+                            appending: false,
+                            hops: seek.hops + 1,
+                        };
                         start_fetch(page, node, generation, Resource::Url(url), source, next);
                         return;
                     }
-                    // From the start of the resource: what frames decode from.
-                    if seek.start == 0 {
-                        body = Some((r.body, r.clean));
+                    PartProbe::Seek(_) => {
+                        with(page, node, |st| st.range_buf.clear());
+                        Err(media_format::ProbeError::Unrecognized.message())
                     }
-                    probe.map_err(|e| e.message())
                 }
-                // An MP4 with its `moov` after the media data.
-                PartProbe::Seek(offset) if seek.count < media_format::MAX_SEEKS => {
-                    let url = peek(page, node, |st| st.current_src.clone());
-                    let next = Seek { start: seek.start.saturating_add(offset), count: seek.count + 1 };
-                    start_fetch(page, node, generation, Resource::Url(url), source, next);
-                    return;
+            } else {
+                let received = r.body.len() as u64;
+                match media_format::probe_part(&r.body, r.partial.map(|p| p.total), seek.start) {
+                    PartProbe::Done(probe) => {
+                        if probe.is_err()
+                            && r.status == 206
+                            && seek.count < media_format::MAX_SEEKS
+                            && r.partial.and_then(|p| p.total).is_some_and(|t| seek.start.saturating_add(received) < t)
+                        {
+                            let url = peek(page, node, |st| st.current_src.clone());
+                            let next = Seek {
+                                start: seek.start.saturating_add(received),
+                                count: seek.count + 1,
+                                appending: false,
+                                hops: seek.hops + 1,
+                            };
+                            start_fetch(page, node, generation, Resource::Url(url), source, next);
+                            return;
+                        }
+                        // From the start of the resource: what frames decode from.
+                        if seek.start == 0 {
+                            body = Some((r.body, r.clean));
+                        }
+                        probe.map_err(|e| e.message())
+                    }
+                    // An MP4 with its `moov` after the media data.
+                    PartProbe::Seek(offset) if seek.count < media_format::MAX_SEEKS => {
+                        let url = peek(page, node, |st| st.current_src.clone());
+                        let next = Seek {
+                            start: seek.start.saturating_add(offset),
+                            count: seek.count + 1,
+                            appending: false,
+                            hops: seek.hops + 1,
+                        };
+                        start_fetch(page, node, generation, Resource::Url(url), source, next);
+                        return;
+                    }
+                    PartProbe::Seek(_) => Err(media_format::ProbeError::Unrecognized.message()),
                 }
-                PartProbe::Seek(_) => Err(media_format::ProbeError::Unrecognized.message()),
             }
         }
         _ => Err(FORMAT_ERROR),

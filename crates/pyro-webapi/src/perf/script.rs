@@ -118,6 +118,61 @@ pub enum Invoker<'a, 's> {
     UserEntryPoint,
 }
 
+/// Source location captured when a LoAF-attributed callback is registered.
+#[derive(Clone, Debug)]
+pub struct CallbackLocation {
+    pub url: String,
+    pub char_position: i32,
+    pub source_line: i32,
+    pub source_column: i32,
+    pub is_opaque: bool,
+}
+
+/// Resolves a script URL + 1-based line/column into LoAF `CallbackLocation`, sanitizing
+/// cross-origin opaque classic scripts to their pre-redirect URL with redacted positions.
+pub fn resolve_callback_location(page: &PageDom, raw_url: &str, line: u32, column: u32) -> CallbackLocation {
+    if raw_url.starts_with("https://opaque.invalid/pyro-sanitized/") {
+        let exposed = page.resolve_sanitized_script_url(raw_url).unwrap_or_else(|| raw_url.to_owned());
+        return CallbackLocation {
+            url: exposed,
+            char_position: -1,
+            source_line: -1,
+            source_column: -1,
+            is_opaque: true,
+        };
+    }
+    let url = page.resolve_full_script_url(raw_url).unwrap_or_else(|| raw_url.to_owned());
+    if page.script_url_muted_exact(&url) {
+        let exposed = page.muted_script_redirect(&url).unwrap_or(url);
+        return CallbackLocation {
+            url: exposed,
+            char_position: -1,
+            source_line: -1,
+            source_column: -1,
+            is_opaque: true,
+        };
+    }
+    let source_line = line.max(1) as i32;
+    let source_column = column.max(1) as i32;
+    let char_position = (line.saturating_sub(1)).saturating_add(column.saturating_sub(1)) as i32;
+    CallbackLocation {
+        url,
+        char_position,
+        source_line,
+        source_column,
+        is_opaque: false,
+    }
+}
+
+/// Captures the calling script's location on `s`'s stack for LoAF callback attribution.
+pub fn capture_callback_location(page: &PageDom, s: &Scope<'_>) -> Option<CallbackLocation> {
+    if !super::loaf::ENABLED {
+        return None;
+    }
+    let (raw_url, line, col) = crate::csp::running_script_location(s)?;
+    Some(resolve_callback_location(page, &raw_url, line, col))
+}
+
 /// Times one entry point of script; dropping it records the script when it took long enough.
 pub struct ScriptSpan<'a, 's> {
     page: &'a PageDom,
@@ -125,6 +180,7 @@ pub struct ScriptSpan<'a, 's> {
     kind: ScriptKind,
     invoker: Invoker<'a, 's>,
     func: Option<Object<'s>>,
+    location: Option<CallbackLocation>,
     /// The document's clock at the start; `None`: not an entry point, or no clock (not recorded).
     start: Option<f64>,
     start_instant: Instant,
@@ -145,8 +201,20 @@ impl<'a, 's> ScriptSpan<'a, 's> {
         invoker: Invoker<'a, 's>,
         func: Option<Object<'s>>,
     ) -> Self {
+        Self::begin_with_location(page, scope, kind, invoker, func, None)
+    }
+
+    /// Starts timing a call of `func` with an optional pre-captured callback registration location.
+    pub fn begin_with_location(
+        page: &'a PageDom,
+        scope: &'a Scope<'s>,
+        kind: ScriptKind,
+        invoker: Invoker<'a, 's>,
+        func: Option<Object<'s>>,
+        location: Option<CallbackLocation>,
+    ) -> Self {
         let top_level = super::loaf::ENABLED && !pyro_js::in_script();
-        Self::begin_inner(page, scope, kind, invoker, func, top_level, top_level)
+        Self::begin_inner(page, scope, kind, invoker, func, location, top_level, top_level)
     }
 
     /// Starts timing an entry point whose immediate caller in the engine is internal JS plumbing.
@@ -157,13 +225,18 @@ impl<'a, 's> ScriptSpan<'a, 's> {
         invoker: Invoker<'a, 's>,
         func: Option<Object<'s>>,
     ) -> Self {
-        Self::begin_inner(page, scope, kind, invoker, func, super::loaf::ENABLED, super::loaf::ENABLED)
+        Self::begin_inner(page, scope, kind, invoker, func, None, super::loaf::ENABLED, super::loaf::ENABLED)
     }
 
     /// Starts timing a `performance.bind` user entry point regardless of outer script nesting.
-    pub fn begin_user_entry_point(page: &'a PageDom, scope: &'a Scope<'s>, func: Option<Object<'s>>) -> Self {
+    pub fn begin_user_entry_point(
+        page: &'a PageDom,
+        scope: &'a Scope<'s>,
+        func: Option<Object<'s>>,
+        location: Option<CallbackLocation>,
+    ) -> Self {
         let count_top = super::loaf::ENABLED && !pyro_js::in_script();
-        Self::begin_inner(page, scope, ScriptKind::UserEntryPoint, Invoker::UserEntryPoint, func, super::loaf::ENABLED, count_top)
+        Self::begin_inner(page, scope, ScriptKind::UserEntryPoint, Invoker::UserEntryPoint, func, location, super::loaf::ENABLED, count_top)
     }
 
     fn begin_inner(
@@ -172,6 +245,7 @@ impl<'a, 's> ScriptSpan<'a, 's> {
         kind: ScriptKind,
         invoker: Invoker<'a, 's>,
         func: Option<Object<'s>>,
+        location: Option<CallbackLocation>,
         measure: bool,
         counts_top_level: bool,
     ) -> Self {
@@ -192,6 +266,7 @@ impl<'a, 's> ScriptSpan<'a, 's> {
             kind,
             invoker,
             func,
+            location,
             start,
             start_instant,
             source_page_id,
@@ -207,20 +282,35 @@ impl<'a, 's> ScriptSpan<'a, 's> {
 impl Drop for ScriptSpan<'_, '_> {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
-        // A bound function's name ("bound f") names its target, whose script may be another
-        // origin's: hidden, as an opaque script's function name is.
-        let function_name = self
-            .func
-            .map(|f| self.scope.function_name(f))
-            .filter(|name| !name.starts_with("bound "))
-            .unwrap_or_default();
+        let loc = self.location.take();
+        let opaque_loc = loc.as_ref().is_some_and(|l| l.is_opaque);
+        // Strip a single `bound ` prefix for non-opaque callbacks while keeping double-bound
+        // functions sanitized to `""` so opaque double-bound wrappers cannot leak target names.
+        let function_name = if opaque_loc {
+            String::new()
+        } else {
+            self.func
+                .map(|f| self.scope.function_name(f))
+                .and_then(|name| {
+                    if let Some(stripped) = name.strip_prefix("bound ") {
+                        (!stripped.starts_with("bound ")).then(|| stripped.to_owned())
+                    } else {
+                        Some(name)
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let (loc_url, loc_pos, loc_line, loc_col) = match loc {
+            Some(l) => (l.url, l.char_position, l.source_line, l.source_column),
+            None => (String::new(), -1, -1, -1),
+        };
         let (invoker, source_url, char_position, source_line, source_column) = match &self.invoker {
-            Invoker::Fixed(name) => ((*name).to_owned(), String::new(), -1, -1, -1),
+            Invoker::Fixed(name) => ((*name).to_owned(), loc_url, loc_pos, loc_line, loc_col),
             Invoker::Url(url) => ((*url).to_owned(), (*url).to_owned(), 0, 1, 1),
             Invoker::Listener { event, target, this } => {
-                (listener_invoker(self.page, self.scope, *target, &event.state.borrow().ty, *this), String::new(), -1, -1, -1)
+                (listener_invoker(self.page, self.scope, *target, &event.state.borrow().ty, *this), loc_url, loc_pos, loc_line, loc_col)
             }
-            Invoker::UserEntryPoint => (function_name.clone(), String::new(), -1, -1, -1),
+            Invoker::UserEntryPoint => (function_name.clone(), loc_url, loc_pos, loc_line, loc_col),
         };
         finish_script_record(
             self.page,

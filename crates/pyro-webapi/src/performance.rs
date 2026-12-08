@@ -1266,6 +1266,7 @@ pub fn bind_callback<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s
     for i in 2..a.len() {
         preset.push(Persistent::new(s, a.get(i)));
     }
+    let callback_loc = crate::perf::script::capture_callback_location(page, s);
     let page = Rc::downgrade(page);
     let wrapped = s.function("bound", move |s, _this, call_args| {
         let Some(cb_obj) = cb.get(s).as_object() else {
@@ -1280,7 +1281,7 @@ pub fn bind_callback<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s
             args.push(call_args.get(i));
         }
         if let Some(page) = page.upgrade() {
-            let _span = crate::perf::script::ScriptSpan::begin_user_entry_point(&page, s, Some(cb_obj));
+            let _span = crate::perf::script::ScriptSpan::begin_user_entry_point(&page, s, Some(cb_obj), callback_loc.clone());
             cb_obj.call(this_obj, &args)
         } else {
             cb_obj.call(this_obj, &args)

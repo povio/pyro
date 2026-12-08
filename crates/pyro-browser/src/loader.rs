@@ -320,6 +320,8 @@ pub struct Resource {
     /// Lowercased MIME essence (e.g. `text/html`).
     pub mime: String,
     pub charset: Option<String>,
+    /// `boundary=...` parameter of a `multipart/*` Content-Type, if any.
+    pub multipart_boundary: Option<String>,
     pub body: std::sync::Arc<Vec<u8>>,
     pub immutable_local: bool,
     /// The `Content-Disposition` response header, if any.
@@ -1119,6 +1121,7 @@ impl ResourceLoader for NetLoader {
                 status: 200,
                 mime: head.mime,
                 charset: head.charset,
+                multipart_boundary: head.multipart_boundary,
                 content_disposition: None,
                 header_csp: None,
                 allow_csp_from: None,
@@ -1271,6 +1274,7 @@ impl ResourceLoader for NetLoader {
                     status: h.status.as_u16(),
                     mime: h.mime,
                     charset: h.charset,
+                    multipart_boundary: h.multipart_boundary,
                     content_disposition: h
                         .headers
                         .get(http::header::CONTENT_DISPOSITION)
@@ -1553,6 +1557,7 @@ impl ResourceLoader for NetLoader {
                         status: h.status.as_u16(),
                         mime: h.mime,
                         charset: h.charset,
+                        multipart_boundary: h.multipart_boundary,
                         body: Vec::new().into(),
                         immutable_local: false,
                         content_disposition: Some(disposition),
@@ -1667,6 +1672,7 @@ impl ResourceLoader for NetLoader {
                     status: h.status.as_u16(),
                     mime: h.mime,
                     charset: h.charset,
+                    multipart_boundary: h.multipart_boundary,
                     body: std::mem::take(&mut body).into(),
                     immutable_local: false,
                     content_disposition: None,
@@ -3037,6 +3043,7 @@ impl ResourceLoader for StaticLoader {
                         status,
                         mime,
                         charset: None,
+                        multipart_boundary: None,
                         body: body.into(),
                         immutable_local: true,
                         content_disposition: None,
@@ -4781,6 +4788,7 @@ impl Browser {
             status: 200,
             mime: "text/html".into(),
             charset: None,
+            multipart_boundary: None,
             body: Default::default(),
             immutable_local: false,
             content_disposition: None,
@@ -7679,6 +7687,11 @@ impl Browser {
         // Long Animation Frames: the script is an entry point named by its URL.
         // Cross-origin no-cors classic scripts expose the pre-redirect request URL.
         let invoker_url = if bindings.as_ref().is_some_and(|dom| dom.script_url_muted_exact(url)) {
+            if url != request_url {
+                if let Some(dom) = &bindings {
+                    dom.set_muted_script_redirect(url, request_url);
+                }
+            }
             request_url
         } else {
             url
@@ -9152,6 +9165,7 @@ mod disposition_tests {
             status: 200,
             mime: "text/javascript".into(),
             charset: None,
+            multipart_boundary: None,
             body: body.clone().into(),
             immutable_local: false,
             content_disposition: None,

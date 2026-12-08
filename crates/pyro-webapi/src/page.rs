@@ -202,11 +202,17 @@ pub struct PageDom {
     /// Synthetic `https://opaque.invalid/pyro-sanitized/<id>` eval URLs mapped back to their real
     /// script URLs so CSP / Trusted Types violation reports still report the real `sourceFile`.
     sanitized_script_urls: RefCell<FxHashMap<String, String>>,
+    /// Pre-redirect request URLs for muted cross-origin classic scripts (`final_url -> request_url`),
+    /// exposed for LoAF callback `sourceURL` attribution without leaking redirect targets.
+    muted_script_pre_redirects: RefCell<FxHashMap<String, String>>,
     /// URLs of the classic scripts this document fetched (muted or not): what a `Profiler` of it may show of a
     /// cross-origin script (`crate::profiler`).
     fetched_scripts: RefCell<FxHashSet<String>>,
     /// Base URLs (query and fragment stripped) of classic and module scripts executed in this document.
     executed_scripts: RefCell<FxHashSet<String>>,
+    /// Latest full URLs (preserving query/fragment) of non-muted executed scripts, keyed by bare URL,
+    /// because JavaScriptCore strips query/fragment from stack frame `sourceURL`s.
+    executed_full_script_urls: RefCell<FxHashMap<String, String>>,
     /// The document's `Document-Policy` allows `js-profiling` (`crate::profiler`).
     js_profiling: Cell<bool>,
     /// HTML "has been revealed": the document's `pagereveal` event fired (`lifecycle::reveal`).
@@ -252,6 +258,8 @@ pub struct PageDom {
     /// Incumbent realm (HTML "callback context") captured at `addEventListener` time when it
     /// differs from the target's realm, keyed by `(target, handle)`.
     pub(crate) listener_incumbents: RefCell<FxHashMap<(pyro_dom::events::TargetKey, u64), WeakRealm>>,
+    /// Script source location captured when an event listener or handler is registered, for LoAF.
+    pub(crate) listener_locations: RefCell<FxHashMap<(pyro_dom::events::TargetKey, u64), crate::perf::script::CallbackLocation>>,
     /// The main-world realm (`main_world_realm`): of `realms`, the earliest
     /// without a world name, kept as realms register (`register_realm`) and
     /// found again among them when it is gone.
@@ -971,6 +979,8 @@ pub struct MediaResponse {
     /// The response may be read back by script (same origin, or CORS):
     /// `drawImage` of the video keeps a canvas origin-clean.
     pub clean: bool,
+    /// Fetch: the response's tainting is "opaque" (used to detect mixed opaque/non-opaque ranges).
+    pub opaque: bool,
 }
 
 /// A fetch-like request from `FontFace` or `XMLHttpRequest` asking to claim a `<link rel=preload>`.
@@ -1805,8 +1815,10 @@ impl PageDom {
             connected_iframes: RefCell::new(FxHashSet::default()),
             muted_scripts: RefCell::new(FxHashSet::default()),
             sanitized_script_urls: RefCell::new(FxHashMap::default()),
+            muted_script_pre_redirects: RefCell::new(FxHashMap::default()),
             fetched_scripts: RefCell::new(FxHashSet::default()),
             executed_scripts: RefCell::new(FxHashSet::default()),
+            executed_full_script_urls: RefCell::new(FxHashMap::default()),
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
             crossdoc_nav_active: Cell::new(false),
@@ -1825,6 +1837,7 @@ impl PageDom {
             current_script_document: Cell::new(None),
             realms: RefCell::new(FxHashMap::default()),
             listener_incumbents: RefCell::new(FxHashMap::default()),
+            listener_locations: RefCell::new(FxHashMap::default()),
             main_world: RefCell::new(None),
             encoding_helpers: RefCell::new(FxHashMap::default()),
             blob_parts: RefCell::new(FxHashMap::default()),
@@ -2964,6 +2977,14 @@ impl PageDom {
         self.muted_scripts.borrow().contains(url)
     }
 
+    pub fn set_muted_script_redirect(&self, final_url: &str, request_url: &str) {
+        self.muted_script_pre_redirects.borrow_mut().insert(final_url.to_owned(), request_url.to_owned());
+    }
+
+    pub fn muted_script_redirect(&self, url: &str) -> Option<String> {
+        self.muted_script_pre_redirects.borrow().get(url).cloned()
+    }
+
     /// Registers a synthetic `https://opaque.invalid/pyro-sanitized/<n>` eval URL for a muted
     /// cross-origin classic script so relative `import()` has a null base URL while CSP / Trusted
     /// Types reports can still resolve the real `sourceFile`.
@@ -3001,7 +3022,8 @@ impl PageDom {
         self.fetched_scripts.borrow().contains(url)
     }
 
-    /// Records the query-and-fragment-stripped URL of a script executed in this document.
+    /// Records the query-and-fragment-stripped URL of a script executed in this document, and
+    /// retains the latest non-muted full URL (with query/fragment) for stack frame attribution.
     pub fn note_executed_script(&self, url: &str) {
         let bare = url.split(['?', '#']).next().unwrap_or(url);
         if !bare.is_empty() {
@@ -3009,7 +3031,23 @@ impl PageDom {
             if !set.contains(bare) {
                 set.insert(bare.to_owned());
             }
+            drop(set);
+            if !self.script_url_muted_exact(url) {
+                let mut full = self.executed_full_script_urls.borrow_mut();
+                if url == bare {
+                    full.remove(bare);
+                } else {
+                    full.insert(bare.to_owned(), url.to_owned());
+                }
+            }
         }
+    }
+
+    /// Resolves a bare stack-frame script URL back to the latest non-muted full script URL (with
+    /// query/fragment) executed in this document, if any.
+    pub fn resolve_full_script_url(&self, raw_url: &str) -> Option<String> {
+        let bare = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
+        self.executed_full_script_urls.borrow().get(bare).cloned()
     }
 
     /// Whether `base` (already stripped of query and fragment) matches this document's URL or any

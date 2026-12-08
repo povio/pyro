@@ -115,7 +115,7 @@ impl Browser {
                         if track && (r.opaque || !clean || (r.nosniff && !r.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/vtt"))) {
                             return Err("text track response is not readable".into());
                         }
-                        Ok(MediaResponse { status: r.status, mime: r.mime, body: std::sync::Arc::unwrap_or_clone(r.body), partial: r.partial, clean })
+                        Ok(MediaResponse { status: r.status, mime: r.mime, body: std::sync::Arc::unwrap_or_clone(r.body), partial: r.partial, clean, opaque: r.opaque })
                     }));
                 }
             }),

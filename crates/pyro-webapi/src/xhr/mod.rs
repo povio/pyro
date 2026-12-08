@@ -816,6 +816,7 @@ impl Xhr {
                             }
                             let status =
                                 pyro_net::http::StatusCode::from_u16(resp.status).unwrap_or(pyro_net::http::StatusCode::OK);
+                            let multipart_boundary = pyro_net::extract_mime_boundary(&headers);
                             let head = pyro_net::ResponseHead {
                                 url: pyro_net::Url::parse(&resp.url).unwrap_or_else(|_| request.url.clone()),
                                 status,
@@ -823,6 +824,7 @@ impl Xhr {
                                 headers,
                                 mime: resp.mime,
                                 charset: resp.charset,
+                                multipart_boundary,
                                 redirected: resp.url != request.url.as_str(),
                                 from_cache: true,
                                 from_prefetch_cache: false,

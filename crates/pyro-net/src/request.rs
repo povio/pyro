@@ -652,6 +652,9 @@ pub struct ResponseHead {
     /// Lowercased essence of Content-Type, e.g. "text/html".
     pub mime: String,
     pub charset: Option<String>,
+    /// `boundary=...` parameter of a `multipart/*` Content-Type (kept separately so opaque
+    /// responses with filtered headers still know their multipart delimiter).
+    pub multipart_boundary: Option<String>,
     pub redirected: bool,
     pub from_cache: bool,
     /// A navigation's response came from a speculation-rules prefetch (CDP
@@ -803,6 +806,28 @@ pub fn parse_content_type(v: &str) -> (String, Option<String>) {
         k.trim().eq_ignore_ascii_case("charset").then(|| val.trim().trim_matches('"').to_ascii_lowercase())
     });
     (essence, charset)
+}
+
+/// Extracts the `boundary` parameter (unquoted, preserving case) from a `Content-Type` header.
+pub fn parse_content_type_boundary(v: &str) -> Option<String> {
+    v.split(';').skip(1).find_map(|p| {
+        let (k, val) = p.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("boundary") {
+            return None;
+        }
+        let val = val.trim().trim_matches('"');
+        (!val.is_empty()).then(|| val.to_owned())
+    })
+}
+
+/// Extracts the last `Content-Type` `boundary` parameter from `headers`, if any.
+pub fn extract_mime_boundary(headers: &http::HeaderMap) -> Option<String> {
+    headers
+        .get_all(http::header::CONTENT_TYPE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(parse_content_type_boundary)
+        .last()
 }
 
 /// Fetch "extract a MIME type" from a response's header list, as (essence, charset): every

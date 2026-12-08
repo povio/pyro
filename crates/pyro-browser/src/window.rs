@@ -72,6 +72,7 @@ struct AnimationFrame {
     /// was requested under: only those requested under one have an entry.
     attribution: Vec<(u32, u64)>,
     initiator_urls: Vec<(u32, String)>,
+    callback_locs: Vec<(u32, pyro_webapi::perf::script::CallbackLocation)>,
     native_callbacks: Vec<Rc<Cell<bool>>>,
     timer: Option<TimerId>,
     /// With an eager frame (an idle timer, run when nothing else is ready): the frame interval's
@@ -923,7 +924,12 @@ fn schedule<'s>(
     let nesting = w.timer_nesting.get();
     let delay_ms = if nesting > TIMER_NESTING_LIMIT { delay_ms.max(NESTED_TIMER_MIN_MS) } else { delay_ms };
     let initiator_url = pyro_webapi::resource_timing::current_initiator_url(Some(s));
-    let timer = JsTimer { handle, cb, source_url, initiator_url, args, delay_ms, repeat };
+    // String handlers (`source_url.is_some()`) have no function source location in LoAF.
+    let callback_loc = source_url
+        .is_none()
+        .then(|| pyro_webapi::perf::script::capture_callback_location(&w.target.page, s))
+        .flatten();
+    let timer = JsTimer { handle, cb, source_url, initiator_url, callback_loc, args, delay_ms, repeat };
     let level = nesting.saturating_add(1);
     let delay = Duration::from_millis(delay_ms);
     let id = arm_timer(s.realm().downgrade(), w, timer.clone(), level, delay);
@@ -939,6 +945,7 @@ struct JsTimer {
     cb: Persistent,
     source_url: Option<String>,
     initiator_url: Option<String>,
+    callback_loc: Option<pyro_webapi::perf::script::CallbackLocation>,
     args: Vec<Persistent>,
     delay_ms: u64,
     repeat: bool,
@@ -989,12 +996,13 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             // Arguments are rooted by `args` (Persistent) while this call runs.
             let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
             // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
-            let span = pyro_webapi::perf::script::ScriptSpan::begin(
+            let span = pyro_webapi::perf::script::ScriptSpan::begin_with_location(
                 &w.target.page,
                 &scope,
                 pyro_webapi::perf::script::ScriptKind::UserCallback,
                 pyro_webapi::perf::script::Invoker::Fixed(if repeat { "TimerHandler:setInterval" } else { "TimerHandler:setTimeout" }),
                 callee,
+                timer.callback_loc.clone(),
             );
             let result = match compiled.map(|f| f.as_object()) {
                 Err(e) => Err(e),
@@ -1039,6 +1047,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     cb: timer.cb.clone(),
                     source_url: timer.source_url.clone(),
                     initiator_url: timer.initiator_url.clone(),
+                    callback_loc: timer.callback_loc.clone(),
                     args: timer.args.clone(),
                     delay_ms: NESTED_TIMER_MIN_MS,
                     repeat: true,
@@ -1116,6 +1125,9 @@ fn request_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, cb: Persistent) ->
     }
     if let Some(initiator_url) = pyro_webapi::resource_timing::current_initiator_url(Some(s)) {
         frame.initiator_urls.push((handle, initiator_url));
+    }
+    if let Some(callback_loc) = pyro_webapi::perf::script::capture_callback_location(&w.target.page, s) {
+        frame.callback_locs.push((handle, callback_loc));
     }
     schedule_animation_frame(s, w, &mut frame);
     Ok(s.number(handle as f64))
@@ -1543,7 +1555,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
                 break;
             }
             // A callback may cancel a later one of the same frame.
-            let (cb, attribution, initiator_url) = {
+            let (cb, attribution, initiator_url, callback_loc) = {
                 let mut frame = win_data.animation.borrow_mut();
                 let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) else { continue };
                 let (_, cb, depth) = frame.callbacks.remove(i);
@@ -1555,18 +1567,21 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
                 };
                 let init_at = frame.initiator_urls.iter().position(|(h, _)| *h == handle);
                 let initiator_url = init_at.map(|pos| frame.initiator_urls.swap_remove(pos).1);
-                (cb, attribution, initiator_url)
+                let loc_at = frame.callback_locs.iter().position(|(h, _)| *h == handle);
+                let callback_loc = loc_at.map(|pos| frame.callback_locs.swap_remove(pos).1);
+                (cb, attribution, initiator_url, callback_loc)
             };
             let Some(f) = cb.get(win_scope).as_object() else { continue };
             // The callback (and the microtasks its return runs) descends from what requested it.
             pyro_runtime::set_ambient(attribution);
             let called = pyro_webapi::resource_timing::with_initiator_url(initiator_url, || {
-                let span = pyro_webapi::perf::script::ScriptSpan::begin(
+                let span = pyro_webapi::perf::script::ScriptSpan::begin_with_location(
                     &win_data.target.page,
                     win_scope,
                     pyro_webapi::perf::script::ScriptKind::UserCallback,
                     pyro_webapi::perf::script::Invoker::Fixed("FrameRequestCallback"),
                     Some(f),
+                    callback_loc,
                 );
                 let called = f.call(None, &[now]);
                 drop(span);
@@ -1771,6 +1786,8 @@ fn cancel_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsR
         if let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) {
             frame.callbacks.remove(i);
             frame.attribution.retain(|(h, _)| *h != handle);
+            frame.initiator_urls.retain(|(h, _)| *h != handle);
+            frame.callback_locs.retain(|(h, _)| *h != handle);
             if frame.callbacks.is_empty() && frame.native_callbacks.is_empty() {
                 for id in [frame.timer.take(), frame.backup.take()].into_iter().flatten() {
                     w.sched.clear_timer(id);

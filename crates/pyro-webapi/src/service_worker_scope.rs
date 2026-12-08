@@ -1270,11 +1270,21 @@ fn respond_head(
         .and_then(|v| v.to_str().ok())
         .map(pyro_net::parse_content_type)
         .unwrap_or_default();
+    let mut multipart_boundary = pyro_net::extract_mime_boundary(&headers);
     // A navigation's document (and an opaque subresource's MIME check) uses the internal response's MIME.
     if navigation || kind == ResponseKind::Opaque {
         if let Some((internal_mime, internal_charset)) = &info.internal_mime {
             mime = internal_mime.clone();
             charset = internal_charset.clone();
+        }
+        if multipart_boundary.is_none() {
+            if let Some(internal) = &info.internal_headers {
+                multipart_boundary = internal
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    .filter_map(|(_, v)| pyro_net::parse_content_type_boundary(v))
+                    .last();
+            }
         }
     }
     // Timing-Allow-Origin check for filtered (opaque / CORS) responses returned by a service worker.
@@ -1317,6 +1327,7 @@ fn respond_head(
         headers,
         mime,
         charset,
+        multipart_boundary,
         redirected,
         from_cache: false,
         from_prefetch_cache: false,

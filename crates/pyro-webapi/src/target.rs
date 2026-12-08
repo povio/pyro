@@ -433,6 +433,9 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
         if let Some(inc) = pyro_js::entry_realm().filter(|r| r.id() != realm.id() && !r.is_disposed()) {
             t.page.listener_incumbents.borrow_mut().insert((t.key, handle.0), inc.downgrade());
         }
+        if let Some(loc) = crate::perf::script::capture_callback_location(&t.page, s) {
+            t.page.listener_locations.borrow_mut().insert((t.key, handle.0), loc);
+        }
         crate::smil::listener_added(&t.page, &ty);
         crate::sensors::listener_added(s, &t.page, t.key, &ty);
         maybe_pin(s, &t.page, t.key, obj);
@@ -468,6 +471,7 @@ fn remove_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: A
             let mut dom = t.page.dom.borrow_mut();
             if dom.remove_listener(t.key, &ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
                 drop(dom);
+                t.page.listener_locations.borrow_mut().remove(&(t.key, handle.0));
                 set_listener_slot(s, obj, arr, i, s.undefined())?;
             }
             break;
@@ -737,12 +741,14 @@ impl ListenerInvoker for Invoker<'_> {
         let mut ev_root: Option<Value<'_>> = None;
         // Long Animation Frames' script entry of this listener (the call and the microtask
         // checkpoint it ends with; the exception report below is not part of it).
-        let span = crate::perf::script::ScriptSpan::begin(
+        let listener_loc = self.page.listener_locations.borrow().get(&(current, callback.0)).cloned();
+        let span = crate::perf::script::ScriptSpan::begin_with_location(
             self.page,
             &s,
             crate::perf::script::ScriptKind::EventListener,
             crate::perf::script::Invoker::Listener { event: &**self.event, target: current, this: Some(this) },
             Some(owner),
+            listener_loc,
         );
         let result = (|| -> JsResult<()> {
             let ev = wrap_event(&s, self.event)?;
@@ -1216,15 +1222,18 @@ fn store_event_handler(
     let slot = handler_slot(s, target, object, ty)?;
     handler_set(s, object, &value_key, value)?;
     if let Some(slot) = slot {
+        let handle = handler_handle_for(s.realm_id(), slot);
         if value.is_null() {
-            let handle = handler_handle_for(s.realm_id(), slot);
             target.page.dom.borrow_mut().remove_listener(target.key, ty, handle, false);
+            target.page.listener_locations.borrow_mut().remove(&(target.key, handle.0));
             if let Some(array) = listener_array(s, object, false)? {
                 set_listener_slot(s, object, array, slot, s.undefined())?;
             }
             handler_set(s, object, &slot_key, s.undefined())?;
             if ty == "prioritychange" { crate::task_signal::sync_listener(s, object)?; }
             if ty == "change" { crate::layout_api::sync_media_listener(s, object); }
+        } else if let Some(loc) = crate::perf::script::capture_callback_location(&target.page, s) {
+            target.page.listener_locations.borrow_mut().insert((target.key, handle.0), loc);
         }
         return Ok(());
     }
@@ -1322,10 +1331,14 @@ fn store_event_handler(
     }
     set_listener_slot(s, object, array, slot, callback.value())?;
     handler_set(s, object, &slot_key, s.number(slot as f64))?;
+    let handle = handler_handle_for(s.realm_id(), slot);
+    if let Some(loc) = crate::perf::script::capture_callback_location(&target.page, s) {
+        target.page.listener_locations.borrow_mut().insert((target.key, handle.0), loc);
+    }
     target.page.dom.borrow_mut().add_listener(
         target.key,
         ty,
-        handler_handle_for(s.realm_id(), slot),
+        handle,
         AddOptions { capture: false, once: false, passive: None },
     );
     maybe_pin(s, &target.page, target.key, object);

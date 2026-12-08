@@ -341,6 +341,7 @@ fn construct<'s>(
         headers: Default::default(),
         mime: mime.clone(),
         charset: None,
+        multipart_boundary: pyro_net::parse_content_type_boundary(&mime),
         redirected: false,
         from_cache: false,
         from_prefetch_cache: false,
@@ -856,6 +857,7 @@ pub(crate) fn stored_with_internal_head<'s>(
     if let Some(corp) = corp.and_then(|c| pyro_net::http::HeaderValue::from_str(c).ok()) {
         head_headers.insert(pyro_net::http::HeaderName::from_static("cross-origin-resource-policy"), corp);
     }
+    let multipart_boundary = pyro_net::extract_mime_boundary(&head_headers);
     let head = ResponseHead {
         url: pyro_net::Url::parse(url).unwrap_or_else(|_| pyro_net::Url::parse("about:blank").expect("static URL")),
         // Opaque and error responses read 0 through their kind and origin.
@@ -864,6 +866,7 @@ pub(crate) fn stored_with_internal_head<'s>(
         headers: head_headers,
         mime: head_mime,
         charset: head_charset,
+        multipart_boundary,
         redirected,
         from_cache: false,
         from_prefetch_cache: false,

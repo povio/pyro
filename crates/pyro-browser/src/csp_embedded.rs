@@ -1293,6 +1293,7 @@ mod tests {
             status: 200,
             mime: "text/html".into(),
             charset: None,
+            multipart_boundary: None,
             body: Default::default(),
             immutable_local: false,
             content_disposition: None,
