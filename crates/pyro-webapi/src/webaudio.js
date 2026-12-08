@@ -2424,6 +2424,14 @@
         if (typeof error.sourceURL === 'string') filename = error.sourceURL;
         if (typeof error.line === 'number') lineno = error.line;
         if (typeof error.column === 'number') colno = error.column;
+        if (lineno === 0 && typeof error.stack === 'string') {
+          const m = /(?:^|\n|@)([^\s@]+):(\d+):(\d+)/.exec(error.stack);
+          if (m) {
+            if (!filename) filename = m[1];
+            lineno = +m[2];
+            colno = +m[3];
+          }
+        }
       }
     } catch {}
     if (message === '') message = 'The AudioWorkletProcessor failed.';
@@ -2574,7 +2582,28 @@
       n.port = channel.port1;
       const far = channel.port2;
       const send = (message, transfer) => { apply(portPost, far, transfer === undefined ? [message] : [message, transfer]); };
-      const created = host.construct(nodeName, serialized, send, () => { far.close(); });
+      let badClone = null;
+      if (serialized && serialized.processorOptions !== undefined) {
+        const seen = new WeakSet();
+        const checkWorkletClone = (v) => {
+          if (v === null || typeof v !== 'object') return;
+          if (seen.has(v)) return;
+          seen.add(v);
+          const tag = Object.prototype.toString.call(v);
+          if (tag === '[object Blob]' || tag === '[object File]' || tag === '[object FileList]') {
+            badClone = new DE(`Failed to deserialize ${tag} in AudioWorkletGlobalScope.`, 'DataCloneError');
+            return;
+          }
+          for (const k of Object.keys(v)) {
+            checkWorkletClone(v[k]);
+            if (badClone) return;
+          }
+        };
+        checkWorkletClone(serialized.processorOptions);
+      }
+      const created = badClone
+        ? { ok: false, handle: undefined, deliver: () => {}, error: badClone }
+        : host.construct(nodeName, serialized, send, () => { far.close(); });
       n.deliver = created.deliver;
       far.onmessage = (event) => { n.deliver(event.data); };
       n.worklet = { host, handle: created.handle, processing: true, dead: false };

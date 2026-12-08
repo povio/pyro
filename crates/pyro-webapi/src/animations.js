@@ -3207,6 +3207,72 @@
   }
   Object.defineProperty(TimelineTrigger.prototype, Symbol.toStringTag, { value: 'TimelineTrigger', configurable: true });
 
+  const eventTriggers = new WeakMap();
+  class EventTrigger {
+    constructor(options) {
+      if (arguments.length < 1 || !isObject(options)) {
+        throw new TypeError("Failed to construct 'EventTrigger': 1 argument required and must be an EventTriggerInit dictionary.");
+      }
+      if (options.eventType === undefined) {
+        throw new TypeError("Failed to construct 'EventTrigger': Failed to read the 'eventType' property from 'EventTriggerInit': Required member is undefined.");
+      }
+      const eventType = String(options.eventType);
+      const eventTarget = options.eventTarget === undefined || options.eventTarget === null ? null : options.eventTarget;
+      if (eventTarget !== null && !(eventTarget instanceof ET)) {
+        throw new TypeError("Failed to construct 'EventTrigger': Failed to read the 'eventTarget' property from 'EventTriggerInit': The provided value is not of type 'EventTarget'.");
+      }
+      const unit = { members: [], state: 'idle' };
+      const data = { eventType, eventTarget, unit };
+      eventTriggers.set(this, data);
+      const listenTarget = eventTarget === null ? null : (typeof globalThis !== 'undefined' ? globalThis : eventTarget);
+      if (listenTarget !== null) {
+        apply(addListener, listenTarget, [eventType, (evt) => {
+          if (evt && evt.target === eventTarget) {
+            unit.state = 'active';
+            for (const a of [...unit.members]) fireTrigger(a, 'enter');
+          }
+        }, true]);
+      }
+    }
+    get eventType() { return brand(eventTriggers, this, 'an EventTrigger').eventType; }
+    get eventTarget() { return brand(eventTriggers, this, 'an EventTrigger').eventTarget; }
+    addAnimation(animation, activateBehavior, deactivateBehavior) {
+      const data = brand(eventTriggers, this, 'an EventTrigger');
+      const a = animations.get(animation);
+      if (!a) throw new TypeError("Failed to execute 'addAnimation' on 'EventTrigger': parameter 1 is not of type 'Animation'.");
+      if (activateBehavior === undefined) throw new TypeError("Failed to execute 'addAnimation' on 'EventTrigger': 2 arguments required, but only 1 present.");
+      const enterAction = triggerActionOf(activateBehavior, 'AnimationAction');
+      const exitAction = deactivateBehavior === undefined ? 'none' : triggerActionOf(deactivateBehavior, 'AnimationAction');
+      const unit = data.unit;
+      if (a.trigger && a.trigger.unit !== unit) {
+        throw new DOMEx('The animation is already attached to another trigger.', 'NotSupportedError');
+      }
+      if (a.trigger) {
+        a.trigger.enter = enterAction;
+        a.trigger.exit = exitAction;
+        return;
+      }
+      a.trigger = { unit, enter: enterAction, exit: exitAction, once: false, css: false };
+      unit.members.push(a);
+    }
+    removeAnimation(animation) {
+      const data = brand(eventTriggers, this, 'an EventTrigger');
+      const a = animations.get(animation);
+      if (!a) throw new TypeError("Failed to execute 'removeAnimation' on 'EventTrigger': parameter 1 is not of type 'Animation'.");
+      if (a.trigger && a.trigger.unit === data.unit) {
+        a.trigger = null;
+        const idx = data.unit.members.indexOf(a);
+        if (idx >= 0) data.unit.members.splice(idx, 1);
+      }
+    }
+    getAnimations() {
+      const data = brand(eventTriggers, this, 'an EventTrigger');
+      native.flushPlayback();
+      return data.unit.members.filter(a => a.trigger && a.trigger.unit === data.unit).map(a => a.self);
+    }
+  }
+  Object.defineProperty(EventTrigger.prototype, Symbol.toStringTag, { value: 'EventTrigger', configurable: true });
+
   // A frame of the engine's (animation_frame.rs, `FRAME_MS`).
   const FRAME_MS = 16;
   // The engine's runs now ([id, target, transition, name, start, delay,
@@ -3864,7 +3930,7 @@
 
   // WebIDL: the attributes and operations of an interface are enumerable properties of its prototype.
   for (const C of [Animation, ShadowAnimation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
-    ScrollTimeline, ViewTimeline, TimelineTrigger, CSSAnimation, CSSTransition, WorkletAnimation]) {
+    ScrollTimeline, ViewTimeline, TimelineTrigger, EventTrigger, CSSAnimation, CSSTransition, WorkletAnimation]) {
     for (const key of Reflect.ownKeys(C.prototype)) {
       if (key === 'constructor' || typeof key === 'symbol') continue;
       const d = Object.getOwnPropertyDescriptor(C.prototype, key);
@@ -3874,7 +3940,7 @@
 
   return {
     Animation, AnimationEffect, GroupEffect, SequenceEffect, AnimationNodeList, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
-    ScrollTimeline, ViewTimeline, TimelineTrigger,
+    ScrollTimeline, ViewTimeline, TimelineTrigger, EventTrigger,
     CSSAnimation, CSSTransition, ShadowAnimation, WorkletAnimation,
     _groupImpl,
     validateEventAnimation(value, transition) {

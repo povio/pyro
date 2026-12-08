@@ -52,6 +52,7 @@ where
         "ScrollTimeline",
         "ViewTimeline",
         "TimelineTrigger",
+        "EventTrigger",
         "WorkletAnimation",
         "GroupEffect",
         "SequenceEffect",
