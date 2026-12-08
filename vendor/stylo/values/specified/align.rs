@@ -491,12 +491,15 @@ impl ItemPlacement {
             }
         }
 
-        // <overflow-position>? <self-position>
+        // <overflow-position>? [ <self-position> | normal ]
         let overflow = input
             .try_parse(parse_overflow_position)
             .unwrap_or(AlignFlags::empty());
-        let self_position = parse_self_position(input, axis, AllowAnchorCenter::No)?;
-        Ok(ItemPlacement(self_position | overflow))
+        if let Ok(self_position) = input.try_parse(|i| parse_self_position(i, axis, AllowAnchorCenter::No)) {
+            return Ok(ItemPlacement(self_position | overflow));
+        }
+        input.expect_ident_matching("normal")?;
+        Ok(ItemPlacement(AlignFlags::NORMAL | overflow))
     }
 }
 

@@ -691,6 +691,10 @@ pub struct Stylist {
     /// <https://drafts.css-houdini.org/css-properties-values-api-1/#dom-window-registeredpropertyset-slot>
     script_custom_properties: CustomPropertyScriptRegistry,
 
+    /// Global `@property` registrations collected from shadow root stylesheets.
+    #[cfg_attr(feature = "servo", ignore_malloc_size_of = "Arc")]
+    shadow_custom_property_registrations: PrecomputedHashMap<Atom, Arc<PropertyRegistration>>,
+
     /// Initial values for registered custom properties.
     #[cfg_attr(feature = "servo", ignore_malloc_size_of = "Arc")]
     initial_values_for_custom_properties: ComputedCustomProperties,
@@ -921,6 +925,7 @@ impl Stylist {
             author_styles_enabled: AuthorStylesEnabled::Yes,
             rule_tree: RuleTree::new(),
             script_custom_properties: Default::default(),
+            shadow_custom_property_registrations: Default::default(),
             initial_values_for_custom_properties: Default::default(),
             initial_values_for_custom_properties_flags: Default::default(),
             num_rebuilds: 0,
@@ -962,7 +967,26 @@ impl Stylist {
                 return &registration.descriptors;
             }
         }
+        if let Some(registration) = self.shadow_custom_property_registrations.get(name) {
+            return &registration.descriptors;
+        }
         PropertyDescriptors::unregistered()
+    }
+
+    /// Updates global `@property` registrations collected from shadow trees.
+    /// Returns true if the set of registrations changed.
+    pub fn set_shadow_custom_property_registrations(
+        &mut self,
+        map: PrecomputedHashMap<Atom, Arc<PropertyRegistration>>,
+    ) -> bool {
+        let changed = self.shadow_custom_property_registrations.len() != map.len()
+            || self.shadow_custom_property_registrations.iter().any(|(k, v)| {
+                !map.get(k).is_some_and(|other| Arc::ptr_eq(v, other))
+            });
+        if changed {
+            self.shadow_custom_property_registrations = map;
+        }
+        changed
     }
 
     /// Returns custom properties with their registered initial values.
@@ -1016,6 +1040,19 @@ impl Stylist {
                         };
                         map.insert(k, value);
                     }
+                }
+            }
+            for (k, v) in self.shadow_custom_property_registrations.iter() {
+                if seen_names.insert(k.clone()) {
+                    let Ok(value) = v.compute_initial_value(&context) else {
+                        continue;
+                    };
+                    let map = if v.descriptors.inherits() {
+                        &mut initial_values.inherited
+                    } else {
+                        &mut initial_values.non_inherited
+                    };
+                    map.insert(k, value);
                 }
             }
             initial_values_flags = context.builder.flags();

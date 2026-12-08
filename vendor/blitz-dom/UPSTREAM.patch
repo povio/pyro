@@ -94067,7 +94067,7 @@ diff --git a/packages/blitz-dom/src/shadow.rs b/packages/blitz-dom/src/shadow.rs
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/shadow.rs
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,481 @@
 +//! pyro: shadow trees (CSS Scoping 1) in the flat tree pyro-dom's render tree gives Blitz.
 +//!
 +//! The render tree is the flat tree: a shadow host's children are its shadow tree's nodes (the
@@ -94495,6 +94495,7 @@ new file mode 100644
 +                !self.nodes.get(host).is_some_and(|node| node.is_shadow_host() && node.flags.is_in_document())
 +            })
 +            .collect();
++        let mut changed_shadow_props = !gone.is_empty();
 +        for host in gone {
 +            if let Some(root) = self.nodes.shadow_roots.remove(&host) {
 +                for node_id in root.sheets.keys() {
@@ -94509,9 +94510,30 @@ new file mode 100644
 +            if root.styles.stylesheets.dirty() {
 +                changed_rules.extend(root.styles.flush(&mut self.stylist, &guard).cascade_data_difference.changed_position_try_names);
 +                restyle.push(host);
++                changed_shadow_props = true;
 +            }
 +        }
 +        drop(guard);
++        if changed_shadow_props {
++            let mut hosts: Vec<NodeId> = self.nodes.shadow_roots.keys().copied().collect();
++            hosts.sort_unstable();
++            let mut shadow_props = style::selector_map::PrecomputedHashMap::default();
++            for host in hosts {
++                if let Some(root) = self.nodes.shadow_roots.get(&host) {
++                    for (name, entries) in root.styles.data.custom_property_registrations().iter() {
++                        if let Some((reg, _)) = entries.last() {
++                            shadow_props.insert(name.clone(), reg.clone());
++                        }
++                    }
++                }
++            }
++            if self.stylist.set_shadow_custom_property_registrations(shadow_props) {
++                self.stylist.rebuild_initial_values_for_custom_properties();
++                if let Some(root_id) = self.try_root_element().map(|r| r.id) {
++                    self.nodes[root_id].set_restyle_hint(RestyleHint::restyle_subtree());
++                }
++            }
++        }
 +        if !changed_rules.is_empty() { self.invalidate_anchor_rule_users(changed_rules); }
 +        for host in restyle {
 +            // `:host` rules, the shadow tree and `::slotted()` (the assigned nodes are in the
