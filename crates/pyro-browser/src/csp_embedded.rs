@@ -1311,6 +1311,7 @@ mod tests {
             speculation_rules: Vec::new(),
             no_vary_search: None,
             credentialed_prerender: false,
+            prerender_cross_origin_frames: false,
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,

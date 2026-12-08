@@ -387,6 +387,15 @@ pub fn inserted_script_allowed(page: &Rc<PageDom>, nonce: &str, source: &str, ta
     !outcome.blocked
 }
 
+/// [`inline_allowed`] for an inline `<script type="speculationrules">` element (`script_inserted`
+/// true when added by script rather than the HTML parser, so `'strict-dynamic'` trusts it).
+pub fn speculation_rules_allowed(page: &Rc<PageDom>, nonce: &str, source: &str, target: NodeId, script_inserted: bool) -> bool {
+    let Some(list) = policy_list(page) else { return true };
+    let outcome = list.speculation_rules_inline_check(nonce, source, script_inserted);
+    report(page, outcome.violations, Some(target));
+    !outcome.blocked
+}
+
 /// Runs the inline style checks waiting in `page`'s document (pyro-dom records them: a `style`
 /// attribute set, a `<style>` updated, in a document with policies), each reporting its
 /// violations at its element. Nothing to do (one `RefCell` check) without them; nothing either

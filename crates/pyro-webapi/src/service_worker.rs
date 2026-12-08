@@ -2179,6 +2179,9 @@ fn start_client_navigate(
     let Some(page) = client.page.upgrade().filter(|p| !p.is_disposed()) else {
         return Err(("TypeError".into(), "The window client is closed.".into()));
     };
+    if page.is_prerendering() && !page.is_nested_frame() {
+        return Err(("TypeError".into(), "Failed to execute 'navigate' on 'WindowClient': Cannot navigate a prerendered page.".into()));
+    }
     let parsed_url = pyro_net::Url::parse(&url).map_err(|_| ("TypeError".into(), "Invalid URL.".into()))?;
     if version.allowlist.as_ref().is_some_and(|policy| policy.check(&parsed_url, &parsed_url, false).blocked) {
         return Err(("TypeError".into(), "Navigation blocked by Service Worker Connection-Allowlist.".into()));

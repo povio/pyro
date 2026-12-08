@@ -1172,6 +1172,7 @@ impl Browser {
                     speculation_rules: Vec::new(),
                     no_vary_search: None,
                     credentialed_prerender: false,
+                    prerender_cross_origin_frames: false,
                     cache_control_no_store: false,
                     activation_beacon: None,
                     accept_ch: None,
@@ -2106,7 +2107,7 @@ impl Browser {
         if url.starts_with("blob:") || about {
             let ok = about || bindings.blob_url(&url).is_some();
             self.scheduler().post(TaskSource::Networking, move |b| {
-                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, content_dpr: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, credentialed_prerender: false, cache_control_no_store: false, activation_beacon: None, accept_ch: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, cors_same_origin: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
+                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, content_dpr: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, credentialed_prerender: false, prerender_cross_origin_frames: false, cache_control_no_store: false, activation_beacon: None, accept_ch: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, cors_same_origin: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
             });
             return;
         }

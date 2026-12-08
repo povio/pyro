@@ -28,7 +28,7 @@
 //!
 //! Gaps: uncaught errors inside the worker are reported to its console only,
 //! as in browsers; no inspector target is announced for it.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -82,6 +82,8 @@ struct SharedInner {
     disabled_features: Vec<&'static str>,
     shared: Arc<Shared>,
     state: RefCell<State>,
+    needs_prefetch: Cell<bool>,
+    can_start: Cell<bool>,
     clients: RefCell<Vec<Client>>,
     /// The worker as a service worker client.
     /// Held for its strong `Rc` so `service_worker`'s `Weak<WorkerClient>` stays live.
@@ -96,6 +98,12 @@ thread_local! {
 }
 
 impl SharedInner {
+    fn try_start(self: &Rc<Self>) {
+        if !self.needs_prefetch.get() && self.can_start.get() {
+            self.start();
+        }
+    }
+
     fn start(self: &Rc<Self>) {
         let state = std::mem::replace(&mut *self.state.borrow_mut(), State::Closed);
         let start = match state {
@@ -471,7 +479,7 @@ pub(crate) fn construct<'s>(
     };
     let existing = WORKERS.with(|w| w.borrow().get(&key).cloned());
     let client = Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() };
-    let worker = match existing {
+    let (worker, created_now) = match existing {
         Some(worker)
             if worker.module != module
                 || worker.credentials != credentials
@@ -481,7 +489,7 @@ pub(crate) fn construct<'s>(
             reject_client_later(client);
             return Ok(object);
         }
-        Some(worker) => worker,
+        Some(worker) => (worker, false),
         None => {
             let id = crate::worker::NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
             let shared = Arc::new(Shared {
@@ -556,12 +564,51 @@ pub(crate) fn construct<'s>(
                 disabled_features,
                 shared,
                 state: RefCell::new(state),
+                needs_prefetch: Cell::new(false),
+                can_start: Cell::new(!page.is_prerendering()),
                 clients: RefCell::new(Vec::new()),
                 sw_client,
             });
             WORKERS.with(|w| w.borrow_mut().insert(key, worker.clone()));
             BY_ID.with(|b| b.borrow_mut().insert(id, Rc::downgrade(&worker)));
-            worker
+            if page.is_prerendering() {
+                if let State::Held(start) = &*worker.state.borrow() {
+                    if start.script.is_none() && matches!(start.url.scheme(), "http" | "https") {
+                        worker.needs_prefetch.set(true);
+                        let weak_fetch = Rc::downgrade(&worker);
+                        let page_fetch = page.clone();
+                        worker_scope::prefetch_worker_script(
+                            &page,
+                            start,
+                            false,
+                            Box::new(move |res| {
+                                let Some(worker) = weak_fetch.upgrade() else { return };
+                                if let State::Held(held) = &mut *worker.state.borrow_mut() {
+                                    if let Some(guard) = &held.csp.guard {
+                                        let violations = guard.take_violations();
+                                        if !violations.is_empty() {
+                                            crate::csp::report(&page_fetch, violations, None);
+                                        }
+                                    }
+                                    held.prefetched = Some(res);
+                                }
+                                worker.needs_prefetch.set(false);
+                                worker.try_start();
+                            }),
+                        );
+                    }
+                }
+                let weak = Rc::downgrade(&worker);
+                if let Some(work) = page.when_activated(Box::new(move || {
+                    if let Some(worker) = weak.upgrade() {
+                        worker.can_start.set(true);
+                        worker.try_start();
+                    }
+                })) {
+                    work();
+                }
+            }
+            (worker, true)
         }
     };
     worker.clients.borrow_mut().push(client);
@@ -578,7 +625,10 @@ pub(crate) fn construct<'s>(
         url: resolved_url,
     };
     worker.connect(message, check);
-    worker.start();
+    if !created_now || !page.is_prerendering() {
+        worker.can_start.set(true);
+        worker.try_start();
+    }
     Ok(object)
 }
 

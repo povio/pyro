@@ -114,15 +114,25 @@ pub(crate) struct ConnectCheck {
     pub(crate) url: String,
 }
 
+/// A worker's main script already fetched on the owner page while prerendering.
+pub(crate) struct PrefetchedScript {
+    pub body: Bytes,
+    pub mime: String,
+    pub url: pyro_net::Url,
+    pub headers: HeaderMap,
+}
+
 /// What a worker's thread needs from the page side. `Send`.
 pub(crate) struct WorkerStart {
-    id: u64,
-    url: pyro_net::Url,
+    pub(crate) id: u64,
+    pub(crate) url: pyro_net::Url,
     name: String,
     /// The bytes of a `blob:` URL, captured at construction like a download's:
     /// the store is the owner document's and the page may revoke the URL at once.
     script: Option<Bytes>,
     script_mime: Option<String>,
+    /// Result of an early script fetch started while the owner document was prerendering.
+    pub(crate) prefetched: Option<Result<PrefetchedScript, String>>,
     net: NetClient,
     poster: RemotePoster,
     shared: Arc<Shared>,
@@ -234,6 +244,7 @@ impl WorkerStart {
             name,
             script,
             script_mime,
+            prefetched: None,
             net,
             poster,
             shared,
@@ -305,6 +316,7 @@ impl WorkerStart {
             name: String::new(),
             script: Some(script),
             script_mime: None,
+            prefetched: None,
             net,
             poster,
             shared,
@@ -1164,11 +1176,23 @@ fn load_main_script(page: &Rc<PageDom>, start: &WorkerStart) -> (Option<String>,
 }
 
 fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) -> Option<(Bytes, Option<String>)> {
-    match (&start.script, start.url.scheme()) {
-        (Some(bytes), _) => Some((bytes.clone(), start.script_mime.clone())),
+    match (&start.prefetched, &start.script, start.url.scheme()) {
+        (Some(prefetched), _, _) => {
+            if let Some(guard) = &start.csp.guard {
+                post_violations(&start.csp, start.id, &start.poster, guard.take_violations());
+            }
+            let prefetched = prefetched.as_ref().ok()?;
+            *main.response_url.borrow_mut() = Some(prefetched.url.clone());
+            apply_main_response_headers(page, main, &prefetched.url, &prefetched.headers);
+            if !validate_fetched_main_script(page, start, &prefetched.mime, &prefetched.url) {
+                return None;
+            }
+            Some((prefetched.body.clone(), Some(prefetched.mime.clone())))
+        }
+        (None, Some(bytes), _) => Some((bytes.clone(), start.script_mime.clone())),
         // A revoked or unknown object URL.
-        (None, "blob") => None,
-        _ => {
+        (None, None, "blob") => None,
+        (None, _, _) => {
             let fetched = fetch_script(
                 page,
                 &start.net,
@@ -1207,23 +1231,35 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
                 post_violations(&start.csp, start.id, &start.poster, guard.take_violations());
             }
             let (bytes, mime, response_url) = fetched.ok()?;
-            // HTML "run a worker": a dedicated worker whose script's embedder policy is not
-            // compatible with its owner's is a failure to load (the owner's `require-corp` or
-            // `credentialless` needs the worker's own), and the owner reports it.
-            if let Some(owner) = start.owner_embedder.as_ref().filter(|_| start.service.is_none()) {
-                if matches!(response_url.scheme(), "http" | "https") && !owner_accepts_worker(owner, &start.url, page.embedder_policy()) {
-                    return None;
-                }
-            }
-            // A module worker's script is a module script: strict MIME
-            // checking (HTML "fetch a single module script").
-            let essence = pyro_net::parse_content_type(&mime).0;
-            if start.module && crate::module_script::mime_error(pyro_js::ModuleType::JavaScript, &essence, "").is_some() {
+            if !validate_fetched_main_script(page, start, &mime, &response_url) {
                 return None;
             }
             Some((bytes, Some(mime)))
         }
     }
+}
+
+fn validate_fetched_main_script(
+    page: &PageDom,
+    start: &WorkerStart,
+    mime: &str,
+    response_url: &pyro_net::Url,
+) -> bool {
+    // HTML "run a worker": a dedicated worker whose script's embedder policy is not
+    // compatible with its owner's is a failure to load (the owner's `require-corp` or
+    // `credentialless` needs the worker's own), and the owner reports it.
+    if let Some(owner) = start.owner_embedder.as_ref().filter(|_| start.service.is_none()) {
+        if matches!(response_url.scheme(), "http" | "https") && !owner_accepts_worker(owner, &start.url, page.embedder_policy()) {
+            return false;
+        }
+    }
+    // A module worker's script is a module script: strict MIME
+    // checking (HTML "fetch a single module script").
+    let essence = pyro_net::parse_content_type(mime).0;
+    if start.module && crate::module_script::mime_error(pyro_js::ModuleType::JavaScript, &essence, "").is_some() {
+        return false;
+    }
+    true
 }
 
 /// HTML "check a global object's embedder policy" for a dedicated or shared worker whose script response has the
@@ -1884,6 +1920,178 @@ fn tear_down(event_loop: EventLoop<WorkerLoop>, state: WorkerLoop) {
 /// the worker's CSP list; an imported script's do not. `csp`: the request's
 /// CSP guard, checked at each redirect and against the final response URL.
 #[allow(clippy::too_many_arguments)]
+fn validate_script_head(
+    head: &pyro_net::ResponseHead,
+    destination: Destination,
+    main: bool,
+    module: bool,
+) -> Result<(), String> {
+    if !head.status.is_success() && !matches!(head.kind, ResponseKind::Opaque) {
+        return Err(format!("HTTP status {}", head.status.as_u16()));
+    }
+    // Fetch: a script-like response is blocked by nosniff or an
+    // audio/image/video/CSV MIME type (a worker's script, importScripts).
+    if destination.is_script_like()
+        && pyro_net::script_response_blocked(&head.mime, pyro_net::is_nosniff(&head.headers))
+    {
+        return Err(format!("MIME type ('{}') is not executable", head.mime));
+    }
+    if main
+        && matches!(head.url.scheme(), "http" | "https")
+        && !head.mime.is_empty()
+        && !pyro_net::is_javascript_mime(&head.mime)
+        && !(module && pyro_net::parse_content_type(&head.mime).0.eq_ignore_ascii_case("application/wasm"))
+    {
+        return Err(format!("MIME type ('{}') is not executable", head.mime));
+    }
+    Ok(())
+}
+
+fn apply_main_response_headers(
+    page: &Rc<PageDom>,
+    main_request: &MainRequest,
+    head_url: &pyro_net::Url,
+    headers: &HeaderMap,
+) {
+    // The worker global's embedder policy is its script response's (HTML "run a
+    // worker"); a `data:` script's stays its owner's.
+    if matches!(head_url.scheme(), "http" | "https") && !main_request.inherit_embedder && !main_request.insecure {
+        let (policy, reporting) = if main_request.coep_only {
+            crate::coep_report::obtain_coep(headers, head_url)
+        } else {
+            crate::coep_report::obtain_embedder(headers, head_url)
+        };
+        page.set_embedder_policy(policy);
+        page.set_embedder_reporting(reporting);
+    }
+    if matches!(head_url.scheme(), "http" | "https") {
+        page.set_referrer_policy_header(pyro_net::ReferrerPolicy::from_header(
+            headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+        ));
+    }
+    // The worker's own CSP list is its script's response's (CSP3 §4.2.2).
+    let (enforce, report_only) = crate::csp::response_policies(headers);
+    if !enforce.is_empty() || !report_only.is_empty() {
+        let _ = page.dom.borrow_mut().set_trusted_types_policies(page.document(), &enforce, &report_only);
+    }
+    // ... and its `Connection-Allowlist`, which governs the worker's own requests.
+    let header = |name: &str| {
+        let values: Vec<&str> = headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+        (!values.is_empty()).then(|| values.join(", "))
+    };
+    let (allow, allow_report_only) = (header("connection-allowlist"), header("connection-allowlist-report-only"));
+    if allow.is_some() || allow_report_only.is_some() {
+        page.set_connection_allowlist(pyro_net::connection_allowlist::ConnectionPolicy::from_headers(
+            allow.as_deref(),
+            allow_report_only.as_deref(),
+            head_url,
+        ));
+    }
+}
+
+/// Fetches a dedicated or shared worker's main script asynchronously on the owner document's
+/// thread (used while prerendering so script loading begins before activation without starting
+/// the worker thread yet).
+pub(crate) fn prefetch_worker_script(
+    page: &Rc<PageDom>,
+    start: &WorkerStart,
+    record_timing: bool,
+    on_done: Box<dyn FnOnce(Result<PrefetchedScript, String>)>,
+) {
+    let destination = if start.shared_worker {
+        Destination::SharedWorker
+    } else {
+        Destination::Worker
+    };
+    let mut request = Request::get(start.url.clone(), destination);
+    request.mode = RequestMode::SameOrigin;
+    request.credentials = script_credentials(start);
+    request.csp = start.csp.guard.clone();
+    if let Some((referrer, policy)) = &start.referrer {
+        request.referrer = Some(referrer.clone());
+        request.referrer_policy = *policy;
+    }
+    request.origin = start.origin.clone();
+    request.frame_id = start.frame_id.clone();
+    request.max_body = Some(MAX_SCRIPT_BYTES);
+    page.apply_request_defaults(&mut request);
+    let net = start.net.clone();
+    let id = net.next_request_id();
+    let request_url = request.url.clone();
+    let poster = start.poster.clone();
+    let shared = start.shared.clone();
+    thread_local! {
+        static PREFETCH_CB: RefCell<HashMap<u64, Box<dyn FnOnce(Result<PrefetchedScript, String>)>>> = RefCell::default();
+    }
+    let key = id.0;
+    PREFETCH_CB.with(|cbs| cbs.borrow_mut().insert(key, on_done));
+    let finish = move |result: Result<PrefetchedScript, String>| {
+        poster(Box::new(move || {
+            if let Some(cb) = PREFETCH_CB.with(|cbs| cbs.borrow_mut().remove(&key)) {
+                cb(result);
+            }
+        }));
+    };
+    let mut mime = String::new();
+    let mut final_url: Option<pyro_net::Url> = None;
+    let mut headers = HeaderMap::new();
+    let mut body: Vec<u8> = Vec::new();
+    let mut rejected: Option<String> = None;
+    let mut terminated = false;
+    let is_module = start.module;
+    let sink: pyro_net::ResponseSink = Box::new(move |event| {
+        if rejected.is_some() || terminated {
+            return;
+        }
+        if shared.closing.load(Ordering::Acquire) {
+            terminated = true;
+            net.cancel(id);
+            finish(Err("the worker is closing".into()));
+            return;
+        }
+        match event {
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => {}
+            ResponseEvent::Response(head) => {
+                if let Err(err) = validate_script_head(&head, destination, true, is_module) {
+                    rejected = Some(err.clone());
+                    net.cancel(id);
+                    finish(Err(err));
+                    return;
+                }
+                mime = head.mime;
+                final_url = Some(head.url);
+                headers = head.headers;
+            }
+            ResponseEvent::Data(bytes) => body.extend_from_slice(&bytes),
+            ResponseEvent::Finished { .. } => {
+                let url = final_url.take().unwrap_or_else(|| request_url.clone());
+                finish(Ok(PrefetchedScript {
+                    body: Bytes::from(std::mem::take(&mut body)),
+                    mime: std::mem::take(&mut mime),
+                    url,
+                    headers: std::mem::take(&mut headers),
+                }));
+            }
+            ResponseEvent::Failed(err) => {
+                rejected = Some(err.to_string());
+                finish(Err(err.to_string()));
+            }
+        }
+    });
+    let sink = if record_timing {
+        let initiator = if start.module {
+            crate::resource_timing::Initiator::Script
+        } else {
+            crate::resource_timing::Initiator::Other
+        };
+        crate::resource_timing::timed_sink(page, initiator, &start.url, false, sink)
+    } else {
+        sink
+    };
+    crate::service_worker::route(page, &start.net, id, request, sink);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fetch_script(
     page: &Rc<PageDom>,
     net: &NetClient,
@@ -1958,65 +2166,14 @@ fn fetch_script(
             Ok(ResponseEvent::Response(head)) => {
                 mime = head.mime.clone();
                 final_url = Some(head.url.clone());
-                if !head.status.is_success() && !matches!(head.kind, ResponseKind::Opaque) {
+                if let Err(err) = validate_script_head(&head, destination, main, main_request.is_some_and(|m| m.module)) {
                     net.cancel(id);
-                    return Err(format!("HTTP status {}", head.status.as_u16()));
-                }
-                // Fetch: a script-like response is blocked by nosniff or an
-                // audio/image/video/CSV MIME type (a worker's script, importScripts).
-                if destination.is_script_like()
-                    && pyro_net::script_response_blocked(&head.mime, pyro_net::is_nosniff(&head.headers))
-                {
-                    net.cancel(id);
-                    return Err(format!("MIME type ('{}') is not executable", head.mime));
-                }
-                if main
-                    && matches!(head.url.scheme(), "http" | "https")
-                    && !head.mime.is_empty()
-                    && !pyro_net::is_javascript_mime(&head.mime)
-                    && !(main_request.is_some_and(|m| m.module)
-                        && pyro_net::parse_content_type(&head.mime).0.eq_ignore_ascii_case("application/wasm"))
-                {
-                    net.cancel(id);
-                    return Err(format!("MIME type ('{}') is not executable", head.mime));
+                    return Err(err);
                 }
                 if let Some(main_request) = main_request {
                     *main_request.response_url.borrow_mut() = Some(head.url.clone());
-                }
-                if main {
-                    // The worker global's embedder policy is its script response's (HTML "run a
-                    // worker"); a `data:` script's stays its owner's.
-                    if matches!(head.url.scheme(), "http" | "https") && !main_request.is_some_and(|m| m.inherit_embedder || m.insecure) {
-                        let (policy, reporting) = if main_request.is_some_and(|m| m.coep_only) {
-                            crate::coep_report::obtain_coep(&head.headers, &head.url)
-                        } else {
-                            crate::coep_report::obtain_embedder(&head.headers, &head.url)
-                        };
-                        page.set_embedder_policy(policy);
-                        page.set_embedder_reporting(reporting);
-                    }
-                    if matches!(head.url.scheme(), "http" | "https") {
-                        page.set_referrer_policy_header(pyro_net::ReferrerPolicy::from_header(
-                            head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
-                        ));
-                    }
-                    // The worker's own CSP list is its script's response's (CSP3 §4.2.2).
-                    let (enforce, report_only) = crate::csp::response_policies(&head.headers);
-                    if !enforce.is_empty() || !report_only.is_empty() {
-                        let _ = page.dom.borrow_mut().set_trusted_types_policies(page.document(), &enforce, &report_only);
-                    }
-                    // ... and its `Connection-Allowlist`, which governs the worker's own requests.
-                    let header = |name: &str| {
-                        let values: Vec<&str> = head.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                        (!values.is_empty()).then(|| values.join(", "))
-                    };
-                    let (allow, allow_report_only) = (header("connection-allowlist"), header("connection-allowlist-report-only"));
-                    if allow.is_some() || allow_report_only.is_some() {
-                        page.set_connection_allowlist(pyro_net::connection_allowlist::ConnectionPolicy::from_headers(
-                            allow.as_deref(),
-                            allow_report_only.as_deref(),
-                            &head.url,
-                        ));
+                    if main {
+                        apply_main_response_headers(page, main_request, &head.url, &head.headers);
                     }
                 }
             }

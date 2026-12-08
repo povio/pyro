@@ -693,6 +693,12 @@ impl PolicyList {
         self.inline_check_with(InlineKind::Script, nonce, source, true)
     }
 
+    /// [`PolicyList::inline_check`] for `<script type="speculationrules">` (Speculation Rules,
+    /// CSP integration): script-inserted rule sets are trusted by `'strict-dynamic'`.
+    pub fn speculation_rules_inline_check(&self, nonce: &str, source: &str, script_inserted: bool) -> CheckOutcome {
+        self.inline_check_with(InlineKind::SpeculationRules, nonce, source, script_inserted)
+    }
+
     fn inline_check_with(&self, kind: InlineKind, nonce: &str, source: &str, script_inserted: bool) -> CheckOutcome {
         let mut outcome = CheckOutcome::default();
         let effective = kind.effective_directive();

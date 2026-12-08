@@ -377,6 +377,8 @@ pub struct Resource {
     pub no_vary_search: Option<pyro_net::nvs::NoVarySearch>,
     /// True when the response carries `Supports-Loading-Mode: credentialed-prerender`.
     pub credentialed_prerender: bool,
+    /// True when the response carries `Supports-Loading-Mode: prerender-cross-origin-frames`.
+    pub prerender_cross_origin_frames: bool,
     /// True when the response carries `Cache-Control: no-store`.
     pub cache_control_no_store: bool,
     /// Optional `On-Prefetch-Activation` beacon `(url, origin)` for prerender/prefetch activation.
@@ -1068,6 +1070,7 @@ impl ResourceLoader for NetLoader {
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
             credentialed_prerender: false,
+            prerender_cross_origin_frames: false,
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,
@@ -1333,12 +1336,8 @@ impl ResourceLoader for NetLoader {
                     no_vary_search: document
                         .then(|| pyro_net::nvs::NoVarySearch::from_headers(&h.headers))
                         .filter(|nvs| !nvs.is_default()),
-                    credentialed_prerender: document
-                        && h.headers.get_all("supports-loading-mode").iter().any(|v| {
-                            v.to_str().is_ok_and(|s| {
-                                s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("credentialed-prerender"))
-                            })
-                        }),
+                    credentialed_prerender: document && supports_loading_mode_token(&h.headers, "credentialed-prerender"),
+                    prerender_cross_origin_frames: document && supports_loading_mode_token(&h.headers, "prerender-cross-origin-frames"),
                     cache_control_no_store: document
                         && h.headers.get_all(http::header::CACHE_CONTROL).iter().any(|v| {
                             v.to_str().is_ok_and(|s| {
@@ -1506,6 +1505,7 @@ impl ResourceLoader for NetLoader {
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
             credentialed_prerender: false,
+            prerender_cross_origin_frames: false,
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,
@@ -1608,6 +1608,7 @@ impl ResourceLoader for NetLoader {
                     speculation_rules: Vec::new(),
                     no_vary_search: None,
             credentialed_prerender: false,
+            prerender_cross_origin_frames: false,
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,
@@ -1742,8 +1743,7 @@ impl ResourceLoader for NetLoader {
         // the request before the hop machinery copies it, so the loader-managed hops (a service
         // worker scope, `advance_hop`) keep it as the client's own redirect following does.
         if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
-            let origin = browser.page(request.page).and_then(|p| p.prerender.as_ref()).map(|tag| tag.origin_text());
-            if let Some(origin) = origin {
+            if let Some(origin) = prerender_redirect_origin(browser, request.kind, request.page, req.frame_id.as_deref()) {
                 req.prefetch_redirect_stop = Some(std::sync::Arc::new(pyro_net::PrefetchRedirectStop {
                     site_bound: true,
                     initiator_site: url::Url::parse(&origin).ok().and_then(|u| pyro_net::cookies::partition_key(&u)),
@@ -1782,8 +1782,7 @@ impl ResourceLoader for NetLoader {
         // than its initiator's: the hop would carry credentials nobody asked for (the document is
         // discarded anyway when it ends in another origin, `Browser::prerender_response`).
         if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
-            let origin = browser.page(request.page).and_then(|p| p.prerender.as_ref()).map(|tag| tag.origin_text());
-            if let Some(origin) = origin {
+            if let Some(origin) = prerender_redirect_origin(browser, request.kind, request.page, req.frame_id.as_deref()) {
                 let mut bound = stop.as_deref().cloned().unwrap_or_default();
                 bound.site_bound = true;
                 bound.initiator_site = url::Url::parse(&origin).ok().and_then(|u| pyro_net::cookies::partition_key(&u));
@@ -2219,6 +2218,33 @@ fn js_profiling_policy(headers: &http::HeaderMap) -> bool {
 }
 
 /// The `Origin-Agent-Cluster` response header is the structured-field boolean `?1` (HTML
+/// Returns the prerender initiator origin when a redirect to another origin must stop.
+fn prerender_redirect_origin(
+    browser: &Browser,
+    kind: ResourceKind,
+    page: PageId,
+    frame_id: Option<&str>,
+) -> Option<String> {
+    let allow_cross_origin = kind == ResourceKind::Iframe
+        && browser
+            .page(page)
+            .and_then(|p| {
+                let key = frame_id.and_then(|id| p.frames.key_of(id))?;
+                let parent = p.frames.parent_key(key);
+                p.frames.page_dom(parent)
+            })
+            .is_some_and(|dom| dom.allows_prerender_cross_origin_frames());
+    (!allow_cross_origin)
+        .then(|| browser.page(page).and_then(|p| p.prerender.as_ref()).map(|tag| tag.origin_text()))
+        .flatten()
+}
+
+fn supports_loading_mode_token(headers: &http::HeaderMap, token: &str) -> bool {
+    headers.get_all("supports-loading-mode").iter().any(|v| {
+        v.to_str().is_ok_and(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case(token)))
+    })
+}
+
 /// "obtain a similar-origin window agent": `requestsOAC`); parameters are ignored, and any other
 /// value (`?0`, a malformed one) requests a site-keyed cluster.
 fn origin_agent_cluster_requested(headers: &http::HeaderMap) -> bool {
@@ -2943,6 +2969,7 @@ impl ResourceLoader for StaticLoader {
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
             credentialed_prerender: false,
+            prerender_cross_origin_frames: false,
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,
@@ -4637,6 +4664,7 @@ impl Browser {
             speculation_rules: Vec::new(),
             no_vary_search: None,
             credentialed_prerender: false,
+            prerender_cross_origin_frames: false,
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,
@@ -5256,6 +5284,7 @@ impl Browser {
         }
         // JS Self-Profiling: whether the document may construct a `Profiler` (nothing is started for it before one is).
         page_dom.set_js_profiling(resource.js_profiling && !error_document);
+        page_dom.set_prerender_cross_origin_frames(resource.prerender_cross_origin_frames && !error_document);
         if !error_document {
             page_dom.set_document_policy(
                 resource.doc_policy.policy.as_deref(),
@@ -8883,6 +8912,7 @@ mod disposition_tests {
             speculation_rules: Vec::new(),
             no_vary_search: None,
             credentialed_prerender: false,
+            prerender_cross_origin_frames: false,
             cache_control_no_store: false,
             activation_beacon: None,
             accept_ch: None,

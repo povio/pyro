@@ -781,12 +781,10 @@ impl Browser {
         }
         // CSP: an inline rule set is inline script behaviour (Speculation Rules, "CSP integration"):
         // allowed by the document's `script-src-elem` (or its fallbacks) through a nonce, a hash,
-        // 'unsafe-inline' or 'inline-speculation-rules'; else it is ignored and the violation is
-        // reported at the element. (The strict side of 'strict-dynamic': an inserted rule set gets
-        // no trust from the script that inserted it.)
+        // 'unsafe-inline', 'inline-speculation-rules', or 'strict-dynamic' when script-inserted.
         if let Some(bindings) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
             let nonce = pyro_webapi::csp::element_nonce(&bindings, info.node);
-            if !pyro_webapi::csp::inline_allowed(&bindings, pyro_webapi::csp::InlineKind::SpeculationRules, &nonce, &info.inline_text, Some(info.node)) {
+            if !pyro_webapi::csp::speculation_rules_allowed(&bindings, &nonce, &info.inline_text, info.node, !info.parser_inserted) {
                 return;
             }
         }

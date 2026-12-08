@@ -401,22 +401,37 @@ fn load_config(task: &Rc<Task>, rp: &Url, config_url: &Url, skip_well_known: boo
         return done(Err(late_fail("The identity provider has no registrable domain.")));
     };
     let wanted = config_url.clone();
+    let wk_base = well_known.clone();
     fetch(
         task,
         Kind::Anonymous,
         &well_known,
         None,
         Box::new(move |r| {
-            let listed = match r {
-                Ok((200, body)) => serde_json::from_str::<Json>(&body)
-                    .ok()
-                    .and_then(|j| j.get("provider_urls").cloned())
-                    .map(|list| strings(&list).iter().any(|u| Url::parse(u).is_ok_and(|u| u == wanted)))
-                    .unwrap_or(false),
-                _ => false,
+            let parsed = match r {
+                Ok((200, body)) => serde_json::from_str::<Json>(&body).ok(),
+                _ => None,
             };
+            let listed = parsed
+                .as_ref()
+                .and_then(|j| j.get("provider_urls"))
+                .map(|list| strings(list).iter().any(|u| Url::parse(u).is_ok_and(|u| u == wanted)))
+                .unwrap_or(false);
             if listed {
                 fetch_config(done);
+                return;
+            }
+            let direct = parsed.as_ref().and_then(|j| {
+                let accounts = j.get("accounts_endpoint").and_then(Json::as_str).filter(|s| !s.is_empty())?;
+                let login = j.get("login_url").and_then(Json::as_str).filter(|s| !s.is_empty())?;
+                Some((wk_base.join(accounts).ok()?, wk_base.join(login).ok()?))
+            });
+            if let Some((wk_accounts, wk_login)) = direct {
+                fetch_config(Box::new(move |res| match res {
+                    Ok(cfg) if cfg.accounts.as_ref() == Some(&wk_accounts) && cfg.login == wk_login => done(Ok(cfg)),
+                    Ok(_) => done(Err(late_fail("The config URL is not in the identity provider's well-known file."))),
+                    Err(e) => done(Err(e)),
+                }));
             } else {
                 done(Err(late_fail("The config URL is not in the identity provider's well-known file.")));
             }

@@ -442,6 +442,8 @@ pub struct PageDom {
     /// `prerender` the user has not activated yet). Its visibility state is "hidden" and it has no
     /// focus until [`crate::lifecycle::activate_prerender`].
     prerendering: Cell<bool>,
+    /// True when the document response carried `Supports-Loading-Mode: prerender-cross-origin-frames`.
+    prerender_cross_origin_frames: Cell<bool>,
     /// `PerformanceNavigationTiming.activationStart` (ms since the time origin): 0 until activation.
     activation_start: Cell<f64>,
     /// HTML "post-prerendering activation steps list": work the document's APIs delayed while it was
@@ -1695,6 +1697,7 @@ impl PageDom {
             hidden: Cell::new(false),
             window_hidden: Cell::new(false),
             prerendering: Cell::new(false),
+            prerender_cross_origin_frames: Cell::new(false),
             activation_start: Cell::new(0.0),
             activation_queue: RefCell::new(Vec::new()),
             transition_captures: RefCell::new(None),
@@ -4897,6 +4900,14 @@ impl PageDom {
     /// prerendering navigable); activation clears it ([`crate::lifecycle::activate_prerender`]).
     pub fn set_prerendering(&self, on: bool) {
         self.prerendering.set(on);
+    }
+    /// Records whether this document carried `Supports-Loading-Mode: prerender-cross-origin-frames`.
+    pub fn set_prerender_cross_origin_frames(&self, on: bool) {
+        self.prerender_cross_origin_frames.set(on);
+    }
+    /// Whether child cross-origin iframes may load while this document is prerendering.
+    pub fn allows_prerender_cross_origin_frames(&self) -> bool {
+        self.prerender_cross_origin_frames.get()
     }
     /// `PerformanceNavigationTiming.activationStart` in ms since the time origin; 0 for a document
     /// that was not prerendered.

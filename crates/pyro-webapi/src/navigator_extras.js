@@ -2090,58 +2090,86 @@
       if (!utteranceData.has(utterance)) {
         throw new TypeErrorC("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'.");
       }
-      if (!native.hasStickyActivation() && !native.hasActivation()) {
-        globalThis.setTimeout(() => {
-          utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance, error: 'not-allowed' }));
-        }, 0);
+      const run = () => {
+        if (!native.hasStickyActivation() && !native.hasActivation()) {
+          globalThis.setTimeout(() => {
+            utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance, error: 'not-allowed' }));
+          }, 0);
+          return;
+        }
+        st.queue.push({ utterance, canceled: false, started: false, pausePending: false });
+        scheduleSpeechSynthesisNext(st);
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
         return;
       }
-      st.queue.push({ utterance, canceled: false, started: false, pausePending: false });
-      scheduleSpeechSynthesisNext(st);
+      run();
     }
     cancel() {
       const st = speechSynthData.get(this);
       if (!st) throw illegalOp('cancel', 'SpeechSynthesis');
-      const cur = st.current;
-      st.current = null;
-      st.speaking = false;
-      st.paused = false;
-      st.queue.length = 0;
-      if (cur) {
-        cur.canceled = true;
-        if (cur.started) {
-          globalThis.setTimeout(() => {
-            cur.utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance: cur.utterance, error: 'canceled' }));
-          }, 0);
+      const run = () => {
+        const cur = st.current;
+        st.current = null;
+        st.speaking = false;
+        st.paused = false;
+        st.queue.length = 0;
+        if (cur) {
+          cur.canceled = true;
+          if (cur.started) {
+            globalThis.setTimeout(() => {
+              cur.utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance: cur.utterance, error: 'canceled' }));
+            }, 0);
+          }
         }
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
+        return;
       }
+      run();
     }
     pause() {
       const st = speechSynthData.get(this);
       if (!st) throw illegalOp('pause', 'SpeechSynthesis');
-      const cur = st.current;
-      if (!cur || cur.canceled || st.paused || cur.pausePending) return;
-      cur.pausePending = true;
-      globalThis.setTimeout(() => {
-        if (cur.canceled || st.current !== cur) return;
-        cur.pausePending = false;
-        st.paused = true;
-        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('pause', { utterance: cur.utterance }));
-      }, 0);
+      const run = () => {
+        const cur = st.current;
+        if (!cur || cur.canceled || st.paused || cur.pausePending) return;
+        cur.pausePending = true;
+        globalThis.setTimeout(() => {
+          if (cur.canceled || st.current !== cur) return;
+          cur.pausePending = false;
+          st.paused = true;
+          cur.utterance.dispatchEvent(new SpeechSynthesisEvent('pause', { utterance: cur.utterance }));
+        }, 0);
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
+        return;
+      }
+      run();
     }
     resume() {
       const st = speechSynthData.get(this);
       if (!st) throw illegalOp('resume', 'SpeechSynthesis');
-      const cur = st.current;
-      if (!cur || cur.canceled) return;
-      if (!st.paused && !cur.pausePending) return;
-      globalThis.setTimeout(() => {
-        if (cur.canceled || st.current !== cur) return;
-        st.paused = false;
-        cur.pausePending = false;
-        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('resume', { utterance: cur.utterance }));
-        globalThis.setTimeout(() => finishSpeechSynthesisItem(st, cur), 0);
-      }, 0);
+      const run = () => {
+        const cur = st.current;
+        if (!cur || cur.canceled) return;
+        if (!st.paused && !cur.pausePending) return;
+        globalThis.setTimeout(() => {
+          if (cur.canceled || st.current !== cur) return;
+          st.paused = false;
+          cur.pausePending = false;
+          cur.utterance.dispatchEvent(new SpeechSynthesisEvent('resume', { utterance: cur.utterance }));
+          globalThis.setTimeout(() => finishSpeechSynthesisItem(st, cur), 0);
+        }, 0);
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
+        return;
+      }
+      run();
     }
     getVoices() {
       const st = speechSynthData.get(this);

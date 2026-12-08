@@ -769,21 +769,35 @@ impl Browser {
     /// held until activation (HTML "delay while prerendering").
     pub(crate) fn prerender_gate(&mut self, page: FrameKey, opts: &NavigateOpts, history: HistoryHandling) -> Option<Result<LoaderId, JsError>> {
         let origin = self.page(page.page)?.prerender.as_ref()?.origin.clone();
-        // Any top-level navigation after the first one (the prerender request itself) cancels:
-        // the tab would be labelled with the URL asked for and show another page.
-        if page.child.is_none() && !self.page(page.page)?.nav.is_initial_blank() {
-            self.prerender_discard_later(page.page);
-            return Some(Err(JsError::ContextDestroyed));
-        }
-        let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
-        let opaque_sandbox = page.child.is_some()
-            && self.page(page.page).is_some_and(|p| p.frames.frame(page).is_some_and(|f| f.sandbox.opaque));
-        if url.origin() == origin && !opaque_sandbox {
-            return None;
-        }
+        let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
+        // Same-origin top-level navigation within a prerendering traversable stays prerendering;
+        // any cross-origin (or non-HTTP/HTTPS) top-level navigation after initial commit discards.
         if page.child.is_none() {
+            if self.page(page.page)?.nav.is_initial_blank() {
+                let Some(url) = url else { return None };
+                if url.origin() == origin {
+                    return None;
+                }
+            } else if url.as_ref().is_some_and(|u| u.origin() == origin) {
+                return None;
+            }
             self.prerender_discard_later(page.page);
             return Some(Err(JsError::ContextDestroyed));
+        }
+        let url = url?;
+        let p = self.page(page.page)?;
+        let opaque_sandbox = p.frames.frame(page).is_some_and(|f| f.sandbox.opaque);
+        let parent_key = p.frames.parent_key(page);
+        let same_origin_with_parent = !opaque_sandbox
+            && p.frames
+                .frame(parent_key)
+                .is_some_and(|f| f.origin != "null" && f.origin == url.origin().ascii_serialization());
+        let parent_allows_cross_origin = !opaque_sandbox
+            && p.frames
+                .page_dom(parent_key)
+                .is_some_and(|d| d.allows_prerender_cross_origin_frames());
+        if same_origin_with_parent || parent_allows_cross_origin {
+            return None;
         }
         let root = self.doc(FrameKey::from(page.page))?.main_frame.page_dom.clone()?;
         let (sched, key, held) = (self.sched.clone(), page, opts.clone());
