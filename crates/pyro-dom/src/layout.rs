@@ -4246,6 +4246,8 @@ impl Layout {
             None => self.hit_test_descent(dom, x, y, false, Some(&mut hits)),
         };
         let mut out: Vec<NodeId> = hits.into_iter().flat_map(|hit| hit.chain).collect();
+        let mut seen = rustc_hash::FxHashSet::default();
+        out.retain(|&el| seen.insert(el));
         // pyro: a `::scroll-button()` or `::scroll-marker` painted on top: its originating element comes first.
         if let Some(owner) = self.scroll_button_owner_at(dom, x, y) {
             out.retain(|&el| el != owner);

@@ -1806,7 +1806,10 @@ impl BaseDocument {
         // (CSS Overflow 3 2.2), not the border box.
         // pyro: classic scrollbars: less its scrollbar gutters (the scrollport; Chrome's `scrollWidth`
         // of a box whose content fits is its `clientWidth`).
-        let mut overflow = padding_box(&layout, scale);
+        let is_split = self.nodes[node_id].is_split_inline()
+            || self.nodes[node_id].is_inline_with_only_block_children();
+        let mut overflow = if is_split { Rect::ZERO } else { padding_box(&layout, scale) };
+        let mut has_split_overflow = false;
         if let Some(bars) = self.nodes[node_id].classic_scrollbars() {
             let g = bars.gutters;
             overflow.x0 += g.left as f64 * scale;
@@ -1862,7 +1865,14 @@ impl BaseDocument {
         }) && node_id != self.root_element().id
             && !self.body_overflow_goes_to_viewport(node_id))
         .then_some(layout.padding);
-        // pyro: boxes wholly in the unreachable scrollable overflow region of a scroll container
+        let has_nonzero_padding =
+            layout.padding.left > 0.0 || layout.padding.right > 0.0 || layout.padding.top > 0.0 || layout.padding.bottom > 0.0;
+        let is_self_padded = scroll_padding.is_none()
+            && has_nonzero_padding
+            && !is_split
+            && node_id != self.root_element().id
+            && !self.body_overflow_goes_to_viewport(node_id);
+        let mut self_padded_overflow: Option<Rect> = None;
         // (entirely before the scroll origin in either axis, after transforms / positioning) do not
         // contribute to scrollable overflow (CSS Overflow 3 § 2.2; WPT css-overflow
         // `scrollable-overflow-transform-009`, `overflow-outside-padding`).
@@ -1959,8 +1969,24 @@ impl BaseDocument {
                 } else {
                     child_rect_in_self
                 };
+                let child_rect_in_self = if is_split {
+                    child_rect_in_self
+                } else {
+                    child_rect_in_self
+                };
                 if !is_wholly_unreachable(child_rect_in_self) {
-                    overflow = unite_overflow(overflow, child_rect_in_self);
+                    if is_split {
+                        if child_rect_in_self.width() > 0.0 && child_rect_in_self.height() > 0.0 {
+                            overflow = if has_split_overflow {
+                                overflow.union(child_rect_in_self)
+                            } else {
+                                has_split_overflow = true;
+                                child_rect_in_self
+                            };
+                        }
+                    } else {
+                        overflow = unite_overflow(overflow, child_rect_in_self);
+                    }
                 }
                 if let Some(padding) = scroll_padding {
                     let padded = self.padded_inflow_box(child_id, children, padding, scale);
@@ -1969,6 +1995,22 @@ impl BaseDocument {
                         let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
                         if !is_wholly_unreachable(padded) {
                             overflow = unite_overflow(overflow, padded.union(scrollport));
+                        }
+                    }
+                } else if is_self_padded && !in_columns && !in_vertical_columns && float_clip_bottom.is_none() {
+                    let padded = self.padded_inflow_box(child_id, children, layout.padding, scale);
+                    if padded != Rect::ZERO {
+                        let u = padded.union(scrollport);
+                        if u.width() > 0.0 && u.height() > 0.0 {
+                            // Keep only axes where this non-scroll container actually has padding,
+                            // so zero-padding edges do not absorb margins that collapse outward.
+                            let clipped_axes = Rect::new(
+                                if layout.padding.left > 0.0 { u.x0 } else { scrollport.x0 },
+                                if layout.padding.top > 0.0 { u.y0 } else { scrollport.y0 },
+                                if layout.padding.right > 0.0 { u.x1 } else { scrollport.x1 },
+                                if layout.padding.bottom > 0.0 { u.y1 } else { scrollport.y1 },
+                            );
+                            self_padded_overflow = Some(self_padded_overflow.map_or(clipped_axes, |acc| acc.union(clipped_axes)));
                         }
                     }
                 } else if !in_columns
@@ -2140,6 +2182,10 @@ impl BaseDocument {
             }
         }
         *self.nodes[node_id].scrollable_overflow_mut() = overflow;
+        let self_scroll = self_padded_overflow
+            .map(|p| overflow.union(p))
+            .filter(|&u| u != overflow);
+        self.nodes[node_id].set_self_scroll_overflow(self_scroll);
         let has_ink_overflow = {
             let hoisted = self.nodes[node_id].hoisted_children.borrow();
             let child_ink = layout_children
@@ -2749,8 +2795,14 @@ impl BaseDocument {
         clip_layout_containment: bool,
     ) -> Rect {
         use style::values::computed::Overflow;
-        let border_box = Rect::new(0.0, 0.0, size.width as f64 * scale, size.height as f64 * scale);
-        let mut out = overflow.union(border_box);
+        let is_split = self.nodes[node_id].is_split_inline()
+            || self.nodes[node_id].is_inline_with_only_block_children();
+        let border_box = if is_split {
+            Rect::ZERO
+        } else {
+            Rect::new(0.0, 0.0, size.width as f64 * scale, size.height as f64 * scale)
+        };
+        let mut out = if is_split { overflow } else { overflow.union(border_box) };
         if let Some(style) = self.nodes[node_id].primary_styles() {
             // pyro: layout containment makes the box's overflowing contents ink overflow, and paint
             // containment clips them: neither reaches an ancestor's scrollable overflow (CSS Contain

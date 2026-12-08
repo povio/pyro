@@ -414,6 +414,9 @@ pub struct LayoutData {
     /// positions and sets this (`Node::set_sticky_offset`). Painting applies it.
     pub sticky_offset: crate::Point<f64>,
     pub scrollable_overflow: KurboRect,
+    /// pyro: CSSOM `scrollWidth`/`scrollHeight` area (device px) when a non-scroll container's
+    /// direct in-flow children extend its own padding beyond [`Self::scrollable_overflow`].
+    pub self_scroll_overflow: Option<KurboRect>,
     /// pyro: a bound of what hit testing finds in this box's subtree
     /// (device px, its own coordinates, like `scrollable_overflow`): the
     /// scrollable overflow with the boxes and lines of no area that it drops
@@ -472,6 +475,7 @@ impl LayoutData {
             scroll_offset: crate::Point::ZERO,
             sticky_offset: crate::Point::ZERO,
             scrollable_overflow: KurboRect::ZERO,
+            self_scroll_overflow: None,
             hit_overflow: KurboRect::ZERO,
             hit_stale: true,
             rounded_from: None,

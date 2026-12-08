@@ -862,6 +862,17 @@ impl Node {
         &mut self.layout_data_mut().scrollable_overflow
     }
 
+    #[inline]
+    pub fn scroll_area_overflow(&self) -> KurboRect {
+        let data = self.layout_data();
+        data.self_scroll_overflow.unwrap_or(data.scrollable_overflow)
+    }
+
+    #[inline]
+    pub fn set_self_scroll_overflow(&mut self, rect: Option<KurboRect>) {
+        self.layout_data_mut().self_scroll_overflow = rect;
+    }
+
     /// pyro: see `LayoutData::hit_overflow`.
     #[inline]
     pub fn hit_overflow(&self) -> &KurboRect {
@@ -1731,6 +1742,12 @@ impl Node {
     /// fragments, so it paints no box of its own.
     pub fn is_split_inline(&self) -> bool {
         self.flags.contains(NodeFlags::IS_SPLIT_INLINE)
+    }
+
+    /// Whether this anonymous block holds the inline head or tail of a split inline box.
+    pub fn is_split_edge(&self) -> bool {
+        self.flags
+            .intersects(NodeFlags::ENDS_WITH_SPLIT_HEAD | NodeFlags::STARTS_WITH_SPLIT_TAIL)
     }
 
     /// pyro: whether the child at `index` of this anonymous block (of `len` children) stands for a

@@ -1120,7 +1120,7 @@ impl Geometry {
         let client_width = (l.size.width - l.border.left - l.border.right - l.scrollbar_size.width).max(0.0) as f64;
         let client_height = (l.size.height - l.border.top - l.border.bottom - l.scrollbar_size.height).max(0.0) as f64;
         // Scrollable overflow is kept in device px.
-        let o = node.scrollable_overflow().scale_from_origin(1.0 / doc.viewport().scale_f64());
+        let o = node.scroll_area_overflow().scale_from_origin(1.0 / doc.viewport().scale_f64());
         // A box whose scroll origin is at the end of an axis (Taffy's scrollable overflow carries
         // it: `direction: rtl`, `row-reverse`, `column-reverse`, `wrap-reverse`) scrolls over the
         // overflow on its start side, from the padding box's end edge; one at the start, over
@@ -2191,59 +2191,96 @@ impl Geometry {
                 fixed: e.fixed,
             });
         }
-        if !self.in_layout_tree(doc, id) {
-            let style = style?;
-            let (b, p, m) = (style.get_border(), style.get_padding(), style.get_margin());
-            let border = [
-                used_border(&b.border_top_width, b.border_top_style),
-                used_border(&b.border_right_width, b.border_right_style),
-                used_border(&b.border_bottom_width, b.border_bottom_style),
-                used_border(&b.border_left_width, b.border_left_style),
-            ];
-            let padding =
-                [side(&p.padding_top.0), side(&p.padding_right.0), side(&p.padding_bottom.0), side(&p.padding_left.0)];
-            let margin_side = |v: &style::values::computed::Margin| match v {
-                style::values::generics::length::GenericMargin::LengthPercentage(lp) => side(lp),
-                _ => 0.0,
-            };
-            let margin = [0.0, margin_side(&m.margin_right), 0.0, margin_side(&m.margin_left)];
-            let mut lines: Vec<(Affine, Rect)> = Vec::new();
-            let mut last_line = usize::MAX;
-            self.inline_items(doc, id, &mut |origin, line, r| {
-                if line == last_line {
-                    if let Some((first_origin, acc)) = lines.last_mut() {
-                        let [_, _, _, _, first_x, first_y] = first_origin.as_coeffs();
-                        let [_, _, _, _, x, y] = origin.as_coeffs();
-                        let delta = first_origin.inverse() * kurbo::Point::new(x, y);
-                        let shifted = if x == first_x && y == first_y { r } else { r + delta.to_vec2() };
-                        *acc = acc.union(shifted);
+        let is_split = node.is_split_inline();
+        if !self.in_layout_tree(doc, id) || is_split {
+            if let Some(style) = style {
+                let (b, p, m) = (style.get_border(), style.get_padding(), style.get_margin());
+                let border = [
+                    used_border(&b.border_top_width, b.border_top_style),
+                    used_border(&b.border_right_width, b.border_right_style),
+                    used_border(&b.border_bottom_width, b.border_bottom_style),
+                    used_border(&b.border_left_width, b.border_left_style),
+                ];
+                let padding =
+                    [side(&p.padding_top.0), side(&p.padding_right.0), side(&p.padding_bottom.0), side(&p.padding_left.0)];
+                let margin_side = |v: &style::values::computed::Margin| match v {
+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => side(lp),
+                    _ => 0.0,
+                };
+                let margin = [0.0, margin_side(&m.margin_right), 0.0, margin_side(&m.margin_left)];
+                let mut lines: Vec<(Affine, Rect)> = Vec::new();
+                let mut last_line = usize::MAX;
+                let push_line = |lines: &mut Vec<(Affine, Rect)>, last_line: &mut usize, origin: Affine, line: usize, r: Rect| {
+                    if line == *last_line {
+                        if let Some((first_origin, acc)) = lines.last_mut() {
+                            let [_, _, _, _, first_x, first_y] = first_origin.as_coeffs();
+                            let [_, _, _, _, x, y] = origin.as_coeffs();
+                            let delta = first_origin.inverse() * kurbo::Point::new(x, y);
+                            let shifted = if x == first_x && y == first_y { r } else { r + delta.to_vec2() };
+                            *acc = acc.union(shifted);
+                        }
+                    } else {
+                        *last_line = line;
+                        lines.push((origin, r));
+                    }
+                };
+                let collect_ok = if is_split {
+                    if let Some((roots, _)) = find_inline_roots(doc, id) {
+                        let mut line_base = 0;
+                        for root_id in roots {
+                            let before = lines.len();
+                            let added = self
+                                .root_inline_items(doc, id, root_id, line_base, &mut |origin, line, r| {
+                                    push_line(&mut lines, &mut last_line, origin, line, r);
+                                })
+                                .unwrap_or(0);
+                            line_base += added;
+                            if lines.len() == before && doc.get_node(root_id).is_some_and(|n| n.is_split_edge()) {
+                                if let Some(pb) = self.laid_out(doc, root_id) {
+                                    let (x, y) = (pb.x + pb.border[3] + pb.padding[3], pb.y + pb.border[0] + pb.padding[0]);
+                                    last_line = usize::MAX;
+                                    lines.push((Affine::IDENTITY, Rect::new(x, y, x, y)));
+                                }
+                            }
+                        }
+                        lines.len() >= 2
+                    } else {
+                        false
                     }
                 } else {
-                    last_line = line;
-                    lines.push((origin, r));
+                    self.inline_items(doc, id, &mut |origin, line, r| {
+                        push_line(&mut lines, &mut last_line, origin, line, r);
+                    })
+                    .is_some()
+                };
+                if collect_ok {
+                    let count = lines.len();
+                    let fragments: Vec<[f64; 8]> = lines
+                        .into_iter()
+                        .map(|(origin, r)| {
+                            let r = Rect::new(r.x0, r.y0 - border[0] - padding[0], r.x1, r.y1 + border[2] + padding[2]);
+                            quad(origin, r)
+                        })
+                        .collect();
+                    if let Some(bounds) = fragments.iter().map(quad_bounds).reduce(|a, b| a.union(b)) {
+                        let fixed = self.transform(doc, id).is_some_and(|(_, fixed)| fixed);
+                        return Some(BoxQuads {
+                            border: quad(Affine::IDENTITY, bounds),
+                            transformed: false,
+                            border_widths: border,
+                            padding,
+                            margin,
+                            width: bounds.width(),
+                            height: bounds.height(),
+                            fragments: if count > 1 { fragments } else { Vec::new() },
+                            fixed,
+                        });
+                    }
                 }
-            })?;
-            let count = lines.len();
-            let fragments: Vec<[f64; 8]> = lines
-                .into_iter()
-                .map(|(origin, r)| {
-                    let r = Rect::new(r.x0, r.y0 - border[0] - padding[0], r.x1, r.y1 + border[2] + padding[2]);
-                    quad(origin, r)
-                })
-                .collect();
-            let bounds = fragments.iter().map(quad_bounds).reduce(|a, b| a.union(b))?;
-            let fixed = self.transform(doc, id).is_some_and(|(_, fixed)| fixed);
-            return Some(BoxQuads {
-                border: quad(Affine::IDENTITY, bounds),
-                transformed: false,
-                border_widths: border,
-                padding,
-                margin,
-                width: bounds.width(),
-                height: bounds.height(),
-                fragments: if count > 1 { fragments } else { Vec::new() },
-                fixed,
-            });
+            }
+            if !self.in_layout_tree(doc, id) {
+                return None;
+            }
         }
         let l = doc.physical_unrounded_layout(id);
         let margin = [l.margin.top, l.margin.right, l.margin.bottom, l.margin.left].map(f64::from);
