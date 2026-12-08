@@ -1189,7 +1189,7 @@ fn copied_element_style(dom: &Dom, layout: Option<&pyro_dom::layout::Layout>, el
 pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<String> {
     // Preserve inline styles and inline formatting tags declared on enclosing inline ancestors
     // (e.g. selecting the text inside `<span style="font-weight: bold;">` or `<b>`) with their computed values.
-    let (wrapper_style, wrapper_tags, element_styles) = {
+    let (wrapper_style, wrapper_tags, mathml_tags, element_styles) = {
         let dom = page.dom.borrow();
         let layout = page.try_layout();
         let common = common_ancestor(&dom, start.0, end.0).ok();
@@ -1199,8 +1199,20 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
         });
         let mut decls = Vec::new();
         let mut tags = Vec::new();
+        let mut math_tags = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(cur) = el {
+            if dom.element(cur).is_ok_and(|e| e.namespace() == &markup5ever::ns!(mathml)) {
+                if Some(cur) != host {
+                    math_tags.push(crate::editing::local(&dom, cur));
+                }
+                if crate::editing::local(&dom, cur) == "math" {
+                    el = dom.parent_element(cur).ok().flatten();
+                    continue;
+                }
+                el = dom.parent_element(cur).ok().flatten();
+                continue;
+            }
             if crate::editing::is_block(&dom, cur) || Some(cur) == host {
                 break;
             }
@@ -1232,7 +1244,7 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
             .into_iter()
             .map(|src| copied_element_style(&dom, layout.as_deref(), src))
             .collect();
-        (format_copy_style(decls), tags, styles)
+        (format_copy_style(decls), tags, math_tags, styles)
     };
     let mut dom = page.dom.borrow_mut();
     let frag = contents(&mut dom, start, end, false).ok()?;
@@ -1241,6 +1253,9 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
         .ok()?
         .filter(|&n| dom.node_type(n).ok() == Some(NodeType::Element))
         .collect();
+    let frag_has_mathml = frag_els
+        .iter()
+        .any(|&n| dom.element(n).is_ok_and(|e| e.namespace() == &markup5ever::ns!(mathml)));
     if frag_els.len() == element_styles.len() {
         for (n, opt) in frag_els.into_iter().zip(element_styles) {
             if let Some(style) = opt {
@@ -1260,8 +1275,32 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
             let _ = if style.is_empty() { dom.remove_attribute(n, "style").map(|_| ()) } else { dom.set_attribute(n, "style", &style) };
         }
     }
+    if !mathml_tags.is_empty() || frag_has_mathml {
+        let ws_nodes: Vec<NodeId> = dom
+            .descendants(frag)
+            .ok()?
+            .filter(|&n| {
+                dom.node_type(n).ok() == Some(NodeType::Text)
+                    && dom.char_data(n).is_ok_and(|s| s.chars().all(char::is_whitespace))
+                    && dom.parent_element(n).ok().flatten().is_some_and(|p| {
+                        dom.element(p).is_ok_and(|e| {
+                            e.namespace() == &markup5ever::ns!(mathml)
+                                && !matches!(&**e.local_name(), "mi" | "mn" | "mo" | "ms" | "mtext")
+                        })
+                    })
+            })
+            .collect();
+        for n in ws_nodes {
+            if let Ok(Some(p)) = dom.parent(n) {
+                let _ = dom.remove_child(p, n);
+            }
+        }
+    }
     let mut html = dom.inner_html(frag).ok()?;
     if !html.is_empty() {
+        for tag in mathml_tags {
+            html = format!("<{tag}>{html}</{tag}>");
+        }
         if let Some(style) = wrapper_style {
             html = format!("<span style=\"{}\">{html}</span>", style.replace('&', "&amp;").replace('"', "&quot;"));
         }
