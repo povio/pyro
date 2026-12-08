@@ -1671,7 +1671,23 @@ fn transitions_from_changes(
         };
         let (before, now) = anchor_px_styles(style, el, before, now, evals.remove(&el));
         before_nodes.insert(el, before.clone());
-        let (was_none, is_none) = (displays_none(&before), displays_none(&now));
+        let picker_hidden = enclosing_select_picker(dom, el).map(|select| {
+            let was = state
+                .picker_before
+                .borrow()
+                .get(&select)
+                .is_none_or(|p| !pyro_dom::timing::generates_pseudo_box_for(PseudoElement::PickerSelect, p));
+            let now_style = style.pseudo_style(dom, select, PseudoElement::PickerSelect, false);
+            let now = now_style.as_ref().is_none_or(|p| {
+                !pyro_dom::timing::generates_pseudo_box_for(PseudoElement::PickerSelect, p)
+                    && !transitions_display_for(dom, style, &rules, select, Some(PseudoElement::PickerSelect), p)
+            });
+            (was, now)
+        });
+        let (was_none, is_none) = (
+            displays_none(&before) || picker_hidden.is_some_and(|(w, _)| w),
+            displays_none(&now) || picker_hidden.is_some_and(|(_, n)| n),
+        );
         let prev_len = starting.timelines.len();
         if !was_none && !is_none {
             let (suppressed, resampled) = ancestor_suppression(&starting, &active_nodes, &before_nodes, el, None, &before, &now);
@@ -1826,27 +1842,36 @@ fn transitions_from_changes(
                 continue;
             };
             let prev = state.picker_before.borrow_mut().insert(el, p_now.clone());
-            if let Some(p_before) = prev {
-                if generates(PseudoElement::PickerSelect, &p_before)
-                    && (generates(PseudoElement::PickerSelect, &p_now)
-                        || transitions_display_for(dom, style, &rules, el, Some(PseudoElement::PickerSelect), &p_now))
+            let now_shown = generates(PseudoElement::PickerSelect, &p_now);
+            let before = match prev {
+                Some(p_before)
+                    if generates(PseudoElement::PickerSelect, &p_before)
+                        && (now_shown
+                            || transitions_display_for(dom, style, &rules, el, Some(PseudoElement::PickerSelect), &p_now)) =>
                 {
-                    let empty = FxHashSet::default();
-                    start_transitions_of(
-                        state,
-                        dom,
-                        style,
-                        &rules,
-                        el,
-                        Some(PseudoElement::PickerSelect),
-                        &p_before,
-                        &p_now,
-                        now_ms,
-                        &empty,
-                        None,
-                        &mut starting,
-                    );
+                    Some(p_before)
                 }
+                _ if now_shown => style
+                    .pseudo_starting_style(dom, el, PseudoElement::PickerSelect)
+                    .filter(|start| generates(PseudoElement::PickerSelect, start)),
+                _ => None,
+            };
+            if let Some(p_before) = before {
+                let empty = FxHashSet::default();
+                start_transitions_of(
+                    state,
+                    dom,
+                    style,
+                    &rules,
+                    el,
+                    Some(PseudoElement::PickerSelect),
+                    &p_before,
+                    &p_now,
+                    now_ms,
+                    &empty,
+                    None,
+                    &mut starting,
+                );
             }
         }
     }
@@ -2827,6 +2852,18 @@ fn pseudo_name(pseudo: Option<PseudoElement>) -> &'static str {
 /// Whether `el` is not rendered (`display: none` or no style): its pseudo-elements have no boxes.
 fn displays_none_or_hidden(dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine, el: NodeId) -> bool {
     style.stylo_style(dom, el).is_none_or(|s| displays_none(&s))
+}
+
+/// The enclosing `<select>` whose `::picker(select)` wraps `el` (a non-invoker descendant).
+fn enclosing_select_picker(dom: &pyro_dom::Dom, el: NodeId) -> Option<NodeId> {
+    let mut cur = pyro_dom::style::flat_tree_parent_element_id(dom, el);
+    while let Some(anc) = cur {
+        if dom.is_select_dropdown_box(anc) && !dom.is_select_invoker_descendant(anc, el) {
+            return Some(anc);
+        }
+        cur = pyro_dom::style::flat_tree_parent_element_id(dom, anc);
+    }
+    None
 }
 
 /// The style of an animation's target: the element's, or its `pseudo`'s.

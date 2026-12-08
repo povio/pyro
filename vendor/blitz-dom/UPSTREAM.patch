@@ -1947,7 +1947,7 @@ diff --git a/packages/blitz-dom/src/animation.rs b/packages/blitz-dom/src/animat
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/animation.rs
-@@ -0,0 +1,2377 @@
+@@ -0,0 +1,2385 @@
 +//! pyro: animated values the embedder samples into the cascade.
 +//!
 +//! pyro keeps the timing of every animation (CSS animations, CSS transitions
@@ -2900,6 +2900,10 @@ new file mode 100644
 +            let which = &style::selector_parser::PseudoElement::Backdrop;
 +            let style = self.pseudo_element_style_in_tree(id, which, false, false)?;
 +            (which, style)
++        } else if pseudo == 5 {
++            let which = &style::selector_parser::PseudoElement::PickerSelect;
++            let style = self.pseudo_element_style_in_tree(id, which, false, false)?;
++            (which, style)
 +        } else {
 +            let which = PSEUDOS.get(usize::from(pseudo.checked_sub(1)?))?;
 +            let style = node.borrow_data()?.styles.pseudos.get(which).cloned()?;
@@ -3309,9 +3313,6 @@ new file mode 100644
 +                }
 +            }
 +        }
-+        if sync_select_pseudos {
-+            crate::layout::construct::sync_base_select_pseudos(self, id);
-+        }
 +        let Some(node) = self.nodes.get_mut(id) else {
 +            return;
 +        };
@@ -3343,7 +3344,14 @@ new file mode 100644
 +            node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
 +            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
 +            node.mark_damaged();
++            sync_select_pseudos = true;
 +        }
++        if sync_select_pseudos {
++            crate::layout::construct::sync_base_select_pseudos(self, id);
++        }
++        let Some(node) = self.nodes.get_mut(id) else {
++            return;
++        };
 +        let Some(data) = node.element_data_mut() else {
 +            return;
 +        };

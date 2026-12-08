@@ -950,6 +950,10 @@ impl BaseDocument {
             let which = &style::selector_parser::PseudoElement::Backdrop;
             let style = self.pseudo_element_style_in_tree(id, which, false, false)?;
             (which, style)
+        } else if pseudo == 5 {
+            let which = &style::selector_parser::PseudoElement::PickerSelect;
+            let style = self.pseudo_element_style_in_tree(id, which, false, false)?;
+            (which, style)
         } else {
             let which = PSEUDOS.get(usize::from(pseudo.checked_sub(1)?))?;
             let style = node.borrow_data()?.styles.pseudos.get(which).cloned()?;
@@ -1359,9 +1363,6 @@ impl BaseDocument {
                 }
             }
         }
-        if sync_select_pseudos {
-            crate::layout::construct::sync_base_select_pseudos(self, id);
-        }
         let Some(node) = self.nodes.get_mut(id) else {
             return;
         };
@@ -1393,7 +1394,14 @@ impl BaseDocument {
             node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
+            sync_select_pseudos = true;
         }
+        if sync_select_pseudos {
+            crate::layout::construct::sync_base_select_pseudos(self, id);
+        }
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
         let Some(data) = node.element_data_mut() else {
             return;
         };

@@ -1446,18 +1446,28 @@ impl Source {
                             if !pyro_dom::animation::is_inherited_longhand(&cur_style, prop) {
                                 return None;
                             }
-                            let next_el = match cur_pseudo {
-                                Some(_) => cur_el,
-                                None => pyro_dom::style::flat_tree_parent_element_id(&dom, cur_el)?,
+                            let (next_el, next_pseudo) = match cur_pseudo {
+                                Some(_) => (cur_el, None),
+                                None => {
+                                    let parent = pyro_dom::style::flat_tree_parent_element_id(&dom, cur_el)?;
+                                    if dom.is_select_dropdown_box(parent) && !dom.is_select_invoker_descendant(parent, cur_el) {
+                                        (parent, Some(pyro_dom::style::PseudoElement::PickerSelect))
+                                    } else {
+                                        (parent, None)
+                                    }
+                                }
                             };
                             if let Some(t) = transitions.iter().rev().find(|t| {
-                                t.is_live() && t.el() == next_el && t.pseudo().is_none() && matches_prop(t, prop)
+                                t.is_live() && t.el() == next_el && t.pseudo() == next_pseudo && matches_prop(t, prop)
                             }) {
                                 return Some(t);
                             }
-                            cur_style = style_engine.stylo_style(&dom, next_el)?;
+                            cur_style = match next_pseudo {
+                                Some(p) => style_engine.pseudo_style(&dom, next_el, p, false)?,
+                                None => style_engine.stylo_style(&dom, next_el)?,
+                            };
                             cur_el = next_el;
-                            cur_pseudo = None;
+                            cur_pseudo = next_pseudo;
                         }
                     };
                     if components.is_none() {

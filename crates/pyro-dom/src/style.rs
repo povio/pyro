@@ -1607,8 +1607,8 @@ impl StyleEngine {
             PseudoElement::Before => 1,
             PseudoElement::After => 2,
             PseudoElement::Backdrop => 4,
+            PseudoElement::PickerSelect => 5,
             PseudoElement::Marker
-            | PseudoElement::PickerSelect
             | PseudoElement::FirstLetter
             | PseudoElement::FirstLine => return None,
         };

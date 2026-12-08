@@ -740,7 +740,7 @@ impl Dom {
             .collect()
     }
 
-    fn is_select_invoker_descendant(&self, select: NodeId, node: NodeId) -> bool {
+    pub fn is_select_invoker_descendant(&self, select: NodeId, node: NodeId) -> bool {
         if node == select {
             return true;
         }
