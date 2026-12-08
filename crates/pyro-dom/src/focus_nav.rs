@@ -633,49 +633,6 @@ impl<'a> FocusNavigation<'a> {
             }
             return target == Some(i);
         }
-        if self.html_local(i) == Some(&local_name!("menuitem")) {
-            let mut a = self.n(i).parent;
-            let mut menubar = NIL;
-            while a != NIL {
-                match self.html_local(a).map(|l| &**l) {
-                    Some("menulist") => return true,
-                    Some("menubar") => { menubar = a; break; }
-                    _ => a = self.n(a).parent,
-                }
-            }
-            if menubar == NIL {
-                return true;
-            }
-            if let Some(target) = self.radio_targets.borrow().get(&i) {
-                return *target == Some(i);
-            }
-            let mut items = Vec::new();
-            let mut stack = vec![menubar];
-            let mut sub = Vec::new();
-            while let Some(node) = stack.pop() {
-                sub.clear();
-                let mut c = self.n(node).first_child;
-                while c != NIL {
-                    if !self.html_local(c).is_some_and(|l| &**l == "menulist") {
-                        if self.html_local(c) == Some(&local_name!("menuitem")) {
-                            items.push(c);
-                        }
-                        sub.push(c);
-                    }
-                    c = self.n(c).next;
-                }
-                stack.extend(sub.iter().rev().copied());
-            }
-            let target = items
-                .iter()
-                .copied()
-                .find(|&m| area(self.id_of(m)) && self.tabindex_attr(m).unwrap_or(0) >= 0);
-            let mut targets = self.radio_targets.borrow_mut();
-            for &m in &items {
-                targets.insert(m, target);
-            }
-            return target == Some(i);
-        }
         let radio = self.html_local(i) == Some(&local_name!("input"))
             && self.input_type_idx(i) == crate::forms::InputType::Radio;
         if !radio {
