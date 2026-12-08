@@ -372,6 +372,9 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
             None => match name {
                 "fullscreen" if container.allowfullscreen => true,
                 "payment" if container.allowpaymentrequest => true,
+                // Autoplay's declared policy (`Permissions-Policy: autoplay=*`) delegates to
+                // child frames even when the container omits `allow="autoplay"`.
+                "autoplay" if parent_policy.declared.contains_key("autoplay") => true,
                 _ => match default {
                     DefaultAllowlist::Star => true,
                     DefaultAllowlist::SelfOrigin => {

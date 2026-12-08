@@ -545,9 +545,10 @@ pub fn refresh_frame_rendered(page: &Rc<PageDom>) {
 /// autoplay check, which Chrome gates by the same flag).
 pub(crate) fn autoplay_allowed(page: &PageDom) -> bool {
     static NO_GESTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    page.has_sticky_activation()
-        || *NO_GESTURE
-            .get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required"))
+    page.autoplay_policy_allowed()
+        && (page.has_sticky_activation()
+            || *NO_GESTURE
+                .get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required")))
 }
 
 /// Sets the element's delaying-the-load-event flag.

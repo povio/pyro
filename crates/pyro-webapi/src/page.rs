@@ -1864,6 +1864,13 @@ impl PageDom {
     pub fn media_while_hidden_allowed(&self) -> bool {
         crate::permissions_policy::feature_allowed(self, "media-playback-while-not-visible")
     }
+    /// Whether the document's permissions policy allows `autoplay`.
+    ///
+    /// Top-level documents are never blocked by `Permissions-Policy: autoplay=()`
+    /// (the policy only governs child frames).
+    pub fn autoplay_policy_allowed(&self) -> bool {
+        !self.is_child_frame() || crate::permissions_policy::feature_allowed(self, "autoplay")
+    }
     pub fn context_services(&self) -> Rc<crate::navigator_extras::ContextServices> {
         self.context_services.borrow().clone()
     }
