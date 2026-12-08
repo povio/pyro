@@ -719,7 +719,18 @@ pub fn post_message_to_self<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::
     let call = crate::window_message::post_message_args(s, a, &key)?;
     let realm = page.main_world_realm().unwrap_or_else(|| s.realm());
     let deliver = call.target_origin.allows(&key);
-    crate::window_message::send_window_message(s, call.message, call.options, page, &realm, Some(key), None, deliver, call.delegate)
+    crate::window_message::send_window_message(
+        s,
+        call.message,
+        call.options,
+        page,
+        &realm,
+        Some(key),
+        None,
+        deliver,
+        call.delegate,
+        call.activation,
+    )
 }
 
 /// A Window [SameObject] attribute value for this realm: looked up by

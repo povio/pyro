@@ -677,20 +677,9 @@ pub(crate) fn import_port<'s>(s: &Scope<'s>, transit: &TransitEnd) -> JsResult<(
 /// service worker container or global), its `ports` the MessagePorts it
 /// transferred, or `messageerror` if it cannot be deserialized into `s`'s
 /// realm. Nothing fires once the realm is terminating.
-/// [`fire_wire_message_with_activation`] with the `source` window the event reports, resolved in the realm
-/// reading `event.source` (`None`: null).
-pub(crate) fn fire_wire_message_from(
-    s: &Scope<'_>,
-    page: &Rc<PageDom>,
-    target: TargetKey,
-    message: &crate::structured_clone::WireMessage,
-    origin: Option<String>,
-    source: Option<crate::event::MessageSource>,
-) {
-    fire_wire_message_with_activation(s, page, target, message, origin, source, None);
-}
-
-/// [`fire_wire_message_from`] with an optional `UserActivation` snapshot (`(is_active, has_been_active)`).
+/// Decodes `message` in `s` and dispatches a `message` (or `messageerror`)
+/// event with optional `source` window (`None`: null) and `UserActivation`
+/// snapshot (`(is_active, has_been_active)`).
 pub(crate) fn fire_wire_message_with_activation(
     s: &Scope<'_>,
     page: &Rc<PageDom>,

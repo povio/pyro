@@ -608,7 +608,7 @@ impl PopupData {
         if !call.target_origin.allows(&page.origin_key()) {
             return Ok(());
         }
-        deliver_message(&page, message, sender, call.delegate);
+        deliver_message(&page, message, sender, call.delegate, call.activation);
         Ok(())
     }
 }
@@ -619,6 +619,7 @@ pub(crate) fn deliver_message(
     message: crate::structured_clone::WireMessage,
     origin: String,
     delegate: Option<String>,
+    activation: Option<(bool, bool)>,
 ) {
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
@@ -639,7 +640,15 @@ pub(crate) fn deliver_message(
                 Some(hooks) => hooks.opener_window(s),
                 None => Ok(s.null()),
             });
-        crate::message_channel::fire_wire_message_from(&scope, &page, window, &message, Some(origin), Some(source));
+        crate::message_channel::fire_wire_message_with_activation(
+            &scope,
+            &page,
+            window,
+            &message,
+            Some(origin),
+            Some(source),
+            activation,
+        );
     }));
 }
 

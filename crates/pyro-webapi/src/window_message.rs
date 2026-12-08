@@ -43,12 +43,19 @@ pub struct PostMessageCall<'s> {
     pub target_origin: TargetOrigin,
     pub options: Value<'s>,
     pub delegate: Option<String>,
+    pub activation: Option<(bool, bool)>,
+}
+
+fn incumbent_page(s: &Scope<'_>) -> Option<Rc<PageDom>> {
+    pyro_js::entry_realm()
+        .and_then(|r| r.scope().ok().and_then(|sc| crate::target::page_of(&sc).ok()))
+        .or_else(|| crate::target::page_of(s).ok())
 }
 
 /// Consumes the sender's transient user activation when initiating capability delegation.
 pub fn consume_delegated_activation(s: &Scope<'_>, delegate: Option<&str>) {
     if delegate.is_some() {
-        if let Ok(sender) = crate::target::page_of(s) {
+        if let Some(sender) = incumbent_page(s) {
             sender.consume_transient_activation();
         }
     }
@@ -70,6 +77,7 @@ pub fn post_message_args<'s>(
     // argument is the options dictionary, anything else the target origin.
     let second = a.get(1);
     let mut delegate = None;
+    let mut activation = None;
     let (text, options) = if a.len() >= 3 {
         let transfer = a.get(2);
         let options = if transfer.is_undefined() {
@@ -86,6 +94,12 @@ pub fn post_message_args<'s>(
         let t = o.get_atom("targetOrigin")?;
         let d = o.get_atom("delegate")?;
         let target_text = if t.is_undefined() { "/".to_owned() } else { crate::util::dom_string(t)? };
+        if o.get_atom("includeUserActivation")?.to_bool() {
+            activation = Some(
+                incumbent_page(s)
+                    .map_or((false, false), |p| (p.has_transient_activation(), p.has_dom_sticky_activation())),
+            );
+        }
         if !d.is_undefined() {
             let cap = crate::util::dom_string(d)?;
             if !matches!(cap.as_str(), "fullscreen" | "payment" | "display-capture") {
@@ -100,7 +114,7 @@ pub fn post_message_args<'s>(
                     "Capability delegation is not allowed when targetOrigin is '*'.",
                 ));
             }
-            let active = crate::target::page_of(s).is_ok_and(|p| p.has_transient_activation());
+            let active = incumbent_page(s).is_some_and(|p| p.has_transient_activation());
             if !active {
                 return Err(JsError::dom(
                     "NotAllowedError",
@@ -128,7 +142,7 @@ pub fn post_message_args<'s>(
             }
         }
     };
-    Ok(PostMessageCall { message: a.get(0), target_origin: origin, options, delegate })
+    Ok(PostMessageCall { message: a.get(0), target_origin: origin, options, delegate, activation })
 }
 
 /// Serializes `message` with `options` (`{transfer}`) into `realm`, the
@@ -160,6 +174,7 @@ impl Drop for PendingMessage {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn send_window_message<'s>(
     s: &Scope<'s>,
     message: Value<'s>,
@@ -170,6 +185,7 @@ pub fn send_window_message<'s>(
     source: Option<MessageSource>,
     deliver: bool,
     delegate: Option<String>,
+    activation: Option<(bool, bool)>,
 ) -> JsResult<()> {
     let rs = realm.scope()?;
     let payload = if message.as_object().is_none() && options.is_nullish() {
@@ -202,11 +218,20 @@ pub fn send_window_message<'s>(
         if ty == "message" && delegate.as_deref() == Some("fullscreen") {
             page.grant_delegated_fullscreen();
         }
+        let activation_val = (ty == "message")
+            .then_some(activation)
+            .flatten()
+            .and_then(|(is_active, has_been_active)| {
+                crate::user_activation::snapshot(&scope, is_active, has_been_active)
+                    .ok()
+                    .map(|v| Persistent::new(&scope, v))
+            });
         let ev = EventCore::trusted(&page, EventInterface::MessageEvent, ty, false, false);
         {
             let mut f = ev.fields.borrow_mut();
             f.message_data = data;
             f.message_ports = ports;
+            f.message_user_activation = activation_val;
             if let Some(key) = origin_key {
                 f.set_sender_origin(key);
             } else {

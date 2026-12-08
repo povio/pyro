@@ -1005,7 +1005,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     let origin = worker_origin.clone().or_else(|| Some(start.url.origin().ascii_serialization()));
     let realm = engine.create_realm(RealmOptions { name: String::new(), global_class: Some(class), origin })?;
     let secure = pyro_net::is_potentially_trustworthy_url(&url)
-        && (start.creator_secure || start.shared_worker || start.service.is_some());
+        && (start.creator_secure || start.service.is_some());
     page.set_cross_origin_isolated(
         secure
             && url.scheme() != "data"
@@ -1130,7 +1130,7 @@ fn load_main_script(page: &Rc<PageDom>, start: &WorkerStart) -> (Option<String>,
         response_url: RefCell::new(None),
         inherit_embedder: !start.shared_worker && (start.embedder_reporting.dip || start.embedder_reporting.report_only_dip),
         coep_only: start.shared_worker,
-        insecure: !(pyro_net::is_potentially_trustworthy_url(&start.url) && (start.creator_secure || start.shared_worker || start.service.is_some())),
+        insecure: !(pyro_net::is_potentially_trustworthy_url(&start.url) && (start.creator_secure || start.service.is_some())),
     };
     let script = load_main_bytes(page, start, &main).map(|bytes| script_text(&bytes));
     (script, main.response_url.take())

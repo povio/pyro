@@ -2870,7 +2870,18 @@ pub(crate) fn post_message<'s>(
     let deliver = call.target_origin.allows(&origin_key);
     let window = (!Rc::ptr_eq(&source_host, host) || source != target)
         .then(|| message_source(host, target, &source_host, source));
-    pyro_webapi::window_message::send_window_message(s, call.message, call.options, &page, &realm, incumbent_key, window, deliver, call.delegate)
+    pyro_webapi::window_message::send_window_message(
+        s,
+        call.message,
+        call.options,
+        &page,
+        &realm,
+        incumbent_key,
+        window,
+        deliver,
+        call.delegate,
+        call.activation,
+    )
 }
 
 /// The origin key of the document whose script runs in `realm`: its frame's present one while the realm is
