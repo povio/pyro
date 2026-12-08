@@ -26202,7 +26202,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +}
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-12-08 10:43:52
++++ b/values/specified/box.rs	2026-12-08 11:27:26
 @@ -11,11 +11,11 @@
  pub use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
  use crate::values::CustomIdent;
@@ -26553,7 +26553,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  
      /// Make a display enum value from <display-outside> and <display-inside> values.
-@@ -346,30 +436,121 @@
+@@ -346,22 +436,50 @@
          Self(v.0 | Self::LIST_ITEM_MASK)
      }
  
@@ -26608,11 +26608,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  
      /// Whether this is `display: inline` (or `inline list-item`).
-     #[inline]
-     pub fn is_inline_flow(&self) -> bool {
+@@ -370,6 +488,69 @@
          self.outside() == DisplayOutside::Inline && self.inside() == DisplayInside::Flow
-+    }
-+
+     }
+ 
 +    /// pyro: whether this is `display: run-in` (see [`Self::RUN_IN_MASK`]).
 +    #[inline]
 +    pub const fn is_run_in(&self) -> bool {
@@ -26648,8 +26647,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    pub const fn is_pyro_ruby_base(&self) -> bool {
 +        (self.0 & Self::INSIDE_MASK) != DisplayInside::Layout as u32
 +            && (self.0 & Self::RUBY_KIND_MASK) == Self::RUBY_BASE_KIND
-     }
- 
++    }
++
 +    /// pyro: whether this is `display: ruby-base-container`.
 +    #[inline]
 +    pub const fn is_pyro_ruby_base_container(&self) -> bool {
@@ -27022,14 +27021,14 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        }
 +        if got_math {
 +            return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
-+        }
+         }
 +        if got_ruby {
 +            let mut raw = Display::new(outside, inside).0 | Display::RUBY_MASK;
 +            if got_run_in {
 +                raw |= Display::RUN_IN_MASK;
 +            }
 +            return Ok(Display(raw));
-         }
++        }
  
 -        Ok(Display::from3(outside, inside, got_list_item))
 +        if let Some(name) = layout_name {
@@ -27044,7 +27043,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -713,6 +1072,28 @@
+@@ -713,6 +1072,24 @@
  /// A specified value for the `line-clamp` property.
  pub type LineClamp = GenericLineClamp<PositiveInteger>;
  
@@ -27055,14 +27054,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +
 +impl Parse for BlockEllipsisProp {
 +    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-+        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
-+            || input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
-+        {
++        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok() {
 +            return Ok(Self::NoEllipsis);
 +        }
-+        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok()
-+            || input.try_parse(|i| i.expect_ident_matching("auto")).is_ok()
-+        {
++        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok() {
 +            return Ok(Self::Ellipsis);
 +        }
 +        let s = input.expect_string()?.as_ref();
@@ -27073,7 +27068,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// A specified value for the `baseline-shift` property.
  pub type BaselineShift = GenericBaselineShift<LengthPercentage>;
  
-@@ -788,7 +1169,6 @@
+@@ -788,7 +1165,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -27081,7 +27076,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,31 +1181,107 @@
+@@ -801,31 +1177,107 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -27194,7 +27189,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// A specified value for the `baseline-source` property.
  /// https://drafts.csswg.org/css-inline-3/#baseline-source
  #[derive(
-@@ -889,6 +1345,8 @@
+@@ -889,6 +1341,8 @@
      Block,
      Inline,
      Both,
@@ -27203,7 +27198,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// https://drafts.csswg.org/css-scroll-snap-1/#snap-strictness
-@@ -953,7 +1411,7 @@
+@@ -953,7 +1407,7 @@
  }
  
  impl Parse for ScrollSnapType {
@@ -27212,7 +27207,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1095,6 +1553,9 @@
+@@ -1095,6 +1549,9 @@
      Always,
  }
  
@@ -27222,7 +27217,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -1102,6 +1563,8 @@
+@@ -1102,6 +1559,8 @@
      Debug,
      Deserialize,
      Eq,
@@ -27231,7 +27226,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      MallocSizeOf,
      Parse,
      PartialEq,
-@@ -1114,6 +1577,30 @@
+@@ -1114,6 +1573,30 @@
      ToTyped,
  )]
  #[repr(u8)]
@@ -27262,11 +27257,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  pub enum OverscrollBehavior {
      Auto,
      Contain,
-@@ -1336,11 +1823,17 @@
+@@ -1336,11 +1819,17 @@
      ToShmem,
      ToTyped,
  )]
 -#[css(bitflags(single = "none,auto,manipulation", mixed = "pan-x,pan-y,pinch-zoom"))]
+-#[repr(C)]
+-pub struct TouchAction(u8);
 +// pyro: `pan-left`, `pan-right`, `pan-up` and `pan-down` too (Pointer Events 3, as Chromium):
 +// `[pan-x | pan-left | pan-right] || [pan-y | pan-up | pan-down] || pinch-zoom`.
 +#[css(bitflags(
@@ -27274,8 +27271,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    mixed = "pan-x,pan-left,pan-right,pan-y,pan-up,pan-down,pinch-zoom",
 +    validate_mixed = "Self::validate_mixed_flags",
 +))]
- #[repr(C)]
--pub struct TouchAction(u8);
++#[repr(C)]
 +pub struct TouchAction(u16);
  bitflags! {
 -    impl TouchAction: u8 {
@@ -27283,7 +27279,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          /// `none` variant
          const NONE = 1 << 0;
          /// `auto` variant
-@@ -1353,10 +1846,25 @@
+@@ -1353,10 +1842,25 @@
          const MANIPULATION = 1 << 4;
          /// `pinch-zoom` variant
          const PINCH_ZOOM = 1 << 5;
@@ -27309,7 +27305,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      #[inline]
      /// Get default `touch-action` as `auto`
      pub fn auto() -> TouchAction {
-@@ -1373,7 +1881,6 @@
+@@ -1373,7 +1877,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -27317,7 +27313,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToCss,
      ToResolvedValue,
      ToShmem,
-@@ -1381,7 +1888,7 @@
+@@ -1381,7 +1884,7 @@
  )]
  #[css(bitflags(
      single = "none,strict,content",
@@ -27326,7 +27322,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      overlapping_bits
  ))]
  #[repr(C)]
-@@ -1410,6 +1917,25 @@
+@@ -1410,6 +1913,25 @@
      }
  }
  
@@ -27352,7 +27348,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  impl Parse for ContainIntrinsicSize {
      /// none | <length> | auto <length>
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-@@ -1467,16 +1993,21 @@
+@@ -1467,16 +1989,21 @@
              return Ok(Self::none());
          }
  
@@ -27378,7 +27374,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              if block_ellipsis.is_none()
                  && let Ok(value) = input.try_parse(|i| BlockEllipsis::parse(context, i))
              {
-@@ -1487,7 +2018,7 @@
+@@ -1487,7 +2014,7 @@
              break;
          }
  
@@ -27387,7 +27383,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
-@@ -1496,7 +2027,10 @@
+@@ -1496,7 +2023,10 @@
              .is_ok();
  
          let block_ellipsis = block_ellipsis.unwrap_or(BlockEllipsis::Ellipsis);
@@ -27399,7 +27395,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  
          Ok(Self {
              max_lines,
-@@ -1593,7 +2127,7 @@
+@@ -1593,7 +2123,7 @@
  )]
  #[css(bitflags(
      single = "normal",
@@ -27408,7 +27404,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      validate_mixed = "Self::validate_mixed_flags",
  ))]
  #[repr(C)]
-@@ -1614,6 +2148,8 @@
+@@ -1614,6 +2144,8 @@
          const SIZE = 1 << 1;
          /// The `scroll-state` variant.
          const SCROLL_STATE = 1 << 2;
@@ -27417,12 +27413,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -1787,6 +2323,63 @@
-     // https://drafts.csswg.org/css-logical-props/#float-clear
-     InlineStart,
+@@ -1789,6 +2321,63 @@
      InlineEnd,
-+}
-+
+ }
+ 
 +/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow
 +#[allow(missing_docs)]
 +#[derive(
@@ -27478,10 +27472,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum WrapThrough {
 +    Wrap,
 +    None,
- }
- 
++}
++
  /// https://drafts.csswg.org/css-ui/#propdef-resize
-@@ -2013,8 +2606,20 @@
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2013,8 +2602,20 @@
      Auto,
      Page,
      Avoid,
@@ -27502,7 +27498,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakBetween {
-@@ -2030,7 +2635,14 @@
+@@ -2030,7 +2631,14 @@
              BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                  Ok(break_value)
              },
@@ -27518,7 +27514,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  
-@@ -2047,7 +2659,14 @@
+@@ -2047,7 +2655,14 @@
                  self.to_css(dest)
              },
              BreakBetween::Page => dest.write_str("always"),
@@ -27534,7 +27530,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  }
-@@ -2078,6 +2697,7 @@
+@@ -2078,6 +2693,7 @@
      Avoid,
      AvoidPage,
      AvoidColumn,
@@ -27542,7 +27538,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakWithin {
-@@ -2090,7 +2710,7 @@
+@@ -2090,7 +2706,7 @@
          let break_value = BreakWithin::parse(input)?;
          match break_value {
              BreakWithin::Auto | BreakWithin::Avoid => Ok(break_value),
@@ -27551,7 +27547,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
                  Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
              },
          }
-@@ -2106,11 +2726,102 @@
+@@ -2106,11 +2722,102 @@
      {
          match *self {
              BreakWithin::Auto | BreakWithin::Avoid => self.to_css(dest),
@@ -27655,7 +27651,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// The value for the `overflow-x` / `overflow-y` properties.
  #[allow(missing_docs)]
  #[derive(
-@@ -2254,6 +2965,7 @@
+@@ -2254,6 +2961,7 @@
      PartialEq,
      Serialize,
      SpecifiedValueInfo,
@@ -27663,12 +27659,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToComputedValue,
      ToCss,
      ToResolvedValue,
-@@ -2291,6 +3003,15 @@
- pub enum ScrollBehavior {
-     Auto,
+@@ -2293,6 +3001,15 @@
      Smooth,
-+}
-+
+ }
+ 
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq,
 +         Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27676,10 +27670,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum ScrollAxisLock {
 +    Auto,
 +    None,
- }
- 
++}
++
  /// https://drafts.fxtf.org/compositing/#isolation
-@@ -2320,6 +3041,48 @@
+ #[allow(missing_docs)]
+ #[derive(
+@@ -2320,6 +3037,48 @@
      Isolate,
  }
  
@@ -27728,7 +27724,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
  #[allow(missing_docs)]
  #[derive(
-@@ -2457,7 +3220,7 @@
+@@ -2457,7 +3216,7 @@
  pub enum TextOrientation {
      Mixed,
      Upright,
@@ -27737,12 +27733,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2486,8 +3249,44 @@
- pub enum ImageOrientation {
-     FromImage,
+@@ -2488,6 +3247,42 @@
      None,
-+}
-+
+ }
+ 
 +/// CSS Display 4 reading-flow keyword selected on a container.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27768,8 +27762,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    Auto,
 +    Never,
 +    Always,
- }
- 
++}
++
 +/// Controls interpolation between intrinsic sizing keywords and numeric sizes.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq, Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -27782,7 +27776,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
  #[allow(missing_docs)]
  #[derive(
-@@ -2629,3 +3428,131 @@
+@@ -2629,3 +3424,131 @@
      Ltr,
      Rtl,
  }

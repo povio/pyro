@@ -1079,14 +1079,10 @@ pub type MaxLinesProp = GenericMaxLinesProp<PositiveInteger>;
 
 impl Parse for BlockEllipsisProp {
     fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
-            || input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
-        {
+        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok() {
             return Ok(Self::NoEllipsis);
         }
-        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok()
-            || input.try_parse(|i| i.expect_ident_matching("auto")).is_ok()
-        {
+        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok() {
             return Ok(Self::Ellipsis);
         }
         let s = input.expect_string()?.as_ref();

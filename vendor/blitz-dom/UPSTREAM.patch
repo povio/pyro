@@ -88330,7 +88330,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +451,4419 @@
+@@ -143,326 +451,4475 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -90657,11 +90657,67 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            .filter(|line| !line.text_range().is_empty())
 +            .map(|line| line.metrics().block_max_coord as f64)
 +            .fold(0.0, f64::max);
++        // Non-atomic inline boxes with non-zero block-end border or padding still contribute to
++        // scrollable overflow below their content area (`pointerevent_touch-action-span-none-test_touch`).
++        let vertical_axis = self.nodes[node_id].vertical_block_axis();
++        let inline_block_end_bp = |cur: NodeId| -> f64 {
++            let Some(st) = self.nodes[cur].primary_styles() else { return 0.0 };
++            let b = st.get_border();
++            let p = st.get_padding();
++            let (bw, bs, pad) = match vertical_axis {
++                None => (b.border_bottom_width.0, b.border_bottom_style, &p.padding_bottom.0),
++                Some(true) => (b.border_right_width.0, b.border_right_style, &p.padding_right.0),
++                Some(false) => (b.border_left_width.0, b.border_left_style, &p.padding_left.0),
++            };
++            let border_px = if bs.none_or_hidden() { 0.0 } else { bw.to_f32_px() as f64 };
++            let pad_px = pad.to_length().map_or(0.0, |v| v.px() as f64);
++            (border_px + pad_px) * scale
++        };
++        let inline_bp_height = text_layout
++            .lines()
++            .take(kept)
++            .filter(|line| !line.text_range().is_empty())
++            .map(|line| {
++                let mut line_max = 0.0_f64;
++                for item in line.items() {
++                    let (item_node, style_idx) = match &item {
++                        parley::PositionedLayoutItem::GlyphRun(run) => (Some(run.style().brush.id), run.style_index()),
++                        parley::PositionedLayoutItem::InlineBox(ibox)
++                            if matches!(ibox.kind, parley::InlineBoxKind::SpanStart | parley::InlineBoxKind::SpanEnd) =>
++                        {
++                            (Some(NodeId::from_u64(ibox.id)), ibox.style_index)
++                        }
++                        parley::PositionedLayoutItem::InlineBox(_) => continue,
++                    };
++                    let mut cur = match item_node {
++                        Some(id) if self.nodes.get(id).is_some_and(|n| n.is_text_node()) => self.nodes[id].parent,
++                        other => other,
++                    };
++                    let mut extra_bp = 0.0_f64;
++                    while let Some(id) = cur {
++                        if id == node_id {
++                            break;
++                        }
++                        let Some(node) = self.nodes.get(id) else { break };
++                        if !node.is_non_atomic_inline() {
++                            break;
++                        }
++                        extra_bp = extra_bp.max(inline_block_end_bp(id));
++                        cur = node.parent;
++                    }
++                    if extra_bp > 0.0 {
++                        let (_, content_bottom) = line.span_content_area(style_idx);
++                        line_max = line_max.max(content_bottom as f64 + extra_bp);
++                    }
++                }
++                line_max
++            })
++            .fold(0.0, f64::max);
 +        // pyro: `text-box-trim` trims the block-end side of the container's last formatted line
 +        // (`layout::inline` reduces its height by that much): its line box reaches no further
 +        // (WPT css-inline `text-box-trim-multicol-014`).
 +        let end_trim = if clamp_line.is_none() { inline.map_or(0.0, |t| t.block_end_trim as f64) } else { 0.0 };
-+        let height = (height - end_trim).max(0.0);
++        let height = (height - end_trim).max(0.0).max(inline_bp_height);
 +        let g = self.nodes[node_id].gutter_insets();
 +        let x0 = (l.border.left + l.padding.left + g.left) as f64 * scale;
 +        let y0 = (l.border.top + l.padding.top + g.top + block_offset) as f64 * scale;
