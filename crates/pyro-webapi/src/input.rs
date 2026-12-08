@@ -1934,12 +1934,13 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
     });
 }
 
-/// An HTML `<a>` or `<area>`'s `ping` URLs (http(s) only, resolved against
+/// An HTML `<a>`/`<area>`, SVG `<a>`, or MathML `<a>`'s `ping` URLs (http(s) only, resolved against
 /// its base URL) and its document's URL; `None` without any.
 fn hyperlink_pings(dom: &Dom, el: NodeId) -> Option<(Vec<pyro_net::Url>, Option<pyro_net::Url>)> {
     let e = dom.element(el).ok()?;
     let is_link = (e.is_html() && matches!(&*e.name.local, "a" | "area"))
-        || (e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "a");
+        || ((e.name.ns == markup5ever::ns!(svg) || e.name.ns == markup5ever::ns!(mathml))
+            && &*e.name.local == "a");
     if !is_link {
         return None;
     }
