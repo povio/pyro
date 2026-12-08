@@ -969,6 +969,30 @@ pub(super) fn change_selected_script(
         let mut dom = page.dom.borrow_mut();
         let texts = super::split_texts(&mut dom, selection, start, end);
         for &text in &texts {
+            // Unwrap outer plain <sub>/<sup> wrappers that only wrap another <sub>/<sup>
+            // so redundant nesting doesn't survive splitting.
+            loop {
+                let mut cur = dom.parent_element(text).ok().flatten();
+                let mut unwrapped = false;
+                while let Some(el) = cur.filter(|&e| e != host) {
+                    let parent = dom.parent_element(el).ok().flatten();
+                    if matches!(editing::local(&dom, el).as_str(), "sub" | "sup")
+                        && dom.attributes(el).is_ok_and(|a| a.is_empty())
+                        && dom.child_count(el).ok() == Some(1)
+                        && dom.first_child(el).ok().flatten().is_some_and(|c| {
+                            matches!(editing::local(&dom, c).as_str(), "sub" | "sup")
+                        })
+                    {
+                        let mut pts = [(text, 0), (text, editing::len(&dom, text))];
+                        super::indentation::unwrap(&mut dom, el, &mut pts);
+                        unwrapped = true;
+                        break;
+                    }
+                    cur = parent;
+                }
+                if !unwrapped { break; }
+            }
+            let mut cleared = false;
             while let Some((carrier, active)) = script_carrier(page, &dom, text, host) {
                 let (s_sub, s_sup) = script_states(&dom, text, host);
                 if !remove && active == tag && !(s_sub && s_sup) {
@@ -988,10 +1012,26 @@ pub(super) fn change_selected_script(
                         _ => false,
                     });
                     if bare && dom.parent_element(carrier).ok().flatten()
-                        .is_some_and(|parent| dom.insert_before(parent, text, Some(carrier)).is_ok()) { continue; }
+                        .is_some_and(|parent| dom.insert_before(parent, text, Some(carrier)).is_ok()) { cleared = true; continue; }
                 }
                 if clear_script(page, &mut dom, text, host) != Some(true)
                     || script_carrier(page, &dom, text, host).is_some_and(|(next, _)| next == carrier) { break; }
+                cleared = true;
+            }
+            if cleared {
+                // Remove a trailing plain <sub>/<sup> that now holds only an invisible <br>.
+                while let Some(sib) = dom.next_sibling(text).ok().flatten() {
+                    if !matches!(editing::local(&dom, sib).as_str(), "sub" | "sup")
+                        || !dom.attributes(sib).is_ok_and(|a| a.is_empty())
+                        || dom.child_count(sib).ok() != Some(1)
+                        || !dom.first_child(sib).ok().flatten().is_some_and(|c| super::local_html(&dom, c, "br"))
+                        || dom.next_sibling(sib).ok().flatten().is_some()
+                    {
+                        break;
+                    }
+                    let mut pts = [(text, 0), (text, editing::len(&dom, text))];
+                    if super::indentation::unwrap(&mut dom, sib, &mut pts).is_none() { break; }
+                }
             }
             clear_vertical_align(&mut dom, host, text);
             if !remove && selected_script(page, &dom, text, host) != Some(tag) {

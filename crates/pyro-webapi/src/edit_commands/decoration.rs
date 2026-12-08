@@ -169,13 +169,23 @@ pub(super) fn change_selected(
     let [text] = selected.as_slice() else { return false };
     let Ok(Some(carrier)) = dom.parent_element(*text) else { return false };
     let name = editing::local(&dom, carrier);
-    if carrier == host || !matches!(name.as_str(), "s" | "u" | "span") { return false; }
-    let Some(inline_style) = dom.get_attribute(carrier, "style").ok().flatten() else { return false };
+    if carrier == host || !matches!(name.as_str(), "s" | "strike" | "u" | "span") { return false; }
+    let inline_style = dom.get_attribute(carrier, "style").ok().flatten().unwrap_or("");
     let style = DeclarationBlock::parse(inline_style);
     let authored = style.value("text-decoration-line");
     // Removing an override can leave a semantic U or S with an empty style
     // attribute. Its UA line then supplies the starting state for a repeat.
-    if authored.is_empty() && (name == "span" || !inline_style.trim().is_empty()) { return false; }
+    // Plain <s>/<strike>/<u> without style only enter this path in CSS mode when
+    // the entire text child is selected to toggle the opposite line cleanly.
+    let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+    let whole_plain = inline_style.trim().is_empty()
+        && css
+        && dom.prev_sibling(*text).ok().flatten().is_none()
+        && dom.next_sibling(*text).ok().flatten().is_none()
+        && start.1 == 0
+        && end.1 == editing::len(&dom, *text)
+        && ((tag == "u" && matches!(name.as_str(), "s" | "strike")) || (tag == "strike" && name == "u"));
+    if authored.is_empty() && (name == "span" || (!inline_style.trim().is_empty() && !whole_plain) || (inline_style.trim().is_empty() && !whole_plain && !dom.has_attribute(carrier, "style").unwrap_or(false))) { return false; }
     let mut wanted = Lines::parse(&page.layout().computed_style_value(&dom, carrier, "text-decoration-line"));
     let had_authored = Lines::parse(&authored);
     wanted.toggle(tag);
@@ -276,7 +286,7 @@ pub(super) fn change_selected(
         if authored.split_ascii_whitespace().any(|v| v == "overline") { lines.push("overline"); }
         if wanted.strike && (css || (keep_authored && had_authored.strike)) { lines.push("line-through"); }
         let ua = match name.as_str() {
-            "s" => Lines { strike: true, ..Lines::default() },
+            "s" | "strike" => Lines { strike: true, ..Lines::default() },
             "u" => Lines { underline: true, ..Lines::default() },
             _ => Lines::default(),
         };
@@ -287,7 +297,8 @@ pub(super) fn change_selected(
             super::select_texts(page, &texts, backward);
             return;
         }
-        let prop = if name == "s" { "text-decoration-line" } else { "text-decoration" };
+        let had_style_attr = dom.has_attribute(middle, "style").unwrap_or(false);
+        let prop = if name == "s" && had_style_attr { "text-decoration-line" } else { "text-decoration" };
         if !lines.is_empty() { style.set(prop, &lines.join(" "), false); }
         if style.is_empty() { let _ = dom.remove_attribute(middle, "style"); }
         else { let _ = dom.set_attribute(middle, "style", &style.css_text()); }

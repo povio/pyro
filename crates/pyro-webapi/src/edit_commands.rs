@@ -2855,11 +2855,16 @@ fn push_down_decoration(
         first_id: &mut bool,
         input_type: &str,
         css: bool,
+        line_prop: bool,
     ) -> Option<NodeId> {
         let dec = if input_type == "formatUnderline" { "underline" } else { "line-through" };
-        if css && template.is_none() {
+        let use_css = css && template.is_none_or(|t| {
+            dom.attributes(t).is_ok_and(|a| a.is_empty()) && editing::local(dom, t) != "s"
+        });
+        if use_css {
+            let prop = if line_prop { "text-decoration-line" } else { "text-decoration" };
             let span = dom.create_element(doc, "span").ok()?;
-            dom.set_attribute(span, "style", &format!("text-decoration: {dec};")).ok()?;
+            dom.set_attribute(span, "style", &format!("{prop}: {dec};")).ok()?;
             return Some(span);
         }
         if let Some(tmpl) = template {
@@ -2882,6 +2887,7 @@ fn push_down_decoration(
         selected: &[NodeId],
         input_type: &str,
         css: bool,
+        line_prop: bool,
     ) -> Option<()> {
         let children: Vec<NodeId> = dom.children(container).ok()?.collect();
         let mut run: Option<NodeId> = None;
@@ -2895,7 +2901,7 @@ fn push_down_decoration(
                 let w = match run {
                     Some(w) => w,
                     None => {
-                        let w = make_wrapper(dom, doc, template, &mut first_id, input_type, css)?;
+                        let w = make_wrapper(dom, doc, template, &mut first_id, input_type, css, line_prop)?;
                         dom.insert_before(container, w, Some(child)).ok()?;
                         run = Some(w);
                         w
@@ -2905,11 +2911,12 @@ fn push_down_decoration(
                 continue;
             }
             run = None;
-            distribute(dom, doc, child, None, selected, input_type, css)?;
+            distribute(dom, doc, child, None, selected, input_type, css, line_prop)?;
         }
         Some(())
     }
-    distribute(dom, doc, anc, Some(anc), selected, input_type, css)?;
+    let line_prop = editing::local(dom, anc) == "s";
+    distribute(dom, doc, anc, Some(anc), selected, input_type, css, line_prop)?;
     let parent = dom.parent(anc).ok()??;
     while let Ok(Some(child)) = dom.first_child(anc) {
         dom.insert_before(parent, child, Some(anc)).ok()?;
@@ -3059,6 +3066,8 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     if !whole && matches!(input_type, "formatUnderline" | "formatStrikeThrough")
                         && !dom.has_attribute(a, "style").unwrap_or(false)
                         && matches!(editing::local(&dom, a).as_str(), "u" | "s" | "strike")
+                        && crate::range::compare_boundary_points_dom(&dom, begins, first) < 0
+                        && crate::range::compare_boundary_points_dom(&dom, last, ends) < 0
                     {
                         let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
                         if push_down_decoration(&mut dom, page.document(), a, &texts, input_type, css).is_none() {

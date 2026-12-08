@@ -1549,6 +1549,7 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                     };
                     whitespace::consume_padding_lf(page, &mut dom, host, point);
                     let point = whitespace::trim_leading_space_for_typing(page, &mut dom, point);
+                    let point = whitespace::collapse_spaces_for_typing(page, &mut dom, host, point, part);
                     let inserted_end = insert_at_point_in(Some(page), &mut dom, point, part, true);
                     consume_trailing_padding_br(page, &mut dom, host, inserted_end, part);
                     whitespace::inserted(page, &mut dom, host, inserted_end, part);
@@ -4241,10 +4242,21 @@ pub(crate) fn insert_replaced_element(page: &Rc<PageDom>, host: NodeId, image_sr
             )
         {
             let at_start = before.is_some() && before == dom.first_child(parent).ok().flatten();
-            if !at_start && before.is_some() {
-                break;
-            }
             let Ok(Some(gp)) = dom.parent(parent) else { break };
+            if let Some(mid) = before.filter(|_| !at_start) {
+                let Ok(right) = dom.clone_node(parent, false, None) else { break };
+                let _ = dom.remove_attribute(right, "id");
+                let after = dom.next_sibling(parent).ok().flatten();
+                if dom.insert_before(gp, right, after).is_err() { break; }
+                let mut cur = Some(mid);
+                while let Some(child) = cur {
+                    cur = dom.next_sibling(child).ok().flatten();
+                    let _ = dom.append_child(right, child);
+                }
+                before = Some(right);
+                parent = gp;
+                continue;
+            }
             before = if at_start { Some(parent) } else { dom.next_sibling(parent).ok().flatten() };
             parent = gp;
         }
@@ -4444,6 +4456,7 @@ pub fn insert_line_break(page: &Rc<PageDom>, host: NodeId) {
             let after = if newline {
                 preserved_break_at(page, &mut dom, host, caret)
             } else {
+                let caret = whitespace::prepare_line_break(page, &mut dom, host, caret);
                 line_break_at(&mut dom, host, caret)
             };
             whitespace::after_line_break(page, &mut dom, host, after, split_text);

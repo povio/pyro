@@ -188,7 +188,8 @@ fn canonical(mut n: usize, start: bool, end: bool) -> String {
     }
     let mut out = String::with_capacity(n);
     while n > 3 {
-        out.push_str(if start { "\u{a0} " } else { " \u{a0}" });
+        let pair = if start || (!end && !out.is_empty()) { "\u{a0} " } else { " \u{a0}" };
+        out.push_str(pair);
         n -= 2;
     }
     out.push_str(match (n, start, end) {
@@ -198,6 +199,7 @@ fn canonical(mut n: usize, start: bool, end: bool) -> String {
         (3, true, true) => "\u{a0} \u{a0}",
         (2, true, true) => "\u{a0}\u{a0}",
         (2, false, true) => " \u{a0}",
+        (2, false, false) if out.ends_with('\u{a0}') => " \u{a0}",
         (2, _, _) => "\u{a0} ",
         _ => "",
     });
@@ -335,6 +337,75 @@ pub(super) fn trim_leading_space_for_typing(page: &PageDom, dom: &mut Dom, caret
         return caret;
     }
     if dom.replace_data(node, 0, lead as u32, "").is_ok() { (node, 0) } else { caret }
+}
+
+/// Collapse pre-existing insignificant ASCII spaces in the whitespace run
+/// around `caret` before typing space characters so collapsed trailing or
+/// repeated spaces do not materialize as extra `&nbsp;`s.
+pub(super) fn collapse_spaces_for_typing(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, part: &str) -> Point {
+    if part.is_empty() || !part.chars().all(|c| c == ' ') {
+        return caret;
+    }
+    let (node, mut offset) = caret;
+    if !editing::is_text(dom, node) || editing::editing_host(dom, node) != Some(host) || !collapses(page, dom, node) {
+        return caret;
+    }
+    let Ok(text) = dom.char_data(node).map(str::to_owned) else { return caret };
+    let Ok((byte, _)) = pyro_dom::dom::utf16_range(&text, offset, 0) else { return caret };
+    let left_bytes = text[..byte].chars().rev().take_while(|&c| space(c)).map(char::len_utf8).sum::<usize>();
+    let right_bytes = text[byte..].chars().take_while(|&c| space(c)).map(char::len_utf8).sum::<usize>();
+    if left_bytes + right_bytes == 0 {
+        return caret;
+    }
+    let run_start = byte - left_bytes;
+    let mut run_end = byte + right_bytes;
+    let at_end = run_end == text.len() && matches!(adjacent(page, dom, host, node, true), Next::Boundary | Next::Break);
+    if at_end {
+        let trimmed = run_start + text[run_start..run_end].trim_end_matches(' ').len();
+        if trimmed < run_end {
+            let cut_off = pyro_dom::dom::utf16_len(&text[..trimmed]);
+            let count = pyro_dom::dom::utf16_len(&text[trimmed..run_end]);
+            if dom.replace_data(node, cut_off, count, "").is_ok() {
+                offset = offset.min(cut_off);
+                run_end = trimmed;
+            }
+        }
+    }
+    let Ok(cur) = dom.char_data(node).map(str::to_owned) else { return (node, offset) };
+    if run_end <= cur.len() && run_start < run_end {
+        let mut collapsed = String::with_capacity(run_end - run_start);
+        let mut new_cursor_byte = run_start;
+        let cur_byte = pyro_dom::dom::utf16_range(&cur, offset, 0).map(|(b, _)| b).unwrap_or(run_end);
+        let mut prev_ascii = false;
+        let mut cursor_set = false;
+        for (rel, ch) in cur[run_start..run_end].char_indices() {
+            let abs = run_start + rel;
+            if !cursor_set && abs >= cur_byte {
+                new_cursor_byte = run_start + collapsed.len();
+                cursor_set = true;
+            }
+            if ch == ' ' {
+                if !prev_ascii {
+                    collapsed.push(' ');
+                    prev_ascii = true;
+                }
+            } else {
+                collapsed.push(ch);
+                prev_ascii = false;
+            }
+        }
+        if !cursor_set {
+            new_cursor_byte = run_start + collapsed.len();
+        }
+        if collapsed != cur[run_start..run_end] {
+            let start_u16 = pyro_dom::dom::utf16_len(&cur[..run_start]);
+            let old_u16 = pyro_dom::dom::utf16_len(&cur[run_start..run_end]);
+            if dom.replace_data(node, start_u16, old_u16, &collapsed).is_ok() {
+                offset = start_u16 + pyro_dom::dom::utf16_len(&collapsed[..(new_cursor_byte - run_start)]);
+            }
+        }
+    }
+    (node, offset)
 }
 
 fn wraps(page: &PageDom, dom: &Dom, node: NodeId) -> bool {
@@ -562,6 +633,40 @@ pub(super) fn after_replaced_element(page: &PageDom, dom: &mut Dom, host: NodeId
         return;
     };
     at(page, dom, host, point, Repair::RemovedBox);
+}
+
+/// Strip collapsed leading or trailing ASCII spaces around `caret` before
+/// inserting a `<br>` so line-edge spaces do not survive as visible gaps or
+/// prevent a trailing padding `<br>`.
+pub(super) fn prepare_line_break(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Point {
+    let (node, offset) = caret;
+    if !editing::is_text(dom, node) || editing::editing_host(dom, node) != Some(host) || !collapses(page, dom, node) {
+        return caret;
+    }
+    let Ok(text) = dom.char_data(node).map(str::to_owned) else { return caret };
+    let Ok((byte, _)) = pyro_dom::dom::utf16_range(&text, offset, 0) else { return caret };
+    let lead = text.len() - text.trim_start_matches(' ').len();
+    if lead > 0 && byte <= lead && matches!(adjacent(page, dom, host, node, false), Next::Boundary | Next::Break) {
+        let count = pyro_dom::dom::utf16_len(&text[..lead]);
+        if dom.replace_data(node, 0, count, "").is_ok() {
+            if lead == text.len() {
+                if let (Ok(Some(p)), Ok(idx)) = (dom.parent(node), dom.index_in_parent(node)) {
+                    let _ = dom.remove_child(p, node);
+                    return (p, idx);
+                }
+            }
+            return (node, 0);
+        }
+    }
+    let trim_end = text.trim_end_matches(' ').len();
+    if trim_end < text.len() && byte >= trim_end && matches!(adjacent(page, dom, host, node, true), Next::Boundary | Next::Break) {
+        let cut = pyro_dom::dom::utf16_len(&text[..trim_end]);
+        let count = pyro_dom::dom::utf16_len(&text[trim_end..]);
+        if dom.replace_data(node, cut, count, "").is_ok() {
+            return (node, cut);
+        }
+    }
+    caret
 }
 
 /// Preserve the visible width of the whitespace carried onto a new line.
