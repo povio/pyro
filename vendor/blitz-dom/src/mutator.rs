@@ -1477,20 +1477,26 @@ impl DocumentMutator<'_> {
         // Mark ancestors dirty so the style traversal visits this subtree.
         node.mark_ancestors_dirty();
         if let Some(parent_id) = picture_parent {
-            if self.doc.nodes[parent_id]
-                .data
-                .is_element_with_tag_name(&local_name!("picture"))
-            {
-                let children = self.doc.nodes[parent_id].children.clone();
-                for child_id in children {
-                    if self.doc.nodes[child_id]
-                        .data
-                        .is_element_with_tag_name(&local_name!("img"))
-                    {
-                        self.doc.nodes[child_id].set_restyle_hint(RestyleHint::restyle_subtree());
-                        self.doc.nodes[child_id].mark_damaged();
-                    }
+            self.restyle_picture_images(parent_id);
+        }
+    }
+
+    fn restyle_picture_images(&mut self, parent_id: NodeId) {
+        if !self.doc.nodes[parent_id]
+            .data
+            .is_element_with_tag_name(&local_name!("picture"))
+        {
+            return;
+        }
+        let children = self.doc.nodes[parent_id].children.clone();
+        for child_id in children {
+            let child = &mut self.doc.nodes[child_id];
+            if child.data.is_element_with_tag_name(&local_name!("img")) {
+                if let Some(element) = child.element_data_mut() {
+                    element.attrs.forget_presentational_hints();
                 }
+                child.set_restyle_hint(RestyleHint::restyle_subtree());
+                child.mark_damaged();
             }
         }
     }
@@ -1705,16 +1711,7 @@ impl DocumentMutator<'_> {
             self.doc.invalidate_slot_dependents(parent_id);
         }
         if is_picture {
-            let children = self.doc.nodes[parent_id].children.clone();
-            for child_id in children {
-                if self.doc.nodes[child_id]
-                    .data
-                    .is_element_with_tag_name(&local_name!("img"))
-                {
-                    self.doc.nodes[child_id].set_restyle_hint(RestyleHint::restyle_subtree());
-                    self.doc.nodes[child_id].mark_damaged();
-                }
-            }
+            self.restyle_picture_images(parent_id);
         }
     }
 

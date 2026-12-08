@@ -218,11 +218,7 @@ option {
     cursor: default;
 }
 
-/* Not rendered (Chrome: no box; its getComputedStyle says inline). */
-source,
-track {
-    display: none;
-}
+/* pyro: `source` and `track` are not hidden (HTML § 15.3.1): they compute `inline` and render no box. */
 
 /* To ensure http://www.w3.org/TR/REC-html40/struct/dirlang.html#style-bidi:
  *

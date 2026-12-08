@@ -2396,7 +2396,7 @@ impl StyleEngine {
                     let local = &*e.name.local;
                     if matches!(
                         local,
-                        "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base" | "param" | "source" | "track" | "datalist" | "area"
+                        "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base" | "param" | "datalist" | "area"
                     ) {
                         return true;
                     }

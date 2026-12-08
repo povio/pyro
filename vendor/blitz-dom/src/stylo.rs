@@ -3880,12 +3880,15 @@ impl Node {
             }
 
             // pyro: HTML `[hidden]` (HTML § 15.3.1): applies only to HTML elements (not SVG);
-            // `hidden="until-found"` maps to `content-visibility: hidden`, otherwise `display: none`
+            // `hidden="until-found"` maps to `content-visibility: hidden` (except `<embed>`, whose
+            // `[hidden]` UA rule makes it a 0x0 inline box), otherwise `display: none`
             // (not `<embed>` or table columns/rows/groups, which use UA stylesheet rules).
             if *name == local_name!("hidden") && elem.name.ns == ns!(html) {
                 if value.eq_ignore_ascii_case("until-found") {
-                    use style::values::specified::box_::ContentVisibility;
-                    push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
+                    if *tag != local_name!("embed") {
+                        use style::values::specified::box_::ContentVisibility;
+                        push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
+                    }
                 } else if !matches!(
                     *tag,
                     local_name!("embed")

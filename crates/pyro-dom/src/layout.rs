@@ -8852,8 +8852,18 @@ impl Layout {
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
             if self.style.computed_display(dom, el).as_deref() == Some("inline") {
+                let is_rendered_legend = || {
+                    dom.parent_element(el).ok().flatten().is_some_and(|p| {
+                        dom.element(p).is_ok_and(|pe| pe.is_html() && &*pe.name.local == "fieldset")
+                            && dom.children(p).ok().into_iter().flatten().find(|&c| {
+                                dom.element(c).is_ok_and(|ce| ce.is_html() && &*ce.name.local == "legend")
+                            }) == Some(el)
+                    })
+                };
                 let atomic = dom.element(el).ok().is_some_and(|e| {
-                    !e.is_html() || !matches!(&*e.name.local, "span" | "a" | "b" | "i" | "em" | "strong" | "code" | "small" | "label" | "font" | "u" | "s" | "sub" | "sup" | "abbr" | "cite" | "q" | "mark" | "bdi" | "bdo" | "kbd" | "samp" | "var" | "time" | "data" | "dfn" | "ins" | "del" | "wbr" | "slot" | "source" | "picture")
+                    !e.is_html()
+                        || !(matches!(&*e.name.local, "span" | "a" | "b" | "i" | "em" | "strong" | "code" | "small" | "label" | "font" | "u" | "s" | "sub" | "sup" | "abbr" | "cite" | "q" | "mark" | "bdi" | "bdo" | "kbd" | "samp" | "var" | "time" | "data" | "dfn" | "ins" | "del" | "wbr" | "slot" | "source" | "picture")
+                            || (&*e.name.local == "legend" && !is_rendered_legend()))
                 });
                 if !atomic {
                     if let Some(declared) = declared.clone() {
