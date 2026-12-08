@@ -353,6 +353,19 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("fireCssEvent", fire_css_event.value())?;
+    let in_skipped_contents = s.function("inSkippedContents", |s, _this, a| {
+        let Ok(page) = page_of(s) else { return Ok(s.boolean(false)) };
+        let Some(node) = crate::node::opt_node_arg(s, a.get(0), "inSkippedContents")? else {
+            return Ok(s.boolean(false));
+        };
+        let skipped = page.dom.try_borrow().is_ok_and(|dom| {
+            dom.is_alive(node)
+                && dom.is_connected(node).unwrap_or(false)
+                && page.try_layout().is_some_and(|l| l.style().in_ancestors_skipped_contents(&dom, node))
+        });
+        Ok(s.boolean(skipped))
+    })?;
+    natives.set_atom("inSkippedContents", in_skipped_contents.value())?;
     // `report(key, state)`: an Animation object's state after a change, for
     // the values sampled into the cascade (animation_frame.rs); `state` null
     // once it has no effect.

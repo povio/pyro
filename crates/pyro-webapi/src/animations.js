@@ -1885,7 +1885,14 @@
     }
     a.previousTime = currentTimeOf(a);
     const finished = playStateOf(a) === 'finished';
-    if (finished && !a.finished.settled) {
+    const lockedCss = finished && !a.finished.settled && !didSeek && Boolean(a.cssOwner && a.effect && a.effect.target && native.inSkippedContents(a.effect.target));
+    if (lockedCss) {
+      const wasEmpty = lockedFinish.size === 0;
+      lockedFinish.add(a);
+      if (wasEmpty) {
+        schedule(16, flushLockedFinish);
+      }
+    } else if (finished && !a.finished.settled) {
       if (sync) {
         a.finishGen++;
         finishNotification(a, didSeek);
@@ -2059,6 +2066,18 @@
   }
 
   const dueFinished = new Set();
+  const lockedFinish = new Set();
+  function flushLockedFinish() {
+    if (lockedFinish.size === 0) return;
+    const list = Array.from(lockedFinish);
+    lockedFinish.clear();
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!a.finished.settled && playStateOf(a) === 'finished') {
+        updateFinished(a, false, true);
+      }
+    }
+  }
   function collectReplacementCandidates() {
     if (live.size < 2) return;
     const byTarget = new Map();
@@ -2082,7 +2101,7 @@
     }
   }
   function flushDueFinished() {
-    const hasDue = dueFinished.size > 0;
+    const hasDue = dueFinished.size > 0 || lockedFinish.size > 0;
     const hasPendingEvents = pendingFrameEvents.length > 0;
     const prevStep = stepEvents;
     const prevRemoves = stepRemoves;
@@ -2094,6 +2113,7 @@
       for (const item of queued) stepEvents.push(item);
     }
     if (hasDue) {
+      flushLockedFinish();
       const list = Array.from(dueFinished);
       dueFinished.clear();
       for (let i = 0; i < list.length; i++) {

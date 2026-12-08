@@ -2696,7 +2696,15 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
 /// transition's update callback is done (a transition ends its suppression at 4 s at the latest);
 /// events held back keep the order they were planned in (equal delays run in order).
 fn deliver(page: &Rc<PageDom>, event: Planned) {
-    if page.is_disposed() || !page.view_transition_suppressed() {
+    let skipped = !matches!(event.ty, "transitioncancel" | "animationcancel")
+        && event.live.get()
+        && !event.epoch.as_ref().is_some_and(|e| !e.get())
+        && page.dom.try_borrow().is_ok_and(|dom| {
+            dom.is_alive(event.el)
+                && dom.is_connected(event.el).unwrap_or(false)
+                && page.try_layout().is_some_and(|l| l.style().in_ancestors_skipped_contents(&dom, event.el))
+        });
+    if page.is_disposed() || (!page.view_transition_suppressed() && !skipped) {
         fire(page, &event);
         return;
     }
