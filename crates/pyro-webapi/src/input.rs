@@ -2370,6 +2370,9 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         return;
     }
     if let Some(host) = editing_host_of(page, target) {
+        if k.key == " " && space_clickable(&page.dom.borrow(), target) {
+            return;
+        }
         if (k.text == "\r" || k.text == "\n") && k.modifiers.shift {
             crate::editing::insert_line_break(page, host);
         } else if k.text == "\r" || k.text == "\n" {
@@ -3332,7 +3335,11 @@ fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
 /// it or removed the document or element; else whether the value changed.
 fn number_step(page: &Rc<PageDom>, el: NodeId, up: bool) -> Option<bool> {
     let doc = page.document();
-    if !fire_input_event(page, el, "beforeinput", "", None, true) || page.document() != doc || !live_rendered_element(page, doc, el) {
+    if !fire_input_event(page, el, "beforeinput", "", None, true)
+        || !focus_document_is_live(page)
+        || page.document() != doc
+        || !live_rendered_element(page, doc, el)
+    {
         return None;
     }
     Some(step_by_key(page, el, |dom| dom.step_value(el, 1.0, up)))

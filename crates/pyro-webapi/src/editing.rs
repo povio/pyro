@@ -599,7 +599,6 @@ pub(crate) fn input_event_with(
         f.data_transfer = transfer.map(|t| t.reference.clone());
     }
     let proceed = fire(page, key, &ev);
-    ev.fields.borrow_mut().editing_range.take();
     proceed
 }
 
@@ -1469,31 +1468,46 @@ pub(crate) fn inside_select(dom: &Dom, mut node: NodeId) -> bool {
 /// of its entire contents as a selection of the atomic box.
 fn select_edit_range(page: &PageDom, host: NodeId, start: Point, end: Point) -> Option<(Point, Point)> {
     let dom = &*page.dom.borrow();
-    let in_control = |mut node| loop {
-        if dom.element(node).is_ok_and(|el| el.is_html()
-            && matches!(el.local_name().as_ref(), "option" | "optgroup" | "select")) {
-            return true;
+    let enclosing_control = |mut node| {
+        let mut found = None;
+        loop {
+            if dom.element(node).is_ok_and(|el| {
+                el.is_html() && matches!(el.local_name().as_ref(), "select" | "optgroup" | "option")
+            }) {
+                found = Some(node);
+                if html_select(dom, node) {
+                    return found;
+                }
+            }
+            if node == host {
+                return found;
+            }
+            let Some(parent) = dom.parent(node).ok().flatten() else {
+                return found;
+            };
+            node = parent;
         }
-        if node == host { return false; }
-        let Some(parent) = dom.parent(node).ok().flatten() else { return false };
-        node = parent;
     };
-    if start.0 == end.0 && html_select(dom, start.0) && start.0 != host
-        && start.1 == 0 && end.1 != 0 && end.1 == len(dom, start.0)
+    let s_ctrl = enclosing_control(start.0);
+    let e_ctrl = enclosing_control(end.0);
+    if (s_ctrl.is_some() && s_ctrl == e_ctrl)
+        || s_ctrl.is_some_and(|c| c == host || !html_select(dom, c))
+        || e_ctrl.is_some_and(|c| c == host || !html_select(dom, c))
     {
-        let parent = dom.parent(start.0).ok()??;
-        let index = dom.index_in_parent(start.0).ok()?;
-        return Some(((parent, index), (parent, index + 1)));
+        return None;
     }
-    if start.0 != host && html_select(dom, start.0) && start.1 == 0 && start.0 != end.0
-        && selection(page).is_some_and(|(anchor, _)| anchor == start)
-        && dom.contains(start.0, end.0).ok()?
-    {
-        let outside = (dom.parent(start.0).ok()??, dom.index_in_parent(start.0).ok()?);
-        return Some((outside, outside));
+    if selection(page).is_some_and(|(anchor, _)| inside_select(dom, anchor.0)) && s_ctrl.is_none() && e_ctrl.is_none() {
+        return None;
     }
-    if in_control(start.0) || selection(page).is_some_and(|(anchor, _)| inside_select(dom, anchor.0)) { return None; }
-    let (mut s, mut e) = (start, if in_control(end.0) { start } else { end });
+    let after_select = |sel: NodeId| -> Option<Point> {
+        Some((dom.parent(sel).ok()??, dom.index_in_parent(sel).ok()? + 1))
+    };
+    let before_select = |sel: NodeId| -> Option<Point> {
+        Some((dom.parent(sel).ok()??, dom.index_in_parent(sel).ok()?))
+    };
+    let s = if let Some(sel) = s_ctrl { after_select(sel)? } else { start };
+    let e = if let Some(sel) = e_ctrl { before_select(sel)? } else { end };
+    let (mut s, mut e) = (s, e);
     // When `<html contenteditable>` is the editing host and a full-document selection spans across
     // `<body>` (e.g. `selectAllChildren(document.documentElement)`), clamp edits inside `document.body`
     // so `<body>` and `<head>` are never removed.
@@ -1665,13 +1679,13 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
     {
         if start == end && (!backward || {
             let dom = page.dom.borrow();
-            matches!(local(&dom, host).as_str(), "ol" | "ul")
+            matches!(local(&dom, host).as_str(), "ol" | "ul" | "dl")
         }) {
             let sole_empty_li = {
                 let dom = page.dom.borrow();
                 let li = start.0;
                 let li_tag = local(&dom, li);
-                let host_is_list = matches!(local(&dom, host).as_str(), "ol" | "ul");
+                let host_is_list = matches!(local(&dom, host).as_str(), "ol" | "ul" | "dl");
                 !is_text(&dom, li)
                     && start.1 == 0
                     && (li_tag == "li" || (host_is_list && matches!(li_tag.as_str(), "dt" | "dd")))
@@ -1688,7 +1702,10 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                             && dom.parent(list).ok().flatten().is_some_and(|p| {
                                 !matches!(local(&dom, p).as_str(), "td" | "th")
                                     && (p == host || editing_host(&dom, p) == Some(host))
-                                    && (!backward || p == host || (local(&dom, p) == "li" && dom.child_count(p).ok() == Some(1)))
+                                    && (!backward
+                                        || p == host
+                                        || (matches!(local(&dom, p).as_str(), "li" | "dt" | "dd")
+                                            && dom.child_count(p).ok() == Some(1)))
                             })
                     })
             };
@@ -1708,6 +1725,14 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                                     let _ = dom.append_child(new_li, br);
                                     let _ = dom.append_child(parent, new_li);
                                     (new_li, 0)
+                                } else { (parent, idx) }
+                            } else { (parent, idx) }
+                        } else if local(&dom, parent) == "dl" && dom.child_count(parent).ok() == Some(0) {
+                            if let Ok(doc) = dom.node_document(parent) {
+                                if let (Ok(new_dd), Ok(br)) = (dom.create_element(doc, "dd"), dom.create_element(doc, "br")) {
+                                    let _ = dom.append_child(new_dd, br);
+                                    let _ = dom.append_child(parent, new_dd);
+                                    (new_dd, 0)
                                 } else { (parent, idx) }
                             } else { (parent, idx) }
                         } else if parent != host && dom.child_count(parent).ok() == Some(0) {

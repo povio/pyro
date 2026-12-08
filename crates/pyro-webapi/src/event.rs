@@ -2158,7 +2158,7 @@ impl JsClass for InputEvent {
                 // Later DOM mutations must not hide the snapshot from a listener
                 // on the original path or expose it to a retargeted ancestor.
                 let state = e.state.borrow();
-                if state.current_target.is_some() && state.target == Some(*host) {
+                if state.target == Some(*host) {
                     let (start, end) = range.points();
                     let data = crate::range::StaticRangeData::from_points(&e.page, start, end)?;
                     let range = s.wrap::<crate::range::StaticRange>(data, None)?;
