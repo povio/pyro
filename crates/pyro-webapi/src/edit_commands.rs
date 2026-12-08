@@ -2400,6 +2400,25 @@ fn format_inline(page: &Rc<PageDom>, host: NodeId, tag: &str, carriers: &[&str],
         let mut wrapped_svg = false;
         let texts = {
             let mut dom = page.dom.borrow_mut();
+            if let Some((property, _)) = href.is_none().then(|| inline_css(tag)).flatten() {
+                for boundary in [start.0, end.0] {
+                    let mut cur = dom.parent_element(boundary).ok().flatten();
+                    while let Some(el) = cur {
+                        if el == host {
+                            break;
+                        }
+                        if dom.element(el).is_ok_and(|e| e.is_html() && pyro_dom::serialize::is_void(e.local_name())) {
+                            if let Some(raw) = dom.get_attribute(el, "style").ok().flatten().map(str::to_owned) {
+                                let mut decls = pyro_dom::stylo::declarations::DeclarationBlock::parse(&raw);
+                                if decls.remove(property) {
+                                    let _ = dom.set_attribute(el, "style", &decls.css_text());
+                                }
+                            }
+                        }
+                        cur = dom.parent_element(el).ok().flatten();
+                    }
+                }
+            }
             let texts = split_texts(&mut dom, selected, start, end);
             let texts = include_paragraph_breaks(page, &dom, host, texts);
             if let Some(value) = href {

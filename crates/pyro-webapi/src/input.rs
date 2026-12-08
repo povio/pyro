@@ -450,6 +450,8 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
         }
     }
     let text_ctrl = is_text_control(&page.dom.borrow(), el);
+    page.text_drag.set(None);
+    page.control_drag.set(None);
     if text_ctrl {
         page.editing_target.set(Some(el));
     }
@@ -5744,6 +5746,7 @@ fn text_select_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     if event_target != caret.0 && caret.0 != target && page.dom.borrow().is_focusable(target).unwrap_or(false) {
         return;
     }
+    let before_focus = page.dom.borrow().focused(page.document()).ok().flatten();
     let started = fire_simple(page, event_target, "selectstart", true, true);
     let (parent, index) = {
         let dom = page.dom.borrow();
@@ -5759,7 +5762,14 @@ fn text_select_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     if started {
         crate::editing::set_selection(page, caret, caret);
     }
-    page.text_drag.set(Some(TextDrag { anchor: caret, parent, index, started }));
+    let focus_moved_to_control = {
+        let dom = page.dom.borrow();
+        let after = dom.focused(page.document()).ok().flatten();
+        after != before_focus && after.is_some_and(|f| is_text_control(&dom, f))
+    };
+    if !focus_moved_to_control {
+        page.text_drag.set(Some(TextDrag { anchor: caret, parent, index, started }));
+    }
 }
 
 /// The drag's anchor now: the press caret, or where its removed node was

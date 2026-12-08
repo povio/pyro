@@ -1083,7 +1083,11 @@ fn delete_range_with_merging_in(
         // `<span style="white-space:pre;"> </span>` or trailing link/font span) was emptied.
         if is_text(dom, end.0) && is_editable(dom, end.0) && len(dom, end.0) == 0 {
             let prune_block = if start_block == end_block { start_block } else { end_block };
-            if prune_empty_inline(dom, host, prune_block, end.0).is_none() && !merge_blocks {
+            if let Some(fallback) = prune_empty_inline(dom, host, prune_block, end.0) {
+                if !dom.is_connected(start.0).unwrap_or(false) && start_fallback.is_none() {
+                    start_fallback = Some(fallback);
+                }
+            } else if !merge_blocks {
                 if let Ok(Some(p)) = dom.parent(end.0) {
                     if p != host {
                         let _ = dom.remove_child(p, end.0);
@@ -1106,7 +1110,11 @@ fn delete_range_with_merging_in(
                 emptied_cells.push(p);
             }
             if p != end_block || !merge_blocks {
-                prune_empty_ancestors(dom, host, start_block, p);
+                if let Some(fallback) = prune_empty_ancestors_point(dom, host, start_block, p) {
+                    if !dom.is_connected(start.0).unwrap_or(false) && start_fallback.is_none() {
+                        start_fallback = Some(fallback);
+                    }
+                }
             }
         }
         if placeholder && is_text(dom, start.0) && len(dom, start.0) == 0 {
@@ -1348,19 +1356,34 @@ fn insert_at_point_in(page: Option<&PageDom>, dom: &mut Dom, (n, off): Point, te
                 || (off > 0 && dom.child_at(n, off - 1).ok().flatten().is_some_and(|p| local(dom, p) == "br")))
     });
     // Also remove a trailing <br> directly before the caret at the end of a
-    // block when newlines are collapsible (`abc<br>{}`, `<br>{}`).
-    let trailing_br = (before.is_none() && replace_placeholder && off > 0
+    // block (or followed only by empty inline boxes) when newlines are collapsible (`abc<br>{}`, `<br>{}`).
+    let only_empty_inline_after = {
+        let mut sib = before;
+        let mut ok = true;
+        while let Some(s) = sib {
+            if !(is_container(dom, s)
+                && dom.child_count(s).ok() == Some(0)
+                && page.is_some_and(|p| p.layout().computed_style_value(dom, s, "display") == "inline"))
+            {
+                ok = false;
+                break;
+            }
+            sib = dom.next_sibling(s).ok().flatten();
+        }
+        ok
+    };
+    let trailing_br = (only_empty_inline_after && replace_placeholder && off > 0
         && !page.is_some_and(|p| crate::edit_commands::newlines_significant_in(p, dom, n)))
     .then(|| dom.child_at(n, off - 1).ok().flatten())
     .flatten()
-    .filter(|&b| local(dom, b) == "br" && dom.next_sibling(b).ok().flatten().is_none());
+    .filter(|&b| local(dom, b) == "br");
     // The placeholder goes first, so the last mutation record is the text node's addition (as in
     // Chrome, Firefox and Safari; pages observe typing for the new text, `editing/other/
-    // inserttext-last-mutation.html`). It is the last child by construction (`next_sibling` is
-    // none), so appending puts the text exactly where it stood.
+    // inserttext-last-mutation.html`).
     if let Some(br) = placeholder.or(trailing_br) {
+        let insert_pos = if Some(br) == before { dom.next_sibling(br).ok().flatten() } else { before };
         let _ = dom.remove_child(n, br);
-        let _ = dom.insert_before(n, t, None);
+        let _ = dom.insert_before(n, t, insert_pos);
     } else {
         let _ = dom.insert_before(n, t, before);
     }
@@ -1671,15 +1694,78 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
             let empty_inline = crate::edit_commands::empty_bold_typing_point(page, &dom, start, end);
             let touching = crate::edit_commands::inline_value::has_pending_toggle(page, (start, end))
                 && crate::edit_commands::touching_inline_text(page, &dom, start, end);
+            let child_plan = (start != end && empty_inline.is_none() && !touching)
+                .then(|| child_line::Deletion::plan(page, &dom, host, start, end, false))
+                .flatten();
+            let mut partial_first_leaf = None;
+            let mut retained_wrapper = None;
+            if start != end && empty_inline.is_none() && !touching && child_plan.is_none() {
+                let mut first = deep_forward(&dom, start);
+                if !is_text(&dom, first.0) || first.1 >= len(&dom, first.0) {
+                    if let Some(leaf) = dom.descendants(host).ok().and_then(|mut ds| {
+                        ds.find(|&n| {
+                            is_text(&dom, n)
+                                && len(&dom, n) > 0
+                                && editing_host(&dom, n) == Some(host)
+                                && crate::range::compare_boundary_points_dom(&dom, (n, 0), start) >= 0
+                                && crate::range::compare_boundary_points_dom(&dom, (n, 0), end) < 0
+                        })
+                    }) {
+                        first = (leaf, 0);
+                    }
+                }
+                let atomic_before_first = dom.descendants(host).ok().is_some_and(|mut ds| {
+                    ds.any(|n| {
+                        n != host
+                            && n != first.0
+                            && is_atomic_replaced(&dom, n)
+                            && editing_host(&dom, n) == Some(host)
+                            && dom.parent(n).ok().flatten().zip(dom.index_in_parent(n).ok()).is_some_and(|(p, idx)| {
+                                crate::range::compare_boundary_points_dom(&dom, (p, idx), start) >= 0
+                                    && crate::range::compare_boundary_points_dom(&dom, (p, idx + 1), first) <= 0
+                            })
+                    })
+                });
+                if !atomic_before_first {
+                    if let Some((leaf, wrapper)) = selected_style_target(page, &dom, host, start, end) {
+                        crate::edit_commands::inline_value::retain_replacement_style(
+                            page,
+                            &dom,
+                            (start, end),
+                            leaf,
+                            wrapper,
+                        );
+                        retained_wrapper = Some(wrapper);
+                    } else if is_text(&dom, first.0)
+                        && first.1 == 0
+                        && first.0 == end.0
+                        && end.1 > 0
+                        && end.1 < len(&dom, first.0)
+                        && layout_block_of(page, &dom, start.0, host) == layout_block_of(page, &dom, first.0, host)
+                    {
+                        partial_first_leaf = Some(first.0);
+                    }
+                }
+            }
             let caret = if let Some(point) = empty_inline {
                 point
             } else if start == end || touching {
                 start
-            } else if let Some(plan) = child_line::Deletion::plan(page, &dom, host, start, end, false) {
+            } else if let Some(plan) = child_plan {
                 plan.apply(page, &mut dom, host)
             } else {
-                delete_range_in(page, &mut dom, host, start, end, false)
+                let after = delete_range_in(page, &mut dom, host, start, end, false);
+                partial_first_leaf
+                    .filter(|&leaf| dom.is_connected(leaf).unwrap_or(false) && len(&dom, leaf) > 0)
+                    .map(|leaf| (leaf, 0))
+                    .unwrap_or(after)
             };
+            if retained_wrapper.is_some_and(|w| {
+                dom.is_connected(w).unwrap_or(false)
+                    && (w == caret.0 || dom.contains(w, caret.0).unwrap_or(false))
+            }) {
+                page.typing_values.take();
+            }
             let mut caret = caret;
             if text.starts_with('\n') && dom.element(caret.0).is_ok_and(|el| el.is_html() && pyro_dom::serialize::is_void(el.local_name())) {
                 let Some(point) = typing_point(page, &dom, host, caret) else { return };
@@ -1692,10 +1778,23 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
                     caret = split_block(page, &mut dom, host, caret);
                 }
                 if !part.is_empty() {
-                    let point = if index == 0 && empty_inline.is_some() { caret } else {
+                    let was_block_void = dom.element(caret.0).is_ok_and(|el| {
+                        el.is_html()
+                            && pyro_dom::serialize::is_void(el.local_name())
+                            && page.layout().computed_style_value(&dom, caret.0, "display") == "block"
+                    });
+                    let mut point = if index == 0 && empty_inline.is_some() { caret } else {
                         let Some(point) = typing_point(page, &dom, host, caret) else { return };
                         point
                     };
+                    if was_block_void && !is_text(&dom, point.0) && point.1 > 0 {
+                        if let Some(prev) = dom.child_at(point.0, point.1 - 1).ok().flatten() {
+                            if is_text(&dom, prev) && whitespace::invisible_formatting_space(page, &dom, host, prev) {
+                                let _ = dom.remove_child(point.0, prev);
+                                point.1 -= 1;
+                            }
+                        }
+                    }
                     let point = if index == 0 && !keep_link {
                         link_typing_point(page, &mut dom, host, point, start != end)
                     } else {
@@ -2328,8 +2427,13 @@ fn adjacent_list_boundary(page: &PageDom, dom: &Dom, host: NodeId, from: Point, 
     [a, b].into_iter().all(|n| n != host && matches!(local(dom, n).as_str(), "dl" | "ul" | "ol")).then_some(b)
 }
 
-fn prune_empty_ancestors(dom: &mut Dom, host: NodeId, keep_block: NodeId, mut cur: NodeId) {
+fn prune_empty_ancestors(dom: &mut Dom, host: NodeId, keep_block: NodeId, cur: NodeId) {
+    let _ = prune_empty_ancestors_point(dom, host, keep_block, cur);
+}
+
+fn prune_empty_ancestors_point(dom: &mut Dom, host: NodeId, keep_block: NodeId, mut cur: NodeId) -> Option<Point> {
     let protected = |dom: &Dom, n: NodeId| matches!(local(dom, n).as_str(), "body" | "head" | "html" | "td" | "th");
+    let mut fallback = None;
     while cur != host
         && cur != keep_block
         && !protected(dom, cur)
@@ -2337,9 +2441,12 @@ fn prune_empty_ancestors(dom: &mut Dom, host: NodeId, keep_block: NodeId, mut cu
         && dom.child_count(cur).ok() == Some(0)
     {
         let Ok(Some(gp)) = dom.parent(cur) else { break };
+        let idx = dom.index_in_parent(cur).unwrap_or(0);
         let _ = dom.remove_child(gp, cur);
+        fallback = Some((gp, idx));
         cur = gp;
     }
+    fallback
 }
 
 fn remove_character(page: &PageDom, dom: &mut Dom, host: NodeId, _start: Point, from: Point, to: Point) -> Point {
@@ -3546,7 +3653,9 @@ fn formatted_split_edge_before(dom: &Dom, block: NodeId, point: Point, padding_b
             }
             seen_anchor = true;
         } else if matches!(name.as_str(),
-            "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "sub" | "sup" | "font" | "span") {
+            "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "sub" | "sup" | "font")
+            || (name == "span" && !dom.attributes(node).is_ok_and(|a| a.is_empty()))
+        {
             seen_non_anchor = true;
         } else {
             return None;
@@ -3895,9 +4004,16 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     }
     // Chromium continues an h6 for ordinary heading-end carets. Keep the
     // established separator handling for a DOM caret inside a terminal void.
+    // Splitting at the end of a `<dt>`/`<dd>` inside a `<dl>` switches to the
+    // complementary term/description element.
+    let at_dl_item_end = matches!(tag.as_str(), "dt" | "dd")
+        && dom.parent_element(block).ok().flatten().is_some_and(|p| local(dom, p) == "dl")
+        && heading_end(dom, block, caret).is_some();
     let new_block = if at_heading_end && (tag != "h6" || terminal_break) {
         let separator = dom.document_data(doc).map(|d| d.default_paragraph_separator).unwrap_or("div").to_owned();
         dom.create_element(doc, &separator)
+    } else if at_dl_item_end {
+        dom.create_element(doc, if tag == "dt" { "dd" } else { "dt" })
     } else {
         dom.clone_node(block, false, None)
     };
