@@ -337,9 +337,21 @@ pub(super) fn deletion_plan(
         return (caret, join.range(dom));
     }
     let mut p = editable_edge(dom, caret, !backward);
-    // Don't descend from a parent boundary into hidden content.
+    // Don't descend from a parent boundary into hidden content, or cross forward
+    // from an anonymous line's end into a child block (`foo{}<p><br>`).
     if p != caret && !rendered(page, dom, p.0) {
         p = caret;
+    } else if !backward
+        && !is_text(dom, caret.0)
+        && layout_block_of(page, dom, p.0, host) != layout_block_of(page, dom, caret.0, host)
+    {
+        let prev = deep_backward(dom, caret);
+        if prev != caret
+            && layout_block_of(page, dom, prev.0, host) == layout_block_of(page, dom, caret.0, host)
+            && !is_layout_block(page, dom, prev.0)
+        {
+            p = prev;
+        }
     }
     let mut normalized = caret;
     let mut right_ws_end = None;

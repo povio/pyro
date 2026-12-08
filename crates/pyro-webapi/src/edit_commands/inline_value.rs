@@ -618,10 +618,12 @@ fn format_run(page: &PageDom, dom: &mut Dom, host: NodeId, text: NodeId, range: 
             if exact || fmt.kind == Kind::Family && authored.zip(fmt.legacy.as_deref())
                 .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
             {
-                // Equivalent family spelling preserves the existing carrier.
-                // Extending it to new text also requires the same literal face.
-                return (exact && legacy.is_some() && dom.attributes(carrier).ok()?.len() == 1
-                    && dom.next_sibling(text).ok()?.is_none()).then_some(carrier);
+                if legacy.is_some() {
+                    // Equivalent family spelling preserves the existing carrier.
+                    // Extending it to new text also requires the same literal face.
+                    return (exact && dom.attributes(carrier).ok()?.len() == 1
+                        && dom.next_sibling(text).ok()?.is_none()).then_some(carrier);
+                }
             }
         }
         if fmt.kind == Kind::Background {

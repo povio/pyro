@@ -2024,7 +2024,12 @@ fn delete_content(
         }
     }
     if start != end {
-        let caret = delete_range_in(page, dom, host, start, end, true);
+        let mut caret = delete_range_in(page, dom, host, start, end, true);
+        if is_text(dom, caret.0) && len(dom, caret.0) == 0 {
+            if let Some(fallback) = prune_empty_inline_ex(dom, host, block_of(dom, caret.0, host), caret.0, true) {
+                caret = fallback;
+            }
+        }
         collapse_whitespace_only_list_item(page, dom, host, caret)
     } else if from == to {
         start
@@ -4102,7 +4107,20 @@ fn insert_fragment(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point, fr
         whitespace::after_image_insertion(page, dom, host, last, split_text);
     }
     if let Some(br) = placeholder {
-        let _ = dom.remove_child(parent, br);
+        let keep_br = dom.children(parent).ok().is_some_and(|mut cs| {
+            cs.all(|n| {
+                n == br
+                    || if is_text(dom, n) {
+                        whitespace::collapses(page, dom, n)
+                            && dom.char_data(n).is_ok_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+                    } else {
+                        dom.node_type(n).ok() != Some(NodeType::Element)
+                    }
+            })
+        });
+        if !keep_br {
+            let _ = dom.remove_child(parent, br);
+        }
     }
     if is_text(dom, last) {
         (last, len(dom, last))
