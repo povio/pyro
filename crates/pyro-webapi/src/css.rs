@@ -658,7 +658,7 @@ impl StyleData {
                             write_page(&*owner.rules()?, &page, None);
                         }
                     }
-                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Mixin { .. } | RuleKind::Result { .. } | RuleKind::Apply { .. } | RuleKind::Contents { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::ViewTransition { .. } => return Ok(()),
+                    RuleKind::Features(_) | RuleKind::Counter(_) | RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Mixin { .. } | RuleKind::Result { .. } | RuleKind::Apply { .. } | RuleKind::Contents { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::CustomMedia { .. } | RuleKind::ViewTransition { .. } => return Ok(()),
                 }
                 owner.commit(&*owner.rules()?);
                 Ok(())
@@ -1173,6 +1173,7 @@ enum RuleKind {
     Private { block: RefCell<String>, list: RuleList },
     Property(PropertyRule),
     Palette(PaletteRule),
+    CustomMedia { name: String, query: RefCell<String> },
     Style { selector: RefCell<String>, block: RefCell<String>, list: RuleList },
     Group { name: String, condition: RefCell<String>, list: RuleList, bounds: Option<(Option<String>, Option<String>)> },
     Other { rule_type: u16, text: RefCell<String> },
@@ -1260,6 +1261,7 @@ impl RuleNode {
                 ParsedRule::Features(rule) => RuleKind::Features(RefCell::new(rule)),
                 ParsedRule::Counter(rule) => RuleKind::Counter(RefCell::new(rule)),
                 ParsedRule::Palette(rule) => RuleKind::Palette(rule),
+                ParsedRule::CustomMedia { name, query } => RuleKind::CustomMedia { name, query: RefCell::new(query) },
                 ParsedRule::Style { selector, block, rules } => {
                     let list = RuleList::default();
                     list.replace(rules.into_iter().map(|rule| RuleNode::new(rule, me.clone())).collect());
@@ -1321,6 +1323,14 @@ impl RuleNode {
             RuleKind::Counter(rule) => rule.borrow().text(),
             RuleKind::Features(rule) => rule.borrow().text(),
             RuleKind::Palette(rule) => rule.text.clone(),
+            RuleKind::CustomMedia { name, query } => {
+                let q = query.borrow();
+                if q.is_empty() {
+                    format!("@custom-media {name};")
+                } else {
+                    format!("@custom-media {name} {q};")
+                }
+            }
             RuleKind::Property(rule) => rule.text.clone(),
             RuleKind::Style { selector, block, list } => {
                 let children = list.rules.borrow().iter().map(|rule| rule.source_text()).collect::<Vec<_>>().join("\n");
@@ -1465,6 +1475,17 @@ impl RuleNode {
             RuleKind::Counter(rule) => rule.borrow().text(),
             RuleKind::Features(rule) => rule.borrow().text(),
             RuleKind::Palette(rule) => rule.text.clone(),
+            RuleKind::CustomMedia { name, query } => {
+                let q = query.borrow();
+                let mut out = String::from("@custom-media ");
+                let _ = cssparser::serialize_identifier(name, &mut out);
+                if !q.is_empty() {
+                    out.push(' ');
+                    out.push_str(&q);
+                }
+                out.push(';');
+                out
+            }
             RuleKind::Property(rule) => rule.text.clone(),
             RuleKind::Style { selector, block, list } => {
                 // As the rule's `style.cssText` serializes the block.
@@ -1797,6 +1818,7 @@ fn rule_wrapper<'s>(s: &Scope<'s>, rule: &Rc<RuleNode>, owner: &SheetOwner) -> J
         RuleKind::Private { .. } => s.wrap::<CssPrivateRule>(data, key),
         RuleKind::Property(_) => s.wrap::<CssPropertyRule>(data, key),
         RuleKind::Palette(_) => s.wrap::<CssFontPaletteValuesRule>(data, key),
+        RuleKind::CustomMedia { .. } => s.wrap::<CssCustomMediaRule>(data, key),
         RuleKind::ViewTransition { .. } => s.wrap::<CssViewTransitionRule>(data, key),
         RuleKind::Style { .. } => s.wrap::<CssStyleRule>(data, key),
         RuleKind::Other { rule_type: 8, .. } => s.wrap::<CssKeyframeRule>(data, key),
@@ -1922,7 +1944,7 @@ fn define_rule<C: JsClass<Data = RuleData>>(def: &mut ClassDef<C>) {
             RuleKind::Group { name, .. } if matches!(name.as_str(), "keyframes" | "-webkit-keyframes") => 7.0,
             RuleKind::Group { name, .. } if name == "media" => 4.0,
             RuleKind::Group { name, .. } if name == "supports" => 12.0,
-            RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Mixin { .. } | RuleKind::Result { .. } | RuleKind::Apply { .. } | RuleKind::Contents { .. } | RuleKind::Private { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::Declarations(_) | RuleKind::FunctionDeclarations(_) | RuleKind::PrivateDeclarations(_) | RuleKind::ViewTransition { .. } => 0.0,
+            RuleKind::Group { .. } | RuleKind::Function { .. } | RuleKind::Mixin { .. } | RuleKind::Result { .. } | RuleKind::Apply { .. } | RuleKind::Contents { .. } | RuleKind::Private { .. } | RuleKind::Property(_) | RuleKind::Palette(_) | RuleKind::CustomMedia { .. } | RuleKind::Declarations(_) | RuleKind::FunctionDeclarations(_) | RuleKind::PrivateDeclarations(_) | RuleKind::ViewTransition { .. } => 0.0,
             RuleKind::Other { rule_type, .. } => f64::from(*rule_type),
         }))
     });
@@ -2316,6 +2338,25 @@ fn condition_matches(r: &RuleData) -> JsResult<bool> {
 rule_class!(CssMediaRule, "CSSMediaRule", CssConditionRule, |def| {
     define_rule_media(def);
     def.getter("matches", |s, r| Ok(s.boolean(condition_matches(r)?)));
+});
+rule_class!(CssCustomMediaRule, "CSSCustomMediaRule", CssRule, |def| {
+    def.getter("name", |s, r| match &r.node()?.kind {
+        RuleKind::CustomMedia { name, .. } => Ok(s.string(name)),
+        _ => unreachable!(),
+    });
+    def.getter("query", |s, r| {
+        let node = r.node()?;
+        let RuleKind::CustomMedia { query, .. } = &node.kind else { unreachable!() };
+        let q = query.borrow();
+        if *q == "true" {
+            return Ok(s.boolean(true));
+        }
+        if *q == "false" {
+            return Ok(s.boolean(false));
+        }
+        drop(q);
+        rule_media_list(s, r)
+    });
 });
 rule_class!(CssSupportsRule, "CSSSupportsRule", CssConditionRule, |def| {
     def.getter("matches", |s, r| Ok(s.boolean(condition_matches(r)?)));
@@ -3337,7 +3378,7 @@ impl MediaList {
             MediaOwner::Rule(r) => {
                 let Ok(node) = r.node() else { return String::new() };
                 return match &node.kind {
-                    RuleKind::Group { condition, .. } => media_text(&condition.borrow()),
+                    RuleKind::Group { condition, .. } | RuleKind::CustomMedia { query: condition, .. } => media_text(&condition.borrow()),
                     _ => media_text(&pyro_dom::cssom::import_split(&rule_prelude(r)).1),
                 }
             }
@@ -3361,7 +3402,7 @@ impl MediaList {
             MediaOwner::Sheet(sh) => sh,
             MediaOwner::Rule(r) => {
                 match &r.node()?.kind {
-                    RuleKind::Group { condition, .. } => *condition.borrow_mut() = text,
+                    RuleKind::Group { condition, .. } | RuleKind::CustomMedia { query: condition, .. } => *condition.borrow_mut() = text,
                     RuleKind::Other { text: rule, .. } => {
                         let (head, _) = pyro_dom::cssom::import_split(&rule_prelude(r));
                         let media = if text.is_empty() { String::new() } else { format!(" {text}") };
@@ -4248,6 +4289,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<CssGroupRule>();
     engine.register::<CssConditionRule>();
     engine.register::<CssMediaRule>();
+    engine.register::<CssCustomMediaRule>();
     engine.register::<CssSupportsRule>();
     engine.register::<CssSupportsConditionRule>();
     engine.register::<CssContainerRule>();

@@ -671,6 +671,14 @@ pub(crate) fn sizes_device(viewport: &Viewport) -> style::device::Device {
                 _ => style::queries::values::PrefersColorScheme::Light,
             },
             prefers_reduced_motion: viewport.reduced_motion,
+            prefers_reduced_transparency: viewport.reduced_transparency,
+            prefers_reduced_data: viewport.reduced_data,
+            prefers_contrast: match viewport.contrast {
+                crate::media::ContrastPref::NoPreference => style::servo::media_features::PrefersContrast::NoPreference,
+                crate::media::ContrastPref::More => style::servo::media_features::PrefersContrast::More,
+                crate::media::ContrastPref::Less => style::servo::media_features::PrefersContrast::Less,
+                crate::media::ContrastPref::Custom => style::servo::media_features::PrefersContrast::Custom,
+            },
             device_posture_folded: viewport.device_posture_folded,
             forced_colors: if viewport.forced_colors {
                 style::values::specified::color::ForcedColors::Active

@@ -1002,7 +1002,7 @@ pub(crate) fn apply_compatibility_mode(s: &Scope<'_>, page: &PageDom) -> JsResul
 /// initial `about:blank` Window adoption (`adopt_window`) resolve against the active `PageDom`.
 pub struct LivePage(pub Rc<PageDom>);
 impl LivePage {
-    fn page(&self) -> Rc<PageDom> {
+    pub(crate) fn page(&self) -> Rc<PageDom> {
         self.0.active_page()
     }
 }
@@ -1075,6 +1075,7 @@ impl JsClass for Navigator {
             let key = viewport_identity(&p, ViewportTarget::DevicePosture);
             same_object(s, &p, key, || s.wrap::<DevicePosture>(ViewportTargetData::new(&p, ViewportTarget::DevicePosture), Some(key)))
         });
+        def.getter("preferences", |s, p| crate::preferences::manager(s, &p.page()));
         def.getter("storage", |s, p| crate::storage_manager::storage(s, &p.page()));
         def.getter("storageBuckets", |s, p| crate::storage_buckets::manager(s, &p.page()));
         def.getter("serviceWorker", |s, p| crate::service_worker::container(s, &p.page()));

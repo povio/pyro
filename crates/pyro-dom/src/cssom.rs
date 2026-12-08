@@ -168,6 +168,7 @@ pub enum ParsedRule {
     Features(FeatureRule),
     ViewTransition { navigation: String, types: Vec<String>, text: String },
     Palette(PaletteRule),
+    CustomMedia { name: String, query: String },
     Declarations(String),
     FunctionDeclarations(String),
     PrivateDeclarations(String),
@@ -898,6 +899,47 @@ fn parse_at_rule_with(
             text: rule.to_css_string(&SharedRwLock::new().read()),
         }));
     }
+    if lower == "custom-media" {
+        if block.is_some() {
+            return None;
+        }
+        use style::stylesheets::{CssRuleType, Origin};
+        use style_traits::ToCss as StyleToCss;
+
+        let url = crate::stylo::url_data();
+        let mut context = style::parser::ParserContext::new(
+            Origin::Author,
+            &url,
+            Some(CssRuleType::CustomMedia),
+            style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks,
+            Default::default(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut input = Parser::new(&prelude);
+        let name = <style::values::DashedIdent as style::parser::Parse>::parse(&context, &mut input).ok()?;
+        let query = if let Ok(kw) = input.try_parse(|i| -> Result<String, cssparser::ParseError<()>> {
+            let ident = i.expect_ident()?.clone();
+            if ident.eq_ignore_ascii_case("true") {
+                Ok("true".to_owned())
+            } else if ident.eq_ignore_ascii_case("false") {
+                Ok("false".to_owned())
+            } else {
+                Err(i.new_error_for_next_token())
+            }
+        }) {
+            input.expect_exhausted().ok()?;
+            kw
+        } else {
+            style::media_queries::MediaList::parse(&mut context, &mut input).to_css_string()
+        };
+        return Some(ParsedRule::CustomMedia {
+            name: name.to_css_string(),
+            query,
+        });
+    }
     if lower == "property" {
         return parse_property_rule(&prelude, &block?);
     }
@@ -1268,6 +1310,8 @@ pub struct ImportRequest {
     pub integrity: Option<String>,
     /// `referrer-policy()`: the policy keyword.
     pub referrer_policy: Option<String>,
+    /// Trailing `@import` media query list, if any.
+    pub media: String,
 }
 
 impl ImportRequest {
@@ -1372,18 +1416,45 @@ fn import_prelude(p: &mut Parser<'_>) -> Option<ImportRequest> {
         _ => None,
     };
     let mut supported = true;
+    let mut media_start = p.position();
+    let mut saw_media = false;
     loop {
+        let before = p.state();
         match p.next().cloned() {
             Err(_) | Ok(Token::Semicolon) => break,
             Ok(Token::CurlyBracketBlock) => return None,
-            Ok(Token::Function(name)) if name.eq_ignore_ascii_case("supports") => {
+            Ok(Token::Ident(name)) if !saw_media && name.eq_ignore_ascii_case("layer") => {
+                media_start = p.position();
+            }
+            Ok(Token::Function(name)) if !saw_media && name.eq_ignore_ascii_case("layer") => {
+                let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
+                    while n.next().is_ok() {}
+                    Ok(())
+                });
+                media_start = p.position();
+            }
+            Ok(Token::Function(name)) if !saw_media && name.eq_ignore_ascii_case("supports") => {
                 let condition: Result<String, ParseError<()>> = p.parse_nested_block(|n| Ok(raw_block(n)));
                 supported &= condition.is_ok_and(|c| crate::stylo::supports_condition(&c));
+                media_start = p.position();
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if !saw_media {
+                    saw_media = true;
+                    media_start = before.position();
+                }
+            }
         }
     }
-    url.filter(|_| supported)
+    let media = if saw_media {
+        p.slice_from(media_start).trim_end_matches(';').trim().to_owned()
+    } else {
+        String::new()
+    };
+    url.filter(|_| supported).map(|mut u| {
+        u.media = media;
+        u
+    })
 }
 
 /// Skips a statement at-rule's prelude: true at its `;` (or the end), false
@@ -1842,6 +1913,7 @@ mod tests {
                     cross_origin: Some("anonymous".into()),
                     integrity: Some("sha256-x".into()),
                     referrer_policy: Some("no-referrer".into()),
+                    ..Default::default()
                 },
                 ImportRequest { url: "d.css".into(), ..Default::default() },
             ]

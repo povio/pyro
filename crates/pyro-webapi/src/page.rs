@@ -312,6 +312,9 @@ pub struct PageDom {
     script_closable: Cell<bool>,
     window_closed: Cell<bool>,
     pub(crate) bar_props: Rc<RefCell<[Option<Persistent>; 6]>>,
+    /// Base viewport prior to Web Preferences API overrides, and active overrides.
+    base_viewport: RefCell<Option<pyro_dom::media::Viewport>>,
+    pub(crate) preference_overrides: RefCell<crate::preferences::PreferenceOverrides>,
     /// Each realm's original `Object.defineProperty` ([Replaceable] setters).
     pub(crate) define_properties: RefCell<FxHashMap<RealmId, Persistent>>,
     /// MessagePorts whose peer was collected; their pins are reconciled at
@@ -1558,6 +1561,8 @@ impl PageDom {
             script_closable: Cell::new(false),
             window_closed: Cell::new(false),
             bar_props: Rc::new(RefCell::new([None, None, None, None, None, None])),
+            base_viewport: RefCell::new(None),
+            preference_overrides: RefCell::new(crate::preferences::PreferenceOverrides::default()),
             frame_resize_queued: Cell::new(false),
             frame_resize_next: Cell::new(None),
             frame_resize_wake: Cell::new(false),
@@ -3287,6 +3292,29 @@ impl PageDom {
     /// A `mobile` one lays the document out in the layout viewport its
     /// viewport `<meta>` asks for (see [`PageDom::layout`]).
     pub fn set_viewport(&self, viewport: pyro_dom::media::Viewport) {
+        *self.base_viewport.borrow_mut() = Some(viewport.clone());
+        let mut effective = viewport;
+        self.preference_overrides.borrow().apply_to(&mut effective);
+        self.apply_effective_viewport(effective);
+    }
+
+    pub(crate) fn base_viewport(&self) -> pyro_dom::media::Viewport {
+        if let Some(vp) = self.base_viewport.borrow().as_ref() {
+            return vp.clone();
+        }
+        self.layout.borrow().device_viewport().clone()
+    }
+
+    pub(crate) fn apply_preference_overrides(&self) {
+        let mut effective = self.base_viewport();
+        if self.base_viewport.borrow().is_none() {
+            *self.base_viewport.borrow_mut() = Some(effective.clone());
+        }
+        self.preference_overrides.borrow().apply_to(&mut effective);
+        self.apply_effective_viewport(effective);
+    }
+
+    fn apply_effective_viewport(&self, viewport: pyro_dom::media::Viewport) {
         self.mobile.set(viewport.mobile);
         let mut layout = self.layout.borrow_mut();
         layout.set_viewport(viewport);

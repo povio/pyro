@@ -581,15 +581,18 @@ impl Browser {
                 );
                 let media = attr("media").unwrap_or("");
                 let media_matches = media.is_empty() || pyro_dom::media::matches(media, &bindings.viewport());
+                let has_matching_import = urls
+                    .iter()
+                    .any(|imp| imp.media.is_empty() || pyro_dom::media::matches(&imp.media, &bindings.viewport()));
                 let parser_inserted = flags & pyro_dom::node::element_flags::PARSER_INSERTED != 0;
                 let explicit = attr("blocking")
                     .is_some_and(|v| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("render")));
-                let blocker = match (media_matches, parser_inserted, explicit) {
+                let blocker = match (media_matches && has_matching_import, parser_inserted, explicit) {
                     (false, ..) => None,
                     (true, true, _) => Some(pyro_webapi::RenderBlocker::Implicit),
                     (true, false, explicit) => explicit.then_some(pyro_webapi::RenderBlocker::Explicit),
                 };
-                Some((urls, parser_inserted && media_matches, blocker))
+                Some((urls, parser_inserted && media_matches && has_matching_import, blocker))
             }
         };
         let previous = {

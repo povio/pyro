@@ -210,6 +210,7 @@ pub(crate) mod webnn;
 pub mod websocket;
 pub mod webtransport;
 pub mod window;
+pub(crate) mod preferences;
 pub mod window_features;
 pub mod window_message;
 pub mod worker;
@@ -315,6 +316,7 @@ pub fn register(engine: &pyro_js::Engine) {
     validity::register(engine);
     fetch_later::register(engine);
     window::register(engine);
+    preferences::register(engine);
     engine.register::<permissions_policy::PermissionsPolicyApi>();
     engine.register::<origin::Origin>();
     mutation_observer::register(engine);

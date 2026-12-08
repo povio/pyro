@@ -130,6 +130,13 @@ pub struct MediaData {
     pub prefers_color_scheme: PrefersColorScheme,
     /// Whether motion reduction is requested by the emulated device.
     pub prefers_reduced_motion: bool,
+    /// pyro: whether reduced transparency is requested (`prefers-reduced-transparency`).
+    pub prefers_reduced_transparency: bool,
+    /// pyro: whether reduced data is requested (`prefers-reduced-data`).
+    pub prefers_reduced_data: bool,
+    /// pyro: preferred contrast level (`prefers-contrast`).
+    #[ignore_malloc_size_of = "Pure stack type"]
+    pub prefers_contrast: crate::servo::media_features::PrefersContrast,
     /// pyro: whether the emulated device is folded (`device-posture: folded`; `continuous` otherwise), as set by
     /// the Device Posture automation.
     pub device_posture_folded: bool,
