@@ -817,12 +817,20 @@ impl ListenerInvoker for Invoker<'_> {
                 match handle_fn.as_object().filter(|h| h.is_function()) {
                     Some(h) if is_revoked_proxy(call_s, handle_fn) => {
                         let _ = h;
-                        return Err(JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()));
+                        return Err(JsError::thrown(pyro_js::Persistent::new(
+                            &s,
+                            JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()).to_value(&s),
+                        )));
                     }
                     Some(h) => {
                         h.call(Some(fo), &[ev])?;
                     }
-                    None => return Err(JsError::Type("The provided callback is not a function.".into())),
+                    None => {
+                        return Err(JsError::thrown(pyro_js::Persistent::new(
+                            &s,
+                            JsError::Type("The provided callback is not a function.".into()).to_value(&s),
+                        )));
+                    }
                 }
             }
             Ok(())

@@ -723,7 +723,7 @@ impl StyleData {
             }
             return Ok(());
         }
-        let value = if name.starts_with("--") { value } else { value.trim() };
+        let value = if name.starts_with("--") && !value.trim().is_empty() { value } else { value.trim() };
         if let Some(rule) = self.declaration_rule().filter(|_| !value.is_empty()) {
             let mut block = DeclarationBlock::parse_in_rule(&self.text(), rule);
             if block.set_in_rule(name, value, important, rule) == Some(true) { self.write_raw(block.source_text())?; }
