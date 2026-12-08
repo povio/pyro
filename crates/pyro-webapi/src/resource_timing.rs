@@ -785,6 +785,13 @@ impl PageDom {
         }
         entry.seq = rt.next_seq.replace(rt.next_seq.get() + 1);
         let entry = Rc::new(entry);
+        crate::document_policy::check_guardrails_resource(
+            self,
+            &report.url,
+            entry.response_status,
+            &entry.content_type,
+            entry.content_encoding,
+        );
         if !rt.full_pending.get() && rt.buffer.borrow().len() < rt.limit.get() {
             rt.buffer.borrow_mut().push(entry.clone());
         } else {

@@ -1428,6 +1428,9 @@ impl FrameHost {
                 committing_sandbox: None,
                 csp_sandbox: None,
                 enforce_required_csp: None,
+                required_document_policy: None,
+                committing_required_document_policy: None,
+                nav_required_document_policy: None,
                 in_order_scripts: Default::default(),
             },
         );
@@ -4226,7 +4229,7 @@ impl Browser {
             activation_beacon: None,
             accept_ch: None,
             referrer_policy: policy,
-            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -4244,6 +4247,10 @@ impl Browser {
         let resource =
             crate::ca_embedded::judge(self, key, required_allowlist.as_deref(), resource).map_err(JsError::type_error)?;
         self.prepare_required_csp(key, requirement.map(|r| r.policy), enforce);
+        let required_dp = self.document_policy_requirement(key);
+        if let Some(mut p) = self.doc_mut(key) {
+            p.committing_required_document_policy = required_dp;
+        }
         self.begin_document(key, &opts, loader.clone(), resource, history)?;
         if !matches!(history, HistoryHandling::Traverse) {
             if let Some(d) = self.doc(key) {
@@ -4336,7 +4343,7 @@ impl Browser {
                     .as_ref()
                     .map(|dom| dom.referrer_policy())
                     .or_else(|| crate::loader::parent_referrer_policy(self, key)),
-                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
+                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
                 // The result inherits the replaced document's Cross-Origin-Opener-Policy.

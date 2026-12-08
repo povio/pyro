@@ -721,6 +721,9 @@ pub struct PageDom {
     /// The document's permissions policy (`crate::permissions_policy`): the one source of every
     /// feature gate (fullscreen, compute-pressure, media-playback-while-not-visible, ...).
     pub(crate) permissions_policy: RefCell<crate::permissions_policy::PermissionsPolicy>,
+    /// The document's Document Policy (`crate::document_policy`): `Document-Policy` and
+    /// `Document-Policy-Report-Only`.
+    pub(crate) document_policy: RefCell<crate::document_policy::DocumentPolicyState>,
     /// Elements on `fullscreen_stack` that a descendant document's request pushed (a frame owner made
     /// fullscreen for its content's sake): exiting that content takes them out, a directly requested one stays.
     pub(crate) fullscreen_implicit: RefCell<Vec<NodeId>>,
@@ -1810,6 +1813,7 @@ impl PageDom {
             fullscreen_exit_pending: Cell::new(false),
             pointer_lock: RefCell::new(Default::default()),
             permissions_policy: RefCell::default(),
+            document_policy: RefCell::default(),
             fullscreen_implicit: RefCell::new(Vec::new()),
             media_frame_rendered: Cell::new(true),
             media_audio_blocked: Cell::new(false),
@@ -2686,6 +2690,11 @@ impl PageDom {
         if allowed {
             pyro_js::sampling_profiler_prepare_on_thread();
         }
+    }
+
+    /// Installs the committed document's `Document-Policy` and `Document-Policy-Report-Only` headers.
+    pub fn set_document_policy(&self, enforced: Option<&str>, report_only: Option<&str>) {
+        self.document_policy.borrow_mut().set(enforced, report_only);
     }
 
     /// Whether this document fetched the classic script at `url` itself.

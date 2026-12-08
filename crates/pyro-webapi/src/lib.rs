@@ -80,6 +80,7 @@ pub mod formdata;
 pub mod fullscreen;
 pub(crate) mod pointer_lock;
 pub mod permissions_policy;
+pub mod document_policy;
 mod battery;
 mod bluetooth;
 mod bluetooth_emulation;

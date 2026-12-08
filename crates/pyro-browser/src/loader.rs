@@ -373,6 +373,9 @@ pub struct Resource {
     /// A document's response carries `Document-Policy: js-profiling` (JS Self-Profiling): its scripts may
     /// construct a `Profiler` (`PageDom::set_js_profiling`).
     pub js_profiling: bool,
+    /// Document Policy response headers (`Document-Policy`, `Document-Policy-Report-Only`,
+    /// `Require-Document-Policy`) on document responses.
+    pub doc_policy: DocumentPolicyHeaders,
     /// A document's `Document-Isolation-Policy` (`pyro_webapi::coep_report::obtain_isolation_policy`): 0 none, 1 `isolate-and-require-corp`,
     /// 2 `isolate-and-credentialless`. Two same-origin documents of different policies are in different
     /// agent clusters: each sees the other as cross-origin (`frames::isolation_of`).
@@ -894,6 +897,19 @@ impl ResourceLoader for NetLoader {
                 req.headers.insert(pyro_net::http::HeaderName::from_static("sec-required-connection-allowlist"), value);
             }
         }
+        // Document Policy: advertise `Sec-Required-Document-Policy` for child frame navigations.
+        if request.kind == ResourceKind::Iframe {
+            let required_dp = request.frame_id.as_deref().and_then(|id| {
+                let host = browser.page(request.page)?.frames.clone();
+                let key = host.key_of(id)?;
+                browser.doc(key)?.nav_required_document_policy.clone()
+            });
+            if let Some(required_dp) = required_dp {
+                if let Ok(value) = pyro_net::http::HeaderValue::from_str(&required_dp) {
+                    req.headers.insert(pyro_net::http::HeaderName::from_static("sec-required-document-policy"), value);
+                }
+            }
+        }
         if request.kind == ResourceKind::Iframe {
             // The embedder whose policy the navigation's response is checked for (a nested
             // navigation has no `origin`).
@@ -1032,7 +1048,7 @@ impl ResourceLoader for NetLoader {
             activation_beacon: None,
             accept_ch: None,
                 referrer_policy: None,
-                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
+                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
                 coop: Vec::new(),
@@ -1325,6 +1341,19 @@ impl ResourceLoader for NetLoader {
                     origin_agent_cluster: document && origin_agent_cluster_requested(&h.headers),
                     force_load_at_top: document && force_load_at_top_policy(&h.headers),
                     js_profiling: document && js_profiling_policy(&h.headers),
+                    doc_policy: if document {
+                        let join_hdr = |name: &str| {
+                            let vals: Vec<&str> = h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                            (!vals.is_empty()).then(|| vals.join(", "))
+                        };
+                        DocumentPolicyHeaders {
+                            policy: join_hdr("document-policy"),
+                            report_only: join_hdr("document-policy-report-only"),
+                            require: join_hdr("require-document-policy"),
+                        }
+                    } else {
+                        Default::default()
+                    },
                     isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
                     ephemeral_jar,
                     embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
@@ -1450,7 +1479,7 @@ impl ResourceLoader for NetLoader {
             activation_beacon: None,
             accept_ch: None,
                         referrer_policy: None,
-                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false,
+                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(),
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                         coop: Vec::new(),
                         sent_referrer: None,
@@ -1552,7 +1581,7 @@ impl ResourceLoader for NetLoader {
             activation_beacon: None,
             accept_ch: None,
                     referrer_policy: None,
-                    origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
+                    origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false,
                     embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                     embedder_reporting: Default::default(),
                     coop: Vec::new(),
@@ -2034,6 +2063,13 @@ fn strip_fragment_directive(url: &str) -> Option<(String, String)> {
     };
     parsed.set_fragment((!fragment.is_empty()).then_some(fragment.as_str()));
     Some((parsed.to_string(), directives))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocumentPolicyHeaders {
+    pub policy: Option<String>,
+    pub report_only: Option<String>,
+    pub require: Option<String>,
 }
 
 /// The `Document-Policy` response header's `force-load-at-top` feature (Document Policy: a
@@ -2876,7 +2912,7 @@ impl ResourceLoader for StaticLoader {
             activation_beacon: None,
             accept_ch: None,
                         referrer_policy,
-                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
+                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                         embedder_reporting: Default::default(),
                         coop: coop_response.clone().into_iter().collect(),
@@ -3896,6 +3932,10 @@ impl Browser {
         };
         // Connection-Allowlist embedded enforcement: a child frame's required allowlist, likewise.
         let required_allowlist = crate::ca_embedded::requirement(self, page);
+        let required_doc_policy = self.document_policy_requirement(page);
+        if let Some(mut p) = self.doc_mut(page) {
+            p.nav_required_document_policy = required_doc_policy.clone();
+        }
         // Connection-Allowlist: a top-level navigation a script, a link or a form started is a
         // connection of the document that started it (the frame's current one). It carries the
         // guard, which fails it unsent when the allowlist refuses it and checks its redirects;
@@ -4082,13 +4122,20 @@ impl Browser {
                         // frame of a `require-corp` or `credentialless` document refuses a response
                         // without a COEP of its own; as for `frame-ancestors`, Chrome commits its
                         // opaque-origin error document.
+                        let required_doc_policy = required_doc_policy.clone();
                         b.prepare_required_csp(page, required_csp, None);
+                        if let Some(mut p) = b.doc_mut(page) {
+                            p.committing_required_document_policy = required_doc_policy.clone();
+                        }
                         b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
                     }
                     Ok(resource) if b.frame_ancestors_block(page, &resource) => {
                         // CSP `frame-ancestors` refuses this frame's ancestors: Chrome commits
                         // its (opaque-origin) error document instead, and the frame loads.
                         b.prepare_required_csp(page, required_csp, None);
+                        if let Some(mut p) = b.doc_mut(page) {
+                            p.committing_required_document_policy = required_doc_policy.clone();
+                        }
                         b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
                     }
                     Ok(resource) if b.x_frame_options_block(page, &resource) => {
@@ -4096,6 +4143,9 @@ impl Browser {
                         // response's adherence to X-Frame-Options"): the same opaque error
                         // document as `frame-ancestors`.
                         b.prepare_required_csp(page, required_csp, None);
+                        if let Some(mut p) = b.doc_mut(page) {
+                            p.committing_required_document_policy = required_doc_policy.clone();
+                        }
                         b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
                     }
                     Ok(resource) if (200..300).contains(&resource.status) || resource.status == 0 => {
@@ -4106,6 +4156,9 @@ impl Browser {
                         }
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
+                        if let Some(mut p) = b.doc_mut(page) {
+                            p.committing_required_document_policy = required_doc_policy;
+                        }
                         match b.begin_document(page, &opts, loader_id.clone(), resource, history) {
                             Ok(()) => b.prefetch_committed(page, &loader_id.0),
                             Err(e) => b.navigation_failed(page, &opts, loader_id, e.to_string()),
@@ -4120,6 +4173,9 @@ impl Browser {
                         }
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
+                        if let Some(mut p) = b.doc_mut(page) {
+                            p.committing_required_document_policy = required_doc_policy;
+                        }
                         if let Err(e) = b.begin_document(page, &opts, loader_id.clone(), resource, history) {
                             b.navigation_failed(page, &opts, loader_id, e.to_string());
                         }
@@ -4129,6 +4185,9 @@ impl Browser {
                         // (`document_fetch_failed`), which keeps the requirement too.
                         if page.child.is_some() && e.starts_with(pyro_net::csp::BLOCKED_BY_CSP) {
                             b.prepare_required_csp(page, required_csp, None);
+                            if let Some(mut p) = b.doc_mut(page) {
+                                p.committing_required_document_policy = required_doc_policy;
+                            }
                         }
                         b.document_fetch_failed(page, opts, loader_id, e, history)
                     }
@@ -4534,7 +4593,7 @@ impl Browser {
             activation_beacon: None,
             accept_ch: None,
             referrer_policy: None,
-            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -5142,6 +5201,20 @@ impl Browser {
         }
         // JS Self-Profiling: whether the document may construct a `Profiler` (nothing is started for it before one is).
         page_dom.set_js_profiling(resource.js_profiling && !error_document);
+        if !error_document {
+            page_dom.set_document_policy(
+                resource.doc_policy.policy.as_deref(),
+                resource.doc_policy.report_only.as_deref(),
+            );
+            if let Some(require_header) = resource.doc_policy.require.as_deref() {
+                if let Some(mut p) = self.doc_mut(page) {
+                    p.required_document_policy = pyro_webapi::document_policy::merge_required_policy(
+                        Some(require_header),
+                        p.required_document_policy.as_deref(),
+                    );
+                }
+            }
+        }
         // An activation the document did not use stays for a client redirect while it loads.
         if activation == Some(true) && !has_directive {
             if let Some(nav) = &nav {
@@ -8759,7 +8832,7 @@ mod disposition_tests {
             activation_beacon: None,
             accept_ch: None,
             referrer_policy: None,
-            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, doc_policy: Default::default(), isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),

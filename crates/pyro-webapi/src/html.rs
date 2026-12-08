@@ -4039,6 +4039,8 @@ simple_class!(HtmlIFrameElement, "HTMLIFrameElement", HtmlElement, |def| {
     );
     reflect_str!(def, "name", "name");
     reflect_str!(def, "allow", "allow");
+    // Document Policy: required policy attribute for the frame's nested browsing context.
+    reflect_str!(def, "policy", "policy");
     // CSP Embedded Enforcement: the policy the frame's documents must accept.
     reflect_str!(def, "csp", "csp");
     // Connection-Allowlist embedded enforcement: the allowlist the frame's documents must deliver (`pyro-browser` ca_embedded).

@@ -284,7 +284,7 @@ pub(crate) fn answer_window(s: &Scope<'_>, page: &Rc<PageDom>, kind: &str, token
 pub(crate) struct Config {
     url: Url,
     origin: String,
-    accounts: Url,
+    accounts: Option<Url>,
     assertion: Url,
     login: Url,
     metadata: Option<Url>,
@@ -333,7 +333,7 @@ fn strings(v: &Json) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-fn parse_config(config: &Url, body: &str) -> Result<Config, Fail> {
+fn parse_config(config: &Url, body: &str, allow_missing_accounts: bool) -> Result<Config, Fail> {
     let bad = |what: &str| late_fail(&format!("The config's {what} is not usable."));
     let Some(j) = serde_json::from_str::<Json>(body).ok().filter(Json::is_object) else {
         return Err(late_fail("The config file is not an object."));
@@ -353,9 +353,12 @@ fn parse_config(config: &Url, body: &str) -> Result<Config, Fail> {
     let login = endpoint("login_url", false)?;
     let metadata = endpoint("client_metadata_endpoint", true)?;
     let disconnect = endpoint("disconnect_endpoint", false)?;
-    let (Some(accounts), Some(assertion), Some(login)) = (accounts, assertion, login) else {
+    let (Some(assertion), Some(login)) = (assertion, login) else {
         return Err(late_fail("The config lacks a required endpoint."));
     };
+    if accounts.is_none() && !allow_missing_accounts {
+        return Err(late_fail("The config lacks a required endpoint."));
+    }
     // The login window is the IdP's own: same site as the config.
     if !same_site(config, &login) {
         return Err(bad("login_url"));
@@ -372,13 +375,20 @@ fn load_config(task: &Rc<Task>, rp: &Url, config_url: &Url, skip_well_known: boo
         let config_url = config_url.clone();
         move |done: Box<dyn FnOnce(Result<Rc<Config>, Fail>)>| {
             let url = config_url.clone();
+            let weak_page = task.page.clone();
             fetch(
                 &task,
                 Kind::Anonymous,
                 &config_url,
                 None,
                 Box::new(move |r| match r {
-                    Ok((200, body)) => done(parse_config(&url, &body).map(Rc::new)),
+                    Ok((200, body)) => {
+                        let origin = url.origin().ascii_serialization();
+                        let allow_missing = weak_page
+                            .upgrade()
+                            .is_some_and(|p| crate::fedcm::state(&p.context_services()).borrow().pushed_accounts(&origin).is_some());
+                        done(parse_config(&url, &body, allow_missing).map(Rc::new));
+                    }
                     _ => done(Err(late_fail("The config file is not available."))),
                 }),
             );
@@ -416,10 +426,39 @@ fn load_config(task: &Rc<Task>, rp: &Url, config_url: &Url, skip_well_known: boo
 
 /// The accounts of the user at the IdP: `None` for an answer that is no list of accounts.
 fn load_accounts(task: &Rc<Task>, cfg: &Config, done: Box<dyn FnOnce(Option<Vec<Account>>)>) {
+    if let Some(page) = task.page.upgrade() {
+        let pushed = crate::fedcm::state(&page.context_services())
+            .borrow()
+            .pushed_accounts(&cfg.origin)
+            .map(|list| {
+                list.iter()
+                    .map(|a| Account {
+                        id: a.id.clone(),
+                        email: a.email.clone(),
+                        name: a.name.clone(),
+                        given_name: a.given_name.clone(),
+                        picture: a.picture.clone(),
+                        approved_clients: None,
+                        login_hints: Vec::new(),
+                        domain_hints: Vec::new(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+        if let Some(list) = pushed {
+            page.post_task(Box::new(move || done(Some(list))));
+            return;
+        }
+    }
+    let Some(accounts_url) = &cfg.accounts else {
+        if let Some(page) = task.page.upgrade() {
+            page.post_task(Box::new(move || done(None)));
+        }
+        return;
+    };
     fetch(
         task,
         Kind::Accounts,
-        &cfg.accounts,
+        accounts_url,
         None,
         Box::new(move |r| {
             let Ok((200, body)) = r else { return done(None) };
@@ -456,6 +495,7 @@ enum Mediation {
 
 struct Provider {
     config_url: Url,
+    is_any: bool,
     origin: String,
     client_id: String,
     nonce: Option<String>,
@@ -500,18 +540,29 @@ fn parse_get(text: &str) -> JsResult<GetRequest> {
     for p in list {
         let text = |k: &str| p.get(k).and_then(Json::as_str).map(str::to_owned);
         let client_id = text("clientId").ok_or_else(bad)?;
-        let config_url = Url::parse(&text("configURL").ok_or_else(bad)?).map_err(|_| invalid("The configURL is not a valid URL."))?;
-        if client_id.is_empty() || !crate::fedcm::secure_idp(&config_url) {
-            return Err(invalid("The configURL must be a secure URL and the clientId must not be empty."));
-        }
+        let config_str = text("configURL").ok_or_else(bad)?;
+        let (config_url, is_any, origin) = if config_str == "any" {
+            if client_id.is_empty() {
+                return Err(invalid("The configURL must be a secure URL and the clientId must not be empty."));
+            }
+            (Url::parse("https://any.invalid/").expect("valid fallback url"), true, String::new())
+        } else {
+            let config_url = Url::parse(&config_str).map_err(|_| invalid("The configURL is not a valid URL."))?;
+            if client_id.is_empty() || !crate::fedcm::secure_idp(&config_url) {
+                return Err(invalid("The configURL must be a secure URL and the clientId must not be empty."));
+            }
+            let origin = config_url.origin().ascii_serialization();
+            (config_url, false, origin)
+        };
         let params = match p.get("params").and_then(Json::as_str) {
             Some(t) if serde_json::from_str::<Json>(t).is_ok_and(|v| v.is_object()) => Some(t.to_owned()),
             Some(_) => return Err(bad()),
             None => None,
         };
         providers.push(Provider {
-            origin: config_url.origin().ascii_serialization(),
+            origin,
             config_url,
+            is_any,
             client_id,
             nonce: text("nonce"),
             login_hint: text("loginHint"),
@@ -662,6 +713,9 @@ fn gather(flow: &Rc<Flow>, count: usize) {
 fn provider_start(flow: &Rc<Flow>, i: usize) {
     let Some(page) = flow.task.page.upgrade() else { return };
     let p = &flow.req.providers[i];
+    if p.is_any {
+        return provider_done(flow, i, Err(late_fail("No registered identity providers.")));
+    }
     // The login status is the IdP's to set (`Set-Login`, `navigator.login.setStatus()`): one that never said, or
     // said it logged the user out, is not logged in, and no request goes to it (a site must not learn from FedCM
     // whether the user has a session there).

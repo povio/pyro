@@ -661,9 +661,14 @@ impl Xhr {
             return Err(invalid("Document is not fully active"));
         }
         let page = self.page()?;
-        // Permissions Policy `sync-xhr`: a document's synchronous send fails as a network error.
-        if self.synchronous.get() && !self.worker && !crate::permissions_policy::check_feature(s, &page, "sync-xhr") {
-            return Err(JsError::dom("NetworkError", "Synchronous XMLHttpRequest is disabled by permissions policy"));
+        // Document Policy `sync-xhr` (`?0` or report-only) & Permissions Policy `sync-xhr`:
+        if self.synchronous.get() && !self.worker {
+            if !crate::document_policy::check_sync_xhr(s, &page) {
+                return Err(JsError::dom("NetworkError", "Synchronous XMLHttpRequest is disabled by document policy"));
+            }
+            if !crate::permissions_policy::check_feature(s, &page, "sync-xhr") {
+                return Err(JsError::dom("NetworkError", "Synchronous XMLHttpRequest is disabled by permissions policy"));
+            }
         }
         // Referrer "client": the document, under its referrer policy.
         request.referrer = page.client_referrer();

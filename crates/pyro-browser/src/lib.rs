@@ -745,6 +745,11 @@ pub struct DocumentState {
     /// and appends to the document's CSP list before its parser runs
     /// (`csp_embedded::enforce_on_document`).
     pub(crate) enforce_required_csp: Option<String>,
+    /// Document Policy: effective required document policy passed down to child frames (`Require-Document-Policy`
+    /// merged with ancestor `policy` requirements).
+    pub(crate) required_document_policy: Option<String>,
+    pub(crate) committing_required_document_policy: Option<String>,
+    pub(crate) nav_required_document_policy: Option<String>,
 }
 
 impl DocumentState {
@@ -834,6 +839,7 @@ struct BfCacheEntry {
     speculation: speculation_rules::SpeculationRules,
     refresh: refresh::Refresh,
     required_csp: Option<String>,
+    required_document_policy: Option<String>,
     csp_sandbox: Option<frames::Sandbox>,
     nav_hooks: Vec<(pyro_js::RealmId, pyro_js::WeakRealm, Rc<pyro_js::Persistent>)>,
     nav_modules: Vec<(pyro_js::RealmId, Rc<pyro_js::Persistent>)>,
@@ -2306,6 +2312,9 @@ impl Browser {
                 committing_sandbox: None,
                 csp_sandbox: None,
                 enforce_required_csp: None,
+                required_document_policy: None,
+                committing_required_document_policy: None,
+                nav_required_document_policy: None,
             },
             session_storage,
             popup: None,
@@ -3190,6 +3199,10 @@ impl Browser {
         let requirement = csp_embedded::requirement(self, page, &opts.url);
         let required_csp = requirement.map(|r| r.policy);
         self.prepare_required_csp(page, required_csp.clone(), None);
+        let required_dp = self.document_policy_requirement(page);
+        if let Some(mut p) = self.doc_mut(page) {
+            p.committing_required_document_policy = required_dp;
+        }
         // HTML "determining navigation params policy container": the embedder policy (HTML § 7.1.4) of
         // an about:blank document is its creator's (a parent frame's, a popup's opener's) or, for a
         // top-level document that navigated itself, the one it leaves.
@@ -3270,6 +3283,30 @@ impl Browser {
         }
         self.finish_blank_document(page);
         Ok(loader_id)
+    }
+
+    /// Document Policy: effective required policy for a child frame navigation (`iframe.policy` merged
+    /// with the parent document's `required_document_policy`).
+    pub(crate) fn document_policy_requirement(&self, key: frames::FrameKey) -> Option<String> {
+        key.child?;
+        let host = self.page(key.page)?.frames.clone();
+        let (owner, parent) = {
+            let doc = self.doc(key)?;
+            (doc.main_frame.owner, doc.main_frame.parent.clone())
+        };
+        let parent_required = parent
+            .and_then(|id| host.key(&id))
+            .and_then(|parent| self.doc(parent))
+            .and_then(|d| d.required_document_policy.clone());
+        let attribute = owner.and_then(|owner| {
+            let dom = host.dom.borrow();
+            let el = dom.element(owner).ok()?;
+            if !el.is_html() || &*el.name.local != "iframe" {
+                return None;
+            }
+            el.attr("policy").map(str::to_owned)
+        });
+        pyro_webapi::document_policy::merge_required_policy(attribute.as_deref(), parent_required.as_deref())
     }
 
     /// Starts an ordinary navigation, adding a session-history entry on commit.
@@ -3392,6 +3429,7 @@ impl Browser {
         // CSP Embedded Enforcement: the requirement of this commit, taken before anything can fail
         // or run script (a navigation `unload` starts sets its own).
         let required_csp = self.doc_mut(page).and_then(|mut p| p.committing_required_csp.take());
+        let required_dp = self.doc_mut(page).and_then(|mut p| p.committing_required_document_policy.take());
         let csp_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_csp_sandbox.take());
         let queued_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_sandbox.take());
         // `pageswap` at the document being replaced, then it (and its frames) unloads.
@@ -3615,6 +3653,7 @@ impl Browser {
             let old_speculation = std::mem::take(&mut p.speculation);
             let old_refresh = std::mem::take(&mut p.refresh);
             let old_required_csp = std::mem::replace(&mut p.required_csp, required_csp);
+            let old_required_dp = std::mem::replace(&mut p.required_document_policy, required_dp);
             let old_csp_sandbox = std::mem::replace(&mut p.csp_sandbox, csp_sandbox);
             let mut old_dom = p.main_frame.page_dom.replace(page_dom.clone());
             let parked_bfcache = match (bfcache_meta, old_dom.as_ref()) {
@@ -3646,6 +3685,7 @@ impl Browser {
                         speculation: old_speculation,
                         refresh: old_refresh,
                         required_csp: old_required_csp,
+                        required_document_policy: old_required_dp,
                         csp_sandbox: old_csp_sandbox,
                         nav_hooks,
                         nav_modules,
@@ -4165,6 +4205,7 @@ impl Browser {
             p.speculation = cached.speculation;
             p.refresh = cached.refresh;
             p.required_csp = cached.required_csp;
+            p.required_document_policy = cached.required_document_policy;
             p.csp_sandbox = cached.csp_sandbox;
             (p.main_frame.id.clone(), old_realms, old_dom)
         };
