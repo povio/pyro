@@ -2860,6 +2860,15 @@ impl PageDom {
                 crate::popover::flush_details_toggles(&this);
             }
         }
+        // `<dialog>` `open` attribute removals pyro-dom recorded.
+        if self.dom.try_borrow().is_ok_and(|d| d.has_closed_dialogs()) {
+            if let Some(this) = self.this.upgrade() {
+                let closed = self.dom.borrow_mut().take_closed_dialogs(self.document());
+                for el in closed {
+                    crate::popover::dialog_open_removed(&this, el);
+                }
+            }
+        }
         crate::media::flush(self, &self.this);
         // Synchronously register/remove `<script type="webbundle">` rules so a `fetch()` in the
         // same JS turn right after `append()`/`remove()` sees the updated bundle set immediately.
@@ -4291,6 +4300,7 @@ impl PageDom {
             && !dom.has_changed_popovers()
             && !dom.has_removed_fullscreen()
             && !dom.has_details_toggles()
+            && !dom.has_closed_dialogs()
             && !self.render_blocking_pending(&dom)
             && !dom.has_pending_mutations()
             && !dom.has_gc_candidates()

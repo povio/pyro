@@ -74,6 +74,8 @@ pub(crate) struct TopLayer {
     popovers: FxHashSet<NodeId>,
     /// Showing elements whose popover attribute changed state during a DOM write.
     changed_popovers: Vec<NodeId>,
+    /// `<dialog>` elements whose `open` attribute was removed during a DOM write.
+    closed_dialogs: Vec<NodeId>,
     /// The document's top layer, bottom first: modal dialogs and showing
     /// popovers in the order they entered it.
     order: Vec<NodeId>,
@@ -644,6 +646,27 @@ impl Dom {
         !self.top_layer.changed_popovers.is_empty()
     }
 
+    pub fn has_closed_dialogs(&self) -> bool {
+        !self.top_layer.closed_dialogs.is_empty()
+    }
+
+    pub fn clear_closed_dialog(&mut self, el: NodeId) {
+        self.top_layer.closed_dialogs.retain(|&e| e != el);
+    }
+
+    /// Return `<dialog>` elements whose `open` attribute was removed in `document`.
+    pub fn take_closed_dialogs(&mut self, document: NodeId) -> Vec<NodeId> {
+        let mut closed = Vec::new();
+        for el in std::mem::take(&mut self.top_layer.closed_dialogs) {
+            if self.node_document(el).ok() == Some(document) {
+                closed.push(el);
+            } else {
+                self.top_layer.closed_dialogs.push(el);
+            }
+        }
+        closed
+    }
+
     /// Return showing elements belonging to this document. Nodes disconnected or
     /// collected since the mutation have already left the top layer.
     pub fn take_changed_popovers(&mut self, document: NodeId) -> Vec<NodeId> {
@@ -827,14 +850,22 @@ impl Dom {
     }
 
     /// Element `i` lost its `open` attribute: a modal dialog is no longer
-    /// modal (it would otherwise keep its document inert while hidden).
+    /// modal (it would otherwise keep its document inert while hidden), and
+    /// any `<dialog>` closing via attribute removal queues close steps.
     pub(crate) fn top_layer_open_removed(&mut self, i: u32) {
-        if self.top_layer.modal.is_empty() {
+        let is_dialog = self
+            .n(i)
+            .element()
+            .is_some_and(|e| e.is_html() && e.name.local == markup5ever::local_name!("dialog"));
+        if !is_dialog {
             return;
         }
         let id = self.id_of(i);
         if self.top_layer.modal.contains(&id) {
             let _ = self.set_modal(id, false);
+        }
+        if !self.top_layer.closed_dialogs.contains(&id) {
+            self.top_layer.closed_dialogs.push(id);
         }
     }
 

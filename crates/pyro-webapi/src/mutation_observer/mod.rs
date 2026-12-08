@@ -608,6 +608,7 @@ fn hook_pending_slow(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> b
         || dom.has_changed_popovers()
         || dom.has_removed_fullscreen()
         || dom.has_details_toggles()
+        || dom.has_closed_dialogs()
         || dom.has_pending_shadow_adopted()
         || dom.has_media_events()
         || dom.has_pending_resource_hook()

@@ -3218,6 +3218,24 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 })?
                 .value()
             }
+            ("close", Some(source)) => {
+                let weak = w.host.clone();
+                let target = w.target;
+                s.function(name, move |s, _, _| {
+                    let Some(host) = weak.upgrade() else { return Ok(s.undefined()) };
+                    let activation = host
+                        .frame(source)
+                        .and_then(|f| f.page_dom)
+                        .is_some_and(|p| p.has_transient_activation());
+                    if host.allowed_by_sandboxing(source, target, activation) {
+                        if let Some(page) = host.frame(target).and_then(|f| f.page_dom) {
+                            pyro_webapi::window::close_window_from_script(&page);
+                        }
+                    }
+                    Ok(s.undefined())
+                })?
+                .value()
+            }
             ("close" | "blur", _) => s.function(name, |s, _, _| Ok(s.undefined()))?.value(),
             ("postMessage", _) => {
                 let (weak, target) = (w.host.clone(), w.target);

@@ -652,15 +652,19 @@ where
     // embedder decides and closes the page later. No-op elsewhere.
     def.method("close", 0, |s, w, _a| {
         crate::popup::note_window_call(w.page(), "close");
-        let page = w.page().clone();
-        if page.is_script_closable() && !page.is_window_closed() {
-            crate::lifecycle::before_unload(&page);
-            page.set_window_closed(true);
-            page.close_window();
-        }
+        close_window_from_script(w.page());
         Ok(s.undefined())
     });
     def.method("postMessage", 1, |s, w, a| post_message_to_self(s, w.page(), &a).map(|()| s.undefined()));
+}
+
+/// Closes `page` if it is a script-closable top-level browsing context not yet closed.
+pub fn close_window_from_script(page: &Rc<PageDom>) {
+    if page.is_script_closable() && !page.is_window_closed() {
+        crate::lifecycle::before_unload(page);
+        page.set_window_closed(true);
+        page.close_window();
+    }
 }
 
 /// The two `long` arguments of `resizeTo`/`resizeBy`/`moveTo`/`moveBy` (WebIDL conversion).

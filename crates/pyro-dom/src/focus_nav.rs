@@ -537,9 +537,36 @@ impl<'a> FocusNavigation<'a> {
         target == Some(i)
     }
 
+    /// Invoked popovers of `invoker` in tree order (showing popovers in the same document
+    /// outside `invoker` whose popover invoker is `invoker`).
+    fn invoked_popovers_of(&self, invoker: u32) -> Vec<u32> {
+        if !self.has_popover_invokers() {
+            return Vec::new();
+        }
+        let mut out: Vec<u32> = self
+            .popover_invoker_pairs()
+            .into_iter()
+            .filter_map(|(popover, _)| {
+                let p = self.check(popover).ok()?;
+                (self.invoked_popover(p) == Some(invoker)).then_some(p)
+            })
+            .collect();
+        out.sort_by(|a, b| match (a == b, self.tree_order_before(*a, *b)) {
+            (true, _) => std::cmp::Ordering::Equal,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => std::cmp::Ordering::Greater,
+        });
+        out
+    }
+
     fn enter_forward(&self, i: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
         if self.tabbable(i, area) {
             return Some(i);
+        }
+        for p in self.invoked_popovers_of(i) {
+            if let Some(r) = self.enter_forward(p, area) {
+                return Some(r);
+            }
         }
         if self.enters(i) {
             return self.first_in(i, area);
@@ -548,7 +575,9 @@ impl<'a> FocusNavigation<'a> {
     }
 
     fn enter_backward(&self, i: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
-        if self.enters(i) {
+        // When `i` has invoked popovers, its own scope follows them in forward order, so
+        // `enter_backward_in_scope` visits `i`'s scope before stepping into its popovers.
+        if self.enters(i) && self.invoked_popovers_of(i).is_empty() {
             if let Some(r) = self.last_in(i, area) {
                 return Some(r);
             }
@@ -556,12 +585,26 @@ impl<'a> FocusNavigation<'a> {
         self.tabbable(i, area).then_some(i)
     }
 
+    fn enter_backward_in_scope(&self, items: &[u32], pos: usize, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
+        let i = items[pos];
+        if let Some(invoker) = self.invoked_popover(i) {
+            let is_last = items.get(pos + 1).and_then(|&next| self.invoked_popover(next)) != Some(invoker);
+            if is_last && self.enters(invoker) {
+                if let Some(r) = self.last_in(invoker, area) {
+                    return Some(r);
+                }
+            }
+        }
+        self.enter_backward(i, area)
+    }
+
     fn first_in(&self, owner: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
         self.scope_items(owner).into_iter().find_map(|i| self.enter_forward(i, area))
     }
 
     fn last_in(&self, owner: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
-        self.scope_items(owner).into_iter().rev().find_map(|i| self.enter_backward(i, area))
+        let items = self.scope_items(owner);
+        (0..items.len()).rev().find_map(|idx| self.enter_backward_in_scope(&items, idx, area))
     }
 
     /// The element Tab (`backward`: Shift+Tab) moves focus to from
@@ -580,12 +623,20 @@ impl<'a> FocusNavigation<'a> {
             let r = if backward { self.last_in(d, area) } else { self.first_in(d, area) };
             return r.map(|i| self.id_of(i));
         };
-        // A focused scope owner's own scope comes right after it.
-        if !backward && self.is_scope_owner(cur) {
-            if let Some(r) = self.first_in(cur, area) {
-                return Some(self.id_of(r));
+        // A focused scope owner's invoked popovers come right after it, then its own scope.
+        if !backward {
+            for p in self.invoked_popovers_of(cur) {
+                if let Some(r) = self.enter_forward(p, area) {
+                    return Some(self.id_of(r));
+                }
+            }
+            if self.is_scope_owner(cur) {
+                if let Some(r) = self.first_in(cur, area) {
+                    return Some(self.id_of(r));
+                }
             }
         }
+        let mut exited_owner: Option<u32> = None;
         loop {
             let owner = self.scope_of(cur)?;
             let negative = !self.start_tabindex.is_some_and(|(s, _)| s == cur)
@@ -593,9 +644,23 @@ impl<'a> FocusNavigation<'a> {
             let items = self.scope_items_ordered(owner, !negative);
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {
-                items[..pos].iter().rev().find_map(|&i| self.enter_backward(i, area))
+                (0..pos).rev().find_map(|idx| self.enter_backward_in_scope(&items, idx, area))
             } else {
-                items[pos + 1..].iter().find_map(|&i| self.enter_forward(i, area))
+                let mut start = pos + 1;
+                if exited_owner == Some(cur) {
+                    while start < items.len() && self.invoked_popover(items[start]) == Some(cur) {
+                        start += 1;
+                    }
+                }
+                if let Some(invoker) = self.invoked_popover(cur) {
+                    let is_last = items.get(start).and_then(|&n| self.invoked_popover(n)) != Some(invoker);
+                    if is_last && self.enters(invoker) {
+                        if let Some(r) = self.first_in(invoker, area) {
+                            return Some(self.id_of(r));
+                        }
+                    }
+                }
+                items[start..].iter().find_map(|&i| self.enter_forward(i, area))
             };
             if let Some(r) = found {
                 return Some(self.id_of(r));
@@ -603,10 +668,18 @@ impl<'a> FocusNavigation<'a> {
             if matches!(self.n(owner).kind, NodeKind::Document(_)) {
                 return None;
             }
-            if backward && self.tabbable(owner, area) {
-                return Some(self.id_of(owner));
+            if backward {
+                for p in self.invoked_popovers_of(owner).into_iter().rev() {
+                    if let Some(r) = self.enter_backward(p, area) {
+                        return Some(self.id_of(r));
+                    }
+                }
+                if self.tabbable(owner, area) {
+                    return Some(self.id_of(owner));
+                }
             }
             cur = owner;
+            exited_owner = Some(owner);
         }
     }
 

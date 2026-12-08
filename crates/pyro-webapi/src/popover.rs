@@ -58,6 +58,8 @@ pub(crate) struct PopoverState {
     toggle_seq: Cell<u64>,
     /// The element focused when a dialog or an auto/hint popover was shown.
     previously_focused: RefCell<FxHashMap<NodeId, NodeId>>,
+    /// Dialogs currently open via `show()` or `showModal()`.
+    shown_dialogs: RefCell<FxHashSet<NodeId>>,
     /// Popovers being shown or hidden ("popover showing or hiding").
     busy: RefCell<FxHashSet<NodeId>>,
     /// Computed `(select appearance, ::picker(select) appearance)` at the moment each select's
@@ -1277,6 +1279,7 @@ fn focus_dialog_target(page: &Rc<PageDom>, dialog: NodeId) {
 }
 
 fn after_dialog_open(page: &Rc<PageDom>, dialog: NodeId, previous: Option<NodeId>) {
+    page.popover.shown_dialogs.borrow_mut().insert(dialog);
     if let Some(prev) = previous {
         page.popover.previously_focused.borrow_mut().insert(dialog, prev);
     }
@@ -1386,6 +1389,7 @@ pub(crate) fn close_dialog(page: &Rc<PageDom>, el: NodeId, result: Option<String
             dom.keep_in_top_layer(el);
         }
         let _ = dom.remove_attribute(el, "open");
+        dom.clear_closed_dialog(el);
         let _ = dom.set_modal(el, false);
     }
     if let Some(r) = result {
@@ -1395,6 +1399,7 @@ pub(crate) fn close_dialog(page: &Rc<PageDom>, el: NodeId, result: Option<String
     if !page.dom.borrow().is_popover_showing(el) {
         remove_watcher(page, el);
     }
+    page.popover.shown_dialogs.borrow_mut().remove(&el);
     let previous = page.popover.previously_focused.borrow_mut().remove(&el);
     // The focused element, when it is in the dialog in the flat tree (a shadow tree inside it, an
     // element slotted into it).
@@ -1420,6 +1425,23 @@ pub(crate) fn close_dialog(page: &Rc<PageDom>, el: NodeId, result: Option<String
         // fixup of its now unrendered element), it goes back to the body, as in Chrome.
         crate::input::blur_element(page, f);
     }
+    crate::input::queue_simple(page, el, "close", false, false);
+}
+
+/// HTML `<dialog>` attribute removal steps for `open`: cleans up the dialog's
+/// close watcher and previously-focused record without synchronously moving focus
+/// (focus fixup blurs unrendered descendants on a later task), and queues `toggle`
+/// and `close` events.
+pub(crate) fn dialog_open_removed(page: &Rc<PageDom>, el: NodeId) {
+    if is_open(&page.dom.borrow(), el) || !page.popover.shown_dialogs.borrow_mut().remove(&el) {
+        return;
+    }
+    queue_dialog_toggle(page, el, true, false, None);
+    if !page.dom.borrow().is_popover_showing(el) {
+        remove_watcher(page, el);
+    }
+    page.popover.previously_focused.borrow_mut().remove(&el);
+    crate::input::schedule_focus_fixup(page);
     crate::input::queue_simple(page, el, "close", false, false);
 }
 
