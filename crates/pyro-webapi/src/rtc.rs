@@ -77,9 +77,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // after page script ran, and the registry's callback frees a connection slot.
     let primitives = s.kept_value("rtc primitives").ok_or_else(|| JsError::type_error("WebRTC is not available in this realm"))?;
     native.set_atom("primitives", primitives)?;
-    native.set_atom("noteRtc", s.function("noteRtc", |s, _this, _a| {
+    native.set_atom("noteRtc", s.function("noteRtc", |s, _this, a| {
         if let Ok(page) = crate::target::page_of(s) {
-            page.add_bfcache_blocking_reason("rtc");
+            let delta = a.get(0).to_number().unwrap_or(1.0) as isize;
+            page.note_rtc_open(delta);
         }
         Ok(s.undefined())
     })?.value())?;

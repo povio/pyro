@@ -464,6 +464,9 @@ struct Shared {
     /// `Clear-Site-Data` that named the prefetch cache (`"prefetchCache"`, `"cache"`, `"*"`): the
     /// serialized origin of the response and when it arrived (the newest 64).
     prefetch_clears: Mutex<Vec<(String, Instant)>>,
+    /// `Clear-Site-Data` that named `"cache"` or `"*"`: `(origin, top_level_site, timestamp)` for
+    /// partitioning-aware BFCache eviction.
+    bfcache_clears: Mutex<Vec<(String, Option<String>, Instant)>>,
     /// Where `Clear-Site-Data: "storage"` goes (called on the network thread with the serialized origin of the
     /// response; the embedder posts the clearing to wherever the storage lives).
     clear_storage: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
@@ -1024,6 +1027,7 @@ impl NetClient {
             basic_auth_stored: std::sync::atomic::AtomicBool::new(false),
             client_hints: Mutex::default(),
             prefetch_clears: Mutex::default(),
+            bfcache_clears: Mutex::default(),
             clear_storage: Mutex::default(),
             dbsc: Mutex::default(),
             dbsc_active: std::sync::atomic::AtomicBool::new(false),
@@ -1066,6 +1070,16 @@ impl NetClient {
     /// that origin started before then are gone.
     pub fn prefetch_cache_cleared_since(&self, origin: &str, since: Instant) -> bool {
         self.inner.shared.prefetch_clears.lock().unwrap().iter().any(|(o, at)| o == origin && *at >= since)
+    }
+    /// Whether `Clear-Site-Data: "cache"` cleared `origin` under `top_level_site` after `since`.
+    pub fn bfcache_cleared_since(&self, origin: &str, top_level_site: Option<&str>, since: Instant) -> bool {
+        self.inner
+            .shared
+            .bfcache_clears
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(o, top, at)| o == origin && top.as_deref() == top_level_site && *at >= since)
     }
     /// Whether the jar holds a cookie that a navigation to `url` could send, whatever its
     /// `SameSite` (an inclusive check: Chrome refuses a cross-site speculation-rules prefetch of a
@@ -4139,6 +4153,11 @@ impl Io {
             // Clear-Site-Data "cache": the origin's responses in the HTTP cache go too.
             if clear.cache && !speculative {
                 self.shared.cache.lock().unwrap().clear_origin(&url);
+                let mut bf_clears = self.shared.bfcache_clears.lock().unwrap();
+                if bf_clears.len() >= 64 {
+                    bf_clears.remove(0);
+                }
+                bf_clears.push((url.origin().ascii_serialization(), req.top_level_site.clone(), Instant::now()));
             }
             // Clear-Site-Data "cookies" and "storage" (https://w3c.github.io/webappsec-clear-site-data/): only for a
             // response from a potentially trustworthy URL, and only to a request that carries credentials, as the

@@ -399,6 +399,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
     native.set_atom("active", active.value())?;
+    let note_track = s.function("noteTrack", |s, _, a| {
+        if let Ok(page) = crate::target::page_of(s) {
+            let delta = a.get(0).to_number().unwrap_or(1.0) as isize;
+            page.note_media_track(delta);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("noteTrack", note_track.value())?;
     // now(): the document's clock, `performance.now()`'s (`Event.timeStamp`'s): read natively, so that a page
     // that deleted or replaced `performance` (or has none, as an embedder's window may not) cannot make a track's
     // statistics, a fake camera's frame index or a stream throw a ReferenceError out of this module.

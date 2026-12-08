@@ -1083,6 +1083,7 @@
       return new PromiseC((resolve, reject) => {
         const request = { reject, cancelled: false };
         d.request = request;
+        if (native.setKeyboardLock) native.setKeyboardLock(true);
         // The request is applied after the calling script, so a second lock() in the same task finds the first
         // one still pending.
         resolved().then(() => {
@@ -1099,6 +1100,7 @@
       if (d === undefined) throw illegalOp('unlock', 'Keyboard');
       if (d.request !== null) d.request.cancelled = true;
       d.locked = null;
+      if (native.setKeyboardLock) native.setKeyboardLock(false);
     }
     // Keyboard Map: every document that may use `keyboard-map` (the default allowlist is 'self': a cross-origin frame
     // needs `allow="keyboard-map"`); concurrent calls get the same pending promise.

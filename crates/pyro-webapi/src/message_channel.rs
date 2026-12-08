@@ -855,6 +855,7 @@ struct Endpoint {
     closed: std::sync::atomic::AtomicBool,
     /// Runs a closure on the owning thread (`None`: only that thread's own channels reach it).
     poster: Option<crate::page::RemotePoster>,
+    bfcache_gate: std::sync::Arc<crate::page::BfCacheGate>,
 }
 
 impl Endpoint {
@@ -972,6 +973,7 @@ pub(crate) fn open_channel<'s>(
         cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
         closed: std::sync::atomic::AtomicBool::new(false),
         poster: page.remote_poster(),
+        bfcache_gate: page.bfcache_gate().clone(),
     });
     let inner = Rc::new(ChannelInner {
         target,
@@ -1042,6 +1044,9 @@ impl JsClass for BroadcastChannel {
             // channels once it is activated (nothing may observe the hidden page before then).
             let deliver: Box<dyn FnOnce()> = Box::new(move || {
             for peer in peers {
+                if peer.bfcache_gate.evict_if_bfcached("broadcastchannel-message") {
+                    continue;
+                }
                 let (message, origin) = (message.clone(), origin.clone());
                 if peer.thread == here {
                     let Some(receiver) = local_channel(peer.id) else { continue };

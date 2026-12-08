@@ -20,7 +20,9 @@ use pyro_js::{IdentityKey, JsResult, Persistent, RealmId, Scope, Value, WeakReal
 use rustc_hash::FxHashMap;
 
 use crate::page::PageDom;
-use crate::performance::{PerformanceEntryData, PerformancePaintTiming, VisibilityStateEntry};
+use crate::performance::{
+    PerformanceBackForwardCacheRestoration, PerformanceEntryData, PerformancePaintTiming, VisibilityStateEntry,
+};
 
 /// First half of the identity key of every wrapper [`queue_entry`] makes
 /// (second half: the entry's sequence number in the document).
@@ -30,6 +32,8 @@ const ENTRY_KEY: u64 = 0x5065_7254_6c6e_0000;
 const PAINT_KEY: u64 = 0x5065_7254_5061_6e74;
 /// First half of the identity key of a visibility-state entry's wrapper.
 const VISIBILITY_KEY: u64 = 0x5065_7254_5669_7369;
+/// First half of the identity key of a `back-forward-cache-restoration` entry's wrapper.
+const BFCACHE_RESTORE_KEY: u64 = 0x5065_7254_4246_4300;
 
 /// An entry a module queues. The object is made per observing realm (and per
 /// `buffered` read), so it must be cheap to wrap from shared Rust data
@@ -108,6 +112,15 @@ pub struct VisibilityRecord {
     pub start: f64,
 }
 
+/// A `back-forward-cache-restoration` entry.
+#[derive(Clone, Copy)]
+pub struct BfCacheRestorationRecord {
+    pub start: f64,
+    pub pageshow_start: f64,
+    pub pageshow_end: f64,
+    pub navigation_id: u64,
+}
+
 /// Per-document timeline state (`PageDom::timeline`).
 #[derive(Default)]
 pub struct TimelineBuffers {
@@ -121,6 +134,8 @@ pub struct TimelineBuffers {
     paint: RefCell<Vec<PaintRecord>>,
     /// Visibility-state entries reported (`report_visibility`).
     visibility: RefCell<Vec<VisibilityRecord>>,
+    /// BFCache restoration entries reported (`report_bfcache_restoration`).
+    bfcache_restorations: RefCell<Vec<BfCacheRestorationRecord>>,
     wants_rendering: Cell<bool>,
     /// A user interaction is being followed for Soft Navigations (`perf/softnav.rs`).
     soft_armed: Cell<bool>,
@@ -195,6 +210,7 @@ impl TimelineBuffers {
         drop(roots);
         self.paint.borrow_mut().clear();
         self.visibility.borrow_mut().clear();
+        self.bfcache_restorations.borrow_mut().clear();
     }
 
     /// The document's frame was removed: its realms' observer queue functions go. Each is a
@@ -480,6 +496,62 @@ pub fn report_visibility(page: &PageDom, hidden: bool) {
         vis.len() as u64 - 1
     };
     queue_entry(page, Rc::new(VisibilityEntry { slot, record }));
+}
+
+/// Returns the wrapper of a `back-forward-cache-restoration` entry, one object per slot and realm.
+pub fn wrap_bfcache_restoration<'s>(
+    s: &Scope<'s>,
+    slot: u64,
+    record: &BfCacheRestorationRecord,
+) -> JsResult<Value<'s>> {
+    let key = IdentityKey(BFCACHE_RESTORE_KEY, slot);
+    if let Some(o) = s.lookup_identity(key) {
+        return Ok(o.value());
+    }
+    let mut data = crate::performance::with_navigation_id(record.navigation_id, || {
+        PerformanceEntryData::new("", "back-forward-cache-restoration", record.start, 0.0)
+    });
+    data.pageshow_event_start = record.pageshow_start;
+    data.pageshow_event_end = record.pageshow_end;
+    Ok(s.wrap::<PerformanceBackForwardCacheRestoration>(data, Some(key))?.value())
+}
+
+struct BfCacheRestorationEntry {
+    slot: u64,
+    record: BfCacheRestorationRecord,
+}
+
+impl TimelineEntry for BfCacheRestorationEntry {
+    fn entry_type(&self) -> &'static str {
+        "back-forward-cache-restoration"
+    }
+    fn start_time(&self) -> f64 {
+        self.record.start
+    }
+    fn wrap<'s>(&self, s: &Scope<'s>, _key: IdentityKey) -> JsResult<Value<'s>> {
+        wrap_bfcache_restoration(s, self.slot, &self.record)
+    }
+}
+
+/// Returns all `back-forward-cache-restoration` entries for `page`.
+pub fn bfcache_restoration_records(page: &PageDom) -> Vec<BfCacheRestorationRecord> {
+    page.timeline().bfcache_restorations.borrow().clone()
+}
+
+/// Appends and queues a `back-forward-cache-restoration` entry after a BFCache restore.
+pub fn report_bfcache_restoration(page: &PageDom, start: f64, pageshow_start: f64, pageshow_end: f64) {
+    let record = BfCacheRestorationRecord {
+        start,
+        pageshow_start,
+        pageshow_end,
+        navigation_id: page.timeline().navigation_id(),
+    };
+    let slot = {
+        let mut list = page.timeline().bfcache_restorations.borrow_mut();
+        list.push(record);
+        list.len() as u64 - 1
+    };
+    queue_entry(page, Rc::new(BfCacheRestorationEntry { slot, record }));
 }
 
 /// Asks for a rendering update (an animation frame of the document's

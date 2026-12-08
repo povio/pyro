@@ -3,7 +3,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pyro_dom::events::{ListenerHandle, TargetKey};
 pub use pyro_dom::iframe::IframeAttribute;
@@ -512,8 +513,20 @@ pub struct PageDom {
     css_image_dims: RefCell<FxHashMap<String, (f64, f64)>>,
     css_image_gen: Cell<u64>,
     node_ambient: RefCell<FxHashMap<NodeId, u64>>,
-    /// BFCache blocking reasons recorded on this document (e.g. `"rtc"`, `"parser-aborted"`).
+    /// BFCache blocking reasons recorded on this document (e.g. `"parser-aborted"`).
     bfcache_reasons: RefCell<Vec<String>>,
+    /// Live open (non-closed/non-closing) WebSocket connections on this document.
+    open_websockets: Cell<usize>,
+    /// Live open `RTCPeerConnection`s on this document.
+    open_rtc: Cell<usize>,
+    /// Live (non-ended) `MediaStreamTrack`s on this document.
+    live_media_tracks: Cell<usize>,
+    /// Whether `navigator.keyboard.lock()` is currently active on this document.
+    keyboard_locked: Cell<bool>,
+    /// Thread-safe BFCache residency/eviction state shared with BroadcastChannel, WebLocks, etc.
+    bfcache_gate: Arc<BfCacheGate>,
+    /// Closures (e.g. WebSocket events arriving while parked) deferred until BFCache restore.
+    bfcache_deferred: RefCell<Vec<Box<dyn FnOnce()>>>,
     /// `PerformanceNavigationTiming.notRestoredReasons` for this document (set on non-BFCache traversal).
     not_restored_reasons: RefCell<Option<crate::performance::NotRestoredReasons>>,
     /// pyro: SVG `<image>` elements whose last request gave no image, with its URL
@@ -1034,6 +1047,51 @@ pub struct DownloadRequest {
     pub source: Option<NodeId>,
     /// The activation was a trusted click (`NavigateEvent.userInitiated`).
     pub user_initiated: bool,
+}
+
+/// Thread-safe gate tracking whether a document (and its workers) is currently parked in BFCache,
+/// and whether an external event (Web Locks contention, BroadcastChannel message, OPFS handle, IDB
+/// `versionchange`, Clear-Site-Data, Service Worker) has evicted it.
+#[derive(Default)]
+pub struct BfCacheGate {
+    in_bfcache: AtomicBool,
+    evicted: AtomicBool,
+    eviction_reason: Mutex<Option<String>>,
+}
+
+impl BfCacheGate {
+    pub fn enter(&self) {
+        self.in_bfcache.store(true, Ordering::Release);
+    }
+
+    pub fn exit(&self) {
+        self.in_bfcache.store(false, Ordering::Release);
+    }
+
+    pub fn is_in_bfcache(&self) -> bool {
+        self.in_bfcache.load(Ordering::Acquire)
+    }
+
+    /// Marks the parked entry evicted if it is currently in BFCache; returns `true` if evicted.
+    pub fn evict_if_bfcached(&self, reason: &str) -> bool {
+        if !self.is_in_bfcache() {
+            return false;
+        }
+        let mut slot = self.eviction_reason.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(reason.to_owned());
+        }
+        self.evicted.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn is_evicted(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
+    }
+
+    pub fn eviction_reason(&self) -> Option<String> {
+        self.eviction_reason.lock().unwrap().clone()
+    }
 }
 
 /// Posts a `Send` closure to run on the browser thread as a separate task.
@@ -1741,6 +1799,12 @@ impl PageDom {
             css_image_gen: Cell::new(0),
             node_ambient: RefCell::new(FxHashMap::default()),
             bfcache_reasons: RefCell::new(Vec::new()),
+            open_websockets: Cell::new(0),
+            open_rtc: Cell::new(0),
+            live_media_tracks: Cell::new(0),
+            keyboard_locked: Cell::new(false),
+            bfcache_gate: Arc::new(BfCacheGate::default()),
+            bfcache_deferred: RefCell::new(Vec::new()),
             not_restored_reasons: RefCell::new(None),
             svg_images_broken: RefCell::new(FxHashMap::default()),
             images_sweep_at: Cell::new(64),
@@ -5193,6 +5257,37 @@ impl PageDom {
         self.node_ambient.borrow().get(&node).copied().unwrap_or(0)
     }
 
+    pub fn bfcache_gate(&self) -> &Arc<BfCacheGate> {
+        &self.bfcache_gate
+    }
+
+    pub fn defer_bfcache_task(&self, f: Box<dyn FnOnce()>) {
+        self.bfcache_deferred.borrow_mut().push(f);
+    }
+
+    pub fn take_bfcache_deferred(&self) -> Vec<Box<dyn FnOnce()>> {
+        std::mem::take(&mut *self.bfcache_deferred.borrow_mut())
+    }
+
+    pub fn note_websocket_open(&self, delta: isize) {
+        let cur = self.open_websockets.get() as isize;
+        self.open_websockets.set((cur + delta).max(0) as usize);
+    }
+
+    pub fn note_rtc_open(&self, delta: isize) {
+        let cur = self.open_rtc.get() as isize;
+        self.open_rtc.set((cur + delta).max(0) as usize);
+    }
+
+    pub fn note_media_track(&self, delta: isize) {
+        let cur = self.live_media_tracks.get() as isize;
+        self.live_media_tracks.set((cur + delta).max(0) as usize);
+    }
+
+    pub fn set_keyboard_locked(&self, locked: bool) {
+        self.keyboard_locked.set(locked);
+    }
+
     pub fn add_bfcache_blocking_reason(&self, reason: &str) {
         let mut reasons = self.bfcache_reasons.borrow_mut();
         if !reasons.iter().any(|r| r == reason) {
@@ -5202,18 +5297,22 @@ impl PageDom {
 
     pub fn bfcache_blocking_reasons(&self) -> Vec<String> {
         let mut reasons = self.bfcache_reasons.borrow().clone();
-        // Desktop Chrome blocks BFCache when an `unload` listener is registered on Window (and
-        // the `unload` permissions policy allows it), firing `pagehide` (`persisted: false`)
-        // followed by `unload`.
-        let has_unload = {
-            let dom = self.dom.borrow();
-            self.window_keys.borrow().iter().any(|(_, k)| dom.has_listener_for(*k, "unload"))
+        let mut push = |r: &str| {
+            if !reasons.iter().any(|existing| existing == r) {
+                reasons.push(r.to_owned());
+            }
         };
-        if has_unload
-            && crate::permissions_policy::feature_allowed(self, "unload")
-            && !reasons.iter().any(|r| r == "unload-handler")
-        {
-            reasons.push("unload-handler".to_owned());
+        if self.open_websockets.get() > 0 {
+            push("websocket");
+        }
+        if self.open_rtc.get() > 0 {
+            push("rtc");
+        }
+        if self.live_media_tracks.get() > 0 {
+            push("mediastream");
+        }
+        if self.keyboard_locked.get() {
+            push("keyboard-lock");
         }
         reasons
     }

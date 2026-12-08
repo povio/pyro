@@ -113,6 +113,7 @@ struct Socket {
     handle: RefCell<Option<WebSocketHandle>>,
     stream: bool,
     closing: Cell<bool>,
+    bfcache_closed: Cell<bool>,
     /// A stream observes its constructor signal only until the handshake ends.
     handshake_abort: RefCell<Option<(crate::abort::AbortRegistration, Persistent)>>,
     /// CSP guard for reporting any redirect violations seen during handshake.
@@ -235,6 +236,12 @@ fn deliver_sent(key: u64) {
 
 fn deliver(key: u64, event: WsEvent) {
     let Some(socket) = socket(key) else { return };
+    if let Some(page) = socket.page.upgrade() {
+        if page.bfcache_gate().is_in_bfcache() {
+            page.defer_bfcache_task(Box::new(move || deliver(key, event)));
+            return;
+        }
+    }
     match event {
         WsEvent::Open { protocol, extensions, headers } => {
             drop(socket.handshake_abort.borrow_mut().take());
@@ -273,6 +280,9 @@ fn deliver(key: u64, event: WsEvent) {
             socket.handle.borrow_mut().take();
             drop(socket.handshake_abort.borrow_mut().take());
             if let Some(page) = socket.page.upgrade() {
+                if !socket.bfcache_closed.replace(true) {
+                    page.note_websocket_open(-1);
+                }
                 crate::csp::report_guard(&page, socket.csp.borrow_mut().take().as_ref(), None);
             }
             call_deliver(&socket, "close", |s| {
@@ -358,6 +368,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             handle: RefCell::new(None),
             stream,
             closing: Cell::new(false),
+            bfcache_closed: Cell::new(false),
             handshake_abort: RefCell::default(),
             csp: RefCell::default(),
             sent: Arc::default(),
@@ -402,7 +413,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let target_mismatch = target_address_space.is_some_and(|expected| pyro_net::ip_address_space_of(&http_url) != expected);
         let lna_blocked = !crate::fetch::lna_allowed(&page, &url);
         let net = page.net.borrow().clone();
-        page.add_bfcache_blocking_reason("websocket");
+        if !socket.bfcache_closed.get() {
+            page.note_websocket_open(1);
+        }
         match (net, poster) {
             (Some(net), Some(poster)) if !insecure && !csp_blocked && !target_mismatch && !lna_blocked => {
                 let mut defaults = Request::get(http_url, Destination::WebSocket);
@@ -488,6 +501,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let reason = a.get(2).to_string()?;
         if let Some(socket) = socket(key) {
             socket.closing.set(true);
+            if !socket.bfcache_closed.replace(true) {
+                if let Some(page) = socket.page.upgrade() {
+                    page.note_websocket_open(-1);
+                }
+            }
             if let Some(handle) = socket.handle.borrow().as_ref() {
                 handle.close((code >= 0.0).then_some(code as u16), reason);
             }
@@ -501,6 +519,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if let Some(socket) = socket(key) {
             drop(socket.handle.borrow_mut().take());
             drop(socket.handshake_abort.borrow_mut().take());
+            if !socket.bfcache_closed.replace(true) {
+                if let Some(page) = socket.page.upgrade() {
+                    page.note_websocket_open(-1);
+                }
+            }
             if socket.stream {
                 SOCKETS.with(|sockets| sockets.borrow_mut().remove(&key));
                 if let Some(page) = socket.page.upgrade() {

@@ -970,6 +970,7 @@ impl PageNav {
             });
             st.index = index;
             st.doc_seq = restored.doc;
+            st.url = restored.url.clone();
             st.state_version += 1;
             st.activation = Some(Activation {
                 ty: "traverse",
@@ -3280,6 +3281,10 @@ fn apply_traversal(
 }
 
 impl Entry {
+    pub(crate) fn key(&self) -> u64 {
+        self.key
+    }
+
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
@@ -4156,6 +4161,14 @@ fn timeline_entries<'s>(
         for (slot, record) in visibility_records(&p.target.page).iter().enumerate() {
             if name.is_none_or(|n| n == record.name) {
                 entries.push((record.start, wrap_visibility(s, slot as u64, record)?));
+            }
+        }
+    }
+    if entry_type.is_none_or(|t| t == "back-forward-cache-restoration") {
+        use pyro_webapi::perf::timeline::{bfcache_restoration_records, wrap_bfcache_restoration};
+        for (slot, record) in bfcache_restoration_records(&p.target.page).iter().enumerate() {
+            if name.is_none_or(|n| n.is_empty()) {
+                entries.push((record.start, wrap_bfcache_restoration(s, slot as u64, record)?));
             }
         }
     }

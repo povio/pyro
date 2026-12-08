@@ -657,6 +657,7 @@
     if (st.readyState === 'ended') return;
     flushStats(st);
     st.readyState = 'ended';
+    if (native.noteTrack) native.noteTrack(-1);
     const source = st.source;
     source.tracks.delete(st);
     unsubscribeTrack(st);
@@ -896,6 +897,7 @@
     if (init.ended) {
       st.readyState = 'ended';
     } else {
+      if (native.noteTrack) native.noteTrack(1);
       source.tracks.add(st);
       if (source.sharedId) subscribeTrack(st);
       resumeStats(st);

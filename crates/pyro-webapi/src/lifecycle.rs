@@ -377,13 +377,16 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
 }
 
 /// HTML "reactivate" when restoring a document from BFCache: transitions visibility to `"visible"`
-/// with `visibilitychange` and fires `pageshow` (`persisted: true`) at the Window.
+/// with `visibilitychange`, resets reveal state so the next rendering update fires `pagereveal`,
+/// fires `pageshow` (`persisted: true`) at the Window, and records `back-forward-cache-restoration`.
 pub fn restore_from_bfcache(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
+    let restoration_start = crate::event::page_now_ms(page);
     let new_nav_id = page.timeline().allocate_navigation_id();
     page.timeline().adopt_navigation_id(new_nav_id);
+    page.revealed.set(false);
     let was_hidden = page.is_hidden();
     page.set_hidden(false);
     if page.scripting_disabled() {
@@ -397,8 +400,14 @@ pub fn restore_from_bfcache(page: &Rc<PageDom>) {
     if was_hidden && listens {
         crate::input::fire_simple(page, doc, "visibilitychange", true, false);
     }
+    let pageshow_start = crate::event::page_now_ms(page).max(restoration_start + 0.1);
     if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
         fire_for_document(page, window, doc, &page_transition_event_persisted(page, "pageshow", true));
+    }
+    let pageshow_end = crate::event::page_now_ms(page).max(pageshow_start);
+    crate::perf::timeline::report_bfcache_restoration(page, restoration_start, pageshow_start, pageshow_end);
+    for task in page.take_bfcache_deferred() {
+        task();
     }
 }
 
@@ -444,7 +453,13 @@ pub fn stop_document_loads(page: &Rc<PageDom>) {
 /// the network running afterwards, so keepalive requests made by the
 /// listeners (`sendBeacon`, `fetch(.., {keepalive})`) go out.
 pub fn unload(page: &Rc<PageDom>) {
-    unload_document(page, crate::permissions_policy::unload_allowed(page));
+    unload_document(page, crate::permissions_policy::unload_allowed(page), false);
+}
+
+/// Finishes unloading a document whose `pagehide` and `visibilitychange` already ran while
+/// attempting BFCache entry (after `pagehide`, a blocking feature remained open).
+pub fn unload_after_bfcache_pagehide(page: &Rc<PageDom>) {
+    unload_document(page, crate::permissions_policy::unload_allowed(page), true);
 }
 
 /// HTML "prerendering navigable activation" at one document of the activated tree: it is no longer
@@ -499,10 +514,10 @@ pub fn set_window_hidden(page: &Rc<PageDom>, hidden: bool) {
 /// permissions policy allows `unload`; never its descendants). HTML's "destroy a child navigable"
 /// fires none of them; pyro follows Chrome.
 pub fn removed(page: &Rc<PageDom>, fire_unload: bool) {
-    unload_document(page, fire_unload);
+    unload_document(page, fire_unload, false);
 }
 
-fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
+fn unload_document(page: &Rc<PageDom>, fire_unload: bool, pagehide_already_fired: bool) {
     // Once per document, marked before any listener runs: one that removes an ancestor frame unloads
     // that frame's documents, this one among them, which must not get its events again.
     if page.is_disposed() || page.is_unloaded() || !page.start_unloading() {
@@ -519,15 +534,17 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
         Err(_) => (false, false),
     };
     page.enter_ignore_opens_during_unload();
-    if listens(page).0 {
-        fire_for_document(page, window, doc, &page_transition_event(page, "pagehide"));
-    }
-    // A minimized window's document is hidden already: the state does not change, so no event.
-    let was_hidden = page.is_hidden();
-    page.set_hidden(true);
-    let (window_listens, document_listens) = listens(page);
-    if !was_hidden && (document_listens || window_listens) {
-        crate::input::fire_simple(page, doc, "visibilitychange", true, false);
+    if !pagehide_already_fired {
+        if listens(page).0 {
+            fire_for_document(page, window, doc, &page_transition_event(page, "pagehide"));
+        }
+        // A minimized window's document is hidden already: the state does not change, so no event.
+        let was_hidden = page.is_hidden();
+        page.set_hidden(true);
+        let (window_listens, document_listens) = listens(page);
+        if !was_hidden && (document_listens || window_listens) {
+            crate::input::fire_simple(page, doc, "visibilitychange", true, false);
+        }
     }
     // A listener may have added an `unload` one: look again.
     if fire_unload && page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {

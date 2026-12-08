@@ -822,6 +822,8 @@ pub struct Page {
 struct BfCacheEntry {
     doc_seq: u64,
     url: String,
+    partition_site: Option<String>,
+    parked_at: std::time::Instant,
     base_url: String,
     origin: String,
     opaque_origin: u64,
@@ -1527,6 +1529,7 @@ impl BrowserThread {
         engine.register::<pyro_webapi::performance::PerformanceEntry>();
         engine.register::<pyro_webapi::performance::PerformancePaintTiming>();
         engine.register::<pyro_webapi::performance::VisibilityStateEntry>();
+        engine.register::<pyro_webapi::performance::PerformanceBackForwardCacheRestoration>();
         engine.register::<pyro_webapi::performance::PerformanceMark>();
         engine.register::<pyro_webapi::performance::PerformanceMeasure>();
         engine.register::<pyro_webapi::performance::PerformanceResourceTiming>();
@@ -3384,6 +3387,10 @@ impl Browser {
     /// (`pyro_webapi::lifecycle::unload`). Returns `(start, end)` of `frame`'s
     /// own document unload (for Navigation Timing `unloadEventStart`/`End`).
     fn unload_documents(&mut self, frame: FrameKey) -> Option<(Instant, Instant)> {
+        self.unload_documents_inner(frame, false)
+    }
+
+    fn unload_documents_inner(&mut self, frame: FrameKey, skip_own_pagehide: bool) -> Option<(Instant, Instant)> {
         let host = self.page(frame.page).map(|p| p.frames.clone())?;
         let own_dom = self.doc(frame).and_then(|d| d.main_frame.page_dom.clone());
         fn collect(b: &Browser, host: &frames::FrameHost, key: FrameKey, out: &mut Vec<Rc<pyro_webapi::PageDom>>) {
@@ -3403,7 +3410,11 @@ impl Browser {
         for dom in &documents {
             let is_own = own_dom.as_ref().is_some_and(|own| Rc::ptr_eq(dom, own));
             let start = is_own.then(clock::now);
-            pyro_webapi::lifecycle::unload(dom);
+            if is_own && skip_own_pagehide {
+                pyro_webapi::lifecycle::unload_after_bfcache_pagehide(dom);
+            } else {
+                pyro_webapi::lifecycle::unload(dom);
+            }
             if let Some(s) = start {
                 own_span = Some((s, clock::now()));
             }
@@ -3455,11 +3466,27 @@ impl Browser {
             let old_entry_key = self.doc(page).map(|d| d.nav.current_entry_key()).unwrap_or(0);
             let is_first_blank = self.doc(page).is_some_and(|d| d.nav.is_first_blank());
             if !is_first_blank && old_doc_seq > 0 {
-                let (eligible, nrr) = self.evaluate_bfcache_and_nrr(page.page, history);
-                if eligible {
+                let (mut eligible, mut nrr) = self.evaluate_bfcache_and_nrr(page.page, history);
+                let try_closable_in_pagehide = !eligible
+                    && history != HistoryHandling::Reload
+                    && nrr.children.as_deref().is_some_and(|c| c.is_empty())
+                    && nrr
+                        .reasons
+                        .as_deref()
+                        .is_some_and(|rs| !rs.is_empty() && rs.iter().all(|r| matches!(r.reason.as_str(), "websocket" | "rtc" | "mediastream")));
+                let mut pagehide_ran_for_bfcache = false;
+                if eligible || try_closable_in_pagehide {
                     if let Some(old_dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
                         pyro_webapi::lifecycle::enter_bfcache(&old_dom);
+                        pagehide_ran_for_bfcache = true;
                     }
+                    if try_closable_in_pagehide {
+                        let recheck = self.evaluate_bfcache_and_nrr(page.page, history);
+                        eligible = recheck.0;
+                        nrr = recheck.1;
+                    }
+                }
+                if eligible {
                     bfcache_park = Some(old_doc_seq);
                     None
                 } else {
@@ -3468,7 +3495,7 @@ impl Browser {
                             p.not_restored.insert(old_entry_key, nrr);
                         }
                     }
-                    self.unload_documents(page)
+                    self.unload_documents_inner(page, pagehide_ran_for_bfcache)
                 }
             } else {
                 self.unload_documents(page)
@@ -3684,12 +3711,20 @@ impl Browser {
                     Some(_),
                 ) => {
                     let dom_rc = old_dom.take().expect("old_dom");
+                    let partition_site = dom_rc.cookie_partition_key();
+                    dom_rc.bfcache_gate().enter();
+                    let realms = std::mem::take(&mut old);
+                    for r in &realms {
+                        window::suspend_timers(&r.realm);
+                    }
                     let (nav_hooks, nav_modules) = p.nav.take_navigation_hooks_for_bfcache();
                     let dom_ref = dom_rc.dom.clone();
                     let doc_node = dom_rc.document();
                     Some(BfCacheEntry {
                         doc_seq,
                         url,
+                        partition_site,
+                        parked_at: crate::clock::now(),
                         base_url,
                         origin,
                         opaque_origin,
@@ -3697,7 +3732,7 @@ impl Browser {
                         sandbox,
                         dom_content_loaded,
                         loaded,
-                        realms: std::mem::take(&mut old),
+                        realms,
                         page_dom: dom_rc,
                         dom: dom_ref,
                         document: doc_node,
@@ -4224,6 +4259,32 @@ impl Browser {
             let Some(pos) = p.bfcache.iter().position(|e| e.doc_seq == entry.doc) else { return false };
             p.bfcache.remove(pos)
         };
+        let evicted_reason = if cached.page_dom.bfcache_gate().is_evicted() {
+            Some(cached.page_dom.bfcache_gate().eviction_reason().unwrap_or_else(|| "evicted".to_owned()))
+        } else {
+            let ctx = self.page(page_id).map(|p| p.context);
+            let cleared = ctx.and_then(|c| self.context_net(c)).is_some_and(|net| {
+                net.bfcache_cleared_since(&cached.origin, cached.partition_site.as_deref(), cached.parked_at)
+            });
+            cleared.then(|| "cache-cleared".to_owned())
+        };
+        if let Some(reason) = evicted_reason {
+            if let Some(p) = self.page_mut(page_id) {
+                p.not_restored.insert(
+                    entry.key(),
+                    pyro_webapi::performance::NotRestoredReasons {
+                        src: None,
+                        id: None,
+                        name: None,
+                        url: Some(cached.url.clone()),
+                        reasons: Some(vec![pyro_webapi::performance::NotRestoredReasonDetails { reason }]),
+                        children: Some(Vec::new()),
+                    },
+                );
+            }
+            dispose_bfcache_entry(cached);
+            return false;
+        }
         let page = FrameKey::from(page_id);
         let nav = match self.doc(page) {
             Some(d) => d.nav.clone(),
@@ -4258,7 +4319,8 @@ impl Browser {
             let old_dom = p.main_frame.page_dom.replace(cached.page_dom.clone());
             p.main_frame.dom = Some(cached.dom.clone());
             p.main_frame.document = Some(cached.document);
-            p.main_frame.url = cached.url;
+            p.main_frame.url = entry.url().to_owned();
+            let _ = cached.dom.borrow_mut().set_document_url(cached.document, entry.url());
             p.main_frame.base_url = cached.base_url;
             p.main_frame.origin = cached.origin;
             p.main_frame.opaque_origin = cached.opaque_origin;
@@ -4293,12 +4355,23 @@ impl Browser {
             r.realm.dispose();
             self.emit(page_id, PageEvent::RealmDestroyed { frame_id: frame_id.clone(), realm: id });
         }
+        cached.page_dom.bfcache_gate().exit();
         nav.restore_from_bfcache(index, entry, leaving_entry.as_ref(), cached.nav_hooks, cached.nav_modules);
         nav.set_navigation_destination_url(None);
         nav.set_document(Some((cached.dom, cached.document)));
         nav.set_page_dom(&cached.page_dom);
         self.sync_root(page_id);
+        let restored_realms: Vec<pyro_js::Realm> = self
+            .doc(page)
+            .map(|d| d.main_frame.realms.iter().map(|r| r.realm.clone()).collect())
+            .unwrap_or_default();
+        for realm in &restored_realms {
+            window::resume_timers(realm);
+        }
         pyro_webapi::lifecycle::restore_from_bfcache(&cached.page_dom);
+        for realm in &restored_realms {
+            window::resume_frames(realm);
+        }
         true
     }
 

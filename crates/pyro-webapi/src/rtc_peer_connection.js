@@ -4457,6 +4457,7 @@
     if (state.counted === true) {
       state.counted = false;
       if (livePcs > 0) livePcs--;
+      if (native.noteRtc) native.noteRtc(-1);
     }
   };
   const pcGone = prim.newRegistry ? prim.newRegistry(releasePc) : null;
@@ -4821,7 +4822,7 @@
     constructor(configuration = {}) {
       super();
       const config = readConfiguration(configuration, "Failed to construct 'RTCPeerConnection'", null);
-      if (native.noteRtc) native.noteRtc();
+      if (native.noteRtc) native.noteRtc(1);
       const blockedByAllowlist = native.checkWebRtcAllowlist();
       if (blockedByAllowlist) config.iceServers = [];
       if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');
@@ -5360,6 +5361,9 @@
         T.stopped = true;
         T.stopping = false;
         T.currentDirection = null;
+        if (T.receiver && T.receiver.track && T.receiver.track.readyState === 'live') {
+          ms().endTrackByUA(T.receiver.track);
+        }
       }
       const open = Array.from(P.channels);
       P.channels.clear();

@@ -44,6 +44,9 @@ pub struct PerformanceEntryData {
     pub paint_time: Option<f64>,
     /// A `paint` entry's `presentationTime`; `None` reads as null.
     pub presentation_time: Option<f64>,
+    /// `PerformanceBackForwardCacheRestoration.pageshowEventStart` / `pageshowEventEnd`.
+    pub pageshow_event_start: f64,
+    pub pageshow_event_end: f64,
     /// `PerformanceEntry.navigationId`: the navigation (hard or soft) the entry was made in; 0 is
     /// "absent" (a worker's entries).
     pub navigation_id: u64,
@@ -93,6 +96,8 @@ impl PerformanceEntryData {
             resource: None,
             paint_time: None,
             presentation_time: None,
+            pageshow_event_start: 0.0,
+            pageshow_event_end: 0.0,
             navigation_id: WRAP_NAVIGATION_ID.with(|c| c.get()),
         }
     }
@@ -198,6 +203,10 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
     if e.entry_type == "paint" {
         o.set("paintTime", s.number(e.paint_time.unwrap_or(e.start)))?;
         o.set("presentationTime", e.presentation_time.map_or(s.null(), |t| s.number(t)))?;
+    }
+    if e.entry_type == "back-forward-cache-restoration" {
+        o.set("pageshowEventStart", s.number(e.pageshow_event_start))?;
+        o.set("pageshowEventEnd", s.number(e.pageshow_event_end))?;
     }
     let nav = e.navigation_values();
     if nav.is_some() || e.resource.is_some() {
@@ -348,6 +357,21 @@ impl JsClass for VisibilityStateEntry {
     fn define(def: &mut ClassDef<Self>) {
         // HTML `VisibilityStateEntry` re-declares the core entry attributes on its interface.
         define_entry_core_getters(def);
+    }
+}
+
+/// BFCache restoration timing: `back-forward-cache-restoration`.
+pub struct PerformanceBackForwardCacheRestoration;
+
+impl JsClass for PerformanceBackForwardCacheRestoration {
+    const NAME: &'static str = "PerformanceBackForwardCacheRestoration";
+    type Data = PerformanceEntryData;
+    type Parent = PerformanceEntry;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("pageshowEventStart", |s, e| Ok(s.number(e.pageshow_event_start)));
+        def.getter("pageshowEventEnd", |s, e| Ok(s.number(e.pageshow_event_end)));
+        def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
 }
 
@@ -650,6 +674,8 @@ pub fn mark_data<'s>(s: &Scope<'s>, name: &str, options: Value<'s>, now: f64) ->
         resource: None,
         paint_time: None,
         presentation_time: None,
+        pageshow_event_start: 0.0,
+        pageshow_event_end: 0.0,
         navigation_id: current_navigation_id(s),
     })
 }
@@ -797,6 +823,8 @@ impl UserTiming {
             resource: None,
             paint_time: None,
             presentation_time: None,
+            pageshow_event_start: 0.0,
+            pageshow_event_end: 0.0,
             navigation_id: current_navigation_id(s),
         };
         let object = s.wrap::<PerformanceMeasure>(data, None)?.value();
