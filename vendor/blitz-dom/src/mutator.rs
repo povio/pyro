@@ -2485,6 +2485,8 @@ impl<'doc> DocumentMutator<'doc> {
         if self.doc.remove_shadow_stylesheet(node_id) {
             return;
         }
+        self.doc.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
+        self.doc.adopted_stylesheets.remove(&node_id);
         let guard = self.doc.guard.read();
         self.doc.stylist.remove_stylesheet(stylesheet, &guard);
         self.doc

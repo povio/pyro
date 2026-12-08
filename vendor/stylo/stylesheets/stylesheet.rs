@@ -441,6 +441,8 @@ impl Stylesheet {
         mut sanitization_data: Option<&mut SanitizationData>,
     ) -> (Namespaces, Vec<CssRule>, Option<String>, Option<String>) {
         let mut input = Parser::new(css);
+        // Allow deeply nested blocks (e.g. 90+ nested `@scope` rules) while still bounding recursion.
+        input.set_nested_block_limit(255);
 
         let context = ParserContext::new(
             origin,

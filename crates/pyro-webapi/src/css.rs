@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pyro_dom::cssom::{
     format_apply_head, format_function_head, format_mixin_head, normalize_relative_selector,
-    parse_one_rule_in_context, parse_one_rule_in_function, parse_rules, CounterDescriptor,
-    CounterRule, FeatureRule, FunctionDescriptorBlock, FunctionInsertError, FunctionParam,
-    Namespaces, NestingKind, PaletteRule, ParsedRule, ParseRelative, PrivateBlock, PropertyRule,
+    parse_one_rule_in, parse_one_rule_in_context, parse_one_rule_in_function, parse_rules,
+    CounterDescriptor, CounterRule, FeatureRule, FunctionDescriptorBlock, FunctionInsertError,
+    FunctionParam, Namespaces, NestingKind, PaletteRule, ParsedRule, ParseRelative, PrivateBlock,
+    PropertyRule,
 };
 use pyro_dom::stylo::declarations::{self, CssRuleType, DeclarationBlock, TypedStyleValues};
 use pyro_dom::NodeId;
@@ -215,28 +216,6 @@ fn css_property(name: &str) -> bool {
     pyro_dom::stylo::is_property(name) || unparsed(name)
 }
 
-/// The property a named member stands for: the camelCase IDL attribute
-/// (`backgroundColor`, `webkitTransform`) or the dashed name itself
-/// (`background-color`, as Chrome also exposes). Methods and attributes on
-/// the prototype win because the named hook does not override builtins.
-fn named_property(name: &str) -> Option<String> {
-    if name.is_empty() {
-        return None;
-    }
-    let css = if name.contains('-') {
-        if name.starts_with("--") || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-            return None;
-        }
-        name.to_owned()
-    } else {
-        if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return None;
-        }
-        camel_to_css(name)
-    };
-    css_property(&css).then_some(css)
-}
-
 /// A property name as `getPropertyValue`/`setProperty` take it: custom
 /// properties case-sensitive, others ASCII-lowercased.
 fn property_arg(name: String) -> String {
@@ -376,10 +355,21 @@ enum StyleSource {
     Inline(NodeHold),
     /// The declaration block of a style rule of `owner`'s sheet.
     Rule { owner: SheetOwner, node: Rc<RuleNode> },
+    /// A read-only `getComputedStyle()` declaration block.
+    Computed(crate::layout_api::ComputedData),
 }
 
 impl StyleData {
     fn new(source: StyleSource) -> Self { Self { source, edits: RefCell::default() } }
+    pub(crate) fn new_computed(computed: crate::layout_api::ComputedData) -> Self {
+        Self::new(StyleSource::Computed(computed))
+    }
+    pub(crate) fn as_computed(&self) -> Option<&crate::layout_api::ComputedData> {
+        match &self.source {
+            StyleSource::Computed(c) => Some(c),
+            _ => None,
+        }
+    }
 
     fn is_keyframe(&self) -> bool {
         matches!(&self.source, StyleSource::Rule { node, .. } if matches!(node.kind, RuleKind::Other { rule_type: 8, .. }))
@@ -408,6 +398,7 @@ impl StyleData {
     }
 
     fn names(&self) -> Vec<String> {
+        if matches!(self.source, StyleSource::Computed(_)) { return Vec::new(); }
         let text = self.text();
         if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).names(); }
         if self.is_private_block() { return PrivateBlock::parse(&text).names(); }
@@ -416,6 +407,7 @@ impl StyleData {
     }
 
     fn css_text(&self) -> String {
+        if matches!(self.source, StyleSource::Computed(_)) { return String::new(); }
         let (text, _, typed) = self.text_and_backing();
         if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).css_text(); }
         if self.is_private_block() { return PrivateBlock::parse(&text).css_text(); }
@@ -484,6 +476,7 @@ impl StyleData {
                 }
                 _ => (String::new(), None, None),
             },
+            StyleSource::Computed(_) => (String::new(), None, None),
         }
     }
 
@@ -497,6 +490,7 @@ impl StyleData {
                 match &self.source {
                     StyleSource::Inline(el) => el.page.dom.borrow().get_attribute(el.id, "style").ok().flatten().unwrap_or("").to_owned(),
                     StyleSource::Rule { .. } => Block::parse(text).css_text(),
+                    StyleSource::Computed(_) => return Ok(false),
                 }
             } else { text.to_owned() };
             *cache = Some(Box::new(DeclarationEdits { canonical, semantic: signed.then(|| text.to_owned()), slots: Vec::new() }));
@@ -617,6 +611,7 @@ impl StyleData {
                 }
                 _ => self.write_raw(canonical),
             },
+            StyleSource::Computed(_) => Err(JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only.")),
         }
     }
     fn write_raw(&self, text: String) -> JsResult<()> {
@@ -624,6 +619,7 @@ impl StyleData {
     }
     fn write_raw_with_url(&self, text: String, inline_cascade: Option<(String, String)>) -> JsResult<()> {
         match &self.source {
+            StyleSource::Computed(_) => Err(JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only.")),
             StyleSource::Inline(el) => {
                 if let Some((new_cascade, cur_base)) = inline_cascade {
                     let cascade = (new_cascade != text).then_some(new_cascade);
@@ -740,6 +736,7 @@ impl StyleData {
         Ok(match &self.source {
             StyleSource::Inline(el) => find(el.page.dom.borrow().element(el.id).js()?.typed_style_values()),
             StyleSource::Rule { owner, node } => { owner.access()?; find(node.typed_values.borrow().as_ref()) }
+            StyleSource::Computed(_) => None,
         })
     }
 
@@ -790,6 +787,9 @@ impl StyleData {
     }
 
     pub(crate) fn set_typed(&self, name: &str, value: &str) -> JsResult<()> {
+        if matches!(self.source, StyleSource::Computed(_)) {
+            return Err(JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."));
+        }
         if !self.allows(name) || self.declaration_rule().is_some() { return Ok(()); }
         let (source, _, typed) = self.text_and_backing();
         self.edit_typed(&source, name, value, false, typed, true)?;
@@ -802,6 +802,9 @@ impl StyleData {
     /// declaration replaces its own in place and the others stay as written;
     /// otherwise the whole block is parsed, updated and serialized.
     fn set(&self, name: &str, value: &str, important: bool) -> JsResult<()> {
+        if matches!(self.source, StyleSource::Computed(_)) {
+            return Err(JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."));
+        }
         if !self.allows(name) || (important && (self.is_position_try() || self.is_keyframe() || self.is_function_descriptors())) {
             return Ok(());
         }
@@ -942,6 +945,12 @@ impl StyleData {
     }
     /// `removeProperty(name)`: the value it had.
     fn remove(&self, name: &str) -> JsResult<String> {
+        if matches!(self.source, StyleSource::Computed(_)) {
+            return Err(JsError::dom(
+                "NoModificationAllowedError",
+                format!("These styles are computed, and therefore the '{name}' property is read-only."),
+            ));
+        }
         let (text, known, typed) = self.text_and_backing();
         if self.is_function_descriptors() {
             let mut block = FunctionDescriptorBlock::parse(&text);
@@ -1008,6 +1017,9 @@ impl StyleData {
     }
     /// `cssText = text`: the block parsed from `text`, serialized.
     fn set_css_text(&self, text: &str) -> JsResult<()> {
+        if matches!(self.source, StyleSource::Computed(_)) {
+            return Err(JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."));
+        }
         if self.is_function_descriptors() {
             return self.write_raw(FunctionDescriptorBlock::parse(text).css_text());
         }
@@ -1022,19 +1034,109 @@ impl StyleData {
     }
 }
 
-/// `CSSStyleProperties`: the declarations of a style attribute or a style
-/// rule (a `CSSStyleDeclaration` with `cssFloat` and the property attributes).
+fn style_property_getter<'s, const I: usize>(s: &Scope<'s>, st: &StyleData) -> JsResult<Value<'s>> {
+    let property = crate::layout_api::computed_property_names()[I];
+    if let Some(c) = st.as_computed() {
+        return Ok(crate::layout_api::computed_string(s, &c.value(s, property)));
+    }
+    if !st.allows(property) || !st.exposes(property) {
+        return Ok(s.string(""));
+    }
+    Ok(s.string(&st.get(property)))
+}
+
+fn style_property_setter<'s, const I: usize>(_s: &Scope<'s>, st: &StyleData, v: Value<'s>) -> JsResult<()> {
+    if matches!(st.source, StyleSource::Computed(_)) {
+        return Err(JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."));
+    }
+    let property = crate::layout_api::computed_property_names()[I];
+    if !st.allows(property) || !st.exposes(property) {
+        return Ok(());
+    }
+    let value = if v.is_null() { String::new() } else { dom_string(v)? };
+    st.set(property, &value, false)
+}
+
+type StyleGetter = for<'s> fn(&Scope<'s>, &StyleData) -> JsResult<Value<'s>>;
+type StyleSetter = for<'s> fn(&Scope<'s>, &StyleData, Value<'s>) -> JsResult<()>;
+
+macro_rules! style_getters_block {
+    ($b:literal; $($i:literal),*) => { [ $( style_property_getter::<{ $b * 16 + $i }> as StyleGetter ),* ] };
+}
+macro_rules! style_setters_block {
+    ($b:literal; $($i:literal),*) => { [ $( style_property_setter::<{ $b * 16 + $i }> as StyleSetter ),* ] };
+}
+macro_rules! style_accessors {
+    ($($b:literal),*) => {
+        (
+            [ $( style_getters_block!($b; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) ),* ],
+            [ $( style_setters_block!($b; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) ),* ],
+        )
+    };
+}
+
+const MAX_STYLE_PROPERTIES: usize = 832;
+static STYLE_ACCESSORS: ([[StyleGetter; 16]; MAX_STYLE_PROPERTIES / 16], [[StyleSetter; 16]; MAX_STYLE_PROPERTIES / 16]) = style_accessors!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51
+);
+
+fn expose_on_style_properties_prototype(property: &str) -> bool {
+    pyro_dom::stylo::is_property(property)
+        && !matches!(
+            property,
+            "size"
+                | "page-orientation"
+                | "font-stretch"
+                | "font-width"
+                | "grid-gap"
+                | "grid-column-gap"
+                | "grid-row-gap"
+                | "page-break-after"
+                | "page-break-before"
+                | "page-break-inside"
+                | "word-wrap"
+                | "color-adjust"
+                | "max-size"
+                | "min-size"
+                | "-webkit-font-smoothing"
+                | "-webkit-line-clamp"
+                | "-webkit-mask-box-image"
+                | "-webkit-mask-box-image-outset"
+                | "-webkit-mask-box-image-repeat"
+                | "-webkit-mask-box-image-slice"
+                | "-webkit-mask-box-image-source"
+                | "-webkit-mask-box-image-width"
+                | "-webkit-print-color-adjust"
+                | "-webkit-user-drag"
+        )
+}
+
+/// `CSSStyleProperties`: the declarations of a style attribute, style rule,
+/// or computed style (`CSSStyleDeclaration` with `cssFloat` and WebIDL
+/// property attributes on its prototype).
 pub struct CssStyleProperties;
 impl JsClass for CssStyleProperties {
     const NAME: &'static str = "CSSStyleProperties";
     type Data = StyleData;
     type Parent = CssStyleDeclaration;
     fn define(def: &mut ClassDef<Self>) {
-        def.accessor(
-            "cssFloat",
-            |s, st| Ok(s.string(&st.get("float"))),
-            |_s, st, v| st.set("float", &dom_string(v)?, false),
-        );
+        let computed_names = crate::layout_api::computed_property_names();
+        let names = crate::layout_api::property_attribute_names();
+        assert!(names.len() <= MAX_STYLE_PROPERTIES, "CSS properties beyond getter table: raise MAX_STYLE_PROPERTIES");
+        for (i, attrs) in names.iter().enumerate() {
+            if !expose_on_style_properties_prototype(computed_names[i]) {
+                continue;
+            }
+            let get = STYLE_ACCESSORS.0[i / 16][i % 16];
+            let set = STYLE_ACCESSORS.1[i / 16][i % 16];
+            for &(name, enumerable) in attrs {
+                def.pure_accessor_typed(name, pyro_js::GetterResult::String, get, set);
+                if !enumerable {
+                    def.unenumerable_last_accessor();
+                }
+            }
+        }
     }
 }
 
@@ -1050,23 +1152,50 @@ impl JsClass for CssStyleDeclaration {
             |s, st| Ok(s.string(&st.css_text())),
             |_s, st, v| st.set_css_text(&dom_string(v)?),
         );
-        def.getter("length", |s, st| Ok(s.number(st.names().len() as f64)));
+        def.getter("length", |s, st| match st.as_computed() {
+            Some(c) => Ok(s.number(crate::layout_api::computed_length(c) as f64)),
+            None => Ok(s.number(st.names().len() as f64)),
+        });
         def.getter("parentRule", |s, st| match &st.source {
-            StyleSource::Inline(_) => Ok(s.null()),
+            StyleSource::Inline(_) | StyleSource::Computed(_) => Ok(s.null()),
             StyleSource::Rule { owner, node } => Ok(rule_wrapper(s, node, owner)?.value()),
         });
         def.pure_method("item", 1, |s, st, a| {
             a.require(1, "CSSStyleDeclaration.item")?;
             let i = to_u32(a.get(0))? as usize;
-            Ok(s.string(st.names().get(i).map(String::as_str).unwrap_or("")))
+            match st.as_computed() {
+                Some(c) => Ok(crate::layout_api::computed_item(s, c, i).unwrap_or_else(|| s.string(""))),
+                None => Ok(s.string(st.names().get(i).map(String::as_str).unwrap_or(""))),
+            }
         });
-        def.indexed(|s, st, i| Ok(st.names().get(i as usize).map(|name| s.string(name))));
+        def.indexed(|s, st, i| match st.as_computed() {
+            Some(c) => Ok(crate::layout_api::computed_item(s, c, i as usize)),
+            None => Ok(st.names().get(i as usize).map(|name| s.string(name))),
+        });
         def.pure_method("getPropertyValue", 1, |s, st, a| {
-            let name = property_arg(arg_string(&a, 0, "CSSStyleDeclaration.getPropertyValue")?);
+            let raw = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyValue")?;
+            if let Some(c) = st.as_computed() {
+                if !raw.starts_with("--") {
+                    let lower = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                        std::borrow::Cow::Owned(raw.to_ascii_lowercase())
+                    } else {
+                        std::borrow::Cow::Borrowed(raw.as_str())
+                    };
+                    if !crate::layout_api::chrome_computed_property(&lower) && pyro_dom::stylo::is_property(&lower) {
+                        return Ok(s.string(""));
+                    }
+                }
+                return Ok(crate::layout_api::computed_string(s, &c.value(s, &raw)));
+            }
+            let name = property_arg(raw);
             Ok(s.string(&st.get(&name)))
         });
         def.pure_method("getPropertyPriority", 1, |s, st, a| {
-            let name = property_arg(arg_string(&a, 0, "CSSStyleDeclaration.getPropertyPriority")?);
+            let raw = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyPriority")?;
+            if st.as_computed().is_some() {
+                return Ok(s.string(""));
+            }
+            let name = property_arg(raw);
             Ok(s.string(if st.important(&name) { "important" } else { "" }))
         });
         def.method("setProperty", 2, |s, st, a| {
@@ -1074,6 +1203,9 @@ impl JsClass for CssStyleDeclaration {
             let name = property_arg(arg_string(&a, 0, "CSSStyleDeclaration.setProperty")?);
             let value = null_to_empty(a.get(1))?;
             let prio = if a.get(2).is_undefined() { String::new() } else { null_to_empty(a.get(2))? };
+            if st.as_computed().is_some() {
+                return Err(JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."));
+            }
             if value.is_empty() {
                 st.remove(&name)?;
                 return Ok(s.undefined());
@@ -1088,19 +1220,6 @@ impl JsClass for CssStyleDeclaration {
             let name = property_arg(arg_string(&a, 0, "CSSStyleDeclaration.removeProperty")?);
             Ok(s.string(&st.remove(&name)?))
         });
-        def.named(false, |s, st, name| {
-            let Some(property) = named_property(name) else { return Ok(None) };
-            if !st.allows(&property) || !st.exposes(&property) { return Ok(None); }
-            Ok(Some(s.string(&st.get(&property))))
-        });
-        def.named_setter(|_s, st, name, v| {
-            let Some(property) = named_property(name) else { return Ok(false) };
-            if !st.allows(&property) || !st.exposes(&property) { return Ok(false); }
-            let value = if v.is_null() { String::new() } else { dom_string(v)? };
-            st.set(&property, &value, false)?;
-            Ok(true)
-        });
-        def.property_names(|_s, st| Ok(st.names()));
     }
 }
 
@@ -1589,6 +1708,11 @@ fn commit_edit(page: &PageDom, owner: NodeId, model: &SheetModel) {
     }
 }
 
+fn in_style_rule(parent: &Weak<RuleNode>) -> bool {
+    std::iter::successors(parent.upgrade(), |node| node.parent.borrow().upgrade())
+        .any(|node| matches!(node.kind, RuleKind::Style { .. } | RuleKind::Result { .. } | RuleKind::Apply { .. }))
+}
+
 fn selector_context(parent: &Weak<RuleNode>) -> ParseRelative {
     std::iter::successors(parent.upgrade(), |node| node.parent.borrow().upgrade()).find_map(|node| match &node.kind {
         RuleKind::Style { .. } => Some(ParseRelative::ForNesting),
@@ -1669,7 +1793,8 @@ fn insert_into(
             NestingKind::Normal
         };
         let eff_rel = if ctx_kind == NestingKind::MixinResult { ParseRelative::ForNesting } else { relative };
-        vec![parse_one_rule_in_context(rule, &mut scoped, eff_rel, ctx_kind).or_else(|_| {
+        let in_style = in_style_rule(&parent) || eff_rel == ParseRelative::ForNesting;
+        vec![parse_one_rule_in(rule, &mut scoped, eff_rel, ctx_kind, in_style).or_else(|_| {
             if eff_rel == ParseRelative::No {
                 return Err(invalid());
             }

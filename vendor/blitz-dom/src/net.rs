@@ -222,6 +222,10 @@ pub struct FontFaceOverrides {
     /// composite font, such as the per-subset faces of a Google Fonts family)
     /// last rule first, whichever face finished loading first.
     pub precedence: u64,
+    /// pyro: owner `<style>`/`<link>` `NodeId` (`0` for non-sheet fonts).
+    pub sheet_id: u64,
+    /// pyro: active `@font-face` rule pointer key (`0` when not tracked by layer order).
+    pub rule_key: u64,
     /// pyro: `font-display: optional` / `fallback`: a font arriving after the face's swap
     /// deadline (100 ms for `optional`, 3100 ms for `fallback`) is not swapped in
     /// (CSS Fonts 4 § 4.10, `NetHandler::block_period`).
@@ -922,6 +926,8 @@ pub(crate) fn fetch_font_face_rules<'a>(
                     }),
                     unicode_range: descriptor.unicode_range.as_deref().map(unicode_range),
                     precedence: RULE_ORDER.fetch_add(1, Ao::Relaxed),
+                    sheet_id: node_id.map_or(0, |id| id.as_u64()),
+                    rule_key: font_face.raw_ptr().as_ptr() as u64,
                     swap_deadline: match descriptor.font_display {
                         Some(style::font_face::FontDisplay::Optional) => {
                             Some(std::time::Duration::from_millis(100))

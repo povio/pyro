@@ -44,7 +44,7 @@ index bbcd0d2..19a83d2 100644
              | Component::AttributeInNoNamespaceExists { .. }
              | Component::AttributeOther(..)
 diff --git a/context.rs b/context.rs
-index 4dffd8f..3fb0129 100644
+index 4dffd8f..1378d78 100644
 --- a/context.rs
 +++ b/context.rs
 @@ -154,6 +154,12 @@ where
@@ -89,8 +89,21 @@ index 4dffd8f..3fb0129 100644
              extra_data: Default::default(),
              current_relative_selector_anchor: None,
              selector_caches,
+@@ -525,3 +542,12 @@ where
+         self.current_relative_selector_anchor
+     }
+ }
++
++static DOCUMENT_SCOPE_SENTINEL: u8 = 0;
++
++/// Sentinel [`OpaqueElement`] representing the `#document` node as an implicit `@scope` root
++/// for constructed stylesheets adopted by a document (`current_host.is_none()`).
++#[inline]
++pub fn document_scope_sentinel() -> OpaqueElement {
++    OpaqueElement::from_ptr(std::ptr::NonNull::from(&DOCUMENT_SCOPE_SENTINEL).cast())
++}
 diff --git a/matching.rs b/matching.rs
-index 475e776..7beb03b 100644
+index 475e776..a7ac4ad 100644
 --- a/matching.rs
 +++ b/matching.rs
 @@ -475,7 +475,7 @@ where
@@ -195,7 +208,52 @@ index 475e776..7beb03b 100644
          Combinator::SlotAssignment => NextElement::new(assigned_slot(element, context), false),
          Combinator::PseudoElement => {
              NextElement::new(element.pseudo_element_originating_element(), false)
-@@ -1007,6 +1043,7 @@ fn matches_part<E>(
+@@ -840,6 +876,21 @@ where
+     }
+ }
+ 
++#[inline]
++fn matches_document_scope<Impl: SelectorImpl>(mut iter: SelectorIter<Impl>) -> bool {
++    let matches_compound = iter.by_ref().all(|component| match component {
++        Component::Scope | Component::ImplicitScope | Component::ParentSelector => true,
++        Component::Where(list) | Component::Is(list) => {
++            list.slice().iter().any(|s| matches_document_scope(s.iter()))
++        },
++        Component::Negation(list) => {
++            !list.slice().iter().any(|s| matches_document_scope(s.iter()))
++        },
++        _ => false,
++    });
++    matches_compound && iter.next_sequence().is_none()
++}
++
+ fn matches_complex_selector_internal<E>(
+     mut selector_iter: SelectorIter<E::Impl>,
+     mut element: E,
+@@ -914,7 +965,21 @@ where
+             featureless,
+         } = next_element_for_combinator(element, combinator, context);
+         element = match next_element {
+-            None => return candidate_not_found,
++            None => {
++                if !is_sibling_combinator
++                    && !is_pseudo_combinator
++                    && !element.parent_node_is_shadow_root()
++                    && context.scope_element == Some(crate::context::document_scope_sentinel())
++                    && matches_document_scope(selector_iter.clone())
++                {
++                    return if matches_compound_selector.to_bool(false) {
++                        SelectorMatchingResult::Matched
++                    } else {
++                        SelectorMatchingResult::Unknown
++                    };
++                }
++                return candidate_not_found;
++            },
+             Some(e) => e,
+         };
+ 
+@@ -1007,6 +1072,7 @@ fn matches_part<E>(
  where
      E: Element,
  {
@@ -203,7 +261,7 @@ index 475e776..7beb03b 100644
      let mut hosts = SmallVec::<[E; 4]>::new();
  
      let mut host = match element.containing_shadow_host() {
-@@ -1019,6 +1056,12 @@ where
+@@ -1019,6 +1085,12 @@ where
          loop {
              let outer_host = host.containing_shadow_host();
              if outer_host.as_ref().map(|h| h.opaque()) == current_host {
@@ -216,7 +274,7 @@ index 475e776..7beb03b 100644
                  break;
              }
              let outer_host = match outer_host {
-@@ -1065,8 +1108,47 @@ where
+@@ -1065,8 +1137,47 @@ where
          return KleeneValue::True;
      };
      context.nest(|context| {
@@ -266,7 +324,7 @@ index 475e776..7beb03b 100644
          })
      })
  }
-@@ -1128,13 +1210,22 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
+@@ -1128,13 +1239,22 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
      scope_matches_featureless_host: bool,
  ) -> MatchesFeaturelessHost {
      let mut matches = MatchesFeaturelessHost::Only;
@@ -291,7 +349,7 @@ index 475e776..7beb03b 100644
              // We allow logical pseudo-classes, but we'll fail matching of the inner selectors if
              // necessary.
              Component::Is(l) | Component::Where(l) => {
-@@ -1161,23 +1252,32 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
+@@ -1161,23 +1281,32 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
                      // Potentially downgrade since we might match non-featureless elements too.
                      matches = MatchesFeaturelessHost::Yes;
                  }
@@ -333,7 +391,7 @@ index 475e776..7beb03b 100644
      matches
  }
  
-@@ -1233,6 +1333,7 @@ where
+@@ -1233,6 +1362,7 @@ where
          Component::Class(ref class) => {
              element.has_class(class, context.shared.classes_and_ids_case_sensitivity())
          },
@@ -341,7 +399,7 @@ index 475e776..7beb03b 100644
          Component::LocalName(ref local_name) => matches_local_name(element, local_name),
          Component::AttributeInNoNamespaceExists {
              ref local_name,
-@@ -1290,6 +1391,9 @@ where
+@@ -1290,6 +1420,9 @@ where
          Component::Host(ref selector) => {
              return matches_host(element, selector.as_ref(), context.shared, rightmost);
          },
@@ -351,7 +409,7 @@ index 475e776..7beb03b 100644
          Component::ParentSelector => match context.shared.scope_element {
              Some(ref scope_element) => element.opaque() == *scope_element,
              None => element.is_root(),
-@@ -1334,18 +1438,27 @@ where
+@@ -1334,18 +1467,27 @@ where
              });
          },
          Component::Has(ref relative_selectors) => {

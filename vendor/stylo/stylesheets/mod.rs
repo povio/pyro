@@ -886,6 +886,7 @@ impl CssRule {
         };
 
         let mut input = Parser::new(css);
+        input.set_nested_block_limit(255);
 
         // nested rules are in the body state
         let mut parser = TopLevelRuleParser {

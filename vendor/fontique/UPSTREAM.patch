@@ -373,10 +373,29 @@ index ecf0b24..5d1a9b8 100644
          result.map(|gid| gid.to_u32())
      }
 diff --git a/src/collection/mod.rs b/src/collection/mod.rs
-index 4fc5f60..e78710b 100644
+index 4fc5f60..7a59dc4 100644
 --- a/src/collection/mod.rs
 +++ b/src/collection/mod.rs
-@@ -462,6 +462,18 @@ impl Inner {
+@@ -228,6 +228,18 @@ impl Collection {
+         self.inner.unregister_font(family, width, style, weight)
+     }
+ 
++    /// Removes all fonts registered for `@font-face` rules owned by `sheet_id`.
++    /// Returns `true` if any font was removed.
++    pub fn unregister_rule_fonts(&mut self, sheet_id: u64) -> bool {
++        self.inner.unregister_rule_fonts(sheet_id)
++    }
++
++    /// Updates `precedence` for registered `@font-face` fonts keyed by `rule_key`.
++    /// Returns `true` if any font's precedence changed.
++    pub fn update_rule_precedences(&mut self, active: &std::collections::HashMap<u64, u64>) -> bool {
++        self.inner.update_rule_precedences(active)
++    }
++
+     /// Clears this collection. Un-registers all fonts previously registered via
+     /// [`Self::register_fonts`], and unsets all previously-set generic families
+     /// and fallbacks. This will not remove any system fonts.
+@@ -462,6 +474,18 @@ impl Inner {
          self.fallback_cache.families.iter().copied()
      }
  
@@ -395,7 +414,59 @@ index 4fc5f60..e78710b 100644
      /// Replaces the set of family identifiers associated with the fallback
      /// key.
      pub fn set_fallbacks(
-@@ -700,29 +712,90 @@ struct CommonData {
+@@ -572,6 +596,51 @@ impl Inner {
+             .is_some()
+     }
+ 
++    /// Removes all fonts registered for `@font-face` rules owned by `sheet_id`.
++    /// Returns `true` if any font was removed.
++    pub fn unregister_rule_fonts(&mut self, sheet_id: u64) -> bool {
++        if sheet_id == 0 {
++            return false;
++        }
++        #[cfg(feature = "std")]
++        let removed = if let Some(shared) = &self.shared {
++            let removed = shared.data.lock().unwrap().unregister_rule_fonts(sheet_id);
++            if removed {
++                shared.bump_version();
++            }
++            removed
++        } else {
++            self.data.unregister_rule_fonts(sheet_id)
++        };
++        #[cfg(not(feature = "std"))]
++        let removed = self.data.unregister_rule_fonts(sheet_id);
++        if removed {
++            self.sync_shared();
++        }
++        removed
++    }
++
++    /// Updates `precedence` for registered `@font-face` fonts keyed by `rule_key`.
++    /// Returns `true` if any font's precedence changed.
++    pub fn update_rule_precedences(&mut self, active: &std::collections::HashMap<u64, u64>) -> bool {
++        #[cfg(feature = "std")]
++        let changed = if let Some(shared) = &self.shared {
++            let changed = shared.data.lock().unwrap().update_rule_precedences(active);
++            if changed {
++                shared.bump_version();
++            }
++            changed
++        } else {
++            self.data.update_rule_precedences(active)
++        };
++        #[cfg(not(feature = "std"))]
++        let changed = self.data.update_rule_precedences(active);
++        if changed {
++            self.sync_shared();
++        }
++        changed
++    }
++
+     /// Clears this collection. Un-registers all fonts previously registered via
+     /// [`Self::register_fonts`], and unsets all previously-set generic families
+     /// and fallbacks. This will not remove any system fonts.
+@@ -700,29 +769,90 @@ struct CommonData {
  }
  
  impl CommonData {
@@ -506,7 +577,7 @@ index 4fc5f60..e78710b 100644
      }
  
      fn register_fonts(
-@@ -783,7 +856,9 @@ impl CommonData {
+@@ -783,7 +913,9 @@ impl CommonData {
                  &scratch_family_name
              };
  
@@ -517,6 +588,67 @@ index 4fc5f60..e78710b 100644
              return;
          }
  
+@@ -837,6 +969,60 @@ impl CommonData {
+         Some(())
+     }
+ 
++    fn unregister_rule_fonts(&mut self, sheet_id: u64) -> bool {
++        let mut removed = false;
++        for (id, slot) in self.families.iter_mut() {
++            let Some(family) = slot.as_mut() else {
++                continue;
++            };
++            if !family.fonts().iter().any(|f| f.sheet_id() == sheet_id) {
++                continue;
++            }
++            let Some(name) = self.family_names.get_by_id(*id) else {
++                continue;
++            };
++            let new_fonts = family
++                .fonts()
++                .iter()
++                .filter(|f| f.sheet_id() != sheet_id)
++                .cloned();
++            *family = FamilyInfo::new(name.clone(), new_fonts);
++            removed = true;
++        }
++        removed
++    }
++
++    fn update_rule_precedences(&mut self, active: &std::collections::HashMap<u64, u64>) -> bool {
++        let mut changed = false;
++        for (id, slot) in self.families.iter_mut() {
++            let Some(family) = slot.as_mut() else {
++                continue;
++            };
++            let any_dirty = family.fonts().iter().any(|f| {
++                let key = f.rule_key();
++                key != 0 && active.get(&key).is_some_and(|&p| p != f.precedence())
++            });
++            if !any_dirty {
++                continue;
++            }
++            let Some(name) = self.family_names.get_by_id(*id) else {
++                continue;
++            };
++            let new_fonts = family.fonts().iter().cloned().map(|mut f| {
++                let key = f.rule_key();
++                if key != 0
++                    && let Some(&p) = active.get(&key)
++                {
++                    f.set_precedence(p);
++                }
++                f
++            });
++            *family = FamilyInfo::new(name.clone(), new_fonts);
++            changed = true;
++        }
++        changed
++    }
++
+     fn clear(&mut self) {
+         *self = Self::default();
+     }
 diff --git a/src/collection/query.rs b/src/collection/query.rs
 index edfcc08..82cbdc0 100644
 --- a/src/collection/query.rs
@@ -710,7 +842,7 @@ index edfcc08..82cbdc0 100644
              if let Entry::Ok(font) = status {
                  Some(font)
 diff --git a/src/font.rs b/src/font.rs
-index 33d6669..46fe971 100644
+index 33d6669..f8338fa 100644
 --- a/src/font.rs
 +++ b/src/font.rs
 @@ -7,7 +7,7 @@ use crate::CharmapIndex;
@@ -722,12 +854,16 @@ index 33d6669..46fe971 100644
  use core::fmt;
  use read_fonts::{FontRef, TableProvider as _, types::Tag};
  use smallvec::SmallVec;
-@@ -25,6 +25,21 @@ pub struct FontInfo {
+@@ -25,6 +25,25 @@ pub struct FontInfo {
      axes: AxisVec,
      attr_axes: u8,
      charmap_index: CharmapIndex,
 +    unicode_range: UnicodeRange,
 +    precedence: u64,
++    /// pyro: owner `<style>`/`<link>` `NodeId` (`0` when none) and `@font-face` rule pointer key
++    /// (`0` when none) so CSSOM / cascade layer changes can update or drop `@font-face` precedences.
++    sheet_id: u64,
++    rule_key: u64,
 +    /// pyro: the slant angles (CSS degrees, clockwise positive) a `@font-face` rule's
 +    /// `font-style` descriptor allows the font: `(0, 0)` for `normal`, the range of `oblique
 +    /// <angle> <angle>`. `None` without a descriptor: the font's own `slnt` axis decides.
@@ -744,7 +880,7 @@ index 33d6669..46fe971 100644
  }
  
  impl FontInfo {
-@@ -90,7 +105,17 @@ impl FontInfo {
+@@ -90,7 +109,17 @@ impl FontInfo {
      pub fn synthesis(&self, width: FontWidth, style: FontStyle, weight: FontWeight) -> Synthesis {
          let mut synth = Synthesis::default();
          let mut len = 0_usize;
@@ -763,7 +899,7 @@ index 33d6669..46fe971 100644
              synth.vars[len] = (Tag::new(b"wdth"), width.percentage());
              len += 1;
          }
-@@ -108,19 +133,57 @@ impl FontInfo {
+@@ -108,19 +137,57 @@ impl FontInfo {
                  synth.vars[len] = (Tag::new(b"wght"), weight.value());
                  len += 1;
              }
@@ -826,7 +962,7 @@ index 33d6669..46fe971 100644
                              len += 1;
                          } else {
                              synth.skew = 14;
-@@ -130,10 +193,16 @@ impl FontInfo {
+@@ -130,10 +197,16 @@ impl FontInfo {
                  FontStyle::Oblique(angle) => {
                      if self.style == FontStyle::Normal {
                          let degrees = angle.unwrap_or(14.0);
@@ -846,7 +982,7 @@ index 33d6669..46fe971 100644
                              synth.vars[len] = (Tag::new(b"ital"), 1.0);
                              len += 1;
                          } else {
-@@ -144,6 +213,8 @@ impl FontInfo {
+@@ -144,6 +217,8 @@ impl FontInfo {
              }
          }
          synth.len = len as u8;
@@ -855,7 +991,7 @@ index 33d6669..46fe971 100644
          synth
      }
  
-@@ -210,6 +281,19 @@ impl FontInfo {
+@@ -210,6 +285,34 @@ impl FontInfo {
      pub fn charmap_index(&self) -> CharmapIndex {
          self.charmap_index
      }
@@ -872,15 +1008,32 @@ index 33d6669..46fe971 100644
 +    pub fn precedence(&self) -> u64 {
 +        self.precedence
 +    }
++
++    /// Updates this font's [precedence](FontInfoOverride::precedence).
++    pub(crate) fn set_precedence(&mut self, precedence: u64) {
++        self.precedence = precedence;
++    }
++
++    /// Returns the stylesheet owner node id (`0` if none).
++    pub(crate) fn sheet_id(&self) -> u64 {
++        self.sheet_id
++    }
++
++    /// Returns the `@font-face` rule key (`0` if none).
++    pub(crate) fn rule_key(&self) -> u64 {
++        self.rule_key
++    }
  }
  
  impl FontInfo {
-@@ -255,6 +339,13 @@ impl FontInfo {
+@@ -255,6 +358,15 @@ impl FontInfo {
              axes,
              attr_axes,
              charmap_index,
 +            unicode_range: UnicodeRange::default(),
 +            precedence: 0,
++            sheet_id: 0,
++            rule_key: 0,
 +            slant_range: None,
 +            face_metrics: FaceMetrics::default(),
 +            face_settings: 0,
@@ -889,7 +1042,7 @@ index 33d6669..46fe971 100644
          })
      }
  
-@@ -276,6 +367,55 @@ impl FontInfo {
+@@ -276,6 +388,55 @@ impl FontInfo {
          }
      }
  
@@ -945,7 +1098,7 @@ index 33d6669..46fe971 100644
      pub(crate) fn apply_override(&mut self, info_override: &FontInfoOverride<'_>) {
          if let Some(width) = info_override.width {
              self.width = width;
-@@ -295,9 +435,35 @@ impl FontInfo {
+@@ -295,9 +456,41 @@ impl FontInfo {
                  }
              }
          }
@@ -954,6 +1107,12 @@ index 33d6669..46fe971 100644
 +        }
 +        if let Some(precedence) = info_override.precedence {
 +            self.precedence = precedence;
++        }
++        if let Some(sheet_id) = info_override.sheet_id {
++            self.sheet_id = sheet_id;
++        }
++        if let Some(rule_key) = info_override.rule_key {
++            self.rule_key = rule_key;
 +        }
 +        if let Some(slant_range) = info_override.slant_range {
 +            self.slant_range = Some(slant_range);
@@ -981,7 +1140,7 @@ index 33d6669..46fe971 100644
  const WEIGHT_AXIS: u8 = 0x01;
  const WIDTH_AXIS: u8 = 0x02;
  const SLANT_AXIS: u8 = 0x04;
-@@ -344,13 +510,107 @@ pub struct AxisInfo {
+@@ -344,13 +537,107 @@ pub struct AxisInfo {
  /// [`QueryFont::synthesis`]: crate::QueryFont::synthesis
  #[derive(Copy, Clone, Default, PartialEq)]
  pub struct Synthesis {
@@ -1090,7 +1249,7 @@ index 33d6669..46fe971 100644
      /// Returns `true` if any synthesis suggestions are available.
      pub fn any(&self) -> bool {
          self.len != 0 || self.embolden || self.skew != 0
-@@ -486,6 +746,33 @@ pub struct FontInfoOverride<'a> {
+@@ -486,6 +773,37 @@ pub struct FontInfoOverride<'a> {
      /// Default values for the font's variation axes. Axes not included within
      /// the font will be ignored.
      pub axes: Option<&'a [(Tag, f32)]>,
@@ -1107,6 +1266,10 @@ index 33d6669..46fe971 100644
 +    /// `@font-face` implementation gives each rule a precedence rising in rule
 +    /// order.
 +    pub precedence: Option<u64>,
++    /// pyro: owner `<style>`/`<link>` `NodeId` (`0` for non-sheet fonts).
++    pub sheet_id: Option<u64>,
++    /// pyro: active `@font-face` rule identity (`0` for non-rule fonts).
++    pub rule_key: Option<u64>,
 +    /// pyro: the slant angles the font is allowed (`FontInfo`'s `slant_range`): CSS's
 +    /// `font-style` descriptor, `(0.0, 0.0)` for `normal`.
 +    pub slant_range: Option<(f32, f32)>,
@@ -1124,7 +1287,7 @@ index 33d6669..46fe971 100644
  }
  
  #[cfg(test)]
-@@ -541,22 +828,44 @@ mod tests {
+@@ -541,22 +859,44 @@ mod tests {
      }
  
      #[test]

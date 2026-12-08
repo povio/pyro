@@ -547,6 +547,8 @@ pub struct BaseDocument {
     /// font) and when it grows. The document's own, never shared: another document's font of the
     /// same name is another font.
     pub(crate) square_fonts: HashMap<(String, u32, u32), bool>,
+    /// pyro: synthetic `<style>` nodes created for `document.adoptedStyleSheets` (`ImplicitScopeRoot::Constructed`).
+    pub(crate) adopted_stylesheets: style::FxHashSet<NodeId>,
 
     /// The real (non-anonymous) node which is currently hovered (if any).
     /// This is never a layout-generated (anonymous) node, so it remains valid
@@ -1155,6 +1157,7 @@ impl BaseDocument {
             font_face_families: HashMap::new(),
             color_profile_bytes: HashMap::new(),
             square_fonts: HashMap::new(),
+            adopted_stylesheets: style::FxHashSet::default(),
             thread_font_contexts: ThreadLocal::new(),
             thread_layout_contexts: ThreadLocal::new(),
             layout_ctx: {
@@ -2477,6 +2480,9 @@ impl BaseDocument {
         if node.parent_is_shadow_root() {
             return Some(ImplicitScopeRoot::ShadowHost(opaque(parent)));
         }
+        if self.adopted_stylesheets.contains(&owner) {
+            return Some(ImplicitScopeRoot::Constructed);
+        }
         // A node assigned to a slot is the slot's child here: its parent in its node tree is the
         // host of the slot's shadow tree.
         let parent = if self.nodes[parent].is_assigned_slot() {
@@ -2831,6 +2837,7 @@ impl BaseDocument {
         // pyro: the faces the sheet this one replaces left waiting are not this sheet's.
         self.pending_fonts.retain(|face| face.node_id != Some(node_id));
         if let Some(old) = self.nodes_to_stylesheet.remove(&node_id) {
+            self.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
             self.stylist.remove_stylesheet(old, &self.guard.read());
             self.stylesheet_generation += 1;
         }
@@ -3665,7 +3672,9 @@ impl BaseDocument {
             width_range: overrides.width_range,
             style: overrides.style,
             unicode_range: overrides.unicode_range.as_ref(),
-            precedence: Some(overrides.precedence),
+            precedence: Some(self.effective_font_precedence(&overrides)),
+            sheet_id: (overrides.sheet_id != 0).then_some(overrides.sheet_id),
+            rule_key: (overrides.rule_key != 0).then_some(overrides.rule_key),
             ..Default::default()
         };
 
@@ -3673,8 +3682,6 @@ impl BaseDocument {
         global_font_ctx
             .collection
             .register_fonts(font.clone(), Some(info_override));
-        // pyro: a family name may now mean this font: what was shaped before is forgotten.
-        self.square_fonts.clear();
         if let Some(family) = &overrides.family_name {
             let families = self.font_face_families.entry(font.id()).or_default();
             if !families.contains(family) {
@@ -3683,6 +3690,61 @@ impl BaseDocument {
         }
 
         drop(global_font_ctx);
+        self.invalidate_after_font_change();
+    }
+
+    /// Marks or unmarks `node_id` as a constructed stylesheet adopted by the document.
+    pub fn mark_adopted_stylesheet(&mut self, node_id: NodeId, adopted: bool) {
+        if adopted {
+            self.adopted_stylesheets.insert(node_id);
+        } else {
+            self.adopted_stylesheets.remove(&node_id);
+        }
+    }
+
+    fn effective_font_precedence(&self, overrides: &crate::net::FontFaceOverrides) -> u64 {
+        if overrides.shadow_scope != 0 || overrides.rule_key == 0 {
+            return overrides.precedence;
+        }
+        let active = self
+            .stylist
+            .cascade_data()
+            .borrow_for_origin(style::stylesheets::Origin::Author)
+            .font_faces();
+        active
+            .iter()
+            .position(|(rule, _)| rule.raw_ptr().as_ptr() as u64 == overrides.rule_key)
+            .map_or(overrides.precedence, |idx| (idx as u64) + 1)
+    }
+
+    /// Re-syncs registered `@font-face` precedences with Stylo's `@layer` + cascade order,
+    /// invalidating text shaping and layout caches if any precedence changed.
+    pub(crate) fn sync_font_face_precedences(&mut self) {
+        let mut active = std::collections::HashMap::new();
+        for (idx, (rule, _)) in self
+            .stylist
+            .cascade_data()
+            .borrow_for_origin(style::stylesheets::Origin::Author)
+            .font_faces()
+            .iter()
+            .enumerate()
+        {
+            active.insert(rule.raw_ptr().as_ptr() as u64, (idx as u64) + 1);
+        }
+        let changed = self
+            .font_ctx
+            .lock()
+            .unwrap()
+            .collection
+            .update_rule_precedences(&active);
+        if changed {
+            self.invalidate_after_font_change();
+        }
+    }
+
+    fn invalidate_after_font_change(&mut self) {
+        // pyro: a family name may now mean this font: what was shaped before is forgotten.
+        self.square_fonts.clear();
         // pyro: drop per-thread Parley font/layout clones so parallel inline construction
         // picks up the newly registered font without waking rayon threads here.
         self.thread_font_contexts.clear();

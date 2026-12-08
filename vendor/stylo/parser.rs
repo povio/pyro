@@ -56,6 +56,15 @@ impl NestingContext {
     /// Save the current nesting context.
     pub fn save(&mut self, rule_type: CssRuleType) -> Self {
         let old = *self;
+        if matches!(
+            rule_type,
+            CssRuleType::PositionTry | CssRuleType::Keyframe | CssRuleType::Page
+        ) {
+            // Declaration restrictions follow the innermost declaration-bearing rule.
+            self.rule_types = CssRuleTypes::from_bits(
+                self.rule_types.bits() & !CssRuleTypes::DECLARATION_ALLOWED_TYPES.bits(),
+            );
+        }
         self.rule_types.insert(rule_type);
         let new_parse_relative = Self::parse_relative_for(rule_type);
         if new_parse_relative != ParseRelative::No {

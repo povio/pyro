@@ -27,6 +27,10 @@ pub struct FontInfo {
     charmap_index: CharmapIndex,
     unicode_range: UnicodeRange,
     precedence: u64,
+    /// pyro: owner `<style>`/`<link>` `NodeId` (`0` when none) and `@font-face` rule pointer key
+    /// (`0` when none) so CSSOM / cascade layer changes can update or drop `@font-face` precedences.
+    sheet_id: u64,
+    rule_key: u64,
     /// pyro: the slant angles (CSS degrees, clockwise positive) a `@font-face` rule's
     /// `font-style` descriptor allows the font: `(0, 0)` for `normal`, the range of `oblique
     /// <angle> <angle>`. `None` without a descriptor: the font's own `slnt` axis decides.
@@ -294,6 +298,21 @@ impl FontInfo {
     pub fn precedence(&self) -> u64 {
         self.precedence
     }
+
+    /// Updates this font's [precedence](FontInfoOverride::precedence).
+    pub(crate) fn set_precedence(&mut self, precedence: u64) {
+        self.precedence = precedence;
+    }
+
+    /// Returns the stylesheet owner node id (`0` if none).
+    pub(crate) fn sheet_id(&self) -> u64 {
+        self.sheet_id
+    }
+
+    /// Returns the `@font-face` rule key (`0` if none).
+    pub(crate) fn rule_key(&self) -> u64 {
+        self.rule_key
+    }
 }
 
 impl FontInfo {
@@ -341,6 +360,8 @@ impl FontInfo {
             charmap_index,
             unicode_range: UnicodeRange::default(),
             precedence: 0,
+            sheet_id: 0,
+            rule_key: 0,
             slant_range: None,
             face_metrics: FaceMetrics::default(),
             face_settings: 0,
@@ -440,6 +461,12 @@ impl FontInfo {
         }
         if let Some(precedence) = info_override.precedence {
             self.precedence = precedence;
+        }
+        if let Some(sheet_id) = info_override.sheet_id {
+            self.sheet_id = sheet_id;
+        }
+        if let Some(rule_key) = info_override.rule_key {
+            self.rule_key = rule_key;
         }
         if let Some(slant_range) = info_override.slant_range {
             self.slant_range = Some(slant_range);
@@ -759,6 +786,10 @@ pub struct FontInfoOverride<'a> {
     /// `@font-face` implementation gives each rule a precedence rising in rule
     /// order.
     pub precedence: Option<u64>,
+    /// pyro: owner `<style>`/`<link>` `NodeId` (`0` for non-sheet fonts).
+    pub sheet_id: Option<u64>,
+    /// pyro: active `@font-face` rule identity (`0` for non-rule fonts).
+    pub rule_key: Option<u64>,
     /// pyro: the slant angles the font is allowed (`FontInfo`'s `slant_range`): CSS's
     /// `font-style` descriptor, `(0.0, 0.0)` for `normal`.
     pub slant_range: Option<(f32, f32)>,

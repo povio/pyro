@@ -1522,6 +1522,10 @@ impl Parse for DynamicRangeLimit {
                 };
                 Ok((limit, percentage))
             })?;
+            // CSS Color HDR: dynamic-range-limit-mix() requires at least 2 arguments and a non-zero sum.
+            if items.len() < 2 || items.iter().all(|(_, p)| p.resolve() == Some(0.0)) {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
             Ok(Self::Mix(items.into_boxed_slice()))
         })
     }

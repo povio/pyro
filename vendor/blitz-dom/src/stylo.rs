@@ -166,6 +166,10 @@ impl crate::document::BaseDocument {
         let invalidations = self.stylist.flush(&guards);
         let doc_rebuilt = self.stylist.num_rebuilds() != rebuilds;
 
+        if doc_rebuilt {
+            self.sync_font_face_precedences();
+        }
+
         // pyro: shadow roots' sheets (`crate::shadow`), flushed after document stylist so
         // shadow `@apply` sees updated document `@mixin`s.
         self.flush_shadow_styles(doc_rebuilt);

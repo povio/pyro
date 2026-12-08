@@ -876,6 +876,21 @@ where
     }
 }
 
+#[inline]
+fn matches_document_scope<Impl: SelectorImpl>(mut iter: SelectorIter<Impl>) -> bool {
+    let matches_compound = iter.by_ref().all(|component| match component {
+        Component::Scope | Component::ImplicitScope | Component::ParentSelector => true,
+        Component::Where(list) | Component::Is(list) => {
+            list.slice().iter().any(|s| matches_document_scope(s.iter()))
+        },
+        Component::Negation(list) => {
+            !list.slice().iter().any(|s| matches_document_scope(s.iter()))
+        },
+        _ => false,
+    });
+    matches_compound && iter.next_sequence().is_none()
+}
+
 fn matches_complex_selector_internal<E>(
     mut selector_iter: SelectorIter<E::Impl>,
     mut element: E,
@@ -950,7 +965,21 @@ where
             featureless,
         } = next_element_for_combinator(element, combinator, context);
         element = match next_element {
-            None => return candidate_not_found,
+            None => {
+                if !is_sibling_combinator
+                    && !is_pseudo_combinator
+                    && !element.parent_node_is_shadow_root()
+                    && context.scope_element == Some(crate::context::document_scope_sentinel())
+                    && matches_document_scope(selector_iter.clone())
+                {
+                    return if matches_compound_selector.to_bool(false) {
+                        SelectorMatchingResult::Matched
+                    } else {
+                        SelectorMatchingResult::Unknown
+                    };
+                }
+                return candidate_not_found;
+            },
             Some(e) => e,
         };
 

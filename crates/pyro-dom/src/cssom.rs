@@ -215,6 +215,7 @@ pub enum NestingKind {
 /// selectors, unknown at-rules and a rule cut off before its block.
 pub fn parse_rules(text: &str, namespaces: &mut Namespaces) -> Vec<ParsedRule> {
     let mut parser = Parser::new(text);
+    parser.set_nested_block_limit(255);
     parse_list(&mut parser, namespaces, true, ParseRelative::No)
 }
 
@@ -234,7 +235,18 @@ pub fn parse_one_rule_in_context(
     relative: ParseRelative,
     kind: NestingKind,
 ) -> Result<ParsedRule, ()> {
+    parse_one_rule_in(text, namespaces, relative, kind, relative == ParseRelative::ForNesting)
+}
+
+pub fn parse_one_rule_in(
+    text: &str,
+    namespaces: &mut Namespaces,
+    relative: ParseRelative,
+    kind: NestingKind,
+    in_style: bool,
+) -> Result<ParsedRule, ()> {
     let mut p = Parser::new(text);
+    p.set_nested_block_limit(255);
     let mut rule = None;
     loop {
         let start = p.position();
@@ -242,7 +254,7 @@ pub fn parse_one_rule_in_context(
         match token {
             Token::WhiteSpace(_) | Token::Comment(_) => continue,
             _ if rule.is_some() => return Err(()),
-            Token::AtKeyword(name) => rule = Some(parse_at_rule_with(&mut p, &name, namespaces, relative, kind).ok_or(())?),
+            Token::AtKeyword(name) => rule = Some(parse_at_rule_with(&mut p, &name, namespaces, relative, kind, in_style).ok_or(())?),
             token => {
                 if matches!(kind, NestingKind::Mixin | NestingKind::Private) {
                     return Err(());
@@ -289,7 +301,7 @@ fn parse_custom_no_bang(declaration: &str) -> bool {
 }
 
 fn parse_list(p: &mut Parser<'_>, namespaces: &mut Namespaces, top: bool, relative: ParseRelative) -> Vec<ParsedRule> {
-    parse_list_with(p, namespaces, top, relative, NestingKind::Normal)
+    parse_list_with(p, namespaces, top, relative, NestingKind::Normal, relative == ParseRelative::ForNesting)
 }
 
 fn parse_list_with(
@@ -298,6 +310,7 @@ fn parse_list_with(
     top: bool,
     relative: ParseRelative,
     kind: NestingKind,
+    in_style: bool,
 ) -> Vec<ParsedRule> {
     let mut rules: Vec<ParsedRule> = Vec::new();
     // `@import` and `@namespace` only count before every other rule (`@layer`
@@ -383,7 +396,7 @@ fn parse_list_with(
                 parse_prelude_and_block(p, p.position(), |body| while body.next().is_ok() {});
                 continue;
             }
-            Token::AtKeyword(name) => parse_at_rule_with(p, &name, namespaces, relative, kind),
+            Token::AtKeyword(name) => parse_at_rule_with(p, &name, namespaces, relative, kind, in_style),
             token => {
                 if matches!(kind, NestingKind::Mixin | NestingKind::Private) {
                     parse_prelude_and_block(p, start, |body| while body.next().is_ok() {});
@@ -523,7 +536,11 @@ fn parse_style_rule_with(
     let mut block = block?;
     let mut rules = Vec::new();
     if block.contains('{') || block.contains('@') {
-        rules = parse_list_with(&mut Parser::new(&block), &mut namespaces.clone(), false, ParseRelative::ForNesting, kind);
+        rules = {
+            let mut inner_parser = Parser::new(&block);
+            inner_parser.set_nested_block_limit(255);
+            parse_list_with(&mut inner_parser, &mut namespaces.clone(), false, ParseRelative::ForNesting, kind, true)
+        };
         block.clear();
         if let Some(ParsedRule::Declarations(text)) = rules.first_mut() {
             block = std::mem::take(text);
@@ -695,11 +712,12 @@ fn parse_at_rule_with(
     namespaces: &mut Namespaces,
     relative: ParseRelative,
     kind: NestingKind,
+    in_style: bool,
 ) -> Option<ParsedRule> {
     let lower = name.to_ascii_lowercase();
     let start = p.position();
     let allowed = match kind {
-        NestingKind::Normal if relative == ParseRelative::No => {
+        NestingKind::Normal if !in_style => {
             !matches!(lower.as_str(), "result" | "apply" | "contents" | "private")
         }
         NestingKind::Normal => matches!(
@@ -722,13 +740,13 @@ fn parse_at_rule_with(
     }
     if matches!(lower.as_str(), "media" | "supports") {
         let mut inner = namespaces.clone();
-        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind));
+        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind, in_style));
         let condition = if lower == "media" { serialize_media_list(&condition) } else { serialize_at_rule_conditions(&collapse(&condition)) };
         return Some(ParsedRule::Group { name: lower, condition, rules: rules? });
     }
     if lower == "navigation" {
         let mut inner = namespaces.clone();
-        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind));
+        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind, in_style));
         let condition = crate::stylo::navigation_condition(&condition)?;
         return Some(ParsedRule::Group { name: lower, condition, rules: rules? });
     }
@@ -757,6 +775,7 @@ fn parse_at_rule_with(
             false,
             ParseRelative::ForNesting,
             NestingKind::Mixin,
+            true,
         );
         return Some(ParsedRule::Mixin {
             name: parsed.name.to_string(),
@@ -776,6 +795,7 @@ fn parse_at_rule_with(
             false,
             ParseRelative::ForNesting,
             NestingKind::MixinResult,
+            true,
         );
         return Some(ParsedRule::Result { rules });
     }
@@ -791,7 +811,7 @@ fn parse_at_rule_with(
         let parsed = ApplyRule::parse_prelude(&context, &mut pre_parser, loc).ok()?;
         let inner_kind = if kind == NestingKind::Mixin { NestingKind::MixinResult } else { kind };
         let contents = block.map(|b| {
-            parse_list_with(&mut Parser::new(&b), &mut namespaces.clone(), false, ParseRelative::ForNesting, inner_kind)
+            parse_list_with(&mut Parser::new(&b), &mut namespaces.clone(), false, ParseRelative::ForNesting, inner_kind, true)
         });
         let args = parsed.arguments.iter().map(|a| a.css.clone()).collect();
         return Some(ParsedRule::Apply {
@@ -806,7 +826,7 @@ fn parse_at_rule_with(
             return None;
         }
         let fallback = block.map(|b| {
-            parse_list_with(&mut Parser::new(&b), &mut namespaces.clone(), false, ParseRelative::ForNesting, kind)
+            parse_list_with(&mut Parser::new(&b), &mut namespaces.clone(), false, ParseRelative::ForNesting, kind, in_style)
         });
         return Some(ParsedRule::Contents { fallback });
     }
@@ -821,6 +841,7 @@ fn parse_at_rule_with(
             false,
             ParseRelative::ForNesting,
             NestingKind::Private,
+            true,
         );
         let mut decl_text = String::new();
         if let Some(ParsedRule::PrivateDeclarations(text)) = rules.first_mut() {
@@ -958,7 +979,10 @@ fn parse_at_rule_with(
             style::context::QuirksMode::NoQuirks, std::borrow::Cow::Owned(stylo_namespaces(namespaces)), None, None, Default::default(),
         );
         let bounds = Parser::new(&prelude).parse_entirely(|input| ScopeBounds::parse(&context, input, relative)).ok()?;
-        let rules = parse_list_with(&mut Parser::new(&block?), &mut namespaces.clone(), false, ParseRelative::ForScope, kind);
+        let block = block?;
+        let mut block_parser = Parser::new(&block);
+        block_parser.set_nested_block_limit(255);
+        let rules = parse_list_with(&mut block_parser, &mut namespaces.clone(), false, ParseRelative::ForScope, kind, in_style);
         return Some(ParsedRule::Scope { start: bounds.start.map(|s| s.to_css_string()), end: bounds.end.map(|s| s.to_css_string()), rules });
     }
     if lower == "container" {
@@ -967,7 +991,7 @@ fn parse_at_rule_with(
         let condition = conditions.into_iter().map(|(name, query)| {
             if name.is_empty() { query } else if query.is_empty() { name } else { format!("{name} {query}") }
         }).collect::<Vec<_>>().join(", ");
-        let rules = parse_list_with(&mut Parser::new(&block), &mut namespaces.clone(), false, relative, kind);
+        let rules = parse_list_with(&mut Parser::new(&block), &mut namespaces.clone(), false, relative, kind, in_style);
         return Some(ParsedRule::Group { name: lower, condition, rules });
     }
     if lower == "font-feature-values" {
@@ -1013,7 +1037,7 @@ fn parse_at_rule_with(
             } else {
                 parser.parse_entirely(|p| LayerName::parse(&context, p)).ok()?.to_css_string()
             };
-            let rules = parse_list_with(&mut Parser::new(&block), &mut namespaces.clone(), false, relative, kind);
+            let rules = parse_list_with(&mut Parser::new(&block), &mut namespaces.clone(), false, relative, kind, in_style);
             return Some(ParsedRule::Group { name: lower, condition, rules });
         }
         let names = parser.parse_comma_separated(|p| LayerName::parse(&context, p)).ok()?;

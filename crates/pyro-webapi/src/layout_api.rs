@@ -6,7 +6,7 @@ use std::rc::Rc;
 use pyro_dom::layout::Metric;
 use pyro_dom::style::CheckVisibilityOptions;
 use pyro_dom::NodeId;
-use pyro_js::{Args, ClassDef, JsClass, JsResult, NoParent, Object, Scope, Value};
+use pyro_js::{Args, ClassDef, JsClass, JsResult, Object, Scope, Value};
 
 use crate::node::{wrap_node, NodeData};
 use crate::page::PageDom;
@@ -1935,7 +1935,7 @@ impl ComputedData {
     }
 
     /// The computed value of `name` for the element or its pseudo-element.
-    fn value(&self, s: &Scope<'_>, name: &str) -> String {
+    pub(crate) fn value(&self, s: &Scope<'_>, name: &str) -> String {
         use pyro_dom::stylo::PseudoArg;
         if matches!(self.pseudo, PseudoArg::Invalid) {
             return String::new();
@@ -1986,7 +1986,7 @@ impl ComputedData {
 /// keyword (`block`, `none`, `auto`: the same few dozen texts come back for
 /// every element), a new string for anything else (lengths, colours, lists:
 /// mostly distinct, where a shared string would cost more than it saves).
-fn computed_string<'s>(s: &Scope<'s>, value: &str) -> Value<'s> {
+pub(crate) fn computed_string<'s>(s: &Scope<'s>, value: &str) -> Value<'s> {
     if !value.is_empty() && value.len() <= 24 && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
         s.text_string(value)
     } else {
@@ -1999,7 +1999,7 @@ fn computed_string<'s>(s: &Scope<'s>, value: &str) -> Value<'s> {
 /// the property whose value the getter reads. The engine's longhands Chrome
 /// lacks (`line-clamp`, `mask-border-*`, `font-width`, ...) are not among them:
 /// feature detection (`'lineClamp' in style`) must not find them.
-fn computed_property_names() -> &'static [&'static str] {
+pub(crate) fn computed_property_names() -> &'static [&'static str] {
     static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         let mut names = crate::computed_properties::COMPUTED_PROPERTIES.to_vec();
@@ -2036,11 +2036,15 @@ fn listed_longhands() -> &'static [&'static str] {
 /// names): an attribute of `CSSStyleDeclaration.prototype`, read through the
 /// inline cache like any other, with the property chosen when the class is
 /// defined. The getters are made by index, [`MAX_PROPERTIES`] of them.
-fn property_getter<'s, const I: usize>(s: &Scope<'s>, c: &ComputedData) -> JsResult<Value<'s>> {
-    Ok(computed_string(s, &c.value(s, computed_property_names()[I])))
+fn property_getter<'s, const I: usize>(s: &Scope<'s>, c: &crate::css::StyleData) -> JsResult<Value<'s>> {
+    let property = computed_property_names()[I];
+    let Some(c) = c.as_computed() else {
+        return Ok(s.string(""));
+    };
+    Ok(computed_string(s, &c.value(s, property)))
 }
 
-type ComputedGetter = for<'s> fn(&Scope<'s>, &ComputedData) -> JsResult<Value<'s>>;
+type ComputedGetter = for<'s> fn(&Scope<'s>, &crate::css::StyleData) -> JsResult<Value<'s>>;
 
 macro_rules! property_getters_block {
     ($b:literal; $($i:literal),*) => { [ $( property_getter::<{ $b * 16 + $i }> as ComputedGetter ),* ] };
@@ -2067,7 +2071,7 @@ static PROPERTY_GETTERS: [[ComputedGetter; 16]; MAX_PROPERTIES / 16] = property_
 /// (`WebkitTextSecurity`) are found by name only; `float` is also
 /// `cssFloat`, an attribute of the interface; the `epub*` aliases are found
 /// by name only.
-fn property_attribute_names() -> &'static [Vec<(&'static str, bool)>] {
+pub(crate) fn property_attribute_names() -> &'static [Vec<(&'static str, bool)>] {
     static NAMES: std::sync::OnceLock<Vec<Vec<(&'static str, bool)>>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         let camel = |name: &str, upper_first: bool| {
@@ -2128,34 +2132,19 @@ fn property_index_by_name() -> &'static rustc_hash::FxHashMap<&'static str, usiz
     })
 }
 
-/// Assigning to a computed style's property: Chrome's error, in sloppy code
-/// too.
-fn computed_read_only<'s>(_s: &Scope<'s>, _c: &ComputedData, _v: Value<'s>) -> JsResult<()> {
-    Err(pyro_js::JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."))
-}
-
 pub struct ComputedStyle;
 impl JsClass for ComputedStyle {
-    // CSSOM: a computed style is a `CSSStyleProperties`.
+    // CSSOM: a computed style is a `CSSStyleProperties` whose prototype is `CSSStyleProperties.prototype`.
     const NAME: &'static str = "CSSStyleProperties";
-    type Data = ComputedData;
-    type Parent = NoParent;
+    type Data = crate::css::StyleData;
+    type Parent = crate::css::CssStyleProperties;
     fn define(def: &mut ClassDef<Self>) {
         def.not_exposed();
-        // Every property, by its dashed name and its IDL attribute names, as
-        // attributes of the prototype (CSSOM `CSSStyleDeclaration`). No named
-        // property hook: a class with one sends every property read through
-        // it, which defeats the inline cache.
         let names = property_attribute_names();
         assert!(names.len() <= MAX_PROPERTIES, "CSS properties beyond the getter table: raise MAX_PROPERTIES");
         let mut own = Vec::with_capacity(names.len() * 2);
-        for (i, names) in names.iter().enumerate() {
-            let get = PROPERTY_GETTERS[i / 16][i % 16];
+        for names in names.iter() {
             for &(name, enumerable) in names {
-                def.pure_accessor_typed(name, pyro_js::GetterResult::String, get, computed_read_only);
-                if !enumerable {
-                    def.unenumerable_last_accessor();
-                }
                 // Chrome has the properties as named properties of the object
                 // itself: the camel-cased names listed and enumerable, the
                 // dashed and `Webkit` names own but unlisted, the `epub*`
@@ -2186,64 +2175,12 @@ impl JsClass for ComputedStyle {
             let Some(&i) = property_index_by_name().get(name) else { return Ok(None) };
             Ok(Some(PROPERTY_GETTERS[i / 16][i % 16](s, c)?))
         });
-        def.method("getPropertyValue", 1, |s, c, a| {
-            let name = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyValue")?;
-            // A property only the engine has (`line-clamp`, `mask-border`) is no property here,
-            // as in Chrome: "".
-            if !name.starts_with("--") {
-                let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-                    std::borrow::Cow::Owned(name.to_ascii_lowercase())
-                } else {
-                    std::borrow::Cow::Borrowed(name.as_str())
-                };
-                if !chrome_computed_property(&lower) && pyro_dom::stylo::is_property(&lower) {
-                    return Ok(s.string(""));
-                }
-            }
-            Ok(computed_string(s, &c.value(s, &name)))
-        });
-        def.method("getPropertyPriority", 1, |s, _c, a| {
-            let _ = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyPriority")?;
-            Ok(s.string(""))
-        });
-        // The longhands, as indexed properties; an element without computed
-        // style (not rendered) lists nothing, as in Chrome.
-        def.method("item", 1, |s, c, a| {
-            a.require(1, "CSSStyleDeclaration.item")?;
-            Ok(computed_item(s, c, to_u32(a.get(0))? as usize).unwrap_or_else(|| s.string("")))
-        });
-        def.getter("length", |s, c| {
-            let names = computed_names(c);
-            let count = if names.is_empty() { 0 } else { names.len() + computed_custom_names(c).len() };
-            Ok(s.number(count as f64))
-        });
-        def.indexed(|s, c, i| Ok(computed_item(s, c, i as usize)));
-        def.indexed_iterator();
-        // CSSOM: setting `cssText` of a read-only declaration block throws NoModificationAllowedError.
-        def.accessor("cssText", |s, _c| Ok(s.string("")), |_s, _c, _v| {
-            Err(pyro_js::JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."))
-        });
-        def.getter("parentRule", |s, _c| Ok(s.null()));
-        def.method("setProperty", 2, |_s, _c, a| {
-            a.require(2, "CSSStyleDeclaration.setProperty")?;
-            let _ = arg_string(&a, 0, "CSSStyleDeclaration.setProperty")?;
-            let _ = null_to_empty(a.get(1))?;
-            if !a.get(2).is_undefined() {
-                let _ = null_to_empty(a.get(2))?;
-            }
-            Err::<Value, _>(pyro_js::JsError::dom(
-                "NoModificationAllowedError",
-                "These styles are computed, and therefore read-only.",
-            ))
-        });
-        def.method("removeProperty", 1, |_s, _c, a| {
-            let name = arg_string(&a, 0, "CSSStyleDeclaration.removeProperty")?;
-            Err::<Value, _>(pyro_js::JsError::dom(
-                "NoModificationAllowedError",
-                format!("These styles are computed, and therefore the '{name}' property is read-only."),
-            ))
-        });
     }
+}
+
+pub(crate) fn computed_length(c: &ComputedData) -> usize {
+    let names = computed_names(c);
+    if names.is_empty() { 0 } else { names.len() + computed_custom_names(c).len() }
 }
 
 /// The property names a computed style lists.
@@ -2254,7 +2191,7 @@ fn computed_custom_names(c: &ComputedData) -> Vec<String> {
     names
 }
 
-fn computed_item<'s>(scope: &Scope<'s>, computed: &ComputedData, index: usize) -> Option<Value<'s>> {
+pub(crate) fn computed_item<'s>(scope: &Scope<'s>, computed: &ComputedData, index: usize) -> Option<Value<'s>> {
     let names = computed_names(computed);
     if let Some(name) = names.get(index) { return Some(scope.string(name)); }
     if names.is_empty() { return None; }
@@ -2285,7 +2222,13 @@ pub fn get_computed_style<'s>(
     } else {
         pyro_dom::stylo::parse_pseudo_arg(&dom_string(pseudo_elt)?)
     };
-    s.wrap::<ComputedStyle>(ComputedData { el: crate::collections::NodeHold::new(page, el)?, pseudo }, None)
+    let obj = s.wrap::<ComputedStyle>(
+        crate::css::StyleData::new_computed(ComputedData { el: crate::collections::NodeHold::new(page, el)?, pseudo }),
+        None,
+    )?;
+    let proto = s.class_prototype::<crate::css::CssStyleProperties>()?;
+    obj.set_prototype(proto);
+    Ok(obj)
 }
 
 /// A live `MediaQueryList` (`PageDom::media_queries`): its target, query

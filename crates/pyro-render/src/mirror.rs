@@ -204,15 +204,19 @@ pub(crate) fn take_sprite_hrefs() -> Vec<String> {
     SPRITE_HREFS.with(|h| std::mem::take(&mut *h.borrow_mut()))
 }
 
-fn create(m: &mut DocumentMutator<'_>, kind: &TreeKind) -> NodeId {
+fn create_with_key(m: &mut DocumentMutator<'_>, key: u64, kind: &TreeKind) -> NodeId {
     note_sprite(kind);
-    match kind {
+    let id = match kind {
         TreeKind::Text(t) => m.create_text_node(t),
         TreeKind::Element { name, attrs } => m.create_element(
             name.clone(),
             attrs.iter().map(|(name, value)| Attribute { name: name.clone(), value: value.clone() }).collect(),
         ),
+    };
+    if (key >> 62) == 1 {
+        m.doc.mark_adopted_stylesheet(id, true);
     }
+    id
 }
 
 #[inline]
@@ -325,7 +329,7 @@ impl Mirror {
                 if lookup_node(&dom_slots, &extra_nodes, n.key).is_some() {
                     return Err(Rebuild::Malformed);
                 }
-                let id = create(&mut m, &n.kind);
+                let id = create_with_key(&mut m, n.key, &n.kind);
                 ids.push(id);
                 match n.parent {
                     TOP => top_ids.push(id),
@@ -453,6 +457,9 @@ impl Mirror {
                             })
                             .collect();
                         let id = m.create_element(name.clone(), blitz_attrs);
+                        if (key >> 62) == 1 {
+                            m.doc.mark_adopted_stylesheet(id, true);
+                        }
                         (key, parent, id)
                     }
                 };
@@ -978,6 +985,9 @@ impl Mirror {
         }
         for key in &scratch.removed {
             if let Some(id) = lookup_node(dom_slots, extra_nodes, *key) {
+                if (*key >> 62) == 1 {
+                    m.doc.mark_adopted_stylesheet(id, false);
+                }
                 set_key(keys, dom_slots, extra_nodes, id, None);
             }
         }
@@ -988,7 +998,7 @@ impl Mirror {
             match lookup_node(dom_slots, extra_nodes, n.key) {
                 None => {
                     scratch.created.insert(n.key);
-                    let id = create(&mut m, &n.kind);
+                    let id = create_with_key(&mut m, n.key, &n.kind);
                     set_key(keys, dom_slots, extra_nodes, id, Some(n.key));
                     mutations += 1;
                 }
@@ -1196,7 +1206,7 @@ impl Mirror {
                     for n in sub {
                         match lookup_node(dom_slots, extra_nodes, n.key) {
                             None => {
-                                let id = create(&mut m, &n.kind);
+                                let id = create_with_key(&mut m, n.key, &n.kind);
                                 set_key(keys, dom_slots, extra_nodes, id, Some(n.key));
                                 mutations += 1;
                             }

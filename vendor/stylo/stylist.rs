@@ -4185,6 +4185,11 @@ impl CascadeData {
         self.extra_data.counter_styles.get(name)
     }
 
+    /// pyro: active `@font-face` rules sorted in layer cascade order.
+    pub fn font_faces(&self) -> &LayerOrderedVec<Arc<Locked<FontFaceRule>>> {
+        &self.extra_data.font_faces
+    }
+
     /// Look up the highest-precedence `@location` rule by `--name` in this `CascadeData`.
     pub(crate) fn lookup_location(&self, name: &Atom) -> Option<&Arc<LocationRule>> {
         self.extra_data
