@@ -1456,6 +1456,10 @@ impl<'a> Cascade<'a> {
         }
 
         let mut mixin_shorthand_cache = ShorthandsWithPropertyReferencesCache::default();
+        let prev_hops = std::mem::replace(
+            &mut attribute_tracker.part_shadow_hops,
+            priority.cascade_level().shadow_order().part_shadow_hops(),
+        );
         let mut declaration = if let Some(spec) = mixin_call
             && matches!(declaration, PropertyDeclaration::WithVariables(_))
         {
@@ -1472,6 +1476,7 @@ impl<'a> Cascade<'a> {
         } else {
             self.substitute_variables_if_needed(context, cache, declaration, attribute_tracker)
         };
+        attribute_tracker.part_shadow_hops = prev_hops;
 
         // When document colors are disabled, do special handling of
         // properties that are marked as ignored in that mode.

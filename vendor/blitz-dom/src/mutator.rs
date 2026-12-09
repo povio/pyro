@@ -1370,6 +1370,29 @@ impl DocumentMutator<'_> {
         node.mark_ancestors_dirty();
     }
 
+    fn restyle_shadow_parts(&mut self, host_id: NodeId) {
+        let mut stack = self.doc.nodes[host_id].children.clone();
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.doc.nodes.get(id) else { continue };
+            if node.is_assigned_slot() {
+                continue;
+            }
+            let is_part = node
+                .element_data()
+                .is_some_and(|e| e.attr(local_name!("part")).is_some());
+            let has_exportparts = node.is_shadow_host()
+                && node
+                    .element_data()
+                    .is_some_and(|e| e.attr(local_name!("exportparts")).is_some());
+            if !node.is_shadow_host() || has_exportparts {
+                stack.extend_from_slice(&node.children);
+            }
+            if is_part {
+                self.doc.nodes[id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            }
+        }
+    }
+
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
         // pyro: `exportparts` changes which `::part()` rules match descendants in nested shadow trees.
         if &**attr == "exportparts" {
@@ -1380,6 +1403,12 @@ impl DocumentMutator<'_> {
                 }
                 node.mark_ancestors_dirty();
             }
+        }
+        // pyro: `::part()` rules in an outer tree can read attributes from the shadow host via
+        // `attr()`, so an attribute change on a shadow host may invalidate `[part]` elements
+        // inside its shadow root (and nested shadow roots via `exportparts`).
+        if self.doc.nodes[node_id].is_shadow_host() && self.doc.nodes[node_id].flags.is_in_document() {
+            self.restyle_shadow_parts(node_id);
         }
         // pyro: an operator's `lspace`, `rspace` and `form` decide the spacing of its embellished
         // operator, which may be an ancestor (`mathml_operator`).

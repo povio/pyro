@@ -1029,6 +1029,16 @@ pub trait TElement:
     /// Return the value of the given custom attribute if it exists.
     fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
 
+    /// Return the value of the given attribute on the `shadow_hops`-th enclosing shadow host.
+    fn get_part_host_attr(
+        &self,
+        _shadow_hops: u8,
+        _attr: &LocalName,
+        _namespace: &Namespace,
+    ) -> Option<String> {
+        None
+    }
+
     /// DOM position supplied by an embedder that lays out a flattened tree.
     fn original_sibling_position(&self) -> Option<TreeCountingResult> { None }
 
@@ -1099,6 +1109,16 @@ pub trait ElementContext {
     /// Return the value of the given custom attribute if it exists.
     fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
 
+    /// Return the value of the given attribute on the `shadow_hops`-th enclosing shadow host.
+    fn get_part_host_attr(
+        &self,
+        _shadow_hops: u8,
+        _attr: &LocalName,
+        _namespace: &Namespace,
+    ) -> Option<String> {
+        None
+    }
+
     /// Traverse the siblings of the element, returning the element's sibling-index()
     /// and sibling-count(). Also populates `caches` with the sibling-index() and
     /// sibling-count() values for all siblings of this element.
@@ -1158,6 +1178,19 @@ impl<T: TElement> ElementContext for T {
         TElement::get_attr(self, attr, namespace)
     }
 
+    fn get_part_host_attr(
+        &self,
+        shadow_hops: u8,
+        attr: &LocalName,
+        namespace: &Namespace,
+    ) -> Option<String> {
+        let mut cur = *self;
+        for _ in 0..shadow_hops {
+            cur = cur.containing_shadow_host()?;
+        }
+        TElement::get_attr(&cur, attr, namespace)
+    }
+
     fn get_tree_counting_result(&self, caches: &mut TreeCountingCaches) -> TreeCountingResult {
         TElement::get_tree_counting_result(self, caches)
     }
@@ -1172,6 +1205,9 @@ pub struct AttributeTracker<'a> {
     pub context: &'a dyn ElementContext,
     /// The set of attributes we have queried.
     pub references: AttributeReferences,
+    /// Non-zero when evaluating `attr()` inside a `::part()` declaration:
+    /// number of shadow-host hops up from the styled element.
+    pub part_shadow_hops: u8,
 }
 
 impl<'a> AttributeTracker<'a> {
@@ -1180,6 +1216,7 @@ impl<'a> AttributeTracker<'a> {
         Self {
             context,
             references: None,
+            part_shadow_hops: 0,
         }
     }
 
@@ -1188,6 +1225,7 @@ impl<'a> AttributeTracker<'a> {
         Self {
             context: &DummyElementContext {},
             references: None,
+            part_shadow_hops: 0,
         }
     }
 
@@ -1208,7 +1246,12 @@ impl<'a> AttributeTracker<'a> {
             .entry_ref(name)
             .or_default()
             .push(namespace.clone());
-        self.context.get_attr(name, namespace)
+        if self.part_shadow_hops > 0 {
+            self.context
+                .get_part_host_attr(self.part_shadow_hops, name, namespace)
+        } else {
+            self.context.get_attr(name, namespace)
+        }
     }
 }
 

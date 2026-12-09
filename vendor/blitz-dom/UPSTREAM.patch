@@ -70394,7 +70394,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          }
  
          for child_id in children {
-@@ -697,7 +1259,133 @@
+@@ -697,7 +1259,162 @@
      /// is hinted: its snapshot lets Stylo's invalidator find the siblings and descendants
      /// whose selectors depend on the attribute. `style`, `class` and `id` reach layout only
      /// through the computed style (whose diff yields the damage); other attributes may not.
@@ -70509,6 +70509,29 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
 +        node.mark_ancestors_dirty();
 +    }
 +
++    fn restyle_shadow_parts(&mut self, host_id: NodeId) {
++        let mut stack = self.doc.nodes[host_id].children.clone();
++        while let Some(id) = stack.pop() {
++            let Some(node) = self.doc.nodes.get(id) else { continue };
++            if node.is_assigned_slot() {
++                continue;
++            }
++            let is_part = node
++                .element_data()
++                .is_some_and(|e| e.attr(local_name!("part")).is_some());
++            let has_exportparts = node.is_shadow_host()
++                && node
++                    .element_data()
++                    .is_some_and(|e| e.attr(local_name!("exportparts")).is_some());
++            if !node.is_shadow_host() || has_exportparts {
++                stack.extend_from_slice(&node.children);
++            }
++            if is_part {
++                self.doc.nodes[id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
++            }
++        }
++    }
++
      fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
 +        // pyro: `exportparts` changes which `::part()` rules match descendants in nested shadow trees.
 +        if &**attr == "exportparts" {
@@ -70520,6 +70543,12 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
 +                node.mark_ancestors_dirty();
 +            }
 +        }
++        // pyro: `::part()` rules in an outer tree can read attributes from the shadow host via
++        // `attr()`, so an attribute change on a shadow host may invalidate `[part]` elements
++        // inside its shadow root (and nested shadow roots via `exportparts`).
++        if self.doc.nodes[node_id].is_shadow_host() && self.doc.nodes[node_id].flags.is_in_document() {
++            self.restyle_shadow_parts(node_id);
++        }
 +        // pyro: an operator's `lspace`, `rspace` and `form` decide the spacing of its embellished
 +        // operator, which may be an ancestor (`mathml_operator`).
 +        if matches!(&**attr, "lspace" | "rspace" | "form") {
@@ -70528,7 +70557,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          let node = &mut self.doc.nodes[node_id];
          let is_style = *attr == local_name!("style");
          // Attributes that box construction or layout read directly. Any other attribute only
-@@ -706,7 +1394,11 @@
+@@ -706,7 +1423,11 @@
          let is_svg = node
              .element_data()
              .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
@@ -70540,7 +70569,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              || matches!(
                  *attr,
                  local_name!("type")
-@@ -724,9 +1416,36 @@
+@@ -724,9 +1445,36 @@
                      | local_name!("srcdoc")
                      | local_name!("span")
              );
@@ -70577,7 +70606,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
              data.hint |= if is_style {
                  RestyleHint::RESTYLE_STYLE_ATTRIBUTE
-@@ -743,32 +1462,135 @@
+@@ -743,32 +1491,135 @@
          if read_by_layout {
              node.mark_damaged();
          }
@@ -70726,7 +70755,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              || flags.intersects(
                  ElementSelectorFlags::HAS_SLOW_SELECTOR
                      | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF
-@@ -776,18 +1598,65 @@
+@@ -776,18 +1627,65 @@
              )
          {
              hint |= RestyleHint::RESTYLE_DESCENDANTS;
@@ -70795,7 +70824,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  if !children[..changed.start].iter().any(is_element) {
                      edge[0] = children[changed.end..].iter().copied().find(is_element);
                  }
-@@ -799,10 +1668,30 @@
+@@ -799,10 +1697,30 @@
                          .find(is_element);
                  }
              }
@@ -70827,7 +70856,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          }
  
          let parent = &mut self.doc.nodes[parent_id];
-@@ -817,6 +1706,14 @@
+@@ -817,6 +1735,14 @@
          // The traversal only descends into an element flagged as having dirty descendants.
          parent.set_dirty_descendants();
          parent.mark_ancestors_dirty();
@@ -70842,7 +70871,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      }
  
      // Tree mutation methods
-@@ -878,12 +1775,32 @@
+@@ -878,12 +1804,32 @@
          // would remove both the old and the newly-inserted entries from the
          // parent's child list, and anchor indices would be computed against a
          // child list that still contains the moved nodes.
@@ -70875,7 +70904,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              let child = &mut self.doc.nodes[child_id];
              let child_was_in_doc = child.flags.is_in_document();
              self.mutations_occurred |= child_was_in_doc;
-@@ -892,12 +1809,13 @@
+@@ -892,12 +1838,13 @@
              };
  
              let old_parent = &mut self.doc.nodes[old_parent_id];
@@ -70891,7 +70920,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  devtools!(
                      self,
                      MutationRecord::NodeRemoved(NodeRemoved {
-@@ -911,20 +1829,42 @@
+@@ -911,20 +1858,42 @@
          }
  
          let new_parent = &mut self.doc.nodes[parent_id];
@@ -70939,7 +70968,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              }
  
              if new_parent_is_in_document {
-@@ -938,10 +1878,61 @@
+@@ -938,10 +1907,61 @@
                  );
              }
  
@@ -71001,7 +71030,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              }
          }
  
-@@ -975,6 +1966,23 @@
+@@ -975,6 +1995,23 @@
          self.maybe_record_node(parent_id);
      }
  
@@ -71025,7 +71054,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      /// The nearest preceding sibling of `node_id` in `parent_id`'s children
      /// that devtools show (not a whitespace-only text node or anonymous block)
      #[cfg(feature = "devtools")]
-@@ -1142,6 +2150,9 @@
+@@ -1142,6 +2179,9 @@
          for id in self.style_nodes.drain() {
              self.doc.process_style_element(id);
          }
@@ -71035,7 +71064,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
  
          for id in self.form_nodes.drain() {
              self.doc.reset_form_owner(id);
-@@ -1173,9 +2184,14 @@
+@@ -1173,9 +2213,14 @@
  
      fn flush_eager_ops(&mut self) {
          let mut ops = mem::take(&mut self.eager_op_queue);
@@ -71051,7 +71080,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
                  SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
                  SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
-@@ -1222,12 +2238,51 @@
+@@ -1222,12 +2267,51 @@
                  }
                  _ if has_custom_widget => {}
                  "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
@@ -71105,7 +71134,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      self.eager_op_queue
                          .push(SpecialOp::ProcessButtonInput(node_id));
                      self.form_nodes.insert(node_id);
-@@ -1359,13 +2414,18 @@
+@@ -1359,13 +2443,18 @@
          let rel_attr = node.attr(local_name!("rel"));
          let href_attr = node.attr(local_name!("href"));
  
@@ -71124,7 +71153,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              return;
          }
  
-@@ -1382,6 +2442,12 @@
+@@ -1382,6 +2471,12 @@
                  guard: self.doc.guard.clone(),
                  net_provider: self.doc.net_provider.clone(),
                  abort_signal: self.doc.abort_signal.clone(),
@@ -71137,7 +71166,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              },
          );
  
-@@ -1391,11 +2457,12 @@
+@@ -1391,11 +2486,12 @@
                  .insert(handler.request_id());
          }
  
@@ -71155,7 +71184,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      }
  
      fn unload_stylesheet(&mut self, node_id: NodeId) {
-@@ -1413,6 +2480,13 @@
+@@ -1413,6 +2509,13 @@
              }
          };
  
@@ -71169,7 +71198,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          let guard = self.doc.guard.read();
          self.doc.stylist.remove_stylesheet(stylesheet, &guard);
          self.doc
-@@ -1420,21 +2494,143 @@
+@@ -1420,21 +2523,143 @@
              .force_stylesheet_origins_dirty(OriginSet::all());
  
          self.doc.nodes_to_stylesheet.remove(&node_id);
@@ -71318,7 +71347,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      let node = &mut self.doc.nodes[target_id];
                      node.element_data_mut().unwrap().special_data =
                          SpecialElementData::Image(Box::new(cached_image.clone()));
-@@ -1458,15 +2654,18 @@
+@@ -1458,15 +2683,18 @@
                      .pending_images
                      .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
  
@@ -71339,7 +71368,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      ),
                  );
              }
-@@ -1483,6 +2682,15 @@
+@@ -1483,6 +2711,15 @@
              return;
          }
  
@@ -71355,7 +71384,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          let node = &self.doc.nodes[target_id];
          let Some(element) = node.element_data() else {
              return;
-@@ -1514,9 +2722,10 @@
+@@ -1514,9 +2751,10 @@
          if let Some(raw_src) = node.attr(local_name!("src")) {
              if let Ok(custom_paint_source_id) = raw_src.parse::<u64>() {
                  self.recompute_is_animating = true;
@@ -71368,7 +71397,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  node.element_data_mut().unwrap().special_data = canvas_data;
              }
          }
-@@ -1544,12 +2753,27 @@
+@@ -1544,12 +2782,27 @@
              return;
          }
  
@@ -71397,7 +71426,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              let id = self.create_text_node(&value);
              self.append_children(target_id, &[id]);
              return;
-@@ -1579,6 +2803,20 @@
+@@ -1579,6 +2832,20 @@
      }
  }
  
@@ -71418,7 +71447,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
  /// Set 'checked' state on an input based on given attributevalue
  fn set_input_checked_state(element: &mut ElementData, value: String) {
      let Ok(checked) = value.parse() else {
-@@ -2320,8 +3558,8 @@
+@@ -2320,8 +3587,8 @@
                  .unwrap()
                  .element_data()
                  .unwrap()
@@ -71429,7 +71458,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  .unwrap()
          };
  
-@@ -2377,6 +3615,50 @@
+@@ -2377,6 +3644,50 @@
          }
      }
  
@@ -71480,7 +71509,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      fn qual_name(name: &str) -> crate::QualName {
          crate::QualName::new(None, crate::ns!(), crate::LocalName::from(name))
      }
-@@ -3088,3 +4370,254 @@
+@@ -3088,3 +4399,254 @@
          );
      }
  }

@@ -259,7 +259,9 @@ impl AttrFunction {
                         // TODO: This means chained attr() references will not work reliably in
                         // container style queries:
                         // https://bugzilla.mozilla.org/show_bug.cgi?id=2028861
-                        if context.computed_context.in_container_query {
+                        if context.computed_context.in_container_query
+                            || context.attribute_tracker.part_shadow_hops > 0
+                        {
                             attr
                         } else if let Some(v) = context.substitution_functions.get_attr(&arg.name.name) {
                             v.to_variable_value().css

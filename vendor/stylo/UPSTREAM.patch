@@ -1892,44 +1892,44 @@ diff -ruN a/device/servo.rs b/device/servo.rs
                  // Deprecated system colors (CSS Color 4) mapped to Canvas.
 diff -ruN a/dom.rs b/dom.rs
 --- a/dom.rs	2026-11-11 19:55:57
-+++ b/dom.rs	2026-12-09 04:26:43
-@@ -445,6 +445,11 @@
++++ b/dom.rs	2026-12-09 05:08:09
+@@ -443,6 +443,11 @@
+     /// We use this for Native Anonymous Content in Gecko.
+     fn matches_user_and_content_rules(&self) -> bool {
          true
-     }
- 
++    }
++
 +    /// Whether the given stateless pseudo-element of this element is currently `:hover`ed.
 +    fn is_pseudo_hovered(&self, _pseudo: &crate::selector_parser::PseudoElement) -> bool {
 +        false
-+    }
-+
+     }
+ 
      /// Get this node's parent element from the perspective of a restyle
-     /// traversal.
-     fn traversal_parent(&self) -> Option<Self> {
-@@ -499,6 +504,11 @@
+@@ -498,6 +503,11 @@
+ 
      /// Get this element's style attribute.
      fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>>;
- 
++
 +    /// Original input of the parsed inline block, when the embedder reparses CSS.
 +    fn style_attribute_source(&self) -> Option<&str> {
 +        None
 +    }
-+
+ 
      /// Get this element's SMIL override declarations.
      fn smil_override(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
-         None
-@@ -730,6 +740,12 @@
-     /// blockification on this element.  (This function exists so that Gecko
+@@ -731,6 +741,12 @@
      /// native anonymous content can opt out of this style fixup.)
      fn skip_item_display_fixup(&self) -> bool;
-+
+ 
 +    /// pyro: whether this element is a `<fieldset>`'s rendered `<legend>` candidate (called during
 +    /// style adjustment for non-floating, non-OOF, non-`none`/non-`contents` `<legend>` elements).
 +    fn is_rendered_legend(&self) -> bool {
 +        false
 +    }
- 
++
      /// Element has a flag that represents whether the element may have any type 
      /// of animations or not to bail out animation stuff early.
+     fn may_have_animations(&self) -> bool;
 @@ -908,6 +924,17 @@
      /// to implement matching of `:lang()` against snapshots.)
      fn match_element_lang(&self, override_lang: Option<Option<AttrValue>>, value: &Lang) -> bool;
@@ -1948,18 +1948,17 @@ diff -ruN a/dom.rs b/dom.rs
      /// Returns whether this element is the main body element of the HTML
      /// document it is on.
      fn is_html_document_body_element(&self) -> bool;
-@@ -951,7 +978,35 @@
-         &self,
+@@ -952,6 +979,34 @@
          display: &Display,
      ) -> euclid::default::Size2D<Option<app_units::Au>>;
-+
+ 
 +    /// Last layout's selected fallback, if any.
 +    fn query_anchored_fallback(&self) -> Option<crate::values::specified::position::PositionTryFallbacksItem> { None }
 +
 +    /// pyro: the writing mode of this element's containing block at the last layout, for
 +    /// `anchored()` container queries; None before a layout placed it.
 +    fn query_anchored_containing_block_writing_mode(&self) -> Option<crate::logical_geometry::WritingMode> { None }
- 
++
 +    /// pyro: the edges this element, as a scroll-state query container, can be scrolled towards
 +    /// at the last layout's scroll position (the `scrollable` scroll-state feature).
 +    fn query_scrollable_edges(&self) -> crate::stylesheets::container_rule::ScrollableEdges {
@@ -1984,17 +1983,27 @@ diff -ruN a/dom.rs b/dom.rs
      /// Returns true if the element has all of specified selector flags.
      fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool;
  
-@@ -974,6 +1029,9 @@
+@@ -974,6 +1029,19 @@
      /// Return the value of the given custom attribute if it exists.
      fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
  
++    /// Return the value of the given attribute on the `shadow_hops`-th enclosing shadow host.
++    fn get_part_host_attr(
++        &self,
++        _shadow_hops: u8,
++        _attr: &LocalName,
++        _namespace: &Namespace,
++    ) -> Option<String> {
++        None
++    }
++
 +    /// DOM position supplied by an embedder that lays out a flattened tree.
 +    fn original_sibling_position(&self) -> Option<TreeCountingResult> { None }
 +
      /// Traverse the siblings of the element, returning the element's sibling-index()
      /// and sibling-count(). Also populates `caches` with the sibling-index() and
      /// sibling-count() values for all siblings of this element.
-@@ -1003,7 +1061,32 @@
+@@ -1003,7 +1071,32 @@
  
  /// Provides element-level context needed during style computation.
  pub trait ElementContext {
@@ -2028,7 +2037,24 @@ diff -ruN a/dom.rs b/dom.rs
      fn opaque_element(&self) -> Option<OpaqueElement>;
  
      /// Opaque handle to the element's parent node.
-@@ -1023,6 +1106,42 @@
+@@ -1016,6 +1109,16 @@
+     /// Return the value of the given custom attribute if it exists.
+     fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
+ 
++    /// Return the value of the given attribute on the `shadow_hops`-th enclosing shadow host.
++    fn get_part_host_attr(
++        &self,
++        _shadow_hops: u8,
++        _attr: &LocalName,
++        _namespace: &Namespace,
++    ) -> Option<String> {
++        None
++    }
++
+     /// Traverse the siblings of the element, returning the element's sibling-index()
+     /// and sibling-count(). Also populates `caches` with the sibling-index() and
+     /// sibling-count() values for all siblings of this element.
+@@ -1023,6 +1126,42 @@
  }
  
  impl<T: TElement> ElementContext for T {
@@ -2071,6 +2097,66 @@ diff -ruN a/dom.rs b/dom.rs
      fn opaque_element(&self) -> Option<OpaqueElement> {
          Some(self.opaque())
      }
+@@ -1039,6 +1178,19 @@
+         TElement::get_attr(self, attr, namespace)
+     }
+ 
++    fn get_part_host_attr(
++        &self,
++        shadow_hops: u8,
++        attr: &LocalName,
++        namespace: &Namespace,
++    ) -> Option<String> {
++        let mut cur = *self;
++        for _ in 0..shadow_hops {
++            cur = cur.containing_shadow_host()?;
++        }
++        TElement::get_attr(&cur, attr, namespace)
++    }
++
+     fn get_tree_counting_result(&self, caches: &mut TreeCountingCaches) -> TreeCountingResult {
+         TElement::get_tree_counting_result(self, caches)
+     }
+@@ -1053,6 +1205,9 @@
+     pub context: &'a dyn ElementContext,
+     /// The set of attributes we have queried.
+     pub references: AttributeReferences,
++    /// Non-zero when evaluating `attr()` inside a `::part()` declaration:
++    /// number of shadow-host hops up from the styled element.
++    pub part_shadow_hops: u8,
+ }
+ 
+ impl<'a> AttributeTracker<'a> {
+@@ -1061,6 +1216,7 @@
+         Self {
+             context,
+             references: None,
++            part_shadow_hops: 0,
+         }
+     }
+ 
+@@ -1069,6 +1225,7 @@
+         Self {
+             context: &DummyElementContext {},
+             references: None,
++            part_shadow_hops: 0,
+         }
+     }
+ 
+@@ -1089,7 +1246,12 @@
+             .entry_ref(name)
+             .or_default()
+             .push(namespace.clone());
+-        self.context.get_attr(name, namespace)
++        if self.part_shadow_hops > 0 {
++            self.context
++                .get_part_host_attr(self.part_shadow_hops, name, namespace)
++        } else {
++            self.context.get_attr(name, namespace)
++        }
+     }
+ }
+ 
 diff -ruN a/error_reporting.rs b/error_reporting.rs
 --- a/error_reporting.rs	2026-11-11 19:55:57
 +++ b/error_reporting.rs	2026-12-05 22:09:43
@@ -3054,7 +3140,7 @@ diff -ruN a/parser.rs b/parser.rs
  }
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-12-09 00:02:08
++++ b/properties/cascade.rs	2026-12-09 05:04:31
 @@ -126,8 +126,25 @@
      // Per rule state.
      declarations: DeclarationImportanceIterator<'a>,
@@ -3255,12 +3341,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  LonghandIdSet::late_group()
              }
          },
-@@ -452,8 +550,27 @@
-     }
- 
+@@ -454,6 +552,25 @@
      context.builder.build()
-+}
-+
+ }
+ 
 +std::thread_local! {
 +    static UNFORCED_COLORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 +}
@@ -3270,8 +3354,8 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +/// Returns true while forced colors are temporarily suppressed for unforced computed style resolution.
 +pub fn unforced_colors_active() -> bool {
 +    UNFORCED_COLORS.with(|c| c.get())
- }
- 
++}
++
 +/// Runs `f` with forced colors temporarily suppressed for CSS Typed OM computed style resolution.
 +pub fn with_unforced_colors<R>(f: impl FnOnce() -> R) -> R {
 +    let prev = UNFORCED_COLORS.with(|c| c.replace(true));
@@ -3353,7 +3437,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              {
                  let color = context.builder.device.default_color();
                  declarations_to_apply_unless_overridden.push(PropertyDeclaration::Color(
-@@ -566,15 +705,62 @@
+@@ -566,10 +705,13 @@
              }
          },
          // We honor url background-images if backplating.
@@ -3369,11 +3453,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  && bkg
                      .0
                      .iter()
-                     .all(|image| matches!(*image, Image::Url(..) | Image::None))
-             {
-+                return;
-+            }
-+        },
+@@ -578,6 +720,50 @@
+                 return;
+             }
+         },
 +        PropertyDeclaration::CaretColor(ref caret) => {
 +            if let crate::values::generics::color::GenericColorOrAuto::Color(ref color) = caret.0 {
 +                if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) {
@@ -3415,9 +3498,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                }),
 +            });
 +            if honored {
-                 return;
-             }
-         },
++                return;
++            }
++        },
+         _ => {
+             // We honor system colors more generally for all colors.
+             //
 @@ -630,6 +816,7 @@
  #[derive(Copy, Clone)]
  struct Declaration<'a> {
@@ -3802,13 +3888,17 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              return;
          }
  
-@@ -1096,8 +1455,23 @@
+@@ -1096,8 +1455,28 @@
              return;
          }
  
 -        let mut declaration =
 -            self.substitute_variables_if_needed(context, cache, declaration, attribute_tracker);
 +        let mut mixin_shorthand_cache = ShorthandsWithPropertyReferencesCache::default();
++        let prev_hops = std::mem::replace(
++            &mut attribute_tracker.part_shadow_hops,
++            priority.cascade_level().shadow_order().part_shadow_hops(),
++        );
 +        let mut declaration = if let Some(spec) = mixin_call
 +            && matches!(declaration, PropertyDeclaration::WithVariables(_))
 +        {
@@ -3825,10 +3915,11 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +        } else {
 +            self.substitute_variables_if_needed(context, cache, declaration, attribute_tracker)
 +        };
++        attribute_tracker.part_shadow_hops = prev_hops;
  
          // When document colors are disabled, do special handling of
          // properties that are marked as ignored in that mode.
-@@ -1112,16 +1486,31 @@
+@@ -1112,16 +1491,31 @@
              );
          }
          let can_skip_apply = match declaration.get_css_wide_keyword() {
@@ -3869,7 +3960,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
  
                  let inherited = longhand_id.inherited();
-@@ -1140,7 +1529,10 @@
+@@ -1140,7 +1534,10 @@
          };
  
          self.seen.longhands.insert(longhand_id);
@@ -3881,7 +3972,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              self.author_or_user_specified.insert(longhand_id);
          }
  
-@@ -1153,6 +1545,31 @@
+@@ -1153,6 +1550,31 @@
              context.scope = cascade_level;
              unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
              context.scope = old_scope;
@@ -3913,12 +4004,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -1504,6 +1921,43 @@
-             return;
-         }
+@@ -1506,6 +1928,43 @@
          builder.mutate_font().set_font_size(new_size);
-+    }
-+
+     }
+ 
 +    /// pyro: `font-size: math` for servo (MathML Core § 3.1.2): the parent's size scaled by the
 +    /// change of `math-depth`, by the first available font's MATH script scale-downs or else
 +    /// 0.71 a level (no `script-min-size` clamping, as Blink).
@@ -3954,10 +4043,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            keyword_info: context.builder.get_font().slow_clone_font_size().keyword_info,
 +        };
 +        context.builder.mutate_font().set_font_size(size);
-     }
- 
++    }
++
      /// Special handling of font-size: math (used for MathML).
-@@ -1667,6 +2121,17 @@
+     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
+     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
+@@ -1667,6 +2126,17 @@
      /// becomes resolvable, `substitute_all` applies the prioritary property it needs (via
      /// `ensure_prioritary_property`) so it computes against the right value. Any prioritary
      /// property not triggered that way is applied at the end.
@@ -3975,7 +4066,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      fn apply_custom_and_prioritary_properties(
          &mut self,
          context: &mut computed::Context,
-@@ -1674,11 +2139,28 @@
+@@ -1674,11 +2144,28 @@
          shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
          attribute_tracker: &mut AttributeTracker,
      ) {
@@ -4007,7 +4098,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  &seen,
                  &references,
                  stylist,
-@@ -1688,7 +2170,30 @@
+@@ -1688,7 +2175,30 @@
                  shorthand_cache,
                  attribute_tracker,
              );
@@ -4038,7 +4129,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          // Apply any prioritary property that wasn't applied while resolving custom properties.
          if decls.has_prioritary_properties {
              for id in PrioritaryPropertyId::each() {
-@@ -1701,6 +2206,20 @@
+@@ -1701,6 +2211,20 @@
                  );
              }
          }
@@ -4059,7 +4150,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          self.finish_cascade_custom_properties(context);
      }
  
-@@ -1724,6 +2243,18 @@
+@@ -1724,6 +2248,18 @@
              }
          }
          self.apply_one_prioritary_property(context, decls, cache, id, attribute_tracker);
@@ -4078,7 +4169,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      /// Cascade a given custom property declaration.
-@@ -1731,6 +2262,7 @@
+@@ -1731,6 +2267,7 @@
          &mut self,
          context: &mut computed::Context,
          declaration: &'a CustomDeclaration,
@@ -4086,7 +4177,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          priority: CascadePriority,
      ) {
          let CustomDeclaration {
-@@ -1749,7 +2281,15 @@
+@@ -1749,7 +2286,15 @@
          }
  
          let entry = match self.seen.custom.var.entry(name) {
@@ -4103,7 +4194,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              Entry::Vacant(v) => v,
          };
  
-@@ -1785,6 +2325,13 @@
+@@ -1785,6 +2330,13 @@
              CustomDeclarationValue::CSSWideKeyword(..) => false,
          };
          self.may_have_custom_property_cycles |= has_references;
@@ -4117,7 +4208,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          entry.insert(has_references);
  
          match value {
-@@ -1793,7 +2340,18 @@
+@@ -1793,7 +2345,18 @@
                      // If the variable value has no references to other properties, perform
                      // substitution here instead of forcing a full traversal in `substitute_all`
                      // afterwards.
@@ -4137,7 +4228,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          name,
                          SubstitutionFunctionKind::Var,
                          unparsed_value,
-@@ -1801,7 +2359,13 @@
+@@ -1801,7 +2364,13 @@
                          context,
                          // We just checked there are no attr dependencies.
                          &mut AttributeTracker::new_dummy(),
@@ -4152,7 +4243,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      return;
                  }
                  let value = ComputedRegisteredValue::universal(Arc::clone(unparsed_value));
-@@ -1811,6 +2375,14 @@
+@@ -1811,6 +2380,14 @@
                      .insert_var(registration, name, value);
              },
              CustomDeclarationValue::Parsed(parsed_value) => {
@@ -4167,7 +4258,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let value = parsed_value.to_computed_value(context);
                  context
                      .builder
-@@ -1819,10 +2391,17 @@
+@@ -1819,10 +2396,17 @@
              },
              CustomDeclarationValue::CSSWideKeyword(keyword) => match keyword.revert_kind() {
                  Some(revert_kind) => {
@@ -4189,7 +4280,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  },
                  None => match keyword {
                      CSSWideKeyword::Initial => {
-@@ -1870,7 +2449,7 @@
+@@ -1870,7 +2454,7 @@
          decl: &PropertyDeclaration,
      ) -> bool {
          if let PropertyDeclaration::WithVariables(v) = decl {
@@ -4198,7 +4289,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  || v.value
                      .variable_value
                      .references
-@@ -1923,6 +2502,8 @@
+@@ -1923,6 +2507,8 @@
              LonghandId::FontSize => ReferenceFlags::FONT_UNITS,
              LonghandId::LineHeight => ReferenceFlags::LH_UNITS | ReferenceFlags::FONT_UNITS,
              LonghandId::ColorScheme => ReferenceFlags::COLOR_SCHEME,
@@ -4207,7 +4298,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              _ => return,
          };
  
-@@ -2087,7 +2668,7 @@
+@@ -2087,7 +2673,7 @@
      decls: &Declarations,
      shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
      attr_tracker: &mut AttributeTracker,
@@ -4216,7 +4307,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // The cycle dependencies removal in this function is a variant
      // of Tarjan's algorithm. It is mostly based on the pseudo-code
      // listed in
-@@ -2135,6 +2716,7 @@
+@@ -2135,6 +2721,7 @@
          /// Number of variables visited. This is used as the order index
          /// when we visit a new unresolved variable.
          count: usize,
@@ -4224,7 +4315,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          /// The map from a substitution function name to its order index.
          index_map: OrderIndexMap,
          /// Mapping from a non-custom dependency to its order index.
-@@ -2160,6 +2742,8 @@
+@@ -2160,6 +2747,8 @@
          cache: &'a mut ShorthandsWithPropertyReferencesCache,
          /// Tracks and resolves attributes queried by `attr()`.
          attribute_tracker: &'a mut AttributeTracker<'e>,
@@ -4233,7 +4324,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      impl<'a, 'b: 'a, 'c, 'd, 'e> Context<'a, 'b, 'c, 'd, 'e> {
-@@ -2254,6 +2838,7 @@
+@@ -2254,6 +2843,7 @@
          lowlink: &mut usize,
          self_ref: &mut bool,
          non_custom_references: &mut ReferenceFlags,
@@ -4241,7 +4332,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      ) {
          macro_rules! check_declaration_value_cycle {
              ($arg:expr) => {{
-@@ -2270,6 +2855,7 @@
+@@ -2270,6 +2860,7 @@
                      &mut arg_lowlink,
                      &mut arg_self_ref,
                      non_custom_references,
@@ -4249,7 +4340,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  );
                  *lowlink = cmp::min(*lowlink, arg_lowlink);
                  *self_ref |= arg_self_ref;
-@@ -2278,20 +2864,101 @@
+@@ -2278,20 +2869,101 @@
          }
  
          // FIXME: Maybe avoid visiting the same var twice if not needed?
@@ -4356,7 +4447,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  env_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2313,21 +2980,20 @@
+@@ -2313,21 +2985,20 @@
                              })
                              .is_some();
                          if !present && let Some(ref fallback) = env_fn.fallback {
@@ -4383,7 +4474,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                      .value
                                      .map(|arg| Cow::Owned(arg.into_owned()))
                              },
-@@ -2336,7 +3002,7 @@
+@@ -2336,7 +3007,7 @@
                          };
                          let Some(arg) = arg else {
                              if let Some(ref fallback) = attr_fn.fallback {
@@ -4392,7 +4483,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                              }
                              continue;
                          };
-@@ -2359,14 +3025,16 @@
+@@ -2359,14 +3030,16 @@
                              attr_fn.fallback.as_ref(),
                          )
                      },
@@ -4410,7 +4501,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  var_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2377,10 +3045,21 @@
+@@ -2377,10 +3050,21 @@
                          };
                          let Some(name) = name else {
                              if let Some(ref fallback) = var_fn.fallback {
@@ -4433,7 +4524,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                      },
                  };
-@@ -2420,7 +3099,7 @@
+@@ -2420,7 +3104,7 @@
                  }
  
                  if !primary_valid && let Some(fallback) = fallback {
@@ -4442,7 +4533,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              }
          }
-@@ -2485,6 +3164,8 @@
+@@ -2485,6 +3169,8 @@
          // of the match so we can create the corresponding nodes once we've pushed this variable.
          let mut value_non_custom_refs = ReferenceFlags::empty();
          let mut registered = false;
@@ -4451,7 +4542,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          let value = match var {
              VarType::Custom(ref name) | VarType::Attr(ref name) => {
                  let map = &context.computed_context.builder.substitution_functions;
-@@ -2505,7 +3186,21 @@
+@@ -2505,7 +3191,21 @@
                  };
                  let is_root = context.computed_context.is_root_element();
                  value_non_custom_refs = find_non_custom_references(registration, value, is_root);
@@ -4473,7 +4564,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let has_dependency = value
                      .references
                      .flags
-@@ -2523,6 +3218,22 @@
+@@ -2523,6 +3223,22 @@
                          // turned out not to. Note that if this was already computed we would've
                          // bailed out in the as_universal() check.
                          let value = value.clone();
@@ -4496,7 +4587,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          substitute_references_if_needed_and_apply(
                              name,
                              kind,
-@@ -2531,6 +3242,10 @@
+@@ -2531,6 +3247,10 @@
                              context.computed_context,
                              context.attribute_tracker,
                          );
@@ -4507,7 +4598,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      }
                      return None;
                  }
-@@ -2588,12 +3303,16 @@
+@@ -2588,12 +3308,16 @@
                  &mut lowlink,
                  &mut self_ref,
                  &mut value_non_custom_refs,
@@ -4525,23 +4616,23 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  value_non_custom_refs.for_each_non_custom(is_root, |r| {
                      visit_link(
                          VarType::NonCustom(r),
-@@ -2624,6 +3343,15 @@
-                     &mut lowlink,
-                     &mut self_ref,
-                 );
-+            } else if non_custom == SingleNonCustomReference::FontUnits {
-+                visit_link(
-+                    VarType::NonCustom(SingleNonCustomReference::Zoom),
+@@ -2618,6 +3342,15 @@
+             if non_custom == SingleNonCustomReference::LhUnits {
+                 visit_link(
+                     VarType::NonCustom(SingleNonCustomReference::FontUnits),
 +                    index,
 +                    references_from_non_custom_properties,
 +                    context,
 +                    &mut lowlink,
 +                    &mut self_ref,
 +                );
-             }
-             let entry = &references_from_non_custom_properties[non_custom];
-             if let Some(values) = entry.as_ref() {
-@@ -2652,6 +3380,7 @@
++            } else if non_custom == SingleNonCustomReference::FontUnits {
++                visit_link(
++                    VarType::NonCustom(SingleNonCustomReference::Zoom),
+                     index,
+                     references_from_non_custom_properties,
+                     context,
+@@ -2652,6 +3385,7 @@
                          &mut lowlink,
                          &mut self_ref,
                          &mut Default::default(),
@@ -4549,7 +4640,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      );
                  }
              }
-@@ -2709,14 +3438,41 @@
+@@ -2709,14 +3443,41 @@
                      };
                      // We know we're not in a loop now, perform substitution.
                      // TODO(emilio): Merge with the cycle detection loop instead?
@@ -4593,7 +4684,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              VarType::NonCustom(non_custom) => {
-@@ -2729,6 +3485,7 @@
+@@ -2729,6 +3490,7 @@
  
      let mut context = Context {
          count: 0,
@@ -4601,7 +4692,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          index_map: OrderIndexMap::default(),
          non_custom_index_map: NonCustomReferenceMap::default(),
          stack: SmallVec::new(),
-@@ -2739,6 +3496,7 @@
+@@ -2739,6 +3501,7 @@
          decls,
          cache: &mut *shorthand_cache,
          attribute_tracker: attr_tracker,
@@ -4609,7 +4700,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      };
      let mut first = true;
      let mut reset = |context: &mut Context| {
-@@ -2747,6 +3505,50 @@
+@@ -2747,6 +3510,50 @@
          }
          first = false;
      };
@@ -4660,7 +4751,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // Note that `seen` doesn't contain names inherited from our parent, but
      // those can't have variable references (since we inherit the computed
      // variables) so we don't want to spend cycles traversing them anyway.
-@@ -2782,6 +3584,50 @@
+@@ -2782,6 +3589,50 @@
              &mut lowlink,
              &mut self_ref,
              &mut Default::default(),
@@ -12677,7 +12768,7 @@ diff -ruN a/rule_cache.rs b/rule_cache.rs
              .entry(rules)
 diff -ruN a/rule_collector.rs b/rule_collector.rs
 --- a/rule_collector.rs	2026-11-11 19:55:57
-+++ b/rule_collector.rs	2026-12-03 10:29:47
++++ b/rule_collector.rs	2026-12-09 04:52:23
 @@ -450,6 +450,17 @@
                          .borrow_for_origin(Origin::Author),
                  ),
@@ -12696,10 +12787,12 @@ diff -ruN a/rule_collector.rs b/rule_collector.rs
  
              if let Some(cascade_data) = cascade_data
                  && let Some(part_rules) = cascade_data.part_rules(self.pseudo_elements)
-@@ -466,6 +477,17 @@
+@@ -466,21 +477,25 @@
                              );
                          }
                      }
+-                });
+-                shadow_cascade_order.inc();
 +                    for p in &new_parts {
 +                        if !parts.contains(p)
 +                            && let Some(part_rules) = part_rules.get(&p.0)
@@ -12711,10 +12804,11 @@ diff -ruN a/rule_collector.rs b/rule_collector.rs
 +                            );
 +                        }
 +                    }
-                 });
-                 shadow_cascade_order.inc();
++                });
              }
-@@ -474,13 +496,6 @@
++            shadow_cascade_order.inc();
+ 
+             inner_shadow = match outer_shadow {
                  Some(s) => s,
                  None => break, // Nowhere to export to.
              };
@@ -12728,6 +12822,22 @@ diff -ruN a/rule_collector.rs b/rule_collector.rs
              parts = new_parts;
          }
      }
+diff -ruN a/rule_tree/level.rs b/rule_tree/level.rs
+--- a/rule_tree/level.rs	2026-11-11 19:55:57
++++ b/rule_tree/level.rs	2026-12-09 04:52:52
+@@ -366,6 +366,12 @@
+     #[inline]
+     pub fn is_in_same_or_containing_tree(&self) -> bool {
+         self.0 > 0
++    }
++
++    /// Number of shadow-host hops up from the styled element for `::part()` rules (`0` if not in a containing tree).
++    #[inline]
++    pub fn part_shadow_hops(self) -> u8 {
++        self.0.max(0) as u8
+     }
+ 
+     /// Decrement the level, moving inwards. We should only move inwards if
 diff -ruN a/selector_map.rs b/selector_map.rs
 --- a/selector_map.rs	2026-11-11 19:55:57
 +++ b/selector_map.rs	2026-12-08 16:49:25
@@ -22522,7 +22632,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  pub fn needs_revalidation_for_testing(s: &Selector<SelectorImpl>) -> bool {
 diff -ruN a/substitution/attr.rs b/substitution/attr.rs
 --- a/substitution/attr.rs	2026-11-11 19:55:57
-+++ b/substitution/attr.rs	2026-12-08 13:14:56
++++ b/substitution/attr.rs	2026-12-09 05:08:09
 @@ -12,14 +12,15 @@
  use crate::custom_properties::{ComputedValue, Name, VariableValue};
  use crate::parser::{Parse, ParserContext};
@@ -22607,9 +22717,14 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
          let arg = self.replace_arg(source, context);
          let is_type_omitted = arg
              .value
-@@ -245,31 +261,60 @@
+@@ -243,33 +259,64 @@
+                         // TODO: This means chained attr() references will not work reliably in
+                         // container style queries:
                          // https://bugzilla.mozilla.org/show_bug.cgi?id=2028861
-                         if context.computed_context.in_container_query {
+-                        if context.computed_context.in_container_query {
++                        if context.computed_context.in_container_query
++                            || context.attribute_tracker.part_shadow_hops > 0
++                        {
                              attr
 +                        } else if let Some(v) = context.substitution_functions.get_attr(&arg.name.name) {
 +                            v.to_variable_value().css
@@ -22685,7 +22800,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
                              let value = ComputedValue::new(
                                  css,
                                  &source.url_data,
-@@ -305,7 +350,9 @@
+@@ -305,7 +352,9 @@
              .or_else(|_| {
                  context.substitute_declaration_value(self.fallback.as_ref().ok_or(())?, source)
              })?;
