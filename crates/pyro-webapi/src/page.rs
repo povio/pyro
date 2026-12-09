@@ -4980,7 +4980,18 @@ impl PageDom {
         crate::resize_observer::after_task(self);
         crate::animation_events::after_task(self);
         crate::smil::after_task(self);
-        crate::intersection_observer::after_task(self);
+        // HTML "update the rendering": when a `<canvas content=drawable>` has paint work,
+        // IntersectionObserver observations are calculated and delivered from the rendering
+        // update step so `onpaint` runs after observation calculation and before delivery.
+        if crate::html_in_canvas::has_paint_work(self) {
+            if crate::intersection_observer::has_observers(self) {
+                if let Some(hooks) = self.hooks() {
+                    hooks.request_animation_frame();
+                }
+            }
+        } else {
+            crate::intersection_observer::after_task(self);
+        }
         self.frame_resize_after_task();
         self.visual_viewport_after_task();
         crate::layout_api::schedule_scroll_clamp(self);

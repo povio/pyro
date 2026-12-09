@@ -66,6 +66,8 @@ pub(crate) struct State {
     anim_frame_hashes: Vec<(NodeId, u64)>,
     /// Last presented frame keys for playing `<video>` nodes inside drawable canvases.
     video_frame_keys: Vec<(NodeId, f64)>,
+    /// Last seen inline `style` attribute of direct `drawable` children, to ignore `z-index`-only edits.
+    drawable_styles: Vec<(NodeId, String)>,
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -100,6 +102,40 @@ fn parent(dom: &Dom, n: NodeId) -> Option<NodeId> {
         return dom.fragment_host(p).ok().flatten();
     }
     Some(p)
+}
+
+/// Whether `node` is a direct `drawable` element inside a `<canvas content=drawable>`
+/// (not a drawable canvas itself, and not nested under another `drawable` element).
+fn is_direct_drawable_child(dom: &Dom, node: NodeId) -> bool {
+    if !is_drawable(dom, node) || is_drawable_canvas(dom, node) {
+        return false;
+    }
+    let mut cur = parent(dom, node);
+    while let Some(a) = cur {
+        if is_drawable_canvas(dom, a) {
+            return true;
+        }
+        if is_drawable(dom, a) {
+            return false;
+        }
+        cur = parent(dom, a);
+    }
+    false
+}
+
+/// Normalizes an inline `style` attribute with `z-index` declarations removed.
+fn style_without_z_index(style: &str) -> Vec<String> {
+    style
+        .split(';')
+        .map(str::trim)
+        .filter(|decl| {
+            !decl.is_empty()
+                && decl
+                    .split_once(':')
+                    .is_none_or(|(prop, _)| !prop.trim().eq_ignore_ascii_case("z-index"))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The nearest drawable canvas above `el`.
@@ -143,6 +179,14 @@ impl State {
                         if el != n && is_drawable(dom, el) && owner_canvas(dom, el) == Some(n) {
                             self.owe(n, Some(el));
                             had_drawable = true;
+                            if !is_drawable_canvas(dom, el) {
+                                let style = dom.element(el).ok().and_then(|e| e.attr("style")).unwrap_or_default().to_owned();
+                                if let Some(entry) = self.drawable_styles.iter_mut().find(|(id, _)| *id == el) {
+                                    entry.1 = style;
+                                } else {
+                                    self.drawable_styles.push((el, style));
+                                }
+                            }
                         }
                     }
                     if !had_drawable {
@@ -316,6 +360,25 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                         Touch::Inserted => {
                             state.discover(&dom, node);
                             if dom.is_connected(node).unwrap_or(false) {
+                                state.attribute(&dom, &rendered, node, false);
+                            }
+                        }
+                        Touch::Style => {
+                            let new_style = dom.element(node).ok().and_then(|e| e.attr("style")).unwrap_or_default().to_owned();
+                            let prev_style = state
+                                .drawable_styles
+                                .iter()
+                                .find(|(id, _)| *id == node)
+                                .map(|(_, s)| s.clone())
+                                .unwrap_or_default();
+                            if let Some(entry) = state.drawable_styles.iter_mut().find(|(id, _)| *id == node) {
+                                entry.1 = new_style.clone();
+                            } else {
+                                state.drawable_styles.push((node, new_style.clone()));
+                            }
+                            if !is_direct_drawable_child(&dom, node)
+                                || style_without_z_index(&prev_style) != style_without_z_index(&new_style)
+                            {
                                 state.attribute(&dom, &rendered, node, false);
                             }
                         }
