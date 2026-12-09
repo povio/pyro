@@ -1770,7 +1770,7 @@ pub fn insert_text(page: &Rc<PageDom>, host: NodeId, text: &str) {
     // Replacement and continued typing form one edit. Keep typing inside
     // the link when that edit began on selected link text.
     let keep_link = if start == end {
-        page.undo.borrow().continues_host_typing(host, start)
+        !is_user_input() || page.undo.borrow().continues_host_typing(host, start)
     } else {
         let dom = page.dom.borrow();
         enclosing_link(&dom, host, start.0).is_some_and(|link| dom.contains(link, end.0).unwrap_or(false))
@@ -5519,7 +5519,8 @@ pub(crate) fn insert_pasted(
         }
         let caret = {
             let mut dom = page.dom.borrow_mut();
-            let caret = if start != end { delete_range(&mut dom, host, start, end, true) } else { start };
+            let has_content = !text.is_empty() || html.is_some_and(|h| !h.is_empty());
+            let caret = if start != end { delete_range(&mut dom, host, start, end, !has_content) } else { start };
             match html {
                 Some(html) => {
                     let context =
@@ -5981,7 +5982,10 @@ pub fn caret_on_focus(page: &Rc<PageDom>, el: NodeId) {
             _ => return,
         }
     };
-    let inside = selection(page).is_some_and(|(a, _)| editing_host(&page.dom.borrow(), a.0) == Some(host));
+    let inside = selection(page).is_some_and(|(a, _)| {
+        let dom = page.dom.borrow();
+        editing_host(&dom, a.0) == Some(host) || dom.contains(host, a.0).unwrap_or(false)
+    });
     if !inside {
         let p = initial_caret(page, &page.dom.borrow(), host).unwrap_or((host, 0));
         set_selection(page, p, p);
