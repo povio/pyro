@@ -1021,7 +1021,10 @@ pub(crate) fn analyze_text(
     phrase_breaks(text, options, &data_sources, &mut analysis.info);
     no_soft_hyphen_breaks(text, options, &mut analysis.info);
 
-    if needs_bidi_resolution || options.base_direction == BaseDirection::Rtl {
+    if needs_bidi_resolution
+        || options.base_direction == BaseDirection::Rtl
+        || options.plaintext_fallback_rtl
+    {
         let class_of = |ch: char| {
             let bidi_class = data_sources.properties(ch).bidi_class();
             // TODO: maybe extend Properties to u64 to fit BidiMirroringGlyph
@@ -1061,13 +1064,19 @@ pub(crate) fn analyze_text(
         analysis.levels.clear();
         analysis.object_levels.clear();
         analysis.paragraph_levels.clear();
+        let mut fallback = BidiLevel::new(u8::from(options.plaintext_fallback_rtl));
         let mut start = 0;
         while start < stream.len() {
             let end = stream[start..]
                 .iter()
                 .position(|(_, (class, _))| *class == BidiClass::ParagraphSeparator)
                 .map_or(stream.len(), |at| start + at + 1);
-            analyzer.bidi.resolve(stream[start..end].iter().cloned(), options.base_direction);
+            analyzer.bidi.resolve_with_fallback(
+                stream[start..end].iter().cloned(),
+                options.base_direction,
+                fallback,
+            );
+            fallback = analyzer.bidi.base_level();
             if start == 0 {
                 analysis.paragraph_level = analyzer.bidi.base_level();
             } else {

@@ -13,6 +13,7 @@ pub(crate) fn analyze_text<B: Brush>(
     lcx: &mut LayoutContext<B>,
     text: &str,
     base_direction: BaseDirection,
+    plaintext_fallback_rtl: bool,
     line_break_override: Option<&LineBreakOverrideFn>,
 ) {
     let text = if text.is_empty() { " " } else { text };
@@ -66,6 +67,7 @@ pub(crate) fn analyze_text<B: Brush>(
 
     let options = AnalysisOptions {
         base_direction,
+        plaintext_fallback_rtl,
         line_break: &lcx.line_break,
         break_spaces: &lcx.break_spaces,
         line_break_override,
