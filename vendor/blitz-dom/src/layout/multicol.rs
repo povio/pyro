@@ -7938,7 +7938,10 @@ impl BaseDocument {
                 found.parallel_end = prev_parallel_end;
             }
             let last = bands.len() - 1;
-            found.strict.push((table_box_top, if whole_bands[0] { bands[0].1 } else { bands[0].0 + 2.0 * EPSILON }));
+            let leading_row_gap = bands[0].0 - table_box_top > layout.border.top + layout.padding.top + spacing_y + 1.0;
+            if !leading_row_gap {
+                found.strict.push((table_box_top, if whole_bands[0] { bands[0].1 } else { bands[0].0 + 2.0 * EPSILON }));
+            }
             if !trailing_spacing_only {
                 found.strict.push((if whole_bands[last] { bands[last].0 } else { bands[last].1 - 2.0 * EPSILON }, table_box_bottom));
             }
