@@ -2248,6 +2248,16 @@ impl PageDom {
     /// emulated (`Emulation.setTouchEmulationEnabled`).
     pub fn set_max_touch_points(&self, points: u32) {
         self.max_touch_points.set(points);
+        if points > 0 {
+            let realms: Vec<_> = self.realms.borrow().values().filter_map(|r| r.upgrade()).collect();
+            for realm in realms {
+                if let Ok(s) = realm.scope() {
+                    if let Err(e) = crate::handlers::define_touch_handlers(&s) {
+                        s.report_exception(&e);
+                    }
+                }
+            }
+        }
     }
     pub fn max_touch_points(&self) -> u32 {
         self.max_touch_points.get()
@@ -5690,6 +5700,9 @@ impl PageDom {
         }
         if self.has_inflight_keepalive_fetch() {
             push("fetch");
+        }
+        if self.window_target().is_some_and(|w| self.dom.borrow().listener_count_for(w, "unload") > 0) {
+            push("unload-listener");
         }
         reasons
     }

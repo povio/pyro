@@ -39,7 +39,7 @@ impl HasTarget for NodeData {
 // a callback macro, which either builds the `&[&str]` used for content
 // attributes or registers the IDL accessors, so both stay in sync.
 
-/// GlobalEventHandlers (HTML §8.1.8.2 + Touch Events).
+/// GlobalEventHandlers (HTML §8.1.8.2) without touch events (desktop UA).
 macro_rules! global_events {
     ($callback:ident!($($args:tt)*)) => {
         $callback!($($args)* [
@@ -52,7 +52,7 @@ macro_rules! global_events {
             "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "scrollsnapchange", "scrollsnapchanging",
             "securitypolicyviolation", "seeked",
             "seeking", "select", "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend",
-            "timeupdate", "toggle", "touchcancel", "touchend", "touchmove", "touchstart",
+            "timeupdate", "toggle",
             "volumechange", "waiting", "wheel", "mousewheel", "pointerdown", "pointerup", "pointermove", "pointerrawupdate",
             "pointerover", "pointerout", "pointerenter", "pointerleave", "pointercancel", "gotpointercapture",
             "lostpointercapture", "animationstart", "animationend", "animationiteration", "animationcancel",
@@ -507,6 +507,34 @@ fn drain_pending(page: &crate::page::PageDom) {
             }
         }
     }
+}
+
+/// `ontouch*` on the Window of a page with touch emulation, the way scripts
+/// detect a touch device (`'ontouchstart' in window`). Desktop pages keep
+/// Chrome's desktop shape, without them.
+pub(crate) fn define_touch_handlers(s: &Scope<'_>) -> JsResult<()> {
+    fn window_target(s: &Scope<'_>) -> JsResult<crate::target::EventTargetData> {
+        let page = crate::target::page_of(s)?;
+        let key = page.window_target().ok_or_else(|| pyro_js::JsError::Type("Illegal invocation".into()))?;
+        Ok(crate::target::EventTargetData::window(&page, key))
+    }
+    let define = s.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?;
+    let define =
+        define.and_then(|d| d.as_object()).ok_or_else(|| pyro_js::JsError::Type("Object.defineProperty".into()))?;
+    for ty in ["touchstart", "touchend", "touchmove", "touchcancel"] {
+        let desc = s.object();
+        let get = s.function("get", move |s, _, _| event_handler(s, &window_target(s)?, ty))?;
+        let set = s.function("set", move |s, _, a| {
+            set_event_handler(s, &window_target(s)?, ty, a.get(0))?;
+            Ok(s.undefined())
+        })?;
+        desc.set_atom("get", get.value())?;
+        desc.set_atom("set", set.value())?;
+        desc.set_atom("enumerable", s.boolean(true))?;
+        desc.set_atom("configurable", s.boolean(true))?;
+        define.call(None, &[s.global().value(), s.string(&format!("on{ty}")), desc.value()])?;
+    }
+    Ok(())
 }
 
 /// Every event handler content attribute name (`onclick`, ...): the HTML list of
