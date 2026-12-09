@@ -295,6 +295,10 @@ impl Default for MediaState {
     }
 }
 
+fn is_extreme_rate(rate: f64) -> bool {
+    rate != 0.0 && (rate <= 0.0625 || rate >= 16.0)
+}
+
 impl MediaState {
     fn css_state(&self) -> pyro_dom::dom::MediaCssState {
         pyro_dom::dom::MediaCssState {
@@ -302,7 +306,7 @@ impl MediaState {
             seeking: self.seeking,
             buffering: !self.paused && self.network == NETWORK_LOADING && self.ready <= HAVE_CURRENT_DATA,
             stalled: !self.paused && self.stalled && self.ready <= HAVE_CURRENT_DATA,
-            muted: self.muted,
+            muted: if is_extreme_rate(self.rate) { Some(true) } else { self.muted },
         }
     }
 
@@ -484,9 +488,10 @@ fn is_video(page: &PageDom, node: NodeId) -> bool {
 }
 
 fn muted(page: &PageDom, node: NodeId) -> bool {
-    match peek(page, node, |st| st.muted) {
-        Some(m) => m,
-        None => attr(page, node, "muted"),
+    match peek(page, node, |st| (st.muted, is_extreme_rate(st.rate))) {
+        (_, true) => true,
+        (Some(m), false) => m,
+        (None, false) => attr(page, node, "muted"),
     }
 }
 

@@ -2335,18 +2335,23 @@
         if (!n.pcm || !n.pcm.length || !n.pcm[0].length) return silentBus(n.blockSize);
         const len = n.pcm[0].length;
         if (!el.loop && n.pcmPos >= len) return silentBus(n.blockSize);
+        const step = el.preservesPitch === false && el.playbackRate > 0 ? el.playbackRate : 1;
         const out = [];
         for (let c = 0; c < n.pcm.length; c++) {
           const ch = n.pcm[c];
           const buf = new Float32Array(n.blockSize);
           for (let i = 0; i < n.blockSize; i++) {
-            const idx = n.pcmPos + i;
-            if (idx < len) buf[i] = ch[idx];
-            else if (el.loop) buf[i] = ch[idx % len];
+            const pos = n.pcmPos + i * step;
+            const j = Math.floor(pos);
+            const f = pos - j;
+            const s0 = j < len ? ch[j] : (el.loop ? ch[j % len] : 0);
+            const j1 = j + 1;
+            const s1 = j1 < len ? ch[j1] : (el.loop ? ch[j1 % len] : 0);
+            buf[i] = s0 + (s1 - s0) * f;
           }
           out.push(buf);
         }
-        n.pcmPos += n.blockSize;
+        n.pcmPos += n.blockSize * step;
         if (el.loop && len > 0) n.pcmPos %= len;
         return out;
       };
