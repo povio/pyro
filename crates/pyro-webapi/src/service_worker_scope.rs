@@ -506,6 +506,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let post = s.function("postToClient", move |s, _, a| {
         let client = a.get(0).to_string()?;
         let options = crate::structured_clone::transfer_options(s, a.opt(2))?;
+        let reserved_only = a.opt(3).is_some_and(|v| v.to_bool());
         let message = crate::structured_clone::encode_message(s, a.get(1), options)?;
         // As a dedicated worker's postMessage: past the budget, wait for the
         // browser thread to take what is queued. One message may exceed it alone.
@@ -521,7 +522,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             std::thread::sleep(Duration::from_millis(1));
         }
         let queued = Queued::new(shared.clone(), size);
-        up(&p, SwUp::PostToClient { client, message, queued });
+        up(&p, SwUp::PostToClient { client, message, reserved_only, queued });
         Ok(s.undefined())
     })?;
     native.set_atom("postToClient", post.value())?;

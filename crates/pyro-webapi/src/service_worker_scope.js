@@ -367,7 +367,7 @@
       if (arguments.length === 0) {
         throw new TypeErrorC("Failed to execute 'postMessage' on 'Client': 1 argument required, but only 0 present.");
       }
-      native.postToClient(d.id, message, options);
+      native.postToClient(d.id, message, options, Boolean(d.reserved));
     }
   }
   tag(Client, 'Client');

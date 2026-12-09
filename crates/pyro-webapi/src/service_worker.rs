@@ -242,6 +242,7 @@ pub(crate) enum SwUp {
     PostToClient {
         client: String,
         message: WireMessage,
+        reserved_only: bool,
         /// Counted against the worker's budget until delivered or dropped.
         queued: crate::service_worker_scope::Queued,
     },
@@ -1202,12 +1203,14 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
         Some(url) => url.clone(),
         None => page.document_url_parsed()?,
     };
-    // An about:srcdoc document has its creator's origin, and (HTML "initialize the Document's service
-    // worker client") its creator's active worker: its client is the parent's with the URL it has.
+    // An about:srcdoc or about:blank document has its creator's origin, and (HTML "initialize
+    // the Document's service worker client") its creator's active worker.
     let mut inherited = None;
-    let origin = if is_srcdoc(&url) {
-        let FrameContainer::Frame(parent, _) = page.container() else { return None };
-        let creator = client_made(&parent, None, None)?;
+    let origin = if is_local_inherited(&url) {
+        let creator = match page.container() {
+            FrameContainer::Frame(parent, _) => client_made(&parent, None, None)?,
+            _ => page.opener_page().and_then(|op| client_made(&op, None, None))?,
+        };
         inherited = creator.controller.borrow().clone().filter(|v| v.state.get() != State::Redundant);
         creator.origin.clone()
     } else if url.scheme() == "blob" {
@@ -1287,24 +1290,32 @@ fn is_srcdoc(url: &pyro_net::Url) -> bool {
     url.scheme() == "about" && url.path() == "srcdoc"
 }
 
+fn is_about_blank(url: &pyro_net::Url) -> bool {
+    url.scheme() == "about" && url.path() == "blank"
+}
+
+fn is_local_inherited(url: &pyro_net::Url) -> bool {
+    is_srcdoc(url) || is_about_blank(url)
+}
+
 /// The URL whose scheme and trustworthiness decide whether the document has a service worker
-/// container: its own, an about:srcdoc document's being its creator's.
+/// container: its own, an about:srcdoc or about:blank document's being its creator's.
 fn effective_url(page: &PageDom) -> Option<pyro_net::Url> {
     let url = page.document_url_parsed()?;
-    if !is_srcdoc(&url) {
+    if !is_local_inherited(&url) {
         return Some(url);
     }
     match page.container() {
         FrameContainer::Frame(parent, _) => effective_url(&parent),
-        _ => None,
+        _ => page.opener_page().and_then(|op| effective_url(&op)),
     }
 }
 
-/// A document whose frame is known (its hooks were just set): an about:srcdoc one becomes its
-/// creator's client at once, controlled by the creator's worker, so its first request already goes
-/// through it. One scheme test for any other document.
+/// A document whose frame is known (its hooks were just set): an about:srcdoc or about:blank one
+/// becomes its creator's client at once, controlled by the creator's worker, so its first request
+/// already goes through it. One scheme test for any other document.
 pub(crate) fn frame_hooked(page: &Rc<PageDom>) {
-    if page.document_url_parsed().is_some_and(|url| is_srcdoc(&url) || url.scheme() == "blob") {
+    if page.document_url_parsed().is_some_and(|url| is_local_inherited(&url) || url.scheme() == "blob") {
         let _ = client_of(page);
     }
 }
@@ -1326,13 +1337,13 @@ pub(crate) fn document_created(page: &Rc<PageDom>) {
     let none_yet = registry.registrations.borrow().is_empty();
     let reserved = if none_yet { None } else { page.request_context().frame_id.and_then(|f| registry.take_reserved(&f)) };
     let Some(url) = page.document_url_parsed() else { return };
-    if !matches!(url.scheme(), "http" | "https" | "blob") {
+    if !matches!(url.scheme(), "http" | "https" | "blob") && !is_local_inherited(&url) {
         return;
     }
     let reserved_id = reserved
         .as_ref()
         .and_then(|(orig, id)| (*orig == url.origin()).then(|| id.clone()));
-    if url.scheme() == "blob" {
+    if url.scheme() == "blob" || is_local_inherited(&url) {
         client_with_id(page, reserved_id);
         return;
     }
@@ -1799,7 +1810,27 @@ pub fn navigation_route(services: &ContextServices, request: &Request) -> Option
     let preload = (registration.preload_enabled.get() && request.method == pyro_net::http::Method::GET && request.mode == RequestMode::Navigate)
         .then(|| registration.preload_header.borrow().clone());
     let resulting_client_id = match request.frame_id.as_deref() {
-        Some(frame) => registry.reserve(frame, request.url.origin()),
+        Some(frame) => {
+            let existing_reserved = registry.reserved.borrow().iter().find(|(f, _, _)| f == frame).cloned();
+            match existing_reserved {
+                Some((_, orig, id)) if orig == request.url.origin() => id,
+                Some(_) => registry.reserve(frame, request.url.origin()),
+                None => {
+                    let existing_blank = registry.live_clients().into_iter().find(|c| {
+                        c.url == "about:blank"
+                            && c.origin == request.url.origin().ascii_serialization()
+                            && c.page.upgrade().is_some_and(|p| p.request_context().frame_id.as_deref() == Some(frame))
+                    });
+                    match existing_blank {
+                        Some(c) => {
+                            registry.reserve_as(frame, request.url.origin(), &c.id);
+                            c.id.clone()
+                        }
+                        None => registry.reserve(frame, request.url.origin()),
+                    }
+                }
+            }
+        }
         None => random_id(),
     };
     Some(LoadRoute {
@@ -1839,7 +1870,9 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
             let result = query(&version, kind);
             version.run(move |s, _| crate::service_worker_scope::reply(s, id, result));
         }
-        SwUp::PostToClient { client, message, queued } => post_to_client(&version, &client, message, queued),
+        SwUp::PostToClient { client, message, reserved_only, queued } => {
+            post_to_client(&version, &client, message, reserved_only, queued)
+        }
         SwUp::PostToVersion { target, message, origin_key, queued } => {
             post_to_version(&version, target, message, &origin_key, queued)
         }
@@ -2098,33 +2131,33 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             Ok(out)
         }
         QueryKind::Get(id) => Ok(registry
-            .live_clients()
+            .reserved
+            .borrow()
             .iter()
-            .find(|c| {
-                c.id == id
-                    && registration.shares_storage(c)
-                    && c.page.upgrade().is_some_and(|p| !p.bfcache_gate().is_in_bfcache())
+            .find(|(_, orig, res_id)| *res_id == id && orig.ascii_serialization() == registration.origin)
+            .map(|(_, _, res_id)| {
+                format!(
+                    "{{\"id\":{},\"url\":\"\",\"type\":\"window\",\"frameType\":\"nested\",\"visibilityState\":\"visible\",\"focused\":false,\"ancestorOrigins\":[],\"reserved\":true}}",
+                    quote(res_id)
+                )
             })
-            .map(|c| client_json(c))
+            .or_else(|| {
+                registry
+                    .live_clients()
+                    .iter()
+                    .find(|c| {
+                        c.id == id
+                            && registration.shares_storage(c)
+                            && c.page.upgrade().is_some_and(|p| !p.bfcache_gate().is_in_bfcache())
+                    })
+                    .map(|c| client_json(c))
+            })
             .or_else(|| {
                 registry
                     .live_worker_clients()
                     .iter()
                     .find(|w| w.id == id && w.origin == registration.origin && w.partition == registration.partition && w.site == registration.site)
                     .map(|w| w.json())
-            })
-            .or_else(|| {
-                registry
-                    .reserved
-                    .borrow()
-                    .iter()
-                    .find(|(_, orig, res_id)| *res_id == id && orig.ascii_serialization() == registration.origin)
-                    .map(|(_, _, res_id)| {
-                        format!(
-                            "{{\"id\":{},\"url\":\"\",\"type\":\"window\",\"frameType\":\"nested\",\"visibilityState\":\"visible\",\"focused\":false,\"ancestorOrigins\":[]}}",
-                            quote(res_id)
-                        )
-                    })
             })
             .unwrap_or_else(|| "null".to_owned())),
         QueryKind::Unregister => Ok(unregister(&registration).to_string()),
@@ -2334,10 +2367,38 @@ fn post_to_client(
     version: &Rc<Version>,
     client: &str,
     message: WireMessage,
+    reserved_only: bool,
     queued: crate::service_worker_scope::Queued,
 ) {
     let Some(registration) = version.registration.upgrade() else { return };
     let Some(context) = registration.context.upgrade() else { return };
+    let reserved_matches = || {
+        context
+            .service_workers
+            .reserved
+            .borrow()
+            .iter()
+            .any(|(_, orig, res_id)| res_id == client && orig.ascii_serialization() == registration.origin)
+    };
+    if reserved_only && reserved_matches() {
+        let json = version.json();
+        let origin = registration.origin.clone();
+        let client_id = client.to_owned();
+        PENDING_CLIENT_MESSAGES.with(|list| {
+            let mut list = list.borrow_mut();
+            if list.len() >= 128 {
+                list.remove(0);
+            }
+            list.push(PendingClientMessage {
+                client_id,
+                origin,
+                version_json: json,
+                message,
+                _queued: queued,
+            });
+        });
+        return;
+    }
     if let Some(client) = context.service_workers.live_clients().into_iter().find(|c| c.id == client) {
         if !registration.shares_storage(&client) {
             return;
@@ -2370,13 +2431,7 @@ fn post_to_client(
         }
         return;
     }
-    let reserved_matches = context
-        .service_workers
-        .reserved
-        .borrow()
-        .iter()
-        .any(|(_, orig, res_id)| res_id == client && orig.ascii_serialization() == registration.origin);
-    if reserved_matches {
+    if reserved_matches() {
         let json = version.json();
         let origin = registration.origin.clone();
         let client_id = client.to_owned();

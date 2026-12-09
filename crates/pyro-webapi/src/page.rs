@@ -1668,6 +1668,10 @@ pub trait PageHooks {
     fn opener_window<'s>(&self, scope: &pyro_js::Scope<'s>) -> pyro_js::JsResult<pyro_js::Value<'s>> {
         Ok(scope.null())
     }
+    /// The creator/opener document's `PageDom` for an auxiliary browsing context, if any.
+    fn opener_page(&self) -> Option<Rc<PageDom>> {
+        None
+    }
     /// Whether this top-level browsing context is an auxiliary one (opened by `window.open`).
     fn is_auxiliary_browsing_context(&self) -> bool {
         false
@@ -5070,6 +5074,9 @@ impl PageDom {
     }
     pub fn hooks_secure_context(&self) -> Option<bool> {
         self.hooks().and_then(|h| h.is_secure_context())
+    }
+    pub fn opener_page(&self) -> Option<Rc<PageDom>> {
+        self.hooks().and_then(|h| h.opener_page())
     }
     /// [`PageHooks::embedder_trustworthy`].
     pub(crate) fn hooks_embedder_trustworthy(&self) -> Option<bool> {

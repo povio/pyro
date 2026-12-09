@@ -1227,6 +1227,22 @@ impl PageHooks for Hooks {
             _ => Ok(scope.null()),
         }
     }
+    fn opener_page(&self) -> Option<Rc<PageDom>> {
+        if self.page.child.is_some() {
+            return None;
+        }
+        let host = self.frames.upgrade()?;
+        if !host.matches(self.page, &self.loader) {
+            return None;
+        }
+        let opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade)?;
+        let target = host
+            .opener_frame
+            .get()
+            .filter(|k| k.page == opener.page && opener.frame(*k).is_some())
+            .unwrap_or_else(|| FrameKey::from(opener.page));
+        opener.page_dom(target)
+    }
     fn is_auxiliary_browsing_context(&self) -> bool {
         self.page.child.is_none()
             && self
