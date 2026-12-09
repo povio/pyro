@@ -467,7 +467,7 @@ jobs:
 
   wpt-linux:
     needs: [prepare, build-linux]
-    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -538,7 +538,7 @@ jobs:
   # does not record. Also writes the Linux/macOS comparison (bench/wpt/platform-diff.mjs) into the summary.
   gate-linux:
     needs: [prepare, build-linux, wpt-linux]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
+    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1001,7 +1001,7 @@ jobs:
   # site rebuilds when this workflow completes (docs.yml, workflow_run).
   status:
     needs: [gate-linux, macos-gate, wpt-linux-full]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.gate-linux.result == 'success' && needs.macos-gate.result == 'success' }}
+    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.gate-linux.result == 'success' || needs.gate-linux.result == 'skipped') && needs.macos-gate.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1041,12 +1041,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/baselines"
-          for f in bench/wpt/*.json; do
-            base="$(basename "$f")"
-            [ -f "$RUNNER_TEMP/baselines/$base" ] || cp "$f" "$RUNNER_TEMP/baselines/$base"
-          done
           rm -rf "$RUNNER_TEMP/full"
           cp -R bench/wpt/full "$RUNNER_TEMP/full"
+          full_testharness=false
           shopt -s nullglob
           gz=("$RUNNER_TEMP/full-shards"/wpt-linux-full-shard-*.json.gz)
           if [ ${#gz[@]} -gt 0 ]; then
@@ -1054,7 +1051,15 @@ jobs:
             bun bench/wpt/gate.mjs update --kind testharness --missing-shards --replace --match . \
               --baseline bench/wpt/full/testharness/ \
               --out "$RUNNER_TEMP/full/testharness/" "$RUNNER_TEMP/full-shards"/wpt-linux-full-shard-*.json
+            full_testharness=true
           fi
+          for f in bench/wpt/*.json; do
+            base="$(basename "$f")"
+            if [ "$full_testharness" = true ] && { [ "$base" = baseline-linux.json ] || [ "$base" = baseline.json ]; }; then
+              continue
+            fi
+            [ -f "$RUNNER_TEMP/baselines/$base" ] || cp "$f" "$RUNNER_TEMP/baselines/$base"
+          done
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           date="$(git show -s --format=%cI "$SHA")"
