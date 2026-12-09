@@ -71,6 +71,9 @@ mod fork_stats {
     }
     pub(crate) fn child_modules(_stats: pyro_js::ModulePrecompileStats) {}
     pub(crate) fn mark(_name: &str) {}
+    pub(crate) fn thread_cpu() -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
 }
 pub mod lifetime;
 #[cfg(pyro_pgo_training)]
