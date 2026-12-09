@@ -1109,14 +1109,22 @@
     'L2T2_KEY_SHIFT', 'L2T3_KEY_SHIFT', 'L3T2_KEY_SHIFT', 'L3T3_KEY_SHIFT',
   ]);
   const PRIORITIES = ['very-low', 'low', 'medium', 'high'];
+  const stripAv1Profile = (fmtp) => String(fmtp || '')
+    .split(';')
+    .map((p) => p.trim())
+    .filter((p) => p && !p.toLowerCase().startsWith('profile='))
+    .sort()
+    .join(';');
   const codecMatches = (kind, a, b) => {
     const bMime = b.mimeType !== undefined ? b.mimeType : `${kind}/${b.name}`;
     const bClock = b.clockRate !== undefined ? b.clockRate : b.clock;
     const bChan = b.channels;
     const bFmtp = b.sdpFmtpLine !== undefined ? b.sdpFmtpLine : b.fmtp;
-    if (String(a.mimeType || '').toLowerCase() !== String(bMime || '').toLowerCase()) return false;
+    const aMime = String(a.mimeType || '').toLowerCase();
+    if (aMime !== String(bMime || '').toLowerCase()) return false;
     if (a.clockRate !== bClock) return false;
     if (kind === 'audio' && (a.channels || 1) !== (bChan || 1)) return false;
+    if (aMime === 'video/av1') return stripAv1Profile(a.sdpFmtpLine) === stripAv1Profile(bFmtp);
     if ((a.sdpFmtpLine || '') !== (bFmtp || '')) return false;
     return true;
   };
@@ -1190,6 +1198,7 @@
         throw dom(`${what}: Unsupported codec '${c.mimeType}'.`, init ? 'OperationError' : 'InvalidModificationError');
       }
       out.codec = copyCodec(matched);
+      if (c.sdpFmtpLine !== undefined) out.codec.sdpFmtpLine = String(c.sdpFmtpLine);
     }
     return out;
   };
@@ -3358,7 +3367,7 @@
     }
     }
     if (!P.mediaTimer) {
-      P.mediaTimer = setInterval(() => {
+      const tickMedia = () => {
         if (P.closed || !P.peer || P.peer.closed || P.connectionState !== 'connected') {
           clearInterval(P.mediaTimer);
           P.mediaTimer = null;
@@ -3500,7 +3509,9 @@
             if (tEntry) { tEntry.bytesSent = (tEntry.bytesSent || 0) + bytes; tEntry.packetsSent = (tEntry.packetsSent || 0) + pkts; }
           }
         }
-      }, 40);
+      };
+      P.mediaTimer = setInterval(tickMedia, 40);
+      tickMedia();
     }
   };
   const tryConnect = (P) => {
