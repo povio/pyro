@@ -601,7 +601,11 @@ where
         #[cfg(feature = "servo")]
         {
             matching_context.extra_data.cascade_data = Some(stylist.cascade_data());
-            matching_context.pseudo_element_state = pseudo_element.scrollbar_orientation();
+            matching_context.pseudo_element_state = pseudo_element.scrollbar_orientation().or_else(|| {
+                self.element
+                    .is_pseudo_hovered(pseudo_element)
+                    .then_some(crate::selector_parser::NonTSPseudoClass::Hover)
+            });
         }
 
         // pyro: no rule that can generate a `::before`/`::after` box matches, so the

@@ -2144,6 +2144,23 @@ impl<'a> TElement for BlitzNode<'a> {
         }
     }
 
+    fn is_pseudo_hovered(&self, pseudo: &PseudoElement) -> bool {
+        let target = match *pseudo {
+            PseudoElement::Before => self.before(),
+            PseudoElement::After => self.after(),
+            PseudoElement::Marker => self
+                .element_data()
+                .and_then(|e| e.marker_combined_box.or(e.marker_style)),
+            PseudoElement::PickerSelect => self.picker(),
+            _ => None,
+        };
+        target.is_some_and(|id| {
+            self.tree()
+                .get(id)
+                .is_some_and(|n| n.element_state().contains(ElementState::HOVER))
+        })
+    }
+
     fn as_node(&self) -> Self::ConcreteNode {
         self
     }

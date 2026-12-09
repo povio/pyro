@@ -142,6 +142,8 @@ pub struct DocumentData {
     pub(crate) focused: u32,
     /// Element under the (virtual) pointer for :hover.
     pub(crate) hovered: u32,
+    /// Pseudo-element tag (`snapshot::pseudo_render_key`) on `hovered`, if any.
+    pub(crate) hovered_pseudo: Option<u8>,
     /// Element being activated (a primary press or Space on it) for
     /// `:active`, which also matches its shadow-including ancestors.
     pub(crate) activated: u32,

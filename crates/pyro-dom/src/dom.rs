@@ -1481,6 +1481,7 @@ impl Dom {
             fragment_parse_host: false,
             focused: NIL,
             hovered: NIL,
+            hovered_pseudo: None,
             activated: NIL,
             activated_alone: false,
             focus_visible: false,

@@ -2482,6 +2482,23 @@ impl Dom {
             _ => NIL,
         }
     }
+    /// The render key of the hovered element (or its hovered pseudo-element), if any.
+    pub fn hovered_render_key(&self, doc: NodeId) -> Option<u64> {
+        let d = self.check(doc).ok()?;
+        let i = self.hovered_idx(d);
+        if i == NIL {
+            return None;
+        }
+        let id = self.id_of(i);
+        let pseudo = match &self.n(d).kind {
+            NodeKind::Document(dd) => dd.hovered_pseudo,
+            _ => None,
+        };
+        Some(match pseudo {
+            Some(p) => crate::snapshot::pseudo_render_key(id, p),
+            None => crate::snapshot::render_key(id),
+        })
+    }
     /// The element the pointer is over (`:hover`), if any.
     pub fn hovered(&self, doc: NodeId) -> Option<NodeId> {
         let d = self.check(doc).ok()?;
@@ -2802,16 +2819,23 @@ impl Dom {
         Ok(self.opt_id(prev))
     }
     pub fn set_hovered(&mut self, doc: NodeId, el: Option<NodeId>) -> DomResult<()> {
+        self.set_hovered_with_pseudo(doc, el, None)
+    }
+
+    pub fn set_hovered_with_pseudo(&mut self, doc: NodeId, el: Option<NodeId>, pseudo: Option<u8>) -> DomResult<()> {
         let d = self.check(doc)?;
         let new = match el {
             Some(e) => self.check(e)?,
             None => NIL,
         };
-        if self.hovered_idx(d) == new {
+        let pseudo = (new != NIL).then_some(pseudo).flatten();
+        let same_pseudo = matches!(&self.n(d).kind, NodeKind::Document(dd) if dd.hovered_pseudo == pseudo);
+        if self.hovered_idx(d) == new && same_pseudo {
             return Ok(());
         }
         if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
             dd.hovered = new;
+            dd.hovered_pseudo = pseudo;
         }
         self.bump();
         self.note(crate::dom::Change::Pseudo);

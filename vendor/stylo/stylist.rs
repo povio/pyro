@@ -1960,6 +1960,14 @@ impl Stylist {
 
         matching_context.pseudo_element_matching_fn = matching_fn;
         matching_context.pseudo_element_only_child = only_child;
+        #[cfg(feature = "servo")]
+        {
+            matching_context.pseudo_element_state = pseudo.scrollbar_orientation().or_else(|| {
+                element
+                    .is_pseudo_hovered(pseudo)
+                    .then_some(crate::selector_parser::NonTSPseudoClass::Hover)
+            });
+        }
         matching_context.extra_data.originating_element_style = Some(originating_element_style);
         matching_context.extra_data.skip_originating_container = pseudo.is_scroll_button() || *pseudo == PseudoElement::ScrollMarkerGroup;
 
@@ -1995,6 +2003,14 @@ impl Stylist {
             );
             matching_context.pseudo_element_matching_fn = matching_fn;
             matching_context.pseudo_element_only_child = only_child;
+            #[cfg(feature = "servo")]
+            {
+                matching_context.pseudo_element_state = pseudo.scrollbar_orientation().or_else(|| {
+                    element
+                        .is_pseudo_hovered(pseudo)
+                        .then_some(crate::selector_parser::NonTSPseudoClass::Hover)
+                });
+            }
             matching_context.extra_data.originating_element_style = Some(originating_element_style);
             matching_context.extra_data.skip_originating_container = pseudo.is_scroll_button() || *pseudo == PseudoElement::ScrollMarkerGroup;
 

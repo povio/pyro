@@ -6187,6 +6187,15 @@ fn dispatch_mouse_inner(
         if locked.is_none() {
             page.layout().set_pointer(Some((m.x, m.y)));
             let prev = page.hovered();
+            let pseudo_tag = match pseudo.as_ref() {
+                Some(pyro_dom::geometry::GeneratedHit::Before) => Some(1),
+                Some(pyro_dom::geometry::GeneratedHit::After) => Some(2),
+                Some(pyro_dom::geometry::GeneratedHit::PickerSelect) => Some(3),
+                Some(pyro_dom::geometry::GeneratedHit::Marker) => Some(8),
+                Some(pyro_dom::geometry::GeneratedHit::BeforeMarker) => Some(9),
+                Some(pyro_dom::geometry::GeneratedHit::AfterMarker) => Some(10),
+                _ => None,
+            };
             // (A hovered node that was removed, even if inserted again, is entered anew.)
             if prev != Some(target) || refresh_hover_trail(page) {
                 let raw_active = kind == MouseKind::Moved
@@ -6195,6 +6204,10 @@ fn dispatch_mouse_inner(
                     && !crate::target::unheard(page, "pointerrawupdate")
                     && crate::secure_context::secure_page(page);
                 pending_mouse = dispatch_boundary_events_phase(page, prev, target, tkey, m, touch, !raw_active);
+            }
+            if page.hovered() == Some(target) {
+                let doc = page.document();
+                let _ = page.dom.borrow_mut().set_hovered_with_pseudo(doc, Some(target), pseudo_tag);
             }
         }
     }

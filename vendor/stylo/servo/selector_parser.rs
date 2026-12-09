@@ -337,7 +337,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
             || self.is_scroll_marker()
             || *self == Self::ScrollMarkerGroup
             || self.is_scroll_button()
-            || matches!(self, Self::InterestButton | Self::DetailsContent | Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
+            || matches!(self, Self::Before | Self::After | Self::Marker | Self::InterestButton | Self::DetailsContent | Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
     }
 
     // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),

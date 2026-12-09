@@ -445,6 +445,11 @@ pub trait TElement:
         true
     }
 
+    /// Whether the given stateless pseudo-element of this element is currently `:hover`ed.
+    fn is_pseudo_hovered(&self, _pseudo: &crate::selector_parser::PseudoElement) -> bool {
+        false
+    }
+
     /// Get this node's parent element from the perspective of a restyle
     /// traversal.
     fn traversal_parent(&self) -> Option<Self> {

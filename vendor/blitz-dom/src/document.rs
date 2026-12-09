@@ -554,6 +554,9 @@ pub struct BaseDocument {
     /// This is never a layout-generated (anonymous) node, so it remains valid
     /// across box-tree reconstruction.
     pub(crate) hover_node_id: Option<NodeId>,
+    /// The anonymous pseudo-element node (`::before`/`::after`/`::marker`/etc.)
+    /// currently under the pointer (if any).
+    pub(crate) hover_pseudo_node_id: Option<NodeId>,
     /// The precise (may be anonymous) layout node under the pointer (if any).
     /// This can be invalidated by box-tree reconstruction, and is re-resolved against
     /// fresh layout at the end of every `resolve` pass.
@@ -1167,6 +1170,7 @@ impl BaseDocument {
             },
 
             hover_node_id: None,
+            hover_pseudo_node_id: None,
             hover_hit_node_id: None,
             hover_node_is_text: false,
             last_client_pointer_position: None,
@@ -4761,9 +4765,35 @@ impl BaseDocument {
     }
 
         pub fn set_hover_node(&mut self, node: Option<NodeId>) -> bool {
+        let pseudo_node = node.filter(|&id| Some(id) != self.nearest_non_anonymous_ancestor(id));
+        let mut pseudo_changed = false;
+        if pseudo_node != self.hover_pseudo_node_id {
+            if let Some(old_p) = self.hover_pseudo_node_id.take() {
+                if let Some(data) = self.nodes.get_mut(old_p).and_then(|n| n.element_data_mut()) {
+                    data.element_state.remove(ElementState::HOVER);
+                }
+                if let Some(origin) = self.nearest_non_anonymous_ancestor(old_p) {
+                    if let Some(n) = self.nodes.get_mut(origin) {
+                        n.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+                    }
+                }
+            }
+            if let Some(new_p) = pseudo_node {
+                if let Some(data) = self.nodes.get_mut(new_p).and_then(|n| n.element_data_mut()) {
+                    data.element_state.insert(ElementState::HOVER);
+                }
+                if let Some(origin) = self.nearest_non_anonymous_ancestor(new_p) {
+                    if let Some(n) = self.nodes.get_mut(origin) {
+                        n.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+                    }
+                }
+                self.hover_pseudo_node_id = Some(new_p);
+            }
+            pseudo_changed = true;
+        }
         let node = node.and_then(|id| self.nearest_non_anonymous_ancestor(id));
         if node == self.hover_node_id {
-            return false;
+            return pseudo_changed;
         }
         let old_node_path = self.maybe_node_element_ancestors(self.hover_node_id);
         let new_node_path = self.maybe_node_element_ancestors(node);
@@ -4784,6 +4814,16 @@ impl BaseDocument {
         // hover state against it.
         self.last_client_pointer_position = None;
         self.hover_hit_node_id = None;
+        if let Some(old_p) = self.hover_pseudo_node_id.take() {
+            if let Some(data) = self.nodes.get_mut(old_p).and_then(|n| n.element_data_mut()) {
+                data.element_state.remove(ElementState::HOVER);
+            }
+            if let Some(origin) = self.nearest_non_anonymous_ancestor(old_p) {
+                if let Some(n) = self.nodes.get_mut(origin) {
+                    n.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+                }
+            }
+        }
 
         let Some(hover_node_id) = self.hover_node_id else {
             return false;

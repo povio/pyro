@@ -644,7 +644,7 @@ impl BlitzGeometry {
     /// The pointer's and focus's elements, which the node list does not carry.
     fn sync_interaction(&self, dom: &Dom, style: &StyleEngine, style_only: bool) {
         let doc = style.document();
-        let hovered = dom.hovered(doc).map(pyro_dom::snapshot::render_key);
+        let hovered = dom.hovered_render_key(doc);
         let focused = dom.focused(doc).ok().flatten().map(pyro_dom::snapshot::render_key);
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
