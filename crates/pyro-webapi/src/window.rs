@@ -2189,7 +2189,10 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     o.set_atom("registerProperty", register.value())?;
     let page = crate::target::page_of(s)?;
     o.set_atom("highlights", crate::highlights::member(s, &page, "highlights")?)?;
-    // CSS Painting API: `paintWorklet` ([SecureContext]).
+    // CSS Images 4 § 2.4: `CSS.elementSources` (maplike<CSSOMString, Element>).
+    let element_sources = s.eval("(new Map())", Some("css-element-sources.js"), 1)?;
+    o.set_atom("elementSources", element_sources)?;
+    // CSS Painting API: `paintWorklet`.
     if let Some(worklet) = crate::paint_worklet::paint_worklet(s, &page)? {
         o.set_atom("paintWorklet", worklet)?;
     }

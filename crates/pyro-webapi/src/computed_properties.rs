@@ -738,6 +738,7 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "text-decoration-inset",
     "text-decoration-line",
     "text-decoration-skip-ink",
+    "text-decoration-skip-spaces",
     "text-decoration-stroke",
     "text-decoration-style",
     "text-decoration-thickness",

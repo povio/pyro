@@ -3946,6 +3946,7 @@ impl JsClass for PaintRenderingContext2D {
     type Data = ContextData;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
+        def.not_exposed();
         ContextData::define_members(def);
     }
 }
