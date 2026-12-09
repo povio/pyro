@@ -753,6 +753,10 @@ fn control_select_all(page: &Rc<PageDom>, el: NodeId) {
 
 // ----- editable content and the document selection ------------------------------
 
+thread_local! {
+    static STICKY_CARET_X: std::cell::Cell<Option<(NodeId, Point, f64)>> = const { std::cell::Cell::new(None) };
+}
+
 /// The (anchor, focus) a move by `gran` gives the document selection in
 /// `scope` (`None`: nothing to move).
 fn moved_selection(
@@ -765,6 +769,9 @@ fn moved_selection(
     let (anchor, focus) = editing::selection(page)?;
     let (start, end) = editing::selection_range(page)?;
     let collapsed_to = if forward { end } else { start };
+    if gran != Gran::Line {
+        STICKY_CARET_X.set(None);
+    }
     if gran == Gran::Character {
         if !extend && start != end {
             return Some((collapsed_to, collapsed_to));
@@ -774,27 +781,35 @@ fn moved_selection(
         return Some((if extend { anchor } else { p }, p));
     }
     let from = if extend || matches!(gran, Gran::Line | Gran::Paragraph) { focus } else { collapsed_to };
+    let mut sticky_x = None;
     if gran == Gran::Line {
         let dom = page.dom.borrow();
         let layout = page.layout();
-        if editing::is_text(&dom, from.0) {
-            if let Some(rect) = layout.text_range_rects(&dom, from.0, from.1, from.1).into_iter().next() {
-                if rect.height > 0.0 {
-                    let target_y = if forward {
-                        rect.y + rect.height + rect.height * 0.5
-                    } else {
-                        rect.y - rect.height * 0.5
-                    };
-                    if let Some((node, off, _)) = layout.caret_from_point(&dom, scope, rect.x as f64, target_y as f64, &|_| true) {
-                        let p = (node, off);
-                        if p != from
-                            && dom.contains(scope, node).unwrap_or(false)
-                            && editing::editing_host(&dom, node) == editing::editing_host(&dom, scope)
-                        {
-                            let cmp = crate::range::compare_boundary_points_dom(&dom, p, from);
-                            if (forward && cmp > 0) || (!forward && cmp < 0) {
-                                return Some((if extend { anchor } else { p }, p));
-                            }
+        let saved_x = STICKY_CARET_X.get().filter(|&(s, pt, _)| s == scope && pt == from).map(|(_, _, x)| x);
+        let cur_rect = if editing::is_text(&dom, from.0) {
+            layout.text_range_rects(&dom, from.0, from.1, from.1).into_iter().next()
+        } else {
+            None
+        };
+        let preferred_x = saved_x.or_else(|| cur_rect.map(|r| r.x as f64));
+        sticky_x = preferred_x;
+        if let (Some(rect), Some(px)) = (cur_rect, preferred_x) {
+            if rect.height > 0.0 {
+                let target_y = if forward {
+                    rect.y + rect.height + rect.height * 0.5
+                } else {
+                    rect.y - rect.height * 0.5
+                };
+                if let Some((node, off, _)) = layout.caret_from_point(&dom, scope, px, target_y as f64, &|_| true) {
+                    let p = (node, off);
+                    if p != from
+                        && dom.contains(scope, node).unwrap_or(false)
+                        && editing::editing_host(&dom, node) == editing::editing_host(&dom, scope)
+                    {
+                        let cmp = crate::range::compare_boundary_points_dom(&dom, p, from);
+                        if (forward && cmp > 0) || (!forward && cmp < 0) {
+                            STICKY_CARET_X.set(Some((scope, p, px)));
+                            return Some((if extend { anchor } else { p }, p));
                         }
                     }
                 }
@@ -806,6 +821,9 @@ fn moved_selection(
     let pos = flat.pos_of(&page.dom.borrow(), from) as usize;
     let t = target(&flat.units, pos, forward, gran) as u32;
     let p = flat.point_at(t, !forward)?;
+    if gran == Gran::Line {
+        STICKY_CARET_X.set(sticky_x.map(|px| (scope, p, px)));
+    }
     Some((if extend { anchor } else { p }, p))
 }
 
