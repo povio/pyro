@@ -392,6 +392,7 @@ where
     def.promise_method("showOpenFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
     def.promise_method("showSaveFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
     def.promise_method("showDirectoryPicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), false));
+    def.promise_method("getScreenDetails", 0, |s, w, _a| get_screen_details(s, w.page()));
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
@@ -1367,6 +1368,83 @@ impl JsClass for Screen {
     }
 }
 
+pub struct ScreenDetailed;
+impl JsClass for ScreenDetailed {
+    const NAME: &'static str = "ScreenDetailed";
+    type Data = LivePage;
+    type Parent = Screen;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &LivePage| d);
+        def.getter("availLeft", |s, _p| Ok(s.number(0.0)));
+        def.getter("availTop", |s, _p| Ok(s.number(0.0)));
+        def.getter("left", |s, _p| Ok(s.number(0.0)));
+        def.getter("top", |s, _p| Ok(s.number(0.0)));
+        def.getter("isPrimary", |s, _p| Ok(s.boolean(true)));
+        def.getter("isInternal", |s, _p| Ok(s.boolean(false)));
+        def.getter("devicePixelRatio", |s, p| Ok(s.number(p.page().layout().device_pixel_ratio())));
+        def.getter("label", |s, _p| Ok(s.string("")));
+    }
+}
+
+pub struct ScreenDetails;
+impl JsClass for ScreenDetails {
+    const NAME: &'static str = "ScreenDetails";
+    type Data = ViewportTargetData;
+    type Parent = crate::target::EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &ViewportTargetData| &d.target);
+        def.getter("screens", |s, d| {
+            let p = d.page();
+            if !p.is_fully_active() {
+                return Ok(s.array(&[])?.value());
+            }
+            let screen = primary_screen_detailed(s, &p)?;
+            Ok(s.array(&[screen])?.value())
+        });
+        def.getter("currentScreen", |s, d| {
+            let p = d.page();
+            if !p.is_fully_active() {
+                return Ok(s.null());
+            }
+            primary_screen_detailed(s, &p)
+        });
+        def.accessor(
+            "onscreenschange",
+            |s, d| crate::target::event_handler(s, &d.target, "screenschange"),
+            |s, d, v| crate::target::set_event_handler(s, &d.target, "screenschange", v),
+        );
+        def.accessor(
+            "oncurrentscreenchange",
+            |s, d| crate::target::event_handler(s, &d.target, "currentscreenchange"),
+            |s, d, v| crate::target::set_event_handler(s, &d.target, "currentscreenchange", v),
+        );
+    }
+}
+
+fn primary_screen_detailed<'s>(s: &Scope<'s>, p: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let key = pyro_js::IdentityKey(p.same_object_id() | (1 << 57), 7);
+    same_object(s, p, key, || s.wrap::<ScreenDetailed>(LivePage(p.clone()), Some(key)))
+}
+
+fn get_screen_details<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    if !crate::secure_context::secure(s, page) {
+        return Err(JsError::dom("SecurityError", "getScreenDetails() requires a secure context."));
+    }
+    if !page.is_fully_active() {
+        return Err(JsError::dom("InvalidStateError", "Document is not fully active."));
+    }
+    if crate::navigator_extras::permission_state(page, "window-management")
+        != crate::navigator_extras::PermissionSetting::Granted
+    {
+        return Err(JsError::dom("NotAllowedError", "Window management permission is not granted."));
+    }
+    let key = viewport_identity(page, ViewportTarget::ScreenDetails);
+    let details = same_object(s, page, key, || {
+        s.wrap::<ScreenDetails>(ViewportTargetData::new(page, ViewportTarget::ScreenDetails), Some(key))
+    })?;
+    resolved_value(s, details)
+}
+
 /// `window.orientation` (Compatibility Standard): `screen.orientation.angle` mapped onto `[-90, 0, 90, 180]`.
 fn compat_orientation(p: &PageDom) -> f64 {
     let angle = screen_orientation(p).1;
@@ -1535,6 +1613,7 @@ pub enum ViewportTarget {
     VisualViewport,
     Orientation,
     DevicePosture,
+    ScreenDetails,
 }
 
 /// A realm's `visualViewport` or `screen.orientation` target, registered with
@@ -1601,6 +1680,7 @@ fn viewport_identity(page: &PageDom, kind: ViewportTarget) -> pyro_js::IdentityK
         ViewportTarget::VisualViewport => 3,
         ViewportTarget::Orientation => 4,
         ViewportTarget::DevicePosture => 5,
+        ViewportTarget::ScreenDetails => 6,
     };
     pyro_js::IdentityKey(page.same_object_id() | (1 << 57), slot)
 }
@@ -1617,6 +1697,7 @@ pub(crate) fn viewport_target_object<'s>(
         ViewportTarget::VisualViewport => s.unwrap::<VisualViewport>(object.value()).map(|d| d.target.key),
         ViewportTarget::Orientation => s.unwrap::<ScreenOrientation>(object.value()).map(|d| d.target.key),
         ViewportTarget::DevicePosture => s.unwrap::<DevicePosture>(object.value()).map(|d| d.target.key),
+        ViewportTarget::ScreenDetails => s.unwrap::<ScreenDetails>(object.value()).map(|d| d.target.key),
     };
     (owns == Some(key)).then_some(object)
 }
@@ -2249,6 +2330,8 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<crate::user_activation::UserActivation>();
     engine.register::<Scheduling>();
     engine.register::<Screen>();
+    engine.register::<ScreenDetailed>();
+    engine.register::<ScreenDetails>();
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
     engine.register::<DevicePosture>();
@@ -2640,9 +2723,13 @@ pub(crate) fn set_app_badge<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>) -> JsResult
 }
 
 pub(crate) fn resolved_undefined<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
+    resolved_value(s, s.undefined())
+}
+
+pub(crate) fn resolved_value<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
     let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise is not available".into()))?;
     let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
-    resolve.call(Some(promise), &[s.undefined()])
+    resolve.call(Some(promise), &[value])
 }
 
 fn is_http_token_byte(b: u8) -> bool {
