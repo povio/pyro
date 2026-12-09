@@ -4266,7 +4266,7 @@ impl PageDom {
         let Some(viewport) = source() else { return };
         let old = match self.layout.try_borrow() {
             Ok(l) if *l.viewport() == viewport => return,
-            Ok(l) => (l.viewport().width, l.viewport().height),
+            Ok(l) => (l.viewport().width, l.viewport().height, l.viewport().device_scale_factor),
             Err(_) => return,
         };
         // A query already holding the layout keeps the old size; the next
@@ -4274,7 +4274,7 @@ impl PageDom {
         let Ok(mut layout) = self.layout.try_borrow_mut() else { return };
         layout.set_viewport(viewport.clone());
         drop(layout);
-        let resized = self.frame_sized.replace(true) && old != (viewport.width, viewport.height);
+        let resized = self.frame_sized.replace(true) && old != (viewport.width, viewport.height, viewport.device_scale_factor);
         if resized && !self.frame_resize_queued.replace(true) {
             PENDING_FRAME_RESIZES.with(|p| p.borrow_mut().push(self.this.clone()));
             if let Some(page) = self.this.upgrade() {

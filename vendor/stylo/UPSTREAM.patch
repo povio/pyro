@@ -4751,7 +4751,7 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-12-08 13:42:42
++++ b/properties/data.py	2026-12-09 01:09:16
 @@ -88,6 +88,8 @@
      # It depends on forced-color-adjust because it's one of the
      # "ignored_when_colors_disabled" properties.
@@ -4843,7 +4843,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          Property.__init__(
              self,
              name=name,
-@@ -502,12 +536,46 @@
+@@ -502,15 +536,51 @@
              ty = "Box<{}>".format(ty)
          return ty
  
@@ -4863,6 +4863,7 @@ diff -ruN a/properties/data.py b/properties/data.py
 +            "TriggerActiveRangeStart",
 +            "BackgroundSize",
 +            "BaselineShift",
++            "BorderClip",
 +            "BorderCornerRadius",
 +            "BorderImageWidth",
 +            "BorderShape",
@@ -4891,7 +4892,19 @@ diff -ruN a/properties/data.py b/properties/data.py
              "BorderSpacing",
              "BoxShadow",
              "Filter",
-@@ -554,6 +622,9 @@
++            "FitTolerance",
+             "FontSize",
+             "Inset",
+             "Length",
+@@ -533,6 +603,7 @@
+             "SimpleShadow",
+             "Size",
+             "SVGLength",
++            "SVGPathLength",
+             "SVGStrokeDashArray",
+             "SVGWidth",
+             "TextDecorationLength",
+@@ -554,6 +625,9 @@
          if self.predefined_type:
              return self.predefined_type in {
                  "BackgroundOrigin",
@@ -4901,7 +4914,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "WhiteSpaceCollapse",
                  "FontVariantCaps",
                  "FontVariantPosition",
-@@ -583,6 +654,7 @@
+@@ -583,6 +657,7 @@
                  "MaskType",
                  "ObjectFit",
                  "BoxSizing",
@@ -4909,7 +4922,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "FlexDirection",
                  "ListStylePosition",
                  "TextWrapStyle",
-@@ -591,6 +663,7 @@
+@@ -591,6 +666,7 @@
                  "TextRendering",
                  "TextCombineUpright",
                  "RubyAlign",
@@ -4917,7 +4930,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextSizeAdjust",
                  "Hyphens",
                  "EmptyCells",
-@@ -600,16 +673,28 @@
+@@ -600,16 +676,28 @@
                  "ShapeRendering",
                  "TextAnchor",
                  "ImageOrientation",
@@ -4946,7 +4959,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TopLayer",
                  "FloatEdge",
                  "ImageLayerAttachment",
-@@ -628,6 +713,8 @@
+@@ -628,6 +716,8 @@
                  "BorderStyle",
                  "table::CaptionSide",
                  "Clear",
@@ -4955,7 +4968,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "Contain",
                  "ContentVisibility",
                  "ContainerType",
-@@ -643,7 +730,10 @@
+@@ -643,7 +733,10 @@
                  "FontVariantLigatures",
                  "FontVariantNumeric",
                  "GridAutoFlow",
@@ -4966,7 +4979,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "ImageRendering",
                  "Inert",
                  "Interactivity",
-@@ -670,6 +760,8 @@
+@@ -670,6 +763,8 @@
                  "OverscrollBehavior",
                  "PageOrientation",
                  "PointerEvents",
@@ -4975,7 +4988,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "PositionTryOrder",
                  "PositionVisibility",
                  "PrintColorAdjust",
-@@ -681,11 +773,21 @@
+@@ -681,11 +776,21 @@
                  "ScrollSnapAlign",
                  "ScrollSnapAxis",
                  "ScrollSnapStop",
@@ -4997,7 +5010,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextBoxEdge",
                  "TextBoxTrim",
                  "TextDecorationLine",
-@@ -1159,7 +1261,6 @@
+@@ -1159,7 +1264,6 @@
  
      props.remove("overflow-wrap")
      props.remove("text-align")
@@ -5005,7 +5018,7 @@ diff -ruN a/properties/data.py b/properties/data.py
      props.remove("white-space-collapse")
      props.remove("text-wrap-mode")
      props.remove("word-break")
-@@ -1226,10 +1327,12 @@
+@@ -1226,10 +1330,12 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -5018,7 +5031,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              ]
              + PropertyRestrictions.shorthand(data, "padding")
              + PropertyRestrictions.shorthand(data, "margin")
-@@ -1238,6 +1341,7 @@
+@@ -1238,6 +1344,7 @@
              + PropertyRestrictions.spec(data, "css-text")
              + PropertyRestrictions.spec(data, "css-shapes")
              + PropertyRestrictions.spec(data, "css-text-decor")
@@ -5026,7 +5039,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          )
          props = props.union(PropertyRestrictions.svg_text_properties())
          props = props.union(PropertyRestrictions.webkit_text_properties())
-@@ -1261,15 +1365,18 @@
+@@ -1261,15 +1368,18 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -5045,7 +5058,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          )
          props = props.union(PropertyRestrictions.svg_text_properties())
          props = props.union(PropertyRestrictions.webkit_text_properties())
-@@ -1323,8 +1430,17 @@
+@@ -1323,8 +1433,17 @@
                  "cursor",
                  "direction",
                  "hyphens",
@@ -25643,7 +25656,7 @@ diff -ruN a/values/computed/border.rs b/values/computed/border.rs
 +pub type BorderClip = GenericBorderClip<BorderClipItem>;
 diff -ruN a/values/computed/box.rs b/values/computed/box.rs
 --- a/values/computed/box.rs	2026-11-11 19:55:57
-+++ b/values/computed/box.rs	2026-12-07 01:09:56
++++ b/values/computed/box.rs	2026-12-09 01:09:31
 @@ -10,20 +10,22 @@
  use crate::values::computed::{Context, Integer, Number, ToComputedValue};
  use crate::values::generics::GreaterThanOrEqualToOne;
@@ -25754,7 +25767,7 @@ diff -ruN a/values/computed/box.rs b/values/computed/box.rs
 +        // A value at or below zero (an extrapolated zoom) computes to 1, as `zoom: 0` does, not to the
 +        // `document` keyword that `0` stands for (WPT css-viewport `animations/zoom-interpolation`).
 +        let n = animated.max(0.0);
-+        if n == 0.0 { Zoom::ONE } else { Zoom(n) }
++        if n <= 1e-6 { Zoom::ONE } else { Zoom(n) }
      }
  }
  

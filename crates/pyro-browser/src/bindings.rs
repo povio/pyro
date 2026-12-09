@@ -2640,6 +2640,12 @@ fn frame_viewport_source(
             }
         }
         let mut viewport = layout.viewport().clone();
+        let owner_zoom = layout.effective_zoom(&dom, owner);
+        if owner_zoom > 0.0 && owner_zoom != 1.0 {
+            width /= owner_zoom;
+            height /= owner_zoom;
+            viewport.device_scale_factor *= owner_zoom;
+        }
         if let Some(scheme) = layout.frame_color_scheme(&dom, owner) {
             viewport.color_scheme = scheme;
         }
