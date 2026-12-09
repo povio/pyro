@@ -318,12 +318,15 @@ struct Block {
 
 impl Block {
     fn parse(text: &str) -> Block {
+        Self::parse_with_quirks(text, false)
+    }
+    fn parse_with_quirks(text: &str, quirks: bool) -> Block {
         let kept = if text.is_empty() {
             Vec::new()
         } else {
             parse_declarations(text).into_iter().filter(|d| unparsed(&d.name)).collect()
         };
-        Block { parsed: DeclarationBlock::parse(text), kept }
+        Block { parsed: DeclarationBlock::parse_with_quirks(text, quirks), kept }
     }
     fn names(&self) -> Vec<String> {
         let mut names = self.parsed.names();
@@ -371,6 +374,22 @@ impl StyleData {
         }
     }
 
+    fn quirks(&self) -> bool {
+        match &self.source {
+            StyleSource::Inline(el) => {
+                let dom = el.page.dom.borrow();
+                let doc = dom.node_document(el.id).unwrap_or_else(|_| el.page.document());
+                dom.is_quirks_mode(doc)
+            }
+            StyleSource::Rule { owner: SheetOwner::Node(hold, _), .. } => {
+                let dom = hold.page.dom.borrow();
+                let doc = dom.node_document(hold.id).unwrap_or_else(|_| hold.page.document());
+                dom.is_quirks_mode(doc)
+            }
+            _ => false,
+        }
+    }
+
     fn is_keyframe(&self) -> bool {
         matches!(&self.source, StyleSource::Rule { node, .. } if matches!(node.kind, RuleKind::Other { rule_type: 8, .. }))
     }
@@ -403,7 +422,7 @@ impl StyleData {
         if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).names(); }
         if self.is_private_block() { return PrivateBlock::parse(&text).names(); }
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).names(); }
-        self.font_block(&text).map_or_else(|| Block::parse(&text).names(), |block| block.names())
+        self.font_block(&text).map_or_else(|| Block::parse_with_quirks(&text, self.quirks()).names(), |block| block.names())
     }
 
     fn css_text(&self) -> String {
@@ -412,7 +431,7 @@ impl StyleData {
         if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).css_text(); }
         if self.is_private_block() { return PrivateBlock::parse(&text).css_text(); }
         if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).css_text(); }
-        self.font_block(&text).map_or_else(|| Block::parse(&text).css_with_typed(typed.as_ref()), |block| block.css_text())
+        self.font_block(&text).map_or_else(|| Block::parse_with_quirks(&text, self.quirks()).css_with_typed(typed.as_ref()), |block| block.css_text())
     }
     fn is_position_try(&self) -> bool {
         matches!(&self.source, StyleSource::Rule { node, .. } if matches!(&node.kind, RuleKind::Other { rule_type: 0, text } if text.borrow().starts_with("@position-try ")))
@@ -489,7 +508,7 @@ impl StyleData {
             let canonical = if signed {
                 match &self.source {
                     StyleSource::Inline(el) => el.page.dom.borrow().get_attribute(el.id, "style").ok().flatten().unwrap_or("").to_owned(),
-                    StyleSource::Rule { .. } => Block::parse(text).css_text(),
+                    StyleSource::Rule { .. } => Block::parse_with_quirks(text, self.quirks()).css_text(),
                     StyleSource::Computed(_) => return Ok(false),
                 }
             } else { text.to_owned() };
@@ -497,7 +516,7 @@ impl StyleData {
         }
         let edit = cache.as_mut().unwrap();
         let Some(slot) = edit.slot(name) else { return Ok(false) };
-        let Some(css) = declarations::declaration_text(name, value, important) else { return Ok(true) };
+        let Some(css) = declarations::declaration_text_with_quirks(name, value, important, self.quirks()) else { return Ok(true) };
         if !css.strip_prefix(name).is_some_and(|tail| tail.starts_with(':')) { return Ok(false) }
         if edit.canonical[edit.slots[slot].1.clone()] == css {
             // An unchanged public string may hide a typed-value change. Let the signed
@@ -698,7 +717,7 @@ impl StyleData {
         if unparsed(name) {
             return parse_declarations(&text).into_iter().find(|d| d.name == name).map(|d| d.value).unwrap_or_default();
         }
-        Self::relevant(&text, name).map(|text| DeclarationBlock::parse(&text).value(name)).unwrap_or_default()
+        Self::relevant(&text, name).map(|text| DeclarationBlock::parse_with_quirks(&text, self.quirks()).value(name)).unwrap_or_default()
     }
     /// `getPropertyPriority(name) == "important"`.
     fn important(&self, name: &str) -> bool {
@@ -709,7 +728,7 @@ impl StyleData {
         if unparsed(name) {
             return parse_declarations(&text).iter().any(|d| d.name == name && d.important);
         }
-        Self::relevant(&text, name).is_some_and(|text| DeclarationBlock::parse(&text).important(name))
+        Self::relevant(&text, name).is_some_and(|text| DeclarationBlock::parse_with_quirks(&text, self.quirks()).important(name))
     }
     /// The declarations of `text` as written, but those of no property.
     fn written(text: &str) -> Vec<Declaration> {
@@ -717,12 +736,12 @@ impl StyleData {
         decls.retain(|d| css_property(&d.name));
         decls
     }
-    fn signed_block(text: &str, known: Option<bool>) -> Option<Block> {
+    fn signed_block(text: &str, known: Option<bool>, quirks: bool) -> Option<Block> {
         match known {
             Some(false) => None,
-            Some(true) => Some(Block::parse(text)),
+            Some(true) => Some(Block::parse_with_quirks(text, quirks)),
             None if declarations::may_need_signed_zero_backing(text) => {
-                let block = Block::parse(text);
+                let block = Block::parse_with_quirks(text, quirks);
                 block.parsed.css_for_reparse().is_some().then_some(block)
             }
             None => None,
@@ -747,7 +766,8 @@ impl StyleData {
         prior: Option<TypedStyleValues>, from_object: bool,
     ) -> JsResult<String> {
         let inline_cascade = self.compute_inline_url_cascade(name, value, important);
-        let mut block = Block::parse(text);
+        let quirks = self.quirks();
+        let mut block = Block::parse_with_quirks(text, quirks);
         let mut typed = prior.as_ref().map_or_else(Vec::new, |v| v.as_ref().clone());
         let old = typed.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap_or_else(|| block.parsed.value(name));
         let changed = if unparsed(name) {
@@ -762,7 +782,7 @@ impl StyleData {
         } else if value.is_empty() {
             block.parsed.remove(name)
         } else {
-            let Some(changed) = block.parsed.set(name, value, important) else { return Ok(old) };
+            let Some(changed) = block.parsed.set_with_quirks(name, value, important, quirks) else { return Ok(old) };
             changed
         };
         typed.retain(|(n, _)| (from_object && n == name) || !declarations::overlaps(n, name));
@@ -871,12 +891,13 @@ impl StyleData {
                 }
             }
         }
+        let quirks = self.quirks();
         let mut incoming = None;
-        let mut signed = Self::signed_block(&text, known);
+        let mut signed = Self::signed_block(&text, known, quirks);
         if signed.is_none() && !unparsed(name) && may_need_backing {
             let mut declaration = DeclarationBlock::parse("");
-            if declaration.set(name, value, important).is_none() { return Ok(()); }
-            if declaration.css_for_reparse().is_some() { signed = Some(Block::parse(&text)); }
+            if declaration.set_with_quirks(name, value, important, quirks).is_none() { return Ok(()); }
+            if declaration.css_for_reparse().is_some() { signed = Some(Block::parse_with_quirks(&text, quirks)); }
             incoming = Some(declaration);
         }
         if let Some(mut block) = signed {
@@ -891,7 +912,7 @@ impl StyleData {
                     None => block.kept.push(Declaration { name: name.into(), value: value.into(), important }),
                 }
             } else {
-                match block.parsed.set(name, value, important) {
+                match block.parsed.set_with_quirks(name, value, important, quirks) {
                     Some(true) => {}
                     Some(false) if inline_cascade.is_some() => {}
                     _ => return Ok(()),
@@ -912,8 +933,8 @@ impl StyleData {
         }
         let decls = Self::written(&text);
         if decls.iter().any(|d| d.name != name && !unparsed(&d.name) && declarations::overlaps(&d.name, name)) {
-            let mut block = Block::parse(&text);
-            return match block.parsed.set(name, value, important) {
+            let mut block = Block::parse_with_quirks(&text, quirks);
+            return match block.parsed.set_with_quirks(name, value, important, quirks) {
                 Some(true) => self.write_with_url(&block, inline_cascade),
                 Some(false) if inline_cascade.is_some() => self.write_with_url(&block, inline_cascade),
                 _ => Ok(()),
@@ -921,7 +942,7 @@ impl StyleData {
         }
         let declaration = match incoming {
             Some(block) => block.css_text(),
-            None => match declarations::declaration_text(name, value, important) {
+            None => match declarations::declaration_text_with_quirks(name, value, important, quirks) {
                 Some(css) => css,
                 None => return Ok(()),
             },
@@ -980,7 +1001,8 @@ impl StyleData {
             return Ok(String::new());
         }
         let inline_cascade = self.compute_inline_url_cascade(name, "", false);
-        if let Some(mut block) = Self::signed_block(&text, known) {
+        let quirks = self.quirks();
+        if let Some(mut block) = Self::signed_block(&text, known, quirks) {
             let old = if unparsed(name) {
                 let Some(i) = block.kept.iter().position(|d| d.name == name) else { return Ok(String::new()) };
                 block.kept.remove(i).value
@@ -1003,12 +1025,12 @@ impl StyleData {
             return Ok(String::new());
         }
         if decls.iter().all(|d| d.name == name || unparsed(&d.name) || !declarations::overlaps(&d.name, name)) {
-            let old = Self::relevant(&text, name).map(|t| DeclarationBlock::parse(&t).value(name)).unwrap_or_default();
+            let old = Self::relevant(&text, name).map(|t| DeclarationBlock::parse_with_quirks(&t, quirks).value(name)).unwrap_or_default();
             decls.retain(|d| d.name != name);
             self.write_text(&text, serialize_declarations(&decls), inline_cascade)?;
             return Ok(old);
         }
-        let mut block = Block::parse(&text);
+        let mut block = Block::parse_with_quirks(&text, quirks);
         let old = block.parsed.value(name);
         if block.parsed.remove(name) {
             self.write_with_url(&block, inline_cascade)?;
@@ -1030,7 +1052,7 @@ impl StyleData {
             return self.write_raw(DeclarationBlock::parse_in_rule(text, rule).source_text());
         }
         if let Some(block) = self.font_block(text) { return self.write_raw(block.css_text()); }
-        self.write(&Block::parse(text))
+        self.write(&Block::parse_with_quirks(text, self.quirks()))
     }
 }
 

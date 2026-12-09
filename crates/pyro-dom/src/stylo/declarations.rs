@@ -57,16 +57,22 @@ impl DeclarationBlock {
     /// The declarations of `text` (a `style` attribute or a rule's block);
     /// invalid ones are dropped.
     pub fn parse(text: &str) -> DeclarationBlock {
+        Self::parse_with_quirks(text, false)
+    }
+
+    /// Like [`Self::parse`], parsing in `QuirksMode::Quirks` when `quirks` is true.
+    pub fn parse_with_quirks(text: &str, quirks: bool) -> DeclarationBlock {
         if text.trim().is_empty() {
             return DeclarationBlock(PropertyDeclarationBlock::new());
         }
         super::enable_features();
         let url = url_data();
+        let mode = if quirks { QuirksMode::Quirks } else { QuirksMode::NoQuirks };
         DeclarationBlock(style::properties::parse_style_attribute(
             text,
             &url,
             None,
-            QuirksMode::NoQuirks,
+            mode,
             CssRuleType::Style,
         ))
     }
@@ -111,7 +117,11 @@ impl DeclarationBlock {
     /// `None`: `name` is no property or `value` is invalid for it, and the
     /// block is unchanged; else whether the block changed.
     pub fn set(&mut self, name: &str, value: &str, important: bool) -> Option<bool> {
-        self.set_in_rule(name, value, important, CssRuleType::Style)
+        self.set_with_quirks(name, value, important, false)
+    }
+
+    pub fn set_with_quirks(&mut self, name: &str, value: &str, important: bool, quirks: bool) -> Option<bool> {
+        self.set_in_rule_with_quirks(name, value, important, CssRuleType::Style, quirks)
     }
 
     pub fn set_page(&mut self, name: &str, value: &str, important: bool) -> Option<bool> {
@@ -119,11 +129,23 @@ impl DeclarationBlock {
     }
 
     pub fn set_in_rule(&mut self, name: &str, value: &str, important: bool, rule: CssRuleType) -> Option<bool> {
+        self.set_in_rule_with_quirks(name, value, important, rule, false)
+    }
+
+    fn set_in_rule_with_quirks(
+        &mut self,
+        name: &str,
+        value: &str,
+        important: bool,
+        rule: CssRuleType,
+        quirks: bool,
+    ) -> Option<bool> {
         let id = property_id(name)?;
         if !id.allowed_in_rule(rule.into()) { return None; }
         super::enable_features();
         let mut source = SourcePropertyDeclaration::default();
         let url = url_data();
+        let mode = if quirks { QuirksMode::Quirks } else { QuirksMode::NoQuirks };
         style::properties::parse_one_declaration_into(
             &mut source,
             id,
@@ -132,7 +154,7 @@ impl DeclarationBlock {
             &url,
             None,
             ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
+            mode,
             rule,
         )
         .ok()?;
@@ -293,8 +315,12 @@ fn more_than_six_digits(bytes: &[u8]) -> bool {
 /// serializes (`margin: 1px 2px;`, `color: rgb(255, 0, 0);`); `None` when
 /// `name` is no property or `value` is invalid for it.
 pub fn declaration_text(name: &str, value: &str, important: bool) -> Option<String> {
+    declaration_text_with_quirks(name, value, important, false)
+}
+
+pub fn declaration_text_with_quirks(name: &str, value: &str, important: bool, quirks: bool) -> Option<String> {
     let mut block = DeclarationBlock(PropertyDeclarationBlock::new());
-    block.set(name, value, important)?;
+    block.set_with_quirks(name, value, important, quirks)?;
     Some(block.css_text())
 }
 
