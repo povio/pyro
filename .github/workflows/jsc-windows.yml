@@ -37,12 +37,14 @@ jobs:
           }
           $patchHash = ([System.BitConverter]::ToString($sha.ComputeHash($ms.ToArray())) -replace '-', '').ToLowerInvariant().Substring(0, 12)
           $scriptHash = (Get-FileHash scripts/jsc/build-windows.ps1 -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 8)
-          "dir=$($rev.Substring(0, 12))-$patchHash" >> $env:GITHUB_OUTPUT
+          $dir = "$($rev.Substring(0, 12))-$patchHash"
+          "dir=$dir" >> $env:GITHUB_OUTPUT
           "script=$scriptHash" >> $env:GITHUB_OUTPUT
+          "path=$(Join-Path $env:LOCALAPPDATA "pyro\jsc\$dir")" >> $env:GITHUB_OUTPUT
       - uses: actions/cache/restore@v4
         id: cache
         with:
-          path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
+          path: ${{ steps.key.outputs.path }}
           key: patched-jsc-static-windows-x64-${{ steps.key.outputs.dir }}-${{ steps.key.outputs.script }}
       - uses: actions/cache/restore@v4
         if: steps.cache.outputs.cache-hit != 'true'
@@ -89,7 +91,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.cache.outputs.cache-hit != 'true'
         with:
-          path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
+          path: ${{ steps.key.outputs.path }}
           key: patched-jsc-static-windows-x64-${{ steps.key.outputs.dir }}-${{ steps.key.outputs.script }}
       - name: Check the build
         shell: pwsh
@@ -104,5 +106,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: patched-jsc-windows-x64
-          path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
+          path: ${{ steps.key.outputs.path }}
           if-no-files-found: error
