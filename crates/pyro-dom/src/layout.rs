@@ -9781,7 +9781,17 @@ impl Layout {
                 };
                 // A box with `position-try-fallbacks` may be laid out with a fallback option's insets in
                 // place of its own: the layout engine reports the ones in use.
-                if self.has_position_try_fallbacks(dom, el) {
+                // Likewise, an out-of-flow grid item's containing block is its grid area.
+                let is_oof_grid_item = ancestor.is_some_and(|a| {
+                    matches!(self.computed(dom, a).display, Display::Grid) && {
+                        let mut p = flat_parent_element(dom, el);
+                        while let Some(node) = p.filter(|&n| self.computed(dom, n).display_contents) {
+                            p = flat_parent_element(dom, node);
+                        }
+                        p == Some(a)
+                    }
+                });
+                if is_oof_grid_item || self.has_position_try_fallbacks(dom, el) {
                     let used = self.synced_geometry_source(dom)
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|used| used.ends_with("px"));
