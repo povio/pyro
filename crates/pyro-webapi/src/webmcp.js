@@ -163,12 +163,16 @@
     get outputSchema() { return slotOf(toolStates, this, 'Tool', 'outputSchema').outputSchema; }
     get window() {
       const st = slotOf(toolStates, this, 'Tool', 'window');
-      return native.windowProxyById(st.targetPageId);
+      return native.windowProxyById(st.targetPageId, st.callerPageId || 0);
     }
     get origin() { return slotOf(toolStates, this, 'Tool', 'origin').origin; }
     get annotations() { return slotOf(toolStates, this, 'Tool', 'annotations').annotations; }
   }
   tag(Tool, 'Tool');
+  native.setToolLookup((obj) => {
+    const d = toolStates.get(obj);
+    return d ? [d.targetPageId, d.toolId, d.origin, d.name] : null;
+  });
   for (const prop of ['name', 'title', 'description', 'inputSchema', 'outputSchema', 'window', 'origin', 'annotations']) {
     enumerable(Tool, prop);
   }
@@ -391,6 +395,7 @@
 
         let resolve;
         const promise = new PromiseC((res) => { resolve = res; });
+        const callerPageId = native.entryPageId();
         const rawTools = native.collectTools(st.doc, fromOrigins);
         native.queueTask(st.doc, () => {
           const tools = [];
@@ -411,6 +416,7 @@
               inputSchema,
               outputSchema,
               targetPageId: raw.targetPageId,
+              callerPageId,
               origin: raw.origin,
               annotations,
             }));
@@ -437,7 +443,7 @@
         if (!native.isAllowed(st.doc)) {
           return PromiseC.reject(domErr('NotAllowedError', 'WebMCP is not allowed by permissions policy.'));
         }
-        const td = toolStates.get(tool);
+        const td = toolStates.get(tool) || native.getToolData(tool);
         if (!td) {
           return PromiseC.reject(new TypeErrorC("Failed to execute 'executeTool' on 'ModelContext': parameter 1 is not of type 'Tool'."));
         }
