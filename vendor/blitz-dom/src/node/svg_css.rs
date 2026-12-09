@@ -2952,6 +2952,33 @@ impl<'a> Writer<'a> {
             }
             None => None,
         };
+        let preline_rotate = if is_svg
+            && tag == "text"
+            && combining_clusters.is_none()
+            && text_length_list_markup.is_none()
+            && shape_inside_inner.is_none()
+            && inline_size_inner.is_none()
+            && let Some(ref style) = styles
+            && style.get_inherited_text().white_space_collapse != style::computed_values::white_space_collapse::T::Collapse
+            && node.children.len() == 1
+            && let Some(NodeData::Text(text_data)) = Some(&node.tree()[node.children[0]].data)
+            && text_data.content.contains('\n')
+            && style.get_inherited_box().writing_mode != style::computed_values::writing_mode::T::HorizontalTb
+            && !super::svg_text_layout::has_upright_vertical_chars(&text_data.content)
+        {
+            let parse_num = |name: &str| -> f64 {
+                data.attr(markup5ever::LocalName::from(name))
+                    .and_then(|v| v.split(|c: char| c == ',' || c.is_ascii_whitespace()).next())
+                    .and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            rewrites.retain(|r| r.name != "writing-mode");
+            rewrites.push(Rewrite { name: "writing-mode", value: Some("horizontal-tb".into()), in_style: true });
+            Some((parse_num("x"), parse_num("y")))
+        } else {
+            None
+        };
+        let inline_size_rotate = inline_size_rotate.or(preline_rotate);
         let bidi_text_markup = if is_svg
             && tag == "text"
             && combining_clusters.is_none()
@@ -3652,6 +3679,15 @@ impl<'a> Writer<'a> {
                     let base_x = parse_num("x");
                     let base_y = parse_num("y");
                     let vertical = style.get_inherited_box().writing_mode != style::computed_values::writing_mode::T::HorizontalTb;
+                    let rotate_latin = preline_rotate.is_some();
+                    let central_shift = if rotate_latin
+                        && style.get_inherited_box().text_orientation
+                            != style::properties::longhands::text_orientation::computed_value::T::Sideways
+                    {
+                        0.3 * font_size
+                    } else {
+                        0.0
+                    };
                     let collapse_spaces = matches!(
                         style.get_inherited_text().white_space_collapse,
                         style::computed_values::white_space_collapse::T::PreserveBreaks
@@ -3662,8 +3698,13 @@ impl<'a> Writer<'a> {
                         } else {
                             raw_line.to_string()
                         };
-                        let lx = if vertical { base_x - (i as f64) * line_step } else { base_x };
-                        let ly = if vertical { base_y } else { base_y + (i as f64) * line_step };
+                        let (lx, ly) = if rotate_latin {
+                            (base_x, base_y + central_shift + (i as f64) * line_step)
+                        } else if vertical {
+                            (base_x - (i as f64) * line_step, base_y)
+                        } else {
+                            (base_x, base_y + (i as f64) * line_step)
+                        };
                         let _ = write!(self.out, "<tspan x=\"{}\" y=\"{}\">", num(lx), num(ly));
                         let _ = encode_text_to_string(&line, &mut self.out);
                         self.out.push_str("</tspan>");

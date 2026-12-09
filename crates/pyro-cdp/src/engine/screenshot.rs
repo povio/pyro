@@ -247,6 +247,7 @@ fn layout_key(url: &str, options: &pyro_render::FetchOptions, client: &str) -> p
     let kind = match options.destination {
         pyro_render::Destination::Font => pyro_dom::layout::SubresourceKind::Font,
         pyro_render::Destination::Style => pyro_dom::layout::SubresourceKind::Style,
+        pyro_render::Destination::Document => pyro_dom::layout::SubresourceKind::Document,
         _ => pyro_dom::layout::SubresourceKind::Image,
     };
     pyro_dom::layout::LayoutBodyKey::new(client, url, &layout, kind)
@@ -417,33 +418,29 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
         });
         return;
     }
-    // pyro: what the document's own layout fetched (an image, a font, an imported sheet: the same
-    // request, `layout_key`) is used as it is, with the final URL, tainting and policy stored
-    // with it, as Chrome paints what the document loaded (settle stage B). One failure state: what
-    // the document's layout failed to fetch is a failure here too.
-    // External `<use>` resource documents (`Destination::Document`) may be HTML/XML, whereas
-    // `required_images` fetches them as `ResourceKind::Image` which rejects non-SVG MIME types.
-    if dest != pyro_render::Destination::Document {
-        if bodies.as_ref().is_some_and(|bodies| bodies.has_blocked(&key)) {
-            done(Err(pyro_net::csp::BLOCKED_BY_CSP.into()));
-            return;
-        }
-        if bodies.as_ref().is_some_and(|bodies| bodies.has_failed(&key)) {
-            done(Err("the document's own fetch of it failed".into()));
-            return;
-        }
-        if let Some(body) = bodies.as_ref().and_then(|bodies| bodies.get(&key)) {
-            // pyro: the stored tainting, as it is.
-            let opaque = body.opaque;
-            done(Ok(pyro_render::Fetched {
-                body: body.bytes.clone(),
-                url: body.final_url.clone(),
-                opaque,
-                referrer_policy: body.referrer_policy.clone(),
-                content_dpr: body.content_dpr(),
-            }));
-            return;
-        }
+    // pyro: what the document's own layout fetched (an image, a font, an imported sheet, or an
+    // external `<use>` document: the same request, `layout_key`) is used as it is, with the final
+    // URL, tainting and policy stored with it, as Chrome paints what the document loaded (settle
+    // stage B). One failure state: what the document's layout failed to fetch is a failure here too.
+    if bodies.as_ref().is_some_and(|bodies| bodies.has_blocked(&key)) {
+        done(Err(pyro_net::csp::BLOCKED_BY_CSP.into()));
+        return;
+    }
+    if bodies.as_ref().is_some_and(|bodies| bodies.has_failed(&key)) {
+        done(Err("the document's own fetch of it failed".into()));
+        return;
+    }
+    if let Some(body) = bodies.as_ref().and_then(|bodies| bodies.get(&key)) {
+        // pyro: the stored tainting, as it is.
+        let opaque = body.opaque;
+        done(Ok(pyro_render::Fetched {
+            body: body.bytes.clone(),
+            url: body.final_url.clone(),
+            opaque,
+            referrer_policy: body.referrer_policy.clone(),
+            content_dpr: body.content_dpr(),
+        }));
+        return;
     }
     // pyro: the document's own fetch it waited for ended with no body kept: that is its answer
     // (never the same request again beside it).
@@ -1088,6 +1085,7 @@ impl EngineHost {
             || !dom.video_cues().is_empty()
             || !dom.animation_frame().elements.is_empty()
             || !dom.render_paint_worklets().is_empty()
+            || !dom.image_anim_times().is_empty()
         {
             return None;
         }
@@ -1099,7 +1097,7 @@ impl EngineHost {
         let background = self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override);
         let clip_key = clip.map(pyro_dom::snapshot::render_key);
         let visited = self.thread.browser.visited_urls(pid);
-        let hit = super::blitz_geometry::cached_page_scene_hash(&dom, area, background, clip_key, &visited)?;
+        let hit = super::blitz_geometry::cached_page_scene_hash(&dom, area, background, clip_key, &visited, dom.document_now_ms())?;
         if self.pdf_fetching(pid) {
             return None;
         }
@@ -1122,6 +1120,7 @@ impl EngineHost {
             || !dom.video_cues().is_empty()
             || !dom.animation_frame().elements.is_empty()
             || !dom.render_paint_worklets().is_empty()
+            || !dom.image_anim_times().is_empty()
         {
             return None;
         }
@@ -1143,7 +1142,7 @@ impl EngineHost {
     ) -> Option<Result<pyro_render::Painted, String>> {
         let (dom, background, visited) = self.live_paint_inputs(pid)?;
         let clip_key = clip.map(pyro_dom::snapshot::render_key);
-        let painted = super::blitz_geometry::paint_page(&dom, area, background, clip_key, &visited)?;
+        let painted = super::blitz_geometry::paint_page(&dom, area, background, clip_key, &visited, dom.document_now_ms())?;
         // If syncing triggered a new background network fetch, fall back so PageFetcher waits for it.
         if self.pdf_fetching(pid) {
             return None;
@@ -1153,7 +1152,7 @@ impl EngineHost {
 
     fn try_paint_live_viewport(&self, pid: PageId) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
         let (dom, background, visited) = self.live_paint_inputs(pid)?;
-        let paint = super::blitz_geometry::paint_viewport_capture(&dom, background, &visited)?;
+        let paint = super::blitz_geometry::paint_viewport_capture(&dom, background, &visited, dom.document_now_ms())?;
         if self.pdf_fetching(pid) {
             return None;
         }

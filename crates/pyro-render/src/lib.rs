@@ -890,6 +890,7 @@ pub struct LivePaintOptions {
     pub scroll_y: f64,
     pub background: Option<[u8; 4]>,
     pub clip: Option<u64>,
+    pub image_time_ms: f64,
 }
 
 /// Metadata stored on the browser thread's `Mirror` for the last `Area::Viewport`
@@ -5602,6 +5603,7 @@ impl Renderer {
             || meta.background != opts.background
             || meta.geometry_generation != current_geo_gen
             || meta.sheet_generation != sheet_generation
+            || m.doc.has_animated_images()
         {
             return None;
         }
@@ -5900,6 +5902,7 @@ impl Renderer {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let clip = opts.clip.and_then(|k| m.node(k));
         let doc = &mut m.doc;
+        doc.set_image_time_ms(opts.image_time_ms);
         if doc.clear_content_visibility_forcing() {
             crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
         }
@@ -6061,6 +6064,9 @@ impl Renderer {
         opts: &LivePaintOptions,
     ) -> Option<(u64, u32, u32)> {
         let m = self.mirrors.get(&page)?;
+        if m.doc.has_animated_images() {
+            return None;
+        }
         let cached = m.cached_scene_hash?;
         let geo_gen = m.doc.root_node().tree().geometry_generation();
         let page_dark = m.doc.page_color_scheme_is_dark();

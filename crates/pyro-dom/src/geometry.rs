@@ -211,6 +211,8 @@ pub enum SubresourceKind {
     Font,
     /// An `@import`ed sheet.
     Style,
+    /// An external SVG `<use>` resource document (HTML or XML).
+    Document,
 }
 
 /// pyro: what a sub-resource request of a geometry source carries beyond its URL, as a CSS

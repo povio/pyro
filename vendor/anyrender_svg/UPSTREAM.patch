@@ -1440,7 +1440,7 @@ index 3370fa2..0daa95d 100644
      fn fill_rule_does_not_control_clipping() {
          assert_eq!(clip_rule("", r#"fill-rule="evenodd""#), Fill::NonZero);
 diff --git a/src/render.rs b/src/render.rs
-index 2e9e1c4..4208593 100644
+index 2e9e1c4..c9aef27 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -2,112 +2,232 @@
@@ -1768,7 +1768,7 @@ index 2e9e1c4..4208593 100644
                              scene.draw_image(image.as_ref(), image_ts);
                          }
  
-@@ -135,30 +254,1332 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -135,32 +254,1414 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                          }
                      }
                      usvg::ImageKind::SVG(svg) => {
@@ -1817,8 +1817,8 @@ index 2e9e1c4..4208593 100644
                      text.flattened(),
 -                    Affine::IDENTITY,
 +                    base,
-+                    global_transform,
-+                    error_handler,
+                     global_transform,
+                     error_handler,
 +                    ctx,
 +                );
 +                scene.pop_layer();
@@ -1925,8 +1925,8 @@ index 2e9e1c4..4208593 100644
 +                    inner,
 +                    transform,
 +                    inner_transform,
-                     global_transform,
-                     error_handler,
++                    global_transform,
++                    error_handler,
 +                    ctx,
 +                    Some(&draw),
 +                );
@@ -1939,7 +1939,7 @@ index 2e9e1c4..4208593 100644
 +                    &draw.1,
 +                    None,
 +                    None,
-                 );
++                );
 +                emit_backdrop_draw(scene, &(draw.0, draw.1, draw.2));
 +                render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
 +                scene.pop_layer();
@@ -2004,12 +2004,18 @@ index 2e9e1c4..4208593 100644
 +    let filters = filter_layers(g, ts);
 +
 +    let clip_shapes = g.clip_path().and_then(|clip| clip_shapes(clip, ts));
-+    let simple_clip = clip_shapes
++    let mut simple_clip = clip_shapes
 +        .as_ref()
 +        .filter(|shapes| shapes.len() == 1)
 +        .map(|shapes| shapes[0].clone());
 +    let complex_clip = g.clip_path().filter(|_| simple_clip.is_none());
 +    let mask = g.mask();
++    if let Some((_, clip_ts, clip_path)) = &simple_clip
++        && let Some(clip_rect) = path_rect(clip_path)
++        && clip_is_redundant(g, base, global_transform, *clip_ts, clip_rect)
++    {
++        simple_clip = None;
++    }
 +
 +    #[allow(deprecated)]
 +    let blends = mix != Mix::Normal || alpha < 1.0 || g.isolate();
@@ -2068,9 +2074,9 @@ index 2e9e1c4..4208593 100644
 +        if let (Some(shapes), false, None, true) = (&clip_shapes, blends, mask, filters.is_empty()) {
 +            if fill_clip_shapes(scene, g, base, global_transform, shapes, ctx) {
 +                return;
-             }
-         }
-     }
++            }
++        }
++    }
 +
 +    // One shape clipping the group (with its opacity and blend mode): one
 +    // layer, as upstream (a clip layer composites a level apart).
@@ -2390,6 +2396,80 @@ index 2e9e1c4..4208593 100644
 +/// of its clip path's shapes, drawn as the shapes filled with the rectangle's
 +/// paint, in order (several only with an opaque colour, whose overlaps then
 +/// look as the union's). `false` (nothing drawn) for any other group.
++/// pyro: unwraps single-child plain group wrappers to find a single path (e.g. a `<marker>`'s
++/// viewBox transform group inside its clip group).
++fn single_clippable_path(g: &usvg::Group) -> Option<&Path> {
++    let mut cur = g;
++    loop {
++        match cur.children() {
++            [Node::Path(path)] => return Some(path),
++            [Node::Group(child)]
++                if child.clip_path().is_none()
++                    && child.mask().is_none()
++                    && child.filters().is_empty()
++                    && child.opacity().get() == 1.0
++                    && child.blend_mode() == usvg::BlendMode::Normal
++                    && !child.isolate() =>
++            {
++                cur = child;
++            }
++            _ => return None,
++        }
++    }
++}
++
++/// pyro: whether every visible leaf path inside `g` has no stroke and lies completely within
++/// `clip_rect` in `clip_ts` space, making the clip layer a geometric no-op (avoids double-AA).
++fn clip_is_redundant(
++    g: &usvg::Group,
++    base: Affine,
++    global_transform: Affine,
++    clip_ts: Affine,
++    clip_rect: Rect,
++) -> bool {
++    if clip_ts.determinant().abs() < 1e-12 {
++        return false;
++    }
++    let to_clip = clip_ts.inverse() * global_transform * base;
++    fn check(group: &usvg::Group, to_clip: Affine, clip_rect: Rect) -> bool {
++        for node in group.children() {
++            match node {
++                Node::Path(path) => {
++                    if !path.is_visible() {
++                        continue;
++                    }
++                    if path.stroke().is_some() {
++                        return false;
++                    }
++                    let bb = path.bounding_box();
++                    let r = Rect::new(bb.left() as f64, bb.top() as f64, bb.right() as f64, bb.bottom() as f64);
++                    let mapped = (to_clip * util::to_affine(&path.abs_transform())).transform_rect_bbox(r);
++                    if mapped.x0 < clip_rect.x0 - 1e-4
++                        || mapped.y0 < clip_rect.y0 - 1e-4
++                        || mapped.x1 > clip_rect.x1 + 1e-4
++                        || mapped.y1 > clip_rect.y1 + 1e-4
++                    {
++                        return false;
++                    }
++                }
++                Node::Group(sub) => {
++                    if !sub.filters().is_empty()
++                        || sub.mask().is_some()
++                        || sub.clip_path().is_some()
++                        || holds_foreign_object(sub)
++                        || !check(sub, to_clip, clip_rect)
++                    {
++                        return false;
++                    }
++                }
++                Node::Text(_) | Node::Image(_) => return false,
++            }
++        }
++        true
++    }
++    check(g, to_clip, clip_rect)
++}
++
 +fn fill_clip_shapes<S: PaintScene>(
 +    scene: &mut S,
 +    g: &usvg::Group,
@@ -2398,7 +2478,7 @@ index 2e9e1c4..4208593 100644
 +    shapes: &[(Fill, Affine, BezPath)],
 +    ctx: &Ctx,
 +) -> bool {
-+    let [Node::Path(path)] = g.children() else {
++    let Some(path) = single_clippable_path(g) else {
 +        return false;
 +    };
 +    let Some(fill) = path.fill() else {
@@ -2638,8 +2718,8 @@ index 2e9e1c4..4208593 100644
 +                    Color::BLACK,
 +                    None,
 +                    &util::to_bez_path(path),
-+                );
-+            }
+                 );
+             }
 +            Node::Text(text) => draw_clip_shapes(scene, text.flattened(), clip_ts, rect),
 +            Node::Group(g) => match g.clip_path() {
 +                // A shape clipped by its own clip path is drawn in a layer of
@@ -2662,10 +2742,10 @@ index 2e9e1c4..4208593 100644
 +                None => draw_clip_shapes(scene, g, clip_ts, rect),
 +            },
 +            Node::Image(_) => {}
-+        }
-+    }
-+}
-+
+         }
+     }
+ }
+ 
 +/// pyro: multiplies what was drawn in the current (isolated) layer by `mask`:
 +/// its content (within its rectangle) is rendered offscreen at the scene's
 +/// resolution over `rect`, turned into coverage by luminance or alpha, and
@@ -3101,10 +3181,12 @@ index 2e9e1c4..4208593 100644
 +            .map(|(image, ts)| (Paint::Image(image), ts)),
 +        paint => util::to_brush(paint, opacity),
 +    }
- }
- 
++}
++
  fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
-@@ -168,9 +1589,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+     scene: &mut S,
+     error_handler: &mut F,
+@@ -168,9 +1669,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
      transform: Affine,
      local_path: &BezPath,
      node: &Node,
@@ -3119,7 +3201,7 @@ index 2e9e1c4..4208593 100644
              scene.fill(
                  match fill.rule() {
                      usvg::FillRule::NonZero => Fill::NonZero,
-@@ -181,31 +1606,69 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -181,31 +1686,69 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                  Some(brush_transform),
                  local_path,
              );

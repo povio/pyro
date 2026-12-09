@@ -483,12 +483,18 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     let filters = filter_layers(g, ts);
 
     let clip_shapes = g.clip_path().and_then(|clip| clip_shapes(clip, ts));
-    let simple_clip = clip_shapes
+    let mut simple_clip = clip_shapes
         .as_ref()
         .filter(|shapes| shapes.len() == 1)
         .map(|shapes| shapes[0].clone());
     let complex_clip = g.clip_path().filter(|_| simple_clip.is_none());
     let mask = g.mask();
+    if let Some((_, clip_ts, clip_path)) = &simple_clip
+        && let Some(clip_rect) = path_rect(clip_path)
+        && clip_is_redundant(g, base, global_transform, *clip_ts, clip_rect)
+    {
+        simple_clip = None;
+    }
 
     #[allow(deprecated)]
     let blends = mix != Mix::Normal || alpha < 1.0 || g.isolate();
@@ -869,6 +875,80 @@ fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
 /// of its clip path's shapes, drawn as the shapes filled with the rectangle's
 /// paint, in order (several only with an opaque colour, whose overlaps then
 /// look as the union's). `false` (nothing drawn) for any other group.
+/// pyro: unwraps single-child plain group wrappers to find a single path (e.g. a `<marker>`'s
+/// viewBox transform group inside its clip group).
+fn single_clippable_path(g: &usvg::Group) -> Option<&Path> {
+    let mut cur = g;
+    loop {
+        match cur.children() {
+            [Node::Path(path)] => return Some(path),
+            [Node::Group(child)]
+                if child.clip_path().is_none()
+                    && child.mask().is_none()
+                    && child.filters().is_empty()
+                    && child.opacity().get() == 1.0
+                    && child.blend_mode() == usvg::BlendMode::Normal
+                    && !child.isolate() =>
+            {
+                cur = child;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// pyro: whether every visible leaf path inside `g` has no stroke and lies completely within
+/// `clip_rect` in `clip_ts` space, making the clip layer a geometric no-op (avoids double-AA).
+fn clip_is_redundant(
+    g: &usvg::Group,
+    base: Affine,
+    global_transform: Affine,
+    clip_ts: Affine,
+    clip_rect: Rect,
+) -> bool {
+    if clip_ts.determinant().abs() < 1e-12 {
+        return false;
+    }
+    let to_clip = clip_ts.inverse() * global_transform * base;
+    fn check(group: &usvg::Group, to_clip: Affine, clip_rect: Rect) -> bool {
+        for node in group.children() {
+            match node {
+                Node::Path(path) => {
+                    if !path.is_visible() {
+                        continue;
+                    }
+                    if path.stroke().is_some() {
+                        return false;
+                    }
+                    let bb = path.bounding_box();
+                    let r = Rect::new(bb.left() as f64, bb.top() as f64, bb.right() as f64, bb.bottom() as f64);
+                    let mapped = (to_clip * util::to_affine(&path.abs_transform())).transform_rect_bbox(r);
+                    if mapped.x0 < clip_rect.x0 - 1e-4
+                        || mapped.y0 < clip_rect.y0 - 1e-4
+                        || mapped.x1 > clip_rect.x1 + 1e-4
+                        || mapped.y1 > clip_rect.y1 + 1e-4
+                    {
+                        return false;
+                    }
+                }
+                Node::Group(sub) => {
+                    if !sub.filters().is_empty()
+                        || sub.mask().is_some()
+                        || sub.clip_path().is_some()
+                        || holds_foreign_object(sub)
+                        || !check(sub, to_clip, clip_rect)
+                    {
+                        return false;
+                    }
+                }
+                Node::Text(_) | Node::Image(_) => return false,
+            }
+        }
+        true
+    }
+    check(g, to_clip, clip_rect)
+}
+
 fn fill_clip_shapes<S: PaintScene>(
     scene: &mut S,
     g: &usvg::Group,
@@ -877,7 +957,7 @@ fn fill_clip_shapes<S: PaintScene>(
     shapes: &[(Fill, Affine, BezPath)],
     ctx: &Ctx,
 ) -> bool {
-    let [Node::Path(path)] = g.children() else {
+    let Some(path) = single_clippable_path(g) else {
         return false;
     };
     let Some(fill) = path.fill() else {

@@ -9983,7 +9983,28 @@ impl ElementCx<'_, '_> {
         let x = x + x_offset.px() as f64;
         let y = y + y_offset.px() as f64;
 
-        let viewport = svg_viewport_affine(svg, paint_size.width, paint_size.height);
+        // SVG 2 / CSS Images 3: an SVG-as-an-image (`<img>`, `<object>`, `<embed>`) without a
+        // `viewBox` synthesizes one per non-percentage axis unless either declared dimension is 0.
+        let viewport = if self.element.name.local != local_name!("svg")
+            && svg.intrinsic_dimensions.view_box.is_none()
+            && (svg.intrinsic_width().is_some()
+                || svg.intrinsic_height().is_some()
+                || svg.intrinsic_dimensions.width.is_some_and(|l| l.number == 0.0)
+                || svg.intrinsic_dimensions.height.is_some_and(|l| l.number == 0.0))
+        {
+            if svg.intrinsic_dimensions.width.is_some_and(|l| l.number == 0.0)
+                || svg.intrinsic_dimensions.height.is_some_and(|l| l.number == 0.0)
+            {
+                Affine::scale(f64::from(units))
+            } else {
+                let unit_scale = f64::from(units);
+                let sx = svg.intrinsic_width().filter(|&w| w > 0.0).map_or(unit_scale, |w| f64::from(paint_size.width / w));
+                let sy = svg.intrinsic_height().filter(|&h| h > 0.0).map_or(unit_scale, |h| f64::from(paint_size.height / h));
+                Affine::scale_non_uniform(sx, sy)
+            }
+        } else {
+            svg_viewport_affine(svg, paint_size.width, paint_size.height)
+        };
         let zoom_scale = self.scale * self.style.effective_zoom.value() as f64;
         let host_transform = self.transform
             * Affine::translate((origin_x, origin_y))
