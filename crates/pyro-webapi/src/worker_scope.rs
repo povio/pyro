@@ -1134,6 +1134,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
             crate::service_worker::attach_worker_sw_link(&s, &page);
         }
         if let Some(service) = &start.service {
+            crate::service_worker::attach_service_sw_link(&s, &page, service, start.poster.clone());
             crate::service_worker_scope::install(&s, service, start.poster.clone(), start.shared.clone())?;
             crate::cookie_store::bind_environment(&s, &page)?;
             crate::cookie_store::exposure::install(&s, true)?;

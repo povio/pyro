@@ -37,6 +37,7 @@ use crate::worker::{Shared, MAX_QUEUED_BYTES};
 pub(crate) struct ServiceStart {
     pub version: u64,
     pub registration: u64,
+    pub registry_id: u64,
     pub(crate) partition_key: Option<String>,
     pub(crate) cookie_site_context: pyro_net::cookies::SiteContext,
     pub(crate) cookies: Arc<crate::cookie_store::subscriptions::Subscriptions>,
