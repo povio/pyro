@@ -373,11 +373,16 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         // A page going away has nothing left to sample.
         let Ok(page) = page_of(s) else { return Ok(s.undefined()) };
         let key = a.get(0).to_number()? as u64;
+        let target_node = match a.get(1).as_object() {
+            Some(o) => o.get_index(0).ok().and_then(|v| s.unwrap::<crate::node::Node>(v)),
+            None => a.opt(2).and_then(|v| s.unwrap::<crate::node::Node>(v)),
+        };
+        let target_page = target_node.map(|n| n.page().clone()).unwrap_or(page);
         let state = match a.get(1).as_object() {
             Some(o) => Some(reported(s, o)?),
             None => None,
         };
-        crate::animation_frame::report(&page, key, state);
+        crate::animation_frame::report(&target_page, key, state);
         Ok(s.undefined())
     })?;
     natives.set_atom("report", report.value())?;

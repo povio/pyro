@@ -1319,7 +1319,9 @@
 
   function computedTimingOf(effect) {
     const anim = effect.animation;
-    const localTime = anim ? currentTimeOf(anim) : null;
+    const localTime = anim
+      ? (anim.isWorklet ? (anim.workletLocalTimes[anim.workletEffects.indexOf(effect)] ?? null) : currentTimeOf(anim))
+      : null;
     const rate = anim ? anim.rate : 1;
     let bounds = null;
     if (anim && progressBased(anim)) {
@@ -1944,7 +1946,7 @@
           : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4, '::checkmark': 5, '::picker-icon': 6, '::picker(select)': 7, '::first-letter': 8, ':first-letter': 8, '::first-line': 9, ':first-line': 9 })[e.pseudo] || -1;
         const target = e.keyframe && pseudo >= 0 ? e.target : null;
         if (!target || lt === null || lt === undefined || !Number.isFinite(lt)) {
-          reportState(e.workletKey, null);
+          reportState(e.workletKey, null, e.target);
           continue;
         }
         const t = e.timing;
