@@ -705,7 +705,20 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                         continue;
                     }
                     let natural = page.css_image_dimensions(&url);
-                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box: rect, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
+                    let (border_box, visible) = if kind == Kind::Image {
+                        if let Some((nw, nh)) = natural.filter(|&(w, h)| w > 0.0 && h > 0.0) {
+                            let img_rect = Rect { x: rect.x, y: rect.y, width: nw, height: nh };
+                            match visible_rect_from(&dom, &layout, clip_from, img_rect, view) {
+                                Some(vis) => (img_rect, vis),
+                                None => continue,
+                            }
+                        } else {
+                            (rect, visible)
+                        }
+                    } else {
+                        (rect, visible)
+                    };
+                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
                 }
             }
             Found::Svg(el) => {
