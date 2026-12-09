@@ -879,12 +879,39 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
                     line
                 }
                 Paragraph::Line { host, block, first, last, trailing_break } => {
-                    let Some(line) =
-                        alignment::align_line(&mut dom, host, block, first, last, trailing_break, &mut points)
-                    else {
-                        continue;
-                    };
-                    vec![line]
+                    if is_indent(&dom, block) && !list(&dom, block) {
+                        if let Ok(Some(prev_br)) = dom.prev_sibling(first) {
+                            if editing::local(&dom, prev_br) == "br" {
+                                if let Ok(Some(br_parent)) = dom.parent(prev_br) {
+                                    let _ = dom.remove_child(br_parent, prev_br);
+                                }
+                            }
+                        }
+                        let Some(middle) = alignment::split_edge(&mut dom, block, first, false, &mut points) else {
+                            continue;
+                        };
+                        let _ = alignment::split_edge(&mut dom, block, last, true, &mut points);
+                        if let Ok(Some(prev)) = dom.prev_sibling(middle) {
+                            if editing::local(&dom, prev) == "span"
+                                && dom.attributes(prev).is_ok_and(|a| a.is_empty())
+                            {
+                                let _ = unwrap(&mut dom, prev, &mut points);
+                            }
+                        }
+                        if let Some(br) = trailing_break {
+                            if let Ok(Some(br_parent)) = dom.parent(br) {
+                                let _ = dom.remove_child(br_parent, br);
+                            }
+                        }
+                        vec![middle]
+                    } else {
+                        let Some(line) =
+                            alignment::align_line(&mut dom, host, block, first, last, trailing_break, &mut points)
+                        else {
+                            continue;
+                        };
+                        vec![line]
+                    }
                 }
             }
         };
