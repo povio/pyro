@@ -59,6 +59,8 @@ pub enum EventInterface {
     ContentVisibilityAutoStateChangeEvent,
     /// HTML-in-Canvas `paint` (`crate::html_in_canvas`).
     CanvasPaintEvent,
+    /// HTML-in-Canvas `elementgeometryupdate` (`crate::html_in_canvas`).
+    ElementGeometryUpdateEvent,
     /// CSS Scroll Snap 2 `scrollsnapchange` / `scrollsnapchanging`.
     SnapEvent,
     /// Made in JS on first use (`crate::editing_globals`): natively an
@@ -535,6 +537,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         EventInterface::CommandEvent => s.wrap::<CommandEvent>(d, Some(key)),
         EventInterface::InterestEvent => s.wrap::<InterestEvent>(d, Some(key)),
         EventInterface::CanvasPaintEvent => s.wrap::<CanvasPaintEvent>(d, Some(key)),
+        EventInterface::ElementGeometryUpdateEvent => s.wrap::<ElementGeometryUpdateEvent>(d, Some(key)),
         EventInterface::SnapEvent => s.wrap::<SnapEvent>(d, Some(key)),
         EventInterface::ContentVisibilityAutoStateChangeEvent => {
             s.wrap::<ContentVisibilityAutoStateChangeEvent>(d, Some(key))
@@ -2638,6 +2641,23 @@ impl JsClass for InterestEvent {
     }
 }
 
+fn frozen_elements_array<'s>(s: &Scope<'s>, e: &EventData) -> JsResult<Value<'s>> {
+    if let Some(array) = e.fields.borrow().changed_elements_array.as_ref() {
+        return Ok(array.get(s));
+    }
+    let nodes = e.fields.borrow().changed_elements.clone();
+    let mut values = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        // A changed element can be gone by the time the array is read.
+        if let Ok(o) = crate::node::wrap_node(s, &e.page, node) {
+            values.push(o.value());
+        }
+    }
+    let array = s.frozen_array(&values)?;
+    e.fields.borrow_mut().changed_elements_array = Some(Persistent::new(s, array));
+    Ok(array)
+}
+
 /// HTML-in-Canvas `CanvasPaintEvent`: the `paint` event of a
 /// `<canvas content=drawable>`, with the drawable elements that changed.
 pub struct CanvasPaintEvent;
@@ -2650,22 +2670,30 @@ impl JsClass for CanvasPaintEvent {
             construct::<CanvasPaintEvent>(s, nt, a, EventInterface::CanvasPaintEvent, fill_canvas_paint)
         });
         // [SameObject] FrozenArray<Element>.
-        def.getter("changedElements", |s, e| {
-            if let Some(array) = e.fields.borrow().changed_elements_array.as_ref() {
-                return Ok(array.get(s));
-            }
-            let nodes = e.fields.borrow().changed_elements.clone();
-            let mut values = Vec::with_capacity(nodes.len());
-            for node in nodes {
-                // A changed element can be gone by the time the array is read.
-                if let Ok(o) = crate::node::wrap_node(s, &e.page, node) {
-                    values.push(o.value());
-                }
-            }
-            let array = s.frozen_array(&values)?;
-            e.fields.borrow_mut().changed_elements_array = Some(Persistent::new(s, array));
-            Ok(array)
+        def.getter("changedElements", |s, e| frozen_elements_array(s, e));
+    }
+}
+
+/// HTML-in-Canvas `ElementGeometryUpdateEvent`: the `elementgeometryupdate`
+/// event of a placeholder `<canvas>` when its `OffscreenCanvas` updates or clears
+/// element geometry.
+pub struct ElementGeometryUpdateEvent;
+impl JsClass for ElementGeometryUpdateEvent {
+    const NAME: &'static str = "ElementGeometryUpdateEvent";
+    type Data = EventData;
+    type Parent = Event;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(1, |s, nt, a| {
+            construct::<ElementGeometryUpdateEvent>(
+                s,
+                nt,
+                a,
+                EventInterface::ElementGeometryUpdateEvent,
+                fill_element_geometry_update,
+            )
         });
+        // [SameObject] FrozenArray<Element>.
+        def.getter("elements", |s, e| frozen_elements_array(s, e));
     }
 }
 
@@ -2724,15 +2752,20 @@ fn fill_snap<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -
     Ok(())
 }
 
-/// `changedElements` of a CanvasPaintEventInit: a sequence of Elements.
-fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_elements_list<'s>(
+    s: &Scope<'s>,
+    f: &mut EventFields,
+    init: Option<Object<'s>>,
+    event_name: &str,
+    prop_name: &'static str,
+) -> JsResult<()> {
     let Some(o) = init else { return Ok(()) };
-    let v = o.get_atom("changedElements")?;
+    let v = o.get_atom(prop_name)?;
     if v.is_undefined() {
         return Ok(());
     }
-    let what = "Failed to construct 'CanvasPaintEvent': The provided value cannot be converted to a sequence.";
-    let seq = s.sequence(v, what)?;
+    let what = format!("Failed to construct '{event_name}': The provided value cannot be converted to a sequence.");
+    let seq = s.sequence(v, &what)?;
     let len = seq.get_atom("length")?.to_number()? as u32;
     let page = page_of(s)?;
     for i in 0..len {
@@ -2744,13 +2777,25 @@ fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object
             Some(n) => f.changed_elements.push(n.id),
             None => {
                 return Err(JsError::Type(
-                    "Failed to construct 'CanvasPaintEvent': Failed to read the 'changedElements' property from 'CanvasPaintEventInit': Failed to convert value to 'Element'."
-                        .into(),
+                    format!(
+                        "Failed to construct '{event_name}': Failed to read the '{prop_name}' property from '{event_name}Init': Failed to convert value to 'Element'."
+                    )
+                    .into(),
                 ))
             }
         }
     }
     Ok(())
+}
+
+/// `changedElements` of a CanvasPaintEventInit: a sequence of Elements.
+fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+    fill_elements_list(s, f, init, "CanvasPaintEvent", "changedElements")
+}
+
+/// `elements` of an ElementGeometryUpdateEventInit: a sequence of Elements.
+fn fill_element_geometry_update<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+    fill_elements_list(s, f, init, "ElementGeometryUpdateEvent", "elements")
 }
 
 pub struct PopStateEvent;
@@ -3100,6 +3145,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<TransitionEvent>();
     engine.register::<ToggleEvent>();
     engine.register::<CanvasPaintEvent>();
+    engine.register::<ElementGeometryUpdateEvent>();
     engine.register::<SnapEvent>();
     engine.register::<ContentVisibilityAutoStateChangeEvent>();
     engine.register::<CommandEvent>();

@@ -143,8 +143,8 @@ pub(crate) const DOCUMENT: &[&str] = document_events!(event_list!());
 /// element has which is [`element_handler`].
 pub(crate) const PERMISSION_ELEMENT: &[&str] =
     &["stream", "track", "location", "promptaction", "promptdismiss", "validationstatuschange"];
-/// HTML-in-Canvas: `HTMLCanvasElement.onpaint` (see [`element_handler`]).
-pub(crate) const CANVAS_ELEMENT: &[&str] = &["paint"];
+/// HTML-in-Canvas: `HTMLCanvasElement.onpaint` and `onelementgeometryupdate` (see [`element_handler`]).
+pub(crate) const CANVAS_ELEMENT: &[&str] = &["paint", "elementgeometryupdate"];
 /// Encrypted Media Extensions: `HTMLMediaElement.onencrypted` and `onwaitingforkey` (defined in `media.rs`), and
 /// Picture-in-Picture's `HTMLVideoElement.onenterpictureinpicture` / `onleavepictureinpicture` (`pip.rs`).
 pub(crate) const MEDIA_ELEMENT: &[&str] = &["encrypted", "waitingforkey", "enterpictureinpicture", "leavepictureinpicture"];
@@ -157,7 +157,7 @@ pub(crate) fn element_handler(local: &str, ty: &str) -> bool {
         "camera" | "microphone" => ty == "track",
         "geolocation" => matches!(ty, "location" | "promptaction" | "promptdismiss" | "validationstatuschange"),
         "install" => ty == "validationstatuschange",
-        "canvas" => ty == "paint",
+        "canvas" => matches!(ty, "paint" | "elementgeometryupdate"),
         "video" => MEDIA_ELEMENT.contains(&ty),
         // (Picture-in-Picture's handlers are `HTMLVideoElement`'s alone.)
         "audio" => MEDIA_ELEMENT.contains(&ty) && !ty.ends_with("pictureinpicture"),

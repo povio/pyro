@@ -4260,6 +4260,11 @@ simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
         |s, n| crate::target::event_handler(s, &n.target, "paint"),
         |s, n, v| crate::target::set_event_handler(s, &n.target, "paint", v),
     );
+    def.accessor(
+        "onelementgeometryupdate",
+        |s, n| crate::target::event_handler(s, &n.target, "elementgeometryupdate"),
+        |s, n, v| crate::target::set_event_handler(s, &n.target, "elementgeometryupdate", v),
+    );
     // Setting either dimension clears the bitmap and resets the context.
     def.accessor(
         "width",

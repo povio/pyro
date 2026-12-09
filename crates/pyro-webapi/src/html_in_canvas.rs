@@ -21,13 +21,33 @@
 //! not noticed until some element is given `content=drawable`.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use pyro_dom::html_in_canvas::Touch;
 use pyro_js::{JsError, Scope, Value};
 use pyro_dom::{Dom, NodeId};
 
 use crate::page::PageDom;
+
+thread_local! {
+    static OWNER_PAGES: RefCell<Vec<Weak<PageDom>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn register_owner_page(page: &Rc<PageDom>) {
+    OWNER_PAGES.with_borrow_mut(|pages| {
+        pages.retain(|w| w.strong_count() > 0);
+        if !pages.iter().any(|w| w.as_ptr() == Rc::as_ptr(page)) {
+            pages.push(Rc::downgrade(page));
+        }
+    });
+}
+
+pub(crate) fn find_owner_page(id: usize) -> Option<Rc<PageDom>> {
+    OWNER_PAGES.with_borrow_mut(|pages| {
+        pages.retain(|w| w.strong_count() > 0);
+        pages.iter().filter_map(Weak::upgrade).find(|p| Rc::as_ptr(&p.dom) as *const () as usize == id && !p.is_disposed())
+    })
+}
 
 /// Per-document state.
 #[derive(Default)]
@@ -909,7 +929,7 @@ fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (
 }
 
 /// Public wrapper of [`grid_scale`] for `drawElementImage` default destination sizing.
-pub(crate) fn canvas_grid_scale(page: &Rc<PageDom>, canvas: NodeId) -> (f64, f64) {
+pub(crate) fn canvas_grid_scale(page: &PageDom, canvas: NodeId) -> (f64, f64) {
     let layout = page.layout();
     let dom = page.dom.borrow();
     grid_scale(&layout, &dom, canvas)
@@ -1065,6 +1085,26 @@ pub(crate) fn geometry_target(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
     element_of(s, page, value)
 }
 
+/// Resolves an `Element` or `ElementImage` target for an `OffscreenCanvas` whose
+/// placeholder `<canvas>` is identified by `owner_key` (works on both main thread and workers).
+pub(crate) fn geometry_target_for_owner(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    owner: (usize, NodeId),
+    value: Value<'_>,
+) -> pyro_js::JsResult<NodeId> {
+    if let Some(image) = s.unwrap::<ElementImageClass>(value) {
+        if image.owner != owner {
+            return Err(JsError::dom("InvalidStateError", "The ElementImage was captured from a different canvas."));
+        }
+        return Ok(image.element);
+    }
+    if Rc::as_ptr(&page.dom) as *const () as usize == owner.0 {
+        return element_of(s, page, value);
+    }
+    Err(JsError::Type("Failed to convert value to 'Element' or 'ElementImage'.".into()))
+}
+
 /// A member of a DOMRectInit: its number, 0 when absent or not finite.
 fn rect_member(init: &pyro_js::Object<'_>, name: &'static str) -> pyro_js::JsResult<f64> {
     let value = init.get_atom(name)?;
@@ -1075,12 +1115,10 @@ fn rect_member(init: &pyro_js::Object<'_>, name: &'static str) -> pyro_js::JsRes
     Ok(if number.is_finite() { number } else { 0.0 })
 }
 
-/// `canvas.updateElementGeometry(element, {canvasTransform, canvasClip, preserveHitTestOrder})`: keeps
-/// the transform (a DOMMatrixInit, validated as `DOMMatrix.fromMatrix` does; kept as it was when
-/// omitted) and the clip (a DOMRectInit in the coordinate space of the transform, its negative size
-/// normalised; kept when omitted), and puts the element on top of the hit testing order unless
-/// `preserveHitTestOrder` and it is in it already.
-pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId, element: NodeId, options: Value<'_>) -> pyro_js::JsResult<()> {
+pub(crate) fn parse_geometry_options(
+    s: &Scope<'_>,
+    options: Value<'_>,
+) -> pyro_js::JsResult<(Option<Vec<f64>>, Option<[f64; 4]>, bool)> {
     let object = options.as_object();
     let (init, clip_init, preserve_order) = match &object {
         Some(o) => (o.get_atom("canvasTransform")?, o.get_atom("canvasClip")?, o.get_atom("preserveHitTestOrder")?.to_bool()),
@@ -1108,7 +1146,6 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
         }
         None => None,
     };
-    check_owned(&page.dom.borrow(), canvas, element)?;
     let values = match matrix {
         Some(matrix) => {
             let matrix = matrix.as_object().ok_or_else(|| JsError::Type("DOMMatrix.fromMatrix returned no matrix.".into()))?;
@@ -1116,13 +1153,22 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
             let array = matrix.get_atom("toFloat64Array")?.as_object().ok_or_else(|| JsError::Type("toFloat64Array is not available.".into()))?.call(Some(matrix), &[])?;
             let array = array.as_object().ok_or_else(|| JsError::Type("toFloat64Array returned no array.".into()))?;
             let all: Vec<f64> = (0..16).map(|i| array.get_index(i).and_then(|v| v.to_number())).collect::<pyro_js::JsResult<_>>()?;
-            // A 2D matrix as its six values (a, b, c, d, e, f): read back as 2D.
             Some(if is_2d { vec![all[0], all[1], all[4], all[5], all[12], all[13]] } else { all })
         }
         None => None,
     };
-    // Hittable only once the geometry is accepted (a throwing call above records nothing); an
-    // element already in the order keeps its place when asked to.
+    Ok((values, clip, preserve_order))
+}
+
+pub(crate) fn apply_geometry_update(
+    page: &Rc<PageDom>,
+    canvas: NodeId,
+    element: NodeId,
+    values: Option<Vec<f64>>,
+    clip: Option<[f64; 4]>,
+    preserve_order: bool,
+) -> pyro_js::JsResult<()> {
+    check_owned(&page.dom.borrow(), canvas, element)?;
     let in_order = page.html_in_canvas.borrow().hittable.iter().any(|&(c, e)| c == canvas && e == element);
     if !(preserve_order && in_order) {
         note_drawn(page, canvas, element);
@@ -1134,7 +1180,6 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
             state.transforms.retain(|(c, e, _)| !(*c == canvas && *e == element));
             state.transforms.push((canvas, element, values));
         }
-        // (Omitted: the transform it has stays; an element without one gets the identity.)
         None if !has_transform => state.transforms.push((canvas, element, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
         None => {}
     }
@@ -1143,6 +1188,43 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
         state.clips.push((canvas, element, clip));
     }
     Ok(())
+}
+
+pub(crate) fn apply_draw_geometry(
+    page: &Rc<PageDom>,
+    canvas: NodeId,
+    element: NodeId,
+    transform: Vec<f64>,
+    clip: Option<[f64; 4]>,
+) {
+    set_drawn_transform(page, canvas, element, transform);
+    set_drawn_clip(page, canvas, element, clip);
+    note_drawn(page, canvas, element);
+}
+
+pub(crate) fn dispatch_geometry_update(page: &Rc<PageDom>, canvas: NodeId, elements: Vec<NodeId>) {
+    if elements.is_empty() || page.is_disposed() {
+        return;
+    }
+    let ev = crate::event::EventCore::trusted(
+        page,
+        crate::event::EventInterface::ElementGeometryUpdateEvent,
+        "elementgeometryupdate",
+        false,
+        false,
+    );
+    ev.fields.borrow_mut().changed_elements = elements;
+    crate::target::fire_at_node(page, canvas, &ev);
+}
+
+/// `canvas.updateElementGeometry(element, {canvasTransform, canvasClip, preserveHitTestOrder})`: keeps
+/// the transform (a DOMMatrixInit, validated as `DOMMatrix.fromMatrix` does; kept as it was when
+/// omitted) and the clip (a DOMRectInit in the coordinate space of the transform, its negative size
+/// normalised; kept when omitted), and puts the element on top of the hit testing order unless
+/// `preserveHitTestOrder` and it is in it already.
+pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId, element: NodeId, options: Value<'_>) -> pyro_js::JsResult<()> {
+    let (values, clip, preserve_order) = parse_geometry_options(s, options)?;
+    apply_geometry_update(page, canvas, element, values, clip, preserve_order)
 }
 
 /// `canvas.clearElementGeometry(element)`: its transform and clip, and its place in the hit testing

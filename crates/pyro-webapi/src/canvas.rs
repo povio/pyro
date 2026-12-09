@@ -248,6 +248,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             commits.retain(|c| c.surface.strong_count() > 0);
             c.placeholder_canvas.set(canvas_of_placeholder(&page, &placeholder));
             c.placeholder_owner.set(placeholder.owner);
+            *c.placeholder.borrow_mut() = Some(placeholder.clone());
             commits.push(FrameCommit { surface: Rc::downgrade(&c.surface), clean: c.clean.clone(), placeholder, committed: Cell::new(None) });
         }
         Ok(context.value())
@@ -287,11 +288,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // `OffscreenCanvas.updateElementGeometry`.
     let offscreen_update_geom = s.function("offscreenUpdateElementGeometry", |s, _this, a| {
         let page = crate::target::page_of(s)?;
-        let Some(canvas) = placeholder_of(a.get(0))?.and_then(|placeholder| canvas_of_placeholder(&page, &placeholder)) else {
+        let Some(placeholder) = placeholder_of(a.get(0))? else {
             return Err(JsError::dom("InvalidStateError", "Failed to execute 'updateElementGeometry': The OffscreenCanvas has no placeholder canvas."));
         };
-        let element = crate::html_in_canvas::geometry_target(s, &page, canvas, a.get(1))?;
-        crate::html_in_canvas::update_geometry(s, &page, canvas, element, a.get(2))?;
+        let Some(owner) = placeholder.owner else {
+            return Err(JsError::dom("InvalidStateError", "Failed to execute 'updateElementGeometry': The OffscreenCanvas has no placeholder canvas."));
+        };
+        let element = crate::html_in_canvas::geometry_target_for_owner(s, &page, owner, a.get(1))?;
+        let (values, clip, preserve_order) = crate::html_in_canvas::parse_geometry_options(s, a.get(2))?;
+        placeholder.queue_geometry(GeometryOp::Update { element, values, clip, preserve_order });
         Ok(s.undefined())
     })?;
     natives.set_atom("offscreenUpdateElementGeometry", offscreen_update_geom.value())?;
@@ -299,11 +304,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // `OffscreenCanvas.clearElementGeometry`.
     let offscreen_clear_geom = s.function("offscreenClearElementGeometry", |s, _this, a| {
         let page = crate::target::page_of(s)?;
-        let Some(canvas) = placeholder_of(a.get(0))?.and_then(|placeholder| canvas_of_placeholder(&page, &placeholder)) else {
+        let Some(placeholder) = placeholder_of(a.get(0))? else {
             return Err(JsError::dom("InvalidStateError", "Failed to execute 'clearElementGeometry': The OffscreenCanvas has no placeholder canvas."));
         };
-        let element = crate::html_in_canvas::geometry_target(s, &page, canvas, a.get(1))?;
-        crate::html_in_canvas::clear_geometry(&page, canvas, element)?;
+        let Some(owner) = placeholder.owner else {
+            return Err(JsError::dom("InvalidStateError", "Failed to execute 'clearElementGeometry': The OffscreenCanvas has no placeholder canvas."));
+        };
+        let element = crate::html_in_canvas::geometry_target_for_owner(s, &page, owner, a.get(1))?;
+        placeholder.queue_geometry(GeometryOp::Clear { element });
         Ok(s.undefined())
     })?;
     natives.set_atom("offscreenClearElementGeometry", offscreen_clear_geom.value())?;
@@ -656,6 +664,7 @@ pub struct ContextData {
     placeholder_canvas: Cell<Option<NodeId>>,
     /// Owner key of the placeholder `<canvas>` (preserved across worker transfer).
     placeholder_owner: Cell<Option<(usize, NodeId)>>,
+    placeholder: RefCell<Option<Arc<Placeholder>>>,
     state: RefCell<State>,
     stack: RefCell<Vec<State>>,
     /// pyro: the layers `beginLayer` opened (innermost last); their pixels are in `surface`.
@@ -1330,6 +1339,7 @@ fn new_context<'s>(
         inherited_rtl,
         placeholder_canvas: Cell::new(None),
         placeholder_owner: Cell::new(None),
+        placeholder: RefCell::new(None),
         state: RefCell::new(State::new()),
         stack: RefCell::new(Vec::new()),
         layers: RefCell::new(Vec::new()),
@@ -1382,6 +1392,7 @@ pub(crate) fn new_paint_context<'s>(
         inherited_rtl: false,
         placeholder_canvas: Cell::new(None),
         placeholder_owner: Cell::new(None),
+        placeholder: RefCell::new(None),
         state: RefCell::new(state),
         stack: RefCell::new(Vec::new()),
         layers: RefCell::new(Vec::new()),
@@ -3414,8 +3425,9 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     };
     let Some(v) = v else { return Ok(s.undefined()) };
     let (w, h) = (image.width, image.height);
-    let (gx, gy) = match (v.len(), canvas) {
-        (2 | 6, Some(canvas)) => crate::html_in_canvas::canvas_grid_scale(&c.page, canvas),
+    let (gx, gy) = match (v.len(), c.target, canvas) {
+        (2 | 6, Target::Element(_), Some(canvas)) => crate::html_in_canvas::canvas_grid_scale(&c.page, canvas),
+        (2 | 6, Target::Offscreen, _) => *c.placeholder.borrow().as_ref().map(|p| p.grid_scale.lock().unwrap_or_else(|e| e.into_inner())).as_deref().unwrap_or(&(1.0, 1.0)),
         _ => (1.0, 1.0),
     };
     let (src, dst) = match v.len() {
@@ -3464,16 +3476,29 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     let [ma, mb, mc, md, me, mf] = (state.transform * place).as_coeffs();
     // The element's geometry follows where it was drawn, unless asked to keep it; it is hit
     // testable there, on top of what was drawn before.
-    if let (Some(element), Some(canvas)) = (element.or(snapshot_element), canvas) {
-        if !preserve {
-            crate::html_in_canvas::set_drawn_transform(&c.page, canvas, element, vec![ma, mb, mc, md, me, mf]);
-            if v.len() >= 6 {
-                crate::html_in_canvas::set_drawn_clip(&c.page, canvas, element, Some([src.x0, src.y0, src.width(), src.height()]));
-            } else {
-                crate::html_in_canvas::set_drawn_clip(&c.page, canvas, element, None);
+    let clip = (v.len() >= 6).then(|| [src.x0, src.y0, src.width(), src.height()]);
+    match c.target {
+        Target::Element(canvas) => {
+            if let Some(element) = element.or(snapshot_element) {
+                if !preserve {
+                    crate::html_in_canvas::set_drawn_transform(&c.page, canvas, element, vec![ma, mb, mc, md, me, mf]);
+                    crate::html_in_canvas::set_drawn_clip(&c.page, canvas, element, clip);
+                }
+                crate::html_in_canvas::note_drawn(&c.page, canvas, element);
             }
         }
-        crate::html_in_canvas::note_drawn(&c.page, canvas, element);
+        Target::Offscreen => {
+            if !preserve {
+                if let (Some(element), Some(placeholder)) = (element.or(snapshot_element), c.placeholder.borrow().as_ref()) {
+                    placeholder.queue_geometry(GeometryOp::Draw {
+                        element,
+                        transform: vec![ma, mb, mc, md, me, mf],
+                        clip,
+                    });
+                }
+            }
+        }
+        Target::PaintWorklet { .. } => {}
     }
     let args = [ma, mb, mc, md, me, mf].map(|v| s.number(v));
     module_helper(s, c, "matrix", &args)
@@ -4648,10 +4673,32 @@ pub(crate) fn register_worker(engine: &pyro_js::Engine) {
 /// `<canvas>` (HTML "update the rendering" of the offscreen canvas). Shared
 /// between the thread drawing (a worker's, or the page's own) and the
 /// page's, which paints it.
+#[derive(Clone, Debug)]
+enum GeometryOp {
+    Draw {
+        element: NodeId,
+        transform: Vec<f64>,
+        clip: Option<[f64; 4]>,
+    },
+    Update {
+        element: NodeId,
+        values: Option<Vec<f64>>,
+        clip: Option<[f64; 4]>,
+        preserve_order: bool,
+    },
+    Clear {
+        element: NodeId,
+    },
+}
+
 #[derive(Default)]
 pub struct Placeholder {
     frame: Mutex<PlaceholderFrame>,
     owner: Option<(usize, NodeId)>,
+    poster: Option<crate::page::RemotePoster>,
+    grid_scale: Mutex<(f64, f64)>,
+    pending_geometry: Mutex<Vec<GeometryOp>>,
+    geometry_scheduled: std::sync::atomic::AtomicBool,
 }
 
 /// A committed frame, premultiplied; its straight-alpha rows are made once
@@ -4686,6 +4733,13 @@ impl Placeholder {
         *self.frame() = PlaceholderFrame { bitmap, width, height, clean, straight: None };
     }
 
+    fn queue_geometry(self: &Arc<Self>, op: GeometryOp) {
+        self.pending_geometry.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+        if !self.geometry_scheduled.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            PENDING_GEOMETRY_PLACEHOLDERS.with(|pending| pending.borrow_mut().push(Arc::clone(self)));
+        }
+    }
+
     /// The frame's straight RGBA rows, `None` while it has no pixels.
     fn rgba(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         let mut frame = self.frame();
@@ -4706,6 +4760,39 @@ impl Placeholder {
     }
 }
 
+fn drain_placeholder_geometry(owner_page_id: usize, canvas: NodeId, placeholder: Arc<Placeholder>) {
+    placeholder.geometry_scheduled.store(false, std::sync::atomic::Ordering::Release);
+    let ops = std::mem::take(&mut *placeholder.pending_geometry.lock().unwrap_or_else(|e| e.into_inner()));
+    if ops.is_empty() {
+        return;
+    }
+    let Some(page) = crate::html_in_canvas::find_owner_page(owner_page_id) else {
+        return;
+    };
+    sync_placeholder_sizes(&page);
+    let mut elements = Vec::new();
+    for op in ops {
+        let el = match op {
+            GeometryOp::Draw { element, transform, clip } => {
+                crate::html_in_canvas::apply_draw_geometry(&page, canvas, element, transform, clip);
+                element
+            }
+            GeometryOp::Update { element, values, clip, preserve_order } => {
+                let _ = crate::html_in_canvas::apply_geometry_update(&page, canvas, element, values, clip, preserve_order);
+                element
+            }
+            GeometryOp::Clear { element } => {
+                let _ = crate::html_in_canvas::clear_geometry(&page, canvas, element);
+                element
+            }
+        };
+        if !elements.contains(&el) {
+            elements.push(el);
+        }
+    }
+    crate::html_in_canvas::dispatch_geometry_update(&page, canvas, elements);
+}
+
 /// An offscreen context of this thread whose frames go to a placeholder.
 pub(crate) struct FrameCommit {
     surface: Weak<RefCell<Surface>>,
@@ -4722,6 +4809,7 @@ pub(crate) fn commit_frames(page: &PageDom) {
     let Ok(commits) = page.canvas_commits.try_borrow() else { return };
     if commits.is_empty() {
         drop(commits);
+        flush_pending_geometry();
         sync_placeholder_sizes(page);
         return;
     }
@@ -4743,16 +4831,28 @@ pub(crate) fn commit_frames(page: &PageDom) {
     if gone {
         page.canvas_commits.borrow_mut().retain(|c| c.surface.strong_count() > 0);
     }
+    flush_pending_geometry();
     sync_placeholder_sizes(page);
+}
+
+fn flush_pending_geometry() {
+    let pending = PENDING_GEOMETRY_PLACEHOLDERS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for placeholder in pending {
+        if let (Some(poster), Some((owner_page_id, canvas))) = (&placeholder.poster, placeholder.owner) {
+            let p = Arc::clone(&placeholder);
+            poster(Box::new(move || drain_placeholder_geometry(owner_page_id, canvas, p)));
+        }
+    }
 }
 
 /// HTML "update the placeholder canvas" of an OffscreenCanvas resize: the committed frame's size
 /// becomes the placeholder `<canvas>`'s `width` and `height` attributes, a task after the resize
 /// (WPT offscreencanvas.resize). Free without a placeholder.
 fn sync_placeholder_sizes(page: &PageDom) {
-    let resized: Vec<(NodeId, u32, u32)> = {
+    let (resized, all): (Vec<(NodeId, u32, u32)>, Vec<(NodeId, Arc<Placeholder>)>) = {
         let Ok(list) = page.canvas_placeholders.try_borrow() else { return };
-        list.iter()
+        let resized = list
+            .iter()
             .filter_map(|(canvas, placeholder)| {
                 let (w, h) = {
                     let frame = placeholder.frame();
@@ -4760,7 +4860,9 @@ fn sync_placeholder_sizes(page: &PageDom) {
                 };
                 (canvas_attr_size(page, *canvas) != (w, h)).then_some((*canvas, w, h))
             })
-            .collect()
+            .collect();
+        let all = list.iter().map(|(c, p)| (*c, Arc::clone(p))).collect();
+        (resized, all)
     };
     for (canvas, w, h) in resized {
         let (cw, ch) = canvas_attr_size(page, canvas);
@@ -4772,6 +4874,9 @@ fn sync_placeholder_sizes(page: &PageDom) {
         if ch != h {
             let _ = dom.set_attribute(canvas, "height", &h.to_string());
         }
+    }
+    for (canvas, placeholder) in all {
+        *placeholder.grid_scale.lock().unwrap_or_else(|e| e.into_inner()) = crate::html_in_canvas::canvas_grid_scale(page, canvas);
     }
 }
 
@@ -4804,6 +4909,7 @@ fn placeholder_frame(page: &PageDom, canvas: NodeId) -> Option<PlaceholderFrame>
 
 thread_local! {
     static PLACEHOLDER_HANDED: RefCell<Option<Arc<Placeholder>>> = const { RefCell::new(None) };
+    static PENDING_GEOMETRY_PLACEHOLDERS: RefCell<Vec<Arc<Placeholder>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A JS value holding `placeholder` (canvas2d.js keeps it private on the
@@ -4843,9 +4949,14 @@ pub(crate) fn transfer_control_to_offscreen<'s>(
         ));
     }
     let (w, h) = canvas_size(page, canvas);
+    crate::html_in_canvas::register_owner_page(page);
     let placeholder = Arc::new(Placeholder {
         frame: Mutex::new(PlaceholderFrame { width: w, height: h, clean: true, ..Default::default() }),
         owner: Some(crate::html_in_canvas::owner_key(page, canvas)),
+        poster: page.remote_poster(),
+        grid_scale: Mutex::new(crate::html_in_canvas::canvas_grid_scale(page, canvas)),
+        pending_geometry: Mutex::new(Vec::new()),
+        geometry_scheduled: std::sync::atomic::AtomicBool::new(false),
     });
     page.canvas_placeholders.borrow_mut().push((canvas, placeholder.clone()));
     page.dom.borrow_mut().set_canvas_placeholder_size(canvas, w, h);
