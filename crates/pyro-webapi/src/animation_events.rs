@@ -1072,22 +1072,48 @@ pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
 /// changes since the last frame start their transitions and animations now,
 /// as a frame would (events due now fire in a task of their own). One flag
 /// and stamp check when nothing changed.
+fn snapshot_driven(page: &Rc<PageDom>) {
+    let state = &page.animation_events;
+    let Ok(animations) = state.animations.try_borrow() else { return };
+    let mut newly_snapshotted = false;
+    let dom = page.dom.try_borrow().ok();
+    let layout = page.try_layout();
+    for t in animations.iter() {
+        if !t.driven || !t.live.get() {
+            continue;
+        }
+        let resolved = match t.timeline_text.as_ref() {
+            Some((name, _, _)) if name.starts_with("--") => {
+                let pcode = match t.pseudo {
+                    Some(PseudoElement::Before) => 2,
+                    Some(PseudoElement::After) => 3,
+                    _ => 0,
+                };
+                dom.as_ref().zip(layout.as_ref()).is_some_and(|(d, l)| {
+                    let _ = l.synced_geometry_source(d);
+                    l.style().named_timeline(t.el(), pcode, name).is_some()
+                })
+            }
+            _ => true,
+        };
+        if !resolved {
+            t.snapshotted.set(false);
+        } else if !t.snapshotted.replace(true) {
+            newly_snapshotted = true;
+        }
+    }
+    drop(animations);
+    if newly_snapshotted {
+        state.bump();
+    }
+}
+
 pub(crate) fn before_render(page: &Rc<PageDom>) {
     let state = &page.animation_events;
     if page.is_disposed() || page.scripting_disabled() {
         return;
     }
-    let mut newly_snapshotted = false;
-    if let Ok(animations) = state.animations.try_borrow() {
-        for t in animations.iter() {
-            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
-                newly_snapshotted = true;
-            }
-        }
-    }
-    if newly_snapshotted {
-        state.bump();
-    }
+    snapshot_driven(page);
     {
         let Ok(dom) = page.dom.try_borrow() else { return };
         let Some(layout) = page.try_layout() else { return };
@@ -1099,17 +1125,7 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
     update(page, true);
     // Any newly created scroll-driven animation discovered during this rendering frame's own
     // pre-rAF update is also snapshotted for this frame.
-    let mut post_snapshotted = false;
-    if let Ok(animations) = state.animations.try_borrow() {
-        for t in animations.iter() {
-            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
-                post_snapshotted = true;
-            }
-        }
-    }
-    if post_snapshotted {
-        state.bump();
-    }
+    snapshot_driven(page);
 }
 
 /// `getAnimations()`: the CSS animations and transitions of the document,
