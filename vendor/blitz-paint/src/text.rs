@@ -2783,11 +2783,12 @@ fn collect_ruby_bases_and_marks(
                 }
                 TextAnnotationKind::Ruby { base } => {
                     for (range, _, extent) in atoms() {
-                        // White space around a base (collapsed into it from between bases) is not
-                        // part of it, while `&nbsp;` (U+00A0) and U+3000 are explicit characters.
-                        let blank = text
-                            .get(range.clone())
-                            .is_none_or(|t| t.chars().all(|c| c.is_ascii_whitespace()));
+                        // White space around a base (collapsed into it from between bases) or tabs
+                        // are not part of it, except an explicit intra-base trailing space (`range.end == base.end && range.start > base.start`).
+                        let blank = text.get(range.clone()).is_none_or(|t| {
+                            t.chars().all(|c| c.is_ascii_whitespace())
+                                && (t.contains('\t') || range.start == base.start || range.end < base.end)
+                        });
                         if !base.contains(&range.start) || blank {
                             continue;
                         }
@@ -2974,6 +2975,8 @@ struct AnnotationPlacement<'a> {
     rt_bottom_inset: f64,
     rt_inline_start: f64,
     extra_ws: f64,
+    gap_start: usize,
+    gap_end: usize,
     edge: f64,
     rt_opacity: f32,
     visible: bool,
@@ -3117,7 +3120,7 @@ fn compute_annotation_placement<'a>(
     let rt_width = slice_width * fit + rt_inline_start + rt_inline_end;
     let base_width = (base.1 - base.0).max(0.0);
     let excess = base_width - rt_width;
-    let opp = if atom_slice.is_none()
+    let (opp, gap_start, gap_end) = if atom_slice.is_none()
         && excess > 0.01
         && matches!(
             ruby_align,
@@ -3136,9 +3139,10 @@ fn compute_annotation_placement<'a>(
         }
         let start = spaces.iter().position(|&s| !s).unwrap_or(spaces.len());
         let end = spaces.iter().rposition(|&s| !s).map_or(start, |i| i + 1);
-        spaces[start..end].iter().filter(|&&s| s).count()
+        let opp = end.saturating_sub(start).saturating_sub(1);
+        (opp, start, end.saturating_sub(1))
     } else {
-        0
+        (0, 0, 0)
     };
     let (x, extra_ws) = match ruby_align {
         Some(style::values::specified::text::RubyAlign::Start) => (base.0 + rt_inline_start - slice_x0 * fit, 0.0),
@@ -3172,6 +3176,8 @@ fn compute_annotation_placement<'a>(
         rt_bottom_inset,
         rt_inline_start,
         extra_ws,
+        gap_start,
+        gap_end,
         edge,
         rt_opacity,
         visible,
@@ -3254,7 +3260,19 @@ fn draw_annotation<S: PaintScene>(
             if let Some((s0, s1)) = atom_slice {
                 draw_glyph_run_slice(scene, &glyph_run, color, transform, scale, snap, atom_idx, s0, s1);
             } else if ws_step > 0.0 {
-                draw_glyph_run_spaced(scene, &glyph_run, color, transform, scale, snap, ws_step, &mut ws_shift);
+                draw_glyph_run_spaced(
+                    scene,
+                    &glyph_run,
+                    color,
+                    transform,
+                    scale,
+                    snap,
+                    ws_step,
+                    &mut ws_shift,
+                    atom_idx,
+                    p.gap_start,
+                    p.gap_end,
+                );
             } else {
                 draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
             }
@@ -3340,9 +3358,10 @@ fn draw_glyph_run<S: PaintScene>(
     snap: bool,
 ) {
     let mut unused_shift = 0.0;
-    draw_glyph_run_spaced(scene, glyph_run, color, transform, scale, snap, 0.0, &mut unused_shift);
+    draw_glyph_run_spaced(scene, glyph_run, color, transform, scale, snap, 0.0, &mut unused_shift, 0, 0, 0);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_glyph_run_spaced<S: PaintScene>(
     scene: &mut S,
     glyph_run: &parley::GlyphRun<'_, TextBrush>,
@@ -3352,6 +3371,9 @@ fn draw_glyph_run_spaced<S: PaintScene>(
     snap: bool,
     ws_step: f32,
     ws_shift: &mut f32,
+    atom_start: usize,
+    gap_start: usize,
+    gap_end: usize,
 ) {
     let run = glyph_run.run();
     let font_size = run.font_size();
@@ -3376,7 +3398,8 @@ fn draw_glyph_run_spaced<S: PaintScene>(
     let mut glyphs_buf: Vec<anyrender::Glyph> = Vec::new();
     if ws_step > 0.0 {
         let mut pos_iter = glyph_run.positioned_glyphs();
-        for (is_space, count) in glyph_run.atom_spaces() {
+        for (local_idx, (_, count)) in glyph_run.atom_spaces().enumerate() {
+            let global_idx = atom_start + local_idx;
             for _ in 0..count {
                 if let Some(g) = pos_iter.next() {
                     glyphs_buf.push(anyrender::Glyph {
@@ -3386,7 +3409,7 @@ fn draw_glyph_run_spaced<S: PaintScene>(
                     });
                 }
             }
-            if is_space {
+            if global_idx >= gap_start && global_idx < gap_end {
                 *ws_shift += ws_step;
             }
         }

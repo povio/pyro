@@ -927,13 +927,9 @@ impl<A: DomAccess> Sink<A> {
         }
         if !d.inline_transitions_seen || !d.inline_url_seen {
             for a in &attrs {
-                if a.name.local == local_name!("style") {
-                    if !d.inline_transitions_seen && a.value.contains("transition") {
-                        d.inline_transitions_seen = true;
-                    }
-                    if !d.inline_url_seen && Dom::contains_css_url_icase(&a.value) {
-                        d.inline_url_seen = true;
-                    }
+                d.note_layout_resource_attr(&name, &a.name.local, &a.value);
+                if d.inline_transitions_seen && d.inline_url_seen {
+                    break;
                 }
             }
         }

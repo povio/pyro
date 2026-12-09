@@ -593,6 +593,12 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
     if display == Display::None {
         return;
     }
+    let resets_list_item = !display.is_contents()
+        && style
+            .get_counters()
+            .counter_reset
+            .iter()
+            .any(|pair| &*pair.name.0 == "list-item");
     // A `display: contents` element generates no box: its counter properties do nothing.
     let list = node.element_data().is_some_and(|element| {
         matches!(
@@ -697,7 +703,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
         }
         walk.leave(pseudo_scope());
     }
-    if list {
+    if list && resets_list_item {
         walk.html_list_depth += 1;
     }
     for &child_id in node.children.iter() {
@@ -705,7 +711,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
             crate::util::ensure_stack(|| walk_element(doc, child_id, scope, walk));
         }
     }
-    if list {
+    if list && resets_list_item {
         walk.html_list_depth -= 1;
     }
     if let Some(after) = pseudos[0].as_deref().filter(|style| generates(style)) {

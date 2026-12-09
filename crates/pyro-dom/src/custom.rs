@@ -194,20 +194,53 @@ impl Dom {
     false
 }
 
-/// DOM "handle attribute changes", the custom element part: an
+    /// Record inline `style` resource/transition hints and layout-fetched attribute URLs
+    /// (`<video poster>`, `<body background>`, `<object data>`, `<embed src>`, SVG `<image>/<use>/<feImage>` `href`).
+    #[inline]
+    pub(crate) fn note_layout_resource_attr(&mut self, elem: &QualName, attr_local: &markup5ever::LocalName, value: &str) {
+        if *attr_local == markup5ever::local_name!("style") {
+            if !self.inline_transitions_seen && value.contains("transition") {
+                self.inline_transitions_seen = true;
+            }
+            if !self.inline_url_seen && Self::contains_css_url_icase(value) {
+                self.inline_url_seen = true;
+            }
+            return;
+        }
+        if !self.inline_url_seen && !value.trim().is_empty() {
+            let is_layout_url = (elem.ns == markup5ever::ns!(html)
+                && matches!(
+                    (&*elem.local, &**attr_local),
+                    ("video", "poster") | ("body", "background") | ("object", "data") | ("embed", "src")
+                ))
+                || (elem.ns == markup5ever::ns!(svg)
+                    && matches!(&*elem.local, "image" | "use" | "feImage")
+                    && &**attr_local == "href");
+            if is_layout_url {
+                self.inline_url_seen = true;
+            }
+        }
+    }
+
+    /// DOM "handle attribute changes", the custom element part: an
     /// `attributeChangedCallback` reaction when `i`'s definition observes
     /// `name`. Inlined so the common case is one flag test.
     #[inline]
     pub(crate) fn attribute_changed(&mut self, i: u32, name: &QualName, old: Option<&str>, new: Option<&str>) {
-        if (!self.inline_transitions_seen || !self.inline_url_seen)
-            && name.local == markup5ever::local_name!("style")
-        {
+        if !self.inline_transitions_seen || !self.inline_url_seen {
             if let Some(v) = new {
-                if !self.inline_transitions_seen && v.contains("transition") {
-                    self.inline_transitions_seen = true;
-                }
-                if !self.inline_url_seen && Self::contains_css_url_icase(v) {
-                    self.inline_url_seen = true;
+                if name.local == markup5ever::local_name!("style") {
+                    if !self.inline_transitions_seen && v.contains("transition") {
+                        self.inline_transitions_seen = true;
+                    }
+                    if !self.inline_url_seen && Self::contains_css_url_icase(v) {
+                        self.inline_url_seen = true;
+                    }
+                } else if !self.inline_url_seen {
+                    if let Some(elem) = self.n(i).element() {
+                        let elem_name = elem.name.clone();
+                        self.note_layout_resource_attr(&elem_name, &name.local, v);
+                    }
                 }
             }
         }

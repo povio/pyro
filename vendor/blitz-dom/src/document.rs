@@ -4740,6 +4740,31 @@ impl BaseDocument {
         self.image_anim_times.get(&node).copied()
     }
 
+    /// pyro: whether the document currently contains any animated raster or SMIL-animated SVG image.
+    pub fn has_animated_images(&self) -> bool {
+        fn is_animated(img: &crate::node::ImageData) -> bool {
+            match img {
+                crate::node::ImageData::Raster(r) => r.animation.is_some(),
+                #[cfg(feature = "svg")]
+                crate::node::ImageData::Svg(s) => s.has_smil_images,
+                _ => false,
+            }
+        }
+        fn any_layer(layers: &[Option<crate::node::ImageResourceData>]) -> bool {
+            layers.iter().flatten().any(|res| is_animated(&res.image))
+        }
+        self.nodes.iter().any(|(_, node)| {
+            node.element_data().is_some_and(|el| {
+                el.image_data().is_some_and(is_animated)
+                    || any_layer(el.background_images())
+                    || any_layer(el.mask_images())
+                    || any_layer(el.border_images())
+                    || any_layer(el.list_style_images())
+                    || any_layer(el.content_cross_fade_images())
+            })
+        })
+    }
+
     pub fn set_url_target(&mut self, node: Option<NodeId>) -> bool {
         if node == self.url_target {
             return false;

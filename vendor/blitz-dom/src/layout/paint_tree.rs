@@ -1693,8 +1693,35 @@ impl Node {
                 || matches!(
                     element.name.local,
                     local_name!("input") | local_name!("button") | local_name!("select") | local_name!("textarea")
+                        | local_name!("fieldset")
                 )
-        }) {
+        }) || self.is_rendered_legend_candidate() {
+            return false;
+        }
+        !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
+            parent.primary_styles().is_some_and(|parent_style| {
+                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
+            })
+        })
+    }
+
+    /// pyro: whether this `<fieldset>` paints in its painter's phases (its own box with block
+    /// backgrounds, its legend and content with inline content after ancestor floats) when it
+    /// is no layer root, stacking context, inline-level box, or flex/grid item.
+    pub fn fieldset_paint_in_ancestor_phases(&self) -> bool {
+        use style::values::specified::box_::DisplayInside;
+        let Some(style) = self.primary_styles() else {
+            return false;
+        };
+        if !self.is_fieldset()
+            || self.is_inline_level()
+            || self.is_paint_layer_root()
+            || self.is_stacking_context_root(false)
+            || self.plane_3d().is_some()
+            || style.clone_float() != Float::None
+            || style.get_column().is_multicol()
+            || !style.get_effects().backdrop_filter.0.is_empty()
+        {
             return false;
         }
         !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
@@ -1748,8 +1775,9 @@ impl Node {
                 || matches!(
                     element.name.local,
                     local_name!("input") | local_name!("button") | local_name!("select") | local_name!("textarea")
+                        | local_name!("fieldset")
                 )
-        }) {
+        }) || self.is_rendered_legend_candidate() {
             return false;
         }
         !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {

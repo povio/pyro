@@ -42,6 +42,7 @@ impl pyro_dom::layout::SubresourceLoader for LayoutLoader {
             }
             pyro_dom::layout::SubresourceKind::Font => crate::ResourceKind::Font,
             pyro_dom::layout::SubresourceKind::Style => crate::ResourceKind::Stylesheet,
+            pyro_dom::layout::SubresourceKind::Document => crate::ResourceKind::Fetch,
         };
         let options = crate::SubresourceOptions {
             // CSS Fonts: a font is fetched in CORS mode ("anonymous"), so `Sec-Fetch-Mode: cors`

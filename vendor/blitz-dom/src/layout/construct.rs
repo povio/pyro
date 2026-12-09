@@ -211,34 +211,40 @@ pub(crate) fn is_foreign_object(node: &Node) -> bool {
 /// are in its HTML content, which another `<svg>` there draws), in tree order.
 fn svg_foreign_objects(doc: &BaseDocument, svg: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
-    let mut stack: Vec<NodeId> = doc.nodes[svg].children.iter().rev().copied().collect();
-    while let Some(id) = stack.pop() {
+    let mut stack: Vec<(NodeId, bool)> = doc.nodes[svg].children.iter().rev().copied().map(|id| (id, false)).collect();
+    while let Some((id, in_use_shadow)) = stack.pop() {
         let node = &doc.nodes[id];
         if node.primary_styles().is_none_or(|s| s.clone_display().is_none()) {
             continue;
         }
-        if node.element_data().is_some_and(|e| {
-            e.name.ns == ns!(svg)
-                && matches!(
-                    &*e.name.local,
-                    "defs"
-                        | "symbol"
-                        | "pattern"
-                        | "clipPath"
-                        | "mask"
-                        | "marker"
-                        | "linearGradient"
-                        | "radialGradient"
-                        | "filter"
-                )
-        }) {
-            continue;
+        let mut child_in_use_shadow = in_use_shadow;
+        if let Some(e) = node.element_data()
+            && e.name.ns == ns!(svg)
+        {
+            match &*e.name.local {
+                "defs"
+                | "pattern"
+                | "clipPath"
+                | "mask"
+                | "marker"
+                | "linearGradient"
+                | "radialGradient"
+                | "filter" => continue,
+                "symbol" if !in_use_shadow => continue,
+                "use" => {
+                    if !node.is_shadow_host() {
+                        continue;
+                    }
+                    child_in_use_shadow = true;
+                }
+                _ => {}
+            }
         }
         if is_foreign_object(node) {
             out.push(id);
             continue;
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children.iter().rev().copied().map(|cid| (cid, child_in_use_shadow)));
     }
     out
 }
@@ -3221,6 +3227,9 @@ pub(crate) fn input_line_is_normal(style: &style::properties::ComputedValues) ->
     };
     if font_size >= line_height {
         return true;
+    }
+    if style.get_position().align_content.primary() != style::values::specified::align::AlignFlags::NORMAL {
+        return false;
     }
     let height = if style.writing_mode.is_vertical() { style.slow_clone_width() } else { style.slow_clone_height() };
     match height {

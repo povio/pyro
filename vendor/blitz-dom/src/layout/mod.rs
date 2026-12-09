@@ -2601,7 +2601,13 @@ impl LayoutPassState<'_> {
                         let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
                         let border = style.border().resolve_or_zero(parent, resolve_calc_value);
                         let content_height = output.size.height - padding.vertical_axis_sum() - border.vertical_axis_sum();
-                        let offset = ((content_height - line.line_height / scale) / 2.0).floor().max(0.0);
+                        let free = content_height - line.line_height / scale;
+                        let align_content = taffy::BlockContainerStyle::align_content(&style);
+                        let offset = if align_content.keyword() == taffy::AlignContentKeyword::Normal {
+                            (free / 2.0).floor().max(0.0)
+                        } else {
+                            taffy::compute_block_align_content_offset(align_content, free)
+                        };
                         let baseline = padding.top + border.top + offset + line.baseline / scale;
                         output.baselines = taffy::Baselines::new(Some(baseline), Some(baseline));
                     }
@@ -6392,7 +6398,11 @@ fn native_select_selected_label(nodes: &crate::NodeTree, select_id: blitz_traits
                         continue;
                     }
                     if &*el.name.local == "selectedcontent" {
-                        raw.push_str(&opt_label);
+                        if !node.children.is_empty() {
+                            bstack.extend(node.children.iter().rev().copied());
+                        } else {
+                            raw.push_str(&opt_label);
+                        }
                         continue;
                     }
                 }

@@ -285,6 +285,8 @@ fontique = { path = "vendor/fontique" }
 anyrender_vello_cpu = { path = "vendor/anyrender_vello_cpu" }
 # Skia's rounding of 8-bit compositing; see vendor/vello_cpu/README.pyro.md.
 vello_cpu = { path = "vendor/vello_cpu" }
+# Uniform 2^-24 px f64 Line endpoints and tile math until tile-local subtraction in strip.rs; see vendor/vello_common/README.pyro.md.
+vello_common = { path = "vendor/vello_common" }
 # SVG patterns, masks and clip paths of any content; see vendor/anyrender_svg/README.pyro.md.
 anyrender_svg = { path = "vendor/anyrender_svg" }
 # Style sharing; see vendor/stylo/README.pyro.md.

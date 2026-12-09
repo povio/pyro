@@ -223,6 +223,9 @@ struct Writer<'a> {
     pending_first_letter: Option<String>,
     /// Active SVG 2 `context-fill`/`context-stroke` paint while expanding a `<marker>`.
     context_paint: Option<ContextPaint>,
+    /// Rewrites a `<textPath>` child onto linear `<tspan>` while inside a straight-line
+    /// `<textPath>`-to-`<text>` fast path.
+    linear_text_path: bool,
     /// Stylo stylist for resolving CSS length attributes (font-relative, viewport, `calc()`).
     stylist: Option<&'a style::stylist::Stylist>,
 }
@@ -604,6 +607,7 @@ fn svg_source_at(root: &Node, nesting: usize, stylist: Option<&style::stylist::S
         use_size_override: None,
         pending_first_letter: None,
         context_paint: None,
+        linear_text_path: false,
         stylist,
     };
     writer.write_node(root, nesting);
@@ -620,6 +624,7 @@ fn svg_source_at(root: &Node, nesting: usize, stylist: Option<&style::stylist::S
     writer.imported.clear();
     writer.typed_masks.clear();
     writer.next_id = 0;
+    writer.linear_text_path = false;
     writer.pass = Pass::Final;
     writer.write_node(root, nesting);
     writer.finish()
@@ -1115,15 +1120,22 @@ fn own_paint(data: &ElementData, style: &ComputedValues, author: &[LonghandId], 
 /// The declarations that paint an element of a text's shadow copy: its fills and strokes that
 /// are not `none` in the shadow's colour, with their colours' alphas times its alpha. The text
 /// itself (`top`) gets the paints it has, inherited ones included (`inherited`); an element in
-/// it only those it has of its own (it inherits the rest from the copy).
+/// it only those it has of its own (it inherits the rest from the copy). When `suppress_fill` is
+/// true (`paint-order` puts `stroke` before `fill` and a stroke is painted), only the stroke casts
+/// the shadow, matching Chromium.
 fn shadow_paint_declarations(
     own: [Option<Option<f64>>; 2],
     inherited: [Option<f64>; 2],
     top: bool,
+    suppress_fill: bool,
     [r, g, b, a]: [u8; 4],
     out: &mut String,
 ) {
     for (i, name) in ["fill", "stroke"].into_iter().enumerate() {
+        if i == 0 && suppress_fill {
+            out.push_str("fill:none;");
+            continue;
+        }
         let paint = match (own[i], top) {
             (Some(paint), _) => paint,
             (None, true) => inherited[i],
@@ -1967,6 +1979,246 @@ impl<'a> Writer<'a> {
         Some(id)
     }
 
+    /// Rewrites a `<text>` wrapping a single horizontal LTR `<textPath>` (without overflow
+    /// clipping) onto exact linear `(x, y)` positioning so `usvg` does not approximate the
+    /// straight line with `0.33/0.66` cubic Beziers and `inv_arclen`.
+    fn straight_line_text_path(
+        &mut self,
+        node: &Node,
+        data: &ElementData,
+        style: &ComputedValues,
+    ) -> Option<(f64, f64)> {
+        use style::computed_values::{direction, white_space_collapse, writing_mode};
+        use style::values::specified::svg::TextAnchor;
+
+        if style.get_inherited_box().writing_mode != writing_mode::T::HorizontalTb
+            || style.get_inherited_box().direction != direction::T::Ltr
+            || style.get_inherited_text().white_space_collapse != white_space_collapse::T::Collapse
+            || !style.get_text().text_decoration_line.is_empty()
+        {
+            return None;
+        }
+        if ["dx", "dy", "rotate", "textLength"]
+            .iter()
+            .any(|name| data.attr(markup5ever::LocalName::from(*name)).is_some())
+        {
+            return None;
+        }
+        let parse_single_coord = |attr: Option<&str>| -> Option<f64> {
+            let Some(raw) = attr else { return Some(0.0); };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(0.0);
+            }
+            let mut parts = trimmed
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty());
+            let first = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            first
+                .strip_suffix("px")
+                .unwrap_or(first)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+        };
+        let chunk_x = parse_single_coord(data.attr(local_name!("x")))?;
+        parse_single_coord(data.attr(local_name!("y")))?;
+
+        let mut tp_node: Option<&Node> = None;
+        for &child_id in &node.children {
+            let child = &node.tree()[child_id];
+            match &child.data {
+                NodeData::Text(t) if t.content.chars().all(|c| c.is_ascii_whitespace()) => {}
+                NodeData::Element(el)
+                    if el.name.ns == ns!(svg)
+                        && &*el.name.local == "textPath"
+                        && tp_node.is_none()
+                        && child.primary_styles().is_some_and(|s| !s.clone_display().is_none()) =>
+                {
+                    tp_node = Some(child);
+                }
+                _ => return None,
+            }
+        }
+        let tp_node = tp_node?;
+        let tp_data = tp_node.element_data()?;
+        let tp_style = tp_node.primary_styles()?;
+        if tp_style.get_inherited_box().writing_mode != writing_mode::T::HorizontalTb
+            || tp_style.get_inherited_box().direction != direction::T::Ltr
+            || tp_style.get_inherited_text().white_space_collapse != white_space_collapse::T::Collapse
+            || !tp_style.get_text().text_decoration_line.is_empty()
+            || tp_data
+                .attr(markup5ever::LocalName::from("side"))
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("right"))
+            || ["dx", "dy", "rotate", "textLength"]
+                .iter()
+                .any(|name| tp_data.attr(markup5ever::LocalName::from(*name)).is_some())
+        {
+            return None;
+        }
+
+        let mut tp_text = String::new();
+        for &child_id in &tp_node.children {
+            let NodeData::Text(t) = &tp_node.tree()[child_id].data else {
+                return None;
+            };
+            tp_text.push_str(&t.content);
+        }
+        if tp_text.is_empty()
+            || tp_text.starts_with(|c: char| c.is_ascii_whitespace())
+            || tp_text.ends_with(|c: char| c.is_ascii_whitespace())
+            || tp_text.contains(['\n', '\r', '\t'])
+            || tp_text.contains("  ")
+            || tp_text.chars().any(|c| {
+                matches!(
+                    c as u32,
+                    0x0590..=0x08FF | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+                )
+            })
+        {
+            return None;
+        }
+
+        let inline_bez = tp_data
+            .attr(markup5ever::LocalName::from("path"))
+            .map(parse_path_prefix)
+            .filter(|p| !p.elements().is_empty());
+        let (bez, pl_scale) = if let Some(bez) = inline_bez {
+            (bez, None)
+        } else {
+            let href = tp_data.attr(local_name!("href")).or_else(|| {
+                tp_data
+                    .attrs()
+                    .iter()
+                    .find(|a| &*a.name.local == "href")
+                    .map(|a| a.value.as_str())
+            })?;
+            let id = href.trim().strip_prefix('#')?;
+            let target_node = self.element_node(id)?;
+            let target_data = target_node.element_data()?;
+            if target_data.name.ns != ns!(svg) || &*target_data.name.local != "path" {
+                return None;
+            }
+            let d = target_data.attr(local_name!("d"))?;
+            let mut bez = parse_path_prefix(d);
+            let transform = if let Some(target_style) = target_node.primary_styles() {
+                if !matches!(
+                    target_style.get_box().offset_path,
+                    style::values::generics::motion::GenericOffsetPath::None
+                ) {
+                    return None;
+                }
+                let target_author = match &self.guard {
+                    Some(guard) => author_longhands(&target_style, guard),
+                    None => Vec::new(),
+                };
+                if TRANSFORM_PROPERTIES.iter().any(|p| target_author.contains(p)) {
+                    let under_root = target_node.parent.is_some_and(|p| p == self.root.id);
+                    let mut unused_id = None;
+                    self.compute_transform_matrix(
+                        target_node,
+                        target_data,
+                        "path",
+                        "transform",
+                        &target_style,
+                        &target_author,
+                        &mut unused_id,
+                        under_root,
+                    )
+                    .unwrap_or(Affine::IDENTITY)
+                } else {
+                    target_data
+                        .attr(local_name!("transform"))
+                        .filter(|v| is_transform_list(v))
+                        .and_then(|v| v.parse::<svgtypes::Transform>().ok())
+                        .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]))
+                        .unwrap_or(Affine::IDENTITY)
+                }
+            } else {
+                if target_data
+                    .attr(local_name!("style"))
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("transform"))
+                {
+                    return None;
+                }
+                target_data
+                    .attr(local_name!("transform"))
+                    .filter(|v| is_transform_list(v))
+                    .and_then(|v| v.parse::<svgtypes::Transform>().ok())
+                    .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]))
+                    .unwrap_or(Affine::IDENTITY)
+            };
+            if transform != Affine::IDENTITY {
+                bez.apply_affine(transform);
+            }
+            let pl = path_length_scale(
+                target_data,
+                target_node.primary_styles().as_deref().map(|s| &**s),
+            );
+            (bez, pl)
+        };
+
+        let [kurbo::PathEl::MoveTo(p0), kurbo::PathEl::LineTo(p1)] = bez.elements() else {
+            return None;
+        };
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len <= 1e-6 || dy.abs() > 1e-6 || dx <= 0.0 {
+            return None;
+        }
+
+        let start_offset = match tp_data
+            .attr(markup5ever::LocalName::from("startOffset"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => 0.0,
+            Some(raw) => {
+                if let Some(pct) = raw.strip_suffix('%') {
+                    let pct = pct.trim().parse::<f64>().ok()?;
+                    len * (pct / 100.0)
+                } else {
+                    let offset = raw.strip_suffix("px").unwrap_or(raw).trim().parse::<f64>().ok()?;
+                    if let Some(factor) = pl_scale {
+                        match (factor.is_finite(), offset == 0.0) {
+                            (true, _) => offset * factor,
+                            (false, true) => 0.0,
+                            (false, false) => return None,
+                        }
+                    } else {
+                        offset
+                    }
+                }
+            }
+        };
+        if !start_offset.is_finite() || start_offset < 0.0 || start_offset >= len {
+            return None;
+        }
+
+        let clusters = super::svg_text_layout::shape_cluster_advances(tp_node, &tp_text)?;
+        let total_adv: f64 = clusters.iter().map(|(_, a)| *a).sum();
+        if !total_adv.is_finite() || total_adv <= 0.0 {
+            return None;
+        }
+        let anchor_shift = match style.get_inherited_svg().text_anchor {
+            TextAnchor::Start => 0.0,
+            TextAnchor::Middle => -0.5 * total_adv,
+            TextAnchor::End => -total_adv,
+        };
+        let effective_start = chunk_x + start_offset + anchor_shift;
+        let effective_end = effective_start + total_adv;
+        if effective_start < 0.0 || effective_end > len {
+            return None;
+        }
+
+        Some((p0.x + chunk_x + start_offset, p0.y))
+    }
+
     fn new_id(&mut self, kind: &str) -> String {
         self.next_id += 1;
         format!("__pyro_{kind}_{}", self.next_id)
@@ -2138,10 +2390,10 @@ impl<'a> Writer<'a> {
                 Vec::new()
             });
             shadows.extend(selection_shadows.into_iter().map(|shadow| TextShadow { root: node.id, selected_only: true, ..shadow }));
-            for (shadow_idx, shadow) in shadows.into_iter().rev().enumerate() {
+            for shadow in shadows.into_iter().rev() {
                 let _ = write!(self.out, "<g transform=\"translate({} {})\"", num(shadow.dx), num(shadow.dy));
                 if shadow.deviation > 0.0 {
-                    let filter_id = format!("__pyro_ts_{}_{}", node.id, shadow_idx);
+                    let filter_id = self.new_id("ts");
                     let _ = write!(
                         self.defs,
                         "<filter id=\"{filter_id}\" color-interpolation-filters=\"sRGB\" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\"><feGaussianBlur stdDeviation=\"{}\"/></filter>",
@@ -2254,7 +2506,10 @@ impl<'a> Writer<'a> {
                 !sized(local_name!("width"), LonghandId::Width) || !sized(local_name!("height"), LonghandId::Height);
         }
         let foreign_object = foreign_object && !unsized_foreign_object;
-        let tag = if foreign_object {
+        let active_linear_tp_child = self.linear_text_path && is_svg && orig_tag == "textPath";
+        let tag = if active_linear_tp_child {
+            "tspan"
+        } else if foreign_object {
             "image"
         } else if unsized_foreign_object {
             "g"
@@ -2703,7 +2958,20 @@ impl<'a> Writer<'a> {
                 let own = [own_paint(data, style, &author, true), own_paint(data, style, &author, false)];
                 let top = shadow.root == node.id;
                 let inherited = if top { self.inherited_paints(node) } else { [None, None] };
-                shadow_paint_declarations(own, inherited, top, shadow.color, &mut declarations);
+                let order = parse_paint_order(&computed_value(style, LonghandId::PaintOrder));
+                let stroke_first = order.iter().position(|&p| p == PaintLayer::Stroke)
+                    < order.iter().position(|&p| p == PaintLayer::Fill);
+                let has_stroke = own[1]
+                    .unwrap_or_else(|| if top { inherited[1] } else { self.inherited_paints(node)[1] })
+                    .is_some();
+                shadow_paint_declarations(
+                    own,
+                    inherited,
+                    top,
+                    stroke_first && has_stroke,
+                    shadow.color,
+                    &mut declarations,
+                );
             }
             if is_root {
                 for &(id, name, initial) in INHERITED_FROM_HTML {
@@ -2950,12 +3218,59 @@ impl<'a> Writer<'a> {
             }
             None => None,
         };
+        let preline_rotate = if is_svg
+            && tag == "text"
+            && combining_clusters.is_none()
+            && text_length_list_markup.is_none()
+            && shape_inside_inner.is_none()
+            && inline_size_inner.is_none()
+            && let Some(ref style) = styles
+            && style.get_inherited_text().white_space_collapse != style::computed_values::white_space_collapse::T::Collapse
+            && node.children.len() == 1
+            && let Some(NodeData::Text(text_data)) = Some(&node.tree()[node.children[0]].data)
+            && text_data.content.contains('\n')
+            && style.get_inherited_box().writing_mode != style::computed_values::writing_mode::T::HorizontalTb
+            && !super::svg_text_layout::has_upright_vertical_chars(&text_data.content)
+        {
+            let parse_num = |name: &str| -> f64 {
+                data.attr(markup5ever::LocalName::from(name))
+                    .and_then(|v| v.split(|c: char| c == ',' || c.is_ascii_whitespace()).next())
+                    .and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            rewrites.retain(|r| r.name != "writing-mode");
+            rewrites.push(Rewrite { name: "writing-mode", value: Some("horizontal-tb".into()), in_style: true });
+            Some((parse_num("x"), parse_num("y")))
+        } else {
+            None
+        };
+        let inline_size_rotate = inline_size_rotate.or(preline_rotate);
+        let straight_text_path = if is_svg
+            && !is_root
+            && tag == "text"
+            && combining_clusters.is_none()
+            && text_length_list_markup.is_none()
+            && shape_inside_inner.is_none()
+            && inline_size_inner.is_none()
+            && preline_rotate.is_none()
+            && let Some(style) = styles.as_deref()
+        {
+            self.straight_line_text_path(node, data, style)
+        } else {
+            None
+        };
+        if let Some((lin_x, lin_y)) = straight_text_path {
+            rewrites.retain(|r| !matches!(r.name, "x" | "y"));
+            rewrites.push(Rewrite { name: "x", value: Some(num(lin_x)), in_style: false });
+            rewrites.push(Rewrite { name: "y", value: Some(num(lin_y)), in_style: false });
+        }
         let bidi_text_markup = if is_svg
             && tag == "text"
             && combining_clusters.is_none()
             && text_length_list_markup.is_none()
             && shape_inside_inner.is_none()
             && inline_size_inner.is_none()
+            && straight_text_path.is_none()
             && styles.as_ref().is_some_and(|s| {
                 s.get_inherited_text().white_space_collapse
                     == style::computed_values::white_space_collapse::T::Collapse
@@ -3202,6 +3517,16 @@ impl<'a> Writer<'a> {
         }
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();
+            if active_linear_tp_child
+                && (local == "href"
+                    || (attr.name.ns == ns!()
+                        && matches!(
+                            local,
+                            "path" | "startOffset" | "method" | "spacing" | "side" | "x" | "y"
+                        )))
+            {
+                continue;
+            }
             if text_path.is_some() && matches!(local, "path" | "href") {
                 continue;
             }
@@ -3650,6 +3975,15 @@ impl<'a> Writer<'a> {
                     let base_x = parse_num("x");
                     let base_y = parse_num("y");
                     let vertical = style.get_inherited_box().writing_mode != style::computed_values::writing_mode::T::HorizontalTb;
+                    let rotate_latin = preline_rotate.is_some();
+                    let central_shift = if rotate_latin
+                        && style.get_inherited_box().text_orientation
+                            != style::properties::longhands::text_orientation::computed_value::T::Sideways
+                    {
+                        0.3 * font_size
+                    } else {
+                        0.0
+                    };
                     let collapse_spaces = matches!(
                         style.get_inherited_text().white_space_collapse,
                         style::computed_values::white_space_collapse::T::PreserveBreaks
@@ -3660,8 +3994,13 @@ impl<'a> Writer<'a> {
                         } else {
                             raw_line.to_string()
                         };
-                        let lx = if vertical { base_x - (i as f64) * line_step } else { base_x };
-                        let ly = if vertical { base_y } else { base_y + (i as f64) * line_step };
+                        let (lx, ly) = if rotate_latin {
+                            (base_x, base_y + central_shift + (i as f64) * line_step)
+                        } else if vertical {
+                            (base_x - (i as f64) * line_step, base_y)
+                        } else {
+                            (base_x, base_y + (i as f64) * line_step)
+                        };
                         let _ = write!(self.out, "<tspan x=\"{}\" y=\"{}\">", num(lx), num(ly));
                         let _ = encode_text_to_string(&line, &mut self.out);
                         self.out.push_str("</tspan>");
@@ -3675,6 +4014,10 @@ impl<'a> Writer<'a> {
                 } else if let Some(markup) = bidi_text_markup {
                     self.out.push_str(&markup);
                 } else {
+                    let prev_linear_tp = self.linear_text_path;
+                    if straight_text_path.is_some() {
+                        self.linear_text_path = true;
+                    }
                     let collapse_ws = is_svg
                         && tag == "text"
                         && styles.as_ref().is_some_and(|s| {
@@ -3682,6 +4025,11 @@ impl<'a> Writer<'a> {
                                 == style::computed_values::white_space_collapse::T::Collapse
                         });
                     for (idx, &child_id) in node.children.iter().enumerate() {
+                        if straight_text_path.is_some()
+                            && matches!(&node.tree()[child_id].data, NodeData::Text(t) if t.content.chars().all(|c| c.is_ascii_whitespace()))
+                        {
+                            continue;
+                        }
                         if collapse_ws
                             && let NodeData::Text(t) = &node.tree()[child_id].data
                             && t.content.chars().all(|c| c.is_ascii_whitespace())
@@ -3697,6 +4045,7 @@ impl<'a> Writer<'a> {
                         }
                         self.write_node(&node.tree()[child_id], nesting + 1);
                     }
+                    self.linear_text_path = prev_linear_tp;
                 }
                 if empty_gradient {
                     self.out.push_str("<stop offset=\"0\" stop-opacity=\"0\"/>");
@@ -4388,22 +4737,18 @@ impl<'a> Writer<'a> {
     /// `scale`, or its `transform` attribute) about its `transform-origin` in
     /// the `transform-box` reference box, as a matrix.
     #[allow(clippy::too_many_arguments)]
-    fn transform_rewrite(
+    /// Resolves the element's combined CSS and attribute 2D transform matrix about its origin.
+    fn compute_transform_matrix(
         &mut self,
         node: &Node,
         data: &ElementData,
         tag: &str,
+        attribute_name: &'static str,
         style: &ComputedValues,
         author: &[LonghandId],
-        rewrites: &mut Vec<Rewrite>,
         temp_id: &mut Option<String>,
         under_root: bool,
-    ) {
-        let attribute_name = match tag {
-            "pattern" => "patternTransform",
-            "linearGradient" | "radialGradient" => "gradientTransform",
-            _ => "transform",
-        };
+    ) -> Option<Affine> {
         let css_transform = author.iter().any(|id| {
             matches!(
                 id,
@@ -4416,7 +4761,7 @@ impl<'a> Writer<'a> {
             .and_then(|v| v.parse::<svgtypes::Transform>().ok())
             .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]));
         if !css_transform && attr_transform.is_none() {
-            return;
+            return None;
         }
 
         // The reference box.
@@ -4508,7 +4853,7 @@ impl<'a> Writer<'a> {
                         let origin = Affine::translate((ox, oy));
                         let attr = attr_transform.filter(|_| include_attr_transform);
                         let transform = transform.unwrap_or(Affine::IDENTITY) * attr.map_or(Affine::IDENTITY, |attr| origin * attr * origin.inverse());
-                        return self.push_matrix_rewrite(attribute_name, transform, rewrites);
+                        return Some(transform);
                     }
                     other => other,
                 }
@@ -4556,8 +4901,37 @@ impl<'a> Writer<'a> {
                 }
             }
         };
+        Some(matrix)
+    }
 
-        self.push_matrix_rewrite(attribute_name, matrix, rewrites);
+    fn transform_rewrite(
+        &mut self,
+        node: &Node,
+        data: &ElementData,
+        tag: &str,
+        style: &ComputedValues,
+        author: &[LonghandId],
+        rewrites: &mut Vec<Rewrite>,
+        temp_id: &mut Option<String>,
+        under_root: bool,
+    ) {
+        let attribute_name = match tag {
+            "pattern" => "patternTransform",
+            "linearGradient" | "radialGradient" => "gradientTransform",
+            _ => "transform",
+        };
+        if let Some(matrix) = self.compute_transform_matrix(
+            node,
+            data,
+            tag,
+            attribute_name,
+            style,
+            author,
+            temp_id,
+            under_root,
+        ) {
+            self.push_matrix_rewrite(attribute_name, matrix, rewrites);
+        }
     }
 
     /// The rewrite that gives the element `matrix` (its transform, origin folded in).
@@ -6652,7 +7026,7 @@ impl<'a> Writer<'a> {
 
             let _ = write!(
                 self.out,
-                "<g style=\"marker-start:none;marker-mid:none;marker-end:none;paint-order:normal;\" transform=\"translate({} {}) rotate({}) scale({}) translate({} {})\">",
+                "<g style=\"marker-start:none;marker-mid:none;marker-end:none;paint-order:normal;\" transform=\"translate({} {})\"><g transform=\"rotate({}) scale({}) translate({} {})\">",
                 num(v.x),
                 num(v.y),
                 num(rot_deg),
@@ -6778,7 +7152,7 @@ impl<'a> Writer<'a> {
             if clip_attr.is_some() {
                 self.out.push_str("</g>");
             }
-            self.out.push_str("</g></g>");
+            self.out.push_str("</g></g></g>");
         }
 
         if has_outer {

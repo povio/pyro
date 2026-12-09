@@ -108,6 +108,7 @@ pub(crate) fn layout_key_of(frame: &Frame, request: &FetchRequest, integrity: Op
     let destination = match request.kind {
         ResourceKind::Stylesheet => pyro_dom::layout::SubresourceKind::Style,
         ResourceKind::Font => pyro_dom::layout::SubresourceKind::Font,
+        ResourceKind::Fetch => pyro_dom::layout::SubresourceKind::Document,
         _ => {
             options.referrer.clone_from(&request.referrer);
             options.referrer_policy = Some(request.referrer_policy.or_else(|| frame.page_dom.as_ref().map(|dom| dom.referrer_policy())).unwrap_or_default().as_str().to_owned());

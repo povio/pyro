@@ -2014,6 +2014,7 @@ pub fn paint_viewport_capture(
     layout: &Layout,
     background: Option<[u8; 4]>,
     visited_urls: &[String],
+    image_time_ms: f64,
 ) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
     let v = layout.viewport();
     let (scroll_x, scroll_y) = (layout.scroll_x() as f64, layout.scroll_y() as f64);
@@ -2025,6 +2026,7 @@ pub fn paint_viewport_capture(
         scroll_y,
         background,
         clip: None,
+        image_time_ms,
     };
     let style = layout.style();
     let (dom_version, sheet_generation, _, _) = style.observation_stamp(dom);
@@ -2152,6 +2154,7 @@ pub fn cached_live_scene_hash(
     background: Option<[u8; 4]>,
     clip: Option<u64>,
     visited_urls: &[String],
+    image_time_ms: f64,
 ) -> Option<(u64, u32, u32)> {
     let source = layout.synced_geometry_source(dom)?;
     let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
@@ -2165,6 +2168,7 @@ pub fn cached_live_scene_hash(
         scroll_y,
         background,
         clip,
+        image_time_ms,
     };
     RENDERER.with(|r| {
         let mut r = r.try_borrow_mut().ok()?;
@@ -2184,6 +2188,7 @@ pub fn paint_page(
     background: Option<[u8; 4]>,
     clip: Option<u64>,
     visited_urls: &[String],
+    image_time_ms: f64,
 ) -> Option<Result<pyro_render::Painted, String>> {
     let source = layout.synced_geometry_source(dom)?;
     let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
@@ -2197,6 +2202,7 @@ pub fn paint_page(
         scroll_y,
         background,
         clip,
+        image_time_ms,
     };
     RENDERER.with(|r| {
         let mut r = r.try_borrow_mut().ok()?;
