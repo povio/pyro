@@ -791,7 +791,7 @@ fn retry_line_slot(
     let line_height = ((line.line_y_end - line.line_y_start) / scale as f64) as f32;
     let advance = (line.metrics.advance - line.metrics.hanging_advance) / scale;
 
-    if wraps && advance > slot.width + FIT_TOLERANCE {
+    if wraps && advance > slot.width.max(0.0) + FIT_TOLERANCE {
         if block_ctx.has_exclusions() {
             let next_x = block_ctx.find_content_slot_after_x(
                 line_y,

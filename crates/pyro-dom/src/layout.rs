@@ -7769,17 +7769,17 @@ impl Layout {
         };
         let mut cur = Some(target);
         while let Some(el) = cur {
-            let container = match self.scroll_container(dom, el, axes) {
-                ScrollTarget::Container(c) => c,
-                ScrollTarget::Viewport => break,
-            };
-            if self.scroll_by_axis(dom, container, axis, delta) {
-                return (Some(ScrollTarget::Container(container)), 0);
+            if self.is_root_container(dom, el) {
+                break;
             }
-            if self.contains_overscroll(dom, container, axes) {
+            let s = self.style.overflow_axes(dom, el);
+            if ((axes.x && s.x) || (axes.y && s.y)) && self.scroll_by_axis(dom, el, axis, delta) {
+                return (Some(ScrollTarget::Container(el)), 0);
+            }
+            if self.is_scroll_container_axis(dom, el, axes) && self.contains_overscroll(dom, el, axes) {
                 return (None, 0);
             }
-            cur = dom.parent_element(container).ok().flatten();
+            cur = dom.parent_element(el).ok().flatten();
         }
         let moved = match axis {
             Axis::Width => self.window_scroll_by(dom, Some(delta), None),
@@ -7826,11 +7826,15 @@ impl Layout {
     /// `scroll` or `auto`): scroll into view scrolls every one, `hidden`
     /// included, as Chromium does for script and for an action's reveal.
     fn is_scroll_container(&self, dom: &Dom, node: NodeId) -> bool {
+        self.is_scroll_container_axis(dom, node, ScrollAxes { x: true, y: true })
+    }
+
+    fn is_scroll_container_axis(&self, dom: &Dom, node: NodeId, axes: ScrollAxes) -> bool {
         use style::values::specified::box_::Overflow as O;
         let scroller = |o: O| matches!(o, O::Hidden | O::Scroll | O::Auto);
         self.style.stylo_style(dom, node).is_some_and(|s| {
             let b = s.get_box();
-            scroller(b.overflow_x) || scroller(b.overflow_y)
+            (axes.x && scroller(b.overflow_x)) || (axes.y && scroller(b.overflow_y))
         })
     }
 
