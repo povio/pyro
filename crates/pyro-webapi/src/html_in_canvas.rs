@@ -1353,7 +1353,7 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
         return hits;
     }
     let candidates: Vec<(NodeId, NodeId)> = page.html_in_canvas.borrow().hittable.iter().rev().copied().collect();
-    let mut placed: Vec<(NodeId, NodeId)> = Vec::new();
+    let mut placed: Vec<(NodeId, NodeId, Vec<NodeId>)> = Vec::new();
     for (canvas, element) in candidates {
         let (rect, in_canvas_content) = {
             let layout = page.layout();
@@ -1384,7 +1384,32 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
         let laid_out = rect;
         let rect = transformed_rect(page, element, rect);
         if x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height && inside_clip(page, canvas, element, &laid_out, x, y) {
-            placed.push((canvas, element));
+            let lx = if rect.width > 0.0 { laid_out.x + (x - rect.x) * (laid_out.width / rect.width) } else { x };
+            let ly = if rect.height > 0.0 { laid_out.y + (y - rect.y) * (laid_out.height / rect.height) } else { y };
+            let sub_hits = {
+                let layout = page.layout();
+                let dom = page.dom.borrow();
+                let mut sub = Vec::new();
+                for h in layout.elements_from_point(&dom, lx, ly) {
+                    if h == element {
+                        break;
+                    }
+                    let mut cur = parent(&dom, h);
+                    let mut is_desc = false;
+                    while let Some(p) = cur {
+                        if p == element {
+                            is_desc = true;
+                            break;
+                        }
+                        cur = parent(&dom, p);
+                    }
+                    if is_desc {
+                        sub.push(h);
+                    }
+                }
+                sub
+            };
+            placed.push((canvas, element, sub_hits));
         }
     }
     let dom = page.dom.borrow();
@@ -1395,7 +1420,12 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
             continue;
         }
         if is_drawable_canvas(&dom, hit) {
-            out.extend(placed.iter().filter(|(c, _)| *c == hit).map(|(_, e)| *e));
+            for (c, e, sub) in &placed {
+                if *c == hit {
+                    out.extend(sub.iter().copied());
+                    out.push(*e);
+                }
+            }
         }
         out.push(hit);
     }
