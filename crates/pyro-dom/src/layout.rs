@@ -4600,58 +4600,75 @@ impl Layout {
         let mut order: Vec<(u32, NodeId)> = result
             .boxes
             .iter()
-            .filter(|(_, b)| !(b.rect.width <= 0.0 && b.rect.height <= 0.0))
             .map(|(&el, b)| (b.order, el))
             .collect();
         order.sort_unstable_by_key(|&(order, _)| order);
         let mut els = Vec::with_capacity(order.len());
         let mut rects = Vec::with_capacity(order.len());
+        let source = self.external.as_ref();
         for (_, el) in order {
-            let r = self.hit_test_client_rect(dom, &result, el, &mut geometry);
-            // A rect no point is inside of (see `HitIndex::holds`).
-            if r.x.is_nan() || r.y.is_nan() || r.width.is_nan() || r.height.is_nan() || r.width < 0.0 || r.height < 0.0
-            {
-                continue;
-            }
-            if geometry.has_fragments {
-                let b_rect = result.boxes[&el].rect;
-                let fragments = geometry
-                    .fragments
-                    .entry(el)
-                    .or_insert_with(|| {
-                        let source = self.external.as_ref()?;
-                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
-                        let (dx, dy) = (r.x - b_rect.x, r.y - b_rect.y);
-                        Some(
-                            pieces
-                                .iter()
-                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
-                                .collect(),
-                        )
-                    })
-                    .clone();
-                if let Some(frags) = fragments {
-                    for frag in &*frags {
-                        if !frag.x.is_nan() && !frag.y.is_nan() && frag.width >= 0.0 && frag.height >= 0.0 {
-                            els.push(el);
-                            rects.push(*frag);
+            let b_rect = result.boxes[&el].rect;
+            if !(b_rect.width <= 0.0 && b_rect.height <= 0.0) {
+                let r = self.hit_test_client_rect(dom, &result, el, &mut geometry);
+                // A rect no point is inside of (see `HitIndex::holds`).
+                if !(r.x.is_nan()
+                    || r.y.is_nan()
+                    || r.width.is_nan()
+                    || r.height.is_nan()
+                    || r.width < 0.0
+                    || r.height < 0.0)
+                {
+                    let mut pushed_fragments = false;
+                    if geometry.has_fragments {
+                        let fragments = geometry
+                            .fragments
+                            .entry(el)
+                            .or_insert_with(|| {
+                                let source = self.external.as_ref()?;
+                                let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
+                                let (dx, dy) = (r.x - b_rect.x, r.y - b_rect.y);
+                                Some(
+                                    pieces
+                                        .iter()
+                                        .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
+                                        .collect(),
+                                )
+                            })
+                            .clone();
+                        if let Some(frags) = fragments {
+                            for frag in &*frags {
+                                if !frag.x.is_nan() && !frag.y.is_nan() && frag.width >= 0.0 && frag.height >= 0.0 {
+                                    els.push(el);
+                                    rects.push(*frag);
+                                }
+                            }
+                            pushed_fragments = true;
                         }
                     }
+                    if !pushed_fragments {
+                        els.push(el);
+                        rects.push(r);
+                        if r.width == 0.0 || r.height == 0.0 {
+                            for &text in &*self.overflowing_text_hits(el, b_rect, r, &mut geometry) {
+                                els.push(el);
+                                rects.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+            for which in [1u8, 2u8, 3u8] {
+                if which == 3 && !dom.is_select_picker_open(el) {
                     continue;
                 }
-            }
-            els.push(el);
-            rects.push(r);
-            if dom.is_select_picker_open(el) {
-                if let Some(prect) = self.pseudo_client_rect(dom, el, 3) {
-                    els.push(el);
-                    rects.push(prect);
-                }
-            }
-            if r.width == 0.0 || r.height == 0.0 {
-                for &text in &*self.overflowing_text_hits(el, result.boxes[&el].rect, r, &mut geometry) {
-                    els.push(el);
-                    rects.push(text);
+                if source.is_some_and(|s| {
+                    s.element_box(crate::snapshot::pseudo_render_key(el, which))
+                        .is_some_and(|pb| pb.width > 0.0 && pb.height > 0.0)
+                }) {
+                    if let Some(prect) = self.pseudo_client_rect(dom, el, which) {
+                        els.push(el);
+                        rects.push(prect);
+                    }
                 }
             }
         }
@@ -4852,52 +4869,56 @@ impl Layout {
             if !unpainted.is_empty() && unpainted.iter().any(|&hidden| dom.shadow_including_contains(hidden, el)) {
                 continue;
             }
-            if b.rect.width <= 0.0 && b.rect.height <= 0.0 {
-                continue;
-            }
-            let r = self.hit_test_client_rect(dom, result, el, geometry);
-            // A box split into fragments (columns, repeated table headers/footers) is hit in one
-            // of them; repeated sections can fall outside `b.rect`, so resolve fragments first.
-            let fragments = if geometry.has_fragments {
-                geometry
-                    .fragments
-                    .entry(el)
-                    .or_insert_with(|| {
-                        let source = self.external.as_ref()?;
-                        let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
-                        let (dx, dy) = (r.x - b.rect.x, r.y - b.rect.y);
-                        Some(
-                            pieces
-                                .iter()
-                                .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
-                                .collect(),
-                        )
-                    })
-                    .clone()
-            } else {
-                None
-            };
-            // (Nor is a box a line clamp discarded: `ExternalBox::hidden`.)
-            let hit = match fragments.as_ref() {
-                Some(f) => f.iter().any(|frag| inside(frag)),
-                None => {
-                    inside(&r)
-                        || ((r.width == 0.0 || r.height == 0.0)
-                            && self.overflowing_text_hits(el, b.rect, r, geometry).iter().any(inside))
-                }
-            };
             if b.hidden || !self.is_visible(dom, el) {
                 continue;
             }
             let svg_viewport = !ignore_x && dom.element(el).is_ok_and(|e| {
                 e.name.ns == markup5ever::ns!(svg) && e.name.local == local_name!("svg")
             });
-            let picker_hit = !hit
+            let (r, hit) = if b.rect.width <= 0.0 && b.rect.height <= 0.0 {
+                (Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, false)
+            } else {
+                let r = self.hit_test_client_rect(dom, result, el, geometry);
+                // A box split into fragments (columns, repeated table headers/footers) is hit in one
+                // of them; repeated sections can fall outside `b.rect`, so resolve fragments first.
+                let fragments = if geometry.has_fragments {
+                    geometry
+                        .fragments
+                        .entry(el)
+                        .or_insert_with(|| {
+                            let source = self.external.as_ref()?;
+                            let pieces = source.element_fragments(crate::snapshot::render_key(el))?;
+                            let (dx, dy) = (r.x - b.rect.x, r.y - b.rect.y);
+                            Some(
+                                pieces
+                                    .iter()
+                                    .map(|&[x, y, w, h]| Rect { x: x + dx, y: y + dy, width: w, height: h })
+                                    .collect(),
+                            )
+                        })
+                        .clone()
+                } else {
+                    None
+                };
+                // (Nor is a box a line clamp discarded: `ExternalBox::hidden`.)
+                let hit = match fragments.as_ref() {
+                    Some(f) => f.iter().any(|frag| inside(frag)),
+                    None => {
+                        inside(&r)
+                            || ((r.width == 0.0 || r.height == 0.0)
+                                && self.overflowing_text_hits(el, b.rect, r, geometry).iter().any(inside))
+                    }
+                };
+                (r, hit)
+            };
+            let pseudo_hit = !hit
                 && !ignore_x
                 && !svg_viewport
-                && dom.is_select_picker_open(el)
-                && self.pseudo_client_rect(dom, el, 3).is_some_and(|pr| inside(&pr));
-            if !hit && !picker_hit {
+                && [1u8, 2u8, 3u8].into_iter().any(|which| {
+                    (which != 3 || dom.is_select_picker_open(el))
+                        && self.pseudo_client_rect(dom, el, which).is_some_and(|pr| inside(&pr))
+                });
+            if !hit && !pseudo_hit {
                 continue;
             }
             if hit {

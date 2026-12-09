@@ -351,7 +351,12 @@ impl Descent<'_> {
 
     fn visit(&mut self, id: NodeId) {
         let Some(node) = self.doc.get_node(id) else { return };
-        if !node.is_element() || node.hidden_by_anchor() {
+        let is_pseudo = !node.is_element()
+            && node
+                .parent
+                .and_then(|p| self.doc.get_node(p))
+                .is_some_and(|p| p.before() == Some(id) || p.after() == Some(id));
+        if (!node.is_element() && !is_pseudo) || node.hidden_by_anchor() {
             return;
         }
         // Not rendered (display: none, or inside it: never styled): no box
@@ -505,9 +510,20 @@ impl Descent<'_> {
                 self.enter_table(id);
             }
             if let Some(node) = self.doc.get_node(id) {
-                if !node.children.is_empty() {
+                let before = node.before();
+                let after = node.after();
+                if !node.children.is_empty() || before.is_some() || after.is_some() {
                     if needs_item_order(self.doc, id, &node.children) {
-                        let mut children: Vec<NodeId> = node.children.to_vec();
+                        let mut children: Vec<NodeId> = Vec::with_capacity(
+                            node.children.len() + usize::from(before.is_some()) + usize::from(after.is_some()),
+                        );
+                        if let Some(b) = before {
+                            children.push(b);
+                        }
+                        children.extend_from_slice(&node.children);
+                        if let Some(a) = after {
+                            children.push(a);
+                        }
                         // The items of a flex or grid container paint, so are hit, in order-modified document order
                         // (css-flexbox-1 § 5.4 "Z-Axis Ordering", css-grid-1 § 6.2): the visit order is the paint
                         // order the hit test breaks ties by (`order` above). WPT css-flexbox `hittest-overlapping-order`.
@@ -516,8 +532,14 @@ impl Descent<'_> {
                             blitz_dom::util::ensure_stack(|| self.visit(child));
                         }
                     } else {
+                        if let Some(b) = before {
+                            blitz_dom::util::ensure_stack(|| self.visit(b));
+                        }
                         for &child in &node.children {
                             blitz_dom::util::ensure_stack(|| self.visit(child));
+                        }
+                        if let Some(a) = after {
+                            blitz_dom::util::ensure_stack(|| self.visit(a));
                         }
                     }
                 }
