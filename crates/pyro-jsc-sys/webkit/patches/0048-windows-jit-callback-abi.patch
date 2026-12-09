@@ -1,0 +1,54 @@
+Pyro patch 0048: use GetValueFunc::Ptr / PutValueFunc::Ptr for custom accessor casts.
+
+On Windows x86_64, JSC's GetValueFunc / PutValueFunc / DOMJIT::GetterSetter::CustomGetter
+use SYSV_ABI (__attribute__((sysv_abi))) because JSC's JIT invokes them with System V
+calling convention. Casting directly to GetValueFunc::Ptr / PutValueFunc::Ptr matches the
+target ABI on every platform (and Rust's pyro-js trampolines use extern "sysv64" on
+Windows x86_64 to match).
+
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -188,8 +188,8 @@ bool JSObjectSetCustomAccessor(JSContextRef ctx, JSObjectRef object, JSStringRef
+     // JSValueRef its encoded value (64-bit), the uid the PropertyName's pointer.
+     static_assert(sizeof(JSValueRef) == sizeof(EncodedJSValue), "custom accessor callbacks pass encoded values");
+     static_assert(sizeof(PropertyName) == sizeof(void*), "custom accessor callbacks pass the uid pointer");
+-    GetValueFunc getValue(reinterpret_cast<EncodedJSValue (*)(JSGlobalObject*, EncodedJSValue, PropertyName)>(getter));
+-    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<bool (*)(JSGlobalObject*, EncodedJSValue, EncodedJSValue, PropertyName)>(setter)) : PutValueFunc(nullptr);
++    GetValueFunc getValue(reinterpret_cast<GetValueFunc::Ptr>(getter));
++    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<PutValueFunc::Ptr>(setter)) : PutValueFunc(nullptr);
+     CustomGetterSetter* accessor = CustomGetterSetter::create(vm, getValue, putValue);
+     return jsObject->putDirectCustomAccessor(vm, name, accessor, attrs);
+ }
+@@ -231,8 +231,8 @@ bool JSObjectSetCustomValue(JSContextRef ctx, JSObjectRef object, JSStringRef pr
+         attrs |= static_cast<unsigned>(PropertyAttribute::DontDelete);
+     // Without `setter`, an assignment or Object.defineProperty replaces the custom value with a
+     // plain one (JSObject::put's CustomValue case), as for any writable data property.
+-    GetValueFunc getValue(reinterpret_cast<EncodedJSValue (*)(JSGlobalObject*, EncodedJSValue, PropertyName)>(getter));
+-    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<bool (*)(JSGlobalObject*, EncodedJSValue, EncodedJSValue, PropertyName)>(setter)) : PutValueFunc(nullptr);
++    GetValueFunc getValue(reinterpret_cast<GetValueFunc::Ptr>(getter));
++    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<PutValueFunc::Ptr>(setter)) : PutValueFunc(nullptr);
+     CustomGetterSetter* accessor = CustomGetterSetter::create(vm, getValue, putValue);
+     return jsObject->putDirectCustomAccessor(vm, name, accessor, attrs);
+ }
+@@ -376,7 +376,7 @@ static bool setConstantAccessor(JSContextRef ctx, JSObjectRef object, JSStringRe
+         attrs |= static_cast<unsigned>(PropertyAttribute::DontEnum);
+     if (!setter)
+         attrs |= static_cast<unsigned>(PropertyAttribute::ReadOnly);
+-    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<bool (*)(JSGlobalObject*, EncodedJSValue, EncodedJSValue, PropertyName)>(setter)) : PutValueFunc(nullptr);
++    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<PutValueFunc::Ptr>(setter)) : PutValueFunc(nullptr);
+     CustomGetterSetter* accessor = value
+         ? CustomGetterSetter::createConstant(vm, constantAccessorGetter, putValue, toJS(globalObject, value))
+         : CustomGetterSetter::create(vm, constantAccessorGetter, putValue);
+@@ -560,9 +560,9 @@ bool JSObjectSetFastGetter(JSContextRef ctx, JSObjectRef object, JSStringRef pro
+     case kJSFastGetterResultObjectOrNull: spec = SpecObject | SpecOther; break;
+     default: spec = SpecBytecodeTop; break;
+     }
+-    auto rawGetter = reinterpret_cast<EncodedJSValue (*)(JSGlobalObject*, EncodedJSValue, PropertyName)>(getter);
++    auto rawGetter = reinterpret_cast<GetValueFunc::Ptr>(getter);
+     GetValueFunc getValue(rawGetter);
+-    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<bool (*)(JSGlobalObject*, EncodedJSValue, EncodedJSValue, PropertyName)>(setter)) : PutValueFunc(nullptr);
++    PutValueFunc putValue = setter ? PutValueFunc(reinterpret_cast<PutValueFunc::Ptr>(setter)) : PutValueFunc(nullptr);
+     const APIFastGetter* domJIT = internAPIFastGetter(rawGetter, fastGetter, context, spec, readsOnly);
+     auto* accessor = DOMAttributeGetterSetter::create(vm, getValue, putValue, DOMAttributeAnnotation { JSCallbackObject<JSNonFinalObject>::info(), domJIT });
+     return jsObject->putDirectCustomAccessor(vm, name, accessor, attrs);
