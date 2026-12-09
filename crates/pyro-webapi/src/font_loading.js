@@ -31,6 +31,22 @@
     return { promise, resolve, reject };
   };
   const queueTask = (fn) => setTimer(fn, 0);
+  const inflightFetches = Object.create(null);
+  const fetchFontBuffer = (url) => {
+    if (url in inflightFetches) return inflightFetches[url];
+    let request;
+    // The engine's fetch of a "font" request (CSP: font-src), not the realm's `fetch`.
+    try { request = apply(fontFetch, globalThis, [url, { mode: 'cors', credentials: 'same-origin' }]); }
+    catch (e) { return PromiseCtor.resolve(null); }
+    const p = apply(then, request, [
+      (response) => (response.ok ? response.arrayBuffer() : null),
+      () => null,
+    ]);
+    const clear = () => { if (inflightFetches[url] === p) delete inflightFetches[url]; };
+    apply(then, p, [clear, clear]);
+    inflightFetches[url] = p;
+    return p;
+  };
 
   // The `FontFace` attributes and the descriptor each reflects (`stretch` and `width` both
   // reflect `font-width`), with their initial values; in the dictionary's member order.
@@ -268,25 +284,21 @@
         const [kind, url] = list[i];
         // `local()` fonts are not looked up: the next source is tried, as for a missing one.
         if (kind !== 'url') { next(i + 1); return; }
-        let request;
-        // The engine's fetch of a "font" request (CSP: font-src), not the realm's `fetch`.
-        try { request = apply(fontFetch, globalThis, [url, { mode: 'cors', credentials: 'same-origin' }]); }
-        catch (e) { next(i + 1); return; }
-        apply(then, request, [
-          (response) => (response.ok ? response.arrayBuffer() : null),
-          () => null,
-        ]).then((buffer) => {
-          if (buffer && isFont(buffer)) {
-            this.#data = buffer;
-            // A CSS-connected face is loaded once the layout engine has it too (its own fetch
-            // of the same font): measurements after `load()` see the face, as in Chromium,
-            // where there is only one load. (A script-added face goes to the engine as its
-            // bytes.)
-            if (inWindow && this.#css) engineSettled(this.#sources).then(() => this.#succeed());
-            else this.#succeed();
-          }
-          else next(i + 1);
-        }, () => next(i + 1));
+        apply(then, fetchFontBuffer(url), [
+          (buffer) => {
+            if (buffer && isFont(buffer)) {
+              this.#data = apply(sliceBuffer, buffer, [0]);
+              // A CSS-connected face is loaded once the layout engine has it too (its own fetch
+              // of the same font): measurements after `load()` see the face, as in Chromium,
+              // where there is only one load. (A script-added face goes to the engine as its
+              // bytes.)
+              if (inWindow && this.#css) engineSettled(this.#sources).then(() => this.#succeed());
+              else this.#succeed();
+            }
+            else next(i + 1);
+          },
+          () => next(i + 1),
+        ]);
       };
       next(0);
       return this.#loaded.promise;

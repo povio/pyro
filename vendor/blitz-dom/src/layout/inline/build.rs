@@ -2589,13 +2589,14 @@ fn build_inline_layout_with(
                                 annotations.ruby_state = RubySegmentState::default();
                             }
                             if let Some((base_idx, start, pending)) = explicit_rb_start {
+                                let direct_text_tail = node.children.last().is_some_and(|&c| nodes[c].text_data().is_some());
                                 annotations.push_explicit_base(
                                     base_idx,
                                     node_id,
                                     start,
                                     builder.text(),
                                     pending,
-                                    builder.has_pending_whitespace(),
+                                    builder.has_pending_whitespace() && direct_text_tail,
                                 );
                             }
                             if !is_ruby
@@ -3198,11 +3199,13 @@ fn build_inline_layout_with(
                         builder.push_style_span(stylo_to_parley::style(split.style_node, &letter_style));
                         let letter = &content[split.range.clone()];
                         let text = text_transformer.transform(letter, &CaseTransform::from_style(&letter_style), builder);
-                        builder.push_text(text);
+                        push_text_with_post_tab(builder, &text, &annotations.post_tab_trail);
                         builder.pop_style_span();
                         let tail = &content[split.range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
-                        { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
+                        let before = word_before(builder.text());
+                        let tail_text = hyphenate(&before, text);
+                        push_text_with_post_tab(builder, &tail_text, &annotations.post_tab_trail);
                     }
                     None => {
                         let text =
@@ -3309,20 +3312,36 @@ fn push_text_with_post_tab(
     text: &str,
     post_tab_trail: &[(usize, f32)],
 ) {
-    if post_tab_trail.is_empty() || !text.contains('\t') {
+    if post_tab_trail.is_empty() {
         builder.push_text(text);
         return;
     }
     let scale = builder.scale();
-    let mut last = 0;
-    for (idx, ch) in text.char_indices() {
-        if ch != '\t' {
-            continue;
-        }
-        let byte_pos = builder.text().len() + (idx - last);
-        if let Some(&(_, trail)) = post_tab_trail.iter().find(|(pos, _)| *pos == byte_pos) {
-            let end = idx + 1;
-            builder.push_text(&text[last..end]);
+    let base_len = builder.text().len();
+    // Fast path when no recorded offset can fall within this text slice (even accounting for a
+    // pending collapsed space at `base_len`).
+    let max_len = base_len + text.len() + 1;
+    if !post_tab_trail.iter().any(|&(pos, _)| pos > base_len && pos <= max_len) {
+        builder.push_text(text);
+        return;
+    }
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let was_pending = builder.has_pending_whitespace();
+        let prev_len = builder.text().len();
+        builder.push_text(ch.encode_utf8(&mut buf));
+        let cur_len = builder.text().len();
+        let is_pending = builder.has_pending_whitespace();
+        let end_pos = if cur_len > prev_len {
+            Some(cur_len)
+        } else if !was_pending && is_pending {
+            Some(cur_len + 1)
+        } else {
+            None
+        };
+        if let Some(pos) = end_pos
+            && let Some(&(_, trail)) = post_tab_trail.iter().find(|(p, _)| *p == pos)
+        {
             builder.push_inline_box(InlineBox {
                 id: u64::MAX,
                 kind: InlineBoxKind::SpanEnd,
@@ -3336,11 +3355,7 @@ fn push_text_with_post_tab(
                 glue: false,
                 clone: false,
             });
-            last = end;
         }
-    }
-    if last < text.len() {
-        builder.push_text(&text[last..]);
     }
 }
 
@@ -3702,11 +3717,20 @@ impl FoundAnnotations {
     fn annotate_ruby_base(&mut self, node_id: NodeId, builder: &mut TreeBuilder<TextBrush>, is_rtc: bool) -> bool {
         self.ruby_state.in_annotations = true;
         let resolve_range = |text: &str, r: &std::ops::Range<usize>, trailing: bool| {
-            if trailing && text.as_bytes().get(r.end) == Some(&b' ') {
-                r.start..(r.end + 1)
-            } else {
-                r.clone()
+            if trailing {
+                let mut ws = r.end;
+                while let Some(c) = text[ws..].chars().next() {
+                    if c == '\u{2061}' || is_bidi_control(c) {
+                        ws += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if text.as_bytes().get(ws) == Some(&b' ') {
+                    return r.start..(ws + 1);
+                }
             }
+            r.clone()
         };
         let mut pushed_strut = false;
         let mut push_empty_base = |this: &mut Self, builder: &mut TreeBuilder<TextBrush>| {
@@ -4057,6 +4081,7 @@ fn ruby_inline_room(
         let mut base_width = 0.0f32;
         let mut first_atom_idx: Option<usize> = None;
         let mut last_atom_idx: Option<usize> = None;
+        let mut base_atoms: Vec<usize> = Vec::new();
         if base.is_empty()
             && let Some(rb_id) = *base_node
         {
@@ -4088,6 +4113,11 @@ fn ruby_inline_room(
                         first_atom_idx = Some(i);
                     }
                     last_atom_idx = Some(i);
+                    if !text.get(range.clone()).is_some_and(|s| {
+                        s.chars().all(|c| matches!(c, '\u{2060}' | '\u{2061}'))
+                    }) {
+                        base_atoms.push(i);
+                    }
                 }
             }
         }
@@ -4139,10 +4169,8 @@ fn ruby_inline_room(
             .primary_styles()
             .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
 
-        let opp = text
-            .get(base.clone())
-            .map_or(0.0, |s| s.trim_matches(' ').bytes().filter(|&b| b == b' ').count() as f32);
-        let (mut lead, mut trail, extra_ws) = match ruby_align {
+        let opp = base_atoms.len().saturating_sub(1) as f32;
+        let (mut lead, mut trail, extra_gap) = match ruby_align {
             RubyAlign::Start => (0.0, excess, 0.0),
             RubyAlign::SpaceBetween if opp > 0.0 => (0.0, 0.0, excess / opp),
             RubyAlign::SpaceAround if opp > 0.0 => {
@@ -4151,6 +4179,17 @@ fn ruby_inline_room(
             }
             _ => (excess / 2.0, excess / 2.0, 0.0),
         };
+        if extra_gap > 0.0 {
+            for &i in &base_atoms[..base_atoms.len() - 1] {
+                let pos = atoms[i].0.end;
+                if let Some(entry) = post_tab_trail.iter_mut().find(|(p, _)| *p == pos) {
+                    entry.1 = entry.1.max(extra_gap);
+                } else {
+                    post_tab_trail.push((pos, extra_gap));
+                }
+            }
+        }
+        let extra_ws = 0.0;
 
         // Measure overhang before the ruby base (unless this is an empty-base placeholder).
         let is_empty_base = text.get(base.clone()) == Some("\u{200B}");
@@ -4218,7 +4257,7 @@ fn ruby_inline_room(
                     overhang += eff_adv;
                     x_pos += eff_adv;
                     if ch == '\t' {
-                        last_tab = Some((range.start, overhang));
+                        last_tab = Some((range.end, overhang));
                     }
                     i += 1;
                     continue;
@@ -4382,7 +4421,11 @@ fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId, Op
 fn bases_overlap(a: &TextAnnotationKind, b: &TextAnnotationKind) -> bool {
     match (a, b) {
         (TextAnnotationKind::Ruby { base: a }, TextAnnotationKind::Ruby { base: b }) => {
-            a.start < b.end && b.start < a.end
+            if a.is_empty() || b.is_empty() {
+                a == b
+            } else {
+                a.start < b.end && b.start < a.end
+            }
         }
         _ => false,
     }
