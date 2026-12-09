@@ -2613,6 +2613,7 @@ simple_class!(HtmlAnchorElement, "HTMLAnchorElement", HtmlElement, |def| {
     reflect_str!(def, "name", "name");
     reflect_str!(def, "rev", "rev");
     reflect_str!(def, "shape", "shape");
+    reflect_ulong!(def, "attributionSourceId", "attributionsourceid", 0);
     def.accessor(
         "text",
         |s, n| Ok(s.string(&n.page().dom.borrow().text_content(n.id).js()?.unwrap_or_default())),

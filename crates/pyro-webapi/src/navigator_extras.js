@@ -163,40 +163,49 @@
   }
   tag(PermissionStatus, 'PermissionStatus');
 
-  const queryError = (rest) => new TypeErrorC(`Failed to execute 'query' on 'Permissions': ${rest}`);
+  const permissionsError = (op, rest) => new TypeErrorC(`Failed to execute '${op}' on 'Permissions': ${rest}`);
+  const permissionsQuery = (op, argc, descriptor) => {
+    // Permissions "query": a document that is not fully active rejects InvalidStateError (in this realm's
+    // DOMException) before the descriptor is looked at.
+    if (!native.active()) return rejected(new DOMExceptionC(`Failed to execute '${op}' on 'Permissions': The document is not fully active.`, 'InvalidStateError'));
+    if (argc === 0) return rejected(permissionsError(op, '1 argument required, but only 0 present.'));
+    if (descriptor === null || typeof descriptor !== 'object') {
+      return rejected(permissionsError(op, 'parameter 1 is not of type \'object\'.'));
+    }
+    const name = descriptor.name;
+    if (name === undefined) {
+      return rejected(permissionsError(op, "Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined."));
+    }
+    if (!NAMES.has(String(name))) {
+      return rejected(permissionsError(op, `Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${String(name)}' is not a valid enum value of type PermissionName.`));
+    }
+    // "query": the descriptor is converted twice, first to PermissionDescriptor and then to the dictionary of its
+    // name's descriptor type: a type with members of its own (midi's sysex, push's userVisibleOnly) reads `name`
+    // again, which a page observes through a getter (permissions/midi-permission.html).
+    let typed = descriptor;
+    if (String(name) === 'midi') typed = { name: descriptor.name, sysex: !!descriptor.sysex };
+    else if (String(name) === 'push') typed = { name: descriptor.name, userVisibleOnly: !!descriptor.userVisibleOnly };
+    else if (String(name) === 'fullscreen') typed = { name: descriptor.name, allowWithoutGesture: !!descriptor.allowWithoutGesture };
+    if (String(name) === 'push' && !typed.userVisibleOnly) {
+      return rejected(new DOMExceptionC(`Failed to execute '${op}' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.`, 'NotSupportedError'));
+    }
+    if (String(name) === 'fullscreen' && !typed.allowWithoutGesture) {
+      return rejected(permissionsError(op, "Fullscreen Permission without allowWithoutGesture:true isn't supported."));
+    }
+    return resolved(new PermissionStatus(token, String(name)));
+  };
   class Permissions {
     constructor(t) {
       if (t !== token) throw illegal('Permissions');
     }
     query(descriptor) {
-      // Permissions "query": a document that is not fully active rejects InvalidStateError (in this realm's
-      // DOMException) before the descriptor is looked at.
-      if (!native.active()) return rejected(new DOMExceptionC("Failed to execute 'query' on 'Permissions': The document is not fully active.", 'InvalidStateError'));
-      if (arguments.length === 0) return rejected(queryError('1 argument required, but only 0 present.'));
-      if (descriptor === null || typeof descriptor !== 'object') {
-        return rejected(queryError('parameter 1 is not of type \'object\'.'));
-      }
-      const name = descriptor.name;
-      if (name === undefined) {
-        return rejected(queryError("Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined."));
-      }
-      if (!NAMES.has(String(name))) {
-        return rejected(queryError(`Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${String(name)}' is not a valid enum value of type PermissionName.`));
-      }
-      // "query": the descriptor is converted twice, first to PermissionDescriptor and then to the dictionary of its
-      // name's descriptor type: a type with members of its own (midi's sysex, push's userVisibleOnly) reads `name`
-      // again, which a page observes through a getter (permissions/midi-permission.html).
-      let typed = descriptor;
-      if (String(name) === 'midi') typed = { name: descriptor.name, sysex: !!descriptor.sysex };
-      else if (String(name) === 'push') typed = { name: descriptor.name, userVisibleOnly: !!descriptor.userVisibleOnly };
-      else if (String(name) === 'fullscreen') typed = { name: descriptor.name, allowWithoutGesture: !!descriptor.allowWithoutGesture };
-      if (String(name) === 'push' && !typed.userVisibleOnly) {
-        return rejected(new DOMExceptionC("Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError'));
-      }
-      if (String(name) === 'fullscreen' && !typed.allowWithoutGesture) {
-        return rejected(queryError("Fullscreen Permission without allowWithoutGesture:true isn't supported."));
-      }
-      return resolved(new PermissionStatus(token, String(name)));
+      return permissionsQuery('query', arguments.length, descriptor);
+    }
+    request(permissionDesc) {
+      return permissionsQuery('request', arguments.length, permissionDesc);
+    }
+    revoke(permissionDesc) {
+      return permissionsQuery('revoke', arguments.length, permissionDesc);
     }
   }
   tag(Permissions, 'Permissions');
