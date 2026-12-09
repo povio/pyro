@@ -2828,7 +2828,7 @@ diff --git a/packages/blitz-paint/src/highlight.rs b/packages/blitz-paint/src/hi
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-paint/src/highlight.rs
-@@ -0,0 +1,1021 @@
+@@ -0,0 +1,1045 @@
 +//! pyro: the document selection painted as Chromium paints it (CSS Pseudo-Elements 4 § 3,
 +//! highlight painting).
 +//!
@@ -3342,6 +3342,7 @@ new file mode 100644
 +    scale: f64,
 +    ranges: &[(usize, usize, usize)],
 +    cache: &mut HighlightCache,
++    cut: Option<crate::text::TextCut>,
 +) -> SmallVec<[Piece; 4]> {
 +    let mut pieces: SmallVec<[Piece; 4]> = SmallVec::new();
 +    let metrics = line.metrics();
@@ -3420,6 +3421,16 @@ new file mode 100644
 +            .flatten();
 +        let mut pen = glyph_run.offset();
 +        for (atom_idx, (text, count, advance)) in atom_advs.into_iter().enumerate() {
++            let kept = cut.is_none_or(|cut| match cut.split {
++                Some(split) => (text.start < split) == cut.keep_left,
++                None if cut.keep_left => pen + advance <= cut.edge + 1.0 / 128.0,
++                None => pen >= cut.edge - 1.0 / 128.0,
++            });
++            if !kept {
++                prev_selected = None;
++                pen += advance;
++                continue;
++            }
 +            let trailing_ls = if is_spaced(&text, count, advance) {
 +                if last_spaced == Some(atom_idx) {
 +                    (ls - trim).max(0.0)
@@ -3524,6 +3535,7 @@ new file mode 100644
 +    context: &mut DrawTextContext,
 +    // pyro: how the runs of a vertical line sit in it (lines turned by `line_transform`).
 +    vertical: impl Fn(&parley::Line<'_, TextBrush>) -> Option<crate::text::VerticalLine>,
++    cut_of: impl Fn(usize, &parley::Line<'_, TextBrush>) -> Option<crate::text::TextCut>,
 +) {
 +    let scale = options.scale;
 +    let shift = context.text_shift;
@@ -3534,12 +3546,14 @@ new file mode 100644
 +    for (index, line) in layout.lines().enumerate() {
 +        let transform = line_transform(index);
 +        let turned = vertical(&line);
++        let cut = cut_of(index, &line);
 +        let [a, b, c, d, tx, ty] = transform.as_coeffs();
 +        let translation_only = (a, b, c, d) == (1.0, 0.0, 0.0, 1.0);
 +        let axis_aligned = (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0);
-+        let pieces = line_pieces(doc, &line, text, scale, ranges, &mut cache);
++        let pieces = line_pieces(doc, &line, text, scale, ranges, &mut cache, cut);
 +        if pieces.is_empty() {
 +            context.highlights = std::mem::take(&mut cache);
++            context.cut = cut;
 +            stroke_text(
 +                scene,
 +                std::iter::once(line),
@@ -3552,6 +3566,7 @@ new file mode 100644
 +                turned,
 +                Some(layout),
 +            );
++            context.cut = None;
 +            cache = std::mem::take(&mut context.highlights);
 +            continue;
 +        }
@@ -3589,10 +3604,17 @@ new file mode 100644
 +        // (Its content: without the white space hanging at its end, the left in a right-to-left
 +        // line.)
 +        let hang = metrics.hanging_advance;
-+        let (line_start, line_end) = match line.is_rtl() {
++        let (mut line_start, mut line_end) = match line.is_rtl() {
 +            true => (metrics.inline_min_coord + hang, metrics.inline_min_coord + metrics.advance),
 +            false => (metrics.inline_min_coord, metrics.inline_min_coord + metrics.advance - hang),
 +        };
++        if let Some(cut) = cut {
++            if cut.keep_left {
++                line_end = line_end.min(cut.edge);
++            } else {
++                line_start = line_start.max(cut.edge);
++            }
++        }
 +        let clips: SmallVec<[Rect; 4]> = pieces
 +            .iter()
 +            .zip(&rects)
@@ -3707,6 +3729,7 @@ new file mode 100644
 +            if leads { &mut before } else { &mut after }.extend(gap.path_elements(0.1));
 +        }
 +        context.highlights = std::mem::take(&mut cache);
++        context.cut = cut;
 +        let mut masks: SmallVec<[u32; 4]> = sorted.iter().map(|(_, mask)| *mask).collect();
 +        masks.sort_unstable();
 +        masks.dedup();
@@ -3846,6 +3869,7 @@ new file mode 100644
 +            }
 +            context.highlighting = false;
 +        }
++        context.cut = None;
 +        cache = std::mem::take(&mut context.highlights);
 +    }
 +    context.highlights = cache;
@@ -6047,13 +6071,13 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            );
 -            scene.fill(Fill::NonZero, Affine::IDENTITY, bg_color, None, &rect);
 +        // pyro: the root element paints the canvas background (`draw_canvas_background`), in
-+        // its effect group. A root that paints nothing of its own (`visibility: hidden`) leaves
-+        // it to be painted here, its colour alone, as before.
++        // its effect group. A root that paints nothing of its own (`visibility: hidden` or
++        // `display: none`) leaves it to be painted here, its colour alone, as before.
 +        if self.backgrounds
 +            && let Some(source) = self.canvas_background
-+            && root_element
-+                .primary_styles()
-+                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
++            && root_element.primary_styles().is_some_and(|style| {
++                style.get_inherited_box().visibility != StyloVisibility::Visible || style.get_box().display.is_none()
++            })
 +            && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
 +        {
 +            let bg_color = style
@@ -6136,7 +6160,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1181 +657,11666 @@
+@@ -288,1181 +657,11714 @@
          }
      }
  
@@ -7045,12 +7069,18 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        let sy = static_top_in_container(tree, container, node.id, is_vertical)?;
 +        let phys_size = node.final_layout().size;
 +        let h = if is_vertical { node.unrounded_layout().size.height } else { phys_size.height };
-+        let frag_top = if sy + h <= start {
-+            start
++        let (frag_top, frag_bottom) = if sy + h <= start {
++            (start, (sy + h).min(end))
 +        } else if sy >= end {
-+            end
++            // pyro: when an earlier column paints only out-of-flow descendants reaching
++            // before the transformed element starts, its zero-height fragment sits at the
++            // column's start or the OOF content's top within it (`transform-009`).
++            let fallback = if start.is_finite() { start } else { end };
++            let top = oof_subtree_strip_bounds(tree, container, node.id, is_vertical)
++                .map_or(fallback, |(oof_min, _)| start.max(oof_min).min(end));
++            (top, top)
 +        } else {
-+            sy.max(start)
++            (sy.max(start), (sy + h).min(end))
          };
 -
 -        let drag_target = self.context.scrollbar_drag_target;
@@ -7062,7 +7092,6 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -        let opacity = self.context.dom.scrollbar_opacity(node_id);
 -        if opacity == 0.0 {
 -            return;
-+        let frag_bottom = (sy + h).min(end);
 +        let local_frag_top = frag_top - sy;
 +        let frag_h = (frag_bottom - frag_top).max(0.0);
 +        if local_frag_top.abs() < 1e-4 && (frag_h - h).abs() < 1e-4 {
@@ -7796,25 +7825,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -        let object_size = taffy::Size {
 -            width: svg_size.width(),
 -            height: svg_size.height(),
-+    fn draw_text_mask(
-+        &self,
-+        scene: &mut impl PaintScene,
-+        node_id: NodeId,
-+        transform: Affine,
-+        root: bool,
-+    ) {
-+        // pyro: an inline box's mask is its own glyphs, where its inline root draws them.
-+        if root && crate::text::draw_inline_text_mask(scene, self.dom, &self.draw_text_context, node_id, self.scale) {
-+            return;
-+        }
-+        let node = &self.dom.as_ref().tree()[node_id];
-+        if matches!(node.taffy_display(), taffy::Display::None) || (!root && node.is_out_of_flow())
-+        {
-+            return;
-+        }
-+        let Some(styles) = node.primary_styles() else {
-+            return;
-         };
+-        };
 -        let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 -
 -        // Compute object-position
@@ -8023,6 +8034,25 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -    };
 -
 -    CssBox::new(border_box, border, padding, outline_width, border_radii)
++    fn draw_text_mask(
++        &self,
++        scene: &mut impl PaintScene,
++        node_id: NodeId,
++        transform: Affine,
++        root: bool,
++    ) {
++        // pyro: an inline box's mask is its own glyphs, where its inline root draws them.
++        if root && crate::text::draw_inline_text_mask(scene, self.dom, &self.draw_text_context, node_id, self.scale) {
++            return;
++        }
++        let node = &self.dom.as_ref().tree()[node_id];
++        if matches!(node.taffy_display(), taffy::Display::None) || (!root && node.is_out_of_flow())
++        {
++            return;
++        }
++        let Some(styles) = node.primary_styles() else {
++            return;
++        };
 +        if styles.get_inherited_box().visibility != StyloVisibility::Visible
 +            || node.element_data().is_none()
 +        {
@@ -12810,8 +12840,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            // by an ellipsis; a recording paint (the PDF's) draws no selection.
 +            let highlight = highlighted
 +                .filter(|_| {
-+                    text_layout.ellipsis.is_none()
-+                        && text_layout.clamp.is_none()
++                    text_layout.clamp.is_none()
 +                        && self.context.draw_text_context.borrow().runs.is_none()
 +                });
 +            if let (Some((sel_start, sel_end)), None) = (selection, highlight) {
@@ -12838,20 +12867,63 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                shadows: true,
 +            };
 +            match highlight {
-+                Some(ranges) => crate::highlight::stroke_highlighted_text(
-+                    scene,
-+                    self.context.dom,
-+                    self.node.id,
-+                    &text_layout.layout,
-+                    &text_layout.text,
-+                    |_| transform,
-+                    tops,
-+                    options,
-+                    &self.context.highlight_layers,
-+                    ranges,
-+                    &mut draw_text_context,
-+                    |_| None,
-+                ),
++                Some(ranges) => {
++                    crate::highlight::stroke_highlighted_text(
++                        scene,
++                        self.context.dom,
++                        self.node.id,
++                        &text_layout.layout,
++                        &text_layout.text,
++                        |_| transform,
++                        tops,
++                        options,
++                        &self.context.highlight_layers,
++                        ranges,
++                        &mut draw_text_context,
++                        |_| None,
++                        |index, line| {
++                            line_truncation(self.node, text_layout, line, index, self.scale as f32)
++                                .map(|t| t.cut)
++                        },
++                    );
++                    if text_layout.ellipsis.is_some() {
++                        for (index, line) in text_layout.layout.lines().enumerate() {
++                            if let Some(LineTruncation { x, ellipsis, text, .. }) =
++                                line_truncation(self.node, text_layout, &line, index, self.scale as f32)
++                            {
++                                let filter = draw_text_context.run_filter.take();
++                                let baseline = ellipsis.lines().next().map_or(0.0, |l| l.metrics().baseline);
++                                let shift = tops.map_or(0.0, |tops| tops.shift(line.metrics()));
++                                let offset = (x as f64, (line.metrics().baseline - baseline) as f64 + shift);
++                                draw_text_context.line_tops = None;
++                                let mut ell_options = options;
++                                if index == 0
++                                    && let Some(first_line) = text_layout.first_line
++                                {
++                                    ell_options.brush_override = self
++                                        .context
++                                        .dom
++                                        .get_node(first_line)
++                                        .and_then(|node| node.primary_styles().map(|style| style.clone_color().as_srgb_color()));
++                                }
++                                crate::text::stroke_text(
++                                    scene,
++                                    ellipsis.lines(),
++                                    self.context.dom,
++                                    transform * Affine::translate(offset),
++                                    ell_options,
++                                    self.node.id,
++                                    Some(text),
++                                    &mut draw_text_context,
++                                    None,
++                                    None,
++                                );
++                                draw_text_context.line_tops = tops;
++                                draw_text_context.run_filter = filter;
++                            }
++                        }
++                    }
++                }
 +                None => {
 +                    draw_text_context.positioned_pass = main_pass;
 +                    stroke_inline_text(
@@ -13350,6 +13422,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                ranges,
 +                &mut draw_text_context,
 +                vertical,
++                |_, _| None,
 +            );
 +        }
 +        // pyro: `text-overflow` and line clamps cut the lines at the content box's inline size

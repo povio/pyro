@@ -119,20 +119,37 @@ pub(crate) enum TextScan {
     Stop,
 }
 
-/// pyro: where the first letter is in `text` (Chromium's `FirstLetterPseudoElement::FirstLetterLength`
-/// for one text node; collapsible white space before it stays outside the letter), in Dutch text
-/// when `dutch`: the digraph "IJ" (or "ij") is one letter
-/// (CSS Pseudo-Elements 4 § 2.2.2; WPT css-pseudo `first-letter-digraph`).
-pub(crate) fn scan_text_in(text: &str, dutch: bool) -> TextScan {
+fn scan_trailing_punctuation(text: &str) -> usize {
+    let mut chars = text.char_indices().peekable();
+    loop {
+        if chars.next_if(|&(_, c)| is_trailing_punctuation(c)).is_some() {
+            while chars.next_if(|&(_, c)| extends_letter(c)).is_some() {}
+            continue;
+        }
+        let mut ahead = chars.clone();
+        let mut spaces = 0;
+        while ahead.next_if(|&(_, c)| is_typographic_space(c) && !is_word_separator(c)).is_some() {
+            spaces += 1;
+        }
+        if spaces > 0 && ahead.peek().is_some_and(|&(_, c)| is_trailing_punctuation(c)) {
+            chars = ahead;
+            continue;
+        }
+        break;
+    }
+    chars.peek().map_or(text.len(), |&(index, _)| index)
+}
+
+fn scan_text_in_detail(text: &str, dutch: bool) -> (TextScan, bool) {
     let mut chars = text.char_indices().peekable();
     while chars.next_if(|&(_, c)| c.is_ascii_whitespace()).is_some() {}
     let Some(&(start, first)) = chars.peek() else {
-        return TextScan::Empty;
+        return (TextScan::Empty, false);
     };
     // (A control character such as U+000B, white space to Rust but not to CSS, is a letter: WPT
     // css-pseudo `first-letter-c0`.)
     if first.is_whitespace() && !first.is_control() {
-        return TextScan::Stop;
+        return (TextScan::Stop, false);
     }
     // pyro: a punctuation mark keeps the combining marks after it (WPT css-pseudo
     // `first-letter-004`).
@@ -143,8 +160,8 @@ pub(crate) fn scan_text_in(text: &str, dutch: bool) -> TextScan {
         while chars.next_if(|&(_, c)| is_typographic_space(c)).is_some() {}
     }
     let letter = match chars.next() {
-        None => return TextScan::Letter(start..text.len()),
-        Some((_, c)) if c.is_whitespace() && !c.is_control() => return TextScan::Skip,
+        None => return (TextScan::Letter(start..text.len()), true),
+        Some((_, c)) if c.is_whitespace() && !c.is_control() => return (TextScan::Skip, false),
         Some((_, c)) => c,
     };
     // pyro: the letter is one grapheme: a pair of regional indicators is one flag, and an emoji
@@ -176,24 +193,9 @@ pub(crate) fn scan_text_in(text: &str, dutch: bool) -> TextScan {
     }
     // pyro: punctuation after the letter, except opening punctuation and dashes; a typographic
     // space that is not a word separator bridges to more of it, but is not taken alone.
-    loop {
-        if chars.next_if(|&(_, c)| is_trailing_punctuation(c)).is_some() {
-            while chars.next_if(|&(_, c)| extends_letter(c)).is_some() {}
-            continue;
-        }
-        let mut ahead = chars.clone();
-        let mut spaces = 0;
-        while ahead.next_if(|&(_, c)| is_typographic_space(c) && !is_word_separator(c)).is_some() {
-            spaces += 1;
-        }
-        if spaces > 0 && ahead.peek().is_some_and(|&(_, c)| is_trailing_punctuation(c)) {
-            chars = ahead;
-            continue;
-        }
-        break;
-    }
-    let end = chars.peek().map_or(text.len(), |&(index, _)| index);
-    TextScan::Letter(start..end)
+    let letter_end = chars.peek().map_or(text.len(), |&(index, _)| index);
+    let end = letter_end + scan_trailing_punctuation(&text[letter_end..]);
+    (TextScan::Letter(start..end), false)
 }
 
 /// The `::first-letter` style an element's cascade kept, if any.
@@ -295,12 +297,6 @@ pub(super) fn is_first_in_flow_child(doc: &BaseDocument, parent: NodeId, child: 
     first == Some(child)
 }
 
-enum Found {
-    Letter(NodeId, std::ops::Range<usize>),
-    /// Something that ends the search with no first letter (an atomic inline, a line break).
-    Stop,
-}
-
 pub(super) fn box_children(doc: &BaseDocument, id: NodeId) -> Vec<NodeId> {
     use style::dom::TElement;
     let node = &doc.nodes[id];
@@ -324,10 +320,19 @@ pub(super) fn box_children(doc: &BaseDocument, id: NodeId) -> Vec<NodeId> {
     Vec::new()
 }
 
-/// The text node and bytes of the first letter in the inline content of `root`, walked in the
+struct LetterState {
+    parts: Vec<(NodeId, std::ops::Range<usize>)>,
+    letter_node: Option<NodeId>,
+    done: bool,
+}
+
+/// The text nodes and bytes of the first letter in the inline content of `root`, walked in the
 /// order `inline::build` pushes it.
-fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, std::ops::Range<usize>)> {
-    fn walk(doc: &BaseDocument, node_id: NodeId) -> Option<Found> {
+fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, Vec<(NodeId, std::ops::Range<usize>)>)> {
+    fn walk(doc: &BaseDocument, node_id: NodeId, state: &mut LetterState) {
+        if state.done {
+            return;
+        }
         let node = &doc.nodes[node_id];
         match &node.data {
             // pyro: a preserved line break before any letter ends the first line without one
@@ -342,82 +347,135 @@ fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, std::ops::Ra
                         )
                     }) =>
             {
-                Some(Found::Stop)
+                state.done = true;
             }
-            NodeData::Text(data) => match scan_text_in(&data.content, {
-                // The text's language: its element's.
-                node.parent.and_then(|parent| crate::lang::language(&doc.nodes[parent])).is_some_and(|lang| {
+            NodeData::Text(data) => {
+                if state.letter_node.is_some() {
+                    let end = scan_trailing_punctuation(&data.content);
+                    if end > 0 {
+                        state.parts.push((node_id, 0..end));
+                    }
+                    if end < data.content.len() || (!data.content.is_empty() && end == 0) {
+                        state.done = true;
+                    }
+                    return;
+                }
+                let dutch = node.parent.and_then(|parent| crate::lang::language(&doc.nodes[parent])).is_some_and(|lang| {
                     let primary = lang.split(['-', '_']).next().unwrap_or("");
                     primary.eq_ignore_ascii_case("nl")
-                })
-            }) {
-                // pyro: preserved white space before the letter is part of it (Blink's
-                // `FirstLetterLength`: "leading white-space is always included"; WPT css-inline
-                // `initial-letter-with-tab`).
-                TextScan::Letter(range)
-                    if node.parent.and_then(|parent| doc.nodes[parent].primary_styles()).is_some_and(|style| {
-                        use style::computed_values::white_space_collapse::T as Collapse;
-                        matches!(
-                            style.get_inherited_text().white_space_collapse,
-                            Collapse::Preserve | Collapse::BreakSpaces
-                        )
-                    }) =>
-                {
-                    Some(Found::Letter(node_id, 0..range.end))
+                });
+                let (scan, punct_only) = scan_text_in_detail(&data.content, dutch);
+                match scan {
+                    // pyro: preserved white space before the letter is part of it (Blink's
+                    // `FirstLetterLength`: "leading white-space is always included"; WPT css-inline
+                    // `initial-letter-with-tab`).
+                    TextScan::Letter(range)
+                        if node.parent.and_then(|parent| doc.nodes[parent].primary_styles()).is_some_and(|style| {
+                            use style::computed_values::white_space_collapse::T as Collapse;
+                            matches!(
+                                style.get_inherited_text().white_space_collapse,
+                                Collapse::Preserve | Collapse::BreakSpaces
+                            )
+                        }) =>
+                    {
+                        if !state.parts.is_empty() && range.start > 0 {
+                            state.parts.clear();
+                            state.done = true;
+                            return;
+                        }
+                        let r = if state.parts.is_empty() { 0..range.end } else { range.clone() };
+                        state.parts.push((node_id, r));
+                        if !punct_only {
+                            state.letter_node = Some(node_id);
+                            if range.end < data.content.len() {
+                                state.done = true;
+                            }
+                        }
+                    }
+                    TextScan::Letter(range) => {
+                        if !state.parts.is_empty() && range.start > 0 {
+                            state.parts.clear();
+                            state.done = true;
+                            return;
+                        }
+                        let full = range.end == data.content.len();
+                        state.parts.push((node_id, range));
+                        if !punct_only {
+                            state.letter_node = Some(node_id);
+                            if !full {
+                                state.done = true;
+                            }
+                        }
+                    }
+                    TextScan::Stop => {
+                        state.done = true;
+                    }
+                    TextScan::Skip => {
+                        state.parts.clear();
+                    }
+                    TextScan::Empty => {
+                        if !state.parts.is_empty() && !data.content.is_empty() {
+                            state.parts.clear();
+                            state.done = true;
+                        }
+                    }
                 }
-                TextScan::Letter(range) => Some(Found::Letter(node_id, range)),
-                TextScan::Stop => Some(Found::Stop),
-                TextScan::Empty | TextScan::Skip => None,
-            },
+            }
             NodeData::Element(element) | NodeData::AnonymousBlock(element) => {
                 if element.name.local == local_name!("input") && element.attr(local_name!("type")) == Some("hidden") {
-                    return None;
+                    return;
                 }
                 if node.is_line_break() {
-                    return Some(Found::Stop);
+                    state.done = true;
+                    return;
                 }
                 let display = node.display_style().unwrap_or(Display::inline());
                 match (display.outside(), display.inside()) {
-                    (DisplayOutside::None, DisplayInside::None) => None,
+                    (DisplayOutside::None, DisplayInside::None) => {}
                     (DisplayOutside::None, DisplayInside::Contents) => {
-                        node.children.iter().find_map(|&child| crate::util::ensure_stack(|| walk(doc, child)))
+                        for &child in &node.children {
+                            if state.done {
+                                break;
+                            }
+                            crate::util::ensure_stack(|| walk(doc, child, state));
+                        }
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow) if !is_inline_box(element) => {
-                        node.before()
-                            .into_iter()
-                            .chain(node.children.iter().copied())
-                            .chain(node.after())
-                            .find_map(|child| crate::util::ensure_stack(|| walk(doc, child)))
+                        for child in node.before().into_iter().chain(node.children.iter().copied()).chain(node.after()) {
+                            if state.done {
+                                break;
+                            }
+                            crate::util::ensure_stack(|| walk(doc, child, state));
+                        }
                     }
                     // Floats and positioned boxes are not on the line; any other box is an
                     // atomic inline, before which there is no first letter.
                     _ => match node.primary_styles() {
-                        Some(style) if is_out_of_flow(&style) => None,
-                        _ => Some(Found::Stop),
+                        Some(style) if is_out_of_flow(&style) => {}
+                        _ => state.done = true,
                     },
                 }
             }
-            _ => None,
+            _ => {}
         }
     }
     let root_node = &doc.nodes[root];
-    let found = root_node
-        .before()
-        .into_iter()
-        .chain(box_children(doc, root))
-        .chain(root_node.after())
-        .find_map(|child| walk(doc, child))?;
-    match found {
-        Found::Letter(text, range) => Some((text, range)),
-        Found::Stop => None,
+    let mut state = LetterState { parts: Vec::new(), letter_node: None, done: false };
+    for child in root_node.before().into_iter().chain(box_children(doc, root)).chain(root_node.after()) {
+        if state.done {
+            break;
+        }
+        walk(doc, child, &mut state);
     }
+    let primary = state.letter_node.or_else(|| state.parts.first().map(|&(id, _)| id))?;
+    Some((primary, state.parts))
 }
 
 /// The first letter the inline root `root` styles when it builds its inline layout, creating or
 /// updating the node with its style. `None` when its first line has no `::first-letter`.
 pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<NodeId>) -> Option<FirstLetterSplit> {
     let (origin_id, eager) = origin(doc, root, &PseudoElement::FirstLetter)?;
-    let (text, range) = find_letter(doc, root)?;
+    let (text, parts) = find_letter(doc, root)?;
     let text_parent = doc.nodes[text].parent?;
     // pyro: on a line that `::first-line` styles, the letter inherits from the first-line box
     // (CSS Pseudo 4 § 2.4; WPT css-inline `initial-letter-with-first-line`).
@@ -447,10 +505,14 @@ pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<Nod
             Some(&doc.nodes[origin_id]),
         )
     };
-    let letter_text = match &doc.nodes[text].data {
-        NodeData::Text(data) => data.content.get(range.clone()).unwrap_or_default().to_string(),
-        _ => String::new(),
-    };
+    let mut letter_text = String::new();
+    for (part_id, range) in &parts {
+        if let NodeData::Text(data) = &doc.nodes[*part_id].data
+            && let Some(slice) = data.content.get(range.clone())
+        {
+            letter_text.push_str(slice);
+        }
+    }
     let initial = initial_letter(doc, root, &style).filter(|_| !letter_text.is_empty());
     let floated = initial.is_none() && !letter_text.is_empty() && CopyStyleGetters::clone_float(&*style) != Float::None;
     let style_node = match initial {
@@ -483,7 +545,7 @@ pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<Nod
             style_node
         }
     };
-    Some(FirstLetterSplit { text, range, style_node, initial: initial.map(|(initial, _, _)| initial), floated })
+    Some(FirstLetterSplit { parts, style_node, initial: initial.map(|(initial, _, _)| initial), floated })
 }
 
 /// pyro: whether the `::first-letter` style `letter` of the inline root `root` makes an initial

@@ -536,13 +536,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let root_id = root_element.id;
 
         // pyro: the root element paints the canvas background (`draw_canvas_background`), in
-        // its effect group. A root that paints nothing of its own (`visibility: hidden`) leaves
-        // it to be painted here, its colour alone, as before.
+        // its effect group. A root that paints nothing of its own (`visibility: hidden` or
+        // `display: none`) leaves it to be painted here, its colour alone, as before.
         if self.backgrounds
             && let Some(source) = self.canvas_background
-            && root_element
-                .primary_styles()
-                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
+            && root_element.primary_styles().is_some_and(|style| {
+                style.get_inherited_box().visibility != StyloVisibility::Visible || style.get_box().display.is_none()
+            })
             && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
         {
             let bg_color = style
@@ -1042,14 +1042,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let sy = static_top_in_container(tree, container, node.id, is_vertical)?;
         let phys_size = node.final_layout().size;
         let h = if is_vertical { node.unrounded_layout().size.height } else { phys_size.height };
-        let frag_top = if sy + h <= start {
-            start
+        let (frag_top, frag_bottom) = if sy + h <= start {
+            (start, (sy + h).min(end))
         } else if sy >= end {
-            end
+            // pyro: when an earlier column paints only out-of-flow descendants reaching
+            // before the transformed element starts, its zero-height fragment sits at the
+            // column's start or the OOF content's top within it (`transform-009`).
+            let fallback = if start.is_finite() { start } else { end };
+            let top = oof_subtree_strip_bounds(tree, container, node.id, is_vertical)
+                .map_or(fallback, |(oof_min, _)| start.max(oof_min).min(end));
+            (top, top)
         } else {
-            sy.max(start)
+            (sy.max(start), (sy + h).min(end))
         };
-        let frag_bottom = (sy + h).min(end);
         let local_frag_top = frag_top - sy;
         let frag_h = (frag_bottom - frag_top).max(0.0);
         if local_frag_top.abs() < 1e-4 && (frag_h - h).abs() < 1e-4 {

@@ -2984,8 +2984,16 @@ fn build_inline_layout_with(
                 };
                 // pyro: the first letter in a span of the `::first-letter` style.
                 let letter = first_letter
-                    .filter(|split| split.text == node_id && data.content.get(split.range.clone()).is_some())
-                    .and_then(|split| Some((split, nodes.get(split.style_node)?.primary_styles()?.clone())));
+                    .and_then(|split| {
+                        split
+                            .parts
+                            .iter()
+                            .position(|(id, r)| *id == node_id && data.content.get(r.clone()).is_some())
+                            .map(|idx| (split, idx, split.parts[idx].1.clone()))
+                    })
+                    .and_then(|(split, idx, range)| {
+                        Some((split, idx, range, nodes.get(split.style_node)?.primary_styles()?.clone()))
+                    });
                 let is_ws_only = data.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace());
                 if annotations.ruby_state.anon_ruby
                     && node.parent == annotations.ruby_state.ruby
@@ -3160,31 +3168,33 @@ fn build_inline_layout_with(
                 match letter {
                     // pyro: an initial letter is a box of its own (`layout::first_letter`): the
                     // root's text leaves the letter out and holds the box in its place.
-                    Some((split, _)) if split.initial.is_some() || split.floated => {
+                    Some((split, idx, range, _)) if split.initial.is_some() || split.floated => {
                         let content = &data.content;
-                        let head = &content[..split.range.start];
+                        let head = &content[..range.start];
                         let text = text_transformer.transform(head, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
-                        builder.push_inline_box(InlineBox {
-                            id: split.style_node.as_u64(),
-                            kind: InlineBoxKind::CustomOutOfFlow,
-                            // Overridden by push_inline_box method
-                            index: 0,
-                            // Placed by the first line
-                            width: 0.0,
-                            height: 0.0,
-                            baseline: None,
-                            vertical_align: Default::default(),
-                            rtl: false,
-                            central: false,
-                            glue: false,
-                            clone: false,
-                        });
-                        let tail = &content[split.range.end..];
+                        if idx == 0 {
+                            builder.push_inline_box(InlineBox {
+                                id: split.style_node.as_u64(),
+                                kind: InlineBoxKind::CustomOutOfFlow,
+                                // Overridden by push_inline_box method
+                                index: 0,
+                                // Placed by the first line
+                                width: 0.0,
+                                height: 0.0,
+                                baseline: None,
+                                vertical_align: Default::default(),
+                                rtl: false,
+                                central: false,
+                                glue: false,
+                                clone: false,
+                            });
+                        }
+                        let tail = &content[range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                     }
-                    Some((split, letter_style)) => {
+                    Some((split, _, range, letter_style)) => {
                         if annotations.is_direct_ruby_base_child(node.parent, nodes) {
                             if annotations.ruby_state.in_annotations {
                                 annotations.flush_anon_base(builder);
@@ -3193,15 +3203,15 @@ fn build_inline_layout_with(
                             annotations.open_anon_base_if_needed(builder, false);
                         }
                         let content = &data.content;
-                        let head = &content[..split.range.start];
+                        let head = &content[..range.start];
                         let text = text_transformer.transform(head, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                         builder.push_style_span(stylo_to_parley::style(split.style_node, &letter_style));
-                        let letter = &content[split.range.clone()];
+                        let letter = &content[range.clone()];
                         let text = text_transformer.transform(letter, &CaseTransform::from_style(&letter_style), builder);
                         push_text_with_post_tab(builder, &text, &annotations.post_tab_trail);
                         builder.pop_style_span();
-                        let tail = &content[split.range.end..];
+                        let tail = &content[range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
                         let before = word_before(builder.text());
                         let tail_text = hyphenate(&before, text);
