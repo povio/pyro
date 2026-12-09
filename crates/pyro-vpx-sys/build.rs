@@ -61,6 +61,8 @@ fn libvpx_target(arch: &str, os: &str) -> &'static str {
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let src = manifest.join("../../vendor/libvpx").canonicalize().expect("vendor/libvpx is missing (see its README.pyro.md)");
+    // MSVC cl.exe rejects `\\?\` verbatim paths returned by canonicalize() on Windows.
+    let src = PathBuf::from(src.to_string_lossy().strip_prefix(r"\\?\").unwrap_or(&src.to_string_lossy()).to_owned());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
