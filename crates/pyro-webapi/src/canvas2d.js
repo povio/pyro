@@ -41,7 +41,7 @@
   function webidl(C, tag) {
     for (const proto of [C.prototype, C]) {
       for (const name of getOwnPropertyNames(proto)) {
-        if (name === 'constructor' || name === 'prototype' || name === 'length' || name === 'name') continue;
+        if (proto === C ? (name === 'prototype' || name === 'length' || name === 'name') : name === 'constructor') continue;
         const desc = getOwnPropertyDescriptor(proto, name);
         if (desc.get) defineProperty(desc.get, 'name', {value: `get ${name}`, configurable: true});
         if (desc.set) defineProperty(desc.set, 'name', {value: `set ${name}`, configurable: true});
@@ -504,8 +504,11 @@
       return this;
     }
     setMatrixValue(text) {
-      const parsed = parseTransform(String(text));
       const s = st(this);
+      if (!arguments.length) {
+        throw new TypeErrorC("Failed to execute 'setMatrixValue' on 'DOMMatrix': 1 argument required, but only 0 present.");
+      }
+      const parsed = parseTransform(String(text));
       s.m = parsed.m; s.is2D = parsed.is2D;
       return this;
     }
@@ -1637,7 +1640,7 @@
   webidl(CanvasFilter, 'CanvasFilter');
 
   return {
-    DOMRectList, DOMRectReadOnly, DOMRect, SVGRect: DOMRect, DOMQuad, DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix,
+    DOMRectList, DOMRectReadOnly, DOMRect, SVGRect: DOMRect, DOMQuad, DOMPointReadOnly, DOMPoint, SVGPoint: DOMPoint, DOMMatrixReadOnly, DOMMatrix, SVGMatrix: DOMMatrix, WebKitCSSMatrix: DOMMatrix,
     geometryParts(value) {
       const mutable = mutableGeometry.has(value);
       const p = pointState.get(value);

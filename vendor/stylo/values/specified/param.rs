@@ -58,18 +58,8 @@ pub struct LinkParam {
 impl ToComputedValue for LinkParam {
     type ComputedValue = Self;
 
-    fn to_computed_value(&self, context: &Context) -> Self {
-        let Some(ref syntax_str) = self.syntax else {
-            return self.clone();
-        };
-        let Some(css) = compute_typed_param_value(syntax_str, &self.value.0, context) else {
-            return self.clone();
-        };
-        Self {
-            name: self.name.clone(),
-            syntax: self.syntax.clone(),
-            value: LinkParamValue(OwnedStr::from(css)),
-        }
+    fn to_computed_value(&self, _context: &Context) -> Self {
+        self.clone()
     }
 
     fn from_computed_value(computed: &Self) -> Self {
@@ -105,16 +95,8 @@ pub struct LinkParameters(
 impl ToComputedValue for LinkParameters {
     type ComputedValue = Self;
 
-    fn to_computed_value(&self, context: &Context) -> Self {
-        if !self.0.iter().any(|p| p.syntax.is_some()) {
-            return self.clone();
-        }
-        let computed: Vec<LinkParam> = self
-            .0
-            .iter()
-            .map(|p| p.to_computed_value(context))
-            .collect();
-        Self(crate::ArcSlice::from_iter(computed.into_iter()))
+    fn to_computed_value(&self, _context: &Context) -> Self {
+        self.clone()
     }
 
     fn from_computed_value(computed: &Self) -> Self {

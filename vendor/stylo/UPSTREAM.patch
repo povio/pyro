@@ -30431,8 +30431,8 @@ diff -ruN a/values/generics/svg.rs b/values/generics/svg.rs
 +pub use self::GenericSVGPathLength as SVGPathLength;
 diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 --- a/values/generics/text.rs	2026-11-11 19:55:57
-+++ b/values/generics/text.rs	2026-12-07 12:07:06
-@@ -7,8 +7,21 @@
++++ b/values/generics/text.rs	2026-12-09 01:10:46
+@@ -7,8 +7,47 @@
  use crate::Zero;
  use crate::derives::*;
  use std::fmt::{self, Write};
@@ -30443,7 +30443,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +/// Text inflation control: a keyword or a non-negative percentage.
 +#[allow(missing_docs)]
 +#[derive(Animate, Clone, ComputeSquaredDistance, Copy, Debug, MallocSizeOf, Parse, PartialEq,
-+         SpecifiedValueInfo, ToAnimatedValue, ToAnimatedZero, ToComputedValue, ToCss,
++         SpecifiedValueInfo, ToAnimatedValue, ToAnimatedZero, ToCss,
 +         ToResolvedValue, ToShmem, ToTyped)]
 +#[repr(C, u8)]
 +pub enum GenericTextAdjustment<Percentage> {
@@ -30452,10 +30452,36 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +    Percentage(Percentage),
 +}
 +
++impl crate::values::computed::ToComputedValue for crate::values::specified::TextAdjustment {
++    type ComputedValue = crate::values::computed::TextAdjustment;
++
++    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self::ComputedValue {
++        match *self {
++            Self::Auto => GenericTextAdjustment::Auto,
++            Self::None => GenericTextAdjustment::Percentage(
++                crate::values::generics::NonNegative(
++                    crate::values::computed::Percentage(1.0),
++                ),
++            ),
++            Self::Percentage(ref p) => GenericTextAdjustment::Percentage(p.to_computed_value(context)),
++        }
++    }
++
++    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
++        match *computed {
++            GenericTextAdjustment::Auto => Self::Auto,
++            GenericTextAdjustment::None => Self::None,
++            GenericTextAdjustment::Percentage(ref p) => Self::Percentage(
++                crate::values::computed::ToComputedValue::from_computed_value(p),
++            ),
++        }
++    }
++}
++
  /// A generic value that is either a number or `auto`.
  #[derive(
      Animate,
-@@ -35,6 +48,51 @@
+@@ -35,6 +74,51 @@
      Number(N),
  }
  
@@ -30507,7 +30533,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  /// A generic value for the `hyphenate-limit-chars` property.
  #[derive(
      Animate,
-@@ -84,6 +142,159 @@
+@@ -84,6 +168,159 @@
      }
  }
  
@@ -30667,7 +30693,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  /// A generic value for the `initial-letter` property.
  #[derive(
      Clone,
-@@ -103,8 +314,36 @@
+@@ -103,8 +340,36 @@
      pub size: Number,
      /// The sink, >=1, if specified, 0 otherwise.
      pub sink: Integer,
@@ -30704,7 +30730,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  pub use self::GenericInitialLetter as InitialLetter;
  impl<N: Zero, I: Zero> InitialLetter<N, I> {
      /// Returns `normal`.
-@@ -113,6 +352,7 @@
+@@ -113,6 +378,7 @@
          InitialLetter {
              size: N::zero(),
              sink: I::zero(),
@@ -30712,7 +30738,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
          }
      }
  }
-@@ -126,6 +366,11 @@
+@@ -126,6 +392,11 @@
              return dest.write_str("normal");
          }
          self.size.to_css(dest)?;
@@ -36801,7 +36827,7 @@ diff -ruN a/values/specified/number.rs b/values/specified/number.rs
          match self.0.unpack_mut() {
 diff -ruN a/values/specified/param.rs b/values/specified/param.rs
 --- a/values/specified/param.rs	2026-11-11 19:55:57
-+++ b/values/specified/param.rs	2026-12-08 19:11:57
++++ b/values/specified/param.rs	2026-12-09 01:08:05
 @@ -6,10 +6,16 @@
  
  use crate::custom_properties::VariableValue;
@@ -36836,7 +36862,7 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
      ToResolvedValue,
      ToShmem,
  )]
-@@ -44,10 +49,34 @@
+@@ -44,10 +49,24 @@
  pub struct LinkParam {
      /// link-parameters' param name, in the form of an <dashed-ident>: https://drafts.csswg.org/css-values-4/#typedef-dashed-ident
      pub name: DashedIdent,
@@ -36849,18 +36875,8 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
 +impl ToComputedValue for LinkParam {
 +    type ComputedValue = Self;
 +
-+    fn to_computed_value(&self, context: &Context) -> Self {
-+        let Some(ref syntax_str) = self.syntax else {
-+            return self.clone();
-+        };
-+        let Some(css) = compute_typed_param_value(syntax_str, &self.value.0, context) else {
-+            return self.clone();
-+        };
-+        Self {
-+            name: self.name.clone(),
-+            syntax: self.syntax.clone(),
-+            value: LinkParamValue(OwnedStr::from(css)),
-+        }
++    fn to_computed_value(&self, _context: &Context) -> Self {
++        self.clone()
 +    }
 +
 +    fn from_computed_value(computed: &Self) -> Self {
@@ -36871,7 +36887,7 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
  /// A struct to hold all specified link-parameters: https://drafts.csswg.org/css-link-params-1/
  ///
  /// We treat `none` as an empty slice and vis-versa
-@@ -58,7 +87,6 @@
+@@ -58,7 +77,6 @@
      MallocSizeOf,
      PartialEq,
      SpecifiedValueInfo,
@@ -36879,23 +36895,15 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
      ToCss,
      ToResolvedValue,
      ToShmem,
-@@ -74,6 +102,26 @@
+@@ -74,6 +92,18 @@
      pub ArcSlice<LinkParam>,
  );
  
 +impl ToComputedValue for LinkParameters {
 +    type ComputedValue = Self;
 +
-+    fn to_computed_value(&self, context: &Context) -> Self {
-+        if !self.0.iter().any(|p| p.syntax.is_some()) {
-+            return self.clone();
-+        }
-+        let computed: Vec<LinkParam> = self
-+            .0
-+            .iter()
-+            .map(|p| p.to_computed_value(context))
-+            .collect();
-+        Self(crate::ArcSlice::from_iter(computed.into_iter()))
++    fn to_computed_value(&self, _context: &Context) -> Self {
++        self.clone()
 +    }
 +
 +    fn from_computed_value(computed: &Self) -> Self {
@@ -36906,7 +36914,7 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
  impl LinkParameters {
      /// Returns the `none` value.
      pub fn none() -> Self {
-@@ -81,25 +129,158 @@
+@@ -81,25 +111,158 @@
      }
  }
  
@@ -37078,7 +37086,7 @@ diff -ruN a/values/specified/param.rs b/values/specified/param.rs
          Ok(Self(crate::ArcSlice::from_iter(params.into_iter())))
      }
  }
-@@ -111,7 +292,11 @@
+@@ -111,7 +274,11 @@
      {
          dest.write_str("param(")?;
          self.name.to_css(dest)?;
