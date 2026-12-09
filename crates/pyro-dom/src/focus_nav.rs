@@ -763,7 +763,7 @@ impl<'a> FocusNavigation<'a> {
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {
                 if let Some(invoker) = self.invoked_popover(cur) {
-                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) {
+                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) && self.is_slot(invoker) {
                         if let Some(r) = self.last_in(invoker, area) {
                             return Some(self.id_of(r));
                         }
@@ -935,5 +935,61 @@ mod tests {
         // Without an invoker the popover keeps its tree position.
         dom.borrow_mut().set_popover_invoker(p, None);
         assert_eq!(order(&dom.borrow(), doc, false), ["b1", "in1", "in2", "b2", "inv", "b3"]);
+    }
+
+    #[test]
+    fn invoked_popover_with_shadow_host_invoker() {
+        let dom = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(
+            &dom,
+            "about:blank",
+            "<div tabindex=0 id=host></div><button tabindex=0 id=after></button>\
+             <div popover id=p><button tabindex=0 id=in_p></button></div>",
+        );
+        let [host, p] = ids(&dom.borrow(), doc, &["host", "p"])[..] else { unreachable!() };
+        {
+            let mut d = dom.borrow_mut();
+            let sr = d.attach_shadow(host, crate::node::ShadowRootMode::Open).unwrap();
+            let span = d.create_element(doc, "span").unwrap();
+            d.set_attribute(span, "id", "in_shadow").unwrap();
+            d.set_attribute(span, "tabindex", "0").unwrap();
+            d.append_child(sr, span).unwrap();
+            d.set_popover_showing(p, true).unwrap();
+            d.set_popover_invoker(p, Some(host));
+        }
+        let d = dom.borrow();
+        assert_eq!(order(&d, doc, false), ["host", "in_p", "in_shadow", "after"]);
+        assert_eq!(order(&d, doc, true), ["after", "in_shadow", "in_p", "host"]);
+    }
+
+    #[test]
+    fn slotted_popover_and_invoker() {
+        let dom = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(
+            &dom,
+            "about:blank",
+            "<div id=host><button id=btn_inv slot=invoker>Click</button><button id=inner>Next</button></div>",
+        );
+        let [host, _inner] = ids(&dom.borrow(), doc, &["host", "inner"])[..] else { unreachable!() };
+        let (inv, pop) = {
+            let mut d = dom.borrow_mut();
+            let sr = d.attach_shadow(host, crate::node::ShadowRootMode::Open).unwrap();
+            let inv = d.create_element(doc, "slot").unwrap();
+            d.set_attribute(inv, "id", "inv").unwrap();
+            d.set_attribute(inv, "name", "invoker").unwrap();
+            let pop = d.create_element(doc, "slot").unwrap();
+            d.set_attribute(pop, "id", "pop").unwrap();
+            d.set_attribute(pop, "popover", "manual").unwrap();
+            d.append_child(sr, inv).unwrap();
+            d.append_child(sr, pop).unwrap();
+            d.set_popover_showing(pop, true).unwrap();
+            d.set_popover_invoker(pop, Some(inv));
+            (inv, pop)
+        };
+        let d = dom.borrow();
+        let fwd = order(&d, doc, false);
+        let bwd = order(&d, doc, true);
+        eprintln!("fwd={fwd:?} bwd={bwd:?} inv={inv:?} pop={pop:?}");
+        assert_eq!(bwd, ["inner", "btn_inv"]);
     }
 }
