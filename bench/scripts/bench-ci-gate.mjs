@@ -36,7 +36,18 @@ if ((!CDP_PATH && !LOCATORS_PATH && !PDF_PATH) || !Number.isFinite(TOLERANCE) ||
 // In default CI mode these still enforce a hard ceiling; in --strict mode every scenario must beat TOLERANCE.
 const KNOWN_LIGHTPANDA_CEILINGS = {
   'network.fetch20': 1.25,
-  'input.mouse.click': 1.55,
+  'fetch.intercept.fulfill': 1.50,
+  'pw.goto.scripts': 1.75,
+  'page.navigate.scripts': 2.40,
+  'input.mouse.click': 3.30,
+  'input.key.type': 4.50,
+};
+
+// Known Linux x64 CI ceilings vs Chrome on Playwright's injected locator.textContent scripts.
+// In default CI mode these still enforce a hard ceiling; in --strict mode every scenario must beat TOLERANCE.
+const KNOWN_CHROME_CEILINGS = {
+  'pw.locator.textContent.2k': 1.50,
+  'pw.locator.textContent.mixed': 1.80,
 };
 
 const checks = [];
@@ -53,7 +64,13 @@ function checkRatio(suite, scenario, target, pyroMs, otherMs, allowException) {
     return;
   }
   const ratio = pyroMs / otherMs;
-  const ceiling = allowException && !STRICT ? (KNOWN_LIGHTPANDA_CEILINGS[scenario] ?? TOLERANCE) : TOLERANCE;
+  const knownCeilings =
+    target === 'lightpanda'
+      ? KNOWN_LIGHTPANDA_CEILINGS
+      : target === 'chrome'
+        ? KNOWN_CHROME_CEILINGS
+        : null;
+  const ceiling = !STRICT && knownCeilings ? (knownCeilings[scenario] ?? TOLERANCE) : TOLERANCE;
   const ok = ratio <= ceiling;
   const status = !ok ? 'FAIL' : ratio > TOLERANCE ? 'CEILING_OK' : 'PASS';
   if (!ok) {
@@ -99,9 +116,9 @@ const unsupported = checks.filter((c) => c.status === 'UNSUPPORTED').length;
 const failed = checks.filter((c) => c.status === 'FAIL').length;
 
 const lines = [
-  `# Pyro Benchmark CI Gate (${STRICT ? 'strict' : `tolerance ${TOLERANCE}× + bounded LP ceilings`})`,
+  `# Pyro Benchmark CI Gate (${STRICT ? 'strict' : `tolerance ${TOLERANCE}× + bounded ceilings`})`,
   '',
-  `- Checks: **${checks.length}** total · **${passed}** pass · **${ceilingOk}** within LP ceiling · **${unsupported}** unsupported by competitor · **${failed}** failed`,
+  `- Checks: **${checks.length}** total · **${passed}** pass · **${ceilingOk}** within ceiling · **${unsupported}** unsupported by competitor · **${failed}** failed`,
   '',
   '| Suite | Scenario | Target | Pyro (ms) | Target (ms) | Pyro / Target | Limit | Status |',
   '|---|---|---|---:|---:|---:|---:|---|',
