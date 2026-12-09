@@ -2721,7 +2721,7 @@
     const method = "Failed to execute 'createScriptProcessor' on 'BaseAudioContext'";
     const inputs = ulong(inputChannels), outputs = ulong(outputChannels);
     let size = ulong(bufferSize);
-    if (size === 0) size = c.offline ? 16384 : 512;
+    if (size === 0) size = c.offline ? 16384 : 2048;
     else if (!SCRIPT_BUFFER_SIZES.includes(size)) {
       throw new DE(`${method}: buffer size (${size}) must be 0 or a power of two between 256 and 16384.`, 'IndexSizeError');
     }
