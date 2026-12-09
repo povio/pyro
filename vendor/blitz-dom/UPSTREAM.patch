@@ -29833,7 +29833,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Out-of-flow candidates bubbled up from this container and its in-flow subtree.
-@@ -808,166 +2185,893 @@
+@@ -808,166 +2185,900 @@
          let mut line_bottoms = [0.0f64; 2];
          #[cfg(feature = "floats")]
          let mut line_count_so_far = 0usize;
@@ -30063,9 +30063,16 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                let relative_spans = inline_layout.relative_spans;
 +                let br_clears = std::mem::take(&mut inline_layout.br_clears);
 +                let root_id = node_id;
-+                let span_cb = taffy::Size { width: width / scale, height: 0.0 };
 +                // (The content height of the container, the floats' containing block, when definite.)
 +                let float_cb_height = known_dimensions.height.map(|height| (height - container_pb.vertical_axis_sum()).max(0.0));
++                let span_cb = taffy::Size {
++                    width: width / scale,
++                    height: if self.nodes[node_id].is_anonymous() {
++                        parent_size.height.unwrap_or(0.0)
++                    } else {
++                        float_cb_height.unwrap_or(0.0)
++                    },
++                };
 +                let float_cb_rtl = self.nodes[node_id].layout_style().direction() == Direction::Rtl;
 +                let float_span_offset = |nodes: &crate::NodeTree, float_id: NodeId| match nodes[float_id].parent {
 +                    Some(parent) if relative_spans => {
@@ -30386,7 +30393,12 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                        line_bottoms[(kept - 1) % 2] = breaker.state().line_y();
 +                        line_count_so_far = kept;
 +                    }
-+
+ 
+-                            let min_y = state.line_y() / scale as f64;
+-                            line_slot =
+-                                block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
+-                            has_active_floats = line_slot.segment_id.is_some();
+-                            set_line_slot(state, &line_slot, scale, slack);
 +                    // The state at the start of the current line, which is reverted to when the line
 +                    // needs to be retried lower down (or narrower) to avoid floats.
 +                    // `None` if the line can't be retried (no floats beside it, or a float was placed
@@ -30402,11 +30414,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                    #[cfg(feature = "floats")]
 +                    let mut row_max_y_end: Option<f64> = None;
  
--                            let min_y = state.line_y() / scale as f64;
--                            line_slot =
--                                block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
--                            has_active_floats = line_slot.segment_id.is_some();
--                            set_line_slot(state, &line_slot, scale, slack);
+-                            // The float can't be unplaced, so the line can no longer be retried
+-                            line_start_state = None;
+-                        }
 +                    let mut balance_group_idx = 0usize;
 +                    while let Some(yield_data) = breaker.break_next() {
 +                        match yield_data {
@@ -30456,9 +30466,12 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                line_narrowed = false;
 +                                line_widened = false;
  
--                            // The float can't be unplaced, so the line can no longer be retried
--                            line_start_state = None;
--                        }
+-                        // Floats are out-of-flow and must not contribute to the line's height.
+-                        state.append_inline_box_to_line(
+-                            box_break_data.advance,
+-                            f32::NEG_INFINITY,
+-                            f32::NEG_INFINITY,
+-                        );
 +                                // pyro: the initial letter's cap height stays on its first line's text
 +                                // (Blink places it after the line, `PostPlaceInitialLetterBox`): what
 +                                // the line's annotations push the text down by beyond the room the
@@ -30476,13 +30489,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                        );
 +                                    }
 +                                }
- 
--                        // Floats are out-of-flow and must not contribute to the line's height.
--                        state.append_inline_box_to_line(
--                            box_break_data.advance,
--                            f32::NEG_INFINITY,
--                            f32::NEG_INFINITY,
--                        );
++
 +                                let state = breaker.state_mut();
 +                                if line_break_data.reason == BreakReason::Explicit && !group_balance_limits.is_empty() {
 +                                    balance_group_idx += 1;
@@ -30493,7 +30500,14 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                        .unwrap_or(max_advance);
 +                                    state.set_wrap_limit(limit);
 +                                }
-+
+ 
+-                        // if float.is_floated() {
+-                        //     println!("INLINE FLOATED BOX ({}) {:?}", ibox.id, float);
+-                        //     println!(
+-                        //         "w:{} h:{} x:{}, y:{}",
+-                        //         layout.size.width, layout.size.height, 0, 0
+-                        //     );
+-                        // }
 +                                // pyro: a `<br>` with `clear` ended the line: what follows starts
 +                                // below the floats it clears.
 +                                if line_break_data.reason == BreakReason::Explicit
@@ -30544,14 +30558,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                    }
 +                                    has_active_floats = true;
 +                                }
- 
--                        // if float.is_floated() {
--                        //     println!("INLINE FLOATED BOX ({}) {:?}", ibox.id, float);
--                        //     println!(
--                        //         "w:{} h:{} x:{}, y:{}",
--                        //         layout.size.width, layout.size.height, 0, 0
--                        //     );
--                        // }
++
 +                                #[cfg(feature = "floats")]
 +                                let mut stayed_on_row = false;
 +                                #[cfg(feature = "floats")]
@@ -30868,7 +30875,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Propagate the height consumed by floats placed within this container to the
-@@ -979,32 +3083,114 @@
+@@ -979,32 +3090,114 @@
              container_pb.top + float_height_contribution,
          );
  
@@ -30999,7 +31006,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          } else {
              0.0
          };
-@@ -1047,9 +3233,89 @@
+@@ -1047,9 +3240,89 @@
              }
          }
  
@@ -31090,7 +31097,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                  height = height.max(float_height_contribution * scale)
              };
          }
-@@ -1066,23 +3332,51 @@
+@@ -1066,23 +3339,51 @@
          // Unbreakable content (e.g. `white-space: pre` text) may overflow the max advance the
          // lines were broken at. `width` is the advance the lines were broken at, so the actual
          // extent of the line boxes must be taken from the laid-out lines for `content_size`.
@@ -31145,7 +31152,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
          let container_direction = self.nodes[node_id].layout_style().direction();
  
-@@ -1090,21 +3384,53 @@
+@@ -1090,21 +3391,53 @@
          // the block axis. Floats are positioned relative to the formatting context and are not
          // moved. The offset is stored on the text layout for painting and hit-testing.
          let align_content = BlockContainerStyle::align_content(&self.nodes[node_id].layout_style());
@@ -31202,7 +31209,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          let lines = has_inline_boxes.then(|| inline_layout.layout.lines());
          for line in lines.into_iter().flatten() {
              let mut line_has_in_flow_content = false;
-@@ -1113,6 +3439,13 @@
+@@ -1113,6 +3446,13 @@
                      line_has_in_flow_content |= run.advance() > 0.0;
                  }
                  if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
@@ -31216,7 +31223,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                      let order = ibox_order;
                      ibox_order += 1;
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -1172,7 +3505,6 @@
+@@ -1172,7 +3512,6 @@
                              .bottom
                              .maybe_resolve(container_content_size.height, resolve_calc_value),
                      };
@@ -31224,7 +31231,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                      drop(style);
  
                      if is_absolute {
-@@ -1186,10 +3518,20 @@
+@@ -1186,10 +3525,28 @@
                          //   box, or below it if in-flow content precedes it on the line (its
                          //   hypothetical box would start a new line after that content).
                          let line_metrics = line.metrics();
@@ -31236,7 +31243,15 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                        // and the offset is not applied to them.)
 +                        let span_offset = match self.nodes[NodeId::from_u64(ibox.id)].parent {
 +                            Some(parent) if inline_layout.relative_spans => {
-+                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, container_content_size)
++                                let span_cb = taffy::Size {
++                                    width: container_content_size.width,
++                                    height: if self.nodes[node_id].is_anonymous() {
++                                        parent_size.height.unwrap_or(0.0)
++                                    } else {
++                                        container_content_size.height
++                                    },
++                                };
++                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, span_cb)
 +                            }
 +                            _ => taffy::Point::ZERO,
 +                        };
@@ -31248,7 +31263,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              (
                                  taffy::Line { start: x, end: x },
                                  taffy::Line {
-@@ -1198,21 +3540,55 @@
+@@ -1198,21 +3555,55 @@
                                  },
                              )
                          } else {
@@ -31263,8 +31278,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                                    .find(|candidate| candidate.id == ibox.id)
 +                                    .map_or(0, |candidate| candidate.index);
 +                                first_in_flow_index(&line, &inline_layout.layout).is_some_and(|first| first < at)
-                             } else {
--                                line_top
++                            } else {
 +                                line_has_in_flow_content
 +                            };
 +                            // pyro: the static-position rectangle is the line box's block
@@ -31275,7 +31289,8 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                            let y = if preceded { line_bottom } else { line_top };
 +                            let x = if container_direction.is_rtl() {
 +                                final_size.width - container_pb.right + span_offset.x
-+                            } else {
+                             } else {
+-                                line_top
 +                                container_pb.left + span_offset.x
                              };
                              (
@@ -31313,7 +31328,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              node: taffy::NodeId::from(ibox.id),
                              order,
                              position,
-@@ -1220,11 +3596,11 @@
+@@ -1220,11 +3611,11 @@
                                  x: AxisStaticPosition::from_alignment(
                                      justify_self.resolve_self_relative(
                                          item_direction,
@@ -31327,7 +31342,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                                  ),
                                  y: AxisStaticPosition::from_alignment(
                                      align_self.resolve_self_relative(
-@@ -1238,18 +3614,36 @@
+@@ -1238,18 +3629,44 @@
                              },
                          });
                      } else if is_floated {
@@ -31360,7 +31375,15 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                        // pyro: relatively positioned inline boxes around it move it too.
 +                        let span_offset = match self.nodes[NodeId::from_u64(ibox.id)].parent {
 +                            Some(parent) if inline_layout.relative_spans => {
-+                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, container_content_size)
++                                let span_cb = taffy::Size {
++                                    width: container_content_size.width,
++                                    height: if self.nodes[node_id].is_anonymous() {
++                                        parent_size.height.unwrap_or(0.0)
++                                    } else {
++                                        container_content_size.height
++                                    },
++                                };
++                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, span_cb)
 +                            }
 +                            _ => taffy::Point::ZERO,
 +                        };
@@ -31368,7 +31391,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                          let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
  
                          let is_relative = position == taffy::Position::Relative;
-@@ -1266,23 +3660,45 @@
+@@ -1266,23 +3683,45 @@
                              taffy::Point::ZERO
                          };
  
@@ -31427,7 +31450,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
                              output.oof_candidates.translate(location);
                              oof_candidates.append(&mut output.oof_candidates);
                          }
-@@ -1297,20 +3713,197 @@
+@@ -1297,20 +3736,205 @@
          // println!("known_dimensions: w: {:?} h: {:?}", inputs.known_dimensions.width, inputs.known_dimensions.height);
          // println!("\n");
  
@@ -31507,7 +31530,15 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
 +                    continue;
 +                };
 +                let offset = if inline_layout.relative_spans {
-+                    crate::layout::inline::inline_span_flow_offset(&self.nodes, span, node_id, content_size)
++                    let span_cb = taffy::Size {
++                        width: content_size.width,
++                        height: if self.nodes[node_id].is_anonymous() {
++                            parent_size.height.unwrap_or(0.0)
++                        } else {
++                            content_size.height
++                        },
++                    };
++                    crate::layout::inline::inline_span_flow_offset(&self.nodes, span, node_id, span_cb)
 +                } else {
 +                    taffy::Point::ZERO
 +                };
@@ -31628,7 +31659,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          }
  
          // Put layout back
-@@ -1320,12 +3913,7 @@
+@@ -1320,12 +3944,7 @@
              .unwrap()
              .inline_layout_data = Some(inline_layout);
  
@@ -31642,7 +31673,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
  
          LayoutOutput {
              size: final_size,
-@@ -1360,14 +3948,19 @@
+@@ -1360,14 +3979,19 @@
                  )
              },
              baselines: taffy::Baselines {
@@ -31665,7 +31696,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
              oof_candidates,
              oof_positioning_area: Some(OofPositioningArea {
                  size: final_size - oof_position_inset.sum_axes(),
-@@ -1384,3 +3977,439 @@
+@@ -1384,3 +4008,439 @@
  fn f32_max(a: f32, b: f32) -> f32 {
      a.max(b)
  }
@@ -32124,7 +32155,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/relative.rs b/packages/blitz-d
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/inline/relative.rs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,258 @@
 +//! pyro: relative positioning of inline boxes that are not atomic (CSS 2.1 § 9.4.3): such a box
 +//! has no layout box of its own, so the offset moves what its fragments hold where they are
 +//! painted (glyph runs, the boxes of its fragments) and the atomic inline boxes in it.
@@ -32279,7 +32310,12 @@ new file mode 100644
 +    }
 +
 +    pub fn inline_span_offset(&self, node_id: NodeId, root_id: NodeId, include_sticky: bool) -> (f32, f32) {
-+        let layout = self.nodes[root_id].unrounded_layout();
++        let mut cb_id = root_id;
++        while self.nodes[cb_id].is_anonymous() {
++            let Some(parent) = self.nodes[cb_id].parent else { break };
++            cb_id = parent;
++        }
++        let layout = self.nodes[cb_id].unrounded_layout();
 +        let cb = taffy::Size {
 +            width: layout.size.width - layout.border.left - layout.border.right - layout.padding.left - layout.padding.right,
 +            height: layout.size.height - layout.border.top - layout.border.bottom - layout.padding.top - layout.padding.bottom,

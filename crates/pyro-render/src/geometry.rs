@@ -1469,7 +1469,7 @@ impl Geometry {
         }
         if doc.get_node(id).is_some_and(|node| node.is_split_inline()) {
             let mut r = self.inline_union(doc, id);
-            if b.width > 0.0 || b.height > 0.0 {
+            if (b.width > 0.0 && b.height > 0.0) || (r.is_none() && (b.width > 0.0 || b.height > 0.0)) {
                 let own = Rect::new(b.x, b.y, b.x + b.width, b.y + b.height);
                 r = Some(r.map_or(own, |acc| acc.union(own)));
             }

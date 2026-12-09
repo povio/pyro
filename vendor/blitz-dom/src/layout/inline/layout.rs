@@ -2329,9 +2329,16 @@ impl LayoutPassState<'_> {
                 let relative_spans = inline_layout.relative_spans;
                 let br_clears = std::mem::take(&mut inline_layout.br_clears);
                 let root_id = node_id;
-                let span_cb = taffy::Size { width: width / scale, height: 0.0 };
                 // (The content height of the container, the floats' containing block, when definite.)
                 let float_cb_height = known_dimensions.height.map(|height| (height - container_pb.vertical_axis_sum()).max(0.0));
+                let span_cb = taffy::Size {
+                    width: width / scale,
+                    height: if self.nodes[node_id].is_anonymous() {
+                        parent_size.height.unwrap_or(0.0)
+                    } else {
+                        float_cb_height.unwrap_or(0.0)
+                    },
+                };
                 let float_cb_rtl = self.nodes[node_id].layout_style().direction() == Direction::Rtl;
                 let float_span_offset = |nodes: &crate::NodeTree, float_id: NodeId| match nodes[float_id].parent {
                     Some(parent) if relative_spans => {
@@ -3524,7 +3531,15 @@ impl LayoutPassState<'_> {
                         // and the offset is not applied to them.)
                         let span_offset = match self.nodes[NodeId::from_u64(ibox.id)].parent {
                             Some(parent) if inline_layout.relative_spans => {
-                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, container_content_size)
+                                let span_cb = taffy::Size {
+                                    width: container_content_size.width,
+                                    height: if self.nodes[node_id].is_anonymous() {
+                                        parent_size.height.unwrap_or(0.0)
+                                    } else {
+                                        container_content_size.height
+                                    },
+                                };
+                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, span_cb)
                             }
                             _ => taffy::Point::ZERO,
                         };
@@ -3639,7 +3654,15 @@ impl LayoutPassState<'_> {
                         // pyro: relatively positioned inline boxes around it move it too.
                         let span_offset = match self.nodes[NodeId::from_u64(ibox.id)].parent {
                             Some(parent) if inline_layout.relative_spans => {
-                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, container_content_size)
+                                let span_cb = taffy::Size {
+                                    width: container_content_size.width,
+                                    height: if self.nodes[node_id].is_anonymous() {
+                                        parent_size.height.unwrap_or(0.0)
+                                    } else {
+                                        container_content_size.height
+                                    },
+                                };
+                                crate::layout::inline::inline_span_flow_offset(&self.nodes, parent, node_id, span_cb)
                             }
                             _ => taffy::Point::ZERO,
                         };
@@ -3787,7 +3810,15 @@ impl LayoutPassState<'_> {
                     continue;
                 };
                 let offset = if inline_layout.relative_spans {
-                    crate::layout::inline::inline_span_flow_offset(&self.nodes, span, node_id, content_size)
+                    let span_cb = taffy::Size {
+                        width: content_size.width,
+                        height: if self.nodes[node_id].is_anonymous() {
+                            parent_size.height.unwrap_or(0.0)
+                        } else {
+                            content_size.height
+                        },
+                    };
+                    crate::layout::inline::inline_span_flow_offset(&self.nodes, span, node_id, span_cb)
                 } else {
                     taffy::Point::ZERO
                 };
