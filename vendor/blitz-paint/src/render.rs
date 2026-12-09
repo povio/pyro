@@ -536,13 +536,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let root_id = root_element.id;
 
         // pyro: the root element paints the canvas background (`draw_canvas_background`), in
-        // its effect group. A root that paints nothing of its own (`visibility: hidden` or
-        // `display: none`) leaves it to be painted here, its colour alone, as before.
+        // its effect group. A root that paints nothing of its own (`visibility: hidden`) leaves
+        // it to be painted here, its colour alone, as before.
         if self.backgrounds
             && let Some(source) = self.canvas_background
-            && root_element.primary_styles().is_some_and(|style| {
-                style.get_inherited_box().visibility != StyloVisibility::Visible || style.get_box().display.is_none()
-            })
+            && root_element
+                .primary_styles()
+                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
             && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
         {
             let bg_color = style
