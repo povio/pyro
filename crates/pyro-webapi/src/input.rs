@@ -5999,7 +5999,24 @@ pub fn chain_wheel_from_element(
 }
 
 fn fire_wheel_scrolls(page: &Rc<PageDom>, moved: Vec<pyro_dom::layout::ScrollTarget>) {
+    let snap_backs = page.layout.borrow_mut().take_wheel_snap_backs();
+    for (target, from, to) in &snap_backs {
+        let node = match target {
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(*node),
+        };
+        {
+            let dom = page.dom.borrow();
+            let mut layout = page.layout.borrow_mut();
+            layout.set_scroll_position(&dom, node, *from);
+        }
+        crate::layout_api::queue_scroll(page, node, false);
+        crate::smooth_scroll::start(page, node, *from, *to, &crate::smooth_scroll::Waiter::new());
+    }
     for scrolled in moved {
+        if snap_backs.iter().any(|(t, _, _)| *t == scrolled) {
+            continue;
+        }
         let node = match scrolled {
             pyro_dom::layout::ScrollTarget::Viewport => None,
             pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
@@ -7259,7 +7276,11 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
             let cur = layout.scroll_position(node);
             let want = if axis == 0 { (cur.0.saturating_add(amount), cur.1) } else { (cur.0, cur.1.saturating_add(amount)) };
             let to = layout.clamp_scroll_position(&dom, node, want);
-            layout.set_scroll_position(&dom, node, to)
+            let moved = layout.set_scroll_position(&dom, node, to);
+            if moved {
+                layout.update_pan_snap(&dom, node, to);
+            }
+            moved
         };
         let order = if finger.1.abs() > finger.0.abs() { [(1usize, finger.1), (0usize, finger.0)] } else { [(0usize, finger.0), (1usize, finger.1)] };
         for (axis, d) in order {
@@ -7377,6 +7398,7 @@ fn finish_touch_pan(page: &Rc<PageDom>, pan: TouchPan, chain: &[(NodeId, u8)], f
         {
             let dom = page.dom.borrow();
             let mut layout = page.layout.borrow_mut();
+            layout.clear_pan_snap(node);
             let _moved = match velocity {
                 Some((vx, vy)) => {
                     // Only the axes that latched to this box and are permitted by `touch-action` continue.

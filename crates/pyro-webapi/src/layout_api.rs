@@ -851,9 +851,9 @@ pub(crate) fn fire_snap_events(page: &Rc<PageDom>) {
         _ => return,
     };
     let doc = page.document();
-    for (scroller, targets) in changes {
-        for ty in ["scrollsnapchanging", "scrollsnapchange"] {
-            if page.is_disposed() || crate::target::unheard(page, ty) {
+    for (scroller, targets, changing, changed) in changes {
+        for (ty, fire) in [("scrollsnapchanging", changing), ("scrollsnapchange", changed)] {
+            if !fire || page.is_disposed() || crate::target::unheard(page, ty) {
                 continue;
             }
             let Some(key) = page.dom.borrow().node_key(scroller.unwrap_or(doc)) else { continue };

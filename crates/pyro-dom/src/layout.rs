@@ -422,12 +422,20 @@ pub struct Layout {
     /// (x, y), to fire `scrollsnapchanging` / `scrollsnapchange` when they change
     /// ([`Self::take_snap_changes`]).
     reported_snaps: FxHashMap<Option<NodeId>, [Option<SnapBox>; 2]>,
+    /// pyro: the elements each scroller's `scrollsnapchanging` event last reported it pending to
+    /// snap to on each axis (x, y).
+    reported_changing_snaps: FxHashMap<Option<NodeId>, [Option<SnapBox>; 2]>,
+    /// pyro: pending snap targets for scrollers currently in an active un-snapped touch pan.
+    active_pan_snaps: FxHashMap<Option<NodeId>, [Option<SnapBox>; 2]>,
     /// pyro: the DOM version the unsnapped mandatory snap containers were last snapped at
     /// ([`Self::snap_unsnapped`]).
     unsnapped_checked: Option<u64>,
     /// pyro: the scrollers moved by [`Self::snap_unsnapped`] (dynamically enabled snap) so
     /// `clamp_scrolls` can animate them smoothly when `scroll-behavior: smooth`.
     unsnapped_moves: Vec<ScrollTarget>,
+    /// pyro: wheel scrolls that moved before snapping back to their starting offset, so
+    /// `fire_wheel_scrolls` can animate the snap-back smoothly (`(target, from, to)`).
+    wheel_snap_backs: Vec<(ScrollTarget, (i32, i32), (i32, i32))>,
     /// pyro: the mandatory snap containers whose initial scroll position snapped
     /// ([`Self::snap_initial_positions`]), and the DOM version they were last looked for at.
     initially_snapped: rustc_hash::FxHashSet<NodeId>,
@@ -790,8 +798,11 @@ impl Layout {
             stuck_pushed_at: std::cell::Cell::new(None),
             smooth_targets: Default::default(),
             reported_snaps: FxHashMap::default(),
+            reported_changing_snaps: FxHashMap::default(),
+            active_pan_snaps: FxHashMap::default(),
             unsnapped_checked: None,
             unsnapped_moves: Vec::new(),
+            wheel_snap_backs: Vec::new(),
             initially_snapped: Default::default(),
             pseudo_scroll: FxHashMap::default(),
             viewport_initially_snapped: false,
@@ -3237,19 +3248,16 @@ impl Layout {
         if self.element_scroll.values().all(|&(x, y)| x == 0 && y == 0) {
             return (0.0, 0.0);
         }
-        let Ok(mut cur) = dom.check(el) else { return (0.0, 0.0) };
+        let Ok(_) = dom.check(el) else { return (0.0, 0.0) };
         let (mut dx, mut dy) = (0.0, 0.0);
         // pyro: an absolutely (fixed) positioned box is scrolled only by the scroll containers from
         // its containing block up: one between them does not move it (CSSOM View
         // `getBoundingClientRect`; WPT cssom-view `getBoundingClientRect-scroll`, where a fixed
-        // box in a will-change: transform stage is moved by that stage alone).
+        // box in a will-change: transform stage is moved by that stage alone). Walk the flat tree
+        // so elements inside shadow roots or slots also see their ancestor scroll containers.
         let mut escaping = Some(self.position_of(dom, el)).filter(|p| matches!(p, Position::Absolute | Position::Fixed));
-        loop {
-            let parent = dom.n(cur).parent;
-            if parent == NIL {
-                return (dx, dy);
-            }
-            let parent_id = dom.id_of(parent);
+        let mut cur = Some(el);
+        while let Some(parent_id) = cur.and_then(|id| flat_parent_element(dom, id)) {
             let held = match escaping {
                 None => true,
                 Some(out_of_flow) => {
@@ -3270,8 +3278,9 @@ impl Layout {
                     escaping = Some(self.position_of(dom, parent_id)).filter(|p| matches!(p, Position::Absolute | Position::Fixed));
                 }
             }
-            cur = parent;
+            cur = Some(parent_id);
         }
+        (dx, dy)
     }
 
     /// How much one CSS px of `scroller`'s scroll offset moves its content
@@ -5874,12 +5883,19 @@ impl Layout {
             return (tx, ty);
         }
         let (x, y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, None, dir, false);
+        let prior = self.snapped.get(&scroller).copied().unwrap_or([None, None]);
         if let Some(d) = dir {
-            let prior = self.snapped.get(&scroller).copied().unwrap_or([None, None]);
             for axis in 0..2 {
                 if d[axis] == 0 {
                     chosen[axis] = prior[axis];
                 }
+            }
+        } else {
+            if tx.is_none() {
+                chosen[0] = prior[0];
+            }
+            if ty.is_none() {
+                chosen[1] = prior[1];
             }
         }
         self.store_snap(scroller, chosen.iter().any(Option::is_some).then_some(chosen));
@@ -6558,8 +6574,8 @@ impl Layout {
         let mut snapped: Vec<(Option<NodeId>, [Option<SnapBox>; 2])> = self.snapped.iter().map(|(k, v)| (*k, *v)).collect();
         snapped.sort_by_key(|(k, _)| k.map(|k| (k.idx, k.gen)));
         for (scroller, targets) in snapped {
-            // (A smooth scroll is moving it: it keeps its snap target, and lands snapped.)
-            if self.smooth_targets.contains(&scroller) {
+            // (A smooth scroll or active touch pan is moving it: it keeps its committed snap target.)
+            if self.smooth_targets.contains(&scroller) || self.active_pan_snaps.contains_key(&scroller) {
                 continue;
             }
             if let Some(el) = scroller {
@@ -6677,6 +6693,29 @@ impl Layout {
                 }
             }
         }
+        // Re-evaluate pending snap targets for scrollers in an active touch pan (for
+        // `scrollsnapchanging` after a layout change while the pointer is still down).
+        let pan_scrollers: Vec<Option<NodeId>> = self.active_pan_snaps.keys().copied().collect();
+        for scroller in pan_scrollers {
+            if let Some(el) = scroller {
+                if !dom.is_connected(el).unwrap_or(false) || !self.is_visible(dom, el) {
+                    self.active_pan_snaps.insert(scroller, [None, None]);
+                    continue;
+                }
+            }
+            let current = self.scroll_position(scroller);
+            let (_, _, chosen) = self.snap_positions(
+                dom,
+                scroller,
+                current,
+                Some(current.0 as i64),
+                Some(current.1 as i64),
+                None,
+                None,
+                true,
+            );
+            self.active_pan_snaps.insert(scroller, chosen);
+        }
     }
 
     /// pyro: whether the document has an element styled with a `scroll-snap-type` (as of the last
@@ -6724,6 +6763,7 @@ impl Layout {
             if Some(el) == root
                 || self.snapped.contains_key(&Some(el))
                 || self.smooth_targets.contains(&Some(el))
+                || self.active_pan_snaps.contains_key(&Some(el))
                 || !dom.is_connected(el).unwrap_or(false)
                 || !self.is_visible(dom, el)
             {
@@ -6747,7 +6787,10 @@ impl Layout {
             }
         }
         // The viewport, when the root's `scroll-snap-type` snaps (mandatory or proximity).
-        if !self.snapped.contains_key(&None) && !self.smooth_targets.contains(&None) {
+        if !self.snapped.contains_key(&None)
+            && !self.smooth_targets.contains(&None)
+            && !self.active_pan_snaps.contains_key(&None)
+        {
             let snaps = root.is_some_and(|root| {
                 let st = self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default();
                 !st.is_empty() && st != "none"
@@ -6771,20 +6814,61 @@ impl Layout {
         }
     }
 
+    /// pyro: computes and records the pending snap targets for `scroller` at `pos` during an
+    /// active un-snapped touch pan (for `scrollsnapchanging`), without snapping or moving it.
+    pub fn update_pan_snap(&mut self, dom: &Dom, scroller: Option<NodeId>, pos: (i32, i32)) {
+        let (_, _, chosen) =
+            self.snap_positions(dom, scroller, pos, Some(pos.0 as i64), Some(pos.1 as i64), None, None, false);
+        self.active_pan_snaps.insert(scroller, chosen);
+    }
+
+    /// pyro: clears the active touch pan pending snap state for `scroller` when the pan ends.
+    pub fn clear_pan_snap(&mut self, scroller: Option<NodeId>) {
+        self.active_pan_snaps.remove(&scroller);
+    }
+
     pub fn take_unsnapped_moves(&mut self) -> Vec<ScrollTarget> {
         std::mem::take(&mut self.unsnapped_moves)
     }
 
+    pub fn take_wheel_snap_backs(&mut self) -> Vec<(ScrollTarget, (i32, i32), (i32, i32))> {
+        std::mem::take(&mut self.wheel_snap_backs)
+    }
+
+    fn push_wheel_snap_back(&mut self, target: ScrollTarget, un_snapped: (i32, i32), cur: (i32, i32)) {
+        if let Some((_, from, _)) = self.wheel_snap_backs.iter_mut().find(|(t, _, _)| *t == target) {
+            if un_snapped.0 != cur.0 {
+                from.0 = un_snapped.0;
+            }
+            if un_snapped.1 != cur.1 {
+                from.1 = un_snapped.1;
+            }
+        } else {
+            self.wheel_snap_backs.push((target, un_snapped, cur));
+        }
+    }
+
     /// pyro: CSS Scroll Snap 2 § 5.1: the scrollers (`None`: the viewport) whose snap targets
-    /// changed since their snap events last reported them, with their new targets (block,
-    /// inline; `None`: not snapped on that axis), in element order, the viewport first. Each is
-    /// taken as reported. A disconnected scroller is dropped unreported.
-    pub fn take_snap_changes(&mut self, dom: &Dom) -> Vec<(Option<NodeId>, [Option<NodeId>; 2])> {
-        if self.snapped.is_empty() && self.reported_snaps.is_empty() {
+    /// (`scrollsnapchanging` and/or `scrollsnapchange`) changed since their snap events last
+    /// reported them, with their new targets (block, inline; `None`: not snapped on that axis),
+    /// in element order, the viewport first. Each is taken as reported. A disconnected scroller
+    /// is dropped unreported.
+    pub fn take_snap_changes(&mut self, dom: &Dom) -> Vec<(Option<NodeId>, [Option<NodeId>; 2], bool, bool)> {
+        if self.snapped.is_empty()
+            && self.reported_snaps.is_empty()
+            && self.active_pan_snaps.is_empty()
+            && self.reported_changing_snaps.is_empty()
+        {
             return Vec::new();
         }
-        let mut scrollers: Vec<Option<NodeId>> =
-            self.snapped.keys().chain(self.reported_snaps.keys()).copied().collect();
+        let mut scrollers: Vec<Option<NodeId>> = self
+            .snapped
+            .keys()
+            .chain(self.reported_snaps.keys())
+            .chain(self.active_pan_snaps.keys())
+            .chain(self.reported_changing_snaps.keys())
+            .copied()
+            .collect();
         scrollers.sort_by_key(|k| k.map(|k| (k.idx, k.gen)));
         scrollers.dedup();
         let doc = self.style.document();
@@ -6795,17 +6879,38 @@ impl Layout {
             if self.smooth_targets.contains(&scroller) {
                 continue;
             }
+            let panning = self.active_pan_snaps.get(&scroller).copied();
             // (By box, not element: ::before and ::after of one element are two targets, which a snap
             // event reports though both name the element.)
-            let now = self.snapped.get(&scroller).copied().unwrap_or([None, None]);
-            let before = self.reported_snaps.get(&scroller).copied().unwrap_or([None, None]);
-            if now == before {
-                continue;
+            let now_changing = panning.unwrap_or_else(|| self.snapped.get(&scroller).copied().unwrap_or([None, None]));
+            let before_changing = self.reported_changing_snaps.get(&scroller).copied().unwrap_or([None, None]);
+            let changing = now_changing != before_changing;
+            if changing {
+                if now_changing == [None, None] {
+                    self.reported_changing_snaps.remove(&scroller);
+                } else {
+                    self.reported_changing_snaps.insert(scroller, now_changing);
+                }
             }
-            if now == [None, None] {
-                self.reported_snaps.remove(&scroller);
+
+            let (now_changed, changed) = if panning.is_some() {
+                ([None, None], false)
             } else {
-                self.reported_snaps.insert(scroller, now);
+                let now = self.snapped.get(&scroller).copied().unwrap_or([None, None]);
+                let before = self.reported_snaps.get(&scroller).copied().unwrap_or([None, None]);
+                let changed = now != before;
+                if changed {
+                    if now == [None, None] {
+                        self.reported_snaps.remove(&scroller);
+                    } else {
+                        self.reported_snaps.insert(scroller, now);
+                    }
+                }
+                (now, changed)
+            };
+
+            if !changing && !changed {
+                continue;
             }
             if scroller.is_some_and(|el| !dom.is_connected(el).unwrap_or(false)) {
                 continue;
@@ -6814,8 +6919,20 @@ impl Layout {
             let mode = styled
                 .and_then(|el| self.style.stylo_style(dom, el).map(|style| style.writing_mode))
                 .unwrap_or_else(style::logical_geometry::WritingMode::horizontal_tb);
-            let [x, y] = now.map(|t| t.map(|(id, _)| snap_event_target(dom, scroller.unwrap_or(doc), id)));
-            changes.push((scroller, if mode.is_vertical() { [x, y] } else { [y, x] }));
+            let resolve = |raw: [Option<SnapBox>; 2]| {
+                let [x, y] = raw.map(|t| t.map(|(id, _)| snap_event_target(dom, scroller.unwrap_or(doc), id)));
+                if mode.is_vertical() { [x, y] } else { [y, x] }
+            };
+            if changing && changed && now_changing == now_changed {
+                changes.push((scroller, resolve(now_changed), true, true));
+            } else {
+                if changing {
+                    changes.push((scroller, resolve(now_changing), true, false));
+                }
+                if changed {
+                    changes.push((scroller, resolve(now_changed), false, true));
+                }
+            }
         }
         changes
     }
@@ -7544,7 +7661,7 @@ impl Layout {
     pub fn clamp_scroll_offsets(&mut self, dom: &Dom) -> Vec<ScrollTarget> {
         let mut moved = Vec::new();
         self.snap_unsnapped(dom, &mut moved);
-        if !self.snapped.is_empty() {
+        if !self.snapped.is_empty() || !self.active_pan_snaps.is_empty() {
             self.resnap(dom, &mut moved);
         }
         if !self.has_scroll_offsets() {
@@ -7855,19 +7972,47 @@ impl Layout {
                 break;
             }
             let s = self.style.overflow_axes(dom, el);
-            if ((axes.x && s.x) || (axes.y && s.y)) && self.scroll_by_axis(dom, el, axis, delta) {
-                return (Some(ScrollTarget::Container(el)), 0);
+            if (axes.x && s.x) || (axes.y && s.y) {
+                let cur = self.scroll_position(Some(el));
+                let want = match axis {
+                    Axis::Width => (cur.0.saturating_add(delta), cur.1),
+                    Axis::Height => (cur.0, cur.1.saturating_add(delta)),
+                };
+                let un_snapped = self.clamp_scroll_position(dom, Some(el), want);
+                let moved = match axis {
+                    Axis::Width => self.element_scroll_to(dom, el, Some(want.0), None),
+                    Axis::Height => self.element_scroll_to(dom, el, None, Some(want.1)),
+                };
+                if moved {
+                    let next = self.scroll_position(Some(el));
+                    self.note_scroll_direction(Some(el), cur, next);
+                    return (Some(ScrollTarget::Container(el)), 0);
+                }
+                if un_snapped != cur {
+                    self.push_wheel_snap_back(ScrollTarget::Container(el), un_snapped, cur);
+                    return (Some(ScrollTarget::Container(el)), 0);
+                }
             }
             if self.is_scroll_container_axis(dom, el, axes) && self.contains_overscroll(dom, el, axes) {
                 return (None, 0);
             }
             cur = dom.parent_element(el).ok().flatten();
         }
+        let cur = self.window_scroll;
+        let want = match axis {
+            Axis::Width => (cur.0.saturating_add(delta), cur.1),
+            Axis::Height => (cur.0, cur.1.saturating_add(delta)),
+        };
+        let un_snapped = self.clamp_scroll_position(dom, None, want);
         let moved = match axis {
-            Axis::Width => self.window_scroll_by(dom, Some(delta), None),
-            Axis::Height => self.window_scroll_by(dom, None, Some(delta)),
+            Axis::Width => self.window_scroll_to(dom, Some(want.0), None),
+            Axis::Height => self.window_scroll_to(dom, None, Some(want.1)),
         };
         if moved {
+            self.note_scroll_direction(None, cur, self.window_scroll);
+            (Some(ScrollTarget::Viewport), 0)
+        } else if un_snapped != cur {
+            self.push_wheel_snap_back(ScrollTarget::Viewport, un_snapped, cur);
             (Some(ScrollTarget::Viewport), 0)
         } else if self.viewport_contains_overscroll(dom, axes) {
             (None, 0)
