@@ -41,7 +41,11 @@ where
 
 pub(crate) fn element_tracks<'s>(s: &Scope<'s>, n: &crate::node::NodeData, is_video: bool) -> JsResult<Value<'s>> {
     let el = crate::node::node_value(s, n.page(), Some(n.id))?;
-    MODULE.helper(s, n.page(), "elementTracks", &[el, s.boolean(is_video)])
+    let non_mse = match crate::media::non_mse_has_track(&n.page(), n.id, is_video) {
+        Some(has) => s.boolean(has),
+        None => s.undefined(),
+    };
+    MODULE.helper(s, n.page(), "elementTracks", &[el, s.boolean(is_video), non_mse])
 }
 
 pub(crate) type SharedBuffer = Arc<Mutex<CodedBuffer>>;

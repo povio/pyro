@@ -188,13 +188,30 @@
     }
     [Symbol.iterator]() { return slot(trackLists, this).values(); }
   }
-  function elementTracks(el, isVideo) {
+  function elementTracks(el, isVideo, nonMseHas) {
     let pair = elementTrackMap.get(el);
     if (!pair) {
       pair = { audio: new AudioTrackList(secret), video: new VideoTrackList(secret) };
       elementTrackMap.set(el, pair);
     }
-    return isVideo ? pair.video : pair.audio;
+    const list = isVideo ? pair.video : pair.audio;
+    if (nonMseHas !== undefined) {
+      const items = trackLists.get(list);
+      if (nonMseHas && items.length === 0) {
+        const uid = String(++nextTrackUid);
+        const tr = isVideo
+          ? new VideoTrack(secret, { id: uid, kind: 'main', label: '', language: '', selected: true, sourceBuffer: null, sbList: null, elList: list, source: null })
+          : new AudioTrack(secret, { id: uid, kind: 'main', label: '', language: '', enabled: true, sourceBuffer: null, sbList: null, elList: list, source: null });
+        items.push(tr);
+        define(list, 0, { enumerable: true, configurable: true, get: () => items[0] });
+      } else if (!nonMseHas && items.length > 0) {
+        while (items.length > 0) {
+          items.pop();
+          delete list[items.length];
+        }
+      }
+    }
+    return list;
   }
   class SourceBufferList extends EventTarget {
     constructor(token) {

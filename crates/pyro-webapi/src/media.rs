@@ -2472,6 +2472,15 @@ pub(crate) fn mse_update_time_ranges<'s>(s: &Scope<'s>, tr: Value<'s>, flat: Val
     MODULE.helper(s, &crate::target::page_of(s)?, "updateTimeRanges", &[tr, flat])
 }
 
+pub(crate) fn non_mse_has_track(page: &PageDom, node: NodeId, is_video: bool) -> Option<bool> {
+    peek(page, node, |st| {
+        if st.mse.is_some() {
+            return None;
+        }
+        Some(st.ready >= HAVE_METADATA && if is_video { st.video != (0, 0) } else { st.audio })
+    })
+}
+
 /// What `captureStream()` (media_stream.js) can capture from a media element now: bit 0 an audio
 /// track, bit 1 a video track, bit 2 the metadata is loaded, bit 3 the video may not be read back (the
 /// response is of another origin without CORS, the same test that taints a canvas `drawImage` draws it on:
