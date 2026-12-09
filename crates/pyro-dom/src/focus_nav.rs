@@ -681,13 +681,15 @@ impl<'a> FocusNavigation<'a> {
         if self.tabbable(i, area) {
             return Some(i);
         }
+        if self.enters(i) {
+            if let Some(r) = self.first_in(i, area) {
+                return Some(r);
+            }
+        }
         for p in self.invoked_popovers_of(i) {
             if let Some(r) = self.enter_forward(p, area) {
                 return Some(r);
             }
-        }
-        if self.enters(i) {
-            return self.first_in(i, area);
         }
         None
     }
@@ -707,7 +709,7 @@ impl<'a> FocusNavigation<'a> {
         let i = items[pos];
         if let Some(invoker) = self.invoked_popover(i) {
             let is_last = items.get(pos + 1).and_then(|&next| self.invoked_popover(next)) != Some(invoker);
-            if is_last && self.enters(invoker) {
+            if is_last && self.enters(invoker) && self.tabbable(invoker, area) {
                 if let Some(r) = self.last_in(invoker, area) {
                     return Some(r);
                 }
@@ -763,7 +765,7 @@ impl<'a> FocusNavigation<'a> {
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {
                 if let Some(invoker) = self.invoked_popover(cur) {
-                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) && self.is_slot(invoker) {
+                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) && !self.tabbable(invoker, area) {
                         if let Some(r) = self.last_in(invoker, area) {
                             return Some(self.id_of(r));
                         }
@@ -772,14 +774,14 @@ impl<'a> FocusNavigation<'a> {
                 (0..pos).rev().find_map(|idx| self.enter_backward_in_scope(&items, idx, area))
             } else {
                 let mut start = pos + 1;
-                if exited_owner == Some(cur) {
+                if exited_owner == Some(cur) && self.tabbable(cur, area) {
                     while start < items.len() && self.invoked_popover(items[start]) == Some(cur) {
                         start += 1;
                     }
                 }
                 if let Some(invoker) = self.invoked_popover(cur) {
                     let is_last = items.get(start).and_then(|&n| self.invoked_popover(n)) != Some(invoker);
-                    if is_last && self.enters(invoker) {
+                    if is_last && self.enters(invoker) && self.tabbable(invoker, area) {
                         if let Some(r) = self.first_in(invoker, area) {
                             return Some(self.id_of(r));
                         }
@@ -794,12 +796,12 @@ impl<'a> FocusNavigation<'a> {
                 return None;
             }
             if backward {
-                for p in self.invoked_popovers_of(owner).into_iter().rev() {
-                    if let Some(r) = self.enter_backward(p, area) {
-                        return Some(self.id_of(r));
-                    }
-                }
                 if self.tabbable(owner, area) {
+                    for p in self.invoked_popovers_of(owner).into_iter().rev() {
+                        if let Some(r) = self.enter_backward(p, area) {
+                            return Some(self.id_of(r));
+                        }
+                    }
                     return Some(self.id_of(owner));
                 }
             }
@@ -971,7 +973,7 @@ mod tests {
             "<div id=host><button id=btn_inv slot=invoker>Click</button><button id=inner>Next</button></div>",
         );
         let [host, _inner] = ids(&dom.borrow(), doc, &["host", "inner"])[..] else { unreachable!() };
-        let (inv, pop) = {
+        {
             let mut d = dom.borrow_mut();
             let sr = d.attach_shadow(host, crate::node::ShadowRootMode::Open).unwrap();
             let inv = d.create_element(doc, "slot").unwrap();
@@ -984,12 +986,9 @@ mod tests {
             d.append_child(sr, pop).unwrap();
             d.set_popover_showing(pop, true).unwrap();
             d.set_popover_invoker(pop, Some(inv));
-            (inv, pop)
-        };
+        }
         let d = dom.borrow();
-        let fwd = order(&d, doc, false);
-        let bwd = order(&d, doc, true);
-        eprintln!("fwd={fwd:?} bwd={bwd:?} inv={inv:?} pop={pop:?}");
-        assert_eq!(bwd, ["inner", "btn_inv"]);
+        assert_eq!(order(&d, doc, false), ["btn_inv", "inner"]);
+        assert_eq!(order(&d, doc, true), ["inner", "btn_inv"]);
     }
 }
