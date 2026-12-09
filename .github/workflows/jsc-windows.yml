@@ -44,6 +44,12 @@ jobs:
         with:
           path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
           key: patched-jsc-static-windows-x64-${{ steps.key.outputs.dir }}-${{ steps.key.outputs.script }}
+      - uses: actions/cache@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        id: icu-cache
+        with:
+          path: C:\vcpkg\installed\x64-windows
+          key: windows-2022-vcpkg-icu-x64-v1
       - name: Install build tools and ICU
         if: steps.cache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -61,8 +67,10 @@ jobs:
           # use GitHub's preinstalled classic-mode vcpkg at C:\vcpkg instead.
           $vcpkgRoot = if (Test-Path 'C:\vcpkg\vcpkg.exe') { 'C:\vcpkg' } else { $env:VCPKG_ROOT }
           $env:VCPKG_ROOT = $vcpkgRoot
-          & "$vcpkgRoot\vcpkg.exe" install --vcpkg-root "$vcpkgRoot" --disable-metrics icu:x64-windows
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg install icu:x64-windows failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "$vcpkgRoot\installed\x64-windows\lib\icuuc.lib")) {
+            & "$vcpkgRoot\vcpkg.exe" install --vcpkg-root "$vcpkgRoot" --disable-metrics icu:x64-windows
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg install icu:x64-windows failed with exit code $LASTEXITCODE" }
+          }
           "ICU_ROOT=$vcpkgRoot\installed\x64-windows" >> $env:GITHUB_ENV
       - name: Build patched JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'

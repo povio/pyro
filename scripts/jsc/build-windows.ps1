@@ -107,17 +107,18 @@ $cmakeArgs = @(
 & cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
-# Discover JavaScriptCoreJIT object targets from build.ninja (same as scripts/jsc/archive.sh).
+# Discover JavaScriptCoreJIT and LowLevelInterpreterLib object targets from
+# build.ninja (Ninja emits backslashes on Windows).
 $allTargets = & ninja -C $build -t targets all
 if ($LASTEXITCODE -ne 0) { throw "ninja -t targets failed" }
 $jitObjects = @()
 foreach ($line in $allTargets) {
-    if ($line -match '^(Source/JavaScriptCore/CMakeFiles/JavaScriptCoreJIT\.dir/.*\.obj): ') {
+    if ($line -match '^(Source[/\\]JavaScriptCore[/\\]CMakeFiles[/\\](?:JavaScriptCoreJIT|LowLevelInterpreterLib)\.dir[/\\].*\.obj): ') {
         $jitObjects += $Matches[1]
     }
 }
 if ($jitObjects.Count -eq 0) {
-    throw "no JavaScriptCoreJIT objects found in $build/build.ninja"
+    throw "no JavaScriptCoreJIT/LowLevelInterpreterLib objects found in $build/build.ninja"
 }
 
 & ninja -C $build -j $jobs JavaScriptCore WTF @jitObjects
