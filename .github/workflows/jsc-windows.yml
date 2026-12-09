@@ -48,13 +48,22 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          choco install -y --no-progress ninja strawberryperl
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ninja
+          }
+          if (-not (Get-Command perl -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress strawberryperl
+          }
           if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
             choco install -y --no-progress llvm
           }
-          $env:VCPKG_ROOT = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
-          & "$env:VCPKG_ROOT\vcpkg.exe" install icu:x64-windows
-          "ICU_ROOT=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
+          # ilammy/msvc-dev-cmd sets VCPKG_ROOT to Visual Studio's manifest-only vcpkg;
+          # use GitHub's preinstalled classic-mode vcpkg at C:\vcpkg instead.
+          $vcpkgRoot = if (Test-Path 'C:\vcpkg\vcpkg.exe') { 'C:\vcpkg' } else { $env:VCPKG_ROOT }
+          $env:VCPKG_ROOT = $vcpkgRoot
+          & "$vcpkgRoot\vcpkg.exe" install --vcpkg-root "$vcpkgRoot" --disable-metrics icu:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install icu:x64-windows failed with exit code $LASTEXITCODE" }
+          "ICU_ROOT=$vcpkgRoot\installed\x64-windows" >> $env:GITHUB_ENV
       - name: Build patched JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
         shell: pwsh
