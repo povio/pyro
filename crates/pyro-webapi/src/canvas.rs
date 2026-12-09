@@ -761,6 +761,13 @@ impl ContextData {
             self.reset();
         }
     }
+
+    /// Notifies HTML-in-Canvas that this element canvas's bitmap was drawn into.
+    fn notify_drawn(&self) {
+        if let Target::Element(canvas) = self.target {
+            crate::html_in_canvas::invalidate_drawn_canvas(&self.page, canvas);
+        }
+    }
 }
 
 fn default_font() -> FontSpec {
@@ -1598,6 +1605,7 @@ pub(crate) fn canvas_resized(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId) 
         c.reset();
         let (w, h) = canvas_size(page, canvas);
         c.surface.borrow_mut().resize(w, h);
+        c.notify_drawn();
     }
     Ok(())
 }
@@ -2874,6 +2882,7 @@ fn with_paint(
         let state = c.state.borrow();
         draw(&mut c.surface.borrow_mut(), &paint, &state);
     }
+    c.notify_drawn();
     Ok(())
 }
 
@@ -3236,6 +3245,7 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
     // transparent black, which `copy`, `source-in`, ... do not ignore.
     let Some(image) = source.pixmap else {
         c.surface.borrow_mut().draw_transparent_image(source.width, source.height, src, dst, &state.draw_state());
+        c.notify_drawn();
         return Ok(s.undefined());
     };
     // The source's size may differ from its pixels' (a canvas snapshot is
@@ -3243,6 +3253,7 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
     let (px, py) = (f64::from(image.width()) / sw.max(1.0), f64::from(image.height()) / sh.max(1.0));
     let src = Rect::new(src.x0 * px, src.y0 * py, src.x1 * px, src.y1 * py);
     c.surface.borrow_mut().draw_image(&image, src, dst, &state.draw_state());
+    c.notify_drawn();
     if c.float16 {
         if let Some(ref src_fp) = source.float_pixels {
             let (cw, ch) = {
@@ -3469,6 +3480,7 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
             c.surface.borrow_mut().draw_image(&bitmap, src, dst, &draw_state);
         }
     }
+    c.notify_drawn();
     let scale = |to: f64, from: f64| if from != 0.0 { to / from } else { 1.0 };
     let place = Affine::translate((dst.x0, dst.y0))
         * Affine::scale_non_uniform(scale(dst.width(), src.width()), scale(dst.height(), src.height()))
@@ -3632,6 +3644,7 @@ fn put_image_data<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<V
         dy,
         (bx as u32, by as u32, bw as u32, bh as u32),
     );
+    c.notify_drawn();
     Ok(s.undefined())
 }
 
@@ -4537,6 +4550,7 @@ impl ContextData {
                 let state = c.state.borrow();
                 let rect = Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]);
                 c.surface.borrow_mut().clear_rect(rect, state.transform, &state.clip);
+                c.notify_drawn();
             }
             Ok(s.undefined())
         });

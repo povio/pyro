@@ -88,6 +88,8 @@ pub(crate) struct State {
     video_frame_keys: Vec<(NodeId, f64)>,
     /// Last seen inline `style` attribute of direct `drawable` children, to ignore `z-index`-only edits.
     drawable_styles: Vec<(NodeId, String)>,
+    /// Canvas currently dispatching its `paint` event, so drawing into itself does not re-invalidate.
+    painting_canvas: Option<NodeId>,
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -254,25 +256,55 @@ fn cancelled_insertions(dom: &Dom, list: &[(NodeId, Touch)]) -> bool {
     gone > 0 && children == 2 * gone
 }
 
+/// Whether `n` and all its flat-tree ancestors are connected and not `display: none`.
+fn is_rendered(layout: &pyro_dom::layout::Layout, dom: &Dom, n: NodeId) -> bool {
+    let mut cur = Some(n);
+    while let Some(a) = cur {
+        if dom.element(a).is_ok() && layout.style().computed_value(dom, a, "display").as_deref() == Some("none") {
+            return false;
+        }
+        cur = parent(dom, a);
+    }
+    dom.is_connected(n).unwrap_or(false)
+}
+
 /// `canvas.requestPaint()`: the canvas owes a `paint` event in the next
 /// frame, which is requested.
 pub(crate) fn request_paint(page: &Rc<PageDom>, canvas: NodeId) {
-    let mut state = page.html_in_canvas.borrow_mut();
-    if !state.requested.contains(&canvas) {
-        state.requested.push(canvas);
+    let has_owner = {
+        let dom = page.dom.borrow();
+        dom.is_connected(canvas).unwrap_or(false) && owner_canvas(&dom, canvas).is_some()
+    };
+    if has_owner {
+        let layout = page.layout();
+        let dom = page.dom.borrow();
+        let mut state = page.html_in_canvas.borrow_mut();
+        if !state.requested.contains(&canvas) {
+            state.requested.push(canvas);
+        }
+        state.owe(canvas, None);
+        let rendered = |n: NodeId| is_rendered(&layout, &dom, n);
+        state.attribute(&dom, &rendered, canvas, false);
+    } else {
+        let mut state = page.html_in_canvas.borrow_mut();
+        if !state.requested.contains(&canvas) {
+            state.requested.push(canvas);
+        }
+        state.owe(canvas, None);
     }
-    state.owe(canvas, None);
-    drop(state);
     if let Some(hooks) = page.hooks() {
         hooks.request_animation_frame();
     }
 }
 
-/// A `<canvas>` element `el` was drawn into (e.g. WebGL): if it is inside a
+/// A `<canvas>` element `el` was drawn into (e.g. 2D or WebGL): if it is inside a
 /// `<canvas content=drawable>`, sync its bitmap and mark ancestor drawable
 /// canvases as owing a `paint` event.
 pub(crate) fn invalidate_drawn_canvas(page: &Rc<PageDom>, el: NodeId) {
     if !page.dom.borrow().drawable_canvas_seen() {
+        return;
+    }
+    if page.html_in_canvas.borrow().painting_canvas == Some(el) {
         return;
     }
     let has_owner = {
@@ -286,18 +318,7 @@ pub(crate) fn invalidate_drawn_canvas(page: &Rc<PageDom>, el: NodeId) {
     let layout = page.layout();
     let dom = page.dom.borrow();
     let mut state = page.html_in_canvas.borrow_mut();
-    let rendered = |n: NodeId| {
-        let mut cur = Some(n);
-        while let Some(a) = cur {
-            if dom.element(a).is_ok()
-                && layout.style().computed_value(&dom, a, "display").as_deref() == Some("none")
-            {
-                return false;
-            }
-            cur = parent(&dom, a);
-        }
-        dom.is_connected(n).unwrap_or(false)
-    };
+    let rendered = |n: NodeId| is_rendered(&layout, &dom, n);
     state.attribute(&dom, &rendered, el, false);
     drop(state);
     if let Some(hooks) = page.hooks() {
@@ -327,18 +348,7 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         let mut state = page.html_in_canvas.borrow_mut();
         let doc = page.document();
         // Rendered: neither it nor an ancestor is `display: none`.
-        let rendered = |el: NodeId| {
-            let mut cur = Some(el);
-            while let Some(a) = cur {
-                if dom.element(a).is_ok()
-                    && layout.style().computed_value(&dom, a, "display").as_deref() == Some("none")
-                {
-                    return false;
-                }
-                cur = parent(&dom, a);
-            }
-            dom.is_connected(el).unwrap_or(false)
-        };
+        let rendered = |el: NodeId| is_rendered(&layout, &dom, el);
         let version = dom.version();
         let touched = match state.seen {
             Some(seen) if seen == version => Some(Vec::new()),
@@ -347,55 +357,6 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         };
         let first = state.seen.is_none();
         state.seen = Some(version);
-        // Changes inside the document of a frame (an `<iframe>` in a canvas's subtree) are no node of
-        // the canvas's subtree: the frame element stands for them.
-        let mut in_frames: Vec<NodeId> = Vec::new();
-        if !state.canvases.is_empty() {
-            for canvas in state.canvases.clone() {
-                let frames: Vec<NodeId> = dom
-                    .descendants(canvas)
-                    .into_iter()
-                    .flatten()
-                    .filter(|&n| dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe"))
-                    .collect();
-                for iframe in frames {
-                    // Walk this iframe's PageDom and any nested descendant iframes (grandchild iframes).
-                    let mut stack: Vec<Rc<PageDom>> = Vec::new();
-                    if let Some(fpage) = page.frame_page_dom(iframe) {
-                        stack.push(fpage);
-                    }
-                    let mut changed = false;
-                    while let Some(fpage) = stack.pop() {
-                        let pid = fpage.id();
-                        let ver = fpage.dom.borrow().version();
-                        let pseq = fpage.html_in_canvas.borrow().paint_seq;
-                        if let Some(entry) = state.frame_versions.iter_mut().find(|(id, _, _)| *id == pid) {
-                            if entry.1 != ver || entry.2 != pseq {
-                                entry.1 = ver;
-                                entry.2 = pseq;
-                                changed = true;
-                            }
-                        } else {
-                            state.frame_versions.push((pid, ver, pseq));
-                        }
-                        if let Ok(fdom) = fpage.dom.try_borrow() {
-                            if let Ok(desc) = fdom.descendants(fpage.document()) {
-                                for n in desc {
-                                    if fdom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
-                                        if let Some(child_page) = fpage.frame_page_dom(n) {
-                                            stack.push(child_page);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if changed {
-                        in_frames.push(iframe);
-                    }
-                }
-            }
-        }
         // An insertion undone within the frame (an element added and removed again) changed nothing.
         let touched = touched.map(|list| if cancelled_insertions(&dom, &list) { Vec::new() } else { list });
         match touched {
@@ -454,8 +415,57 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         // Forget canvases that left the document or stopped being drawable
         // (one reconnected later counts as new).
         state.canvases.retain(|&c| dom.is_connected(c).unwrap_or(false) && is_drawable_canvas(&dom, c));
-        for iframe in in_frames {
-            state.attribute(&dom, &rendered, iframe, false);
+        // Changes inside the document of a frame (an `<iframe>` in a canvas's subtree) are no node of
+        // the canvas's subtree: the frame element stands for them.
+        if !state.canvases.is_empty() {
+            let mut in_frames: Vec<NodeId> = Vec::new();
+            for canvas in state.canvases.clone() {
+                let frames: Vec<NodeId> = dom
+                    .descendants(canvas)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&n| dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe"))
+                    .collect();
+                for iframe in frames {
+                    // Walk this iframe's PageDom and any nested descendant iframes (grandchild iframes).
+                    let mut stack: Vec<Rc<PageDom>> = Vec::new();
+                    if let Some(fpage) = page.frame_page_dom(iframe) {
+                        stack.push(fpage);
+                    }
+                    let mut changed = false;
+                    while let Some(fpage) = stack.pop() {
+                        let pid = fpage.id();
+                        let ver = fpage.dom.borrow().version();
+                        let pseq = fpage.html_in_canvas.borrow().paint_seq;
+                        if let Some(entry) = state.frame_versions.iter_mut().find(|(id, _, _)| *id == pid) {
+                            if entry.1 != ver || entry.2 != pseq {
+                                entry.1 = ver;
+                                entry.2 = pseq;
+                                changed = true;
+                            }
+                        } else {
+                            state.frame_versions.push((pid, ver, pseq));
+                        }
+                        if let Ok(fdom) = fpage.dom.try_borrow() {
+                            if let Ok(desc) = fdom.descendants(fpage.document()) {
+                                for n in desc {
+                                    if fdom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
+                                        if let Some(child_page) = fpage.frame_page_dom(n) {
+                                            stack.push(child_page);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        in_frames.push(iframe);
+                    }
+                }
+            }
+            for iframe in in_frames {
+                state.attribute(&dom, &rendered, iframe, false);
+            }
         }
         if !state.canvases.is_empty() {
             let current_scrolls: Vec<(NodeId, (i32, i32))> = layout
@@ -592,10 +602,12 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
             if !state.ready.contains(&canvas) {
                 state.ready.push(canvas);
             }
+            state.painting_canvas = Some(canvas);
         }
         let ev = crate::event::EventCore::trusted(page, crate::event::EventInterface::CanvasPaintEvent, "paint", false, false);
         ev.fields.borrow_mut().changed_elements = changed;
         crate::target::fire_at_node(page, canvas, &ev);
+        page.html_in_canvas.borrow_mut().painting_canvas = None;
     }
     if keep_animating {
         if let Some(hooks) = page.hooks() {
