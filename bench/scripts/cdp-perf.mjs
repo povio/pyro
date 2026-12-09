@@ -304,8 +304,9 @@ const paperCutScenario = ([key, { what, html, pages }]) => ({
       s.page.sessionId,
     );
     const got = Buffer.from(data, 'base64').toString('latin1').match(/\/Type\s*\/Page\b/g)?.length;
-    // Not exact: comparing versions is the point, and pagination rules change the count.
-    assert(Math.abs(got - pages) <= 2, `${got} pages, not about ${pages}`);
+    // Not exact: comparing versions is the point, and fallback font metrics / pagination rules vary by OS.
+    const tol = Math.max(2, Math.ceil(pages * 0.3));
+    assert(Math.abs(got - pages) <= tol, `${got} pages, not about ${pages} (±${tol})`);
   },
 });
 
