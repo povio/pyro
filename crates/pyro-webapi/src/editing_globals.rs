@@ -159,6 +159,9 @@ fn caret_at(page: &PageDom, x: f64, y: f64, allow_text_control: bool) -> Option<
     if !crate::editing::is_container(&dom, hit)
         || matches!(crate::editing::local(&dom, hit).as_str(), "textarea" | "select" | "button" | "audio")
     {
+        if !allow_text_control {
+            return Some((hit, 0));
+        }
         let parent = dom.parent(hit).ok().flatten()?;
         let index = dom.index_in_parent(hit).ok()?;
         let rect = page.layout().bounding_client_rect(&dom, hit);
