@@ -980,6 +980,7 @@ impl Browser {
                     let mut dom = bindings.dom.borrow_mut();
                     dom.set_natural_size(node, image.natural);
                     dom.set_reported_natural_size(node, image.reported);
+                    dom.set_animated_image(node, image.animated);
                 }
                 if let Some((bytes, clean)) = image.bytes {
                     if request_state.0 != 0 || bindings.wants_image_bytes() {
@@ -1032,7 +1033,7 @@ impl Browser {
                 if invalid {
                     bindings.settle_image_decodes(node);
                 }
-                { let mut dom = bindings.dom.borrow_mut(); dom.set_natural_size(node, None); dom.set_reported_natural_size(node, None); }
+                { let mut dom = bindings.dom.borrow_mut(); dom.set_natural_size(node, None); dom.set_reported_natural_size(node, None); dom.set_animated_image(node, false); }
                 if invalid {
                     self.image_error_task(page, loader, &bindings, node);
                 } else {
@@ -1079,7 +1080,7 @@ impl Browser {
         // (`None` would clear the image and reject pending `decode()`s).
         bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), true);
         bindings.keep_loading_image(node, true);
-        { let mut dom = bindings.dom.borrow_mut(); dom.set_natural_size(node, None); dom.set_reported_natural_size(node, None); }
+        { let mut dom = bindings.dom.borrow_mut(); dom.set_natural_size(node, None); dom.set_reported_natural_size(node, None); dom.set_animated_image(node, false); }
         let weak = Rc::downgrade(&bindings);
         let finish = move |b: &mut Browser, result, key| {
             let Some(bindings) = weak.upgrade() else { return };
@@ -1381,6 +1382,7 @@ impl Browser {
                     reported,
                     bytes: raster.as_ref().and_then(|r| bindings.retain_image_source(r.body.clone())).map(|bytes| (bytes, clean)),
                     fragment: frag,
+                    animated,
                 },
             );
         }
@@ -2214,6 +2216,7 @@ impl Browser {
                     let mut dom = bindings.dom.borrow_mut();
                     dom.set_natural_size(node, natural);
                     dom.set_intrinsic_dims(node, intrinsic);
+                    dom.set_animated_image(node, raster_dims.is_some() && pyro_raster::is_animated_image(&r.body));
                 }
                 if let Some((w, h)) = raster_dims {
                     let clean = cors != 0 || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url));
@@ -2227,6 +2230,7 @@ impl Browser {
                             reported: None,
                             bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
                             fragment: frag,
+                            animated: pyro_raster::is_animated_image(&r.body),
                         },
                     );
                 }
@@ -2234,6 +2238,7 @@ impl Browser {
                 let mut dom = bindings.dom.borrow_mut();
                 dom.set_natural_size(node, None);
                 dom.set_intrinsic_dims(node, None);
+                dom.set_animated_image(node, false);
             }
         }
         // The page's layout engine lays the element out from the same body

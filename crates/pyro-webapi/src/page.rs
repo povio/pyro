@@ -70,6 +70,8 @@ pub struct AvailableImage {
     pub bytes: Option<(std::sync::Arc<pyro_raster::SourceLease>, bool)>,
     /// URL `#fragment` from the final response URL, used for SVG `:target` selection.
     pub fragment: Option<String>,
+    /// Whether the loaded image is animated (`:animated-image`).
+    pub animated: bool,
 }
 
 /// A loaded `<img>`'s encoded bytes ([`PageDom::set_image_bytes`]).
@@ -5782,6 +5784,7 @@ impl PageDom {
             let mut dom = self.dom.borrow_mut();
             dom.set_natural_size(el, image.natural);
             dom.set_reported_natural_size(el, image.reported);
+            dom.set_animated_image(el, image.animated);
         }
         if let Some((bytes, clean)) = image.bytes {
             self.set_image_bytes(el, bytes.bytes().clone(), clean);
@@ -6055,10 +6058,14 @@ impl PageDom {
         // HTML: complete without `src` and `srcset`; a `srcset` alone is a request (the loader
         // keys it by the empty `src`).
         let Some(src) = src.or_else(|| srcset.then(String::new)) else { return true };
-        let complete = match self.images.borrow().get(&el) {
-            Some((loading, pending, _)) if *loading == src => Some(!pending),
+        let entry = self.images.borrow().get(&el).map(|(loading, pending, _)| (*loading == src, *pending));
+        let complete = match entry {
+            Some((true, pending)) => Some(!pending),
             // Empty or unresolvable sources are complete (broken).
-            _ if src.trim().is_empty() && !srcset => Some(true),
+            _ if src.trim().is_empty() && !srcset => {
+                self.images.borrow_mut().remove(&el);
+                Some(true)
+            }
             // A `srcset` whose request the loader has not started yet.
             _ if srcset => Some(false),
             _ => None,

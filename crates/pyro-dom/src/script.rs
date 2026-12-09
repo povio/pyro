@@ -686,6 +686,16 @@ impl Dom {
         if matches!(local, "src" | "srcset" | "sizes" | "width" | "crossorigin" | "referrerpolicy") {
             self.note_current_src_update(idx);
         }
+        if matches!(local, "src" | "srcset") && self.is_html_img(idx) {
+            let has_source = self.n(idx).element().is_some_and(|e| {
+                e.attr_local(&local_name!("src")).is_some_and(|v| !v.is_empty())
+                    || e.attr_local(&local_name!("srcset")).is_some_and(|v| !v.is_empty())
+            });
+            if !has_source {
+                let id = self.id_of(idx);
+                self.set_animated_image(id, false);
+            }
+        }
         // HTML "relevant mutations": a `<source>` that is a previous sibling of an `<img>` in a
         // `<picture>` had its `srcset`, `sizes`, `media` or `type` set, changed or removed.
         if matches!(local, "srcset" | "sizes" | "media" | "type") && self.resources.enabled {

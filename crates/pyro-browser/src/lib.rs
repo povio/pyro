@@ -2169,6 +2169,7 @@ impl Browser {
                                                 reported: None,
                                                 bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
                                                 fragment: frag,
+                                                animated: natural.is_some() && pyro_raster::is_animated_image(&r.body),
                                             },
                                         );
                                     }

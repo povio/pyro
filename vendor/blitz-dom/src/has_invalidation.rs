@@ -72,6 +72,7 @@ pub(crate) const PYRO_STATES: ElementState = ElementState::VALID
     .union(style::selector_parser::INTEREST_TARGET)
     .union(style::selector_parser::GRANTED)
     .union(style::selector_parser::XR_OVERLAY)
+    .union(style::selector_parser::ANIMATED_IMAGE)
     .union(style::selector_parser::TOOL_FORM_ACTIVE)
     .union(style::selector_parser::TOOL_SUBMIT_ACTIVE)
     .union(style::selector_parser::FILTERED)

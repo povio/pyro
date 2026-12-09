@@ -11761,7 +11761,7 @@ diff --git a/packages/blitz-dom/src/has_invalidation.rs b/packages/blitz-dom/src
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/has_invalidation.rs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,449 @@
 +//! pyro: `:has()` invalidation through Stylo's relative selector
 +//! invalidation, as Gecko runs it on every state and attribute change.
 +//!
@@ -11836,6 +11836,7 @@ new file mode 100644
 +    .union(style::selector_parser::INTEREST_TARGET)
 +    .union(style::selector_parser::GRANTED)
 +    .union(style::selector_parser::XR_OVERLAY)
++    .union(style::selector_parser::ANIMATED_IMAGE)
 +    .union(style::selector_parser::TOOL_FORM_ACTIVE)
 +    .union(style::selector_parser::TOOL_SUBMIT_ACTIVE)
 +    .union(style::selector_parser::FILTERED)
