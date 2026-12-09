@@ -1634,8 +1634,8 @@ impl JsClass for Element {
         // Fullscreen API (`crate::fullscreen`): granted with transient activation, denied otherwise.
         crate::handlers::define_fullscreen(def);
         def.promise_method("requestFullscreen", 0, |s, n, a| {
-            crate::fullscreen::check_options(a.get(0))?;
-            crate::fullscreen::request(s, n.page(), n.id)
+            let kb_lock = crate::fullscreen::check_options(a.get(0))?;
+            crate::fullscreen::request(s, n.page(), n.id, kb_lock)
         });
         // Pointer Lock API (`crate::pointer_lock`).
         def.promise_method("requestPointerLock", 0, |s, n, a| {

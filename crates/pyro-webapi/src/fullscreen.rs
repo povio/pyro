@@ -107,6 +107,36 @@ pub fn container_allows(
 
 /// The document's fullscreen element: the topmost of its fullscreen elements that is still
 /// connected to it (one removed from the document is no longer fullscreen).
+/// `FullscreenOptions.keyboardLock` enum value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FullscreenKeyboardLock {
+    #[default]
+    None,
+    Browser,
+    System,
+}
+
+fn set_keyboard_lock(page: &PageDom, el: NodeId, lock: FullscreenKeyboardLock) {
+    let mut locks = page.fullscreen_keyboard_locks.borrow_mut();
+    locks.retain(|&(id, _)| id != el);
+    locks.push((el, lock));
+}
+
+fn keyboard_lock_for(page: &PageDom, el: NodeId) -> FullscreenKeyboardLock {
+    page.fullscreen_keyboard_locks
+        .borrow()
+        .iter()
+        .rev()
+        .find(|&&(id, _)| id == el)
+        .map_or(FullscreenKeyboardLock::None, |&(_, lock)| lock)
+}
+
+fn drop_keyboard_locks(page: &PageDom, gone: &[NodeId]) {
+    if !gone.is_empty() {
+        page.fullscreen_keyboard_locks.borrow_mut().retain(|&(id, _)| !gone.contains(&id));
+    }
+}
+
 pub(crate) fn element(page: &PageDom) -> Option<NodeId> {
     let doc = page.document();
     let (top, left) = {
@@ -130,6 +160,7 @@ pub(crate) fn element(page: &PageDom) -> Option<NodeId> {
     };
     // An element that left the document is no longer `:fullscreen`.
     if !left.is_empty() {
+        drop_keyboard_locks(page, &left);
         if let Ok(mut dom) = page.dom.try_borrow_mut() {
             for el in left {
                 let _ = dom.set_fullscreen(el, false);
@@ -180,6 +211,7 @@ pub(crate) fn removed(page: &Rc<PageDom>, gone: Vec<NodeId>) {
             leaving
         };
         if !leaving.is_empty() {
+            drop_keyboard_locks(&page, &leaving);
             let mut dom = page.dom.borrow_mut();
             for el in leaving {
                 let _ = dom.set_fullscreen(el, false);
@@ -257,7 +289,6 @@ fn leave_containers(page: &Rc<PageDom>) -> Vec<(Rc<PageDom>, NodeId)> {
         // Only a container that went fullscreen for its content's sake leaves with it: one requested
         // directly stays (WPT fullscreen/api/document-exit-fullscreen-nested-in-direct-fullscreen-iframe).
         if element(&parent) != Some(owner)
-            || parent.fullscreen_stack.borrow().len() != 1
             || !parent.fullscreen_implicit.borrow().contains(&owner)
         {
             break;
@@ -313,7 +344,7 @@ fn ready(page: &PageDom, el: NodeId) -> bool {
 }
 
 pub(crate) fn command_request(page: &Rc<PageDom>, el: NodeId) {
-    request_inner(page, el, None);
+    request_inner(page, el, FullscreenKeyboardLock::None, None);
 }
 
 pub(crate) fn command_exit(page: &Rc<PageDom>) {
@@ -332,18 +363,18 @@ pub(crate) fn command_toggle(page: &Rc<PageDom>, el: NodeId) {
 }
 
 /// `Element.requestFullscreen()`.
-pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsResult<Value<'s>> {
+pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, kb_lock: FullscreenKeyboardLock) -> JsResult<Value<'s>> {
     let d = s.deferred()?;
     let promise = d.promise.get(s);
     let realm = s.realm().downgrade();
     // A document the policy refuses (or report-only would) reports the violation, whatever else
     // the request lacks (`ready` refuses it below).
     crate::permissions_policy::check_feature(s, page, "fullscreen");
-    request_inner(page, el, Some((realm, d)));
+    request_inner(page, el, kb_lock, Some((realm, d)));
     Ok(promise)
 }
 
-fn request_inner(page: &Rc<PageDom>, el: NodeId, waiter: Option<(WeakRealm, pyro_js::Deferred)>) {
+fn request_inner(page: &Rc<PageDom>, el: NodeId, kb_lock: FullscreenKeyboardLock, waiter: Option<(WeakRealm, pyro_js::Deferred)>) {
     // The request is denied unless the element is ready and either the window (or its
     // already-fullscreen top-level ancestor) has transient activation, the "fullscreen"
     // permission (allowWithoutGesture) is granted, or fullscreen capability was delegated.
@@ -375,6 +406,7 @@ fn request_inner(page: &Rc<PageDom>, el: NodeId, waiter: Option<(WeakRealm, pyro
             // "If element is doc's fullscreen element, terminate these subsubsteps": already
             // fullscreen is a success without a change, so no event.
             if element(&page) == Some(el) {
+                set_keyboard_lock(&page, el, kb_lock);
                 if let Some((realm, d)) = waiter {
                     settle(realm, d, None);
                 }
@@ -387,6 +419,7 @@ fn request_inner(page: &Rc<PageDom>, el: NodeId, waiter: Option<(WeakRealm, pyro
                 stack.retain(|&e| e != el);
                 stack.push(el);
             }
+            set_keyboard_lock(&page, el, kb_lock);
             // Requested for itself, not for the sake of a frame below.
             page.fullscreen_implicit.borrow_mut().retain(|&e| e != el);
             let _ = page.dom.borrow_mut().set_fullscreen(el, true);
@@ -427,13 +460,28 @@ fn request_inner(page: &Rc<PageDom>, el: NodeId, waiter: Option<(WeakRealm, pyro
 /// empty dictionary, anything else must be an object whose `navigationUI` (when present) is one of
 /// the `FullscreenNavigationUI` values, else a `TypeError` (which the operation turns into a
 /// rejection). Members are read in lexicographic order, so a `screen` getter runs too.
-pub(crate) fn check_options(options: Value<'_>) -> JsResult<()> {
+pub(crate) fn check_options(options: Value<'_>) -> JsResult<FullscreenKeyboardLock> {
     if options.is_nullish() {
-        return Ok(());
+        return Ok(FullscreenKeyboardLock::None);
     }
     let Some(dict) = options.as_object() else {
         return Err(JsError::Type("Failed to execute 'requestFullscreen' on 'Element': The provided value is not of type 'FullscreenOptions'.".into()));
     };
+    let mut kb_lock = FullscreenKeyboardLock::None;
+    let keyboard_lock = dict.get_atom("keyboardLock")?;
+    if !keyboard_lock.is_undefined() {
+        let keyword = keyboard_lock.to_string()?;
+        kb_lock = match keyword.as_str() {
+            "none" => FullscreenKeyboardLock::None,
+            "browser" => FullscreenKeyboardLock::Browser,
+            "system" => FullscreenKeyboardLock::System,
+            _ => {
+                return Err(JsError::Type(format!(
+                    "Failed to execute 'requestFullscreen' on 'Element': The provided value '{keyword}' is not a valid enum value of type FullscreenKeyboardLock."
+                ).into()));
+            }
+        };
+    }
     let navigation_ui = dict.get_atom("navigationUI")?;
     if !navigation_ui.is_undefined() {
         let keyword = navigation_ui.to_string()?;
@@ -442,7 +490,7 @@ pub(crate) fn check_options(options: Value<'_>) -> JsResult<()> {
         }
     }
     dict.get_atom("screen")?;
-    Ok(())
+    Ok(kb_lock)
 }
 
 /// `Document.exitFullscreen()`: with no fullscreen element it rejects; otherwise, in a task, the
@@ -479,6 +527,7 @@ fn exit_inner(page: &Rc<PageDom>, waiter: Option<(WeakRealm, pyro_js::Deferred)>
             // The element may have left (a removal) before the task ran: then there is nothing to pop.
             if let Some(top) = element(&page) {
                 page.fullscreen_stack.borrow_mut().pop();
+                drop_keyboard_locks(&page, &[top]);
                 let _ = page.dom.borrow_mut().set_fullscreen(top, false);
                 // The frame tree below leaves fullscreen entirely, with the one event per document.
                 if let Some(hooks) = page.hooks() {
@@ -488,6 +537,7 @@ fn exit_inner(page: &Rc<PageDom>, waiter: Option<(WeakRealm, pyro_js::Deferred)>
                         }
                         let Some(top) = element(&below) else { continue };
                         let all: Vec<NodeId> = std::mem::take(&mut *below.fullscreen_stack.borrow_mut());
+                        below.fullscreen_keyboard_locks.borrow_mut().clear();
                         {
                             let mut dom = below.dom.borrow_mut();
                             for el in all {
@@ -519,6 +569,59 @@ fn fire_later(events: Vec<(Rc<PageDom>, NodeId)>, ty: &'static str) {
     PENDING_EVENTS.with(|q| q.borrow_mut().push((events, ty)));
     if let Some(hooks) = first.hooks() {
         hooks.request_animation_frame();
+    }
+}
+
+/// Handles an Escape keydown (`down == true`) or keyup (`down == false`) for fullscreen exit,
+/// respecting the topmost fullscreen element's `keyboardLock` option (hold >= 1.5s to exit when
+/// locked, even if `keydown` was `preventDefault()`ed).
+pub(crate) fn escape_key(page: &Rc<PageDom>, down: bool, default_prevented: bool) -> bool {
+    let top = ancestors(page).last().map(|(p, _)| p.clone()).unwrap_or_else(|| page.clone());
+    let mut fs_page = top.clone();
+    let mut best_depth = if element(&top).is_some() { 0 } else { usize::MAX };
+    if let Some(hooks) = top.hooks() {
+        for p in hooks.frame_tree() {
+            if element(&p).is_some() {
+                let depth = ancestors(&p).len();
+                if best_depth == usize::MAX || depth >= best_depth {
+                    best_depth = depth;
+                    fs_page = p;
+                }
+            }
+        }
+    }
+    let Some(fs_el) = element(&fs_page) else {
+        top.fullscreen_escape_down_at.set(None);
+        return false;
+    };
+    if !down {
+        top.fullscreen_escape_down_at.set(None);
+        return false;
+    }
+    match keyboard_lock_for(&fs_page, fs_el) {
+        FullscreenKeyboardLock::None => {
+            if default_prevented {
+                return false;
+            }
+            top.fullscreen_escape_down_at.set(None);
+            exit_inner(&fs_page, None);
+            true
+        }
+        FullscreenKeyboardLock::Browser | FullscreenKeyboardLock::System => {
+            let now = std::time::Instant::now();
+            match top.fullscreen_escape_down_at.get() {
+                Some(since) if now.duration_since(since) >= std::time::Duration::from_millis(1500) => {
+                    top.fullscreen_escape_down_at.set(None);
+                    exit_inner(&fs_page, None);
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    top.fullscreen_escape_down_at.set(Some(now));
+                    false
+                }
+            }
+        }
     }
 }
 

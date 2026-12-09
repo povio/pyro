@@ -2312,7 +2312,13 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             }
             let down_target = target;
             let ok = crate::target::unheard_input(page, "keydown", tkey, true, Some(k.code.as_str())) || fire(page, tkey, &key_event(page, "keydown", k, 0));
-            if !ok || page.document() != doc || !accepts_keyboard(page) {
+            if !ok {
+                if k.key == "Escape" {
+                    crate::fullscreen::escape_key(page, true, true);
+                }
+                return;
+            }
+            if page.document() != doc || !accepts_keyboard(page) {
                 return;
             }
             let Some(target) = key_target(page) else { return };
@@ -2398,6 +2404,9 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
         }
         KeyKind::Char => press_char(page, target, k),
         KeyKind::KeyUp => {
+            if k.key == "Escape" {
+                crate::fullscreen::escape_key(page, false, false);
+            }
             let ok = crate::target::unheard_input(page, "keyup", tkey, true, Some(k.code.as_str())) || fire(page, tkey, &key_event(page, "keyup", k, 0));
             if k.key == " " && page.space_target.get().is_some() {
                 set_active(page, doc, None);
@@ -2564,6 +2573,9 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     // A close request: the newest open dialog or auto popover closes.
     if k.key == "Escape" && crate::popover::close_request(page) {
+        return;
+    }
+    if k.key == "Escape" && crate::fullscreen::escape_key(page, true, false) {
         return;
     }
     // Word/line movement and deletion, clipboard and undo shortcuts,

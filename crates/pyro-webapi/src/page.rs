@@ -772,6 +772,10 @@ pub struct PageDom {
     debugger_gesture: Cell<bool>,
     /// Fullscreen API: the document's fullscreen elements, the topmost last (`crate::fullscreen`).
     pub(crate) fullscreen_stack: RefCell<Vec<NodeId>>,
+    /// Per-element `keyboardLock` option for elements on `fullscreen_stack`.
+    pub(crate) fullscreen_keyboard_locks: RefCell<Vec<(NodeId, crate::fullscreen::FullscreenKeyboardLock)>>,
+    /// Top-level timestamp when Escape was first held down while fullscreen keyboard lock is active.
+    pub(crate) fullscreen_escape_down_at: Cell<Option<std::time::Instant>>,
     /// An `exitFullscreen()` task is queued: a further call joins it (`crate::fullscreen::exit`).
     pub(crate) fullscreen_exit_pending: Cell<bool>,
     /// Pointer Lock API: the lock target and the frozen pointer position (`crate::pointer_lock`).
@@ -2057,6 +2061,8 @@ impl PageDom {
             delegated_fullscreen: Cell::new(None),
             debugger_gesture: Cell::new(false),
             fullscreen_stack: RefCell::new(Vec::new()),
+            fullscreen_keyboard_locks: RefCell::new(Vec::new()),
+            fullscreen_escape_down_at: Cell::new(None),
             fullscreen_exit_pending: Cell::new(false),
             pointer_lock: RefCell::new(Default::default()),
             permissions_policy: RefCell::default(),

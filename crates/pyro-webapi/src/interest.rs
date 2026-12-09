@@ -211,7 +211,6 @@ fn fire_interest_with(page: &Rc<PageDom>, ty: &str, target: NodeId, source: Node
     };
     let Some(key) = key else { return true };
     let ev = EventCore::trusted(page, EventInterface::InterestEvent, ty, false, cancelable);
-    ev.state.borrow_mut().composed = true;
     ev.fields.borrow_mut().submitter = source;
     crate::target::fire(page, key, &ev) || !cancelable
 }
