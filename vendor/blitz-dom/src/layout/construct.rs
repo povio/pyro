@@ -3215,6 +3215,9 @@ pub(crate) fn input_line_is_normal(style: &style::properties::ComputedValues) ->
     if font_size >= line_height {
         return true;
     }
+    if style.get_position().align_content.primary() != style::values::specified::align::AlignFlags::NORMAL {
+        return false;
+    }
     let height = if style.writing_mode.is_vertical() { style.slow_clone_width() } else { style.slow_clone_height() };
     match height {
         GenericSize::LengthPercentage(height) => match height.0.to_length() {

@@ -1933,6 +1933,45 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             source_rect
         };
 
+        // pyro: a `<fieldset>` painted in its painter's phases (`fieldset_in_phases`): its box
+        // with the block backgrounds, its legend and content after ancestor floats so a floated
+        // box before `<fieldset>` does not paint over its rendered `<legend>` while `<legend>`
+        // floats still paint before later `<fieldset>` contents.
+        if phase != FlowPhase::All && node.data.is_element_with_tag_name(&local_name!("fieldset")) {
+            match phase {
+                FlowPhase::Background if !hidden => {
+                    cx.draw_outset_box_shadow(scene);
+                    if cx.context.backgrounds && self.canvas_background != Some(node_id) {
+                        cx.draw_background(scene);
+                    }
+                    cx.draw_inset_box_shadow(scene);
+                    cx.draw_border(scene);
+                    cx.stroke_devtools(scene);
+                }
+                FlowPhase::Foreground => {
+                    if node.flags.intersects(
+                        blitz_dom::node::NodeFlags::HAS_FLOAT_PAINT_CHILDREN
+                            | blitz_dom::node::NodeFlags::FLOW_BOXES_OVERLAP,
+                    ) {
+                        cx.draw_children_in_phases(scene, cx.transform, child_clip_rect, content_position);
+                    } else {
+                        cx.draw_inline_layout(scene, content_position);
+                        let children = node.paint_children.borrow().clone().unwrap_or_default();
+                        for child_id in children {
+                            self.flow_phase.set(FlowPhase::All);
+                            cx.draw_paint_child(scene, child_id, cx.transform, child_clip_rect);
+                        }
+                    }
+                    if !hidden && cx.outline_line().is_some() {
+                        self.deferred_outlines.set(true);
+                    }
+                }
+                FlowPhase::Outline if !hidden => cx.draw_outline(scene),
+                _ => {}
+            }
+            return;
+        }
+
         // pyro: a flex or grid container painted in its painter's phases (`items_in_phases`): its box
         // with the block backgrounds, its items whole with the inline content, as inline blocks.
         if phase != FlowPhase::All && node.items_paint_in_ancestor_phases() {
@@ -3679,12 +3718,26 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         fieldset: NodeId,
         layout: &Layout,
         wm: style::logical_geometry::WritingMode,
-    ) -> Option<(style::logical_geometry::PhysicalSide, f32)> {
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32, f32)> {
+        use style::logical_geometry::PhysicalSide;
         if self.suppress_fieldset_legend.get() {
             return None;
         }
         let (side, shift, _) = self.fieldset_legend_metrics(fieldset, layout, wm)?;
-        Some((side, shift))
+        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
+        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
+        let max_extent = match side {
+            PhysicalSide::Top | PhysicalSide::Bottom => {
+                layout.size.height.max(legend.location.y + legend.size.height + legend.margin.bottom)
+            }
+            PhysicalSide::Left => {
+                layout.size.width.max(legend.location.x + legend.size.width + legend.margin.right)
+            }
+            PhysicalSide::Right => {
+                layout.size.width.max(layout.size.width - legend.location.x + legend.margin.left)
+            }
+        };
+        Some((side, shift, max_extent))
     }
 
     /// pyro: how far a fieldset's rendered legend pushes its anonymous content box inward past its
@@ -3903,23 +3956,26 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             // pyro: a fieldset paints its box from its block-start border, which is centred on its
             // rendered legend when that is taller (HTML § 15.3.13, as Chromium).
             _ => match self.fieldset_border_shift(node.id, &layout, style.writing_mode) {
-                Some((side, shift)) if shift > 0.0 => {
+                Some((side, shift, max_extent)) if shift > 0.0 => {
                     use style::logical_geometry::PhysicalSide;
                     let mut shifted = layout;
                     let delta = match side {
                         PhysicalSide::Top | PhysicalSide::Bottom => {
                             let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
-                            shifted.size.height = (layout.size.height - shift).max(min_h);
+                            let max_h = (max_extent - shift).max(0.0);
+                            shifted.size.height = (layout.size.height - shift).max(min_h.min(max_h));
                             Vec2::new(0.0, shift as f64 * scale)
                         }
                         PhysicalSide::Left => {
                             let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
-                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            let max_w = (max_extent - shift).max(0.0);
+                            shifted.size.width = (layout.size.width - shift).max(min_w.min(max_w));
                             Vec2::new(shift as f64 * scale, 0.0)
                         }
                         PhysicalSide::Right => {
                             let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
-                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            let max_w = (max_extent - shift).max(0.0);
+                            shifted.size.width = (layout.size.width - shift).max(min_w.min(max_w));
                             Vec2::ZERO
                         }
                     };
@@ -9146,6 +9202,17 @@ impl ElementCx<'_, '_> {
             })
     }
 
+    /// pyro: whether `child` is a non-clipping `<fieldset>` painted in its painter's phases
+    /// (box with block backgrounds, legend and content after ancestor floats) when all its paint
+    /// children are in-flow.
+    fn fieldset_in_phases(&self, child: &Node) -> bool {
+        child.fieldset_paint_in_ancestor_phases()
+            && child.paint_children.borrow().as_ref().is_some_and(|children| {
+                let tree = self.context.dom.as_ref().tree();
+                children.iter().all(|&id| self.paint_level(&tree[id]) == 0)
+            })
+    }
+
     /// pyro: whether `child` is a flex or grid container painted in this box's phases
     /// (`Node::items_paint_in_ancestor_phases`), its paint children all in-flow items.
     fn items_in_phases(&self, child: &Node) -> bool {
@@ -9344,6 +9411,7 @@ impl ElementCx<'_, '_> {
                 || child.paints_in_table_phases()
                 || block_level_frame_in_phases(child)
                 || self.scroller_in_phases(child)
+                || self.fieldset_in_phases(child)
                 || self.items_in_phases(child)
             {
                 phase

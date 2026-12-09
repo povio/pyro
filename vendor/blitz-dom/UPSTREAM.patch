@@ -1469,15 +1469,6 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* media elements */
-@@ -935,7 +1851,7 @@
- }
- 
- audio:not([controls]) {
--    display: none !important;
-+    display: none;
- }
- 
- audio[controls] {
 @@ -992,12 +1908,23 @@
      height: -moz-fit-content;
  }
@@ -14947,7 +14938,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
  
              let node = &mut doc.nodes[node_id];
              node.set_pe_by_index(idx, Some(new_node_id));
-@@ -750,51 +2079,882 @@
+@@ -750,53 +2079,884 @@
              // the style-pointer comparison below, as the pseudo-element's style may
              // already have been updated by `sync_pseudo_element_styles` during the
              // style traversal without the text having been updated.
@@ -15466,9 +15457,9 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
 +                None,
 +            ) {
 +                pseudos.set(&pseudo, s);
-             }
-         }
-     }
++            }
++        }
++    }
 +    let (has_first_letter, has_first_line) = (
 +        pseudos.get(&PseudoElement::FirstLetter).is_some(),
 +        pseudos.get(&PseudoElement::FirstLine).is_some(),
@@ -15747,13 +15738,13 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
 +        sync_extra_pseudo(doc, track_id, existing_fill, None, |el, v| {
 +            if v.is_some() || el.rare.is_some() {
 +                el.rare_mut().slider_fill = v;
-+            }
+             }
 +        });
 +    }
 +    sync_extra_pseudo(doc, node_id, existing_track, track_spec, |el, v| {
 +        if v.is_some() || el.rare.is_some() {
 +            el.rare_mut().slider_track = v;
-+        }
+         }
 +    });
 +    if let Some(track_id) = doc.nodes[node_id].slider_track() {
 +        let existing_fill = doc.nodes[track_id].slider_fill();
@@ -15762,9 +15753,9 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
 +                el.rare_mut().slider_fill = v;
 +            }
 +        });
-+    }
-+}
-+
+     }
+ }
+ 
 +fn has_select_ancestor(doc: &BaseDocument, node_id: NodeId) -> bool {
 +    select_ancestor(doc, node_id).is_some()
 +}
@@ -15864,9 +15855,11 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
 +        None,
 +    )?;
 +    Some((style, "Choose file".to_string()))
- }
- 
++}
++
  /// Handles the cases where there are text nodes or inline nodes that need to be wrapped in an anonymous block node
+ fn collect_complex_layout_children(
+     doc: &mut BaseDocument,
 @@ -805,9 +2965,128 @@
      hide_whitespace: bool,
      needs_wrap: fn(NodeKind, DisplayOutside) -> bool,
@@ -16043,7 +16036,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
          // Recurse into `Display::Contents` nodes, wrapping hoisted text and
          // inline children as if they were direct children of this container
          else if display_inside == DisplayInside::Contents {
-@@ -844,23 +3145,96 @@
+@@ -844,23 +3145,99 @@
          else if needs_wrap(child_node_kind, display_outside) {
              out.push_wrapped(container_node_id, child_id, doc);
          }
@@ -16120,6 +16113,9 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
 +    if font_size >= line_height {
 +        return true;
 +    }
++    if style.get_position().align_content.primary() != style::values::specified::align::AlignFlags::NORMAL {
++        return false;
++    }
 +    let height = if style.writing_mode.is_vertical() { style.slow_clone_width() } else { style.slow_clone_height() };
 +    match height {
 +        GenericSize::LengthPercentage(height) => match height.0.to_length() {
@@ -16144,7 +16140,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
      let alignment = node
          .primary_styles()
          .map(|s| stylo_to_parley::text_align(s.clone_text_align()))
-@@ -875,13 +3249,47 @@
+@@ -875,13 +3252,47 @@
      } else {
          node.attr(local_name!("value")).unwrap_or("").to_string()
      };
@@ -16193,7 +16189,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
  
          // An input focused before its editor existed (e.g. focused before the first layout)
          // could not enable IME when it was focused, so enable it now.
-@@ -894,6 +3302,10 @@
+@@ -894,6 +3305,10 @@
          unreachable!();
      };
  
@@ -16204,7 +16200,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
      let editor = &mut text_input_data.editor;
      editor.set_scale(doc.viewport.scale_f64() as f32);
      editor.set_width(None);
-@@ -907,6 +3319,7 @@
+@@ -907,6 +3322,7 @@
      styles.insert(StyleProperty::FontWeight(parley_style.font_weight));
      styles.insert(StyleProperty::FontVariations(parley_style.font_variations));
      styles.insert(StyleProperty::FontFeatures(parley_style.font_features));
@@ -16212,7 +16208,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
      styles.insert(StyleProperty::LineHeight(parley_style.line_height));
      styles.insert(StyleProperty::WordSpacing(parley_style.word_spacing));
      styles.insert(StyleProperty::LetterSpacing(parley_style.letter_spacing));
-@@ -917,12 +3330,76 @@
+@@ -917,12 +3333,76 @@
          parley_style.white_space_collapse,
      ));
      styles.insert(StyleProperty::Brush(parley_style.brush));
@@ -16289,7 +16285,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
  fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
      let node = &mut doc.nodes[input_element_id];
  
-@@ -944,6 +3421,25 @@
+@@ -944,6 +3424,25 @@
  ) {
      flush_inline_pseudos_recursive(doc, inline_context_root_node_id);
  
@@ -16315,7 +16311,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
      iter_children_and_pseudos!(doc.nodes[inline_context_root_node_id], |child_id| {
          find_inline_layout_embedded_boxes_recursive(
              &mut doc.nodes,
-@@ -953,10 +3449,41 @@
+@@ -953,10 +3452,41 @@
          );
      });
  
@@ -16358,7 +16354,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
                  .display_style()
                  .unwrap_or(Display::inline());
              let do_recurse = match (display.outside(), display.inside()) {
-@@ -965,16 +3492,36 @@
+@@ -965,16 +3495,36 @@
                  (_, _) => false,
              };
              if do_recurse {
@@ -16396,7 +16392,7 @@ diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src
      ) {
          let node = &mut nodes[node_id];
  
-@@ -992,50 +3539,111 @@
+@@ -992,50 +3542,111 @@
  
                  let display = node.display_style().unwrap_or(Display::inline());
  
@@ -16523,7 +16519,7 @@ diff --git a/packages/blitz-dom/src/layout/counters.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/counters.rs
-@@ -0,0 +1,2395 @@
+@@ -0,0 +1,2401 @@
 +//! pyro: CSS counters and quotes in generated content (CSS Lists 3 4, CSS 2.1 12.3-12.4).
 +//!
 +//! Before construction, a walk over the document in tree order applies each box's
@@ -17111,6 +17107,12 @@ new file mode 100644
 +    if display == Display::None {
 +        return;
 +    }
++    let resets_list_item = !display.is_contents()
++        && style
++            .get_counters()
++            .counter_reset
++            .iter()
++            .any(|pair| &*pair.name.0 == "list-item");
 +    // A `display: contents` element generates no box: its counter properties do nothing.
 +    let list = node.element_data().is_some_and(|element| {
 +        matches!(
@@ -17215,7 +17217,7 @@ new file mode 100644
 +        }
 +        walk.leave(pseudo_scope());
 +    }
-+    if list {
++    if list && resets_list_item {
 +        walk.html_list_depth += 1;
 +    }
 +    for &child_id in node.children.iter() {
@@ -17223,7 +17225,7 @@ new file mode 100644
 +            crate::util::ensure_stack(|| walk_element(doc, child_id, scope, walk));
 +        }
 +    }
-+    if list {
++    if list && resets_list_item {
 +        walk.html_list_depth -= 1;
 +    }
 +    if let Some(after) = pseudos[0].as_deref().filter(|style| generates(style)) {
@@ -39414,7 +39416,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          },
                      );
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -308,94 +2369,475 @@
+@@ -308,94 +2369,481 @@
                                      .border()
                                      .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
                          };
@@ -39606,7 +39608,13 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                        let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
 +                        let border = style.border().resolve_or_zero(parent, resolve_calc_value);
 +                        let content_height = output.size.height - padding.vertical_axis_sum() - border.vertical_axis_sum();
-+                        let offset = ((content_height - line.line_height / scale) / 2.0).floor().max(0.0);
++                        let free = content_height - line.line_height / scale;
++                        let align_content = taffy::BlockContainerStyle::align_content(&style);
++                        let offset = if align_content.keyword() == taffy::AlignContentKeyword::Normal {
++                            (free / 2.0).floor().max(0.0)
++                        } else {
++                            taffy::compute_block_align_content_offset(align_content, free)
++                        };
 +                        let baseline = padding.top + border.top + offset + line.baseline / scale;
 +                        output.baselines = taffy::Baselines::new(Some(baseline), Some(baseline));
 +                    }
@@ -39934,7 +39942,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                                  (
                                      IntrinsicSizes {
                                          width: Some(width),
-@@ -407,39 +2849,84 @@
+@@ -407,39 +2855,84 @@
                              }
                              #[cfg(feature = "svg")]
                              ImageData::Svg(svg) => {
@@ -40042,7 +40050,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                              // A canvas's content attributes determine its intrinsic size,
                              // overriding the widget-reported one; the widget-reported size
                              // in turn overrides the tag's fallback.
-@@ -472,6 +2959,142 @@
+@@ -472,6 +2965,142 @@
                          _ => unreachable!(),
                      };
  
@@ -40185,10 +40193,13 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                      #[cfg(feature = "writing-mode")]
                      let (intrinsic_sizes, default_object_size) =
                          if node.writing_mode().is_vertical() {
-@@ -488,126 +3111,848 @@
+@@ -488,126 +3117,848 @@
                              (intrinsic_sizes, default_object_size)
                          };
  
+-                    let replaced_context = ReplacedContext {
+-                        intrinsic_sizes,
+-                        default_object_size,
 +                    let mut intrinsic_sizes = intrinsic_sizes;
 +                    let mut default_object_size = default_object_size;
 +                    // pyro: CSS `zoom` scales the natural size of a replaced element (an image of 1x1
@@ -40229,9 +40240,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                        && intrinsic_sizes.width.is_none()
 +                        && intrinsic_sizes.height.is_none()
 +                        && intrinsic_sizes.ratio.is_none();
-                     let replaced_context = ReplacedContext {
-                         intrinsic_sizes,
-                         default_object_size,
++                    let replaced_context = ReplacedContext {
++                        intrinsic_sizes,
++                        default_object_size,
 +                        ratio_in_box_sizing_box,
 +                        svg_root,
 +                        video_no_media,
@@ -40408,12 +40419,10 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 -                    Display::None => taffy::LayoutOutput::HIDDEN,
 +                    Display::Grid => ChildLayout::Grid,
 +                    Display::None => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
-                 }
-             }
--            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
++                }
++            }
 +            NodeData::Document(_) => ChildLayout::FlowRoot,
- 
--            _ => taffy::LayoutOutput::HIDDEN,
++
 +            _ => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
 +        }
 +    }
@@ -40674,16 +40683,18 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +            for candidate in output.oof_candidates.as_mut_slice() {
 +                if candidate.containing_block.is_some() {
 +                    continue;
-+                }
+                 }
 +                candidate.containing_block = self.table_part_containing_block(
 +                    table_id,
 +                    &context,
 +                    dom_node_id(candidate.node),
 +                    candidate.position,
 +                );
-+            }
+             }
+-            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
 +        }
-+
+ 
+-            _ => taffy::LayoutOutput::HIDDEN,
 +        // HACK: Cap scrollable overflow at node size to prevent scrolling (except inside multicol,
 +        // where cell overflow determines which later columns paint the table's continuations).
 +        if self.multicol_strip_depth == 0 {
@@ -40697,12 +40708,12 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                },
 +                output.scrollable_overflow_rect.is_reversed(),
 +            );
-+        }
+         }
 +
 +        output
-+    }
-+}
-+
+     }
+ }
+ 
 +impl LayoutPassState<'_> {
 +    /// pyro: lays out the open picker of a customizable select (`construct::is_open_base_select`),
 +    /// whose own box is the leaf `output`: its options, groups and separators (its layout
@@ -41084,7 +41095,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                self.set_unrounded_layout(taffy_node_id(*caption), &layout);
 +            }
 +            *context.grid_box.borrow_mut() = Some((top, grid_height));
-         }
++        }
 +        output.size.height = top + grid_height + bottom;
 +        output.baselines.first = output.baselines.first.map(|baseline| baseline + top);
 +        output.baselines.last = output.baselines.last.map(|baseline| baseline + top);
@@ -41092,9 +41103,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        output.baselines.dominant_first = output.baselines.dominant_first.map(|baseline| baseline + top);
 +        output.baselines.dominant_last = output.baselines.dominant_last.map(|baseline| baseline + top);
 +        top
-     }
- }
- 
++    }
++}
++
 +/// pyro: what [`LayoutPassState::dispatch_child_layout`] runs for a box.
 +enum ChildLayout {
 +    /// A leaf box, laid out.
@@ -41119,7 +41130,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl TraversePartialTree for LayoutPassState<'_> {
      type ChildIter<'a>
          = RefCellChildIter<'a>
-@@ -650,172 +3995,1590 @@
+@@ -650,172 +4001,1590 @@
  
      type CustomIdent = Atom;
  
@@ -42804,7 +42815,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      type GridContainerStyle<'a>
          = TaffyStyloStyle<ComputedStyleRef<'a>>
      where
-@@ -827,22 +5590,17 @@
+@@ -827,22 +5596,17 @@
          Self: 'a;
  
      fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
@@ -42833,7 +42844,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -852,7 +5610,19 @@
+@@ -852,7 +5616,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -42854,7 +42865,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +5638,30 @@
+@@ -868,6 +5644,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -42885,7 +42896,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +5766,434 @@
+@@ -972,3 +5772,438 @@
          })
      }
  }
@@ -43304,7 +43315,11 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                        continue;
 +                    }
 +                    if &*el.name.local == "selectedcontent" {
-+                        raw.push_str(&opt_label);
++                        if !node.children.is_empty() {
++                            bstack.extend(node.children.iter().rev().copied());
++                        } else {
++                            raw.push_str(&opt_label);
++                        }
 +                        continue;
 +                    }
 +                }
@@ -53535,7 +53550,7 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
  }
  
  impl Node {
-@@ -465,28 +1626,293 @@
+@@ -465,28 +1626,321 @@
          style.clone_position() != Position::Static
              || !matches!(box_style.overflow_x, Overflow::Visible)
              || !matches!(box_style.overflow_y, Overflow::Visible)
@@ -53614,8 +53629,35 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
 +                || matches!(
 +                    element.name.local,
 +                    local_name!("input") | local_name!("button") | local_name!("select") | local_name!("textarea")
++                        | local_name!("fieldset")
 +                )
-+        }) {
++        }) || self.is_rendered_legend_candidate() {
++            return false;
++        }
++        !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
++            parent.primary_styles().is_some_and(|parent_style| {
++                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
++            })
++        })
++    }
++
++    /// pyro: whether this `<fieldset>` paints in its painter's phases (its own box with block
++    /// backgrounds, its legend and content with inline content after ancestor floats) when it
++    /// is no layer root, stacking context, inline-level box, or flex/grid item.
++    pub fn fieldset_paint_in_ancestor_phases(&self) -> bool {
++        use style::values::specified::box_::DisplayInside;
++        let Some(style) = self.primary_styles() else {
++            return false;
++        };
++        if !self.is_fieldset()
++            || self.is_inline_level()
++            || self.is_paint_layer_root()
++            || self.is_stacking_context_root(false)
++            || self.plane_3d().is_some()
++            || style.clone_float() != Float::None
++            || style.get_column().is_multicol()
++            || !style.get_effects().backdrop_filter.0.is_empty()
++        {
 +            return false;
 +        }
 +        !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
@@ -53669,17 +53711,18 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
 +                || matches!(
 +                    element.name.local,
 +                    local_name!("input") | local_name!("button") | local_name!("select") | local_name!("textarea")
++                        | local_name!("fieldset")
 +                )
-+        }) {
++        }) || self.is_rendered_legend_candidate() {
 +            return false;
 +        }
 +        !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
 +            parent.primary_styles().is_some_and(|parent_style| {
 +                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
 +            })
-+        })
-+    }
-+
+         })
+     }
+ 
 +    /// pyro: whether this box is a block-level flex or grid container that paints in the phases of
 +    /// an ancestor: its own box with the block backgrounds (CSS 2.1 Appendix E step 4) and its items,
 +    /// which paint as inline blocks do (css-flexbox-1 § 4.4, css-grid-1 § 9.4), whole with the inline
@@ -53779,9 +53822,9 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
 +                    })
 +                })
 +            })
-         })
-     }
- 
++        })
++    }
++
 +    /// pyro: whether this box is laid out at the inline level (an atomic inline: an inline
 +    /// block, an image): in its parent's paint phases it paints with the inline content.
 +    pub fn is_inline_level(&self) -> bool {
@@ -53837,7 +53880,7 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
      pub fn lifted_paint_offset(&self, painter_id: NodeId) -> Option<Point<f32>> {
          match self.containing_block() {
              Some(id) if id == painter_id => None,
-@@ -496,6 +1922,31 @@
+@@ -496,6 +1950,31 @@
      }
  }
  
@@ -53869,7 +53912,7 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
  #[inline(always)]
  fn position_to_order(pos: Position) -> i32 {
      match pos {
-@@ -539,3 +1990,182 @@
+@@ -539,3 +2018,182 @@
          )
      }
  }

@@ -204,6 +204,7 @@ impl ElementCx<'_, '_> {
             shadows: true,
         };
 
+        let align_content = taffy::BlockContainerStyle::align_content(&self.node.layout_style());
         if wm.is_vertical() {
             let end_is_top = !wm.is_inline_tb();
             let y0 = if has_arrow {
@@ -223,7 +224,12 @@ impl ElementCx<'_, '_> {
             }
             let clip = kurbo::Rect::new(x0, y0, x1, y1);
             scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
-            let block_offset = (((x1 - x0) / s - label.layout.height() as f64 / s) / 2.0).floor().max(0.0) * s;
+            let free = ((x1 - x0) / s - label.layout.height() as f64 / s) as f32;
+            let block_offset = if align_content.keyword() == taffy::AlignContentKeyword::Normal {
+                (free / 2.0).floor().max(0.0) as f64 * s
+            } else {
+                taffy::compute_block_align_content_offset(align_content, free) as f64 * s
+            };
             let sideways_lr = self
                 .node
                 .layout_data()
@@ -302,10 +308,15 @@ impl ElementCx<'_, '_> {
             .next()
             .map_or(label.layout.height(), |l| l.metrics().line_height) as f64;
         let content_h = y1 - y0;
-        let ty = if content_h >= line_h {
-            y0 + ((content_h / s - line_h / s) / 2.0).floor() * s
+        let ty = if align_content.keyword() == taffy::AlignContentKeyword::Normal {
+            if content_h >= line_h {
+                y0 + ((content_h / s - line_h / s) / 2.0).floor() * s
+            } else {
+                y0 + (content_h - line_h) / 2.0
+            }
         } else {
-            y0 + (content_h - line_h) / 2.0
+            let free = ((content_h - line_h) / s) as f32;
+            y0 + taffy::compute_block_align_content_offset(align_content, free) as f64 * s
         };
 
         let clip = kurbo::Rect::new(x0, y0, x1, y1);
