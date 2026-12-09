@@ -3087,13 +3087,44 @@
     return out;
   };
   const extractRemoteCreds = (P) => extractAllRemoteCreds(P)[0] || null;
+  const FETCH_BAD_PORTS = new Set([1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+  const isBlockedTcpCandidate = (p) => !!p && p.protocol === 'tcp' && FETCH_BAD_PORTS.has(p.port);
+  const scheduleRemoteCandidateFailure = (P, p) => {
+    if (!p || isBlockedTcpCandidate(p) || P.connected || P.connecting) return;
+    const isLoopback = p.address === '127.0.0.1' || p.address === '::1' || p.address === 'localhost';
+    if (!p.address || (isLoopback && p.protocol !== 'tcp')) return;
+    setTimeout(() => {
+      if (P.closed || P.connected || P.connecting || P.iceFailed || P.peer) return;
+      if (P.iceConnectionState === 'new') {
+        P.iceConnectionState = 'checking';
+        fire(P.obj, new EventC('iceconnectionstatechange'));
+      }
+      if (P.connectionState === 'new') {
+        P.connectionState = 'connecting';
+        fire(P.obj, new EventC('connectionstatechange'));
+      }
+      const next = P.remoteEnd ? 'failed' : 'disconnected';
+      if (P.iceConnectionState !== next) {
+        P.iceConnectionState = next;
+        if (next === 'failed') P.iceFailed = true;
+        fire(P.obj, new EventC('iceconnectionstatechange'));
+      }
+      if (P.connectionState !== next) {
+        P.connectionState = next;
+        fire(P.obj, new EventC('connectionstatechange'));
+      }
+    }, 100);
+  };
   const extractSdpCandidates = (P, parsed) => {
     for (const sec of parsed.sections) {
       if (sec.port === 0) continue;
       for (const c of sec.candidates || []) {
         const cand = c.startsWith('candidate:') ? c : 'candidate:' + c;
+        const p = parseCandidate(cand, true);
+        if (isBlockedTcpCandidate(p)) continue;
         if (!P.remoteCandidates.some((x) => x.mid === sec.mid && x.candidate === cand)) {
           P.remoteCandidates.push({ mid: sec.mid, candidate: cand });
+          scheduleRemoteCandidateFailure(P, p);
         }
       }
     }
@@ -5120,6 +5151,7 @@
           const p = parseCandidate(init.candidate, true);
           if (!p) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Error processing ICE candidate", 'OperationError');
           if (p.ufrag !== null && p.ufrag !== credUfrag) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Unknown ufrag", 'OperationError');
+          if (isBlockedTcpCandidate(p)) return undefined;
           if (P.remoteCandidates.length >= 4096) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': too many remote candidates", 'OperationError');
           const candBody = init.candidate.startsWith('a=') ? init.candidate.slice(2) : init.candidate;
           P.remoteCandidates.push({ mid: sec.mid, candidate: candBody });
@@ -5130,21 +5162,7 @@
             try { iceTransports.get(t.ice).remoteCandidates.push(new RTCIceCandidate(init)); } catch (_) {}
           }
           tryConnect(P);
-          if (!P.connected && !P.connecting && p.address && p.address !== '127.0.0.1' && p.address !== '::1' && p.address !== 'localhost') {
-            setTimeout(() => {
-              if (P.closed || P.connected || P.connecting || P.iceFailed) return;
-              if (P.iceConnectionState === 'new') {
-                P.iceConnectionState = 'checking';
-                fire(P.obj, new EventC('iceconnectionstatechange'));
-              }
-              const next = P.remoteEnd ? 'failed' : 'disconnected';
-              if (P.iceConnectionState !== next) {
-                P.iceConnectionState = next;
-                if (next === 'failed') P.iceFailed = true;
-                fire(P.obj, new EventC('iceconnectionstatechange'));
-              }
-            }, 100);
-          }
+          scheduleRemoteCandidateFailure(P, p);
         } else {
           P.remoteEnd = true; // end-of-candidates (RFC 8840)
           remote.sdp = insertCandidateInSdp(remote.sdp, sec.mid, 'end-of-candidates');
