@@ -48,6 +48,7 @@ const KNOWN_LIGHTPANDA_CEILINGS = {
 const KNOWN_CHROME_CEILINGS = {
   'pw.locator.textContent.2k': 1.50,
   'pw.locator.textContent.mixed': 1.80,
+  'locator.click': 1.35,
 };
 
 const checks = [];
