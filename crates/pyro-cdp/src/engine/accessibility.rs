@@ -472,7 +472,14 @@ impl<'a> Builder<'a> {
             }
             return;
         }
-        let kids: Vec<NodeId> = dom.children(of).into_iter().flatten().collect();
+        let kids: Vec<NodeId> = if let Ok(Some(sr)) = dom.shadow_root(of) {
+            dom.children(sr).into_iter().flatten().collect()
+        } else if local(dom, of) == Some("slot") {
+            let assigned = dom.assigned_nodes(of, false).unwrap_or_default();
+            if !assigned.is_empty() { assigned } else { dom.children(of).into_iter().flatten().collect() }
+        } else {
+            dom.children(of).into_iter().flatten().collect()
+        };
         let start = self.stack.len();
         for (i, &c) in kids.iter().enumerate() {
             match dom.node(c).map(|n| &n.kind) {
@@ -1215,7 +1222,11 @@ impl<'a> Builder<'a> {
             props.push(("valuetext", Prop::Plain(json!({"type":"string","value":text}))));
         }
         if matches!(role, "checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio") {
-            let checked = if matches!(input_type, Some(InputType::Checkbox | InputType::Radio)) {
+            let is_menu_checkable = matches!(
+                dom.element(el).ok().filter(|e| e.is_html()).map(|e| &*e.name.local),
+                Some("menuitemcheckbox" | "menuitemradio")
+            );
+            let checked = if matches!(input_type, Some(InputType::Checkbox | InputType::Radio)) || is_menu_checkable {
                 if dom.checked(el).unwrap_or(false) {
                     "true"
                 } else {
@@ -1585,6 +1596,7 @@ impl EngineHost {
         let title = page.document_title();
         let dom = page.dom.borrow();
         let layout = page.layout();
+        layout.sync_before_rect_query(&dom);
         let only_path = describe_target.and_then(|t| {
             let mut path = Vec::new();
             let mut cur = Some(t);
@@ -1661,7 +1673,7 @@ impl EngineHost {
         };
         let mut n = blank(node, "none");
         let tag = local(&dom, node);
-        let allow_unrendered = (matches!(tag, Some("dialog" | "audio" | "rp")) || attr(&dom, node, "popover").is_some())
+        let allow_unrendered = matches!(tag, Some("dialog" | "audio" | "rp"))
             && attr(&dom, node, "hidden").is_none()
             && !aria_true(&dom, node, "aria-hidden")
             && attr(&dom, node, "inert").is_none();

@@ -74,3 +74,63 @@ impl AddAssign for Resolution {
         self.0 += rhs.0
     }
 }
+
+/// Computed value for `image-resolution`: `[ from-image || <resolution> ] && snap?`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    ToResolvedValue,
+    ToShmem,
+)]
+pub struct ImageResolution {
+    /// Whether `from-image` is specified.
+    pub from_image: bool,
+    /// Explicit `<resolution>`, if any.
+    pub resolution: Option<Resolution>,
+    /// Whether `snap` is specified.
+    pub snap: bool,
+}
+
+impl ImageResolution {
+    /// Initial value (`1dppx`).
+    #[inline]
+    pub fn initial() -> Self {
+        Self {
+            from_image: false,
+            resolution: Some(Resolution::from_dppx(1.0)),
+            snap: false,
+        }
+    }
+}
+
+impl ToCss for ImageResolution {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        let mut wrote = false;
+        if self.from_image {
+            dest.write_str("from-image")?;
+            wrote = true;
+        }
+        if let Some(ref res) = self.resolution {
+            if wrote {
+                dest.write_char(' ')?;
+            }
+            res.to_css(dest)?;
+            wrote = true;
+        }
+        if self.snap {
+            if wrote {
+                dest.write_char(' ')?;
+            }
+            dest.write_str("snap")?;
+        }
+        Ok(())
+    }
+}
+
+impl ToTyped for ImageResolution {}

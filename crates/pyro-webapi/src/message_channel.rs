@@ -190,6 +190,14 @@ impl PortInner {
         let (local, activation) = match local {
             Some((MessagePayload::Local(data, ports), act)) => (Some((Some(data), ports)), act),
             Some((MessagePayload::Serialized(message), act)) => (self.read_wire(&message), act),
+            Some((payload @ MessagePayload::ClusterDeferred { .. }, act)) => {
+                let realm = self.realm.upgrade();
+                let res = realm.as_ref().and_then(|r| r.scope().ok()).map(|s| match payload.read(&s) {
+                    Ok((data, ports)) => (Some(data), ports),
+                    Err(_) => (None, None),
+                });
+                (res, act)
+            }
             None => (None, None),
         };
         let Some((data, ports)) = local.or_else(|| self.take_remote()) else { return };
@@ -252,6 +260,7 @@ impl PortInner {
     }
 
     fn close(&self) {
+        self.detached.set(true);
         if self.closed.replace(true) {
             return;
         }
@@ -624,6 +633,25 @@ fn serialize_queue(port: &PortInner) -> Vec<crate::structured_clone::WireMessage
                         continue;
                     }
                     MessagePayload::Local(data, ports) => (data, ports),
+                    MessagePayload::ClusterDeferred { sender, value, ports, .. } => {
+                        let realm = sender.upgrade();
+                        if let Some(ss) = realm.as_ref().and_then(|r| r.scope().ok()) {
+                            let options = match ports {
+                                Some(ports) => {
+                                    let o = ss.object();
+                                    if o.set_atom("transfer", ports.get(&ss)).is_err() {
+                                        continue;
+                                    }
+                                    o.value()
+                                }
+                                None => ss.undefined(),
+                            };
+                            if let Ok(message) = crate::structured_clone::encode_message(&ss, value.get(&ss), options) {
+                                out.push(message);
+                            }
+                        }
+                        continue;
+                    }
                 };
                 let options = match ports {
                     Some(ports) => {
@@ -674,20 +702,9 @@ pub(crate) fn import_port<'s>(s: &Scope<'s>, transit: &TransitEnd) -> JsResult<(
 /// service worker container or global), its `ports` the MessagePorts it
 /// transferred, or `messageerror` if it cannot be deserialized into `s`'s
 /// realm. Nothing fires once the realm is terminating.
-/// [`fire_wire_message_with_activation`] with the `source` window the event reports, resolved in the realm
-/// reading `event.source` (`None`: null).
-pub(crate) fn fire_wire_message_from(
-    s: &Scope<'_>,
-    page: &Rc<PageDom>,
-    target: TargetKey,
-    message: &crate::structured_clone::WireMessage,
-    origin: Option<String>,
-    source: Option<crate::event::MessageSource>,
-) {
-    fire_wire_message_with_activation(s, page, target, message, origin, source, None);
-}
-
-/// [`fire_wire_message_from`] with an optional `UserActivation` snapshot (`(is_active, has_been_active)`).
+/// Decodes `message` in `s` and dispatches a `message` (or `messageerror`)
+/// event with optional `source` window (`None`: null) and `UserActivation`
+/// snapshot (`(is_active, has_been_active)`).
 pub(crate) fn fire_wire_message_with_activation(
     s: &Scope<'_>,
     page: &Rc<PageDom>,
@@ -838,6 +855,7 @@ struct Endpoint {
     closed: std::sync::atomic::AtomicBool,
     /// Runs a closure on the owning thread (`None`: only that thread's own channels reach it).
     poster: Option<crate::page::RemotePoster>,
+    bfcache_gate: std::sync::Arc<crate::page::BfCacheGate>,
 }
 
 impl Endpoint {
@@ -877,21 +895,40 @@ impl Drop for ChannelInner {
     }
 }
 
+struct ClusterPayload {
+    sender: WeakRealm,
+    cluster: crate::page::AgentCluster,
+    snapshot: Persistent,
+}
+
 impl ChannelInner {
     fn page(&self) -> &Rc<PageDom> {
         &self.target.page
     }
 
     /// Delivers `message` (already queued as a task on this page).
-    fn deliver(&self, message: &crate::structured_clone::WireMessage, origin: &str) {
+    fn deliver(&self, message: &crate::structured_clone::WireMessage, shared: Option<&ClusterPayload>, origin: &str) {
         if self.closed.get() || channel_inactive(self.page()) {
             return;
         }
         let Some(realm) = self.realm.upgrade() else { return };
         let Ok(scope) = realm.scope() else { return };
-        let (ty, data) = match crate::structured_clone::decode_message(&scope, message) {
-            Ok(value) => ("message", Some(Persistent::new(&scope, value))),
-            Err(_) => ("messageerror", None),
+        let (ty, data) = if crate::structured_clone::has_shared_memory_denied(message) {
+            if let Some(payload) = shared.filter(|p| p.cluster == self.page().agent_cluster() && self.page().is_cross_origin_isolated()) {
+                match payload.sender.upgrade().ok_or(JsError::ContextDestroyed).and_then(|sr| {
+                    crate::structured_clone::deliver_cluster_message(&sr, &scope, &payload.snapshot)
+                }) {
+                    Ok(v) => ("message", Some(v)),
+                    Err(_) => ("messageerror", None),
+                }
+            } else {
+                ("messageerror", None)
+            }
+        } else {
+            match crate::structured_clone::decode_message(&scope, message) {
+                Ok(value) => ("message", Some(Persistent::new(&scope, value))),
+                Err(_) => ("messageerror", None),
+            }
         };
         let ev = EventCore::trusted(self.page(), EventInterface::MessageEvent, ty, false, false);
         {
@@ -955,6 +992,7 @@ pub(crate) fn open_channel<'s>(
         cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
         closed: std::sync::atomic::AtomicBool::new(false),
         poster: page.remote_poster(),
+        bfcache_gate: page.bfcache_gate().clone(),
     });
     let inner = Rc::new(ChannelInner {
         target,
@@ -1009,6 +1047,17 @@ impl JsClass for BroadcastChannel {
                 a.get(0),
                 s.undefined(),
             )?));
+            let shared = if crate::structured_clone::has_shared_memory_denied(
+                &message.lock().unwrap_or_else(|e| e.into_inner()),
+            ) {
+                Some(Rc::new(ClusterPayload {
+                    sender: s.realm().downgrade(),
+                    cluster: d.0.page().agent_cluster(),
+                    snapshot: crate::structured_clone::snapshot_for_cluster_channel(s, a.get(0))?,
+                }))
+            } else {
+                None
+            };
             // A detached document's channel sends nothing (its message is still serialized: errors
             // are reported regardless).
             if channel_inactive(d.0.page()) {
@@ -1025,6 +1074,9 @@ impl JsClass for BroadcastChannel {
             // channels once it is activated (nothing may observe the hidden page before then).
             let deliver: Box<dyn FnOnce()> = Box::new(move || {
             for peer in peers {
+                if peer.bfcache_gate.evict_if_bfcached("broadcastchannel-message") {
+                    continue;
+                }
                 let (message, origin) = (message.clone(), origin.clone());
                 if peer.thread == here {
                     let Some(receiver) = local_channel(peer.id) else { continue };
@@ -1032,10 +1084,11 @@ impl JsClass for BroadcastChannel {
                         continue;
                     }
                     let weak = Rc::downgrade(&receiver);
+                    let shared = shared.clone();
                     receiver.page().post_task(Box::new(move || {
                         if let Some(receiver) = weak.upgrade() {
                             let message = message.lock().unwrap_or_else(|e| e.into_inner());
-                            receiver.deliver(&message, &origin);
+                            receiver.deliver(&message, shared.as_deref(), &origin);
                         }
                     }));
                 } else if let Some(poster) = &peer.poster {
@@ -1043,7 +1096,7 @@ impl JsClass for BroadcastChannel {
                     poster(Box::new(move || {
                         if let Some(receiver) = local_channel(id) {
                             let message = message.lock().unwrap_or_else(|e| e.into_inner());
-                            receiver.deliver(&message, &origin);
+                            receiver.deliver(&message, None, &origin);
                         }
                     }));
                 }

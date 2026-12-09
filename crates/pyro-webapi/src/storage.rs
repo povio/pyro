@@ -494,16 +494,20 @@ fn broadcast(source: &Source, key: Option<String>, old: Option<String>, new: Opt
 /// The tuple origin of a page's current document, if any. An explicitly
 /// inherited realm origin (about:blank/srcdoc frames, popups) wins over the
 /// document URL, as in `tuple_origin`.
+pub(crate) fn url_tuple_origin(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .map(|url| url.origin())
+        .filter(|origin| matches!(origin, url::Origin::Tuple(..)))
+        .map(|origin| origin.ascii_serialization())
+}
+
 pub(crate) fn document_origin(page: &PageDom) -> Option<String> {
     let url = match page.main_world_realm().and_then(|r| r.origin()) {
         Some(origin) => origin,
         None => page.dom.borrow().document_data(page.document()).ok().map(|d| d.url.to_string())?,
     };
-    url::Url::parse(&url)
-        .ok()
-        .map(|url| url.origin())
-        .filter(|origin| matches!(origin, url::Origin::Tuple(..)))
-        .map(|origin| origin.ascii_serialization())
+    url_tuple_origin(&url)
 }
 
 pub struct Storage;

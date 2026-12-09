@@ -2042,7 +2042,7 @@ impl TopLayer {
     }
 
     /// The elements, bottom first.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         self.by_rank.values().copied()
     }
 }
@@ -2149,7 +2149,7 @@ impl BaseDocument {
 
     /// pyro: the elements of the top layer that are in the
     /// document, bottom first.
-    pub fn top_layer_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub fn top_layer_nodes(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         self.top_layer.iter().filter(|&id| {
             self.nodes
                 .get(id)

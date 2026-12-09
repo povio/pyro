@@ -564,10 +564,20 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::AnimatedImage => self.matches(PseudoClass::AnimatedImage),
             N::ToolFormActive => self.matches(PseudoClass::ToolFormActive),
             N::ToolSubmitActive => self.matches(PseudoClass::ToolSubmitActive),
+            N::Filtered => self.matches(PseudoClass::Filtered),
+            N::ActiveOption => self.matches(PseudoClass::ActiveOption),
+            N::NavigationSource => self.matches(PseudoClass::NavigationSource),
             N::InRange => self.matches(PseudoClass::InRange),
             N::OutOfRange => self.matches(PseudoClass::OutOfRange),
             N::UserValid => self.matches(PseudoClass::UserValid),
             N::UserInvalid => self.matches(PseudoClass::UserInvalid),
+            N::Paused => self.matches(PseudoClass::Paused),
+            N::Playing => self.matches(PseudoClass::Playing),
+            N::Seeking => self.matches(PseudoClass::Seeking),
+            N::Buffering => self.matches(PseudoClass::Buffering),
+            N::Stalled => self.matches(PseudoClass::Stalled),
+            N::Muted => self.matches(PseudoClass::Muted),
+            N::VolumeLocked | N::Future | N::Past => false,
             N::Lang(lang) => self.match_element_lang(None, lang),
             N::LinkTo(arg) => self.match_link_to(None, arg, ctx),
             N::Dir(dir) => match &**dir {
@@ -702,6 +712,9 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
     fn is_html_element(&self) -> bool {
         self.element().is_html()
     }
+    fn is_html_media_element(&self) -> bool {
+        self.cx().dom.is_html_media_idx(self.i())
+    }
     fn is_mathml_element(&self) -> bool {
         self.element().name.ns == ns!(mathml)
     }
@@ -777,6 +790,9 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         set(PseudoClass::AnimatedImage, style::selector_parser::ANIMATED_IMAGE);
         set(PseudoClass::ToolFormActive, style::selector_parser::TOOL_FORM_ACTIVE);
         set(PseudoClass::ToolSubmitActive, style::selector_parser::TOOL_SUBMIT_ACTIVE);
+        set(PseudoClass::Filtered, style::selector_parser::FILTERED);
+        set(PseudoClass::ActiveOption, style::selector_parser::ACTIVE_OPTION);
+        set(PseudoClass::NavigationSource, style::selector_parser::NAVIGATION_SOURCE);
         if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
             s |= ElementState::POPOVER_OPEN;
         }
@@ -795,6 +811,24 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         }
         if self.cx().dom.is_picture_in_picture_idx(self.i()) {
             s |= ElementState::PICTURE_IN_PICTURE;
+        }
+        if self.cx().dom.is_html_media_idx(self.i()) {
+            let ms = self.cx().dom.media_css_state(self.cx().dom.id_of(self.i()));
+            if ms.paused {
+                s |= ElementState::PAUSED;
+            }
+            if ms.seeking {
+                s |= ElementState::SEEKING;
+            }
+            if ms.buffering {
+                s |= ElementState::BUFFERING;
+            }
+            if ms.stalled {
+                s |= ElementState::STALLED;
+            }
+            if self.cx().dom.matches_media_muted_idx(self.i()) {
+                s |= ElementState::MUTED;
+            }
         }
         s
     }

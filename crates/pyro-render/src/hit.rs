@@ -204,6 +204,18 @@ pub(crate) fn candidates(
             cur = doc.get_node(id).and_then(|n| n.parent);
         }
     }
+    if doc.has_anchor_sources() && (probe.window_scroll != (0.0, 0.0) || !shifted.is_empty()) {
+        for id in doc.anchor_scrolled_oof_nodes() {
+            let mut cur = Some(id);
+            while let Some(nid) = cur {
+                if !d.no_cull.insert(nid) {
+                    break;
+                }
+                cur = doc.get_node(nid).and_then(|n| n.parent);
+            }
+        }
+        d.shifting = !d.no_cull.is_empty();
+    }
     if let Some(root) = doc.try_root_element() {
         d.visit(root.id);
     }
@@ -339,7 +351,12 @@ impl Descent<'_> {
 
     fn visit(&mut self, id: NodeId) {
         let Some(node) = self.doc.get_node(id) else { return };
-        if !node.is_element() || node.hidden_by_anchor() {
+        let is_pseudo = !node.is_element()
+            && node
+                .parent
+                .and_then(|p| self.doc.get_node(p))
+                .is_some_and(|p| p.before() == Some(id) || p.after() == Some(id));
+        if (!node.is_element() && !is_pseudo) || node.hidden_by_anchor() {
             return;
         }
         // Not rendered (display: none, or inside it: never styled): no box
@@ -349,7 +366,17 @@ impl Descent<'_> {
         }
         self.order += 1;
         let order = self.order;
-        let key = self.m.key_of(id);
+        let key = self.m.key_of(id).or_else(|| {
+            let parent_id = node.parent?;
+            let parent = self.doc.get_node(parent_id)?;
+            if (parent.before() == Some(id) || parent.after() == Some(id))
+                && parent.primary_styles().is_some_and(|s| s.clone_display().is_contents())
+            {
+                self.m.key_of(parent_id)
+            } else {
+                None
+            }
+        });
         let shift = self.shift(key);
         let in_tree = self.g.in_layout_tree(self.doc, id);
         let is_table_part = geometry::is_table_part(self.doc, id);
@@ -426,37 +453,38 @@ impl Descent<'_> {
                 }
             }
         }
-        if let (Some(key), Some(ib)) = (key, node.interest_button()) {
-            if let Some(ib_node) = self.doc.get_node(ib) {
-                let ib_visible = !ib_node.hidden_by_anchor()
-                    && !geometry::hidden_by_clamp(self.doc, ib)
-                    && ib_node.primary_styles().is_some_and(|s| {
-                        !s.clone_display().is_none()
-                            && matches!(s.clone_visibility(), style::computed_values::visibility::T::Visible)
-                            && s.clone_pointer_events() != style::computed_values::pointer_events::T::None
-                    });
-                if ib_visible {
-                    if let Some((ib_t, ib_fixed, _)) = self.transform_and_planes(ib) {
-                        let ib_l = self.doc.physical_unrounded_layout(ib);
-                        let (ib_w, ib_h) = (ib_l.size.width as f64, ib_l.size.height as f64);
-                        if ib_w > 0.0 || ib_h > 0.0 {
-                            let ib_own = self.placed(ib, &ib_t, Rect::new(0.0, 0.0, ib_w, ib_h));
-                            let ib_own = Rect::new(ib_own.x0 - EPS, ib_own.y0 - EPS, ib_own.x1 + EPS, ib_own.y1 + EPS);
-                            let ib_p = self.point(ib_fixed, shift);
-                            if self.contains(&ib_own, ib_p) {
-                                if let Some(ib_box) = self.g.element_box(self.doc, ib) {
-                                    self.out.push(HitVisit { key, order, bounds: ib_box, hit: true });
-                                    for p in self.path.iter_mut().rev() {
-                                        if p.needed {
-                                            break;
-                                        }
-                                        p.needed = true;
-                                    }
-                                    self.path.last_mut().expect("the node's own path entry").reported = true;
-                                }
-                            }
+        for p_id in [node.interest_button(), node.picker()].into_iter().flatten() {
+            let Some(p_node) = self.doc.get_node(p_id) else { continue };
+            let visible = !p_node.hidden_by_anchor()
+                && !geometry::hidden_by_clamp(self.doc, p_id)
+                && p_node.primary_styles().is_some_and(|s| {
+                    !s.clone_display().is_none()
+                        && matches!(s.clone_visibility(), style::computed_values::visibility::T::Visible)
+                        && s.clone_pointer_events() != style::computed_values::pointer_events::T::None
+                });
+            if !visible {
+                continue;
+            }
+            let Some((pt, pfixed, _)) = self.transform_and_planes(p_id) else { continue };
+            let pl = self.doc.physical_unrounded_layout(p_id);
+            let (pw, ph) = (pl.size.width as f64, pl.size.height as f64);
+            if pw <= 0.0 && ph <= 0.0 {
+                continue;
+            }
+            let pown = self.placed(p_id, &pt, Rect::new(0.0, 0.0, pw, ph));
+            let pown = Rect::new(pown.x0 - EPS, pown.y0 - EPS, pown.x1 + EPS, pown.y1 + EPS);
+            let pp = self.point(pfixed, shift);
+            if self.contains(&pown, pp) {
+                if let (Some(key), Some(pbox)) = (key, self.g.element_box(self.doc, p_id)) {
+                    self.out.push(HitVisit { key, order, bounds: pbox, hit: true });
+                    for p in self.path.iter_mut().rev() {
+                        if p.needed {
+                            break;
                         }
+                        p.needed = true;
                     }
+                    self.path.last_mut().expect("the node's own path entry").reported = true;
+                    break;
                 }
             }
         }
@@ -482,9 +510,20 @@ impl Descent<'_> {
                 self.enter_table(id);
             }
             if let Some(node) = self.doc.get_node(id) {
-                if !node.children.is_empty() {
+                let before = node.before();
+                let after = node.after();
+                if !node.children.is_empty() || before.is_some() || after.is_some() {
                     if needs_item_order(self.doc, id, &node.children) {
-                        let mut children: Vec<NodeId> = node.children.to_vec();
+                        let mut children: Vec<NodeId> = Vec::with_capacity(
+                            node.children.len() + usize::from(before.is_some()) + usize::from(after.is_some()),
+                        );
+                        if let Some(b) = before {
+                            children.push(b);
+                        }
+                        children.extend_from_slice(&node.children);
+                        if let Some(a) = after {
+                            children.push(a);
+                        }
                         // The items of a flex or grid container paint, so are hit, in order-modified document order
                         // (css-flexbox-1 § 5.4 "Z-Axis Ordering", css-grid-1 § 6.2): the visit order is the paint
                         // order the hit test breaks ties by (`order` above). WPT css-flexbox `hittest-overlapping-order`.
@@ -493,8 +532,14 @@ impl Descent<'_> {
                             blitz_dom::util::ensure_stack(|| self.visit(child));
                         }
                     } else {
+                        if let Some(b) = before {
+                            blitz_dom::util::ensure_stack(|| self.visit(b));
+                        }
                         for &child in &node.children {
                             blitz_dom::util::ensure_stack(|| self.visit(child));
+                        }
+                        if let Some(a) = after {
+                            blitz_dom::util::ensure_stack(|| self.visit(a));
                         }
                     }
                 }

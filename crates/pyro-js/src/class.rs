@@ -165,6 +165,7 @@ pub type GetterThisFn<C> = for<'s> fn(&Scope<'s>, &<C as JsClass>::Data, Object<
 pub type SetterFn<C> = for<'s> fn(&Scope<'s>, &<C as JsClass>::Data, Value<'s>) -> JsResult<()>;
 pub type StaticFn = for<'s> fn(&Scope<'s>, Args<'s>) -> JsResult<Value<'s>>;
 pub type CtorFn = for<'s> fn(&Scope<'s>, Object<'s>, Args<'s>) -> JsResult<Object<'s>>;
+pub(crate) type CallObjectFn = unsafe fn(&Scope<'_>, *mut Header, Args<'_>, *const ()) -> JsResult<sys::JSValueRef>;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct PropertyHooks {
@@ -333,6 +334,7 @@ pub struct ClassDef<C: JsClass> {
     /// See [`ClassDef::own_property_value`].
     pub(crate) own_value: Option<NamedFn>,
     pub(crate) hooks: PropertyHooks,
+    pub(crate) call: Option<(CallObjectFn, *const ())>,
     pub(crate) exposed: bool,
     /// See [`ClassDef::immutable_prototype`].
     pub(crate) immutable_prototype: bool,
@@ -411,6 +413,7 @@ impl<C: JsClass> ClassDef<C> {
             own_names: Vec::new(),
             own_value: None,
             hooks: PropertyHooks::default(),
+            call: None,
             exposed: true,
             immutable_prototype: false,
             indexed_iterable: false,
@@ -428,6 +431,18 @@ impl<C: JsClass> ClassDef<C> {
             name,
             length,
             call: MemberCall::with_h(method_invoke::<C>, method_invoke_h::<C>, f as *const ()),
+            pure: None,
+        });
+        self
+    }
+
+    /// Adds an operation on the prototype that runs in the function's own realm
+    /// (rather than switching to the receiver's realm), e.g. WebIDL `[Default] toJSON()`.
+    pub fn current_realm_method(&mut self, name: &'static str, length: u32, f: MethodFn<C>) -> &mut Self {
+        self.methods.push(MethodSpec {
+            name,
+            length,
+            call: MemberCall::new(current_realm_method_invoke::<C>, f as *const ()),
             pure: None,
         });
         self
@@ -1080,6 +1095,13 @@ impl<C: JsClass> ClassDef<C> {
         self.immutable_prototype = true;
         self
     }
+
+    /// Gives instances a legacy caller (`[[Call]]`, e.g. `HTMLAllCollection`), without
+    /// making them constructors.
+    pub fn call(&mut self, f: MethodFn<C>) -> &mut Self {
+        self.call = Some((call_object_erased::<C>, f as *const ()));
+        self
+    }
 }
 
 pub(crate) struct ClassInfo {
@@ -1132,6 +1154,7 @@ pub(crate) struct ClassDefErased {
     pub announced_names: bool,
     pub jit_getters: bool,
     pub hooks: PropertyHooks,
+    pub call: Option<(CallObjectFn, *const ())>,
     /// [`ClassDef::own_property_value`].
     pub own_value: Option<NamedFn>,
     pub exposed: bool,
@@ -1404,9 +1427,14 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
         jsdef.getProperty = Some(get_property_hook);
         jsdef.setProperty = Some(set_property_hook);
         jsdef.deleteProperty = Some(delete_property_hook);
+    } else if def.hooks.legacy && def.hooks.indexed.is_some() {
+        jsdef.deleteProperty = Some(delete_property_hook);
     }
     if has_hooks {
         jsdef.getPropertyNames = Some(property_names_hook);
+    }
+    if def.call.is_some() {
+        jsdef.callAsFunction = Some(call_object_hook);
     }
     // SAFETY: valid definition; JSClassCreate copies the class name.
     let instance_class = unsafe { sys::JSClassCreate(&jsdef) };
@@ -1449,6 +1477,7 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
             announced_names: def.announced_names,
             jit_getters: def.jit_getters,
             hooks: def.hooks,
+            call: def.call,
             own_value: def.own_value,
             exposed: def.exposed,
             indexed_iterable: def.indexed_iterable,
@@ -2123,7 +2152,26 @@ unsafe fn popup_proxy_header(scope: &Scope<'_>, this: sys::JSObjectRef) -> Optio
     }
     // SAFETY: `this` is the receiver of the running callback.
     let object = unsafe { Object::from_raw(scope.ctx, this) };
-    let global = scope.accessible_popup_window(object).ok()??;
+    let mut global = scope.accessible_popup_window(object).ok().flatten();
+    if global.is_none() {
+        for other in scope.realm.engine.realms.borrow().values().filter_map(std::rc::Weak::upgrade) {
+            if Rc::ptr_eq(&other, scope.realm) || other.ctx.get().is_null() || other.is_lingering() {
+                continue;
+            }
+            if let Ok(other_ctx) = other.global_ctx() {
+                let other_scope = Scope::new(other_ctx, &other);
+                if other_scope.is_popup_window_proxy(object) {
+                    global = other_scope.accessible_popup_window(object).ok().flatten().map(|g| {
+                        let g = crate::Persistent::new(&other_scope, g.value());
+                        // SAFETY: `g` is a live global object in this VM.
+                        unsafe { Object::from_raw(scope.ctx, g.get(scope).raw as sys::JSObjectRef) }
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    let global = global?;
     // SAFETY: the global of a live realm, on the stack through this call: this realm's own, or
     // another's (a popup's is always another's).
     unsafe { scope.header_of_receiver(global.as_raw()).or_else(|| scope.header_of_foreign_global(global.as_raw())) }
@@ -2227,6 +2275,18 @@ unsafe fn method_invoke<C: JsClass>(
         let raw = args.raw;
         return member_in_receiver_realm(scope, realm, |s| f(s, data, Args { ctx: s.ctx, raw }).map(|v| v.raw));
     }
+    f(scope, data, args).map(|v| v.raw)
+}
+
+unsafe fn current_realm_method_invoke<C: JsClass>(
+    scope: &Scope<'_>,
+    this: sys::JSObjectRef,
+    args: Args<'_>,
+    f: *const (),
+) -> JsResult<sys::JSValueRef> {
+    let (data, _realm) = unsafe { this_data::<C>(scope, this) }?;
+    // SAFETY: stored by `ClassDef::current_realm_method` from exactly this fn-pointer type.
+    let f: MethodFn<C> = unsafe { std::mem::transmute(f) };
     f(scope, data, args).map(|v| v.raw)
 }
 
@@ -2927,6 +2987,46 @@ unsafe fn on_prototype_chain(ctx: sys::JSContextRef, object: sys::JSObjectRef, n
     unsafe {
         let proto = sys::JSObjectGetPrototype(ctx, object);
         sys::JSValueIsObject(ctx, proto) && sys::JSObjectHasProperty(ctx, proto as sys::JSObjectRef, name)
+    }
+}
+
+unsafe fn call_object_erased<C: JsClass>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    args: Args<'_>,
+    f: *const (),
+) -> JsResult<sys::JSValueRef> {
+    let data = unsafe { hook_data::<C>(scope, h) }?;
+    // SAFETY: stored by `ClassDef::call` from exactly this fn-pointer type.
+    let f: MethodFn<C> = unsafe { std::mem::transmute(f) };
+    f(scope, data, args).map(|v| v.raw)
+}
+
+unsafe extern "C" fn call_object_hook(
+    ctx: sys::JSContextRef,
+    function: sys::JSObjectRef,
+    _this: sys::JSObjectRef,
+    argc: usize,
+    argv: *const sys::JSValueRef,
+    exc: *mut sys::JSValueRef,
+) -> sys::JSValueRef {
+    unsafe {
+        guard_in(ctx, wrapper_realm(function), exc, ptr::null(), |scope| {
+            let h = sys::JSObjectGetPrivate(function) as *mut Header;
+            if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).info.is_null() {
+                return Err(JsError::Type("Illegal invocation".into()));
+            }
+            let Some((invoke, f)) = (*(*h).info).def.call else {
+                return Err(JsError::Type("Object is not callable".into()));
+            };
+            let args = Args::from_raw(ctx, argc, argv);
+            let realm = &(*h).realm_ref;
+            if !crate::realm::is_scope_realm(realm, scope) {
+                let raw = args.raw;
+                return in_receiver_realm(realm, |s| invoke(s, h, Args { ctx: s.ctx, raw }, f));
+            }
+            invoke(scope, h, args, f)
+        })
     }
 }
 

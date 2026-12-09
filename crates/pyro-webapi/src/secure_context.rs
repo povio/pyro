@@ -16,7 +16,7 @@ const GLOBALS: &[&str] = &[
     "FontData", "queryLocalFonts",
     "DocumentPictureInPicture", "DocumentPictureInPictureEvent", "documentPictureInPicture",
     "MediaKeySystemAccess", "MediaKeys", "MediaKeySession", "MediaKeyStatusMap", "MediaKeyMessageEvent",
-    "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent",
+    "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent", "MerchantValidationEvent",
     "Credential",
     "DigitalCredential",
     "CredentialsContainer",
@@ -47,6 +47,15 @@ const GLOBALS: &[&str] = &[
     "showOpenFilePicker",
     "showSaveFilePicker",
     "showDirectoryPicker",
+    "getScreenDetails",
+    "minimize",
+    "maximize",
+    "restore",
+    "setResizable",
+    "subApps",
+    "SubApps",
+    "ScreenDetails",
+    "ScreenDetailed",
     "Serial",
     "SerialPort",
     "HID",
@@ -55,6 +64,7 @@ const GLOBALS: &[&str] = &[
     "HIDInputReportEvent",
     "NavigatorManagedData",
     "PushManager",
+    "pushManager",
     "PushSubscription",
     "PushSubscriptionOptions",
     "PaymentManager",
@@ -99,9 +109,15 @@ const GLOBALS: &[&str] = &[
     "caches",
     // `[SecureContext]` WebTransport (webtransport.js).
     "WebTransport", "WebTransportError", "WebTransportBidirectionalStream", "WebTransportDatagramDuplexStream", "WebTransportSendStream", "WebTransportReceiveStream", "WebTransportSendGroup", "WebTransportDatagramsWritable",
+    // `[SecureContext]` Device Bound Session Credentials.
+    "DeviceBoundSessionRegistrationObserver",
+    // `[SecureContext]` WebXR (webxr.rs).
+    "XRSystem", "XRSession", "XRRenderState", "XRFrame", "XRSpace", "XRReferenceSpace", "XRBoundedReferenceSpace", "XRView", "XRViewport", "XRRigidTransform", "XRPose", "XRViewerPose", "XRInputSource", "XRInputSourceArray", "XRLayer", "XRWebGLLayer", "XRWebGLBinding", "XRSessionEvent", "XRInputSourceEvent", "XRInputSourcesChangeEvent", "XRReferenceSpaceEvent", "XRRay", "XRHitTestSource", "XRTransientInputHitTestSource", "XRHitTestResult", "XRTransientInputHitTestResult", "XRAnchor", "XRAnchorSet", "XRPlane", "XRPlaneSet", "XRLightProbe", "XRLightEstimate", "XRDepthInformation", "XRCPUDepthInformation", "XRWebGLDepthInformation", "XRCamera", "XRHand", "XRJointSpace", "XRJointPose", "XRCompositionLayer", "XRProjectionLayer", "XRQuadLayer", "XRCylinderLayer", "XREquirectLayer", "XRCubeLayer", "XRSubImage", "XRWebGLSubImage", "XRMediaBinding", "XRMediaQuadLayer", "XRMediaCylinderLayer", "XRMediaEquirectLayer", "XRDOMOverlayState", "XRVisibilityMaskChangeEvent", "XRPermissionStatus", "XRLayerEvent",
+    // `[SecureContext]` Web Preferences API (preferences.rs).
+    "PreferenceManager", "PreferenceObject",
 ];
 /// `Navigator` members that exist only in a secure context.
-const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "requestMIDIAccess", "share", "canShare", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "bluetooth", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
+const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "preferences", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "requestMIDIAccess", "share", "canShare", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "bluetooth", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
 
 /// A secure context (HTML): the document and every ancestor document are potentially trustworthy,
 /// as the embedder reports it (`PageHooks::is_secure_context`); without one, the realm's origin or the

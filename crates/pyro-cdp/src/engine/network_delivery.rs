@@ -319,6 +319,7 @@ mod tests {
                 headers: Default::default(),
                 mime: "text/plain".into(),
                 charset: None,
+                multipart_boundary: None,
                 redirected: false,
                 from_cache: false,
                 from_prefetch_cache: false,

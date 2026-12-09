@@ -49,9 +49,19 @@ impl PageDom {
     pub fn apply_embedder_defaults(&self, defaults: &mut RequestDefaults) {
         let policy = self.embedder_policy();
         let reporting = self.embedder_reporting();
+        let has_secondary = reporting.extra_dip != EmbedderPolicy::UnsafeNone
+            || reporting.extra_dip_report_only != EmbedderPolicy::UnsafeNone;
         defaults.embedder_policy = policy;
-        defaults.corp_report = if policy != EmbedderPolicy::UnsafeNone || reporting.report_only != EmbedderPolicy::UnsafeNone {
-            self.corp_report(reporting.report_only)
+        defaults.corp_report = if policy != EmbedderPolicy::UnsafeNone
+            || reporting.report_only != EmbedderPolicy::UnsafeNone
+            || has_secondary
+        {
+            self.corp_report(
+                reporting.dip,
+                reporting.report_only,
+                reporting.report_only_dip,
+                has_secondary.then_some((reporting.extra_dip, reporting.extra_dip_report_only)),
+            )
         } else {
             None
         };
@@ -63,22 +73,25 @@ impl PageDom {
     /// (see `embedder_policy_blocks`): such a policy, enforced or report-only, is left out of the
     /// request.
     pub fn apply_embedder_navigation_defaults(&self, defaults: &mut RequestDefaults) {
-        self.apply_embedder_defaults(defaults);
+        let policy = self.embedder_policy();
         let reporting = self.embedder_reporting();
-        if reporting.dip {
-            defaults.embedder_policy = EmbedderPolicy::UnsafeNone;
-        }
-        if reporting.report_only_dip || reporting.dip {
-            let report_only = if reporting.report_only_dip { EmbedderPolicy::UnsafeNone } else { reporting.report_only };
-            defaults.corp_report = if defaults.embedder_policy != EmbedderPolicy::UnsafeNone || report_only != EmbedderPolicy::UnsafeNone {
-                self.corp_report(report_only)
-            } else {
-                None
-            };
-        }
+        let enforced = if reporting.dip { EmbedderPolicy::UnsafeNone } else { policy };
+        let report_only = if reporting.report_only_dip { EmbedderPolicy::UnsafeNone } else { reporting.report_only };
+        defaults.embedder_policy = enforced;
+        defaults.corp_report = if enforced != EmbedderPolicy::UnsafeNone || report_only != EmbedderPolicy::UnsafeNone {
+            self.corp_report(false, report_only, false, None)
+        } else {
+            None
+        };
     }
 
-    fn corp_report(&self, report_only: EmbedderPolicy) -> Option<CorpReport> {
+    fn corp_report(
+        &self,
+        dip: bool,
+        report_only: EmbedderPolicy,
+        report_only_dip: bool,
+        secondary_dip: Option<(EmbedderPolicy, EmbedderPolicy)>,
+    ) -> Option<CorpReport> {
         let poster = self.remote_poster()?;
         let id = self.id();
         PAGES.with(|pages| {
@@ -90,12 +103,23 @@ impl PageDom {
         });
         Some(CorpReport {
             report_only,
+            dip,
+            report_only_dip,
+            secondary_dip,
             first_url: None,
             sink: Arc::new(move |violation: CorpViolation| {
                 poster(Box::new(move || {
                     let page = PAGES.with(|pages| pages.borrow().get(&id).and_then(Weak::upgrade));
                     if let Some(page) = page {
-                        queue_violation(&page, None, violation.kind, &violation.blocked_url, violation.destination, violation.report_only);
+                        queue_violation_as(
+                            &page,
+                            None,
+                            violation.kind,
+                            &violation.blocked_url,
+                            violation.destination,
+                            violation.report_only,
+                            violation.dip,
+                        );
                     }
                 }));
             }),
@@ -103,21 +127,38 @@ impl PageDom {
     }
 }
 
-/// Queues the COEP violation report of `page`'s context, of body type `kind` (`"corp"`, `"navigation"`
-/// or `"worker initialization"`): `blocked_url` (stripped for reports) was
-/// blocked by its enforced policy, or with `report_only` would have been by its report-only one.
-/// It goes to the context's observers and to the `report-to` endpoint of that policy. `scope` is the
-/// realm's when the caller runs inside one of its natives (see [`queue_report`]).
+/// Queues the embedder policy violation report of `page`'s context (auto-detecting whether the
+/// primary enforced/report-only policy is DIP or COEP). See [`queue_violation_as`].
 pub fn queue_violation(page: &Rc<PageDom>, scope: Option<&pyro_js::Scope<'_>>, kind: &str, blocked_url: &str, destination: Option<&str>, report_only: bool) {
     let reporting = page.embedder_reporting();
-    let (dip, endpoint) = if report_only {
-        (reporting.report_only_dip, reporting.report_only_report_to)
-    } else {
-        (reporting.dip, reporting.report_to)
+    let dip = if report_only { reporting.report_only_dip } else { reporting.dip };
+    queue_violation_as(page, scope, kind, blocked_url, destination, report_only, dip);
+}
+
+/// Queues the COEP (`dip == false`) or Document-Isolation-Policy (`dip == true`) violation report of
+/// `page`'s context, routing to the matching `report-to` endpoint even when both policies are active.
+pub fn queue_violation_as(
+    page: &Rc<PageDom>,
+    scope: Option<&pyro_js::Scope<'_>>,
+    kind: &str,
+    blocked_url: &str,
+    destination: Option<&str>,
+    report_only: bool,
+    dip: bool,
+) {
+    let reporting = page.embedder_reporting();
+    let endpoint = match (dip, report_only) {
+        (false, false) if !reporting.dip => reporting.report_to,
+        (false, true) if !reporting.report_only_dip => reporting.report_only_report_to,
+        (true, false) if reporting.dip => reporting.report_to,
+        (true, false) => reporting.extra_dip_report_to,
+        (true, true) if reporting.report_only_dip => reporting.report_only_report_to,
+        (true, true) => reporting.extra_dip_report_only_report_to,
+        _ => None,
     };
     let mut body = Map::new();
     body.insert("type".into(), kind.into());
-    body.insert("blockedURL".into(), strip_url_for_report(blocked_url).into());
+    body.insert("blockedURL".into(), strip_coep_url(blocked_url).into());
     // Only a CORP violation has a destination (the Fetch destination of the blocked request).
     if let Some(destination) = destination {
         body.insert("destination".into(), destination.into());
@@ -133,6 +174,17 @@ pub fn queue_violation(page: &Rc<PageDom>, scope: Option<&pyro_js::Scope<'_>>, k
             destination: endpoint,
         },
     );
+}
+
+/// Strips fragment and credentials from `value` for COEP/DIP `blockedURL` (matching Chromium's
+/// `CrossOriginEmbedderPolicyReporter`: local schemes like `data:`, `blob:`, `about:blank` are
+/// kept intact rather than reduced to scheme-only).
+fn strip_coep_url(value: &str) -> String {
+    let Ok(mut url) = pyro_net::Url::parse(value) else { return value.to_owned() };
+    url.set_fragment(None);
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
 }
 
 /// The `url` of a report of `page`'s context: its document's URL stripped for reports; Chrome keeps
@@ -230,11 +282,15 @@ pub fn obtain_embedder(headers: &pyro_net::http::HeaderMap, url: &pyro_net::Url)
     let (enforced_dip, report_only_dip) = (coep == UnsafeNone && dip != UnsafeNone, coep_ro == UnsafeNone && dip_ro != UnsafeNone);
     let policy = if enforced_dip { dip } else { coep };
     let reporting = pyro_net::EmbedderReporting {
-        report_to: if enforced_dip { dip_to } else { coep_to },
+        report_to: if enforced_dip { dip_to.clone() } else { coep_to },
         dip: enforced_dip,
         report_only: if report_only_dip { dip_ro } else { coep_ro },
-        report_only_report_to: if report_only_dip { dip_ro_to } else { coep_ro_to },
+        report_only_report_to: if report_only_dip { dip_ro_to.clone() } else { coep_ro_to },
         report_only_dip,
+        extra_dip: if !enforced_dip { dip } else { UnsafeNone },
+        extra_dip_report_to: if !enforced_dip { dip_to } else { None },
+        extra_dip_report_only: if !report_only_dip { dip_ro } else { UnsafeNone },
+        extra_dip_report_only_report_to: if !report_only_dip { dip_ro_to } else { None },
     };
     (policy, reporting)
 }
@@ -244,7 +300,7 @@ pub fn obtain_embedder(headers: &pyro_net::http::HeaderMap, url: &pyro_net::Url)
 pub fn obtain_coep(headers: &pyro_net::http::HeaderMap, url: &pyro_net::Url) -> (pyro_net::EmbedderPolicy, pyro_net::EmbedderReporting) {
     let (policy, report_to) = embedder_policy_field(headers, url, "cross-origin-embedder-policy");
     let (report_only, report_only_report_to) = embedder_policy_field(headers, url, "cross-origin-embedder-policy-report-only");
-    (policy, pyro_net::EmbedderReporting { report_to, dip: false, report_only, report_only_report_to, report_only_dip: false })
+    (policy, pyro_net::EmbedderReporting { report_to, report_only, report_only_report_to, ..Default::default() })
 }
 
 /// The first item of a structured field value that is a bare item (RFC 8941 `sf-item`), when it is

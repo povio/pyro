@@ -96,12 +96,135 @@ fn transform_of(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<[f64; 6]> 
 /// `el`'s `transform` (animated: `animVal`) as a matrix with its supplemental motion transform applied after it
 /// (`transform` then motion: a point goes through the motion first, then through the attribute).
 fn placement(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId) -> Option<[f64; 6]> {
+    placement_with_bounds(dom, style, animated, el, None)
+}
+
+/// [`placement`] with `el`'s already-computed user-space `bounds` (used to resolve percentages in
+/// CSS `offset-anchor` / `transform-origin` when `offset-path` applies).
+fn placement_with_bounds(
+    dom: &Dom,
+    style: &StyleEngine,
+    animated: &dyn Animated,
+    el: NodeId,
+    el_bounds: Option<Bounds>,
+) -> Option<[f64; 6]> {
     let own = animated.transform(el).or_else(|| transform_of(dom, style, el));
-    match (own, animated.motion(el)) {
+    let motion = animated.motion(el).or_else(|| css_motion_transform(dom, style, el, el_bounds));
+    match (own, motion) {
         (Some(own), Some(motion)) => Some(multiply(own, motion)),
         (own, None) => own,
         (None, motion) => motion,
     }
+}
+
+/// CSS Motion Path (`offset-path`, `offset-distance`, `offset-anchor`, `offset-rotate`) for SVG
+/// elements in user space (`getBBox()` / hit testing). Currently handles `url(#id)` and `path(...)`.
+fn css_motion_transform(
+    dom: &Dom,
+    style: &StyleEngine,
+    el: NodeId,
+    el_bounds: Option<Bounds>,
+) -> Option<[f64; 6]> {
+    use style::values::computed::CSSPixelLength;
+    use style::values::generics::motion::{GenericOffsetPath, GenericOffsetPathFunction};
+    use style::values::generics::position::GenericPositionOrAuto;
+
+    let computed = style.stylo_style(dom, el)?;
+    let box_styles = computed.get_box();
+    let path_fn = match &box_styles.offset_path {
+        GenericOffsetPath::OffsetPath { path, .. } => &**path,
+        _ => return None,
+    };
+    let motion_path = match path_fn {
+        GenericOffsetPathFunction::Url(url) => {
+            let frag = url.url().and_then(|u| u.fragment())?;
+            let doc = dom.node_document(el).ok()?;
+            let target = dom.get_element_by_id(doc, frag).ok().flatten()?;
+            MotionPath::of_element(dom, target)?
+        }
+        GenericOffsetPathFunction::Shape(shape) => {
+            use style::values::generics::basic_shape::{
+                CommandEndPoint, GenericBasicShape, GenericPathOrShapeFunction, GenericShapeCommand,
+            };
+            let GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Path(p)) = &*shape else {
+                return None;
+            };
+            let mut bez = kurbo::BezPath::new();
+            let mut cur = kurbo::Point::ZERO;
+            let mut sub_start = kurbo::Point::ZERO;
+            let endpoint = |point: &CommandEndPoint<style::values::generics::position::GenericPosition<f32, f32>, f32>,
+                            cur: kurbo::Point| match point {
+                CommandEndPoint::ToPosition(pos) => {
+                    kurbo::Point::new(f64::from(pos.horizontal), f64::from(pos.vertical))
+                }
+                CommandEndPoint::ByCoordinate(coord) => {
+                    kurbo::Point::new(cur.x + f64::from(coord.x), cur.y + f64::from(coord.y))
+                }
+            };
+            for cmd in p.commands() {
+                match cmd {
+                    GenericShapeCommand::Move { point } => {
+                        let pt = endpoint(point, cur);
+                        bez.move_to(pt);
+                        cur = pt;
+                        sub_start = pt;
+                    }
+                    GenericShapeCommand::Line { point } => {
+                        let pt = endpoint(point, cur);
+                        bez.line_to(pt);
+                        cur = pt;
+                    }
+                    GenericShapeCommand::Close => {
+                        bez.close_path();
+                        cur = sub_start;
+                    }
+                    _ => return None,
+                }
+            }
+            MotionPath::from_path(bez)?
+        }
+        _ => return None,
+    };
+
+    let total = motion_path.length();
+    let (px, py, dir_deg) = if total > 0.0 {
+        let dist = f64::from(box_styles.offset_distance.resolve(CSSPixelLength::new(total as f32)).px());
+        let closed = motion_path.path.elements().iter().any(|e| matches!(e, kurbo::PathEl::ClosePath));
+        let fraction = if closed {
+            (dist / total).rem_euclid(1.0)
+        } else {
+            (dist / total).clamp(0.0, 1.0)
+        };
+        motion_path.at(fraction)
+    } else {
+        let (x, y) = motion_path.points().first().copied().unwrap_or((0.0, 0.0));
+        (x, y, 0.0)
+    };
+
+    let rotate = &box_styles.offset_rotate;
+    let angle_rad = (f64::from(rotate.angle.degrees()) + if rotate.auto { dir_deg } else { 0.0 }).to_radians();
+
+    let b = el_bounds.or_else(|| bounds(dom, style, &Still, el, 0)).unwrap_or(Bounds::point(0.0, 0.0));
+    let (w, h) = ((b.max_x - b.min_x) as f32, (b.max_y - b.min_y) as f32);
+    let resolve_anchor = |pos: &style::values::computed::Position| {
+        let ax = b.min_x + f64::from(pos.horizontal.resolve(CSSPixelLength::new(w)).px());
+        let ay = b.min_y + f64::from(pos.vertical.resolve(CSSPixelLength::new(h)).px());
+        (ax, ay)
+    };
+    let (ax, ay) = match &box_styles.offset_anchor {
+        GenericPositionOrAuto::Position(pos) => resolve_anchor(pos),
+        GenericPositionOrAuto::Auto => {
+            let to = &box_styles.transform_origin;
+            let ax = b.min_x + f64::from(to.horizontal.resolve(CSSPixelLength::new(w)).px());
+            let ay = b.min_y + f64::from(to.vertical.resolve(CSSPixelLength::new(h)).px());
+            (ax, ay)
+        }
+    };
+
+    let m = kurbo::Affine::translate((px, py))
+        * kurbo::Affine::rotate(angle_rad)
+        * kurbo::Affine::translate((-ax, -ay));
+    Some(m.as_coeffs())
 }
 
 /// `getBBox()` of `el`; an empty rect when it has no supported geometry.
@@ -350,9 +473,9 @@ fn len_attr(dom: &Dom, style: &StyleEngine, el: NodeId, name: &str) -> Option<f6
             };
             if let style::values::generics::length::GenericSize::LengthPercentage(lp) = size {
                 if let Some(len) = lp.0.to_length() {
-                    let zoom = f64::from(computed.effective_zoom.value());
-                    let px = f64::from(len.px());
-                    return Some(if zoom > 0.0 { px / zoom } else { px });
+                    let zoom = computed.effective_zoom.value();
+                    let px = len.px();
+                    return Some(f64::from(if zoom > 0.0 { px / zoom } else { px }));
                 }
             }
         }
@@ -433,9 +556,9 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
                     return match size {
                         style::values::generics::length::GenericSize::LengthPercentage(lp) => {
                             lp.0.to_length().map(|len| {
-                                let zoom = f64::from(computed.effective_zoom.value());
-                                let px = f64::from(len.px());
-                                if zoom > 0.0 { px / zoom } else { px }
+                                let zoom = computed.effective_zoom.value();
+                                let px = len.px();
+                                f64::from(if zoom > 0.0 { px / zoom } else { px })
                             })
                         }
                         _ => None,
@@ -565,7 +688,7 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
                     continue;
                 }
                 let Some(cb) = bounds(dom, style, animated, c, depth + 1) else { continue };
-                let cb = match placement(dom, style, animated, c) {
+                let cb = match placement_with_bounds(dom, style, animated, c, Some(cb)) {
                     Some(m) => transform_bounds(m, cb),
                     None => cb,
                 };
@@ -1045,6 +1168,36 @@ pub(crate) struct TextHit<'a> {
     pub layout: &'a crate::layout::Layout,
 }
 
+fn svg_root_transform_and_view_box(
+    dom: &Dom,
+    style: &StyleEngine,
+    svg: NodeId,
+    viewport: (f64, f64),
+) -> (kurbo::Affine, Bounds) {
+    let vb = dom
+        .get_attribute(svg, "viewBox")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<svgtypes::ViewBox>().ok())
+        .filter(|vb| vb.w > 0.0 && vb.h > 0.0);
+    if let Some(m) = view_box_transform(dom, svg, viewport) {
+        let view_box = vb.map_or(
+            Bounds { min_x: 0.0, min_y: 0.0, max_x: viewport.0, max_y: viewport.1 },
+            |vb| Bounds { min_x: vb.x, min_y: vb.y, max_x: vb.x + vb.w, max_y: vb.y + vb.h },
+        );
+        return (kurbo::Affine::new(m), view_box);
+    }
+    let zoom = style
+        .stylo_style(dom, svg)
+        .map(|c| f64::from(c.effective_zoom.value()))
+        .filter(|&z| z > 0.0)
+        .unwrap_or(1.0);
+    (
+        kurbo::Affine::scale(zoom),
+        Bounds { min_x: 0.0, min_y: 0.0, max_x: viewport.0 / zoom, max_y: viewport.1 / zoom },
+    )
+}
+
 /// Hit-test SVG graphics in reverse paint order. The caller has resolved
 /// the viewport's position among the surrounding CSS boxes.
 pub(crate) fn hit_test(
@@ -1056,12 +1209,12 @@ pub(crate) fn hit_test(
     y: f64,
     text: Option<&TextHit<'_>>,
 ) -> Option<NodeId> {
-    use kurbo::{Affine, Point};
+    use kurbo::Point;
     if x < 0. || y < 0. || x > viewport.0 || y > viewport.1 {
         return None;
     }
-    let transform = view_box_transform(dom, svg, viewport).map(Affine::new).unwrap_or(Affine::IDENTITY);
-    hit_children(dom, style, svg, Point::new(x, y), transform, 0, text, None)
+    let (transform, view_box) = svg_root_transform_and_view_box(dom, style, svg, viewport);
+    hit_children(dom, style, svg, Point::new(x, y), transform, view_box, 0, text, None)
 }
 
 /// [`hit_test`] for the list of `elementsFromPoint`: every element of `svg`'s content the point hits,
@@ -1076,13 +1229,13 @@ pub(crate) fn hit_test_all(
     y: f64,
     text: Option<&TextHit<'_>>,
 ) -> Vec<NodeId> {
-    use kurbo::{Affine, Point};
+    use kurbo::Point;
     let mut hits = Vec::new();
     if x < 0. || y < 0. || x > viewport.0 || y > viewport.1 {
         return hits;
     }
-    let transform = view_box_transform(dom, svg, viewport).map(Affine::new).unwrap_or(Affine::IDENTITY);
-    hit_children(dom, style, svg, Point::new(x, y), transform, 0, text, Some(&mut hits));
+    let (transform, view_box) = svg_root_transform_and_view_box(dom, style, svg, viewport);
+    hit_children(dom, style, svg, Point::new(x, y), transform, view_box, 0, text, Some(&mut hits));
     hits
 }
 
@@ -1092,6 +1245,7 @@ fn hit_children(
     parent: NodeId,
     point: kurbo::Point,
     parent_transform: kurbo::Affine,
+    view_box: Bounds,
     depth: u8,
     text: Option<&TextHit<'_>>,
     mut all: Option<&mut Vec<NodeId>>,
@@ -1131,11 +1285,10 @@ fn hit_children(
         // clip geometry (a basic shape, a geometry box) is not known here: leave it to the existing
         // viewport hit until it is.
         use style::values::computed::basic_shape::ClipPath;
-        let clip_url = match computed.slow_clone_clip_path() {
-            ClipPath::None => false,
-            ClipPath::Url(_) => true,
-            _ => continue,
-        };
+        let clip_path = computed.slow_clone_clip_path();
+        if !matches!(clip_path, ClipPath::None | ClipPath::Url(_) | ClipPath::Box(_) | ClipPath::Shape(..)) {
+            continue;
+        }
         if computed.get_box().display.is_none() {
             continue;
         }
@@ -1148,7 +1301,13 @@ fn hit_children(
             continue;
         }
         // The clip covers the element and what it contains (SVG 2: Masking, `clip-path`).
-        if clip_url && !inside_clip_path(dom, style, el, &computed, p) {
+        let clipped = match &clip_path {
+            ClipPath::None => true,
+            ClipPath::Url(_) => inside_clip_path(dom, style, el, &computed, p),
+            ClipPath::Box(geometry_box) => inside_clip_box(dom, style, el, geometry_box, view_box, p),
+            ClipPath::Shape(shape, geometry_box) => inside_clip_shape(dom, style, el, shape, geometry_box, view_box, p),
+        };
+        if !clipped {
             continue;
         }
         // A `<use>` instance paints its referenced target translated by `(x, y)` (and hosts a
@@ -1192,8 +1351,17 @@ fn hit_children(
                 }
             }
             let map = size.and_then(|size| view_box_transform(dom, el, size)).map(kurbo::Affine::new);
+            let child_view_box = dom
+                .get_attribute(el, "viewBox")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<svgtypes::ViewBox>().ok())
+                .filter(|vb| vb.w > 0.0 && vb.h > 0.0)
+                .map(|vb| Bounds { min_x: vb.x, min_y: vb.y, max_x: vb.x + vb.w, max_y: vb.y + vb.h })
+                .or_else(|| size.map(|(w, h)| Bounds { min_x: 0.0, min_y: 0.0, max_x: w, max_y: h }))
+                .unwrap_or(view_box);
             transform = transform * kurbo::Affine::translate((x0, y0)) * map.unwrap_or(kurbo::Affine::IDENTITY);
-            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text, all.as_deref_mut()) {
+            if let Some(hit) = hit_children(dom, style, el, point, transform, child_view_box, depth + 1, text, all.as_deref_mut()) {
                 return Some(hit);
             }
             // The viewport container itself, where its `pointer-events: bounding-box` holds the point: the box
@@ -1242,7 +1410,7 @@ fn hit_children(
         // participate in the viewport's painting order.
         let container = matches!(tag, "g" | "a");
         if container {
-            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text, all.as_deref_mut()) {
+            if let Some(hit) = hit_children(dom, style, el, point, transform, view_box, depth + 1, text, all.as_deref_mut()) {
                 return Some(hit);
             }
         }
@@ -1285,7 +1453,7 @@ fn hit_children(
             }
             continue;
         }
-        if let Some(path) = shape_path(dom, el, tag, false, |name| attr(dom, el, name)) {
+        if let Some(path) = shape_path(dom, el, tag, false, |name| len_attr(dom, style, el, name)) {
             if fill
                 && tag != "line"
                 && fill_hit(&path, p, crate::stylo::serialize(&computed, "fill-rule").as_deref() == Some("evenodd"))
@@ -1410,6 +1578,195 @@ fn inside_clip_path(dom: &Dom, style: &StyleEngine, el: NodeId, computed: &style
         }
     }
     false
+}
+
+fn svg_stroke_bounds_for_hit(dom: &Dom, style: &StyleEngine, el: NodeId, depth: u8) -> Option<Bounds> {
+    if depth > 16 {
+        return None;
+    }
+    let tag = dom.tag_name(el).ok()?.to_ascii_lowercase();
+    if matches!(tag.as_str(), "g" | "a" | "switch" | "svg") {
+        let mut acc: Option<Bounds> = None;
+        for c in dom.element_children(el).ok()? {
+            if let Some(mut cb) = svg_stroke_bounds_for_hit(dom, style, c, depth + 1) {
+                if let Some(m) = dom.get_attribute(c, "transform").ok().flatten().and_then(parse_transform) {
+                    cb = transform_bounds(m, cb);
+                }
+                acc = Some(Bounds::union(acc, cb));
+            }
+        }
+        return acc;
+    }
+    let fill_b = bounds(dom, style, &Still, el, depth);
+    let path = shape_path(dom, el, &tag, true, |name| len_attr(dom, style, el, name))?;
+    let stroke_b = style
+        .stylo_style(dom, el)
+        .and_then(|c| stroke_style(&c, path_length_scale(dom, el, &path)))
+        .map(|outline| {
+            use kurbo::Shape as _;
+            let r = kurbo::stroke(path.iter(), &outline, &Default::default(), 0.25).bounding_box();
+            Bounds { min_x: r.x0, min_y: r.y0, max_x: r.x1, max_y: r.y1 }
+        });
+    match (fill_b, stroke_b) {
+        (Some(fb), Some(sb)) => Some(Bounds::union(Some(fb), sb)),
+        (Some(fb), None) => Some(fb),
+        (None, Some(sb)) => Some(sb),
+        (None, None) => None,
+    }
+}
+
+fn clip_reference_bounds(
+    dom: &Dom,
+    style: &StyleEngine,
+    el: NodeId,
+    geometry_box: &style::values::generics::basic_shape::ShapeGeometryBox,
+    view_box: Bounds,
+) -> Option<Bounds> {
+    use style::values::generics::basic_shape::ShapeGeometryBox;
+    match geometry_box {
+        ShapeGeometryBox::ViewBox => Some(view_box),
+        ShapeGeometryBox::StrokeBox => svg_stroke_bounds_for_hit(dom, style, el, 0)
+            .or_else(|| bounds(dom, style, &Still, el, 0)),
+        ShapeGeometryBox::ElementDependent
+        | ShapeGeometryBox::FillBox
+        | ShapeGeometryBox::ShapeBox(_) => bounds(dom, style, &Still, el, 0),
+    }
+}
+
+fn inside_clip_box(
+    dom: &Dom,
+    style: &StyleEngine,
+    el: NodeId,
+    geometry_box: &style::values::generics::basic_shape::ShapeGeometryBox,
+    view_box: Bounds,
+    p: kurbo::Point,
+) -> bool {
+    let Some(b) = clip_reference_bounds(dom, style, el, geometry_box, view_box) else {
+        return false;
+    };
+    p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y
+}
+
+fn inside_clip_shape(
+    dom: &Dom,
+    style: &StyleEngine,
+    el: NodeId,
+    shape: &style::values::computed::basic_shape::BasicShape,
+    geometry_box: &style::values::generics::basic_shape::ShapeGeometryBox,
+    view_box: Bounds,
+    p: kurbo::Point,
+) -> bool {
+    use style::values::computed::{CSSPixelLength, LengthPercentage};
+    use style::values::generics::basic_shape::{
+        FillRule, GenericBasicShape, GenericPathOrShapeFunction, GenericShapeRadius,
+    };
+    use style::values::generics::position::GenericPositionOrAuto;
+    use style_traits::ToCss as _;
+
+    let Some(b) = clip_reference_bounds(dom, style, el, geometry_box, view_box) else {
+        return false;
+    };
+    let w = (b.max_x - b.min_x).max(0.0);
+    let h = (b.max_y - b.min_y).max(0.0);
+    let resolve = |lp: &LengthPercentage, basis: f64| -> f64 {
+        f64::from(lp.resolve(CSSPixelLength::new(basis as f32)).px())
+    };
+    let resolve_pos = |pos: &GenericPositionOrAuto<style::values::computed::Position>| -> (f64, f64) {
+        match pos {
+            GenericPositionOrAuto::Auto => (b.min_x + 0.5 * w, b.min_y + 0.5 * h),
+            GenericPositionOrAuto::Position(p) => (
+                b.min_x + resolve(&p.horizontal, w),
+                b.min_y + resolve(&p.vertical, h),
+            ),
+        }
+    };
+
+    match shape {
+        GenericBasicShape::Rect(inset) => {
+            let y0 = b.min_y + resolve(&inset.rect.0, h);
+            let x1 = b.max_x - resolve(&inset.rect.1, w);
+            let y1 = b.max_y - resolve(&inset.rect.2, h);
+            let x0 = b.min_x + resolve(&inset.rect.3, w);
+            if x1 <= x0 || y1 <= y0 {
+                return false;
+            }
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            let corner = |lp: &style::values::computed::NonNegativeLengthPercentage| {
+                let rx = f64::from(lp.0.resolve(CSSPixelLength::new(rw as f32)).px()).max(0.0);
+                let ry = f64::from(lp.0.resolve(CSSPixelLength::new(rh as f32)).px()).max(0.0);
+                rx.min(ry)
+            };
+            let radii = kurbo::RoundedRectRadii::new(
+                corner(&inset.round.top_left.0.width),
+                corner(&inset.round.top_right.0.width),
+                corner(&inset.round.bottom_right.0.width),
+                corner(&inset.round.bottom_left.0.width),
+            );
+            use kurbo::Shape as _;
+            let path = kurbo::RoundedRect::new(x0, y0, x1, y1, radii).to_path(0.25);
+            fill_hit(&path, p, false)
+        }
+        GenericBasicShape::Circle(circle) => {
+            let (cx, cy) = resolve_pos(&circle.position);
+            let dx = [(cx - b.min_x).abs(), (b.max_x - cx).abs()];
+            let dy = [(cy - b.min_y).abs(), (b.max_y - cy).abs()];
+            let r = match &circle.radius {
+                GenericShapeRadius::Length(lp) => resolve(&lp.0, w.hypot(h) / std::f64::consts::SQRT_2),
+                GenericShapeRadius::ClosestSide => dx[0].min(dx[1]).min(dy[0]).min(dy[1]),
+                GenericShapeRadius::FarthestSide => dx[0].max(dx[1]).max(dy[0]).max(dy[1]),
+                GenericShapeRadius::ClosestCorner => dx[0].min(dx[1]).hypot(dy[0].min(dy[1])),
+                GenericShapeRadius::FarthestCorner => dx[0].max(dx[1]).hypot(dy[0].max(dy[1])),
+            };
+            r > 0.0 && (p.x - cx).hypot(p.y - cy) <= r
+        }
+        GenericBasicShape::Ellipse(ellipse) => {
+            let (cx, cy) = resolve_pos(&ellipse.position);
+            let dx = [(cx - b.min_x).abs(), (b.max_x - cx).abs()];
+            let dy = [(cy - b.min_y).abs(), (b.max_y - cy).abs()];
+            let rx = match &ellipse.semiaxis_x {
+                GenericShapeRadius::Length(lp) => resolve(&lp.0, w),
+                GenericShapeRadius::ClosestSide => dx[0].min(dx[1]),
+                GenericShapeRadius::FarthestSide => dx[0].max(dx[1]),
+                GenericShapeRadius::ClosestCorner => dx[0].min(dx[1]),
+                GenericShapeRadius::FarthestCorner => dx[0].max(dx[1]),
+            };
+            let ry = match &ellipse.semiaxis_y {
+                GenericShapeRadius::Length(lp) => resolve(&lp.0, h),
+                GenericShapeRadius::ClosestSide => dy[0].min(dy[1]),
+                GenericShapeRadius::FarthestSide => dy[0].max(dy[1]),
+                GenericShapeRadius::ClosestCorner => dy[0].min(dy[1]),
+                GenericShapeRadius::FarthestCorner => dy[0].max(dy[1]),
+            };
+            if rx <= 0.0 || ry <= 0.0 {
+                return false;
+            }
+            let nx = (p.x - cx) / rx;
+            let ny = (p.y - cy) / ry;
+            nx * nx + ny * ny <= 1.0
+        }
+        GenericBasicShape::Polygon(polygon) => {
+            let mut path = kurbo::BezPath::new();
+            for (i, pt) in polygon.coordinates.iter().enumerate() {
+                let x = b.min_x + resolve(&pt.0, w);
+                let y = b.min_y + resolve(&pt.1, h);
+                if i == 0 {
+                    path.move_to((x, y));
+                } else {
+                    path.line_to((x, y));
+                }
+            }
+            path.close_path();
+            fill_hit(&path, p, polygon.fill == FillRule::Evenodd)
+        }
+        GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Path(path_fn)) => {
+            let raw = path_fn.path.to_css_string();
+            let path = parse_shape_path(raw.trim().trim_matches('"'));
+            let p_local = kurbo::Point::new(p.x - b.min_x, p.y - b.min_y);
+            fill_hit(&path, p_local, path_fn.fill == FillRule::Evenodd)
+        }
+        GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Shape(_)) => true,
+    }
 }
 
 /// Hit-test HTML descendants inside an SVG `<foreignObject>` in its local coordinate space.

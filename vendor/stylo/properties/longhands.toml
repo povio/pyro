@@ -107,7 +107,7 @@ affects = "layout"
 
 [continue]
 type = "Continue"
-initial = "computed::Continue::Auto"
+initial = "computed::Continue::Normal"
 struct = "box"
 servo_pref = "layout.css.line-clamp.enabled"
 spec = "https://drafts.csswg.org/css-overflow-4/#continue"
@@ -115,8 +115,8 @@ affects = "layout"
 
 [block-ellipsis]
 type = "BlockEllipsisProp"
-initial = "computed::BlockEllipsisProp::None"
-struct = "box"
+initial = "computed::BlockEllipsisProp::NoEllipsis"
+struct = "inherited_box"
 aliases = ["block-overflow"]
 animation_type = "none"
 servo_pref = "layout.css.line-clamp.enabled"
@@ -125,7 +125,7 @@ affects = "layout"
 
 [max-lines]
 type = "MaxLinesProp"
-initial = "computed::MaxLinesProp::None"
+initial = "computed::MaxLinesProp::auto()"
 struct = "box"
 servo_pref = "layout.css.line-clamp.enabled"
 spec = "https://drafts.csswg.org/css-overflow-4/#max-lines"
@@ -1449,6 +1449,14 @@ spec = "https://drafts.csswg.org/css-images/#propdef-image-rendering"
 animation_type = "discrete"
 affects = "paint"
 
+[image-resolution]
+type = "ImageResolution"
+initial = "computed::ImageResolution::initial()"
+struct = "inherited_box"
+spec = "https://drafts.csswg.org/css-images-4/#propdef-image-resolution"
+animation_type = "discrete"
+affects = "paint"
+
 [image-animation]
 type = "ImageAnimation"
 initial = "computed::ImageAnimation::Normal"
@@ -2126,7 +2134,6 @@ affects = "layout"
 type = "PrintColorAdjust"
 initial = "computed::PrintColorAdjust::Economy"
 struct = "inherited_box"
-engine = "gecko"
 aliases = ["color-adjust"]
 spec = "https://drafts.csswg.org/css-color-adjust/#print-color-adjust"
 animation_type = "discrete"
@@ -2139,6 +2146,22 @@ struct = "list"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-content/#propdef-quotes"
 servo_restyle_damage = "rebuild_box"
+affects = "layout"
+
+[bookmark-level]
+type = "BookmarkLevel"
+initial = "computed::BookmarkLevel::None"
+struct = "counters"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-content/#propdef-bookmark-level"
+affects = "layout"
+
+[bookmark-state]
+type = "BookmarkState"
+initial = "computed::BookmarkState::Open"
+struct = "counters"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-content/#propdef-bookmark-state"
 affects = "layout"
 
 [resize]
@@ -2428,6 +2451,14 @@ animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-text/#propdef-text-align-last"
 affects = "layout"
 
+[text-align-all]
+type = "TextAlignAll"
+initial = "computed::text::TextAlignAll::Start"
+struct = "inherited_text"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-text-3/#propdef-text-align-all"
+affects = ""
+
 [text-indent]
 type = "TextIndent"
 initial = "computed::TextIndent::zero()"
@@ -2605,6 +2636,42 @@ struct = "ui"
 extra_prefixes = ["moz", "webkit"]
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-ui-4/#propdef-user-select"
+affects = ""
+
+[nav-down]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-down"
+affects = ""
+
+[nav-left]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-left"
+affects = ""
+
+[nav-right]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-right"
+affects = ""
+
+[nav-up]
+type = "NavDir"
+initial = "computed::NavDir::Auto"
+struct = "ui"
+boxed = true
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#propdef-nav-up"
 affects = ""
 
 [-moz-force-broken-image-icon]
@@ -2928,6 +2995,14 @@ animation_type = "none"
 spec = "Nonstandard"
 affects = "layout"
 
+[-webkit-tap-highlight-color]
+type = "Color"
+initial = "computed::Color::TRANSPARENT_BLACK"
+struct = "inherited_ui"
+ignored_when_colors_disabled = true
+spec = "https://compat.spec.whatwg.org/#the-webkit-tap-highlight-color"
+affects = "paint"
+
 [-webkit-text-fill-color]
 type = "Color"
 initial = "computed_value::T::currentcolor()"
@@ -3007,6 +3082,15 @@ spec = "https://drafts.csswg.org/css-ruby/#ruby-position-property"
 animation_type = "discrete"
 affects = "layout"
 
+[ruby-merge]
+type = "RubyMerge"
+initial = "computed::RubyMerge::Separate"
+struct = "inherited_text"
+servo_pref = "layout.css.ruby.enabled"
+spec = "https://drafts.csswg.org/css-ruby-1/#propdef-ruby-merge"
+animation_type = "discrete"
+affects = ""
+
 [tab-size]
 type = "NonNegativeLengthOrNumber"
 initial = "generics::length::LengthOrNumber::Number(From::from(8.0))"
@@ -3067,7 +3151,7 @@ affects = "layout"
 
 [text-autospace]
 type = "TextAutospace"
-initial = "computed::text::TextAutospace::NO_AUTOSPACE"
+initial = "computed::text::TextAutospace::NORMAL"
 struct = "inherited_text"
 servo_pref = "layout.css.text-autospace.enabled"
 animation_type = "discrete"
@@ -3152,6 +3236,7 @@ type = "Color"
 initial = "computed_value::T::currentcolor()"
 struct = "inherited_text"
 servo_pref = "layout.css.text-emphasis.enabled"
+extra_prefixes = ["webkit"]
 ignored_when_colors_disabled = true
 spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-color"
 affects = "paint"

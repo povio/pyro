@@ -27,29 +27,80 @@ use crate::error::DomResult;
 use crate::node::{NodeId, NIL};
 
 impl Dom {
-    fn is_selectedcontent(&self, i: u32) -> bool {
+    pub(crate) fn is_selectedcontent(&self, i: u32) -> bool {
         self.html_local(i).is_some_and(|l| &**l == "selectedcontent")
     }
 
+    fn has_ancestor_select(&self, node: u32) -> bool {
+        let mut p = self.n(node).parent;
+        while p != NIL {
+            if self.html_local(p) == Some(&local_name!("select")) {
+                return true;
+            }
+            p = self.n(p).parent;
+        }
+        false
+    }
+
+    fn selectedcontent_attr_target(&self, select: u32) -> Option<u32> {
+        let target = self
+            .invoker_target(self.id_of(select), crate::dom::InvokerTarget::SelectedContentElement)
+            .ok()
+            .flatten()?;
+        let sc = self.check(target).ok()?;
+        (self.is_selectedcontent(sc) && !self.has_ancestor_selectedcontent(sc)).then_some(sc)
+    }
+
+    fn has_ancestor_selectedcontent(&self, node: u32) -> bool {
+        let mut p = self.n(node).parent;
+        while p != NIL {
+            if self.is_selectedcontent(p) {
+                return true;
+            }
+            p = self.n(p).parent;
+        }
+        false
+    }
+
     /// The select a selectedcontent shows the option of: its nearest select
-    /// ancestor, none when another selectedcontent comes first (a nested one
-    /// is disabled).
+    /// ancestor (when not inside another selectedcontent or nested select),
+    /// else a `<select>` referencing it via `selectedcontentelement`.
     fn selectedcontent_select(&self, sc: u32) -> u32 {
         let mut p = self.n(sc).parent;
         while p != NIL {
             match self.html_local(p).map(|l| &**l) {
-                Some("select") => return p,
+                Some("select") => {
+                    return if self.has_ancestor_select(p) { NIL } else { p };
+                }
                 Some("selectedcontent") => return NIL,
                 _ => {}
             }
             p = self.n(p).parent;
         }
+        if self.selectedcontent_attr_seen {
+            let root = self.root_idx(sc);
+            let mut cur = self.following_in(root, root);
+            while cur != NIL {
+                if self.html_local(cur) == Some(&local_name!("select"))
+                    && !self.has_ancestor_select(cur)
+                    && self.selectedcontent_attr_target(cur) == Some(sc)
+                {
+                    return cur;
+                }
+                cur = self.following_in(cur, root);
+            }
+        }
         NIL
     }
 
     /// The selectedcontent elements `select` keeps up to date, tree order:
-    /// its descendants outside nested selects and other selectedcontents.
-    fn select_selectedcontents(&self, select: u32) -> Vec<u32> {
+    /// its descendants outside nested selects and other selectedcontents,
+    /// plus any `selectedcontentelement` target
+    /// (none if `select` itself is nested inside another select).
+    pub(crate) fn select_selectedcontents(&self, select: u32) -> Vec<u32> {
+        if self.has_ancestor_select(select) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut cur = self.n(select).first_child;
         while cur != NIL {
@@ -62,6 +113,13 @@ impl Dom {
                 _ => self.n(cur).element().is_some(),
             };
             cur = if descend { self.following_in(cur, select) } else { self.following_skipping(cur, select) };
+        }
+        if self.selectedcontent_attr_seen || !self.invoker_targets.is_empty() {
+            if let Some(sc) = self.selectedcontent_attr_target(select) {
+                if !out.contains(&sc) {
+                    out.push(sc);
+                }
+            }
         }
         out
     }
@@ -107,25 +165,73 @@ impl Dom {
         }
     }
 
-    /// The parser inserted selectedcontent `sc`: it shows no option yet, which its select records
-    /// unless it has recorded one (the parser runs no post-connection steps; its own step clones
-    /// a selected option into it later, `Dom::maybe_clone_option_into_selectedcontent`).
-    pub(crate) fn selectedcontent_parsed(&mut self, sc: u32) {
-        if !self.is_selectedcontent(sc) {
+    /// Fills `sc` with `<div>` wrappers containing clones of each selected
+    /// option's children for `<select multiple>`.
+    fn fill_selectedcontent_multiple(&mut self, select: u32, sc: u32) {
+        let was = std::mem::replace(&mut self.selectedcontent_updating, true);
+        let options = self.selected_options_idx(select);
+        let _: DomResult<()> = (|| {
+            let sc_id = self.id_of(sc);
+            if options.is_empty() {
+                if self.n(sc).first_child != NIL {
+                    self.replace_all(sc_id, None)?;
+                }
+                return Ok(());
+            }
+            let doc = self.id_of(self.n(sc).owner_doc);
+            let fragment = self.create_fragment(doc)?;
+            for opt in options {
+                let div = self.create_element(doc, "div")?;
+                let children: Vec<NodeId> = self.child_idx_iter(opt).map(|c| self.id_of(c)).collect();
+                for child in children {
+                    let clone = self.clone_node(child, true, None)?;
+                    self.append_child(div, clone)?;
+                }
+                self.append_child(fragment, div)?;
+            }
+            self.replace_all(sc_id, Some(fragment))
+        })();
+        self.selectedcontent_updating = was;
+    }
+
+    /// Whether `select` is a `<select multiple>` that updates `<selectedcontent>`
+    /// (dropdown `<select multiple size="1">`, not a multi-select listbox).
+    fn is_multiple_selectedcontent(&self, select: u32) -> bool {
+        self.is_multiple(select) && self.is_select_dropdown_box_idx(select)
+    }
+
+    /// The parser inserted node `n` (`<selectedcontent>` or `<option>`).
+    pub(crate) fn selectedcontent_parsed(&mut self, n: u32) {
+        if self.html_local(n) == Some(&local_name!("option")) {
+            let select = self.option_nearest_ancestor_select(n);
+            if select != NIL && !self.is_multiple(select) {
+                self.update_select_selectedcontent(select, false);
+            }
             return;
         }
-        let select = self.selectedcontent_select(sc);
-        if select == NIL {
+        if !self.is_selectedcontent(n) {
             return;
         }
-        let control = self.n(select).element().and_then(|e| e.control());
-        if !control.is_some_and(|c| c.selectedcontent_option.is_some()) {
-            if let Some(option) = self.selectedcontent_shown_option(select) {
-                self.fill_one_selectedcontent(select, option, sc);
-                self.note_selectedcontent_option(select, option);
-            } else {
+        let select = self.selectedcontent_select(n);
+        if select == NIL || self.is_multiple(select) {
+            if select != NIL {
                 self.note_selectedcontent_option(select, NIL);
             }
+            return;
+        }
+        if let Some(option) = self.selectedcontent_shown_option(select) {
+            self.fill_one_selectedcontent(select, option, n);
+            self.note_selectedcontent_option(select, option);
+        } else {
+            self.note_selectedcontent_option(select, NIL);
+        }
+    }
+
+    /// The parser popped `</select>`: fill `<selectedcontent>`s of a
+    /// `<select multiple size="1">` once all its `<selectedcontent>`s and `<option>`s exist.
+    pub(crate) fn selectedcontent_select_popped(&mut self, select: u32) {
+        if self.html_local(select) == Some(&local_name!("select")) && self.is_multiple_selectedcontent(select) {
+            self.update_select_selectedcontent(select, true);
         }
     }
 
@@ -136,10 +242,33 @@ impl Dom {
         }
     }
 
+    fn set_selectedcontent_flags(&mut self, select: u32, pending: Option<bool>, queued: Option<bool>) {
+        if let Some(e) = self.n_mut(select).element_mut() {
+            let c = e.control_or_insert();
+            if let Some(p) = pending {
+                c.pending_selectedcontent_update = p;
+            }
+            if let Some(q) = queued {
+                c.queued_selectedcontent_update = q;
+            }
+        }
+    }
+
     /// Updates `select`'s selectedcontents to its selected option: always
     /// when `force`, else only when that option is not the one they show.
     pub(crate) fn update_select_selectedcontent(&mut self, select: u32, force: bool) {
         if !self.selectedcontent_seen || self.selectedcontent_updating || select == NIL {
+            return;
+        }
+        self.set_selectedcontent_flags(select, Some(false), Some(false));
+        if self.is_multiple_selectedcontent(select) {
+            self.note_selectedcontent_option(select, NIL);
+            for sc in self.select_selectedcontents(select) {
+                self.fill_selectedcontent_multiple(select, sc);
+                if self.selectedcontent_flushing && !self.selectedcontent_filled_in_flush.contains(&sc) {
+                    self.selectedcontent_filled_in_flush.push(sc);
+                }
+            }
             return;
         }
         let Some(option) = self.selectedcontent_shown_option(select) else { return };
@@ -150,6 +279,9 @@ impl Dom {
         self.note_selectedcontent_option(select, option);
         for sc in self.select_selectedcontents(select) {
             self.fill_selectedcontent(option, sc);
+            if self.selectedcontent_flushing && !self.selectedcontent_filled_in_flush.contains(&sc) {
+                self.selectedcontent_filled_in_flush.push(sc);
+            }
         }
     }
 
@@ -161,17 +293,21 @@ impl Dom {
         Ok(())
     }
 
-    /// Queues a microtask update (see the module documentation).
-    pub(crate) fn queue_selectedcontent_update(&mut self, node: u32, selectedcontent: bool) {
-        if !self.selectedcontent_seen || self.selectedcontent_updating || node == NIL {
+    /// Queues a microtask update for `select` (when `force` is true, updates
+    /// all of `select`'s `<selectedcontent>`s even if `selectedcontent_option`
+    /// matches).
+    pub(crate) fn queue_selectedcontent_update(&mut self, select: u32, force: bool) {
+        if !self.selectedcontent_seen || self.selectedcontent_updating || select == NIL {
             return;
         }
-        let id = self.id_of(node);
-        if self.selectedcontent_pending.contains(&(id, selectedcontent)) {
+        self.set_selectedcontent_flags(select, None, Some(true));
+        let id = self.id_of(select);
+        if let Some(existing) = self.selectedcontent_pending.iter_mut().find(|(n, _)| *n == id) {
+            existing.1 |= force;
             return;
         }
         if self.add_ref(id).is_ok() {
-            self.selectedcontent_pending.push((id, selectedcontent));
+            self.selectedcontent_pending.push((id, force));
             self.touch_hook();
         }
     }
@@ -181,21 +317,19 @@ impl Dom {
         !self.selectedcontent_pending.is_empty()
     }
 
-    /// Runs the updates queued for a microtask: a moved selectedcontent is
-    /// filled from the select it is in now, a select whose options changed
-    /// is updated when its selected option changed.
+    /// Runs the updates queued for a microtask: only updates `select` if
+    /// `queued_selectedcontent_update` is still set (not superseded by a
+    /// synchronous update).
     pub fn run_selectedcontent_updates(&mut self) {
-        for (id, selectedcontent) in std::mem::take(&mut self.selectedcontent_pending) {
+        for (id, force) in std::mem::take(&mut self.selectedcontent_pending) {
             if let Ok(i) = self.check(id) {
-                if selectedcontent {
-                    let select = self.selectedcontent_select(i);
-                    if select != NIL {
-                        if let Some(option) = self.selectedcontent_shown_option(select) {
-                            self.fill_one_selectedcontent(select, option, i);
-                        }
-                    }
-                } else {
-                    self.update_select_selectedcontent(i, false);
+                let still_queued = self
+                    .n(i)
+                    .element()
+                    .and_then(|e| e.control())
+                    .is_some_and(|c| c.queued_selectedcontent_update);
+                if still_queued {
+                    self.update_select_selectedcontent(i, force);
                 }
             }
             self.release(id);
@@ -237,43 +371,80 @@ impl Dom {
         false
     }
 
-    /// After `nodes` were inserted into `parent`: options joining a select
-    /// ask it for a reset, and the selectedcontents that became connected run
-    /// their post-connection steps.
+    /// After `nodes` were inserted into `parent`: connected insertions defer
+    /// updates to post-connection steps (`selectedcontent_post_connection` and
+    /// `option_post_connection` in tree order with `<script>`); disconnected
+    /// insertions update the disconnected `<select>` immediately.
     pub(crate) fn selectedcontent_after_insert(&mut self, nodes: &[u32], parent: u32, connected: bool) {
-        if self.selectedcontent_updating {
+        if self.selectedcontent_updating || !connected {
             return;
         }
         let select = self.select_for_options_under(parent);
         if select != NIL && nodes.iter().any(|&k| self.subtree_has_option(k)) {
-            self.update_select_selectedcontent(select, false);
+            self.set_selectedcontent_flags(select, Some(true), None);
         }
-        if !connected {
+    }
+
+    /// Marks the start of a post-connection flush batch in `flush_mutation_events`.
+    pub fn begin_selectedcontent_flush(&mut self) {
+        self.selectedcontent_flushing = true;
+        self.selectedcontent_filled_in_flush.clear();
+    }
+
+    /// Clears the per-flush-batch deduplication set at the end of `flush_iframes`.
+    pub fn clear_selectedcontent_filled_in_flush(&mut self) {
+        self.selectedcontent_flushing = false;
+        self.selectedcontent_filled_in_flush.clear();
+    }
+
+    /// Post-connection step for `<selectedcontent>` (`IframeChange::SelectedContent`).
+    pub fn selectedcontent_post_connection(&mut self, sc: NodeId) {
+        let Ok(sc) = self.check(sc) else { return };
+        if !self.selectedcontent_seen || self.selectedcontent_updating || !self.is_connected_idx(sc) {
             return;
         }
-        let mut inserted = Vec::new();
-        for &k in nodes {
-            let mut cur = k;
-            while cur != NIL {
-                if self.is_selectedcontent(cur) {
-                    inserted.push(self.id_of(cur));
-                }
-                cur = self.following_in(cur, k);
-            }
+        if self.selectedcontent_filled_in_flush.contains(&sc) {
+            return;
         }
-        for id in inserted {
-            // An earlier one's filling can have taken this one out.
-            let Ok(sc) = self.check(id) else { continue };
-            if !self.is_connected_idx(sc) {
-                continue;
-            }
-            let select = self.selectedcontent_select(sc);
-            if select == NIL {
-                continue;
-            }
-            if let Some(option) = self.selectedcontent_shown_option(select) {
-                self.fill_one_selectedcontent(select, option, sc);
-            }
+        let select = self.selectedcontent_select(sc);
+        if select == NIL {
+            return;
+        }
+        let (pending, queued) = self
+            .n(select)
+            .element()
+            .and_then(|e| e.control())
+            .map(|c| (c.pending_selectedcontent_update, c.queued_selectedcontent_update))
+            .unwrap_or((false, false));
+        if queued {
+            return;
+        }
+        if pending {
+            self.update_select_selectedcontent(select, false);
+        } else if self.is_multiple_selectedcontent(select) {
+            self.fill_selectedcontent_multiple(select, sc);
+        } else if let Some(option) = self.selectedcontent_shown_option(select) {
+            self.fill_one_selectedcontent(select, option, sc);
+        }
+    }
+
+    /// Post-connection step for `<option>` (`IframeChange::Option`).
+    pub fn option_post_connection(&mut self, opt: NodeId) {
+        let Ok(opt) = self.check(opt) else { return };
+        if !self.selectedcontent_seen || self.selectedcontent_updating || !self.is_connected_idx(opt) {
+            return;
+        }
+        let select = self.option_nearest_ancestor_select(opt);
+        if select == NIL {
+            return;
+        }
+        let pending = self
+            .n(select)
+            .element()
+            .and_then(|e| e.control())
+            .is_some_and(|c| c.pending_selectedcontent_update);
+        if pending {
+            self.update_select_selectedcontent(select, false);
         }
     }
 
@@ -302,8 +473,9 @@ impl Dom {
             self.queue_selectedcontent_update(select, false);
         }
         for (sc, old) in before {
-            if self.selectedcontent_select(sc) != old {
-                self.queue_selectedcontent_update(sc, true);
+            let new_select = self.selectedcontent_select(sc);
+            if new_select != old && new_select != NIL {
+                self.queue_selectedcontent_update(new_select, true);
             }
         }
     }
@@ -311,12 +483,26 @@ impl Dom {
     /// After attribute `local` of `i` changed: one that can change a
     /// select's selectedness asks it for a reset.
     pub(crate) fn selectedcontent_after_attr(&mut self, i: u32, local: &str) {
-        let select = match (self.html_local(i).map(|l| &**l), local) {
-            (Some("select"), "multiple" | "size") => i,
-            (Some("option"), "selected" | "disabled") => self.option_nearest_ancestor_select(i),
-            (Some("optgroup"), "disabled") => self.select_for_options_under(i),
-            _ => return,
-        };
-        self.update_select_selectedcontent(select, false);
+        match (self.html_local(i).map(|l| &**l), local) {
+            (Some("select"), "selectedcontentelement") => {
+                self.update_select_selectedcontent(i, true);
+            }
+            (Some("selectedcontent"), "id") if self.selectedcontent_attr_seen => {
+                let select = self.selectedcontent_select(i);
+                if select != NIL {
+                    self.update_select_selectedcontent(select, true);
+                }
+            }
+            (Some("select"), "multiple" | "size") => self.update_select_selectedcontent(i, false),
+            (Some("option"), "selected" | "disabled") => {
+                let select = self.option_nearest_ancestor_select(i);
+                self.update_select_selectedcontent(select, false);
+            }
+            (Some("optgroup"), "disabled") => {
+                let select = self.select_for_options_under(i);
+                self.update_select_selectedcontent(select, false);
+            }
+            _ => {}
+        }
     }
 }

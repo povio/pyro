@@ -204,15 +204,19 @@ pub(crate) fn take_sprite_hrefs() -> Vec<String> {
     SPRITE_HREFS.with(|h| std::mem::take(&mut *h.borrow_mut()))
 }
 
-fn create(m: &mut DocumentMutator<'_>, kind: &TreeKind) -> NodeId {
+fn create_with_key(m: &mut DocumentMutator<'_>, key: u64, kind: &TreeKind) -> NodeId {
     note_sprite(kind);
-    match kind {
+    let id = match kind {
         TreeKind::Text(t) => m.create_text_node(t),
         TreeKind::Element { name, attrs } => m.create_element(
             name.clone(),
             attrs.iter().map(|(name, value)| Attribute { name: name.clone(), value: value.clone() }).collect(),
         ),
+    };
+    if (key >> 62) == 1 {
+        m.doc.mark_adopted_stylesheet(id, true);
     }
+    id
 }
 
 #[inline]
@@ -280,10 +284,8 @@ fn key_of_in(keys: &[(NodeId, u64)], id: NodeId) -> Option<u64> {
 
 fn children_match(doc: &BaseDocument, keys: &[(NodeId, u64)], id: NodeId, want: &[u64]) -> bool {
     let Some(node) = doc.get_node(id) else { return false };
-    if node.children.len() != want.len() {
-        return false;
-    }
-    node.children.iter().zip(want).all(|(&cid, &wkey)| key_of_in(keys, cid) == Some(wkey))
+    // Preserve unkeyed synthetic children created by blitz-dom (e.g. button `<input>` label text).
+    node.children.iter().filter_map(|&cid| key_of_in(keys, cid)).eq(want.iter().copied())
 }
 
 impl Mirror {
@@ -327,7 +329,7 @@ impl Mirror {
                 if lookup_node(&dom_slots, &extra_nodes, n.key).is_some() {
                     return Err(Rebuild::Malformed);
                 }
-                let id = create(&mut m, &n.kind);
+                let id = create_with_key(&mut m, n.key, &n.kind);
                 ids.push(id);
                 match n.parent {
                     TOP => top_ids.push(id),
@@ -377,6 +379,18 @@ impl Mirror {
         };
         mirror.debug_check_keys();
         Ok(mirror)
+    }
+
+    pub(crate) fn apply_canvas_placeholders(&mut self, placeholders: &[(u64, (u32, u32))]) {
+        if placeholders.is_empty() {
+            return;
+        }
+        let mut m = self.doc.mutate();
+        for &(key, size) in placeholders {
+            if let Some(id) = lookup_node(&self.dom_slots, &self.extra_nodes, key) {
+                m.set_canvas_placeholder_size(id, Some(size));
+            }
+        }
     }
 
     /// Builds the document directly from a zero-copy `Dom::visit_render_tree` stream
@@ -443,6 +457,9 @@ impl Mirror {
                             })
                             .collect();
                         let id = m.create_element(name.clone(), blitz_attrs);
+                        if (key >> 62) == 1 {
+                            m.doc.mark_adopted_stylesheet(id, true);
+                        }
                         (key, parent, id)
                     }
                 };
@@ -706,20 +723,52 @@ impl Mirror {
         if let Some(id) = lookup_node(&self.dom_slots, &self.extra_nodes, key) {
             return Some(id);
         }
-        if (key >> 59) == 0 {
+        if (key >> 54) == 0 {
             return None;
         }
-        // pyro: a `::before` / `::after` box, by its element's key with the pseudo-element in the
-        // top two bits (pyro-dom `snapshot::pseudo_render_key`).
-        let base_key = key & !(3 << 62);
-        let element = self.node(base_key)?;
-        let node = self.doc.get_node(element)?;
-        node.element_data()?;
-        match key >> 62 {
-            1 => node.before(),
-            2 => node.after(),
-            _ => None,
+        // pyro: a `::before` / `::after` / `::scroll-button(...)` / `::marker` / `::scroll-marker`
+        // box, by its element's key with the pseudo-element in the top bits (pyro-dom `snapshot::pseudo_render_key`).
+        let tag = key >> 62;
+        if tag != 0 {
+            let base_key = key & !(3 << 62);
+            let element = self.node(base_key)?;
+            let node = self.doc.get_node(element)?;
+            node.element_data()?;
+            return match tag {
+                1 => node.before(),
+                2 => node.after(),
+                3 => node.picker(),
+                _ => None,
+            };
         }
+        let sb_tag = (key >> 59) & 7;
+        if sb_tag >= 4 {
+            let base_key = key & !(7 << 59);
+            let element = self.node(base_key)?;
+            let node = self.doc.get_node(element)?;
+            return node.scroll_buttons().and_then(|buttons| buttons[(sb_tag - 4) as usize]);
+        }
+        let ext_tag = (key >> 54) & 0x1f;
+        if ext_tag >= 8 {
+            let base_key = key & !(0x1f << 54);
+            let element = self.node(base_key)?;
+            let node = self.doc.get_node(element)?;
+            let marker_of = |id: NodeId| {
+                self.doc
+                    .get_node(id)?
+                    .element_data()
+                    .and_then(|e| e.marker_combined_box.or(e.marker_style))
+            };
+            return match ext_tag {
+                8 => marker_of(element),
+                9 => marker_of(node.before()?),
+                10 => marker_of(node.after()?),
+                11 => node.scroll_marker(),
+                12 => node.scroll_marker_group(),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// The key of the mirrored Blitz node `id`.
@@ -956,6 +1005,9 @@ impl Mirror {
         }
         for key in &scratch.removed {
             if let Some(id) = lookup_node(dom_slots, extra_nodes, *key) {
+                if (*key >> 62) == 1 {
+                    m.doc.mark_adopted_stylesheet(id, false);
+                }
                 set_key(keys, dom_slots, extra_nodes, id, None);
             }
         }
@@ -966,7 +1018,7 @@ impl Mirror {
             match lookup_node(dom_slots, extra_nodes, n.key) {
                 None => {
                     scratch.created.insert(n.key);
-                    let id = create(&mut m, &n.kind);
+                    let id = create_with_key(&mut m, n.key, &n.kind);
                     set_key(keys, dom_slots, extra_nodes, id, Some(n.key));
                     mutations += 1;
                 }
@@ -985,14 +1037,14 @@ impl Mirror {
         // A replaced node keeps its key: its parent's key list looks the same.
         let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
         if *old_top != top || renewed(&top) {
-            mutations += reorder(&mut m, root, &top, dom_slots, extra_nodes);
+            mutations += reorder(&mut m, root, &top, keys, dom_slots, extra_nodes);
             *old_top = top.clone();
         }
         for n in new {
             let want = scratch.kids.get(&n.key).unwrap_or(&empty);
             let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
             if !children_match(m.doc, keys, id, want) || renewed(want) {
-                mutations += reorder(&mut m, id, want, dom_slots, extra_nodes);
+                mutations += reorder(&mut m, id, want, keys, dom_slots, extra_nodes);
             }
         }
 
@@ -1174,7 +1226,7 @@ impl Mirror {
                     for n in sub {
                         match lookup_node(dom_slots, extra_nodes, n.key) {
                             None => {
-                                let id = create(&mut m, &n.kind);
+                                let id = create_with_key(&mut m, n.key, &n.kind);
                                 set_key(keys, dom_slots, extra_nodes, id, Some(n.key));
                                 mutations += 1;
                             }
@@ -1197,7 +1249,7 @@ impl Mirror {
                             dropped.push((old, Some(n.key)));
                         }
                         if old_kids != want || !want.is_empty() {
-                            mutations += reorder(&mut m, id, &want, dom_slots, extra_nodes);
+                            mutations += reorder(&mut m, id, &want, keys, dom_slots, extra_nodes);
                         }
                     }
                     // The parent's own list.
@@ -1218,7 +1270,7 @@ impl Mirror {
                             m.doc.root_node().id
                         }
                     };
-                    mutations += reorder(&mut m, pid, kids, dom_slots, extra_nodes);
+                    mutations += reorder(&mut m, pid, kids, keys, dom_slots, extra_nodes);
                     if parent.is_none() {
                         top.clone_from(kids);
                     }
@@ -1500,11 +1552,13 @@ fn reorder(
     m: &mut DocumentMutator<'_>,
     parent: NodeId,
     want: &[u64],
+    keys: &[(NodeId, u64)],
     dom_slots: &[(u32, NodeId)],
     extra_nodes: &FxHashMap<u64, NodeId>,
 ) -> u32 {
     let want: Vec<NodeId> = want.iter().map(|&k| lookup_node(dom_slots, extra_nodes, k).expect("entry")).collect();
-    let have = m.child_ids(parent);
+    // Only manage mirrored (keyed) children; leave blitz-dom's unkeyed synthetic children (e.g. button labels) untouched.
+    let have: Vec<NodeId> = m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect();
     if have == want {
         return 0;
     }
@@ -1552,7 +1606,10 @@ fn reorder(
         m.remove_node(id);
         ops += 1;
     }
-    debug_assert_eq!(m.child_ids(parent).as_slice(), want.as_slice());
+    debug_assert_eq!(
+        m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect::<Vec<_>>(),
+        want
+    );
     ops
 }
 
@@ -1627,10 +1684,12 @@ mod reorder_tests {
             let mut m = doc.mutate();
             let parent = m.create_element(blitz_dom::qual_name!("div"), vec![]);
             m.append_children(root, &[parent]);
+            let mut keys = Vec::new();
+            let mut dom_slots = Vec::new();
             let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
             let mut entry = |m: &mut DocumentMutator<'_>, key: u64| {
                 let id = m.create_element(blitz_dom::qual_name!("span"), vec![]);
-                extra_nodes.insert(key, id);
+                set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(key));
                 id
             };
             // Children 0..5 and 9 (dropped); 7 is new.
@@ -1639,8 +1698,8 @@ mod reorder_tests {
             entry(&mut m, 7);
             let mut want: Vec<u64> = perm.iter().map(|&k| k as u64).collect();
             want.insert(2, 7);
-            let ops = reorder(&mut m, parent, &want, &[], &extra_nodes);
-            let ids: Vec<NodeId> = want.iter().map(|k| extra_nodes[k]).collect();
+            let ops = reorder(&mut m, parent, &want, &keys, &dom_slots, &extra_nodes);
+            let ids: Vec<NodeId> = want.iter().map(|&k| lookup_node(&dom_slots, &extra_nodes, k).unwrap()).collect();
             assert_eq!(m.child_ids(parent).to_vec(), ids, "{perm:?}");
             assert!(m.doc.get_node(old[5]).unwrap().parent.is_none(), "dropped child detached");
             let at: Vec<Option<usize>> = perm.iter().map(|&k| Some(k)).collect();
@@ -1662,11 +1721,13 @@ mod reorder_tests {
         let mut m = doc.mutate();
         let html = m.create_element(blitz_dom::qual_name!("html"), vec![]);
         m.append_children(root, &[html]);
+        let mut keys = Vec::new();
+        let mut dom_slots = Vec::new();
         let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
         let mut entry = |m: &mut DocumentMutator<'_>, key: u64, tag: &str| {
             let name = QualName::new(None, blitz_dom::ns!(html), tag.into());
             let id = m.create_element(name, vec![]);
-            extra_nodes.insert(key, id);
+            set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(key));
             id
         };
         let parent = entry(&mut m, 0, "div");
@@ -1681,7 +1742,7 @@ mod reorder_tests {
         assert_eq!(doc.focused_node(), Some(moved));
 
         let mut m = doc.mutate();
-        reorder(&mut m, parent, &[2, 3], &[], &extra_nodes);
+        reorder(&mut m, parent, &[2, 3], &keys, &dom_slots, &extra_nodes);
         assert_eq!(m.child_ids(parent).to_vec(), vec![moved, stays]);
         assert!(m.doc.get_node(leaving).unwrap().parent.is_none());
         drop(m);

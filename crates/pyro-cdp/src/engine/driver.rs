@@ -3468,6 +3468,11 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
         "mark" => "mark",
         "math" => "math",
         "menu" | "ol" | "ul" => "list",
+        "menubar" => if dom.is_menu_tree_violating(id) { "list" } else { "menubar" },
+        "menulist" => if dom.is_menu_tree_violating(id) { "list" } else { "menu" },
+        "menuitem" => if dom.is_menu_tree_violating(id) { "listitem" } else { "menuitem" },
+        "menuitemcheckbox" => if dom.is_menu_tree_violating(id) { "checkbox" } else { "menuitemcheckbox" },
+        "menuitemradio" => if dom.is_menu_tree_violating(id) { "radio" } else { "menuitemradio" },
         "meter" => "meter",
         "nav" => "navigation",
         "optgroup" => "group",
@@ -3758,6 +3763,7 @@ struct Names<'a> {
     /// ASCII whitespace is white space (a no-break space belongs to the name), whitespace-only text between
     /// inline elements is kept, and the native sources Chromium has beyond Playwright's apply.
     chrome: bool,
+    aria_owns: std::cell::OnceCell<(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>)>,
 }
 
 impl Names<'_> {
@@ -3948,6 +3954,16 @@ impl Names<'_> {
         }
         // 2I: title.
         self.visited.borrow_mut().insert(id);
+        // AccName 1.3 #comp_name_from_heading: `alertdialog`, `article`, `dialog`
+        // fall back to the first visible `heading` descendant in DFS order.
+        if self.chrome
+            && opts.target == Target::Own
+            && matches!(role, "alertdialog" | "article" | "dialog")
+        {
+            if let Some(name) = self.name_from_heading(id, opts) {
+                return name;
+            }
+        }
         if !matches!(role, "presentation" | "none") || tag == "iframe" {
             if let Some(title) = attr(dom, id, "title").filter(|t| !self.blank(t)) {
                 return title.to_owned();
@@ -4066,6 +4082,14 @@ impl Names<'_> {
             ),
             // Playwright has no branch for <meter> / <progress>: their labels
             // never name them; they fall through to content and title.
+            // Chromium's AX tree (`self.chrome`) names labelable <meter>/<progress>
+            // from their associated <label>s.
+            "meter" | "progress" if self.chrome && !has_labelledby => {
+                if let Some(name) = from_labels() {
+                    return Some(name);
+                }
+                None
+            }
             "select" if !has_labelledby => Some(from_labels().or_else(|| attr_text("title")).unwrap_or_default()),
             "fieldset" if !has_labelledby => {
                 Some(child_named("legend").or_else(|| attr_text("title")).unwrap_or_default())
@@ -4166,29 +4190,73 @@ impl Names<'_> {
 
     /// The children of `id` in the flat tree (Chromium names shadow content as it renders): an open shadow root
     /// replaces its host's children, a `<slot>` shows the nodes assigned to it, or its own children as the
-    /// fallback.
+    /// fallback, with `aria-owns` relocations applied.
+    fn aria_owns_map(&self) -> &(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>) {
+        self.aria_owns.get_or_init(|| {
+            let mut owns: HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>> = Default::default();
+            let mut relocated = FxHashSet::default();
+            let style = self.layout.style();
+            for owner in elements(self.dom, self.doc) {
+                if aria_attr(self.dom, owner, "aria-owns").is_none() {
+                    continue;
+                }
+                if hidden_for_aria(self.dom, self.layout, owner, true) {
+                    continue;
+                }
+                for target in id_refs(self.dom, self.doc, owner, "aria-owns").unwrap_or_default() {
+                    if target == owner || self_and_ancestors(self.dom, owner).any(|a| a == target) {
+                        continue;
+                    }
+                    let hidden_all = self_and_ancestors(self.dom, target).any(|a| style.has_display_none(self.dom, a))
+                        || style.has_visibility_hidden_inherited(self.dom, target);
+                    if hidden_all {
+                        continue;
+                    }
+                    if relocated.insert(target) {
+                        owns.entry(owner).or_default().push(target);
+                    }
+                }
+            }
+            (owns, relocated)
+        })
+    }
+
     fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
         let dom = self.dom;
-        if let Some(sr) = open_shadow_root(dom, id) {
-            return dom.children(sr).into_iter().flatten().collect();
-        }
-        if local(dom, id) == Some("slot") {
+        let mut kids = if let Some(sr) = open_shadow_root(dom, id) {
+            dom.children(sr).into_iter().flatten().collect()
+        } else if local(dom, id) == Some("slot") {
             let assigned = dom.assigned_nodes(id, false).unwrap_or_default();
-            if !assigned.is_empty() {
-                return assigned;
-            }
+            if !assigned.is_empty() { assigned } else { dom.children(id).into_iter().flatten().collect() }
+        } else {
+            dom.children(id).into_iter().flatten().collect()
+        };
+        let (owns, relocated) = self.aria_owns_map();
+        if !relocated.is_empty() {
+            kids.retain(|c| !relocated.contains(c));
         }
-        dom.children(id).into_iter().flatten().collect()
+        if let Some(owned) = owns.get(&id) {
+            kids.extend(owned.iter().copied());
+        }
+        kids
     }
 
     /// Playwright's `innerAccumulatedElementText`: child text with a space
     /// around every child that is not `display:inline` (and `<br>`).
     fn inner_text(&self, id: NodeId, opts: NameOpts) -> String {
         let dom = self.dom;
-        // Generated `::before` / `::after` text counts (Playwright's
+        // Generated `::marker` / `::before` / `::after` text counts (Playwright's
         // `getPseudoContent`); the element's own `content` alternative text
         // replaces its children.
-        let mut out = self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::Before);
+        let mut out = if self.chrome
+            && role_of_str(dom, id) == Some("listitem")
+            && self.layout.computed_style_value(dom, id, "display").contains("list-item")
+        {
+            self.layout.pseudo_name_content(dom, id, &pyro_dom::stylo::PseudoElement::Marker, true)
+        } else {
+            String::new()
+        };
+        out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::Before));
         if let Some(content) = self.layout.style().css_content(dom, id, None) {
             out.push_str(&content);
             out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
@@ -4215,6 +4283,29 @@ impl Names<'_> {
         }
         out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
         out
+    }
+
+    /// AccName 1.3 `#comp_name_from_heading`: first non-hidden `heading`
+    /// descendant in DFS order.
+    fn name_from_heading(&self, root: NodeId, opts: NameOpts) -> Option<String> {
+        let dom = self.dom;
+        let mut stack: Vec<NodeId> = self.flat_children(root).into_iter().rev().collect();
+        while let Some(c) = stack.pop() {
+            if dom.node_type(c).ok() != Some(pyro_dom::NodeType::Element) {
+                continue;
+            }
+            if hidden_for_aria(dom, self.layout, c, false) {
+                continue;
+            }
+            if role_of_str(dom, c) == Some("heading") {
+                let name = self.alternative(c, NameOpts { target: Target::Own, ..opts });
+                if !self.blank(&name) {
+                    return Some(name);
+                }
+            }
+            stack.extend(self.flat_children(c).into_iter().rev());
+        }
+        None
     }
 }
 
@@ -4303,6 +4394,7 @@ impl Names<'_> {
                 && !has_aria_labelledby(dom, id)
                 && aria_attr(dom, id, "aria-label").is_none()
                 && dom.shadow_root(id).ok().flatten().is_none()
+                && aria_attr(dom, id, "aria-owns").is_none()
                 && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
             {
                 let mut children = dom.children(id).into_iter().flatten();
@@ -4337,7 +4429,7 @@ fn name_in(
     if name_prohibited(role, chrome) {
         return String::new();
     }
-    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome };
+    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome, aria_owns: std::cell::OnceCell::new() };
     names.name_for(id, role, false)
 }
 
@@ -5918,6 +6010,7 @@ impl Locator {
                             visited: RefCell::new(visited_set),
                             pseudo_content: &pseudo_content,
                             chrome: false,
+                            aria_owns: std::cell::OnceCell::new(),
                         };
                         let got = names.name_for(el, Some(&role), !self.include_hidden);
                         visited_set = names.visited.into_inner();

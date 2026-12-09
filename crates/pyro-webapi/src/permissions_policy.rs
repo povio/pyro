@@ -47,11 +47,12 @@ pub enum DefaultAllowlist {
 /// The features pyro knows (those a gate or a test names), with their default allowlists as Chrome
 /// has them. A feature not here is not policy-controlled: [`feature_allowed`] says yes.
 const FEATURES: &[(&str, DefaultAllowlist)] = {
-    use DefaultAllowlist::{Delegated, SelfOrigin, Star};
+    use DefaultAllowlist::{SelfOrigin, Star};
     &[
         ("accelerometer", SelfOrigin),
         ("ambient-light-sensor", SelfOrigin),
         ("autoplay", SelfOrigin),
+        ("battery", SelfOrigin),
         ("bluetooth", SelfOrigin),
         ("camera", SelfOrigin),
         // Client Hints: delegation of the hints is the Accept-CH lane's; here a header or `allow` that refuses a hint
@@ -83,8 +84,11 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("compute-pressure", SelfOrigin),
         ("cross-origin-isolated", SelfOrigin),
         ("deferred-fetch", SelfOrigin),
+        ("deferred-fetch-minimal", Star),
         ("digital-credentials-create", SelfOrigin),
         ("digital-credentials-get", SelfOrigin),
+        ("direct-sockets", SelfOrigin),
+        ("direct-sockets-multicast", SelfOrigin),
         ("display-capture", SelfOrigin),
         ("encrypted-media", SelfOrigin),
         ("focus-without-user-activation", Star),
@@ -111,9 +115,10 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("screen-wake-lock", SelfOrigin),
         ("serial", SelfOrigin),
         ("storage-access", Star),
+        ("sub-apps", SelfOrigin),
         ("sync-xhr", Star),
         ("tools", SelfOrigin),
-        ("unload", Delegated),
+        ("unload", Star),
         ("usb", SelfOrigin),
         ("vertical-scroll", Star),
         ("web-share", SelfOrigin),
@@ -198,6 +203,9 @@ struct Declared {
 pub struct PermissionsPolicy {
     /// The document's origin (ASCII serialization); `None` when opaque.
     origin: Option<String>,
+    /// The top-level document's origin (ASCII serialization), inherited by nested frames for
+    /// Client Hints delegation.
+    top_origin: Option<String>,
     /// Features the inherited policy disables.
     disabled: Vec<&'static str>,
     /// Features the container's `allow` attribute delegated to this document by name (not by a
@@ -223,7 +231,11 @@ struct Verdict {
 impl PermissionsPolicy {
     /// The policy of a top-level document at `origin`: nothing inherited.
     pub fn top_level(origin: Option<String>) -> Self {
-        Self { origin, ..Self::default() }
+        Self { top_origin: origin.clone(), origin, ..Self::default() }
+    }
+
+    pub(crate) fn disabled_features(&self) -> &[&'static str] {
+        &self.disabled
     }
 
     /// "Is feature enabled in document for origin" for the document's own origin.
@@ -367,9 +379,16 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
             None => match name {
                 "fullscreen" if container.allowfullscreen => true,
                 "payment" if container.allowpaymentrequest => true,
+                // Autoplay's declared policy (`Permissions-Policy: autoplay=*`) delegates to
+                // child frames even when the container omits `allow="autoplay"`.
+                "autoplay" if parent_policy.declared.contains_key("autoplay") => true,
                 _ => match default {
                     DefaultAllowlist::Star => true,
-                    DefaultAllowlist::SelfOrigin => container.parent_origin.is_some() && container.parent_origin == child_origin,
+                    DefaultAllowlist::SelfOrigin => {
+                        container.parent_origin.is_some()
+                            && container.parent_origin == child_origin
+                            && container.declared_origin.is_none_or(|d| Some(d) == child_origin)
+                    }
                     DefaultAllowlist::Delegated => false,
                 },
             },
@@ -397,11 +416,63 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
     );
     PermissionsPolicy {
         origin: child_origin.map(str::to_owned),
+        top_origin: parent_policy.top_origin.clone(),
         disabled,
         delegated,
         unload_explicitly_disabled,
         ..PermissionsPolicy::default()
     }
+}
+
+/// Computes the inherited permissions policy for a `SharedWorker` constructed by `parent` at
+/// `worker_url` with `SharedWorkerOptions.allow`. Returns `Err(())` if `allow` requests
+/// delegating a feature to the worker's origin that `parent`'s policy forbids.
+pub(crate) fn shared_worker_policy(
+    parent: &PageDom,
+    worker_url: &pyro_net::Url,
+    allow: Option<&str>,
+) -> Result<PermissionsPolicy, ()> {
+    shared_worker_policy_from(&parent.permissions_policy.borrow(), worker_url, allow)
+}
+
+fn shared_worker_policy_from(
+    parent_policy: &PermissionsPolicy,
+    worker_url: &pyro_net::Url,
+    allow: Option<&str>,
+) -> Result<PermissionsPolicy, ()> {
+    let worker_origin = worker_url.origin();
+    let child_origin = worker_origin.is_tuple().then(|| worker_origin.ascii_serialization());
+    let src_in_sandbox = (worker_url.scheme() == "data").then_some(child_origin.is_none());
+    let parent_origin = parent_policy.origin.as_deref();
+    let allow_str = allow.unwrap_or("");
+    let mut disabled = Vec::new();
+    for &(name, default) in FEATURES {
+        let parent_allows = parent_policy.enabled(name)
+            && parent_policy
+                .declared
+                .get(name)
+                .map_or(true, |d| d.allowlist.matches(child_origin.as_deref(), parent_origin, false));
+        match container_allows_in(
+            name,
+            Some(allow_str),
+            parent_origin,
+            child_origin.as_deref(),
+            child_origin.as_deref(),
+            src_in_sandbox,
+        ) {
+            Some(true) if !parent_allows => return Err(()),
+            Some(true) => {}
+            Some(false) => disabled.push(name),
+            None if parent_allows && default == DefaultAllowlist::Star => {}
+            None => disabled.push(name),
+        }
+    }
+    Ok(PermissionsPolicy {
+        origin: child_origin,
+        top_origin: parent_policy.top_origin.clone(),
+        disabled,
+        ..PermissionsPolicy::default()
+    })
 }
 
 fn explicit_unload_disabled(
@@ -729,7 +800,28 @@ pub(crate) fn denied_client_hints(page: &PageDom) -> Option<std::sync::Arc<Vec<S
 /// names no `ch-*` feature, a nested frame's policy is its container's business, or the origin is opaque).
 pub fn client_hint_delegation(page: &PageDom) -> Option<std::sync::Arc<pyro_net::HintDelegation>> {
     let policy = page.permissions_policy.borrow();
-    if !policy.declared.keys().any(|k| k.starts_with("ch-")) || page.is_nested_frame() {
+    if page.is_nested_frame() {
+        let top_origin = policy.top_origin.clone()?;
+        let own_origin = policy.origin.clone()?;
+        let features: Vec<(String, bool, Vec<String>)> = policy
+            .delegated
+            .iter()
+            .filter(|name| name.starts_with("ch-") && !policy.disabled.contains(name))
+            .map(|&name| {
+                if let Some(d) = policy.declared.get(name) {
+                    let mut origins = d.allowlist.origins.clone();
+                    if d.allowlist.self_origin && !origins.contains(&own_origin) {
+                        origins.push(own_origin.clone());
+                    }
+                    (name.to_owned(), d.allowlist.star, origins)
+                } else {
+                    (name.to_owned(), false, vec![own_origin.clone()])
+                }
+            })
+            .collect();
+        return (!features.is_empty()).then(|| std::sync::Arc::new(pyro_net::HintDelegation { top_origin, features }));
+    }
+    if !policy.declared.keys().any(|k| k.starts_with("ch-")) {
         return None;
     }
     let top_origin = policy.origin.clone()?;
@@ -756,10 +848,7 @@ pub fn check_feature(s: &Scope<'_>, page: &Rc<PageDom>, feature: &str) -> bool {
 fn report_violation(s: &Scope<'_>, page: &Rc<PageDom>, feature: &str, disposition: &str, report_to: Option<String>) {
     let url = crate::csp_report::strip_url_for_report(&page.document_url());
     // The calling script's location, from the innermost page frame of the stack (reporting.js).
-    let location = crate::reporting::MODULE
-        .helper(s, page, "callerSource", &[])
-        .ok()
-        .and_then(|v| v.as_string())
+    let location = crate::reporting::caller_source_json(s, page, &url)
         .and_then(|text| serde_json::from_str::<Json>(&text).ok())
         .and_then(|v| match v {
             Json::Object(o) => Some(o),
@@ -867,7 +956,11 @@ fn frame_policy_snapshot(page: &PageDom, node: NodeId) -> PermissionsPolicy {
             "payment" if allowpaymentrequest => true,
             _ => match default {
                 DefaultAllowlist::Star => true,
-                DefaultAllowlist::SelfOrigin => parent_origin.is_some() && parent_origin == child_origin.as_deref(),
+                DefaultAllowlist::SelfOrigin => {
+                    parent_origin.is_some()
+                        && parent_origin == child_origin.as_deref()
+                        && declared_origin.as_deref().is_none_or(|d| Some(d) == child_origin.as_deref())
+                }
                 DefaultAllowlist::Delegated => false,
             },
         });
@@ -898,6 +991,7 @@ fn frame_policy_snapshot(page: &PageDom, node: NodeId) -> PermissionsPolicy {
     );
     PermissionsPolicy {
         origin: child_origin,
+        top_origin: parent_policy.top_origin.clone(),
         disabled,
         delegated: Vec::new(),
         declared,
@@ -1062,5 +1156,27 @@ mod tests {
         assert!(policy.allows_feature_js("camera", Some("https://other.test:8443")));
         assert!(!policy.allows_feature_js("camera", Some("https://other.test:9000")));
         assert!(policy.allows_feature_js("microphone", Some("https://a.test:9000")));
+    }
+
+    #[test]
+    fn shared_worker_allow_option_and_connect_matching() {
+        let mut parent = PermissionsPolicy::top_level(A.map(str::to_owned));
+        parent.declared = parse_header("serial=(), hid=(self)");
+        let same_origin = url::Url::parse("blob:https://a.test/1").unwrap();
+        let data_url = url::Url::parse("data:text/javascript,").unwrap();
+
+        assert!(shared_worker_policy_from(&parent, &same_origin, Some("serial")).is_err());
+        assert!(shared_worker_policy_from(&parent, &data_url, Some("hid")).is_err());
+        assert!(shared_worker_policy_from(&parent, &same_origin, Some("hid")).is_ok());
+        assert!(shared_worker_policy_from(&parent, &data_url, Some("usb")).is_ok());
+
+        let open = PermissionsPolicy::top_level(A.map(str::to_owned));
+        let p_ab = shared_worker_policy_from(&open, &same_origin, Some("serial; usb")).unwrap();
+        let p_ba = shared_worker_policy_from(&open, &same_origin, Some("usb; serial")).unwrap();
+        let p_a = shared_worker_policy_from(&open, &same_origin, Some("serial")).unwrap();
+        let p_geo = shared_worker_policy_from(&open, &same_origin, Some("geolocation")).unwrap();
+        assert_eq!(p_ab.disabled_features(), p_ba.disabled_features());
+        assert_ne!(p_ab.disabled_features(), p_a.disabled_features());
+        assert_ne!(p_ab.disabled_features(), p_geo.disabled_features());
     }
 }

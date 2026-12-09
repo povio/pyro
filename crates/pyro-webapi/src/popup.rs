@@ -146,9 +146,13 @@ pub struct PopupState {
     /// The origin and document base URL of the document that asked this popup to navigate to an
     /// `about:blank` URL (`popup.location`, `window.open`), taken by that navigation's commit.
     navigator_about_base: RefCell<Option<(String, String, String)>>,
+    /// The inherited COOP response of the document that asked this popup to navigate to `about:blank`.
+    navigator_coop: RefCell<Option<(String, Box<dyn std::any::Any>)>>,
     /// Cached BarProp objects of the popup's last attached document so they stay reachable with
     /// `visible === false` after the popup is closed and discarded.
     bar_props: RefCell<Option<Rc<RefCell<[Option<pyro_js::Persistent>; 6]>>>>,
+    /// True when `window.open("about:blank")` explicitly requested an `about:blank` navigation.
+    explicit_blank: Cell<bool>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -194,10 +198,23 @@ impl PopupState {
                 .unwrap_or_else(|_| "about:blank".to_owned());
             (url.to_owned(), navigator.navigation_initiator_origin(), base)
         });
+        *self.navigator_coop.borrow_mut() = if blank {
+            navigator.hooks().and_then(|h| h.blank_navigation_coop()).map(|c| (url.to_owned(), c))
+        } else {
+            None
+        };
     }
 
     /// The popup's live document, if the page exists (and the opener may still reach it).
     pub(crate) fn page(&self) -> Option<Rc<PageDom>> {
+        if self.severed.get() {
+            return None;
+        }
+        self.page.borrow().upgrade().filter(|p| !p.is_disposed() && !p.is_detached())
+    }
+
+    /// The popup's document while its realm may still be lingering after close.
+    pub(crate) fn lingering_page(&self) -> Option<Rc<PageDom>> {
         if self.severed.get() {
             return None;
         }
@@ -226,7 +243,9 @@ impl PopupTicket {
             document_pip: Cell::new(false),
             navigator_csp: RefCell::new(None),
             navigator_about_base: RefCell::new(None),
+            navigator_coop: RefCell::new(None),
             bar_props: RefCell::new(None),
+            explicit_blank: Cell::new(false),
         });
         (Rc::new(Self(state.clone())), state)
     }
@@ -238,6 +257,14 @@ impl PopupTicket {
     /// The popup committed `url`.
     pub fn set_url(&self, url: &str) {
         *self.0.url.borrow_mut() = url.to_owned();
+    }
+
+    pub fn note_explicit_blank(&self) {
+        self.0.explicit_blank.set(true);
+    }
+
+    pub fn explicit_blank(&self) -> bool {
+        self.0.explicit_blank.get()
     }
 
     /// The browsing context name the popup was opened with ("" for `_blank`).
@@ -318,6 +345,7 @@ impl PopupTicket {
     pub fn clear_navigator_csp(&self) {
         self.0.navigator_csp.borrow_mut().take();
         self.0.navigator_about_base.borrow_mut().take();
+        self.0.navigator_coop.borrow_mut().take();
     }
 
     /// The origin and document base URL of the document that asked the popup to navigate to `url`
@@ -325,6 +353,13 @@ impl PopupTicket {
     pub fn take_navigator_about_base(&self, url: &str) -> Option<(String, String)> {
         let (noted, origin, base) = self.0.navigator_about_base.borrow_mut().take()?;
         (noted == url).then_some((origin, base))
+    }
+
+    /// The inherited COOP response of the document that asked the popup to navigate to `url`
+    /// (`about:blank`), spent on commit.
+    pub fn take_navigator_coop(&self, url: &str) -> Option<Box<dyn std::any::Any>> {
+        let (noted, coop) = self.0.navigator_coop.borrow_mut().take()?;
+        (noted == url).then_some(coop)
     }
 }
 
@@ -396,17 +431,34 @@ impl PopupData {
         };
         let parsed = pyro_net::Url::parse(&resolved)
             .map_err(|_| JsError::dom("SyntaxError", format!("'{url}' is not a valid URL.")))?;
-        // A javascript: URL would run the opener's script in the popup's
-        // document, which the popup's origin or CSP may not allow.
+        // A javascript: URL runs in the popup's document if same-origin and allowed by both
+        // initiator and target CSP.
         if parsed.scheme() == "javascript" {
             if !self.popup.is_closed() && self.same_origin() {
                 let initiator = incumbent.as_ref().unwrap_or(&self.page);
-                if crate::csp::NavigationInitiator::of(initiator).allows_javascript_url(&resolved) {
+                let mut allowed = crate::csp::NavigationInitiator::of(initiator).allows_javascript_url(&resolved);
+                if allowed {
                     if let Some(target) = self.popup.page() {
                         if !Rc::ptr_eq(initiator, &target) {
-                            let _ = crate::csp::NavigationInitiator::of(&target).allows_javascript_url(&resolved);
+                            allowed = crate::csp::NavigationInitiator::of(&target).allows_javascript_url(&resolved);
                         }
                     }
+                }
+                if allowed {
+                    self.popup.note_navigator(initiator, &resolved);
+                    let command = document_pip_command(
+                        &self.popup,
+                        PopupCommand::OpenNamed {
+                            url: resolved,
+                            referrer: initiator.client_referrer().map(Into::into),
+                            policy: initiator.referrer_policy(),
+                            initiator: initiator.navigation_initiator_origin(),
+                        },
+                    );
+                    if command == PopupCommand::Close {
+                        self.popup.closed.set(true);
+                    }
+                    self.page.popup_command(self.popup.clone(), command);
                 }
             }
             return Ok(());
@@ -429,6 +481,11 @@ impl PopupData {
             // `Request` (four crates). A placeholder referrer URL would leak into COOP reports.
             // A Picture-in-Picture window closes rather than show another document.
             let nav_doc = incumbent.as_deref().unwrap_or(&self.page);
+            let user_activated = nav_doc.window_open_user_gesture()
+                || self.popup.page().is_some_and(|p| p.window_open_user_gesture());
+            if let Some(target) = self.popup.page() {
+                target.set_next_navigation_user_activated(user_activated);
+            }
             self.popup.note_navigator(nav_doc, &resolved);
             let command = document_pip_command(
                 &self.popup,
@@ -460,7 +517,7 @@ impl PopupData {
             // Same origin-domain AND the same Document-Isolation-Policy: documents of one origin
             // with different isolation are different agent clusters and never reach into each other
             // (matching `frames_same_origin_domain`).
-            if page.document_isolation() != self.page.document_isolation() {
+            if (page.document_isolation() != 0) != (self.page.document_isolation() != 0) {
                 return false;
             }
             if page.origin_keyed() || self.page.origin_keyed() {
@@ -480,8 +537,14 @@ impl PopupData {
                 _ => false,
             };
         }
-        // No document of its own (yet): only a tuple origin can be compared.
+        // No document of its own (yet): an unattached initial about:blank popup shares its
+        // creator's origin unless sandboxed opaque; otherwise only a tuple origin can be compared.
         let url = self.popup.url.borrow();
+        if !self.popup.attached.get()
+            && url.split(['?', '#']).next().is_some_and(|b| b.eq_ignore_ascii_case("about:blank"))
+        {
+            return (self.popup.sandbox.get() & 1) == 0 && !self.page.popups_sandboxed();
+        }
         pyro_net::Url::parse(&url).is_ok_and(|u| {
             let origin = u.origin();
             origin.is_tuple() && self.opener_origin() == Some(origin.ascii_serialization())
@@ -522,7 +585,7 @@ impl PopupData {
     fn forward_any_origin<'s>(&self, s: &Scope<'s>, name: &str) -> JsResult<Option<Value<'s>>> {
         let Some(page) = self.popup.page() else { return Ok(None) };
         let Some(realm) = page.main_world_realm() else { return Ok(None) };
-        let scope = realm.scope()?;
+        let Ok(scope) = realm.scope() else { return Ok(None) };
         let value = scope.global().get(name)?;
         Ok(Some(s.rehome(value)))
     }
@@ -530,7 +593,7 @@ impl PopupData {
     /// A Window member of the popup's real global, brought into `s`'s realm.
     fn forward<'s>(&self, s: &Scope<'s>, name: &str) -> JsResult<Option<Value<'s>>> {
         let Some((_, realm)) = self.reachable_page()? else { return Ok(None) };
-        let scope = realm.scope()?;
+        let Ok(scope) = realm.scope() else { return Ok(None) };
         let value = scope.global().get(name)?;
         Ok(Some(s.rehome(value)))
     }
@@ -599,21 +662,28 @@ impl PopupData {
         let sender = self.page.origin_key();
         // Matched by origin key: an opaque opener's "/" reaches only a popup of that same opaque
         // origin (its initial about:blank), not one that navigated to another opaque origin.
-        let (message, wanted, options) = crate::window_message::post_message_args(s, a, &sender)?;
+        let call = crate::window_message::post_message_args(s, a, &sender)?;
         // Clone even when the message will be dropped (errors are reported
         // regardless of the target).
-        let message = crate::structured_clone::encode_message(s, message, options)?;
+        let message = crate::structured_clone::encode_message(s, call.message, call.options)?;
+        crate::window_message::consume_delegated_activation(s, call.delegate.as_deref());
         let Some(page) = self.popup.page() else { return Ok(()) };
-        if !wanted.allows(&page.origin_key()) {
+        if !call.target_origin.allows(&page.origin_key()) {
             return Ok(());
         }
-        deliver_message(&page, message, sender);
+        deliver_message(&page, message, sender, call.delegate, call.activation);
         Ok(())
     }
 }
 
 /// Fires a `message` event with `message` at `page`'s window, as a task.
-pub(crate) fn deliver_message(page: &Rc<PageDom>, message: crate::structured_clone::WireMessage, origin: String) {
+pub(crate) fn deliver_message(
+    page: &Rc<PageDom>,
+    message: crate::structured_clone::WireMessage,
+    origin: String,
+    delegate: Option<String>,
+    activation: Option<(bool, bool)>,
+) {
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
         let Some(page) = weak.upgrade() else { return };
@@ -622,6 +692,9 @@ pub(crate) fn deliver_message(page: &Rc<PageDom>, message: crate::structured_clo
         }
         let (Some(window), Some(realm)) = (page.window_target(), page.main_world_realm()) else { return };
         let Ok(scope) = realm.scope() else { return };
+        if delegate.as_deref() == Some("fullscreen") {
+            page.grant_delegated_fullscreen();
+        }
         // HTML "window post message steps": `source` is the poster's WindowProxy as the popup sees
         // it, i.e. the popup's `window.opener` (null once the opener is gone or was cleared).
         let popup = Rc::downgrade(&page);
@@ -630,7 +703,15 @@ pub(crate) fn deliver_message(page: &Rc<PageDom>, message: crate::structured_clo
                 Some(hooks) => hooks.opener_window(s),
                 None => Ok(s.null()),
             });
-        crate::message_channel::fire_wire_message_from(&scope, &page, window, &message, Some(origin), Some(source));
+        crate::message_channel::fire_wire_message_with_activation(
+            &scope,
+            &page,
+            window,
+            &message,
+            Some(origin),
+            Some(source),
+            activation,
+        );
     }));
 }
 
@@ -653,11 +734,20 @@ pub(crate) fn wrap_popup<'s>(s: &Scope<'s>, page: &Rc<PageDom>, popup: &Rc<Popup
     }
     let data = PopupData::new(page, popup.clone());
     let target = s.function("", move |s, _, _| match data.reachable_page() {
-        Ok(Some((_, realm))) => {
-            let scope = realm.scope()?;
-            Ok(s.rehome(scope.global().value()))
+        Ok(Some((_, realm))) if !realm.is_disposed() => match realm.scope() {
+            Ok(scope) => Ok(s.rehome(scope.global().value())),
+            Err(_) => Ok(s.null()),
+        },
+        Ok(_) => {
+            if let Some(p) = data.popup.lingering_page().filter(|p| p.origin_key() == data.page.origin_key()) {
+                if let Some(realm) = p.main_world_realm() {
+                    if let Ok(scope) = realm.scope() {
+                        return Ok(s.rehome(scope.global().value()));
+                    }
+                }
+            }
+            Ok(s.null())
         }
-        Ok(None) => Ok(s.null()),
         // Cross origin: the popup's origin, which what is handed out is kept by.
         Err(_) => {
             // By origin key: two different opaque origins keep different objects.
@@ -777,13 +867,20 @@ impl JsClass for PopupWindow {
             |_s, d, v| {
                 // Checked before any state changes (the proxy refuses a
                 // cross-origin write before it gets here).
+                if d.popup.is_discarded() || d.popup.is_closed() {
+                    if v.is_null() {
+                        d.popup.opener_cleared.set(true);
+                    }
+                    return Ok(());
+                }
                 let reachable = d.reachable_page()?;
                 if v.is_null() {
                     d.popup.opener_cleared.set(true);
                 }
                 if let Some((_, realm)) = reachable {
-                    let scope = realm.scope()?;
-                    scope.global().set("opener", scope.rehome(v))?;
+                    if let Ok(scope) = realm.scope() {
+                        let _ = scope.global().set("opener", scope.rehome(v));
+                    }
                 }
                 Ok(())
             },
@@ -981,6 +1078,14 @@ pub(crate) fn document_pip_command(popup: &PopupState, command: PopupCommand) ->
 pub(crate) fn find_named_popup(page: &Rc<PageDom>, name: &str) -> Option<(Rc<PageDom>, Rc<PopupState>)> {
     let mut visited = vec![page.id()];
     let mut queue = std::collections::VecDeque::from([page.clone()]);
+    if let Some(hooks) = page.hooks() {
+        for peer in hooks.browsing_context_group_pages() {
+            if !visited.contains(&peer.id()) {
+                visited.push(peer.id());
+                queue.push_back(peer);
+            }
+        }
+    }
     while let Some(current) = queue.pop_front() {
         let entries: Vec<(String, Rc<PopupState>)> = current.popups.borrow().clone();
         for (initial_name, popup) in entries {

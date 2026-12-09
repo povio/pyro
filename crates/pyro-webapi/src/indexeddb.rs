@@ -71,6 +71,7 @@ struct Server {
 struct Remote {
     thread: std::thread::ThreadId,
     poster: Option<RemotePoster>,
+    owner: crate::page::BfCacheOwner,
 }
 
 #[derive(Default)]
@@ -248,42 +249,46 @@ impl Namespace {
             .collect()
     }
 
+    fn release_realm_locked(server: &mut Server, handle: u64, wakes: &mut Vec<(u64, String)>) {
+        server.realms.remove(&handle);
+        for dbs in server.origins.values_mut() {
+            let mut gone = Vec::new();
+            for (name, db) in dbs.iter_mut() {
+                let before = (db.conns.len(), db.locks.len(), db.busy);
+                db.conns.retain(|c| c.realm != handle);
+                db.watchers.retain(|&w| w != handle);
+                let txs: Vec<u64> = db.locks.iter().filter(|l| l.realm == handle).map(|l| l.tx).collect();
+                for tx in txs {
+                    db.rollback(tx);
+                }
+                if db.busy == Some(handle) {
+                    if let Some(upgrade) = db.upgrade.take() {
+                        db.changes.remove(&upgrade.tx);
+                        db.version = upgrade.old_version;
+                        db.stores = upgrade.old_stores;
+                    }
+                    db.busy = None;
+                }
+                if before != (db.conns.len(), db.locks.len(), db.busy) {
+                    wakes.extend(db.watchers.iter().map(|&w| (w, name.clone())));
+                }
+                if db.version == 0 && db.conns.is_empty() && db.busy.is_none() {
+                    gone.push(name.clone());
+                }
+            }
+            for name in gone {
+                dbs.remove(&name);
+            }
+        }
+    }
+
     /// Drops a realm (its document went away): closes its connections,
     /// rolls back its transactions and upgrades, and wakes waiting realms.
     fn release_realm(&self, handle: u64) {
         let mut wakes = Vec::new();
         {
             let mut server = self.lock();
-            server.realms.remove(&handle);
-            for dbs in server.origins.values_mut() {
-                let mut gone = Vec::new();
-                for (name, db) in dbs.iter_mut() {
-                    let before = (db.conns.len(), db.locks.len(), db.busy);
-                    db.conns.retain(|c| c.realm != handle);
-                    db.watchers.retain(|&w| w != handle);
-                    let txs: Vec<u64> = db.locks.iter().filter(|l| l.realm == handle).map(|l| l.tx).collect();
-                    for tx in txs {
-                        db.rollback(tx);
-                    }
-                    if db.busy == Some(handle) {
-                        if let Some(upgrade) = db.upgrade.take() {
-                            db.changes.remove(&upgrade.tx);
-                            db.version = upgrade.old_version;
-                            db.stores = upgrade.old_stores;
-                        }
-                        db.busy = None;
-                    }
-                    if before != (db.conns.len(), db.locks.len(), db.busy) {
-                        wakes.extend(db.watchers.iter().map(|&w| (w, name.clone())));
-                    }
-                    if db.version == 0 && db.conns.is_empty() && db.busy.is_none() {
-                        gone.push(name.clone());
-                    }
-                }
-                for name in gone {
-                    dbs.remove(&name);
-                }
-            }
+            Self::release_realm_locked(&mut server, handle, &mut wakes);
             let wakes: Vec<_> =
                 wakes.into_iter().filter_map(|(w, n)| Some((server.realms.get(&w)?.clone(), w, n))).collect();
             drop(server);
@@ -797,7 +802,14 @@ fn factory_module<'s>(s: &Scope<'s>, factory: Object<'s>, data: &FactoryData) ->
             // asynchronously. A dead generation cannot receive new events.
             return Ok(object);
         }
-        server.realms.insert(handle, Remote { thread: std::thread::current().id(), poster: page.remote_poster() });
+        server.realms.insert(
+            handle,
+            Remote {
+                thread: std::thread::current().id(),
+                poster: page.remote_poster(),
+                owner: page.bfcache_owner(),
+            },
+        );
     }
     REALMS.with(|r| {
         r.borrow_mut().insert(
@@ -1309,20 +1321,53 @@ fn natives<'s>(
         let name = a.get(0).to_string()?;
         let old = a.get(1).to_number()? as u64;
         let new = if a.get(2).is_null() { None } else { Some(a.get(2).to_number()? as u64) };
-        let targets: Vec<(Remote, u64, u64)> = {
-            let server = ctx.namespace.lock();
-            let db = server.origins.get(&ctx.origin).and_then(|d| d.get(&name));
-            db.map(|db| {
-                db.conns
-                    .iter()
-                    .filter(|c| c.realm != ctx.handle)
-                    .filter_map(|c| Some((server.realms.get(&c.realm)?.clone(), c.realm, c.id)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let (targets, wakes): (Vec<(Remote, u64, u64)>, Vec<(Remote, u64, String)>) = {
+            let mut server = ctx.namespace.lock();
+            let bfcached_realms: Vec<u64> = server
+                .origins
+                .get(&ctx.origin)
+                .and_then(|d| d.get(&name))
+                .map(|db| {
+                    db.conns
+                        .iter()
+                        .filter(|c| c.realm != ctx.handle)
+                        .map(|c| c.realm)
+                        .filter(|realm| {
+                            server
+                                .realms
+                                .get(realm)
+                                .is_some_and(|r| r.owner.evict_if_bfcached("indexeddb-version-change"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut wake_keys = Vec::new();
+            for realm in bfcached_realms {
+                Namespace::release_realm_locked(&mut server, realm, &mut wake_keys);
+            }
+            let targets = server
+                .origins
+                .get(&ctx.origin)
+                .and_then(|d| d.get(&name))
+                .map(|db| {
+                    db.conns
+                        .iter()
+                        .filter(|c| c.realm != ctx.handle)
+                        .filter_map(|c| Some((server.realms.get(&c.realm)?.clone(), c.realm, c.id)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let wakes = wake_keys
+                .into_iter()
+                .filter_map(|(w, n)| Some((server.realms.get(&w)?.clone(), w, n)))
+                .collect();
+            (targets, wakes)
         };
         for (remote, realm, conn) in targets {
             deliver(&remote, realm, Message::VersionChange { conn, old, new });
+        }
+        for (remote, realm, db_name) in wakes {
+            deliver(&remote, realm, Message::Wake(db_name));
         }
         Ok(s.undefined())
     })?;

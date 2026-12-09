@@ -146,7 +146,17 @@
 
   function convertPointFromNode(self, init, from, opts) {
     const p = point(init);
-    const [x, y] = apply(conversion(self, from, opts), p.x, p.y);
+    opts = dictionary(opts, 'ConvertCoordinateOptions');
+    const fromBox = boxType(opts.fromBox, 'fromBox'), toBox = boxType(opts.toBox, 'toBox');
+    const source = geometry(from, self), target = geometry(self, from);
+    const isPseudo = o => o != null && typeof o === 'object' && !('nodeType' in o);
+    if ((source === null && isPseudo(from)) || (target === null && isPseudo(self)))
+      return null;
+    if (source === null || target === null)
+      throw new DOMException('The node has no box to convert coordinates of.', 'NotFoundError');
+    const back = invert(boxMatrix(target, toBox));
+    const m = back === null ? [NaN, NaN, NaN, NaN, NaN, NaN] : mul(back, boxMatrix(source, fromBox));
+    const [x, y] = apply(m, p.x, p.y);
     return new DOMPoint(x, y, p.z, p.w);
   }
   function convertQuadFromNode(self, init, from, opts) {

@@ -50,6 +50,7 @@ thread_local! {
     static FORM_EXEC_STATES: RefCell<FxHashMap<u64, FormExecState>> = RefCell::new(FxHashMap::default());
     static DECLARATIVE_SYNC_QUEUED: RefCell<rustc_hash::FxHashSet<u64>> = RefCell::new(rustc_hash::FxHashSet::default());
     static DIRTY_DECL_FORMS: RefCell<FxHashMap<u64, Vec<NodeId>>> = RefCell::new(FxHashMap::default());
+    static TOOL_LOOKUPS: RefCell<FxHashMap<u64, (WeakRealm, Persistent)>> = RefCell::new(FxHashMap::default());
 }
 
 fn remember_page(page: &Rc<PageDom>) {
@@ -534,9 +535,77 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     )?;
 
     native.set_atom(
+        "setToolLookup",
+        s.function("setToolLookup", |s, _, a| {
+            if let Ok(page) = crate::target::page_of(s) {
+                let cb = Persistent::new(s, a.get(0));
+                let realm = s.realm().downgrade();
+                TOOL_LOOKUPS.with(|map| {
+                    let mut map = map.borrow_mut();
+                    map.retain(|_, (r, _)| r.upgrade().is_some());
+                    map.insert(page.id(), (realm, cb));
+                });
+            }
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
+        "getToolData",
+        s.function("getToolData", |s, _, a| {
+            let Some(obj) = a.get(0).as_object() else { return Ok(s.null()) };
+            let lookups: Vec<(WeakRealm, Persistent)> = TOOL_LOOKUPS.with(|map| {
+                let mut map = map.borrow_mut();
+                map.retain(|_, (r, _)| r.upgrade().is_some());
+                map.values().map(|(r, cb)| (r.clone(), cb.clone())).collect()
+            });
+            for (weak_realm, cb) in lookups {
+                let Some(realm) = weak_realm.upgrade() else { continue };
+                let Ok(ts) = realm.scope() else { continue };
+                let Some(f) = cb.get(&ts).as_object() else { continue };
+                let Ok(res) = f.call(None, &[ts.rehome(obj.value())]) else { continue };
+                let Some(arr) = res.as_object() else { continue };
+                let Ok(tp_v) = arr.get_index(0) else { continue };
+                let Ok(ti_v) = arr.get_index(1) else { continue };
+                let Ok(orig_v) = arr.get_index(2) else { continue };
+                let Ok(name_v) = arr.get_index(3) else { continue };
+                let tp = tp_v.to_number().unwrap_or(0.0) as u64;
+                let ti = ti_v.to_number().unwrap_or(0.0);
+                let origin = orig_v.as_string().unwrap_or_default();
+                let name = name_v.as_string().unwrap_or_default();
+                let out = s.object();
+                out.set_atom("targetPageId", s.number(tp as f64))?;
+                out.set_atom("toolId", s.number(ti))?;
+                out.set_atom("origin", s.string(&origin))?;
+                out.set_atom("name", s.string(&name))?;
+                return Ok(out.value());
+            }
+            Ok(s.null())
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
+        "entryPageId",
+        s.function("entryPageId", |s, _, _| {
+            let entry = pyro_js::entry_realm();
+            let id = entry
+                .as_ref()
+                .and_then(|r| r.scope().ok())
+                .and_then(|es| crate::target::page_of(&es).ok())
+                .or_else(|| crate::target::page_of(s).ok())
+                .map_or(0, |p| p.id());
+            Ok(s.number(id as f64))
+        })?
+        .value(),
+    )?;
+
+    native.set_atom(
         "windowProxyById",
         s.function("windowProxyById", |s, _, a| {
             let id = a.get(0).to_number().unwrap_or(0.0) as u64;
+            let caller_hint = a.get(1).to_number().unwrap_or(0.0) as u64;
             let Some(page) = page_by_id(id) else { return Ok(s.null()) };
             if !page.is_fully_active() {
                 return Ok(s.null());
@@ -546,6 +615,17 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                     if let Ok(caller_page) = crate::target::page_of(&es) {
                         if caller_page.id() != page.id() {
                             if let Ok(Some(proxy)) = crate::popup::popup_window_proxy(&es, &caller_page, &page) {
+                                return Ok(s.rehome(proxy));
+                            }
+                        }
+                    }
+                }
+            }
+            if caller_hint != 0 && caller_hint != page.id() {
+                if let Some(caller_page) = page_by_id(caller_hint) {
+                    if let Some(realm) = caller_page.main_world_realm() {
+                        if let Ok(cs) = realm.scope() {
+                            if let Ok(Some(proxy)) = crate::popup::popup_window_proxy(&cs, &caller_page, &page) {
                                 return Ok(s.rehome(proxy));
                             }
                         }

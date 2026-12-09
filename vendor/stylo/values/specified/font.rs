@@ -665,6 +665,7 @@ impl ToComputedValue for FontFamily {
                 families: list.clone(),
                 is_system_font: false,
                 is_initial: false,
+                tree_scope: context.font_tree_scope(),
             },
             FontFamily::System(_) => self.compute_system(context),
         }
@@ -2130,7 +2131,32 @@ impl From<MozScriptSizeMultiplier> for f32 {
 }
 
 /// A specified value for the `line-height` property.
-pub type LineHeight = GenericLineHeight<NonNegativeNumber, NonNegativeLengthPercentage>;
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
+#[repr(C, u8)]
+#[typed(todo_derive_fields)]
+pub enum LineHeight {
+    /// `normal`
+    Normal,
+    /// `<number>`
+    Number(NonNegativeNumber),
+    /// `<length-percentage>`
+    Length(NonNegativeLengthPercentage),
+    /// A system font's line-height (`normal` at computed time).
+    #[cfg(feature = "servo")]
+    #[css(skip)]
+    System(SystemFont),
+}
+
+impl LineHeight {
+    /// Returns `normal`.
+    #[inline]
+    pub fn normal() -> Self {
+        Self::Normal
+    }
+
+    #[cfg(feature = "servo")]
+    system_font_methods!(LineHeight);
+}
 
 /// Parses a line height <number> value. Percentages in <number>-typed calc expressions
 /// are allowed in the `line-height` property, relative to the computed value of 1em.
@@ -2151,14 +2177,14 @@ fn parse_line_height_number(
 impl Parse for LineHeight {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         if let Ok(v) = input.try_parse(|input| parse_line_height_number(context, input)) {
-            return Ok(GenericLineHeight::Number(v));
+            return Ok(LineHeight::Number(v));
         }
         if let Ok(v) = input.try_parse(|input| NonNegativeLengthPercentage::parse(context, input)) {
-            return Ok(GenericLineHeight::Length(v));
+            return Ok(LineHeight::Length(v));
         }
         let ident = input.expect_ident()?;
         match_ignore_ascii_case! { &ident,
-            "normal" => Ok(GenericLineHeight::Normal),
+            "normal" => Ok(LineHeight::Normal),
             _ => Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
         }
     }
@@ -2198,8 +2224,10 @@ impl ToComputedValue for LineHeight {
     #[inline]
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
         match self {
-            GenericLineHeight::Normal => GenericLineHeight::Normal,
-            GenericLineHeight::Number(number) => {
+            LineHeight::Normal => GenericLineHeight::Normal,
+            #[cfg(feature = "servo")]
+            LineHeight::System(..) => GenericLineHeight::Normal,
+            LineHeight::Number(number) => {
                 let value = match number.as_calc() {
                     None => number.to_computed_value(context).0,
                     Some(calc) => {
@@ -2223,7 +2251,7 @@ impl ToComputedValue for LineHeight {
                 };
                 GenericLineHeight::Number(NonNegative(value))
             },
-            GenericLineHeight::Length(non_negative_lp) => {
+            LineHeight::Length(non_negative_lp) => {
                 let result = match non_negative_lp.0 {
                     LengthPercentage::Length(ref length) => {
                         resolve_line_height_length(context, *length)
@@ -2247,12 +2275,12 @@ impl ToComputedValue for LineHeight {
     #[inline]
     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
         match *computed {
-            GenericLineHeight::Normal => GenericLineHeight::Normal,
+            GenericLineHeight::Normal => LineHeight::Normal,
             GenericLineHeight::Number(ref number) => {
-                GenericLineHeight::Number(NonNegativeNumber::from_computed_value(number))
+                LineHeight::Number(NonNegativeNumber::from_computed_value(number))
             },
             GenericLineHeight::Length(ref length) => {
-                GenericLineHeight::Length(NoCalcLength::from_computed_value(&length.0).into())
+                LineHeight::Length(NoCalcLength::from_computed_value(&length.0).into())
             },
         }
     }

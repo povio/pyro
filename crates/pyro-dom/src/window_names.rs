@@ -38,9 +38,9 @@ pub fn window_name_hash(units: impl Iterator<Item = u16>) -> u64 {
     units.fold(0xcbf29ce484222325, |h, u| (h ^ u64::from(u)).wrapping_mul(0x100000001b3))
 }
 
-/// Whether this element's `name` attribute names it on the Window. An iframe or
-/// frame names its child window (its target name), which the caller resolves, as
-/// an object or embed with one does.
+/// Whether this element's `name` attribute names it on the Window (HTML
+/// "named access on the Window object"): `embed`, `form`, `img` and `object`.
+/// An `iframe` or `frame` is exposed only via its child navigable's target name.
 pub(crate) fn named_by_name(e: &ElementData) -> bool {
     // Atoms compare as integers: asked of every node entering a tree.
     use markup5ever::local_name;
@@ -49,8 +49,6 @@ pub(crate) fn named_by_name(e: &ElementData) -> bool {
             e.name.local,
             local_name!("embed")
                 | local_name!("form")
-                | local_name!("frame")
-                | local_name!("iframe")
                 | local_name!("img")
                 | local_name!("object")
         )
@@ -214,16 +212,30 @@ impl Dom {
         WindowNames { gen, version: self.version(), walked, hashes, built, exact: FxHashMap::default() }
     }
 
-    fn add_window_names(&self, node: u32, hashes: &mut FxHashSet<u64>) {
-        let Some(e) = self.n(node).element() else { return };
+    fn element_has_window_name(&self, node: u32) -> bool {
+        let Some(e) = self.n(node).element() else { return false };
+        if e.id().is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+        named_by_name(e)
+            && e.attr_local(&markup5ever::local_name!("name"))
+                .is_some_and(|v| !v.is_empty())
+    }
+
+    fn add_window_names(&self, node: u32, hashes: &mut FxHashSet<u64>) -> bool {
+        let Some(e) = self.n(node).element() else { return false };
+        let mut any = false;
         if let Some(id) = e.id().filter(|v| !v.is_empty()) {
             hashes.insert(window_name_hash(id.encode_utf16()));
+            any = true;
         }
         if named_by_name(e) {
             if let Some(name) = e.attr_local(&markup5ever::local_name!("name")).filter(|v| !v.is_empty()) {
                 hashes.insert(window_name_hash(name.encode_utf16()));
+                any = true;
             }
         }
+        any
     }
 
     /// Brings `names` up to the current version from the journal; false when a
@@ -248,26 +260,36 @@ impl Dom {
                     if hash != id_hash && hash != name_attr_hash {
                         continue;
                     }
+                    names.exact.clear();
                     (node, false)
                 }
-                Change::Removed(..) => {
-                    names.exact.clear();
+                Change::Removed(_, node, _) => {
+                    if !self.slot_live(node)
+                        || self.n(node).first_child != NIL
+                        || self.element_has_window_name(node)
+                    {
+                        names.exact.clear();
+                    }
                     continue;
                 }
                 Change::Inserted(_, node) => (node, true),
             };
-            names.exact.clear();
             if !self.slot_live(node) {
+                names.exact.clear();
                 continue;
             }
             let mut cur = node;
+            let mut any_named = false;
             while cur != NIL {
                 if budget == 0 {
                     return false;
                 }
                 budget -= 1;
-                self.add_window_names(cur, &mut names.hashes);
+                any_named |= self.add_window_names(cur, &mut names.hashes);
                 cur = if subtree { self.following_in(cur, node) } else { NIL };
+            }
+            if any_named {
+                names.exact.clear();
             }
         }
         if names.hashes.len() > 2 * names.built + 1024 {

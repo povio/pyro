@@ -132,6 +132,11 @@ pub trait ModuleFetcher {
         false
     }
 
+    /// Monotonic count of network/fetch failures observed by this fetcher.
+    fn failed_fetches(&self) -> u64 {
+        0
+    }
+
     /// A fetcher for a worklet's module graph ("fetch a worklet script graph"): every module of the
     /// graph is fetched with `credentials` ("omit", "same-origin" or "include"), outside the
     /// document's module map, and recorded in the worklet's module map `modules` as fetched by graph
@@ -366,7 +371,8 @@ impl ModuleRequest {
     /// module's `CSSStyleSheet`).
     pub fn resolve_object(mut self, scope: &Scope<'_>, value: Object<'_>) -> JsResult<()> {
         self.done = true;
-        self.resolve.get(scope).as_object().expect("resolve fn").call(None, &[value.value()]).map(|_| ())
+        let f = self.resolve.get(scope).as_object().expect("resolve fn");
+        crate::engine::timed_settle(scope.ctx, false, || f.call(None, &[value.value()]).map(|_| ()))
     }
 
     fn resolve_source(mut self, scope: &Scope<'_>, source: &str, module_type: std::os::raw::c_int) -> JsResult<()> {
@@ -390,17 +396,20 @@ impl ModuleRequest {
                 unsafe { JsString::from_raw_owned(err) }.to_string()
             };
             let e = JsError::Type(msg.into()).to_value(scope);
-            return self.reject.get(scope).as_object().expect("reject fn").call(None, &[e]).map(|_| ());
+            let f = self.reject.get(scope).as_object().expect("reject fn");
+            return crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[e]).map(|_| ()));
         }
         let script = unsafe { Value::from_raw(scope.ctx, script) };
-        self.resolve.get(scope).as_object().expect("resolve fn").call(None, &[script]).map(|_| ())
+        let f = self.resolve.get(scope).as_object().expect("resolve fn");
+        crate::engine::timed_settle(scope.ctx, false, || f.call(None, &[script]).map(|_| ()))
     }
 
     /// Fails the import with `error` (e.g. network error, MIME mismatch).
     pub fn reject(mut self, scope: &Scope<'_>, error: &JsError) -> JsResult<()> {
         self.done = true;
         let e = error.to_value(scope);
-        self.reject.get(scope).as_object().expect("reject fn").call(None, &[e]).map(|_| ())
+        let f = self.reject.get(scope).as_object().expect("reject fn");
+        crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[e]).map(|_| ()))
     }
 }
 
@@ -415,7 +424,7 @@ impl Drop for ModuleRequest {
         let scope = Scope::new(ctx as sys::JSContextRef, &realm);
         let e = JsError::Type(format!("Failed to fetch dynamically imported module: {}", self.url).into()).to_value(&scope);
         if let Some(f) = self.reject.get(&scope).as_object() {
-            let _ = f.call(None, &[e]);
+            let _ = crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[e]));
         }
     }
 }
@@ -596,6 +605,9 @@ pub(crate) struct RealmInner {
     /// The global object behind that proxy (null when unknown). A custom
     /// accessor read as a global variable receives it as its receiver.
     global_target: Cell<sys::JSObjectRef>,
+    /// True once a newer realm adopted this realm's global proxy via `adopt_global_proxy`,
+    /// so `global_object` no longer reaches this realm's own global.
+    proxy_adopted: Cell<bool>,
     /// The global has constant attributes ([`Scope::define_global_constant`]),
     /// whose values `dispose` releases.
     global_constants: Cell<bool>,
@@ -1000,6 +1012,12 @@ impl Realm {
         if !unsafe { adopt(ctx, raw) } {
             return Ok(false);
         }
+        for other in self.inner.engine.realms.borrow().values().filter_map(Weak::upgrade) {
+            if !Rc::ptr_eq(&other, &self.inner) && other.global_object.get() == raw {
+                other.proxy_adopted.set(true);
+            }
+        }
+        self.inner.proxy_adopted.set(false);
         self.inner.global_object.set(raw);
         Ok(true)
     }
@@ -2863,6 +2881,15 @@ impl<'s> Scope<'s> {
         }
         // SAFETY: `raw` is a live JSObjectRef in `object.ctx`'s VM.
         let target = unsafe { Object::from_raw(object.ctx, raw) };
+        if let Ok(helper) = self.realm.helper(self, "newTargetRealmProto") {
+            if let Ok(proto) = helper.call(None, &[target.value()]) {
+                if let Some(proto_obj) = proto.as_object() {
+                    if let Some(realm) = self.object_realm(proto_obj) {
+                        return Some(realm);
+                    }
+                }
+            }
+        }
         self.object_realm(target)
     }
 
@@ -3083,16 +3110,37 @@ impl<'s> Scope<'s> {
             return None;
         }
         // Walks the registry in place (no allocation, no sort: a page with thousands of frames can
-        // reach this through `X.prototype.m.call({})`), skipping realms that are gone for their
-        // embedder: a frame's former global after it navigated does not reach the new document.
-        for other in self.realm.engine.realms.borrow().values().filter_map(Weak::upgrade) {
-            if Rc::ptr_eq(&other, self.realm) || other.ctx.get().is_null() || other.is_lingering() {
-                continue;
-            }
+        // reach this through `X.prototype.m.call({})`), checking live realms first and falling back
+        // to non-adopted lingering realms (e.g. a detached iframe's active-but-not-fully-active
+        // Window whose realm is still held by script).
+        let realms = self.realm.engine.realms.borrow();
+        let match_realm = |other: &RealmInner| -> Option<*mut Header> {
             let (global, target) = (other.global_object.get(), other.global_target.get());
             if obj == global || (!target.is_null() && obj == target) {
                 let h = other.global_payload.get();
                 return (!h.is_null()).then_some(h);
+            }
+            None
+        };
+        for other in realms.values().filter_map(Weak::upgrade) {
+            if Rc::ptr_eq(&other, self.realm) || other.ctx.get().is_null() || other.is_lingering() {
+                continue;
+            }
+            if let Some(h) = match_realm(&other) {
+                return Some(h);
+            }
+        }
+        for other in realms.values().filter_map(Weak::upgrade) {
+            if Rc::ptr_eq(&other, self.realm)
+                || other.ctx.get().is_null()
+                || !other.is_lingering()
+                || other.global_dead()
+                || other.proxy_adopted.get()
+            {
+                continue;
+            }
+            if let Some(h) = match_realm(&other) {
+                return Some(h);
             }
         }
         None
@@ -3317,8 +3365,8 @@ impl<'s> Scope<'s> {
             return;
         }
         let mut details = error.details(self);
-        if details.url.is_none() {
-            if let Some(u) = url {
+        if let Some(u) = url {
+            if details.url.is_none() || (u.contains('#') && details.url.as_deref() == u.split('#').next()) {
                 details.url = Some(u.to_owned());
             }
         }
@@ -3623,6 +3671,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         global_payload: Cell::new(ptr::null_mut()),
         global_object: Cell::new(ptr::null_mut()),
         global_target: Cell::new(ptr::null_mut()),
+        proxy_adopted: Cell::new(false),
         global_constants: Cell::new(false),
         lazy_constants: RefCell::new(Vec::new()),
         global_members_on_instance: Cell::new(false),
@@ -3865,13 +3914,18 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         // properties object, which inherits from EventTarget.prototype, as in WebIDL. Without it
         // the chain stays global -> named properties object -> Object.prototype, and
         // `installGlobal` emulates the rest.
-        if name == "Window" && chain.len() >= 2 {
+        if chain.len() >= 2 {
             if let Some(set) = sys::spi::get().set_named_properties_chain {
                 let interface = realm.interface_object(scope, 0, gid)?.as_object();
                 let parent = realm.interface_object(scope, 0, chain[chain.len() - 2])?.as_object();
                 if let (Some(interface), Some(parent)) = (interface, parent) {
                     // SAFETY: the realm's live context and two of its prototype objects.
                     unsafe { set(realm.global_ctx()?, interface.raw, parent.raw) };
+                    // Non-Window [Global] interfaces (workers) have no named properties object:
+                    // link `<Worker>GlobalScope.prototype` directly to `WorkerGlobalScope.prototype`.
+                    if name != "Window" {
+                        unsafe { sys::JSObjectSetPrototype(scope.ctx, interface.raw, parent.raw) };
+                    }
                 }
             }
         }

@@ -15,6 +15,10 @@ pub enum IframeAttribute {
 pub enum IframeChange {
     Connected,
     Disconnected,
+    /// An `<object>`/`<embed>` still connected in the DOM changed `data`/`src` or `type` so it
+    /// no longer represents a document: its child navigable must be destroyed in a queued DOM
+    /// manipulation task rather than synchronously during attribute mutation.
+    ObjectDisconnected,
     /// Disconnected while preparing a `<template for>` content patch: its `pagehide` runs with
     /// the document's throw-on-dynamic-markup-insertion counter incremented.
     DisconnectedInPatch,
@@ -43,6 +47,13 @@ pub enum IframeChange {
     WebMcpDirty,
     /// An active declarative WebMCP `<form>` (awaiting manual submission) was removed or lost required tool attrs.
     WebMcpFormRemoved,
+    /// A `<selectedcontent>` became connected: its post-connection steps run in tree order with `<script>`.
+    SelectedContent,
+    /// An `<option>` became connected: its post-connection steps update its `<select>`'s `<selectedcontent>` if pending.
+    Option,
+    /// A buffered `<template for>` finished closing in a live document parse: remove it after its
+    /// inserted `<script>` elements have run (`IframeChange::Script`).
+    RemoveTemplate,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IframeEvent {
@@ -163,7 +174,7 @@ impl Dom {
                 IframeChange::Connected => {
                     self.iframes.object_frames.insert(node);
                 }
-                IframeChange::Disconnected => {
+                IframeChange::Disconnected | IframeChange::ObjectDisconnected => {
                     self.iframes.object_frames.remove(&node);
                 }
                 _ => {}
@@ -261,6 +272,12 @@ impl Dom {
                 found.push((idx, IframeChange::PermissionElement));
             } else if self.post_insertion_meta(idx) {
                 found.push((idx, IframeChange::Meta));
+            } else if self.selectedcontent_seen {
+                if self.html_local(idx) == Some(&local_name!("selectedcontent")) {
+                    found.push((idx, IframeChange::SelectedContent));
+                } else if self.html_local(idx) == Some(&local_name!("option")) {
+                    found.push((idx, IframeChange::Option));
+                }
             }
             if self.is_webmcp_form_idx(idx) {
                 self.tool_forms_seen = true;
@@ -331,6 +348,12 @@ impl Dom {
                 true
             }
             None => false,
+        }
+    }
+    pub(crate) fn queue_remove_template(&mut self, node: NodeId) {
+        let Ok(idx) = self.check(node) else { return };
+        if let Some(document) = self.iframe_document(idx) {
+            self.iframe_event(document, idx, IframeChange::RemoveTemplate);
         }
     }
     /// Queues [`IframeChange::Policy`] for the CSP `<meta>` `idx` that just joined its document's
@@ -540,7 +563,7 @@ impl Dom {
         let Some(document) = self.iframe_document(idx) else { return };
         match (was, now) {
             (false, true) => self.iframe_event(document, idx, IframeChange::Connected),
-            (true, false) => self.iframe_event(document, idx, IframeChange::Disconnected),
+            (true, false) => self.iframe_event(document, idx, IframeChange::ObjectDisconnected),
             (true, true) if url_changed => {
                 self.iframe_event(document, idx, IframeChange::AttributeChanged(IframeAttribute::Src))
             }

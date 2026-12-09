@@ -235,32 +235,39 @@ enum NoPreferenceOrReduce {
     Reduce,
 }
 
-/// prefers-reduced-motion, prefers-reduced-transparency, prefers-reduced-data: no preference.
-fn eval_prefers_reduced(_: &Context, query_value: Option<NoPreferenceOrReduce>) -> bool {
-    match query_value {
-        Some(v) => v == NoPreferenceOrReduce::NoPreference,
-        None => false,
-    }
-}
-
 fn eval_prefers_reduced_motion(context: &Context, value: Option<NoPreferenceOrReduce>) -> bool {
     context.device().media_data().prefers_reduced_motion == (value != Some(NoPreferenceOrReduce::NoPreference))
 }
 
-#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
+fn eval_prefers_reduced_transparency(context: &Context, value: Option<NoPreferenceOrReduce>) -> bool {
+    context.device().media_data().prefers_reduced_transparency == (value != Some(NoPreferenceOrReduce::NoPreference))
+}
+
+fn eval_prefers_reduced_data(context: &Context, value: Option<NoPreferenceOrReduce>) -> bool {
+    context.device().media_data().prefers_reduced_data == (value != Some(NoPreferenceOrReduce::NoPreference))
+}
+
+/// Possible values for the `prefers-contrast` media feature.
+#[derive(Clone, Copy, Debug, Default, Eq, FromPrimitive, Parse, PartialEq, ToCss)]
 #[repr(u8)]
-enum PrefersContrast {
+pub enum PrefersContrast {
+    /// `more`
     More,
+    /// `less`
     Less,
+    /// `custom`
     Custom,
+    /// `no-preference`
+    #[default]
     NoPreference,
 }
 
 /// https://drafts.csswg.org/mediaqueries-5/#prefers-contrast
-fn eval_prefers_contrast(_: &Context, query_value: Option<PrefersContrast>) -> bool {
+fn eval_prefers_contrast(context: &Context, query_value: Option<PrefersContrast>) -> bool {
+    let contrast = context.device().media_data().prefers_contrast;
     match query_value {
-        Some(v) => v == PrefersContrast::NoPreference,
-        None => false,
+        Some(v) => contrast == v,
+        None => contrast != PrefersContrast::NoPreference,
     }
 }
 
@@ -606,13 +613,13 @@ pub static MEDIA_FEATURES: LazyLock<[QueryFeatureDescription; 39]> = LazyLock::n
     feature!(
         Atom::from("prefers-reduced-transparency"),
         AllowsRanges::No,
-        keyword_evaluator!(eval_prefers_reduced, NoPreferenceOrReduce),
+        keyword_evaluator!(eval_prefers_reduced_transparency, NoPreferenceOrReduce),
         FeatureFlags::empty(),
     ),
     feature!(
         Atom::from("prefers-reduced-data"),
         AllowsRanges::No,
-        keyword_evaluator!(eval_prefers_reduced, NoPreferenceOrReduce),
+        keyword_evaluator!(eval_prefers_reduced_data, NoPreferenceOrReduce),
         FeatureFlags::empty(),
     ),
     feature!(

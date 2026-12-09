@@ -58,18 +58,8 @@ pub struct LinkParam {
 impl ToComputedValue for LinkParam {
     type ComputedValue = Self;
 
-    fn to_computed_value(&self, context: &Context) -> Self {
-        let Some(ref syntax_str) = self.syntax else {
-            return self.clone();
-        };
-        let Some(css) = compute_typed_param_value(syntax_str, &self.value.0, context) else {
-            return self.clone();
-        };
-        Self {
-            name: self.name.clone(),
-            syntax: self.syntax.clone(),
-            value: LinkParamValue(OwnedStr::from(css)),
-        }
+    fn to_computed_value(&self, _context: &Context) -> Self {
+        self.clone()
     }
 
     fn from_computed_value(computed: &Self) -> Self {
@@ -105,16 +95,8 @@ pub struct LinkParameters(
 impl ToComputedValue for LinkParameters {
     type ComputedValue = Self;
 
-    fn to_computed_value(&self, context: &Context) -> Self {
-        if !self.0.iter().any(|p| p.syntax.is_some()) {
-            return self.clone();
-        }
-        let computed: Vec<LinkParam> = self
-            .0
-            .iter()
-            .map(|p| p.to_computed_value(context))
-            .collect();
-        Self(crate::ArcSlice::from_iter(computed.into_iter()))
+    fn to_computed_value(&self, _context: &Context) -> Self {
+        self.clone()
     }
 
     fn from_computed_value(computed: &Self) -> Self {
@@ -191,27 +173,52 @@ pub fn parse_param_inner(
     context: &ParserContext,
     input: &mut Parser,
 ) -> Result<Option<LinkParam>, ParseError> {
-    let name = DashedIdent::parse(context, input)?;
+    let name = if let Ok(ident) = input.try_parse(|i| DashedIdent::parse(context, i)) {
+        ident
+    } else {
+        let ident = input.expect_ident()?;
+        if ident.eq_ignore_ascii_case("color") {
+            DashedIdent(crate::Atom::from("color"))
+        } else if ident.eq_ignore_ascii_case("accent-color") {
+            DashedIdent(crate::Atom::from("accent-color"))
+        } else {
+            return Err(ParseError::custom(style_traits::StyleParseErrorKind::UnspecifiedError));
+        }
+    };
     let mut syntax = None;
-    if input.try_parse(|i| i.expect_colon()).is_err()
-        && input.try_parse(|i| i.expect_comma()).is_err()
-    {
+    if input.try_parse(|i| i.expect_colon()).is_err() {
         let start = input.position();
         loop {
             match input.next() {
-                Ok(Token::Colon) | Ok(Token::Comma) => break,
+                Ok(Token::Colon) => break,
                 Ok(_) => continue,
                 Err(e) => return Err(e.into()),
             }
         }
-        // `slice_from(start)` includes the trailing `:` or `,` token; strip the last byte.
+        // `slice_from(start)` includes the trailing `:` token; strip the last byte.
         let raw = input.slice_from(start);
         let syntax_slice = raw[..raw.len().saturating_sub(1)].trim();
-        let descriptor = Descriptor::from_str(syntax_slice, false).map_err(|err| {
+        let (is_type_fn, descriptor_str) = if syntax_slice.len() >= 6
+            && syntax_slice[..5].eq_ignore_ascii_case("type(")
+            && syntax_slice.ends_with(')')
+        {
+            (true, syntax_slice[5..syntax_slice.len() - 1].trim())
+        } else {
+            (false, syntax_slice)
+        };
+        let descriptor = Descriptor::from_str(descriptor_str, false).map_err(|err| {
             ParseError::custom(style_traits::StyleParseErrorKind::PropertySyntaxField(err))
         })?;
-        if !descriptor.is_universal() && !syntax_slice.is_empty() {
-            syntax = Some((descriptor, OwnedStr::from(syntax_slice.to_string())));
+        if !is_type_fn && descriptor.components.len() > 1 {
+            return Err(ParseError::custom(style_traits::StyleParseErrorKind::UnspecifiedError));
+        }
+        if !descriptor.is_universal() && !descriptor_str.is_empty() {
+            let serialized = if is_type_fn && descriptor.components.len() > 1 {
+                format!("type({descriptor_str})")
+            } else {
+                descriptor_str.to_string()
+            };
+            syntax = Some((descriptor, OwnedStr::from(serialized)));
         }
     }
 

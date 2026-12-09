@@ -219,6 +219,11 @@ unsafe impl Send for CascadeDataCacheKey {}
 unsafe impl Sync for CascadeDataCacheKey {}
 
 trait CascadeDataCacheEntry: Sized {
+    /// Whether this cascade data uses `@apply` or `@mixin` (cannot safely share across outer scopes).
+    fn has_apply_or_mixins(&self) -> bool {
+        false
+    }
+
     /// Rebuilds the cascade data for the new stylesheet collection. The
     /// collection is guaranteed to be dirty.
     fn rebuild<S>(
@@ -302,9 +307,22 @@ where
                     old_entry,
                     difference,
                 )?;
-                e.insert(new_entry.clone());
+                if !new_entry.has_apply_or_mixins() {
+                    e.insert(new_entry.clone());
+                }
             },
             HashMapEntry::Occupied(mut e) => {
+                if e.get().has_apply_or_mixins() {
+                    new_entry = Entry::rebuild(
+                        device,
+                        quirks_mode,
+                        collection,
+                        guard,
+                        old_entry,
+                        difference,
+                    )?;
+                    return Ok(Some(new_entry));
+                }
                 // Avoid reusing our old entry (this can happen if we get
                 // invalidated due to CSSOM mutations and our old stylesheet
                 // contents were already unique, for example).
@@ -330,7 +348,9 @@ where
                     old_entry,
                     difference,
                 )?;
-                e.insert(new_entry.clone());
+                if !new_entry.has_apply_or_mixins() {
+                    e.insert(new_entry.clone());
+                }
             },
         }
 
@@ -691,6 +711,10 @@ pub struct Stylist {
     /// <https://drafts.css-houdini.org/css-properties-values-api-1/#dom-window-registeredpropertyset-slot>
     script_custom_properties: CustomPropertyScriptRegistry,
 
+    /// Global `@property` registrations collected from shadow root stylesheets.
+    #[cfg_attr(feature = "servo", ignore_malloc_size_of = "Arc")]
+    shadow_custom_property_registrations: PrecomputedHashMap<Atom, Arc<PropertyRegistration>>,
+
     /// Initial values for registered custom properties.
     #[cfg_attr(feature = "servo", ignore_malloc_size_of = "Arc")]
     initial_values_for_custom_properties: ComputedCustomProperties,
@@ -828,6 +852,7 @@ struct ContainingRuleState {
     layer_name: LayerName,
     layer_id: LayerId,
     container_condition_id: ContainerConditionId,
+    navigation_condition_id: NavigationConditionId,
     cascade_flags: RuleCascadeFlags,
     containing_scope_rule_state: ContainingScopeRuleState,
     ancestor_selector_lists: SmallVec<[SelectorList<SelectorImpl>; 2]>,
@@ -844,6 +869,7 @@ impl Default for ContainingRuleState {
             layer_name: LayerName::new_empty(),
             layer_id: LayerId::root(),
             container_condition_id: ContainerConditionId::none(),
+            navigation_condition_id: NavigationConditionId::none(),
             cascade_flags: RuleCascadeFlags::empty(),
             ancestor_selector_lists: Default::default(),
             containing_scope_rule_state: Default::default(),
@@ -858,6 +884,7 @@ struct SavedContainingRuleState {
     layer_name_len: usize,
     layer_id: LayerId,
     container_condition_id: ContainerConditionId,
+    navigation_condition_id: NavigationConditionId,
     cascade_flags: RuleCascadeFlags,
     saved_containing_scope_rule_state: SavedContainingScopeRuleState,
     nested_declarations_context: NestedDeclarationsContext,
@@ -870,6 +897,7 @@ impl ContainingRuleState {
             layer_name_len: self.layer_name.0.len(),
             layer_id: self.layer_id,
             container_condition_id: self.container_condition_id,
+            navigation_condition_id: self.navigation_condition_id,
             cascade_flags: self.cascade_flags,
             saved_containing_scope_rule_state: self.containing_scope_rule_state.save(),
             nested_declarations_context: self.nested_declarations_context,
@@ -888,6 +916,7 @@ impl ContainingRuleState {
         self.layer_name.0.truncate(saved.layer_name_len);
         self.layer_id = saved.layer_id;
         self.container_condition_id = saved.container_condition_id;
+        self.navigation_condition_id = saved.navigation_condition_id;
         self.cascade_flags = saved.cascade_flags;
         self.nested_declarations_context = saved.nested_declarations_context;
 
@@ -921,6 +950,7 @@ impl Stylist {
             author_styles_enabled: AuthorStylesEnabled::Yes,
             rule_tree: RuleTree::new(),
             script_custom_properties: Default::default(),
+            shadow_custom_property_registrations: Default::default(),
             initial_values_for_custom_properties: Default::default(),
             initial_values_for_custom_properties_flags: Default::default(),
             num_rebuilds: 0,
@@ -962,7 +992,26 @@ impl Stylist {
                 return &registration.descriptors;
             }
         }
+        if let Some(registration) = self.shadow_custom_property_registrations.get(name) {
+            return &registration.descriptors;
+        }
         PropertyDescriptors::unregistered()
+    }
+
+    /// Updates global `@property` registrations collected from shadow trees.
+    /// Returns true if the set of registrations changed.
+    pub fn set_shadow_custom_property_registrations(
+        &mut self,
+        map: PrecomputedHashMap<Atom, Arc<PropertyRegistration>>,
+    ) -> bool {
+        let changed = self.shadow_custom_property_registrations.len() != map.len()
+            || self.shadow_custom_property_registrations.iter().any(|(k, v)| {
+                !map.get(k).is_some_and(|other| Arc::ptr_eq(v, other))
+            });
+        if changed {
+            self.shadow_custom_property_registrations = map;
+        }
+        changed
     }
 
     /// Returns custom properties with their registered initial values.
@@ -1018,6 +1067,19 @@ impl Stylist {
                     }
                 }
             }
+            for (k, v) in self.shadow_custom_property_registrations.iter() {
+                if seen_names.insert(k.clone()) {
+                    let Ok(value) = v.compute_initial_value(&context) else {
+                        continue;
+                    };
+                    let map = if v.descriptors.inherits() {
+                        &mut initial_values.inherited
+                    } else {
+                        &mut initial_values.non_inherited
+                    };
+                    map.insert(k, value);
+                }
+            }
             initial_values_flags = context.builder.flags();
         }
         self.initial_values_for_custom_properties_flags = initial_values_flags;
@@ -1035,6 +1097,15 @@ impl Stylist {
     where
         S: StylesheetInDocument + PartialEq + 'static,
     {
+        let prev_len = OUTER_MIXIN_MAPS.with(|maps| {
+            let mut borrowed = maps.borrow_mut();
+            let prev = borrowed.len();
+            if borrowed.is_empty() {
+                borrowed.push(&self.cascade_data.author.extra_data.mixins);
+            }
+            prev
+        });
+        let _outer_guard = OuterMixinMapsGuard(prev_len);
         self.author_data_cache.lookup(
             &self.device,
             self.quirks_mode,
@@ -1889,6 +1960,14 @@ impl Stylist {
 
         matching_context.pseudo_element_matching_fn = matching_fn;
         matching_context.pseudo_element_only_child = only_child;
+        #[cfg(feature = "servo")]
+        {
+            matching_context.pseudo_element_state = pseudo.scrollbar_orientation().or_else(|| {
+                element
+                    .is_pseudo_hovered(pseudo)
+                    .then_some(crate::selector_parser::NonTSPseudoClass::Hover)
+            });
+        }
         matching_context.extra_data.originating_element_style = Some(originating_element_style);
         matching_context.extra_data.skip_originating_container = pseudo.is_scroll_button() || *pseudo == PseudoElement::ScrollMarkerGroup;
 
@@ -1924,6 +2003,14 @@ impl Stylist {
             );
             matching_context.pseudo_element_matching_fn = matching_fn;
             matching_context.pseudo_element_only_child = only_child;
+            #[cfg(feature = "servo")]
+            {
+                matching_context.pseudo_element_state = pseudo.scrollbar_orientation().or_else(|| {
+                    element
+                        .is_pseudo_hovered(pseudo)
+                        .then_some(crate::selector_parser::NonTSPseudoClass::Hover)
+                });
+            }
             matching_context.extra_data.originating_element_style = Some(originating_element_style);
             matching_context.extra_data.skip_originating_container = pseudo.is_scroll_button() || *pseudo == PseudoElement::ScrollMarkerGroup;
 
@@ -2179,15 +2266,24 @@ impl Stylist {
             .or_else(|| self.cascade_data.user_agent.cascade_data.animations.get(name))
     }
 
-        /// Returns the last @view-transition rule
+    /// Returns the last @view-transition rule
     /// <https://drafts.csswg.org/css-view-transitions-2/#resolve-view-transition-rule>
     #[inline]
     pub fn last_view_transition_rule(&self) -> Option<&Arc<ViewTransitionRule>> {
         // Iterate the effective rules sorted by origin and level
-        self.iter_extra_data_origins()
-            .flat_map(|(d, _)| d.view_transitions.iter())
+        self.cascade_data
+            .iter_origins()
+            .flat_map(|(d, _)| {
+                d.extra_data
+                    .view_transitions
+                    .iter()
+                    .filter(move |((nav_id, _), _)| {
+                        *nav_id == NavigationConditionId::none()
+                            || d.navigation_condition_matches(*nav_id, self)
+                    })
+                    .map(|((_, rule), _)| rule)
+            })
             .last()
-            .map(|(rule, _)| rule)
     }
 
     /// Returns the registered `@position-try-rule` animation for the specified name.
@@ -2746,6 +2842,9 @@ pub struct ExtraStyleData {
     /// Effective custom functions by dashed name.
     pub functions: LayerOrderedMap<Arc<crate::stylesheets::FunctionRule>>,
 
+    /// Effective `@mixin` rules by dashed name.
+    pub mixins: LayerOrderedMap<Arc<crate::stylesheets::MixinRule>>,
+
     /// A map of effective counter-style rules.
     pub counter_styles: LayerOrderedMap<Arc<Locked<CounterStyleRule>>>,
 
@@ -2756,7 +2855,7 @@ pub struct ExtraStyleData {
     pub pages: PageRuleMap,
 
     /// A list of effective @view-transition rules.
-    pub view_transitions: LayerOrderedVec<Arc<ViewTransitionRule>>,
+    pub view_transitions: LayerOrderedVec<(NavigationConditionId, Arc<ViewTransitionRule>)>,
     /// `@location` rules.
     pub locations: LayerOrderedVec<Arc<LocationRule>>,
 }
@@ -2828,8 +2927,14 @@ impl ExtraStyleData {
         Ok(())
     }
 
-    fn add_view_transition(&mut self, rule: &Arc<ViewTransitionRule>, layer: LayerId) {
-        self.view_transitions.push(rule.clone(), layer)
+    fn add_view_transition(
+        &mut self,
+        rule: &Arc<ViewTransitionRule>,
+        layer: LayerId,
+        navigation_condition_id: NavigationConditionId,
+    ) {
+        self.view_transitions
+            .push((navigation_condition_id, rule.clone()), layer)
     }
 
     fn add_location(&mut self, rule: &Arc<LocationRule>, layer: LayerId) {
@@ -2852,6 +2957,7 @@ impl ExtraStyleData {
         self.font_faces.clear();
         self.font_feature_values.clear();
         self.functions.clear();
+        self.mixins.clear();
         self.font_palette_values.clear();
         self.color_profiles.clear();
         self.counter_styles.clear();
@@ -2892,6 +2998,7 @@ impl MallocSizeOf for ExtraStyleData {
         n += self.font_faces.shallow_size_of(ops);
         n += self.font_feature_values.shallow_size_of(ops);
         n += self.functions.shallow_size_of(ops);
+        n += self.mixins.shallow_size_of(ops);
         n += self.font_palette_values.shallow_size_of(ops);
         n += self.color_profiles.shallow_size_of(ops);
         n += self.counter_styles.shallow_size_of(ops);
@@ -3360,6 +3467,33 @@ impl ContainerConditionReference {
         Self {
             parent: ContainerConditionId::none(),
             conditions: ArcSlice::default(),
+        }
+    }
+}
+
+/// The id of a given `@navigation` condition, a sequentially-increasing identifier
+/// for a given style set.
+#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, PartialOrd, Ord)]
+pub struct NavigationConditionId(u16);
+
+impl NavigationConditionId {
+    /// A special id that represents no navigation rule.
+    pub const fn none() -> Self {
+        Self(0)
+    }
+}
+
+#[derive(Clone, Debug, MallocSizeOf)]
+struct NavigationConditionReference {
+    parent: NavigationConditionId,
+    condition: Option<crate::stylesheets::NavigationCondition>,
+}
+
+impl NavigationConditionReference {
+    fn none() -> Self {
+        Self {
+            parent: NavigationConditionId::none(),
+            condition: None,
         }
     }
 }
@@ -3904,6 +4038,9 @@ pub struct CascadeData {
     /// The list of container conditions, indexed by their id.
     container_conditions: SmallVec<[ContainerConditionReference; 1]>,
 
+    /// The list of `@navigation` conditions, indexed by their id.
+    navigation_conditions: SmallVec<[NavigationConditionReference; 1]>,
+
     /// A map of attributes that are referenced by `attr()` functions in container queries.
     /// The attribute exists as a key if it is referenced inside a style container query.
     /// The enum value tells us whether or not the container query condition is named.
@@ -3926,6 +4063,9 @@ pub struct CascadeData {
 
     /// Extra data, like different kinds of rules, etc.
     extra_data: ExtraStyleData,
+
+    /// Whether any rule in this cascade data defines `@mixin` or uses `@apply`.
+    pub has_apply_or_mixins: bool,
 
     /// A monotonically increasing counter to represent the order on which a
     /// style rule appears in a stylesheet, needed to sort them by source order.
@@ -3963,16 +4103,117 @@ pub fn replace_parent_selector_with_implicit_scope(
     selectors.replace_parent_selector(&IMPLICIT_SCOPE)
 }
 
+struct OuterMixinMapsGuard(usize);
+
+impl Drop for OuterMixinMapsGuard {
+    fn drop(&mut self) {
+        OUTER_MIXIN_MAPS.with(|maps| {
+            maps.borrow_mut().truncate(self.0);
+        });
+    }
+}
+
+type OuterMixinMapPtr = *const LayerOrderedMap<Arc<crate::stylesheets::MixinRule>>;
+
+std::thread_local! {
+    static OUTER_MIXIN_MAPS: std::cell::RefCell<Vec<OuterMixinMapPtr>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with outer mixin definition maps (innermost first) visible during shadow-root `@apply` expansion.
+pub fn with_outer_mixin_maps<R>(
+    outer_data: &[&CascadeData],
+    stylist: &mut Stylist,
+    f: impl FnOnce(&mut Stylist) -> R,
+) -> R {
+    let prev_len = OUTER_MIXIN_MAPS.with(|maps| {
+        let mut borrowed = maps.borrow_mut();
+        let prev = borrowed.len();
+        for data in outer_data {
+            borrowed.push(&data.extra_data.mixins);
+        }
+        borrowed.push(&stylist.cascade_data.author.extra_data.mixins);
+        prev
+    });
+    let _guard = OuterMixinMapsGuard(prev_len);
+    f(stylist)
+}
+
+fn register_layer_in(layers: &mut CascadeLayers, layer: &LayerName) -> LayerId {
+    if let Some(id) = layers.layer_id_by_name.get(layer) {
+        return *id;
+    }
+    let id = LayerId(layers.layer_by_id.len() as u16);
+    let parent_layer_id = if layer.layer_names().len() > 1 {
+        let mut parent = layer.clone();
+        parent.0.pop();
+        *layers
+            .layer_id_by_name
+            .get(&parent)
+            .expect("Parent layer must already exist")
+    } else {
+        LayerId::root()
+    };
+    layers.layer_by_id[parent_layer_id.0 as usize]
+        .children
+        .push(id);
+    layers.layer_id_by_name.insert(layer.clone(), id);
+    layers.layer_by_id.push(CascadeLayer {
+        id,
+        order: LayerOrder::root(),
+        children: vec![],
+    });
+    id
+}
+
+struct ContentsContext<'a> {
+    rules: &'a [CssRule],
+    spec: Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
+    parent: Option<&'a ContentsContext<'a>>,
+}
+
+fn clone_block_with_mixin(
+    block: &Locked<PropertyDeclarationBlock>,
+    guard: &SharedRwLockReadGuard,
+    mixin_call: Option<&Arc<crate::stylesheets::MixinCallSpec>>,
+) -> Arc<Locked<PropertyDeclarationBlock>> {
+    let mut cloned = block.read_with(guard).clone();
+    if let Some(spec) = mixin_call {
+        cloned.mixin_call = Some(spec.clone());
+    }
+    Arc::new(crate::shared_lock::SharedRwLock::read_only().wrap(cloned))
+}
+
 impl CascadeData {
     pub(crate) fn function_by_name(&self, name: &Atom) -> Option<&Arc<crate::stylesheets::FunctionRule>> {
         self.extra_data.functions.get(name)
     }
 
 
+    /// Whether active cascade data contains a container condition.
+    pub fn has_container_queries(&self) -> bool {
+        self.container_conditions.len() > 1
+    }
+
     /// pyro: the `@counter-style` rule named `name` in this cascade data (an embedder resolving a
     /// counter style name in a shadow tree before the document's).
     pub fn counter_style(&self, name: &Atom) -> Option<&Arc<Locked<CounterStyleRule>>> {
         self.extra_data.counter_styles.get(name)
+    }
+
+    /// pyro: active `@font-face` rules sorted in layer cascade order.
+    pub fn font_faces(&self) -> &LayerOrderedVec<Arc<Locked<FontFaceRule>>> {
+        &self.extra_data.font_faces
+    }
+
+    /// Look up the highest-precedence `@location` rule by `--name` in this `CascadeData`.
+    pub(crate) fn lookup_location(&self, name: &Atom) -> Option<&Arc<LocationRule>> {
+        self.extra_data
+            .locations
+            .iter()
+            .filter(|(rule, _)| rule.name.0 == *name)
+            .last()
+            .map(|(rule, _)| rule)
     }
 
     /// Creates an empty `CascadeData`.
@@ -4003,11 +4244,13 @@ impl CascadeData {
             custom_media: Default::default(),
             layers: CascadeLayers::default(),
             container_conditions: smallvec::smallvec![ContainerConditionReference::none()],
+            navigation_conditions: smallvec::smallvec![NavigationConditionReference::none()],
             container_attr_function_dependencies: PrecomputedHashMap::default(),
             container_unparsed_attr_function_dependency: ContainerAttributeDependencyKind::None,
             scope_conditions: smallvec::smallvec![ScopeConditionReference::none()],
             scope_subject_map: Default::default(),
             extra_data: ExtraStyleData::default(),
+            has_apply_or_mixins: false,
             effective_media_query_results: EffectiveMediaQueryResults::new(),
             rules_source_order: 0,
             num_selectors: 0,
@@ -4031,7 +4274,11 @@ impl CascadeData {
             return Ok(());
         }
 
-        let validity = collection.data_validity();
+        let mut validity = collection.data_validity();
+        let force_full = self.has_apply_or_mixins && validity == DataValidity::Valid;
+        if force_full {
+            validity = DataValidity::FullyInvalid;
+        }
 
         let mut old_position_try_data = LayerOrderedMap::default();
         let mut old_layers = CascadeLayers::default();
@@ -4044,27 +4291,78 @@ impl CascadeData {
             }
         }
 
+        self.extra_data.mixins.clear();
+        let mut temp_layers = CascadeLayers::default();
+        let mut temp_custom_media = self.custom_media.clone();
+        let mut saw_mixin_or_apply = false;
+        for stylesheet in collection.sheets() {
+            if !stylesheet.enabled()
+                || !stylesheet.is_effective_for_device(device, &temp_custom_media, guard)
+            {
+                continue;
+            }
+            let mut layer_name = LayerName::new_empty();
+            let mut layer_id = LayerId::root();
+            Self::collect_mixins_from_rules(
+                &mut self.extra_data.mixins,
+                &mut temp_layers,
+                &mut temp_custom_media,
+                stylesheet.contents(guard).rules(guard),
+                device,
+                quirks_mode,
+                guard,
+                &mut layer_name,
+                &mut layer_id,
+                &mut saw_mixin_or_apply,
+            )?;
+        }
+        temp_layers.compute_layer_order();
+        self.extra_data.mixins.sort(&temp_layers.layer_by_id);
+        if saw_mixin_or_apply {
+            self.has_apply_or_mixins = true;
+        }
+
         let mut result = Ok(());
 
         let mut prev_sheet = None;
-        collection.each(|index, stylesheet, rebuild_kind| {
-            result = self.add_stylesheet(
-                device,
-                quirks_mode,
-                stylesheet,
-                index,
-                guard,
-                rebuild_kind,
-                /* precomputed_pseudo_element_decls = */ None,
-                if validity == DataValidity::Valid {
-                    Some(difference)
-                } else {
-                    None
-                },
-                &mut prev_sheet,
-            );
-            result.is_ok()
-        });
+        if force_full {
+            for (index, stylesheet) in collection.sheets().enumerate() {
+                result = self.add_stylesheet(
+                    device,
+                    quirks_mode,
+                    stylesheet,
+                    index,
+                    guard,
+                    SheetRebuildKind::Full,
+                    /* precomputed_pseudo_element_decls = */ None,
+                    None,
+                    &mut prev_sheet,
+                );
+                if result.is_err() {
+                    break;
+                }
+            }
+            collection.each(|_, _, _| true);
+        } else {
+            collection.each(|index, stylesheet, rebuild_kind| {
+                result = self.add_stylesheet(
+                    device,
+                    quirks_mode,
+                    stylesheet,
+                    index,
+                    guard,
+                    rebuild_kind,
+                    /* precomputed_pseudo_element_decls = */ None,
+                    if validity == DataValidity::Valid {
+                        Some(difference)
+                    } else {
+                        None
+                    },
+                    &mut prev_sheet,
+                );
+                result.is_ok()
+            });
+        }
 
         self.did_finish_rebuild();
 
@@ -4263,6 +4561,30 @@ impl CascadeData {
     #[inline]
     fn layer_order_for(&self, id: LayerId) -> LayerOrder {
         self.layers.layer_by_id[id.0 as usize].order
+    }
+
+    pub(crate) fn navigation_condition_matches(
+        &self,
+        mut id: NavigationConditionId,
+        stylist: &Stylist,
+    ) -> bool {
+        loop {
+            let condition_ref = &self.navigation_conditions[id.0 as usize];
+            let Some(ref condition) = condition_ref.condition else {
+                return true;
+            };
+            if !condition.matches_in_cascade_data(
+                stylist.device(),
+                self,
+                Some(stylist.cascade_data()),
+            ) {
+                return false;
+            }
+            id = condition_ref.parent;
+            if id == NavigationConditionId::none() {
+                return true;
+            }
+        }
     }
 
     pub(crate) fn container_condition_matches<E>(
@@ -4521,6 +4843,7 @@ impl CascadeData {
                 self.rules_source_order,
                 containing_rule_state.layer_id,
                 containing_rule_state.container_condition_id,
+                containing_rule_state.navigation_condition_id,
                 containing_rule_state.cascade_flags(),
                 containing_rule_state.containing_scope_rule_state.id,
             );
@@ -4641,6 +4964,969 @@ impl CascadeData {
             }
         }
         self.rules_source_order += 1;
+        Ok(())
+    }
+
+    fn lookup_mixin_with_outer(
+        &self,
+        name: &Atom,
+    ) -> Option<(Arc<crate::stylesheets::MixinRule>, crate::rule_tree::CascadeLevel)> {
+        let scope = crate::rule_tree::CascadeLevel::same_tree_author_normal();
+        if let Some(rule) = self.extra_data.mixins.get(name) {
+            return Some((rule.clone(), scope));
+        }
+        OUTER_MIXIN_MAPS.with(|maps| {
+            let borrowed = maps.borrow();
+            for &ptr in borrowed.iter() {
+                // SAFETY: caller (`with_outer_mixin_maps` / `rebuild_author_data`) keeps outer maps alive.
+                let map = unsafe { &*ptr };
+                if let Some(rule) = map.get(name) {
+                    return Some((rule.clone(), scope));
+                }
+            }
+            None
+        })
+    }
+
+    fn record_mixin_media(
+        rules: &[CssRule],
+        device: &Device,
+        quirks_mode: QuirksMode,
+        custom_media: &CustomMediaMap,
+        guard: &SharedRwLockReadGuard,
+        results: &mut EffectiveMediaQueryResults,
+    ) {
+        for rule in rules {
+            match *rule {
+                CssRule::Media(ref m) => {
+                    let list = m.media_queries.read_with(guard);
+                    if list.evaluate(device, quirks_mode, &mut CustomMediaEvaluator::new(custom_media, guard)) {
+                        results.saw_effective(&**m);
+                    }
+                    Self::record_mixin_media(&m.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
+                CssRule::Supports(ref s) if s.enabled => {
+                    Self::record_mixin_media(&s.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
+                CssRule::Container(ref c) => {
+                    Self::record_mixin_media(&c.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
+                CssRule::Navigation(ref n) => {
+                    Self::record_mixin_media(&n.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
+                CssRule::Result(ref r) => {
+                    Self::record_mixin_media(&r.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
+                CssRule::Style(ref st) => {
+                    if let Some(ref rules) = st.read_with(guard).rules {
+                        Self::record_mixin_media(&rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                    }
+                },
+                CssRule::Scope(ref sc) => {
+                    Self::record_mixin_media(&sc.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
+                CssRule::StartingStyle(ref ss) => {
+                    Self::record_mixin_media(&ss.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                },
+                CssRule::Apply(ref a) => {
+                    if let Some(ref c) = a.contents {
+                        Self::record_mixin_media(&c.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                    }
+                },
+                CssRule::Contents(ref c) => {
+                    if let Some(ref fb) = c.fallback {
+                        Self::record_mixin_media(&fb.read_with(guard).0, device, quirks_mode, custom_media, guard, results);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn mixin_media_matches(
+        rules: &[CssRule],
+        device: &Device,
+        quirks_mode: QuirksMode,
+        custom_media: &CustomMediaMap,
+        guard: &SharedRwLockReadGuard,
+        results: &EffectiveMediaQueryResults,
+    ) -> bool {
+        for rule in rules {
+            match *rule {
+                CssRule::Media(ref m) => {
+                    let list = m.media_queries.read_with(guard);
+                    let now = list.evaluate(device, quirks_mode, &mut CustomMediaEvaluator::new(custom_media, guard));
+                    if now != results.was_effective(&**m) {
+                        return false;
+                    }
+                    if !Self::mixin_media_matches(&m.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::Supports(ref s) if s.enabled => {
+                    if !Self::mixin_media_matches(&s.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::Container(ref c) => {
+                    if !Self::mixin_media_matches(&c.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::Navigation(ref n) => {
+                    if !Self::mixin_media_matches(&n.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::Result(ref r) => {
+                    if !Self::mixin_media_matches(&r.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::Style(ref st) => {
+                    if let Some(ref rules) = st.read_with(guard).rules {
+                        if !Self::mixin_media_matches(&rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                            return false;
+                        }
+                    }
+                },
+                CssRule::Scope(ref sc) => {
+                    if !Self::mixin_media_matches(&sc.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::StartingStyle(ref ss) => {
+                    if !Self::mixin_media_matches(&ss.rules.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                        return false;
+                    }
+                },
+                CssRule::Apply(ref a) => {
+                    if let Some(ref c) = a.contents {
+                        if !Self::mixin_media_matches(&c.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                            return false;
+                        }
+                    }
+                },
+                CssRule::Contents(ref c) => {
+                    if let Some(ref fb) = c.fallback {
+                        if !Self::mixin_media_matches(&fb.read_with(guard).0, device, quirks_mode, custom_media, guard, results) {
+                            return false;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        true
+    }
+
+    fn collect_mixins_from_rules(
+        mixins: &mut LayerOrderedMap<Arc<crate::stylesheets::MixinRule>>,
+        layers: &mut CascadeLayers,
+        custom_media: &mut CustomMediaMap,
+        rules: &[CssRule],
+        device: &Device,
+        quirks_mode: QuirksMode,
+        guard: &SharedRwLockReadGuard,
+        layer_name: &mut LayerName,
+        layer_id: &mut LayerId,
+        saw_mixin_or_apply: &mut bool,
+    ) -> Result<(), AllocErr> {
+        for rule in rules {
+            match *rule {
+                CssRule::Mixin(ref mixin) => {
+                    *saw_mixin_or_apply = true;
+                    mixins.try_insert(&mixin.name, mixin.clone(), *layer_id)?;
+                },
+                CssRule::Apply(..) => {
+                    *saw_mixin_or_apply = true;
+                },
+                CssRule::Style(ref locked) => {
+                    if let Some(ref inner) = locked.read_with(guard).rules {
+                        Self::collect_mixins_from_rules(
+                            mixins,
+                            layers,
+                            custom_media,
+                            &inner.read_with(guard).0,
+                            device,
+                            quirks_mode,
+                            guard,
+                            layer_name,
+                            layer_id,
+                            saw_mixin_or_apply,
+                        )?;
+                    }
+                },
+                CssRule::CustomMedia(ref cm) => {
+                    custom_media.insert(cm.name.0.clone(), cm.condition.clone());
+                },
+                CssRule::LayerStatement(ref rule) => {
+                    let saved_len = layer_name.0.len();
+                    let saved_id = *layer_id;
+                    for name in &*rule.names {
+                        for part in name.layer_names() {
+                            layer_name.0.push(part.clone());
+                            *layer_id = register_layer_in(layers, layer_name);
+                        }
+                        layer_name.0.truncate(saved_len);
+                        *layer_id = saved_id;
+                    }
+                },
+                CssRule::LayerBlock(ref rule) => {
+                    let saved_len = layer_name.0.len();
+                    let saved_id = *layer_id;
+                    let anon_name;
+                    let name = match rule.name {
+                        Some(ref n) => n,
+                        None => {
+                            anon_name = LayerName::new_anonymous();
+                            &anon_name
+                        },
+                    };
+                    for part in name.layer_names() {
+                        layer_name.0.push(part.clone());
+                        *layer_id = register_layer_in(layers, layer_name);
+                    }
+                    Self::collect_mixins_from_rules(
+                        mixins,
+                        layers,
+                        custom_media,
+                        &rule.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        guard,
+                        layer_name,
+                        layer_id,
+                        saw_mixin_or_apply,
+                    )?;
+                    layer_name.0.truncate(saved_len);
+                    *layer_id = saved_id;
+                },
+                CssRule::Import(ref lock) => {
+                    let import = lock.read_with(guard);
+                    if let crate::stylesheets::import_rule::ImportSheet::Sheet(ref sheet) = import.stylesheet {
+                        if sheet.enabled()
+                            && sheet.is_effective_for_device(device, custom_media, guard)
+                        {
+                            let saved_len = layer_name.0.len();
+                            let saved_id = *layer_id;
+                            match import.layer {
+                                ImportLayer::Named(ref n) => {
+                                    for part in n.layer_names() {
+                                        layer_name.0.push(part.clone());
+                                        *layer_id = register_layer_in(layers, layer_name);
+                                    }
+                                },
+                                ImportLayer::Anonymous => {
+                                    let anon = LayerName::new_anonymous();
+                                    for part in anon.layer_names() {
+                                        layer_name.0.push(part.clone());
+                                        *layer_id = register_layer_in(layers, layer_name);
+                                    }
+                                },
+                                ImportLayer::None => {},
+                            }
+                            Self::collect_mixins_from_rules(
+                                mixins,
+                                layers,
+                                custom_media,
+                                sheet.contents(guard).rules(guard),
+                                device,
+                                quirks_mode,
+                                guard,
+                                layer_name,
+                                layer_id,
+                                saw_mixin_or_apply,
+                            )?;
+                            layer_name.0.truncate(saved_len);
+                            *layer_id = saved_id;
+                        }
+                    }
+                },
+                CssRule::Media(ref m) => {
+                    if m.media_queries.read_with(guard).evaluate(
+                        device,
+                        quirks_mode,
+                        &mut CustomMediaEvaluator::new(custom_media, guard),
+                    ) {
+                        Self::collect_mixins_from_rules(
+                            mixins,
+                            layers,
+                            custom_media,
+                            &m.rules.read_with(guard).0,
+                            device,
+                            quirks_mode,
+                            guard,
+                            layer_name,
+                            layer_id,
+                            saw_mixin_or_apply,
+                        )?;
+                    }
+                },
+                CssRule::Supports(ref s) if s.enabled => {
+                    Self::collect_mixins_from_rules(
+                        mixins,
+                        layers,
+                        custom_media,
+                        &s.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        guard,
+                        layer_name,
+                        layer_id,
+                        saw_mixin_or_apply,
+                    )?;
+                },
+                CssRule::Document(ref d) => {
+                    if d.condition.evaluate(device) {
+                        Self::collect_mixins_from_rules(
+                            mixins,
+                            layers,
+                            custom_media,
+                            &d.rules.read_with(guard).0,
+                            device,
+                            quirks_mode,
+                            guard,
+                            layer_name,
+                            layer_id,
+                            saw_mixin_or_apply,
+                        )?;
+                    }
+                },
+                CssRule::Container(ref c) => {
+                    Self::collect_mixins_from_rules(
+                        mixins,
+                        layers,
+                        custom_media,
+                        &c.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        guard,
+                        layer_name,
+                        layer_id,
+                        saw_mixin_or_apply,
+                    )?;
+                },
+                CssRule::Navigation(ref n) => {
+                    Self::collect_mixins_from_rules(
+                        mixins,
+                        layers,
+                        custom_media,
+                        &n.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        guard,
+                        layer_name,
+                        layer_id,
+                        saw_mixin_or_apply,
+                    )?;
+                },
+                CssRule::Scope(ref sc) => {
+                    Self::collect_mixins_from_rules(
+                        mixins,
+                        layers,
+                        custom_media,
+                        &sc.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        guard,
+                        layer_name,
+                        layer_id,
+                        saw_mixin_or_apply,
+                    )?;
+                },
+                CssRule::StartingStyle(ref ss) => {
+                    Self::collect_mixins_from_rules(
+                        mixins,
+                        layers,
+                        custom_media,
+                        &ss.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        guard,
+                        layer_name,
+                        layer_id,
+                        saw_mixin_or_apply,
+                    )?;
+                },
+                _ => {},
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_scope_for_rule<S: StylesheetInDocument>(
+        &mut self,
+        bounds: &crate::stylesheets::scope_rule::ScopeBounds,
+        stylesheet: &S,
+        sheet_index: usize,
+        quirks_mode: QuirksMode,
+        containing_rule_state: &mut ContainingRuleState,
+        children_len: usize,
+    ) {
+        if self.scope_conditions.len() > u16::MAX.into() {
+            return;
+        }
+        let _ = sheet_index;
+        containing_rule_state.nested_declarations_context = NestedDeclarationsContext::Scope;
+        let id = ScopeConditionId(self.scope_conditions.len() as u16);
+        let mut matches_shadow_host = false;
+        let implicit_scope_root = if let Some(start) = bounds.start.as_ref() {
+            matches_shadow_host = scope_start_matches_shadow_host(start);
+            StylistImplicitScopeRoot::default()
+        } else {
+            containing_rule_state.saw_implicit_scope_root = true;
+            if let Some(root) = stylesheet.implicit_scope_root() {
+                matches_shadow_host = root.matches_shadow_host();
+                match root {
+                    ImplicitScopeRoot::InLightTree(_)
+                    | ImplicitScopeRoot::Constructed
+                    | ImplicitScopeRoot::DocumentElement => StylistImplicitScopeRoot::Normal(root),
+                    #[cfg(feature = "servo")]
+                    ImplicitScopeRoot::ShadowHost(_) | ImplicitScopeRoot::InShadowTree(_) => {
+                        StylistImplicitScopeRoot::Normal(root)
+                    },
+                    #[cfg(not(feature = "servo"))]
+                    ImplicitScopeRoot::ShadowHost(_) | ImplicitScopeRoot::InShadowTree(_) => {
+                        StylistImplicitScopeRoot::Cached(sheet_index)
+                    },
+                }
+            } else {
+                StylistImplicitScopeRoot::default()
+            }
+        };
+        let is_trivial;
+        let replaced = {
+            let start = bounds.start.as_ref().map(|selector| {
+                match containing_rule_state.ancestor_selector_lists.last() {
+                    Some(s) => selector.replace_parent_selector(s),
+                    None => selector.clone(),
+                }
+            });
+            let implicit_scope_selector = &*IMPLICIT_SCOPE;
+            let end = bounds.end.as_ref().map(|selector| {
+                selector.replace_parent_selector(implicit_scope_selector)
+            });
+            containing_rule_state
+                .ancestor_selector_lists
+                .push(implicit_scope_selector.clone());
+            ScopeBoundsWithHashes::new(quirks_mode, start, end)
+        };
+        if let Some(selectors) = replaced.start.as_ref() {
+            self.scope_subject_map
+                .add_bound_start(&selectors.selectors, quirks_mode);
+        }
+        is_trivial = replaced.is_trivial()
+            && !matches!(implicit_scope_root, StylistImplicitScopeRoot::Cached(..))
+            && containing_rule_state.ancestor_selector_lists.is_empty();
+        self.scope_conditions.push(ScopeConditionReference {
+            parent: containing_rule_state.containing_scope_rule_state.id,
+            condition: Some(replaced),
+            implicit_scope_root,
+            is_trivial,
+        });
+        containing_rule_state
+            .containing_scope_rule_state
+            .matches_shadow_host
+            .nest_for_scope(matches_shadow_host);
+        containing_rule_state.containing_scope_rule_state.id = id;
+        containing_rule_state
+            .containing_scope_rule_state
+            .inner_dependencies
+            .reserve(children_len);
+    }
+
+    fn finish_scope_for_rule(
+        &mut self,
+        quirks_mode: QuirksMode,
+        containing_rule_state: &mut ContainingRuleState,
+        saved: &SavedContainingRuleState,
+    ) -> Result<(), AllocErr> {
+        if let Some((cur_scope_inner_dependencies, scope_idx)) = containing_rule_state.restore(saved) {
+            let cur_scope = &self.scope_conditions[scope_idx.0 as usize];
+            if let Some(cond) = cur_scope.condition.as_ref() {
+                let mut _unused = false;
+                let visitor = StylistSelectorVisitor {
+                    passed_rightmost_selector: true,
+                    needs_revalidation: &mut _unused,
+                    non_link_visited_dependency: &mut self.non_link_visited_dependency,
+                    in_selector_list_of: SelectorListKind::default(),
+                    mapped_ids: &mut self.mapped_ids,
+                    nth_of_mapped_ids: &mut self.nth_of_mapped_ids,
+                    attribute_dependencies: &mut self.attribute_dependencies,
+                    nth_of_class_dependencies: &mut self.nth_of_class_dependencies,
+                    nth_of_attribute_dependencies: &mut self.nth_of_attribute_dependencies,
+                    nth_of_custom_state_dependencies: &mut self.nth_of_custom_state_dependencies,
+                    state_dependencies: &mut self.state_dependencies,
+                    nth_of_state_dependencies: &mut self.nth_of_state_dependencies,
+                    document_state_dependencies: &mut self.document_state_dependencies,
+                };
+                let dependency_vector = build_scope_dependencies(
+                    quirks_mode,
+                    cur_scope_inner_dependencies,
+                    visitor,
+                    cond,
+                    &mut self.invalidation_map,
+                    &mut self.relative_selector_invalidation_map,
+                    &mut self.additional_relative_selector_invalidation_map,
+                )?;
+                containing_rule_state
+                    .containing_scope_rule_state
+                    .inner_dependencies
+                    .extend(dependency_vector);
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_apply_rule<S>(
+        &mut self,
+        apply: &crate::stylesheets::ApplyRule,
+        caller_spec: Option<&Arc<crate::stylesheets::MixinCallSpec>>,
+        caller_contents: Option<&ContentsContext<'_>>,
+        active_mixins: &mut Vec<Arc<crate::stylesheets::MixinRule>>,
+        device: &Device,
+        quirks_mode: QuirksMode,
+        stylesheet: &S,
+        sheet_index: usize,
+        guard: &SharedRwLockReadGuard,
+        rebuild_kind: SheetRebuildKind,
+        containing_rule_state: &mut ContainingRuleState,
+        precomputed_pseudo_element_decls: Option<&mut PrecomputedPseudoElementDeclarations>,
+        difference: Option<&mut CascadeDataDifference>,
+    ) -> Result<(), AllocErr>
+    where
+        S: StylesheetInDocument + 'static,
+    {
+        self.has_apply_or_mixins = true;
+        let Some((mixin, scope)) = self.lookup_mixin_with_outer(&apply.name) else {
+            return Ok(());
+        };
+        if active_mixins.iter().any(|m| Arc::ptr_eq(m, &mixin)) {
+            return Ok(());
+        }
+        if apply.arguments.len() > mixin.parameters.len() {
+            return Ok(());
+        }
+        let spec = Arc::new(crate::stylesheets::MixinCallSpec {
+            mixin: mixin.clone(),
+            args: apply.arguments.clone(),
+            parent: caller_spec.cloned(),
+            scope,
+        });
+        active_mixins.push(mixin.clone());
+        let res = if let Some(ref c) = apply.contents {
+            let locked_guard = c.read_with(guard);
+            let ctx = ContentsContext {
+                rules: &locked_guard.0,
+                spec: caller_spec,
+                parent: caller_contents,
+            };
+            self.expand_mixin_rules(
+                &mixin.rules.read_with(guard).0,
+                false,
+                Some(&spec),
+                Some(&ctx),
+                active_mixins,
+                device,
+                quirks_mode,
+                stylesheet,
+                sheet_index,
+                guard,
+                rebuild_kind,
+                containing_rule_state,
+                precomputed_pseudo_element_decls,
+                difference,
+            )
+        } else {
+            self.expand_mixin_rules(
+                &mixin.rules.read_with(guard).0,
+                false,
+                Some(&spec),
+                None,
+                active_mixins,
+                device,
+                quirks_mode,
+                stylesheet,
+                sheet_index,
+                guard,
+                rebuild_kind,
+                containing_rule_state,
+                precomputed_pseudo_element_decls,
+                difference,
+            )
+        };
+        active_mixins.pop();
+        res
+    }
+
+    fn expand_mixin_rules<S>(
+        &mut self,
+        rules: &[CssRule],
+        in_result: bool,
+        spec: Option<&Arc<crate::stylesheets::MixinCallSpec>>,
+        contents: Option<&ContentsContext<'_>>,
+        active_mixins: &mut Vec<Arc<crate::stylesheets::MixinRule>>,
+        device: &Device,
+        quirks_mode: QuirksMode,
+        stylesheet: &S,
+        sheet_index: usize,
+        guard: &SharedRwLockReadGuard,
+        rebuild_kind: SheetRebuildKind,
+        containing_rule_state: &mut ContainingRuleState,
+        mut precomputed_pseudo_element_decls: Option<&mut PrecomputedPseudoElementDeclarations>,
+        mut difference: Option<&mut CascadeDataDifference>,
+    ) -> Result<(), AllocErr>
+    where
+        S: StylesheetInDocument + 'static,
+    {
+        for rule in rules {
+            match *rule {
+                CssRule::NestedDeclarations(ref decls) if in_result => {
+                    if let Some(ancestor_selectors) = containing_rule_state.ancestor_selector_lists.last() {
+                        let selectors = match containing_rule_state.nested_declarations_context {
+                            NestedDeclarationsContext::Style => ancestor_selectors,
+                            NestedDeclarationsContext::Scope => &*IMPLICIT_SCOPE,
+                        };
+                        let block = clone_block_with_mixin(&decls.read_with(guard).block, guard, spec);
+                        let mut inner_dependencies: Option<Vec<Dependency>> =
+                            containing_rule_state.scope_is_effective().then(Vec::new);
+                        self.add_styles(
+                            selectors,
+                            &block,
+                            None,
+                            containing_rule_state,
+                            None,
+                            guard,
+                            rebuild_kind,
+                            precomputed_pseudo_element_decls.as_deref_mut(),
+                            quirks_mode,
+                            inner_dependencies.as_mut(),
+                        )?;
+                        if let Some(mut deps) = inner_dependencies {
+                            containing_rule_state
+                                .containing_scope_rule_state
+                                .inner_dependencies
+                                .append(&mut deps);
+                        }
+                    }
+                },
+                CssRule::Style(ref locked) if in_result => {
+                    let style_rule = locked.read_with(guard);
+                    let has_nested_rules = style_rule.rules.is_some();
+                    let ancestor_selectors = containing_rule_state.ancestor_selector_lists.last();
+                    let collect_replaced_selectors = has_nested_rules && ancestor_selectors.is_some();
+                    let mut replaced_selectors = ReplacedSelectors::new();
+                    let mut inner_dependencies: Option<Vec<Dependency>> =
+                        containing_rule_state.scope_is_effective().then(Vec::new);
+                    let block = clone_block_with_mixin(&style_rule.block, guard, spec);
+                    self.add_styles(
+                        &style_rule.selectors,
+                        &block,
+                        ancestor_selectors,
+                        containing_rule_state,
+                        collect_replaced_selectors.then_some(&mut replaced_selectors),
+                        guard,
+                        rebuild_kind,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        quirks_mode,
+                        inner_dependencies.as_mut(),
+                    )?;
+                    if let Some(mut deps) = inner_dependencies {
+                        containing_rule_state
+                            .containing_scope_rule_state
+                            .inner_dependencies
+                            .append(&mut deps);
+                    }
+                    if let Some(ref nested) = style_rule.rules {
+                        let saved = containing_rule_state.save();
+                        containing_rule_state.nested_declarations_context =
+                            NestedDeclarationsContext::Style;
+                        let list = if collect_replaced_selectors {
+                            SelectorList::from_iter(replaced_selectors.drain(..))
+                        } else {
+                            style_rule.selectors.clone()
+                        };
+                        containing_rule_state.ancestor_selector_lists.push(list);
+                        self.expand_mixin_rules(
+                            &nested.read_with(guard).0,
+                            true,
+                            spec,
+                            contents,
+                            active_mixins,
+                            device,
+                            quirks_mode,
+                            stylesheet,
+                            sheet_index,
+                            guard,
+                            rebuild_kind,
+                            containing_rule_state,
+                            precomputed_pseudo_element_decls.as_deref_mut(),
+                            difference.as_deref_mut(),
+                        )?;
+                        containing_rule_state.restore(&saved);
+                    }
+                },
+                CssRule::Result(ref res) if !in_result => {
+                    self.expand_mixin_rules(
+                        &res.rules.read_with(guard).0,
+                        true,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                },
+                CssRule::Apply(ref apply) => {
+                    self.expand_apply_rule(
+                        apply,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                },
+                CssRule::Contents(ref c) => {
+                    if let Some(ctx) = contents {
+                        self.expand_mixin_rules(
+                            ctx.rules,
+                            true,
+                            ctx.spec,
+                            ctx.parent,
+                            active_mixins,
+                            device,
+                            quirks_mode,
+                            stylesheet,
+                            sheet_index,
+                            guard,
+                            rebuild_kind,
+                            containing_rule_state,
+                            precomputed_pseudo_element_decls.as_deref_mut(),
+                            difference.as_deref_mut(),
+                        )?;
+                    } else if let Some(ref fb) = c.fallback {
+                        self.expand_mixin_rules(
+                            &fb.read_with(guard).0,
+                            true,
+                            spec,
+                            contents,
+                            active_mixins,
+                            device,
+                            quirks_mode,
+                            stylesheet,
+                            sheet_index,
+                            guard,
+                            rebuild_kind,
+                            containing_rule_state,
+                            precomputed_pseudo_element_decls.as_deref_mut(),
+                            difference.as_deref_mut(),
+                        )?;
+                    }
+                },
+                CssRule::Media(ref media_rule) => {
+                    let effective = media_rule.media_queries.read_with(guard).evaluate(
+                        device,
+                        quirks_mode,
+                        &mut CustomMediaEvaluator::new(&self.custom_media, guard),
+                    );
+                    if effective {
+                        if rebuild_kind.should_rebuild_invalidation() {
+                            self.effective_media_query_results.saw_effective(&**media_rule);
+                        }
+                        self.expand_mixin_rules(
+                            &media_rule.rules.read_with(guard).0,
+                            in_result,
+                            spec,
+                            contents,
+                            active_mixins,
+                            device,
+                            quirks_mode,
+                            stylesheet,
+                            sheet_index,
+                            guard,
+                            rebuild_kind,
+                            containing_rule_state,
+                            precomputed_pseudo_element_decls.as_deref_mut(),
+                            difference.as_deref_mut(),
+                        )?;
+                    }
+                },
+                CssRule::Supports(ref supports_rule) => {
+                    if supports_rule.enabled {
+                        self.expand_mixin_rules(
+                            &supports_rule.rules.read_with(guard).0,
+                            in_result,
+                            spec,
+                            contents,
+                            active_mixins,
+                            device,
+                            quirks_mode,
+                            stylesheet,
+                            sheet_index,
+                            guard,
+                            rebuild_kind,
+                            containing_rule_state,
+                            precomputed_pseudo_element_decls.as_deref_mut(),
+                            difference.as_deref_mut(),
+                        )?;
+                    }
+                },
+                CssRule::Container(ref rule) => {
+                    let saved = containing_rule_state.save();
+                    let id = ContainerConditionId(self.container_conditions.len() as u16);
+                    self.container_conditions.push(ContainerConditionReference {
+                        parent: containing_rule_state.container_condition_id,
+                        conditions: rule.conditions.0.clone(),
+                    });
+                    containing_rule_state.container_condition_id = id;
+                    if rebuild_kind.should_rebuild_invalidation() {
+                        for condition in rule.conditions.0.iter() {
+                            let kind = condition.insert_attribute_references_in_dependency_map(
+                                &mut self.container_attr_function_dependencies,
+                                &mut self.attribute_dependencies,
+                            );
+                            self.container_unparsed_attr_function_dependency =
+                                self.container_unparsed_attr_function_dependency.max(kind);
+                        }
+                    }
+                    self.expand_mixin_rules(
+                        &rule.rules.read_with(guard).0,
+                        in_result,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                    containing_rule_state.restore(&saved);
+                },
+                CssRule::Navigation(ref rule) => {
+                    let saved = containing_rule_state.save();
+                    let id = NavigationConditionId(self.navigation_conditions.len() as u16);
+                    self.navigation_conditions.push(NavigationConditionReference {
+                        parent: containing_rule_state.navigation_condition_id,
+                        condition: Some(rule.condition.clone()),
+                    });
+                    containing_rule_state.navigation_condition_id = id;
+                    self.expand_mixin_rules(
+                        &rule.rules.read_with(guard).0,
+                        in_result,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                    containing_rule_state.restore(&saved);
+                },
+                CssRule::StartingStyle(ref rule) if in_result => {
+                    let saved = containing_rule_state.save();
+                    containing_rule_state
+                        .cascade_flags
+                        .insert(RuleCascadeFlags::STARTING_STYLE);
+                    self.expand_mixin_rules(
+                        &rule.rules.read_with(guard).0,
+                        true,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                    containing_rule_state.restore(&saved);
+                },
+                CssRule::AppearanceBase(ref rule) if in_result => {
+                    let saved = containing_rule_state.save();
+                    containing_rule_state
+                        .cascade_flags
+                        .insert(RuleCascadeFlags::APPEARANCE_BASE);
+                    self.expand_mixin_rules(
+                        &rule.rules.read_with(guard).0,
+                        true,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                    containing_rule_state.restore(&saved);
+                },
+                CssRule::Scope(ref rule) if in_result => {
+                    let saved = containing_rule_state.save();
+                    let children = &rule.rules.read_with(guard).0;
+                    self.enter_scope_for_rule(
+                        &rule.bounds,
+                        stylesheet,
+                        sheet_index,
+                        quirks_mode,
+                        containing_rule_state,
+                        children.len(),
+                    );
+                    self.expand_mixin_rules(
+                        children,
+                        true,
+                        spec,
+                        contents,
+                        active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                    self.finish_scope_for_rule(quirks_mode, containing_rule_state, &saved)?;
+                },
+                _ => {},
+            }
+        }
         Ok(())
     }
 
@@ -4799,7 +6085,8 @@ impl CascadeData {
                                         record_function_media(body, device, quirks_mode, custom_media, guard, results);
                                     },
                                     crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
-                                    | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
+                                    | crate::stylesheets::function_rule::FunctionStatement::Container(_, body)
+                                    | crate::stylesheets::function_rule::FunctionStatement::Navigation(_, body) => {
                                         record_function_media(body, device, quirks_mode, custom_media, guard, results);
                                     },
                                     _ => {},
@@ -4853,9 +6140,44 @@ impl CascadeData {
                     handled = false;
                 },
                 CssRule::ViewTransition(ref rule) => {
-                    self.extra_data
-                        .add_view_transition(rule, containing_rule_state.layer_id);
+                    self.extra_data.add_view_transition(
+                        rule,
+                        containing_rule_state.layer_id,
+                        containing_rule_state.navigation_condition_id,
+                    );
                 },
+                CssRule::Mixin(ref rule) => {
+                    self.has_apply_or_mixins = true;
+                    if rebuild_kind.should_rebuild_invalidation() {
+                        Self::record_mixin_media(
+                            &rule.rules.read_with(guard).0,
+                            device,
+                            quirks_mode,
+                            &self.custom_media,
+                            guard,
+                            &mut self.effective_media_query_results,
+                        );
+                    }
+                },
+                CssRule::Apply(ref apply) => {
+                    let mut active_mixins = Vec::new();
+                    self.expand_apply_rule(
+                        apply,
+                        None,
+                        None,
+                        &mut active_mixins,
+                        device,
+                        quirks_mode,
+                        stylesheet,
+                        sheet_index,
+                        guard,
+                        rebuild_kind,
+                        containing_rule_state,
+                        precomputed_pseudo_element_decls.as_deref_mut(),
+                        difference.as_deref_mut(),
+                    )?;
+                },
+                CssRule::Result(..) | CssRule::Contents(..) | CssRule::Private(..) => {},
                 CssRule::Location(ref rule) => {
                     self.extra_data
                         .add_location(rule, containing_rule_state.layer_id);
@@ -4954,6 +6276,104 @@ impl CascadeData {
                 debug_assert_ne!(containing_rule_state.layer_id, LayerId::root());
             }
 
+            fn enter_scope<S: StylesheetInDocument>(
+                data: &mut CascadeData,
+                bounds: &crate::stylesheets::scope_rule::ScopeBounds,
+                stylesheet: &S,
+                sheet_index: usize,
+                quirks_mode: QuirksMode,
+                containing_rule_state: &mut ContainingRuleState,
+                children_len: usize,
+            ) {
+                if data.scope_conditions.len() > u16::MAX.into() {
+                    return;
+                }
+                let _ = sheet_index;
+                containing_rule_state.nested_declarations_context =
+                    NestedDeclarationsContext::Scope;
+                let id = ScopeConditionId(data.scope_conditions.len() as u16);
+                let mut matches_shadow_host = false;
+                let implicit_scope_root = if let Some(start) = bounds.start.as_ref() {
+                    matches_shadow_host = scope_start_matches_shadow_host(start);
+                    // Would be unused, but use the default as fallback.
+                    StylistImplicitScopeRoot::default()
+                } else {
+                    containing_rule_state.saw_implicit_scope_root = true;
+                    // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
+                    // root here should be safe.
+                    if let Some(root) = stylesheet.implicit_scope_root() {
+                        matches_shadow_host = root.matches_shadow_host();
+                        match root {
+                            ImplicitScopeRoot::InLightTree(_)
+                            | ImplicitScopeRoot::Constructed
+                            | ImplicitScopeRoot::DocumentElement => {
+                                StylistImplicitScopeRoot::Normal(root)
+                            },
+                            // pyro: (servo) a sheet with an implicit scope root is its
+                            // owner's alone (Blitz parses it for that element: its cascade
+                            // data is not shared between shadow trees).
+                            #[cfg(feature = "servo")]
+                            ImplicitScopeRoot::ShadowHost(_)
+                            | ImplicitScopeRoot::InShadowTree(_) => StylistImplicitScopeRoot::Normal(root),
+                            #[cfg(not(feature = "servo"))]
+                            ImplicitScopeRoot::ShadowHost(_)
+                            | ImplicitScopeRoot::InShadowTree(_) => {
+                                // Style data can be shared between shadow trees, so we must
+                                // query the implicit root for that specific tree.
+                                // Shared stylesheet means shared sheet indices, so we can
+                                // use that to locate the implicit root.
+                                // Technically, this can also be applied to the light tree,
+                                // but that requires also knowing about what cascade level we're at.
+                                StylistImplicitScopeRoot::Cached(sheet_index)
+                            },
+                        }
+                    } else {
+                        // Could not find implicit scope root, but use the default as fallback.
+                        StylistImplicitScopeRoot::default()
+                    }
+                };
+
+                let replaced = {
+                    let start = bounds.start.as_ref().map(|selector| {
+                        match containing_rule_state.ancestor_selector_lists.last() {
+                            Some(s) => selector.replace_parent_selector(s),
+                            None => selector.clone(),
+                        }
+                    });
+                    let implicit_scope_selector = &*IMPLICIT_SCOPE;
+                    let end = bounds.end.as_ref().map(|selector| {
+                        selector.replace_parent_selector(implicit_scope_selector)
+                    });
+                    containing_rule_state
+                        .ancestor_selector_lists
+                        .push(implicit_scope_selector.clone());
+                    ScopeBoundsWithHashes::new(quirks_mode, start, end)
+                };
+
+                if let Some(selectors) = replaced.start.as_ref() {
+                    data.scope_subject_map
+                        .add_bound_start(&selectors.selectors, quirks_mode);
+                }
+
+                let is_trivial = replaced.is_trivial();
+                data.scope_conditions.push(ScopeConditionReference {
+                    parent: containing_rule_state.containing_scope_rule_state.id,
+                    condition: Some(replaced),
+                    implicit_scope_root,
+                    is_trivial,
+                });
+
+                containing_rule_state
+                    .containing_scope_rule_state
+                    .matches_shadow_host
+                    .nest_for_scope(matches_shadow_host);
+                containing_rule_state.containing_scope_rule_state.id = id;
+                containing_rule_state
+                    .containing_scope_rule_state
+                    .inner_dependencies
+                    .reserve(children_len);
+            }
+
             let saved_containing_rule_state = containing_rule_state.save();
             match *rule {
                 CssRule::Import(ref lock) => {
@@ -4970,6 +6390,17 @@ impl CascadeData {
                             maybe_register_layers(self, None, containing_rule_state)
                         },
                         ImportLayer::None => {},
+                    }
+                    if let Some(ref bounds) = import_rule.scope {
+                        enter_scope(
+                            self,
+                            bounds,
+                            stylesheet,
+                            sheet_index,
+                            quirks_mode,
+                            containing_rule_state,
+                            children.iter().len(),
+                        );
                     }
                 },
                 CssRule::Media(ref media_rule) => {
@@ -5021,6 +6452,14 @@ impl CascadeData {
                         }
                     }
                 },
+                CssRule::Navigation(ref rule) => {
+                    let id = NavigationConditionId(self.navigation_conditions.len() as u16);
+                    self.navigation_conditions.push(NavigationConditionReference {
+                        parent: containing_rule_state.navigation_condition_id,
+                        condition: Some(rule.condition.clone()),
+                    });
+                    containing_rule_state.navigation_condition_id = id;
+                },
                 CssRule::StartingStyle(..) => {
                     containing_rule_state
                         .cascade_flags
@@ -5031,91 +6470,16 @@ impl CascadeData {
                         .cascade_flags
                         .insert(RuleCascadeFlags::APPEARANCE_BASE);
                 },
-                CssRule::Scope(ref rule) if self.scope_conditions.len() <= u16::MAX.into() => {
-                    containing_rule_state.nested_declarations_context =
-                        NestedDeclarationsContext::Scope;
-                    let id = ScopeConditionId(self.scope_conditions.len() as u16);
-                    let mut matches_shadow_host = false;
-                    let implicit_scope_root = if let Some(start) = rule.bounds.start.as_ref() {
-                        matches_shadow_host = scope_start_matches_shadow_host(start);
-                        // Would be unused, but use the default as fallback.
-                        StylistImplicitScopeRoot::default()
-                    } else {
-                        containing_rule_state.saw_implicit_scope_root = true;
-                        // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
-                        // root here should be safe.
-                        if let Some(root) = stylesheet.implicit_scope_root() {
-                            matches_shadow_host = root.matches_shadow_host();
-                            match root {
-                                ImplicitScopeRoot::InLightTree(_)
-                                | ImplicitScopeRoot::Constructed
-                                | ImplicitScopeRoot::DocumentElement => {
-                                    StylistImplicitScopeRoot::Normal(root)
-                                },
-                                // pyro: (servo) a sheet with an implicit scope root is its
-                                // owner's alone (Blitz parses it for that element: its cascade
-                                // data is not shared between shadow trees).
-                                #[cfg(feature = "servo")]
-                                ImplicitScopeRoot::ShadowHost(_)
-                                | ImplicitScopeRoot::InShadowTree(_) => StylistImplicitScopeRoot::Normal(root),
-                                #[cfg(not(feature = "servo"))]
-                                ImplicitScopeRoot::ShadowHost(_)
-                                | ImplicitScopeRoot::InShadowTree(_) => {
-                                    // Style data can be shared between shadow trees, so we must
-                                    // query the implicit root for that specific tree.
-                                    // Shared stylesheet means shared sheet indices, so we can
-                                    // use that to locate the implicit root.
-                                    // Technically, this can also be applied to the light tree,
-                                    // but that requires also knowing about what cascade level we're at.
-                                    StylistImplicitScopeRoot::Cached(sheet_index)
-                                },
-                            }
-                        } else {
-                            // Could not find implicit scope root, but use the default as fallback.
-                            StylistImplicitScopeRoot::default()
-                        }
-                    };
-
-                    let replaced =
-                        {
-                            let start = rule.bounds.start.as_ref().map(|selector| {
-                                match containing_rule_state.ancestor_selector_lists.last() {
-                                    Some(s) => selector.replace_parent_selector(s),
-                                    None => selector.clone(),
-                                }
-                            });
-                            let implicit_scope_selector = &*IMPLICIT_SCOPE;
-                            let end = rule.bounds.end.as_ref().map(|selector| {
-                                selector.replace_parent_selector(implicit_scope_selector)
-                            });
-                            containing_rule_state
-                                .ancestor_selector_lists
-                                .push(implicit_scope_selector.clone());
-                            ScopeBoundsWithHashes::new(quirks_mode, start, end)
-                        };
-
-                    if let Some(selectors) = replaced.start.as_ref() {
-                        self.scope_subject_map
-                            .add_bound_start(&selectors.selectors, quirks_mode);
-                    }
-
-                    let is_trivial = replaced.is_trivial();
-                    self.scope_conditions.push(ScopeConditionReference {
-                        parent: containing_rule_state.containing_scope_rule_state.id,
-                        condition: Some(replaced),
-                        implicit_scope_root,
-                        is_trivial,
-                    });
-
-                    containing_rule_state
-                        .containing_scope_rule_state
-                        .matches_shadow_host
-                        .nest_for_scope(matches_shadow_host);
-                    containing_rule_state.containing_scope_rule_state.id = id;
-                    containing_rule_state
-                        .containing_scope_rule_state
-                        .inner_dependencies
-                        .reserve(children.iter().len());
+                CssRule::Scope(ref rule) => {
+                    enter_scope(
+                        self,
+                        &rule.bounds,
+                        stylesheet,
+                        sheet_index,
+                        quirks_mode,
+                        containing_rule_state,
+                        children.iter().len(),
+                    );
                 },
                 // We don't care about any other rule.
                 _ => {},
@@ -5281,6 +6645,7 @@ impl CascadeData {
                 | CssRule::Namespace(..)
                 | CssRule::FontFace(..)
                 | CssRule::Container(..)
+                | CssRule::Navigation(..)
                 | CssRule::CounterStyle(..)
                 | CssRule::Supports(..)
                 | CssRule::Keyframes(..)
@@ -5299,10 +6664,26 @@ impl CascadeData {
                 | CssRule::CustomMedia(..)
                 | CssRule::PositionTry(..)
                 | CssRule::ViewTransition(..)
-                | CssRule::Location(..) => {
+                | CssRule::Location(..)
+                | CssRule::Result(..)
+                | CssRule::Apply(..)
+                | CssRule::Contents(..)
+                | CssRule::Private(..) => {
                     // Not affected by device changes. @custom-media is handled by the potential
                     // @media rules referencing it being handled.
                     continue;
+                },
+                CssRule::Mixin(ref rule) => {
+                    if !Self::mixin_media_matches(
+                        &rule.rules.read_with(guard).0,
+                        device,
+                        quirks_mode,
+                        &self.custom_media,
+                        guard,
+                        &self.effective_media_query_results,
+                    ) {
+                        return false;
+                    }
                 },
                 CssRule::Import(ref lock) => {
                     let import_rule = lock.read_with(guard);
@@ -5357,7 +6738,8 @@ impl CascadeData {
                                     }
                                 },
                                 crate::stylesheets::function_rule::FunctionStatement::Supports(_, _, body)
-                                | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
+                                | crate::stylesheets::function_rule::FunctionStatement::Container(_, body)
+                                | crate::stylesheets::function_rule::FunctionStatement::Navigation(_, body) => {
                                     if !function_media_matches(body, device, quirks_mode, custom_media, guard, results) {
                                         return false;
                                     }
@@ -5466,9 +6848,13 @@ impl CascadeData {
         self.container_conditions.clear();
         self.container_conditions
             .push(ContainerConditionReference::none());
+        self.navigation_conditions.clear();
+        self.navigation_conditions
+            .push(NavigationConditionReference::none());
         self.scope_conditions.clear();
         self.scope_conditions.push(ScopeConditionReference::none());
         self.extra_data.clear();
+        self.has_apply_or_mixins = false;
         self.rules_source_order = 0;
         self.num_selectors = 0;
         self.num_declarations = 0;
@@ -5581,6 +6967,10 @@ fn build_scope_dependencies(
 }
 
 impl CascadeDataCacheEntry for CascadeData {
+    fn has_apply_or_mixins(&self) -> bool {
+        self.has_apply_or_mixins
+    }
+
     fn rebuild<S>(
         device: &Device,
         quirks_mode: QuirksMode,
@@ -5653,6 +7043,9 @@ pub struct Rule {
     /// The current @container rule id.
     pub container_condition_id: ContainerConditionId,
 
+    /// The current @navigation rule id.
+    pub navigation_condition_id: NavigationConditionId,
+
     /// Flags for special cascade behaviors.
     pub cascade_flags: RuleCascadeFlags,
 
@@ -5710,6 +7103,7 @@ impl Rule {
         source_order: u32,
         layer_id: LayerId,
         container_condition_id: ContainerConditionId,
+        navigation_condition_id: NavigationConditionId,
         cascade_flags: RuleCascadeFlags,
         scope_condition_id: ScopeConditionId,
     ) -> Self {
@@ -5720,6 +7114,7 @@ impl Rule {
             source_order,
             layer_id,
             container_condition_id,
+            navigation_condition_id,
             cascade_flags,
             scope_condition_id,
             bucket_matches: BucketMatches::Unknown,
@@ -5783,7 +7178,7 @@ impl Rule {
 // microbenchmark.
 // When iterating over a large Rule array, we want to be able to fast-reject
 // selectors (with the inline hashes) with as few cache misses as possible.
-size_of_test!(Rule, 40);
+size_of_test!(Rule, 48);
 
 /// A function to be able to test the revalidation stuff.
 pub fn needs_revalidation_for_testing(s: &Selector<SelectorImpl>) -> bool {

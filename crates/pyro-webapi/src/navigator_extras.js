@@ -163,40 +163,49 @@
   }
   tag(PermissionStatus, 'PermissionStatus');
 
-  const queryError = (rest) => new TypeErrorC(`Failed to execute 'query' on 'Permissions': ${rest}`);
+  const permissionsError = (op, rest) => new TypeErrorC(`Failed to execute '${op}' on 'Permissions': ${rest}`);
+  const permissionsQuery = (op, argc, descriptor) => {
+    // Permissions "query": a document that is not fully active rejects InvalidStateError (in this realm's
+    // DOMException) before the descriptor is looked at.
+    if (!native.active()) return rejected(new DOMExceptionC(`Failed to execute '${op}' on 'Permissions': The document is not fully active.`, 'InvalidStateError'));
+    if (argc === 0) return rejected(permissionsError(op, '1 argument required, but only 0 present.'));
+    if (descriptor === null || typeof descriptor !== 'object') {
+      return rejected(permissionsError(op, 'parameter 1 is not of type \'object\'.'));
+    }
+    const name = descriptor.name;
+    if (name === undefined) {
+      return rejected(permissionsError(op, "Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined."));
+    }
+    if (!NAMES.has(String(name))) {
+      return rejected(permissionsError(op, `Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${String(name)}' is not a valid enum value of type PermissionName.`));
+    }
+    // "query": the descriptor is converted twice, first to PermissionDescriptor and then to the dictionary of its
+    // name's descriptor type: a type with members of its own (midi's sysex, push's userVisibleOnly) reads `name`
+    // again, which a page observes through a getter (permissions/midi-permission.html).
+    let typed = descriptor;
+    if (String(name) === 'midi') typed = { name: descriptor.name, sysex: !!descriptor.sysex };
+    else if (String(name) === 'push') typed = { name: descriptor.name, userVisibleOnly: !!descriptor.userVisibleOnly };
+    else if (String(name) === 'fullscreen') typed = { name: descriptor.name, allowWithoutGesture: !!descriptor.allowWithoutGesture };
+    if (String(name) === 'push' && !typed.userVisibleOnly) {
+      return rejected(new DOMExceptionC(`Failed to execute '${op}' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.`, 'NotSupportedError'));
+    }
+    if (String(name) === 'fullscreen' && !typed.allowWithoutGesture) {
+      return rejected(permissionsError(op, "Fullscreen Permission without allowWithoutGesture:true isn't supported."));
+    }
+    return resolved(new PermissionStatus(token, String(name)));
+  };
   class Permissions {
     constructor(t) {
       if (t !== token) throw illegal('Permissions');
     }
     query(descriptor) {
-      // Permissions "query": a document that is not fully active rejects InvalidStateError (in this realm's
-      // DOMException) before the descriptor is looked at.
-      if (!native.active()) return rejected(new DOMExceptionC("Failed to execute 'query' on 'Permissions': The document is not fully active.", 'InvalidStateError'));
-      if (arguments.length === 0) return rejected(queryError('1 argument required, but only 0 present.'));
-      if (descriptor === null || typeof descriptor !== 'object') {
-        return rejected(queryError('parameter 1 is not of type \'object\'.'));
-      }
-      const name = descriptor.name;
-      if (name === undefined) {
-        return rejected(queryError("Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined."));
-      }
-      if (!NAMES.has(String(name))) {
-        return rejected(queryError(`Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${String(name)}' is not a valid enum value of type PermissionName.`));
-      }
-      // "query": the descriptor is converted twice, first to PermissionDescriptor and then to the dictionary of its
-      // name's descriptor type: a type with members of its own (midi's sysex, push's userVisibleOnly) reads `name`
-      // again, which a page observes through a getter (permissions/midi-permission.html).
-      let typed = descriptor;
-      if (String(name) === 'midi') typed = { name: descriptor.name, sysex: !!descriptor.sysex };
-      else if (String(name) === 'push') typed = { name: descriptor.name, userVisibleOnly: !!descriptor.userVisibleOnly };
-      else if (String(name) === 'fullscreen') typed = { name: descriptor.name, allowWithoutGesture: !!descriptor.allowWithoutGesture };
-      if (String(name) === 'push' && !typed.userVisibleOnly) {
-        return rejected(new DOMExceptionC("Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError'));
-      }
-      if (String(name) === 'fullscreen' && !typed.allowWithoutGesture) {
-        return rejected(queryError("Fullscreen Permission without allowWithoutGesture:true isn't supported."));
-      }
-      return resolved(new PermissionStatus(token, String(name)));
+      return permissionsQuery('query', arguments.length, descriptor);
+    }
+    request(permissionDesc) {
+      return permissionsQuery('request', arguments.length, permissionDesc);
+    }
+    revoke(permissionDesc) {
+      return permissionsQuery('revoke', arguments.length, permissionDesc);
     }
   }
   tag(Permissions, 'Permissions');
@@ -1083,6 +1092,7 @@
       return new PromiseC((resolve, reject) => {
         const request = { reject, cancelled: false };
         d.request = request;
+        if (native.setKeyboardLock) native.setKeyboardLock(true);
         // The request is applied after the calling script, so a second lock() in the same task finds the first
         // one still pending.
         resolved().then(() => {
@@ -1099,6 +1109,7 @@
       if (d === undefined) throw illegalOp('unlock', 'Keyboard');
       if (d.request !== null) d.request.cancelled = true;
       d.locked = null;
+      if (native.setKeyboardLock) native.setKeyboardLock(false);
     }
     // Keyboard Map: every document that may use `keyboard-map` (the default allowlist is 'self': a cross-origin frame
     // needs `allow="keyboard-map"`); concurrent calls get the same pending promise.
@@ -2090,58 +2101,86 @@
       if (!utteranceData.has(utterance)) {
         throw new TypeErrorC("Failed to execute 'speak' on 'SpeechSynthesis': parameter 1 is not of type 'SpeechSynthesisUtterance'.");
       }
-      if (!native.hasStickyActivation() && !native.hasActivation()) {
-        globalThis.setTimeout(() => {
-          utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance, error: 'not-allowed' }));
-        }, 0);
+      const run = () => {
+        if (!native.hasStickyActivation() && !native.hasActivation()) {
+          globalThis.setTimeout(() => {
+            utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance, error: 'not-allowed' }));
+          }, 0);
+          return;
+        }
+        st.queue.push({ utterance, canceled: false, started: false, pausePending: false });
+        scheduleSpeechSynthesisNext(st);
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
         return;
       }
-      st.queue.push({ utterance, canceled: false, started: false, pausePending: false });
-      scheduleSpeechSynthesisNext(st);
+      run();
     }
     cancel() {
       const st = speechSynthData.get(this);
       if (!st) throw illegalOp('cancel', 'SpeechSynthesis');
-      const cur = st.current;
-      st.current = null;
-      st.speaking = false;
-      st.paused = false;
-      st.queue.length = 0;
-      if (cur) {
-        cur.canceled = true;
-        if (cur.started) {
-          globalThis.setTimeout(() => {
-            cur.utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance: cur.utterance, error: 'canceled' }));
-          }, 0);
+      const run = () => {
+        const cur = st.current;
+        st.current = null;
+        st.speaking = false;
+        st.paused = false;
+        st.queue.length = 0;
+        if (cur) {
+          cur.canceled = true;
+          if (cur.started) {
+            globalThis.setTimeout(() => {
+              cur.utterance.dispatchEvent(new SpeechSynthesisErrorEvent('error', { utterance: cur.utterance, error: 'canceled' }));
+            }, 0);
+          }
         }
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
+        return;
       }
+      run();
     }
     pause() {
       const st = speechSynthData.get(this);
       if (!st) throw illegalOp('pause', 'SpeechSynthesis');
-      const cur = st.current;
-      if (!cur || cur.canceled || st.paused || cur.pausePending) return;
-      cur.pausePending = true;
-      globalThis.setTimeout(() => {
-        if (cur.canceled || st.current !== cur) return;
-        cur.pausePending = false;
-        st.paused = true;
-        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('pause', { utterance: cur.utterance }));
-      }, 0);
+      const run = () => {
+        const cur = st.current;
+        if (!cur || cur.canceled || st.paused || cur.pausePending) return;
+        cur.pausePending = true;
+        globalThis.setTimeout(() => {
+          if (cur.canceled || st.current !== cur) return;
+          cur.pausePending = false;
+          st.paused = true;
+          cur.utterance.dispatchEvent(new SpeechSynthesisEvent('pause', { utterance: cur.utterance }));
+        }, 0);
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
+        return;
+      }
+      run();
     }
     resume() {
       const st = speechSynthData.get(this);
       if (!st) throw illegalOp('resume', 'SpeechSynthesis');
-      const cur = st.current;
-      if (!cur || cur.canceled) return;
-      if (!st.paused && !cur.pausePending) return;
-      globalThis.setTimeout(() => {
-        if (cur.canceled || st.current !== cur) return;
-        st.paused = false;
-        cur.pausePending = false;
-        cur.utterance.dispatchEvent(new SpeechSynthesisEvent('resume', { utterance: cur.utterance }));
-        globalThis.setTimeout(() => finishSpeechSynthesisItem(st, cur), 0);
-      }, 0);
+      const run = () => {
+        const cur = st.current;
+        if (!cur || cur.canceled) return;
+        if (!st.paused && !cur.pausePending) return;
+        globalThis.setTimeout(() => {
+          if (cur.canceled || st.current !== cur) return;
+          st.paused = false;
+          cur.pausePending = false;
+          cur.utterance.dispatchEvent(new SpeechSynthesisEvent('resume', { utterance: cur.utterance }));
+          globalThis.setTimeout(() => finishSpeechSynthesisItem(st, cur), 0);
+        }, 0);
+      };
+      if (!native.worker && native.prerendering()) {
+        native.whenActivated(run);
+        return;
+      }
+      run();
     }
     getVoices() {
       const st = speechSynthData.get(this);
@@ -2169,17 +2208,56 @@
     }
     subscribe(options = undefined) {
       if (!pushMgrData.has(this)) return rejected(illegalOp('subscribe', 'PushManager'));
-      void options;
-      return rejected(new DOMExceptionC('Registration failed - push service not available.', 'AbortError'));
+      return native.whenActivated(() => {
+        try {
+          const opts = options === undefined || options === null ? {} : options;
+          if (typeof opts !== 'object') {
+            return rejected(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': parameter 1 is not of type 'PushSubscriptionOptionsInit'."));
+          }
+          if (opts.applicationServerKey !== undefined && opts.applicationServerKey !== null) {
+            const key = opts.applicationServerKey;
+            let bytes;
+            if (typeof key === 'string') {
+              if (key.length === 0) {
+                return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is empty.", 'InvalidAccessError'));
+              }
+              if (!/^[A-Za-z0-9_-]+={0,2}$/.test(key) || key.length % 4 === 1) {
+                return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+              }
+              const b64 = key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4);
+              let raw;
+              try {
+                raw = globalThis.atob(b64);
+              } catch {
+                return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+              }
+              bytes = new Uint8Array(raw.length);
+              for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+            } else if (key instanceof ArrayBuffer) {
+              bytes = new Uint8Array(key);
+            } else if (ArrayBuffer.isView(key)) {
+              bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
+            } else {
+              return rejected(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': invalid applicationServerKey."));
+            }
+            if (bytes.length !== 65 || bytes[0] !== 0x04) {
+              return rejected(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': The provided applicationServerKey is not valid.", 'InvalidAccessError'));
+            }
+          }
+          return rejected(new DOMExceptionC('Registration failed - push service not available.', 'AbortError'));
+        } catch (e) {
+          return rejected(e);
+        }
+      });
     }
     getSubscription() {
       if (!pushMgrData.has(this)) return rejected(illegalOp('getSubscription', 'PushManager'));
-      return resolved(null);
+      return native.whenActivated(() => resolved(null));
     }
     permissionState(options = undefined) {
       if (!pushMgrData.has(this)) return rejected(illegalOp('permissionState', 'PushManager'));
       void options;
-      return resolved('prompt');
+      return native.whenActivated(() => resolved('prompt'));
     }
   }
   enumerate(PushManager);
@@ -2835,22 +2913,18 @@
     abort() {
       const d = bgFetchRegData.get(this);
       if (!d) return rejected(illegalOp('abort', 'BackgroundFetchRegistration'));
-      return resolved(false);
+      return d.abort ? resolved(d.abort()) : resolved(false);
     }
     match(request, options = undefined) {
       const d = bgFetchRegData.get(this);
       if (!d) return rejected(illegalOp('match', 'BackgroundFetchRegistration'));
       if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'match' on 'BackgroundFetchRegistration': 1 argument required."));
-      void request;
-      void options;
-      return resolved(undefined);
+      return d.match ? resolved(d.match(request, options)) : resolved(undefined);
     }
     matchAll(request = undefined, options = undefined) {
       const d = bgFetchRegData.get(this);
       if (!d) return rejected(illegalOp('matchAll', 'BackgroundFetchRegistration'));
-      void request;
-      void options;
-      return resolved([]);
+      return d.matchAll ? resolved(d.matchAll(request, options)) : resolved([]);
     }
   }
   speechHandler(BackgroundFetchRegistration.prototype, 'progress', bgFetchRegData, 'BackgroundFetchRegistration');
@@ -3834,7 +3908,7 @@
     }
     return sig;
   };
-  const runNdefOp = (sig) => {
+  const runNdefOp = (sig) => native.whenActivated(() => {
     if (sig && sig.aborted) {
       return rejected(new DOMExceptionC('The NFC operation was aborted.', 'AbortError'));
     }
@@ -3845,7 +3919,7 @@
       return rejected(new DOMExceptionC('NFC permission denied.', 'NotAllowedError'));
     }
     return rejected(new DOMExceptionC('NFC operations are not supported.', 'NotSupportedError'));
-  };
+  });
   class NDEFReader extends EventTargetC {
     constructor() {
       super();
@@ -4302,6 +4376,8 @@
     makeFileSystemEntry,
     ContentIndex,
     makeContentIndex,
+    makePushManager: () => new PushManager(token),
+    windowPushManager: new PushManager(token),
     MIDIInputMap,
     MIDIOutputMap,
     MIDIPort,
@@ -4376,6 +4452,8 @@
     BackgroundFetchManager,
     BackgroundFetchRegistration,
     BackgroundFetchRecord,
+    makeBackgroundFetchRegistration: (state) => new BackgroundFetchRegistration(token, state),
+    makeBackgroundFetchRecord: (state) => new BackgroundFetchRecord(token, state),
     SpeechGrammar,
     SpeechGrammarList,
     SpeechRecognition,

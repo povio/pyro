@@ -218,6 +218,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                     box_style.slow_clone_continue_(),
                     crate::values::computed::Continue::Collapse
                         | crate::values::computed::Continue::Discard
+                        | crate::values::computed::Continue::WebkitLegacy
                 ));
         let new_display = match (clamps, block) {
             (true, true) => Display::FlowRoot,
@@ -919,7 +920,14 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         // and suppressing them here make it easier for layout to handle.
         // pyro: a rendered `<legend>` inside `<fieldset>` is blockified at layout time (HTML § 15.3.13)
         // and must preserve its border/padding (WPT `legend-display-rendering`).
-        if self_display.is_ruby_level_container() && !element.is_some_and(|e| e.is_rendered_legend()) {
+        if self_display.is_ruby_level_container()
+            && !element.is_some_and(|e| {
+                e.is_rendered_legend()
+                    || (e.is_html_element()
+                        && &**e.local_name() == "button"
+                        && self.style.pseudo.is_none())
+            })
+        {
             self.style.reset_border_struct();
             self.style.reset_padding_struct();
         }
@@ -1037,20 +1045,30 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         if appearance == Appearance::Menulist
             || (appearance == Appearance::MenulistButton && *box_.get__moz_default_appearance() == Appearance::Menulist)
         {
-            if *self.style.get_font().get_line_height() == LineHeight::normal() {
-                return;
+            if *self.style.get_font().get_line_height() != LineHeight::normal()
+                && self.style.pseudo.is_none()
+                && element.is_some_and(|e| e.is_html_element() && e.local_name() == &*atom!("select"))
+            {
+                self.style
+                    .mutate_font()
+                    .set_line_height(LineHeight::normal());
             }
-            if self.style.pseudo.is_some() {
-                return;
+        }
+        #[cfg(feature = "servo")]
+        {
+            use crate::values::computed::Display;
+            let is_switch = self.style.pseudo.is_none()
+                && element.is_some_and(|e| {
+                    e.is_html_element()
+                        && e.local_name() == &*atom!("input")
+                        && TElement::get_attr(&e, &crate::LocalName::from("type"), &crate::Namespace::default())
+                            .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
+                        && TElement::get_attr(&e, &crate::LocalName::from("switch"), &crate::Namespace::default())
+                            .is_some()
+                });
+            if is_switch && appearance != Appearance::None && *self.style.get_box().get_display() == Display::Inline {
+                self.style.mutate_box().set_adjusted_display(Display::InlineBlock, false);
             }
-            let is_html_select_element =
-                element.is_some_and(|e| e.is_html_element() && e.local_name() == &*atom!("select"));
-            if !is_html_select_element {
-                return;
-            }
-            self.style
-                .mutate_font()
-                .set_line_height(LineHeight::normal());
         }
     }
 
@@ -1235,6 +1253,35 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         let pos = self.style.mutate_position();
         pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(min_px))));
         pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(max_px))));
+        let min_w_override = match &pos.min_width {
+            Size::LengthPercentage(lp) => Some(lp.0.to_length().is_some_and(|l| l.px() <= 3. * em)),
+            Size::FitContent | Size::CalcSizeFitContent(_) => None,
+            _ => Some(true),
+        };
+        if let Some(small) = min_w_override {
+            pos.set_min_width(if small {
+                Size::FitContent
+            } else {
+                Size::CalcSizeFitContent(NonNegative(LengthPercentage::new_percent(
+                    crate::values::computed::Percentage(3.0),
+                )))
+            });
+        }
+        let max_w_override = match &pos.max_width {
+            GenericMaxSize::LengthPercentage(lp) => Some(lp.0.to_length().is_some_and(|l| l.px() <= 3. * em)),
+            GenericMaxSize::FitContent => None,
+            GenericMaxSize::Calculation(b) if matches!(b.as_ref(), Size::CalcSizeFitContent(_)) => None,
+            _ => Some(false),
+        };
+        if let Some(small) = max_w_override {
+            pos.set_max_width(if small {
+                GenericMaxSize::FitContent
+            } else {
+                GenericMaxSize::Calculation(Box::new(Size::CalcSizeFitContent(NonNegative(
+                    LengthPercentage::new_percent(crate::values::computed::Percentage(3.0)),
+                ))))
+            });
+        }
         // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
         let border = self.style.get_border();
         let bw = [

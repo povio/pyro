@@ -542,3 +542,12 @@ where
         self.current_relative_selector_anchor
     }
 }
+
+static DOCUMENT_SCOPE_SENTINEL: u8 = 0;
+
+/// Sentinel [`OpaqueElement`] representing the `#document` node as an implicit `@scope` root
+/// for constructed stylesheets adopted by a document (`current_host.is_none()`).
+#[inline]
+pub fn document_scope_sentinel() -> OpaqueElement {
+    OpaqueElement::from_ptr(std::ptr::NonNull::from(&DOCUMENT_SCOPE_SENTINEL).cast())
+}

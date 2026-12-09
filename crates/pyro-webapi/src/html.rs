@@ -18,10 +18,16 @@ macro_rules! reflect_str {
     ($def:expr, $prop:literal, $attr:literal) => {
         $def.accessor(
             $prop,
-            |s, n| Ok(s.string(n.page().dom.borrow().get_attribute(n.id, $attr).js()?.unwrap_or(""))),
-            |_s, n, v| {
-                let arg0 = dom_string(v)?;
-                n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js()
+            |s, n| {
+                let dom = n.page().dom.borrow();
+                if let Some(u) = dom.get_attribute_wtf16(n.id, $attr).js()? {
+                    return Ok(s.string_utf16(u));
+                }
+                Ok(s.string(dom.get_attribute(n.id, $attr).js()?.unwrap_or("")))
+            },
+            |_s, n, v| match DomText::from_value(v)? {
+                DomText::Utf8(arg0) => n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js(),
+                DomText::Wtf16(u) => n.page().dom.borrow_mut().set_attribute_wtf16(n.id, $attr, &u).js(),
             },
         );
     };
@@ -69,10 +75,16 @@ macro_rules! reflect_str_nn {
     ($def:expr, $prop:literal, $attr:literal) => {
         $def.accessor(
             $prop,
-            |s, n| Ok(s.string(n.page().dom.borrow().get_attribute(n.id, $attr).js()?.unwrap_or(""))),
-            |_s, n, v| {
-                let arg0 = null_to_empty(v)?;
-                n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js()
+            |s, n| {
+                let dom = n.page().dom.borrow();
+                if let Some(u) = dom.get_attribute_wtf16(n.id, $attr).js()? {
+                    return Ok(s.string_utf16(u));
+                }
+                Ok(s.string(dom.get_attribute(n.id, $attr).js()?.unwrap_or("")))
+            },
+            |_s, n, v| match DomText::null_to_empty(v)? {
+                DomText::Utf8(arg0) => n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js(),
+                DomText::Wtf16(u) => n.page().dom.borrow_mut().set_attribute_wtf16(n.id, $attr, &u).js(),
             },
         );
     };
@@ -449,6 +461,7 @@ const COLOR_SPACE: EnumAttr =
     EnumAttr { keywords: &["limited-srgb", "display-p3"], missing: "limited-srgb", invalid: "limited-srgb" };
 const FORM_AUTOCOMPLETE: EnumAttr = EnumAttr { keywords: &["on", "off"], missing: "on", invalid: "on" };
 const CELL_SCOPE: EnumAttr = EnumAttr { keywords: &["row", "col", "rowgroup", "colgroup"], missing: "", invalid: "" };
+const CAPTURE: EnumAttr = EnumAttr { keywords: &["user", "environment"], missing: "", invalid: "" };
 const LINK_AS: EnumAttr = EnumAttr {
     keywords: &[
         "fetch",
@@ -457,12 +470,14 @@ const LINK_AS: EnumAttr = EnumAttr {
         "embed",
         "font",
         "image",
+        "json",
         "manifest",
         "object",
         "report",
         "script",
         "sharedworker",
         "style",
+        "text",
         "track",
         "video",
         "worker",
@@ -725,6 +740,7 @@ pub enum ElClass {
     TableCaption,
     TableCol,
     IFrame,
+    FencedFrame,
     Template,
     Slot,
     SelectedContent,
@@ -753,6 +769,12 @@ pub enum ElClass {
     Map,
     Mod,
     Menu,
+    MenuBar,
+    MenuList,
+    SubMenu,
+    MenuItem,
+    MenuItemCheckbox,
+    MenuItemRadio,
     Marquee,
     FrameSet,
     Frame,
@@ -961,6 +983,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "caption" => TableCaption,
         "col" | "colgroup" => TableCol,
         "iframe" => IFrame,
+        "fencedframe" => FencedFrame,
         "template" => Template,
         "slot" => Slot,
         "selectedcontent" => SelectedContent,
@@ -989,6 +1012,12 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "map" => Map,
         "ins" | "del" => Mod,
         "menu" => Menu,
+        "menubar" => MenuBar,
+        "menulist" => MenuList,
+        "submenu" => SubMenu,
+        "menuitem" => MenuItem,
+        "menuitemcheckbox" => MenuItemCheckbox,
+        "menuitemradio" => MenuItemRadio,
         "marquee" => Marquee,
         "frameset" => FrameSet,
         "frame" => Frame,
@@ -1050,6 +1079,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         TableCaption => s.wrap::<HtmlTableCaptionElement>(d, k),
         TableCol => s.wrap::<HtmlTableColElement>(d, k),
         IFrame => s.wrap::<HtmlIFrameElement>(d, k),
+        FencedFrame => s.wrap::<HtmlFencedFrameElement>(d, k),
         Template => s.wrap::<HtmlTemplateElement>(d, k),
         Slot => s.wrap::<HtmlSlotElement>(d, k),
         SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
@@ -1078,6 +1108,12 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         Map => s.wrap::<HtmlMapElement>(d, k),
         Mod => s.wrap::<HtmlModElement>(d, k),
         Menu => s.wrap::<HtmlMenuElement>(d, k),
+        MenuBar => s.wrap::<HtmlMenuBarElement>(d, k),
+        MenuList => s.wrap::<HtmlMenuListElement>(d, k),
+        SubMenu => s.wrap::<HtmlSubMenuElement>(d, k),
+        MenuItem => s.wrap::<HtmlMenuItemElement>(d, k),
+        MenuItemCheckbox => s.wrap::<HtmlMenuItemCheckboxElement>(d, k),
+        MenuItemRadio => s.wrap::<HtmlMenuItemRadioElement>(d, k),
         Marquee => s.wrap::<HtmlMarqueeElement>(d, k),
         FrameSet => s.wrap::<HtmlFrameSetElement>(d, k),
         Frame => s.wrap::<HtmlFrameElement>(d, k),
@@ -1277,6 +1313,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         TableCaption => HtmlTableCaptionElement::NAME,
         TableCol => HtmlTableColElement::NAME,
         IFrame => HtmlIFrameElement::NAME,
+        FencedFrame => HtmlFencedFrameElement::NAME,
         Template => HtmlTemplateElement::NAME,
         Slot => HtmlSlotElement::NAME,
         SelectedContent => HtmlSelectedContentElement::NAME,
@@ -1305,6 +1342,12 @@ pub fn interface_name(class: ElClass) -> &'static str {
         Map => HtmlMapElement::NAME,
         Mod => HtmlModElement::NAME,
         Menu => HtmlMenuElement::NAME,
+        MenuBar => HtmlMenuBarElement::NAME,
+        MenuList => HtmlMenuListElement::NAME,
+        SubMenu => HtmlSubMenuElement::NAME,
+        MenuItem => HtmlMenuItemElement::NAME,
+        MenuItemCheckbox => HtmlMenuItemCheckboxElement::NAME,
+        MenuItemRadio => HtmlMenuItemRadioElement::NAME,
         Marquee => HtmlMarqueeElement::NAME,
         FrameSet => HtmlFrameSetElement::NAME,
         Frame => HtmlFrameElement::NAME,
@@ -1445,6 +1488,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         TableCaption => crate::node::wrap_new_node::<HtmlTableCaptionElement>(s, page, el, new_target),
         TableCol => crate::node::wrap_new_node::<HtmlTableColElement>(s, page, el, new_target),
         IFrame => crate::node::wrap_new_node::<HtmlIFrameElement>(s, page, el, new_target),
+        FencedFrame => crate::node::wrap_new_node::<HtmlFencedFrameElement>(s, page, el, new_target),
         Template => crate::node::wrap_new_node::<HtmlTemplateElement>(s, page, el, new_target),
         Slot => crate::node::wrap_new_node::<HtmlSlotElement>(s, page, el, new_target),
         SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
@@ -1473,6 +1517,12 @@ pub(crate) fn wrap_new_html_element<'s>(
         Map => crate::node::wrap_new_node::<HtmlMapElement>(s, page, el, new_target),
         Mod => crate::node::wrap_new_node::<HtmlModElement>(s, page, el, new_target),
         Menu => crate::node::wrap_new_node::<HtmlMenuElement>(s, page, el, new_target),
+        MenuBar => crate::node::wrap_new_node::<HtmlMenuBarElement>(s, page, el, new_target),
+        MenuList => crate::node::wrap_new_node::<HtmlMenuListElement>(s, page, el, new_target),
+        SubMenu => crate::node::wrap_new_node::<HtmlSubMenuElement>(s, page, el, new_target),
+        MenuItem => crate::node::wrap_new_node::<HtmlMenuItemElement>(s, page, el, new_target),
+        MenuItemCheckbox => crate::node::wrap_new_node::<HtmlMenuItemCheckboxElement>(s, page, el, new_target),
+        MenuItemRadio => crate::node::wrap_new_node::<HtmlMenuItemRadioElement>(s, page, el, new_target),
         Marquee => crate::node::wrap_new_node::<HtmlMarqueeElement>(s, page, el, new_target),
         FrameSet => crate::node::wrap_new_node::<HtmlFrameSetElement>(s, page, el, new_target),
         Frame => crate::node::wrap_new_node::<HtmlFrameElement>(s, page, el, new_target),
@@ -1651,7 +1701,9 @@ fn aria_reference_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
 /// whole value is one id).
 fn aria_elements(page: &PageDom, el: NodeId, attr: &'static str, single: bool) -> Vec<NodeId> {
     let dom = page.dom.borrow();
-    let Some(value) = dom.get_attribute(el, attr).ok().flatten().map(str::to_owned) else { return Vec::new() };
+    let Some(value) = dom.get_attribute(el, attr).ok().flatten().map(str::to_owned) else {
+        return Vec::new();
+    };
     if value.is_empty() {
         if let Some(explicit) = page.aria_refs.borrow().get(&(el, attr)).and_then(|r| r.explicit.clone()) {
             return explicit
@@ -1759,6 +1811,9 @@ pub(crate) fn aria_notify<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>, where_name: &
 /// the same frozen array while the elements stay the same.
 fn aria_elements_get<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, attr: &'static str) -> JsResult<Value<'s>> {
     if page.dom.borrow().get_attribute(el, attr).ok().flatten().is_none() {
+        if let Some(r) = page.aria_refs.borrow_mut().get_mut(&(el, attr)) {
+            r.explicit = None;
+        }
         return Ok(s.null());
     }
     let elements = aria_elements(page, el, attr, false);
@@ -1904,7 +1959,7 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
         ($prop:literal, $attr:literal, $keywords:expr, $invalid:expr) => {
             aria_enum!($prop, $attr, $keywords, None::<&str>, $invalid);
         };
-        ($prop:literal, $attr:literal, $keywords:expr, $empty:expr, $invalid:expr) => {
+        ($prop:literal, $attr:literal, $keywords:expr, $_missing:expr, $invalid:expr) => {
             def.accessor(
                 $prop,
                 |s, n| {
@@ -1912,11 +1967,6 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
                     let Some(raw) = dom.get_attribute(n.id, $attr).js()? else {
                         return Ok(s.null());
                     };
-                    if raw.is_empty() {
-                        if let Some(v) = $empty {
-                            return Ok(s.string(v));
-                        }
-                    }
                     for &kw in $keywords {
                         if raw.eq_ignore_ascii_case(kw) {
                             return Ok(s.string(kw));
@@ -1940,7 +1990,7 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
         };
     }
     aria!("role", "role");
-    aria_enum!("ariaAtomic", "aria-atomic", &["true", "false"], Some("false"));
+    aria_enum!("ariaAtomic", "aria-atomic", &["true", "false"], None::<&str>, Some("false"));
     aria_enum!("ariaAutoComplete", "aria-autocomplete", &["inline", "list", "both", "none"], Some("none"));
     aria!("ariaBrailleLabel", "aria-braillelabel");
     aria!("ariaBrailleRoleDescription", "aria-brailleroledescription");
@@ -1960,7 +2010,13 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     aria!("ariaDescription", "aria-description");
     aria_enum!("ariaDisabled", "aria-disabled", &["true", "false"], Some("false"));
     aria_enum!("ariaExpanded", "aria-expanded", &["true", "false"], None::<&str>);
-    aria_enum!("ariaHasPopup", "aria-haspopup", &["true", "false", "menu", "dialog", "listbox", "tree", "grid"], Some("false"));
+    aria_enum!(
+        "ariaHasPopup",
+        "aria-haspopup",
+        &["true", "false", "menu", "dialog", "listbox", "tree", "grid"],
+        None::<&str>,
+        Some("false")
+    );
     aria_enum!("ariaHidden", "aria-hidden", &["true", "false"], Some("false"));
     aria_enum!("ariaInvalid", "aria-invalid", &["true", "false", "spelling", "grammar"], Some("false"), Some("true"));
     aria!("ariaKeyShortcuts", "aria-keyshortcuts");
@@ -2210,7 +2266,7 @@ impl JsClass for HtmlElement {
         def.getter("dataset", |s, n| Ok(collections::dataset(s, n.page(), n.id)?.value()));
         def.accessor(
             "editContext",
-            |s, n| crate::edit_context::get_element_edit_context(s, n.id),
+            |s, n| crate::edit_context::get_element_edit_context(s, n.page(), n.id),
             |s, n, v| crate::edit_context::set_element_edit_context(s, n.page(), n.id, v),
         );
         // [PutForwards=cssText]
@@ -2557,6 +2613,7 @@ simple_class!(HtmlAnchorElement, "HTMLAnchorElement", HtmlElement, |def| {
     reflect_str!(def, "name", "name");
     reflect_str!(def, "rev", "rev");
     reflect_str!(def, "shape", "shape");
+    reflect_ulong!(def, "attributionSourceId", "attributionsourceid", 0);
     def.accessor(
         "text",
         |s, n| Ok(s.string(&n.page().dom.borrow().text_content(n.id).js()?.unwrap_or_default())),
@@ -2588,9 +2645,26 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
         }
         crate::node::wrap_new_node::<Self>(s, &page, el, new_target)
     });
-    reflect_url!(def, "src", "src");
+    def.pure_accessor_typed(
+        "src",
+        pyro_js::GetterResult::String,
+        reflect_url!(@get "src"),
+        |s, n, v| {
+            let arg0 = dom_string(v)?;
+            n.page().note_image_source_location(s, n.id);
+            n.page().dom.borrow_mut().set_attribute(n.id, "src", &arg0).js()
+        },
+    );
     reflect_str!(def, "alt", "alt");
-    reflect_str!(def, "srcset", "srcset");
+    def.accessor(
+        "srcset",
+        |s, n| Ok(n.page().dom.borrow().get_attribute(n.id, "srcset").js()?.map_or(s.string(""), |v| s.string(v))),
+        |s, n, v| {
+            let arg0 = dom_string(v)?;
+            n.page().note_image_source_location(s, n.id);
+            n.page().dom.borrow_mut().set_attribute(n.id, "srcset", &arg0).js()
+        },
+    );
     reflect_str!(def, "sizes", "sizes");
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_str!(def, "useMap", "usemap");
@@ -3088,6 +3162,7 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_str!(def, "step", "step");
     reflect_str!(def, "pattern", "pattern");
     reflect_str!(def, "accept", "accept");
+    reflect_enum!(def, "capture", "capture", CAPTURE);
     reflect_str!(def, "alt", "alt");
     define_autocomplete(def);
     reflect_str!(def, "dirName", "dirname");
@@ -3121,15 +3196,15 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_positive_ulong!(def, "size", "size", 20);
     // HTML: `width` and `height` of an `<input type=image>` are an image's (the rendered size, else
     // the attribute, else the natural size, even in contents `content-visibility` skips: WPT
-    // css-contain `content-visibility-input-image`); any other type reflects the attribute.
+    // css-contain `content-visibility-input-image`); any other type returns 0.
     def.accessor(
         "width",
-        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, true)? } else { int_attr(n, "width", 0, 0)? })),
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, true)? } else { 0.0 })),
         |_s, n, v| set_ulong(n, "width", to_u32(v)?, 0),
     );
     def.accessor(
         "height",
-        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, false)? } else { int_attr(n, "height", 0, 0)? })),
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, false)? } else { 0.0 })),
         |_s, n, v| set_ulong(n, "height", to_u32(v)?, 0),
     );
     def.getter("form", form_value);
@@ -3143,25 +3218,40 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     );
     def.accessor(
         "value",
-        |s, n| Ok(s.string(&n.page().dom.borrow().value(n.id).js()?)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            if let Some(u) = dom.value_wtf16(n.id).js()? {
+                return Ok(s.string_utf16(u));
+            }
+            Ok(s.string(&dom.value(n.id).js()?))
+        },
         |_s, n, v| {
-            let arg0 = null_to_empty(v)?;
             let page = n.page();
-            page.dom.borrow_mut().set_value(n.id, &arg0).js()?;
+            match DomText::null_to_empty(v)? {
+                DomText::Utf8(arg0) => page.dom.borrow_mut().set_value(n.id, &arg0).js()?,
+                DomText::Wtf16(u) => page.dom.borrow_mut().set_value_wtf16(n.id, &u).js()?,
+            }
             crate::edit_commands::forget_control_undo(&page, n.id);
             // `value = ''` on a file input empties its selected files too.
             if page.dom.borrow().input_type(n.id).js()? == InputType::File {
                 page.clear_input_files(n.id);
             }
+            crate::combobox::on_value_changed(&page, n.id);
             Ok(())
         },
     );
     def.accessor(
         "defaultValue",
-        |s, n| Ok(s.string(n.page().dom.borrow().get_attribute(n.id, "value").js()?.unwrap_or(""))),
-        |_s, n, v| {
-            let arg0 = dom_string(v)?;
-            n.page().dom.borrow_mut().set_attribute(n.id, "value", &arg0).js()
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            if let Some(u) = dom.get_attribute_wtf16(n.id, "value").js()? {
+                return Ok(s.string_utf16(u));
+            }
+            Ok(s.string(dom.get_attribute(n.id, "value").js()?.unwrap_or("")))
+        },
+        |_s, n, v| match DomText::from_value(v)? {
+            DomText::Utf8(arg0) => n.page().dom.borrow_mut().set_attribute(n.id, "value", &arg0).js(),
+            DomText::Wtf16(u) => n.page().dom.borrow_mut().set_attribute_wtf16(n.id, "value", &u).js(),
         },
     );
     def.accessor(
@@ -3297,6 +3387,7 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     define_validation(def);
     reflect_str!(def, "name", "name");
     define_autocomplete(def);
+    crate::popover::define_selected_content_element(def);
     reflect_bool!(def, "disabled", "disabled");
     reflect_bool!(def, "required", "required");
     reflect_bool!(def, "multiple", "multiple");
@@ -3984,6 +4075,8 @@ simple_class!(HtmlIFrameElement, "HTMLIFrameElement", HtmlElement, |def| {
     );
     reflect_str!(def, "name", "name");
     reflect_str!(def, "allow", "allow");
+    // Document Policy: required policy attribute for the frame's nested browsing context.
+    reflect_str!(def, "policy", "policy");
     // CSP Embedded Enforcement: the policy the frame's documents must accept.
     reflect_str!(def, "csp", "csp");
     // Connection-Allowlist embedded enforcement: the allowlist the frame's documents must deliver (`pyro-browser` ca_embedded).
@@ -4024,8 +4117,9 @@ simple_class!(HtmlTemplateElement, "HTMLTemplateElement", HtmlElement, |def| {
         let c = n.page().dom.borrow().template_contents(n.id).js()?;
         node_value(s, n.page(), c)
     });
-    // Declarative partial updates: `htmlFor` reflects `for`.
+    // Declarative partial updates: `htmlFor` reflects `for`, `buffer` reflects `buffer`.
     reflect_str!(def, "htmlFor", "for");
+    reflect_bool!(def, "buffer", "buffer");
     def.accessor(
         "shadowRootMode",
         |s, n| {
@@ -4113,6 +4207,21 @@ simple_class!(HtmlSlotElement, "HTMLSlotElement", HtmlElement, |def| {
     });
 });
 simple_class!(HtmlSelectedContentElement, "HTMLSelectedContentElement", HtmlElement, |_def| {});
+simple_class!(HtmlFencedFrameElement, "HTMLFencedFrameElement", HtmlElement, |def| {
+    reflect_str!(def, "width", "width");
+    reflect_str!(def, "height", "height");
+    reflect_str!(def, "allow", "allow");
+    def.accessor(
+        "config",
+        |s, _n| Ok(s.null()),
+        |s, _n, v| {
+            if !v.is_null() && !v.is_undefined() && s.unwrap::<crate::window::FencedFrameConfig>(v).is_none() {
+                return Err(JsError::Type("Failed to set the 'config' property on 'HTMLFencedFrameElement': Failed to convert value to 'FencedFrameConfig'.".into()));
+            }
+            Ok(())
+        },
+    );
+});
 simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
     // HTML-in-Canvas: a paint event in the next frame, and its handler.
     def.method("requestPaint", 0, |s, n, _a| {
@@ -4150,6 +4259,11 @@ simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
         "onpaint",
         |s, n| crate::target::event_handler(s, &n.target, "paint"),
         |s, n, v| crate::target::set_event_handler(s, &n.target, "paint", v),
+    );
+    def.accessor(
+        "onelementgeometryupdate",
+        |s, n| crate::target::event_handler(s, &n.target, "elementgeometryupdate"),
+        |s, n, v| crate::target::set_event_handler(s, &n.target, "elementgeometryupdate", v),
     );
     // Setting either dimension clears the bitmap and resets the context.
     def.accessor(
@@ -4527,6 +4641,32 @@ simple_class!(HtmlTrackElement, "HTMLTrackElement", HtmlElement, |def| {
     reflect_str!(def, "label", "label");
     reflect_bool!(def, "default", "default");
 });
+simple_class!(HtmlMenuBarElement, "HTMLMenuBarElement", HtmlElement, |_def| {});
+simple_class!(HtmlMenuListElement, "HTMLMenuListElement", HtmlElement, |_def| {});
+simple_class!(HtmlSubMenuElement, "HTMLSubMenuElement", HtmlElement, |_def| {});
+simple_class!(HtmlMenuItemElement, "HTMLMenuItemElement", HtmlElement, |def| {
+    reflect_bool!(def, "disabled", "disabled");
+    crate::popover::define_command_invoker(def);
+    define_interest_invoker(def);
+});
+simple_class!(HtmlMenuItemCheckboxElement, "HTMLMenuItemCheckboxElement", HtmlElement, |def| {
+    reflect_bool!(def, "disabled", "disabled");
+    def.accessor(
+        "checked",
+        |s, n| Ok(s.boolean(n.page().dom.borrow().checked_idl(n.id).js()?)),
+        |_s, n, v| n.page().dom.borrow_mut().set_checked(n.id, v.to_bool()).js(),
+    );
+    reflect_bool!(def, "defaultChecked", "defaultchecked");
+});
+simple_class!(HtmlMenuItemRadioElement, "HTMLMenuItemRadioElement", HtmlElement, |def| {
+    reflect_bool!(def, "disabled", "disabled");
+    def.accessor(
+        "checked",
+        |s, n| Ok(s.boolean(n.page().dom.borrow().checked_idl(n.id).js()?)),
+        |_s, n, v| n.page().dom.borrow_mut().set_checked(n.id, v.to_bool()).js(),
+    );
+    reflect_bool!(def, "defaultChecked", "defaultchecked");
+});
 
 // Permission elements (WICG "Page Embedded Permission Control", tentative): `<geolocation>`,
 // `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt: a
@@ -4574,11 +4714,13 @@ pub(crate) fn permission_element_connected(page: &Rc<PageDom>, el: NodeId) {
     let p = page.clone();
     page.post_task(Box::new(move || {
         // (What the element looks like and where it is, once laid out, is the first look the
-        // cooldown is measured from; only an invalid style or frame is told at once.)
+        // cooldown is measured from.)
         crate::permission_element::observe(&p);
-        let reason = permission_invalid_reason(&p, el);
-        if !reason.is_empty() && !reason.starts_with("intersection") {
-            crate::input::fire_simple(&p, el, "validationstatuschange", false, false);
+        if p.dom.borrow().is_connected(el).unwrap_or(false) {
+            let reason = permission_invalid_reason(&p, el);
+            if !reason.starts_with("intersection") {
+                crate::input::fire_simple(&p, el, "validationstatuschange", false, false);
+            }
         }
     }));
 }
@@ -6066,7 +6208,7 @@ pub(crate) fn create_event<'s>(s: &Scope<'s>, page: &Rc<PageDom>, iface: &str) -
         "deviceorientationevent" => EventInterface::DeviceOrientationEvent,
         "storageevent" => EventInterface::StorageEvent,
         "textevent" => EventInterface::TextEvent,
-        "timeevent" | "timeevents" => EventInterface::TimeEvent,
+        "touchevent" => EventInterface::TouchEvent,
         _ => return Err(JsError::dom("NotSupportedError", format!("The provided event type ('{iface}') is invalid."))),
     };
     let core = EventCore::new(page, i, "", false, false, false);
@@ -6150,7 +6292,10 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    check_same_origin_for_open(page)?;
+    if n.id == page.document() && !page.is_active_document() {
+        return Ok(s.undefined());
+    }
+    check_same_origin_for_open(s, page)?;
     let document = this.value();
     // From a script the active parser is running, or after an active parser was aborted: no-op.
     if n.id == page.document()
@@ -6161,27 +6306,48 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     {
         return Ok(document);
     }
-    // HTML document open steps step 6: ignore opens during unload.
-    if n.id == page.document() && page.ignore_opens_during_unload() {
+    // HTML document open steps step 5-6: ignore opens on non-active documents or during unload.
+    if n.id == page.document() && (!page.is_active_document() || page.ignore_opens_during_unload()) {
         return Ok(document);
     }
-    open_document(page, n.id)?;
+    open_document(s, page, n.id)?;
     Ok(document)
 }
 
 /// HTML document open steps step 7: document's origin must be same-origin (not merely
 /// same-origin-domain) with the entry document's origin; bail out before any side effects.
-fn check_same_origin_for_open(page: &Rc<PageDom>) -> JsResult<()> {
+fn check_same_origin_for_open(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
+    let blocked = || {
+        JsError::dom(
+            "SecurityError",
+            "Failed to execute 'open' on 'Document': Refused to open a cross-origin document.",
+        )
+    };
     if let Some(realm) = pyro_js::entry_realm() {
         if let Ok(scope) = realm.scope() {
             if let Ok(entry) = crate::target::page_of(&scope) {
                 let p_origin = page.origin_key();
                 let e_origin = entry.origin_key();
-                if !Rc::ptr_eq(&entry, page) && !p_origin.is_empty() && !e_origin.is_empty() && e_origin != p_origin {
-                    return Err(JsError::dom(
-                        "SecurityError",
-                        "Failed to execute 'open' on 'Document': Refused to open a cross-origin document.",
-                    ));
+                if Rc::ptr_eq(&entry, page) {
+                    // When JSC drains microtasks inside an outer frame's `EntryGuard`,
+                    // `entry_realm()` still names that outer frame even though the bottom JS stack
+                    // frame belongs to another document (e.g. a Promise reaction).
+                    if let Ok(stack) = s.current_stack() {
+                        if let Some(bottom_url) = crate::window::bottom_js_stack_url(&stack) {
+                            if !bottom_url.is_empty()
+                                && !bottom_url.starts_with("about:")
+                                && !page.matches_script_url_base(bottom_url)
+                            {
+                                if let Some(b_origin) = crate::storage::url_tuple_origin(bottom_url) {
+                                    if !p_origin.is_empty() && b_origin != p_origin {
+                                        return Err(blocked());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if !p_origin.is_empty() && !e_origin.is_empty() && e_origin != p_origin {
+                    return Err(blocked());
                 }
             }
         }
@@ -6189,8 +6355,8 @@ fn check_same_origin_for_open(page: &Rc<PageDom>) -> JsResult<()> {
     Ok(())
 }
 
-fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
-    check_same_origin_for_open(page)?;
+fn open_document(s: &Scope<'_>, page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
+    check_same_origin_for_open(s, page)?;
     if network_parser_active(page, doc) {
         return Err(JsError::dom(
             "NotSupportedError",
@@ -6212,10 +6378,11 @@ fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
         let dom = page.dom.borrow();
         dom.shadow_including_nodes(doc).js()?.into_iter().filter_map(|id| dom.node_key(id)).collect()
     };
-    // An inactive document has no associated Window. Its creator's
-    // listeners belong to the displayed document.
+    // An inactive document has no associated Window, while an active-but-not-fully-active
+    // document keeps its detached Window key (`window_keys_for`). Its creator's listeners belong
+    // to the displayed document.
     if doc == page.document() {
-        keys.extend(page.window_target());
+        keys.extend(page.window_keys_for(doc));
     }
     {
         let mut dom = page.dom.borrow_mut();
@@ -6299,6 +6466,9 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
+    if n.id == page.document() && !page.is_active_document() {
+        return Ok(s.undefined());
+    }
     if ln {
         text.push('\n');
     }
@@ -6308,10 +6478,11 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
         if page.ignore_destructive_writes.get() > 0 || (n.id == page.document() && page.ignore_opens_during_unload()) {
             return Ok(s.undefined());
         }
-        open_document(page, n.id)?;
+        open_document(s, page, n.id)?;
     }
     let blocked = writes_blocked(page, n.id);
     // What the write makes the parser insert is script-made markup (a Delegate-CH `<meta>` among it is not trusted).
+    let event_start = page.dom.borrow().resource_event_len();
     let was_writing = page.dom.borrow_mut().set_parsing_written(true);
     let Some(step) = with_parser(page, n.id, |p| {
         if blocked {
@@ -6326,6 +6497,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     };
     let result = drive_parser(page, n.id, step);
     page.dom.borrow_mut().set_parsing_written(was_writing);
+    page.note_fragment_image_source_locations(s, event_start);
     // From a script the parser is running, its deferred close waits until the
     // outer write returns.
     if page.script_nesting.get() == 0 && !writes_blocked(page, n.id) && page.script_parser_close.take() {
@@ -6339,6 +6511,9 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     let page = n.page();
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
+    if n.id == page.document() && !page.is_active_document() {
+        return Ok(s.undefined());
+    }
     if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }
@@ -6811,6 +6986,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlTableCaptionElement>();
     engine.register::<HtmlTableColElement>();
     engine.register::<HtmlIFrameElement>();
+    engine.register::<HtmlFencedFrameElement>();
     engine.register::<HtmlTemplateElement>();
     engine.register::<HtmlSlotElement>();
     engine.register::<HtmlSelectedContentElement>();
@@ -6839,6 +7015,12 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlMapElement>();
     engine.register::<HtmlModElement>();
     engine.register::<HtmlMenuElement>();
+    engine.register::<HtmlMenuBarElement>();
+    engine.register::<HtmlMenuListElement>();
+    engine.register::<HtmlSubMenuElement>();
+    engine.register::<HtmlMenuItemElement>();
+    engine.register::<HtmlMenuItemCheckboxElement>();
+    engine.register::<HtmlMenuItemRadioElement>();
     engine.register::<HtmlMarqueeElement>();
     engine.register::<HtmlFrameSetElement>();
     engine.register::<HtmlFrameElement>();

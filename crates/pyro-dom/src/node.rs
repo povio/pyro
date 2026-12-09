@@ -142,6 +142,8 @@ pub struct DocumentData {
     pub(crate) focused: u32,
     /// Element under the (virtual) pointer for :hover.
     pub(crate) hovered: u32,
+    /// Pseudo-element tag (`snapshot::pseudo_render_key`) on `hovered`, if any.
+    pub(crate) hovered_pseudo: Option<u8>,
     /// Element being activated (a primary press or Space on it) for
     /// `:active`, which also matches its shadow-including ancestors.
     pub(crate) activated: u32,
@@ -387,6 +389,8 @@ pub struct ControlState {
     pub selection: (u32, u32),
     /// Selection explicitly set (otherwise caret sits at the end of value).
     pub selection_set: bool,
+    /// Monotonic counter bumped on every `set_selection_range` call (even when the endpoints match).
+    pub selection_generation: u32,
     /// Selection direction script gave (`true`: backward), with the
     /// selection it was given for: any other selection has direction "none".
     pub(crate) selection_direction: Option<(bool, (u32, u32))>,
@@ -414,6 +418,15 @@ pub struct ControlState {
     /// from (`Some(NIL)`: emptied; `None`: never filled), so an update that
     /// leaves the selected option as it was mutates nothing.
     pub(crate) selectedcontent_option: Option<u32>,
+    /// `<select>`: a connected `<option>` was inserted; its post-connection
+    /// step (or a `<selectedcontent>`'s) updates selectedcontent once and
+    /// clears this.
+    pub(crate) pending_selectedcontent_update: bool,
+    /// `<select>`: a microtask update is queued (`run_selectedcontent_updates`);
+    /// a synchronous `update_select_selectedcontent` clears this so the
+    /// queued microtask becomes a no-op, and a newly inserted `<selectedcontent>`
+    /// leaves its initial fill to the queued microtask.
+    pub(crate) queued_selectedcontent_update: bool,
     /// `<output>`: its "default value override" (`None`: its default value is its descendant
     /// text content; set while script has set `value`).
     pub(crate) output_default_override: Option<String>,
@@ -427,6 +440,10 @@ pub type Atom = style::Atom;
 pub(crate) struct InlineStyleBacking {
     pub semantic: Option<String>,
     pub typed: Option<crate::stylo::declarations::TypedStyleValues>,
+    /// Cascade-only style declarations when prior declarations retain an older base URL.
+    pub cascade: Option<String>,
+    /// Base URL in effect when the non-frozen declarations in this inline style were parsed.
+    pub base_url: Option<std::sync::Arc<str>>,
 }
 
 /// Inline storage for parsed `class` attribute tokens: zero heap allocation
@@ -741,6 +758,12 @@ impl ElementData {
     }
     /// Override for the style parser. DOM attribute access and selector matching use `attrs`.
     pub fn semantic_inline_style(&self) -> Option<&str> { self.semantic_style().and_then(|s| s.semantic.as_deref()) }
+    /// Cascade-only override when declarations preserve differing parse-time base URLs.
+    pub fn cascade_inline_style(&self) -> Option<&str> { self.semantic_style().and_then(|s| s.cascade.as_deref()) }
+    /// Base URL in effect when this inline style's declarations were parsed.
+    pub fn inline_style_base_url(&self) -> Option<&str> { self.semantic_style().and_then(|s| s.base_url.as_deref()) }
+    /// True when the element tracks any inline style cascade or base URL backing.
+    pub fn has_inline_style_backing(&self) -> bool { self.semantic_style().is_some() }
     /// Specified representations assigned as Typed OM objects rather than parsed CSS strings.
     pub fn typed_style_values(&self) -> Option<&crate::stylo::declarations::TypedStyleValues> {
         self.semantic_style()?.typed.as_ref()

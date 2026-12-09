@@ -70,7 +70,7 @@ impl BaseDocument {
             device_changed || root.has_damaged_descendants() || root.damage().is_none_or(|damage| !damage.is_empty());
         // A size query is the exceptional style read which needs geometry.
         // Ordinary style reads leave construction/layout and damage untouched.
-        let has_queries = self.stylist.has_container_queries();
+        let has_queries = self.has_container_queries();
         if !has_queries {
             self.nodes.anchor_query_choices.lock().unwrap().clear();
             self.nodes.scroll_state_queries.lock().unwrap().clear();
@@ -108,6 +108,16 @@ impl BaseDocument {
         } else {
             self.nodes.container_query_sizes.lock().unwrap().clear();
         }
+    }
+
+    fn has_container_queries(&self) -> bool {
+        self.stylist.has_container_queries()
+            || (self.nodes.has_shadow_hosts
+                && self
+                    .nodes
+                    .shadow_roots
+                    .values()
+                    .any(|root| root.styles.data.has_container_queries()))
     }
 
     fn has_queried_container_units(&self) -> bool {
@@ -246,7 +256,7 @@ impl BaseDocument {
             // pyro: counters and quotes in generated content, before damage propagates.
             self.resolve_generated_content();
             timer.record_time("style");
-            if !self.stylist.has_container_queries() && !self.has_queried_container_units() {
+            if !self.has_container_queries() && !self.has_queried_container_units() {
                 self.nodes.container_query_sizes.lock().unwrap().clear();
             }
             phase_profile::mark(0, &mut phase_t);
@@ -285,6 +295,12 @@ impl BaseDocument {
             {
                 self.resolve_deferred_tasks();
                 self.flush_pending_style_images();
+                if !self.cv_resolving && !self.cv_auto.is_empty() && self.update_content_visibility() {
+                    self.cv_resolving = true;
+                    self.resolve_in_flush(current_time_for_animations);
+                    self.cv_resolving = false;
+                    return;
+                }
                 paint_only = true;
                 break;
             }
@@ -1790,7 +1806,10 @@ impl BaseDocument {
         // (CSS Overflow 3 2.2), not the border box.
         // pyro: classic scrollbars: less its scrollbar gutters (the scrollport; Chrome's `scrollWidth`
         // of a box whose content fits is its `clientWidth`).
-        let mut overflow = padding_box(&layout, scale);
+        let is_split = self.nodes[node_id].is_split_inline()
+            || self.nodes[node_id].is_inline_with_only_block_children();
+        let mut overflow = if is_split { Rect::ZERO } else { padding_box(&layout, scale) };
+        let mut has_split_overflow = false;
         if let Some(bars) = self.nodes[node_id].classic_scrollbars() {
             let g = bars.gutters;
             overflow.x0 += g.left as f64 * scale;
@@ -1846,7 +1865,14 @@ impl BaseDocument {
         }) && node_id != self.root_element().id
             && !self.body_overflow_goes_to_viewport(node_id))
         .then_some(layout.padding);
-        // pyro: boxes wholly in the unreachable scrollable overflow region of a scroll container
+        let has_nonzero_padding =
+            layout.padding.left > 0.0 || layout.padding.right > 0.0 || layout.padding.top > 0.0 || layout.padding.bottom > 0.0;
+        let is_self_padded = scroll_padding.is_none()
+            && has_nonzero_padding
+            && !is_split
+            && node_id != self.root_element().id
+            && !self.body_overflow_goes_to_viewport(node_id);
+        let mut self_padded_overflow: Option<Rect> = None;
         // (entirely before the scroll origin in either axis, after transforms / positioning) do not
         // contribute to scrollable overflow (CSS Overflow 3 § 2.2; WPT css-overflow
         // `scrollable-overflow-transform-009`, `overflow-outside-padding`).
@@ -1943,16 +1969,52 @@ impl BaseDocument {
                 } else {
                     child_rect_in_self
                 };
+                let child_rect_in_self = if is_split {
+                    child_rect_in_self
+                } else {
+                    child_rect_in_self
+                };
                 if !is_wholly_unreachable(child_rect_in_self) {
-                    overflow = unite_overflow(overflow, child_rect_in_self);
+                    if is_split {
+                        if child_rect_in_self.width() > 0.0 && child_rect_in_self.height() > 0.0 {
+                            overflow = if has_split_overflow {
+                                overflow.union(child_rect_in_self)
+                            } else {
+                                has_split_overflow = true;
+                                child_rect_in_self
+                            };
+                        }
+                    } else {
+                        overflow = unite_overflow(overflow, child_rect_in_self);
+                    }
                 }
                 if let Some(padding) = scroll_padding {
-                    let padded = self.padded_inflow_box(child_id, children, padding, scale);
-                    // (A child empty in both axes adds nothing, before it is mapped into a column.)
+                    let has_transform = self.nodes[child_id].transform().is_some()
+                        || self.nodes[child_id].plane_3d().is_some_and(|p| p.places_by_local || p.crosses_viewer);
+                    if !has_transform {
+                        let padded = self.padded_inflow_box(child_id, children, padding, scale);
+                        // (A child empty in both axes adds nothing, before it is mapped into a column.)
+                        if padded != Rect::ZERO {
+                            let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
+                            if !is_wholly_unreachable(padded) {
+                                overflow = unite_overflow(overflow, padded.union(scrollport));
+                            }
+                        }
+                    }
+                } else if is_self_padded && !in_columns && !in_vertical_columns && float_clip_bottom.is_none() {
+                    let padded = self.padded_inflow_box(child_id, children, layout.padding, scale);
                     if padded != Rect::ZERO {
-                        let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
-                        if !is_wholly_unreachable(padded) {
-                            overflow = unite_overflow(overflow, padded.union(scrollport));
+                        let u = padded.union(scrollport);
+                        if u.width() > 0.0 && u.height() > 0.0 {
+                            // Keep only axes where this non-scroll container actually has padding,
+                            // so zero-padding edges do not absorb margins that collapse outward.
+                            let clipped_axes = Rect::new(
+                                if layout.padding.left > 0.0 { u.x0 } else { scrollport.x0 },
+                                if layout.padding.top > 0.0 { u.y0 } else { scrollport.y0 },
+                                if layout.padding.right > 0.0 { u.x1 } else { scrollport.x1 },
+                                if layout.padding.bottom > 0.0 { u.y1 } else { scrollport.y1 },
+                            );
+                            self_padded_overflow = Some(self_padded_overflow.map_or(clipped_axes, |acc| acc.union(clipped_axes)));
                         }
                     }
                 } else if !in_columns
@@ -2124,6 +2186,10 @@ impl BaseDocument {
             }
         }
         *self.nodes[node_id].scrollable_overflow_mut() = overflow;
+        let self_scroll = self_padded_overflow
+            .map(|p| overflow.union(p))
+            .filter(|&u| u != overflow);
+        self.nodes[node_id].set_self_scroll_overflow(self_scroll);
         let has_ink_overflow = {
             let hoisted = self.nodes[node_id].hoisted_children.borrow();
             let child_ink = layout_children
@@ -2474,11 +2540,67 @@ impl BaseDocument {
             .filter(|line| !line.text_range().is_empty())
             .map(|line| line.metrics().block_max_coord as f64)
             .fold(0.0, f64::max);
+        // Non-atomic inline boxes with non-zero block-end border or padding still contribute to
+        // scrollable overflow below their content area (`pointerevent_touch-action-span-none-test_touch`).
+        let vertical_axis = self.nodes[node_id].vertical_block_axis();
+        let inline_block_end_bp = |cur: NodeId| -> f64 {
+            let Some(st) = self.nodes[cur].primary_styles() else { return 0.0 };
+            let b = st.get_border();
+            let p = st.get_padding();
+            let (bw, bs, pad) = match vertical_axis {
+                None => (b.border_bottom_width.0, b.border_bottom_style, &p.padding_bottom.0),
+                Some(true) => (b.border_right_width.0, b.border_right_style, &p.padding_right.0),
+                Some(false) => (b.border_left_width.0, b.border_left_style, &p.padding_left.0),
+            };
+            let border_px = if bs.none_or_hidden() { 0.0 } else { bw.to_f32_px() as f64 };
+            let pad_px = pad.to_length().map_or(0.0, |v| v.px() as f64);
+            (border_px + pad_px) * scale
+        };
+        let inline_bp_height = text_layout
+            .lines()
+            .take(kept)
+            .filter(|line| !line.text_range().is_empty())
+            .map(|line| {
+                let mut line_max = 0.0_f64;
+                for item in line.items() {
+                    let (item_node, style_idx) = match &item {
+                        parley::PositionedLayoutItem::GlyphRun(run) => (Some(run.style().brush.id), run.style_index()),
+                        parley::PositionedLayoutItem::InlineBox(ibox)
+                            if matches!(ibox.kind, parley::InlineBoxKind::SpanStart | parley::InlineBoxKind::SpanEnd) =>
+                        {
+                            (Some(NodeId::from_u64(ibox.id)), ibox.style_index)
+                        }
+                        parley::PositionedLayoutItem::InlineBox(_) => continue,
+                    };
+                    let mut cur = match item_node {
+                        Some(id) if self.nodes.get(id).is_some_and(|n| n.is_text_node()) => self.nodes[id].parent,
+                        other => other,
+                    };
+                    let mut extra_bp = 0.0_f64;
+                    while let Some(id) = cur {
+                        if id == node_id {
+                            break;
+                        }
+                        let Some(node) = self.nodes.get(id) else { break };
+                        if !node.is_non_atomic_inline() {
+                            break;
+                        }
+                        extra_bp = extra_bp.max(inline_block_end_bp(id));
+                        cur = node.parent;
+                    }
+                    if extra_bp > 0.0 {
+                        let (_, content_bottom) = line.span_content_area(style_idx);
+                        line_max = line_max.max(content_bottom as f64 + extra_bp);
+                    }
+                }
+                line_max
+            })
+            .fold(0.0, f64::max);
         // pyro: `text-box-trim` trims the block-end side of the container's last formatted line
         // (`layout::inline` reduces its height by that much): its line box reaches no further
         // (WPT css-inline `text-box-trim-multicol-014`).
         let end_trim = if clamp_line.is_none() { inline.map_or(0.0, |t| t.block_end_trim as f64) } else { 0.0 };
-        let height = (height - end_trim).max(0.0);
+        let height = (height - end_trim).max(0.0).max(inline_bp_height);
         let g = self.nodes[node_id].gutter_insets();
         let x0 = (l.border.left + l.padding.left + g.left) as f64 * scale;
         let y0 = (l.border.top + l.padding.top + g.top + block_offset) as f64 * scale;
@@ -2733,8 +2855,14 @@ impl BaseDocument {
         clip_layout_containment: bool,
     ) -> Rect {
         use style::values::computed::Overflow;
-        let border_box = Rect::new(0.0, 0.0, size.width as f64 * scale, size.height as f64 * scale);
-        let mut out = overflow.union(border_box);
+        let is_split = self.nodes[node_id].is_split_inline()
+            || self.nodes[node_id].is_inline_with_only_block_children();
+        let border_box = if is_split {
+            Rect::ZERO
+        } else {
+            Rect::new(0.0, 0.0, size.width as f64 * scale, size.height as f64 * scale)
+        };
+        let mut out = if is_split { overflow } else { overflow.union(border_box) };
         if let Some(style) = self.nodes[node_id].primary_styles() {
             // pyro: layout containment makes the box's overflowing contents ink overflow, and paint
             // containment clips them: neither reaches an ancestor's scrollable overflow (CSS Contain

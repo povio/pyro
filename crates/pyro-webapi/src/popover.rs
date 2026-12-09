@@ -58,6 +58,8 @@ pub(crate) struct PopoverState {
     toggle_seq: Cell<u64>,
     /// The element focused when a dialog or an auto/hint popover was shown.
     previously_focused: RefCell<FxHashMap<NodeId, NodeId>>,
+    /// Dialogs currently open via `show()` or `showModal()`.
+    shown_dialogs: RefCell<FxHashSet<NodeId>>,
     /// Popovers being shown or hidden ("popover showing or hiding").
     busy: RefCell<FxHashSet<NodeId>>,
     /// Computed `(select appearance, ::picker(select) appearance)` at the moment each select's
@@ -97,12 +99,25 @@ fn is_html(dom: &Dom, el: NodeId, local: &str) -> bool {
 
 /// The `popover` attribute's state: missing is none, empty or `auto` is
 /// auto, an invalid value is manual.
-fn popover_type(dom: &Dom, el: NodeId) -> Option<PopoverType> {
+/// Whether `el` is a popover (explicit `popover` attribute or implicit `<menulist>`).
+pub(crate) fn is_popover(dom: &Dom, el: NodeId) -> bool {
+    popover_type(dom, el).is_some()
+}
+
+fn popover_type_with(dom: &Dom, el: NodeId, allow_datalist: bool) -> Option<PopoverType> {
     dom.get_attribute(el, "popover")
         .ok()
         .flatten()
         .map(PopoverType::from_value)
         .or_else(|| is_html(dom, el, "menulist").then_some(PopoverType::Auto))
+        .or_else(|| {
+            (is_html(dom, el, "datalist") && (allow_datalist || dom.is_popover_showing(el)))
+                .then_some(PopoverType::Auto)
+        })
+}
+
+fn popover_type(dom: &Dom, el: NodeId) -> Option<PopoverType> {
+    popover_type_with(dom, el, false)
 }
 
 fn stack_of(ty: Option<PopoverType>) -> Option<PopoverStack> {
@@ -279,7 +294,16 @@ fn autofocus_delegate(page: &PageDom, root: NodeId) -> Option<NodeId> {
             .filter(|&d| dom.has_attribute(d, "autofocus").unwrap_or(false))
             .collect::<Vec<_>>()
     };
-    candidates.into_iter().find(|&d| focusable_rendered(page, d))
+    candidates.into_iter().find_map(|d| {
+        if focusable_rendered(page, d) {
+            return Some(d);
+        }
+        let layout = page.layout();
+        let dom = page.dom.borrow();
+        dom.is_delegates_focus_host(d)
+            .then(|| dom.focus_delegate(d, &|n| crate::input::is_focusable_area(&layout, &dom, n)))
+            .flatten()
+    })
 }
 
 // ----- popover validity, show and hide ----------------------------------------
@@ -288,9 +312,19 @@ fn autofocus_delegate(page: &PageDom, root: NodeId) -> Option<NodeId> {
 /// false) or hiding (true) `el` has anything to do; with `throw`, the
 /// errors are exceptions, otherwise false.
 pub(crate) fn check_popover_validity(page: &PageDom, el: NodeId, expect_showing: bool, throw: bool) -> JsResult<bool> {
+    check_popover_validity_with(page, el, expect_showing, throw, false)
+}
+
+fn check_popover_validity_with(
+    page: &PageDom,
+    el: NodeId,
+    expect_showing: bool,
+    throw: bool,
+    allow_datalist: bool,
+) -> JsResult<bool> {
     let dom = page.dom.borrow();
     let fail = |name: &'static str, message: &str| if throw { Err(JsError::dom(name, message)) } else { Ok(false) };
-    if popover_type(&dom, el).is_none() {
+    if popover_type_with(&dom, el, allow_datalist).is_none() {
         return fail(
             "NotSupportedError",
             "Not supported on elements that do not have a valid value for the 'popover' attribute.",
@@ -338,7 +372,9 @@ fn nearest_open_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
 }
 
 fn command_invoked_popover(dom: &Dom, button: NodeId) -> Option<NodeId> {
-    if !is_html(dom, button, "button") || dom.is_disabled(button).unwrap_or(false) {
+    if !(is_html(dom, button, "button") || is_html(dom, button, "menuitem"))
+        || dom.is_disabled(button).unwrap_or(false)
+    {
         return None;
     }
     // A button with a form owner only invokes commands when its type is explicitly "button".
@@ -372,6 +408,14 @@ fn nearest_invoked_popover(dom: &Dom, node: NodeId) -> Option<NodeId> {
             if matches!(popover_type(dom, t), Some(PopoverType::Auto | PopoverType::Hint)) {
                 return Some(t);
             }
+        }
+        if let Some(dl) = dom
+            .popover_stack(PopoverStack::Auto)
+            .iter()
+            .copied()
+            .find(|&p| is_html(dom, p, "datalist") && dom.popover_invoker(p) == Some(n))
+        {
+            return Some(dl);
         }
         cur = parent_or_host(dom, n);
     }
@@ -564,9 +608,24 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// Opens an implicit `<datalist>` auto popover for combobox `input`.
+pub(crate) fn show_datalist_popover(page: &Rc<PageDom>, datalist: NodeId, input: NodeId) {
+    let _ = show_popover_with(page, datalist, false, Some(input), true);
+}
+
 /// HTML "show popover".
 pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker: Option<NodeId>) -> JsResult<()> {
-    if !check_popover_validity(page, el, false, throw)? {
+    show_popover_with(page, el, throw, invoker, false)
+}
+
+fn show_popover_with(
+    page: &Rc<PageDom>,
+    el: NodeId,
+    throw: bool,
+    invoker: Option<NodeId>,
+    allow_datalist: bool,
+) -> JsResult<()> {
+    if !check_popover_validity_with(page, el, false, throw, allow_datalist)? {
         return Ok(());
     }
     let nested = !page.popover.busy.borrow_mut().insert(el);
@@ -585,10 +644,10 @@ pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker:
         }
         return Ok(());
     }
-    if !check_popover_validity(page, el, false, false)? {
+    if !check_popover_validity_with(page, el, false, false, allow_datalist)? {
         return Ok(());
     }
-    let ty = popover_type(&page.dom.borrow(), el);
+    let ty = popover_type_with(&page.dom.borrow(), el, allow_datalist);
     // An auto popover inside a showing hint popover (or invoked from one) is shown as a hint: it
     // joins the hint stack above that ancestor (HTML: an auto popover nested in a hint is
     // downgraded to a hint).
@@ -611,13 +670,13 @@ pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker:
         _ => {}
     }
     // The events may have changed the popover's type or state.
-    if popover_type(&page.dom.borrow(), el) != ty {
+    if popover_type_with(&page.dom.borrow(), el, allow_datalist) != ty {
         if throw {
             return Err(JsError::dom("InvalidStateError", "The popover type changed while showing the popover."));
         }
         return Ok(());
     }
-    if !check_popover_validity(page, el, false, throw)? {
+    if !check_popover_validity_with(page, el, false, throw, allow_datalist)? {
         return Ok(());
     }
     let previous = focused(page);
@@ -743,7 +802,13 @@ pub(crate) fn hide_showing_popover(
             }
         }
     }
-    page.dom.borrow_mut().set_popover_invoker(el, None);
+    {
+        let mut dom = page.dom.borrow_mut();
+        dom.set_popover_invoker(el, None);
+        if is_html(&dom, el, "datalist") {
+            let _ = dom.set_active_option(el, None);
+        }
+    }
     if fire_events {
         page.popover.hiding.set(page.popover.hiding.get() + 1);
         fire_toggle(page, el, "beforetoggle", true, false, false, source);
@@ -830,21 +895,9 @@ pub(crate) fn source_option<'s>(s: &pyro_js::Scope<'s>, v: pyro_js::Value<'s>) -
 /// connected (so it has a picker that can open and match `:open`).
 pub(crate) fn is_dropdown_select(page: &PageDom, select: NodeId) -> bool {
     let dom = page.dom.borrow();
-    if !is_html(&dom, select, "select")
-        || !dom.is_connected(select).unwrap_or(false)
-        || dom.is_disabled(select).unwrap_or(true)
-    {
-        return false;
-    }
-    let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
-    let size = dom
-        .get_attribute(select, "size")
-        .ok()
-        .flatten()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(if multiple { 4 } else { 1 });
-    size <= 1
+    dom.is_connected(select).unwrap_or(false)
+        && !dom.is_disabled(select).unwrap_or(true)
+        && dom.is_select_dropdown_box(select)
 }
 
 /// Whether `select` shows a customizable picker of its own (computed `appearance: base-select`)
@@ -912,6 +965,7 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
     // immediately close the picker (no oscillation; WPT `switch-picker-appearance.html`).
     if select_picker_appearance_pair(page, select) != before_appearance {
         let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+    let _ = page.dom.borrow_mut().set_active_option(select, None);
         return;
     }
     page.popover.select_picker_appearances.borrow_mut().insert(select, before_appearance);
@@ -936,6 +990,9 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
             })
     };
     if let Some(option) = option {
+        if crate::combobox::select_has_filter_input(&page.dom.borrow(), select) {
+            let _ = page.dom.borrow_mut().set_active_option(select, Some(option));
+        }
         // (Focusing an option never scrolls the document: the picker is a popover of the top layer
         // that scrolls inside itself, and the document under it stays where it is; here the
         // options are laid out below the select, where a scroll would also carry the press that
@@ -972,6 +1029,7 @@ pub(crate) fn hide_select_picker(page: &Rc<PageDom>, select: NodeId, focus_selec
     crate::animation_events::style_flush(page, Some(select));
     crate::animation_events::drop_unrendered_overlay_transition(page, select);
     let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+    let _ = page.dom.borrow_mut().set_active_option(select, None);
     page.popover.select_picker_appearances.borrow_mut().remove(&select);
     remove_watcher(page, select);
     page.popover.previously_focused.borrow_mut().remove(&select);
@@ -982,9 +1040,17 @@ pub(crate) fn hide_select_picker(page: &Rc<PageDom>, select: NodeId, focus_selec
 }
 
 /// A trusted left-button `mousedown` on `target` (not canceled): a press on a customizable
-/// select's button (the select itself, or its first child button) opens its picker, or
-/// closes it when open. A press inside the open picker does not.
-pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
+/// select's button opens or closes its picker, or closes it when open. A press inside the open
+/// picker (on its `::picker(select)` pseudo-element or options) does not. Returns the select whose
+/// picker was just opened by this press, if any.
+pub(crate) fn select_picker_mousedown(
+    page: &Rc<PageDom>,
+    target: NodeId,
+    pseudo: Option<pyro_dom::geometry::GeneratedHit>,
+) -> Option<NodeId> {
+    if pseudo == Some(pyro_dom::geometry::GeneratedHit::PickerSelect) {
+        return None;
+    }
     let select = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
@@ -996,7 +1062,7 @@ pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
             }
             cur = parent_or_host(&dom, n);
         }
-        let Some(select) = found else { return };
+        let Some(select) = found else { return None };
         // The press is on the select's button: the select, or inside its first child button.
         let on_button = target == select || {
             let mut cur = Some(target);
@@ -1011,14 +1077,18 @@ pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
             button
         };
         if !on_button {
-            return;
+            return None;
         }
         select
     };
     if page.dom.borrow().is_select_picker_open(select) {
         hide_select_picker(page, select, true);
+        None
     } else if is_dropdown_select(page, select) {
         show_select_picker(page, select);
+        page.dom.borrow().is_select_picker_open(select).then_some(select)
+    } else {
+        None
     }
 }
 
@@ -1219,6 +1289,7 @@ fn closed_by(dom: &Dom, el: NodeId) -> ClosedBy {
 /// element takes focus (WPT the-dialog-element/dialog-focusing-steps-prevent-autofocus).
 fn dialog_focusing_steps(page: &Rc<PageDom>, dialog: NodeId) {
     if page.dom.borrow().is_inert(dialog) {
+        crate::input::run_focus_fixup(page);
         return;
     }
     focus_dialog_target(page, dialog);
@@ -1227,10 +1298,12 @@ fn dialog_focusing_steps(page: &Rc<PageDom>, dialog: NodeId) {
 
 fn focus_dialog_target(page: &Rc<PageDom>, dialog: NodeId) {
     if let Some(control) = autofocus_delegate(page, dialog) {
-        if control != dialog {
+        if control == dialog {
+            focus_forced(page, dialog);
+        } else {
             crate::input::focus_element(page, control);
-            return;
         }
+        return;
     }
     // HTML "focus delegate" for a dialog: the first sequentially focusable descendant, or the
     // focus delegate of a `delegatesFocus` shadow host met first (any focusable area in its
@@ -1265,6 +1338,7 @@ fn focus_dialog_target(page: &Rc<PageDom>, dialog: NodeId) {
 }
 
 fn after_dialog_open(page: &Rc<PageDom>, dialog: NodeId, previous: Option<NodeId>) {
+    page.popover.shown_dialogs.borrow_mut().insert(dialog);
     if let Some(prev) = previous {
         page.popover.previously_focused.borrow_mut().insert(dialog, prev);
     }
@@ -1374,6 +1448,7 @@ pub(crate) fn close_dialog(page: &Rc<PageDom>, el: NodeId, result: Option<String
             dom.keep_in_top_layer(el);
         }
         let _ = dom.remove_attribute(el, "open");
+        dom.clear_closed_dialog(el);
         let _ = dom.set_modal(el, false);
     }
     if let Some(r) = result {
@@ -1383,6 +1458,7 @@ pub(crate) fn close_dialog(page: &Rc<PageDom>, el: NodeId, result: Option<String
     if !page.dom.borrow().is_popover_showing(el) {
         remove_watcher(page, el);
     }
+    page.popover.shown_dialogs.borrow_mut().remove(&el);
     let previous = page.popover.previously_focused.borrow_mut().remove(&el);
     // The focused element, when it is in the dialog in the flat tree (a shadow tree inside it, an
     // element slotted into it).
@@ -1408,6 +1484,23 @@ pub(crate) fn close_dialog(page: &Rc<PageDom>, el: NodeId, result: Option<String
         // fixup of its now unrendered element), it goes back to the body, as in Chrome.
         crate::input::blur_element(page, f);
     }
+    crate::input::queue_simple(page, el, "close", false, false);
+}
+
+/// HTML `<dialog>` attribute removal steps for `open`: cleans up the dialog's
+/// close watcher and previously-focused record without synchronously moving focus
+/// (focus fixup blurs unrendered descendants on a later task), and queues `toggle`
+/// and `close` events.
+pub(crate) fn dialog_open_removed(page: &Rc<PageDom>, el: NodeId) {
+    if is_open(&page.dom.borrow(), el) || !page.popover.shown_dialogs.borrow_mut().remove(&el) {
+        return;
+    }
+    queue_dialog_toggle(page, el, true, false, None);
+    if !page.dom.borrow().is_popover_showing(el) {
+        remove_watcher(page, el);
+    }
+    page.popover.previously_focused.borrow_mut().remove(&el);
+    crate::input::schedule_focus_fixup(page);
     crate::input::queue_simple(page, el, "close", false, false);
 }
 
@@ -1579,7 +1672,9 @@ fn popover_target_with(dom: &Dom, node: NodeId) -> Option<NodeId> {
 }
 
 fn command_for_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
-    if !is_html(dom, node, "button") || !dom.has_attribute(node, "commandfor").unwrap_or(false) {
+    if !(is_html(dom, node, "button") || is_html(dom, node, "menuitem"))
+        || !dom.has_attribute(node, "commandfor").unwrap_or(false)
+    {
         return None;
     }
     dom.invoker_target(node, InvokerTarget::CommandFor).ok().flatten()
@@ -1593,7 +1688,13 @@ fn popover_target_of(page: &PageDom, node: NodeId) -> Option<NodeId> {
 
 /// HTML "popover target attribute activation behavior" of `node` for a
 /// click whose target is `event_target`.
-pub(crate) fn popover_target_activation(page: &Rc<PageDom>, node: NodeId, event_target: NodeId) {
+pub(crate) fn popover_target_activation(
+    page: &Rc<PageDom>,
+    node: NodeId,
+    event_target: NodeId,
+    trusted: bool,
+    from_keyboard: bool,
+) {
     let Some(popover) = popover_target_of(page, node) else { return };
     let (showing, action) = {
         let dom = page.dom.borrow();
@@ -1617,6 +1718,9 @@ pub(crate) fn popover_target_activation(page: &Rc<PageDom>, node: NodeId, event_
         _ => {
             if check_popover_validity(page, popover, false, false).unwrap_or(false) {
                 let _ = show_popover(page, popover, false, Some(node));
+                if is_html(&page.dom.borrow(), popover, "menulist") {
+                    focus_menulist_edge_item(page, popover, trusted, from_keyboard, false);
+                }
             }
         }
     }
@@ -1625,6 +1729,7 @@ pub(crate) fn popover_target_activation(page: &Rc<PageDom>, node: NodeId, event_
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Command {
     TogglePopover,
+    ToggleMenu,
     ShowPopover,
     HidePopover,
     Close,
@@ -1659,6 +1764,7 @@ fn command_state(v: &str) -> Option<Command> {
     }
     Some(match v.to_ascii_lowercase().as_str() {
         "toggle-popover" => Command::TogglePopover,
+        "toggle-menu" => Command::ToggleMenu,
         "show-popover" => Command::ShowPopover,
         "hide-popover" => Command::HidePopover,
         "close" => Command::Close,
@@ -1689,13 +1795,13 @@ fn command_state(v: &str) -> Option<Command> {
 
 /// The `button` activation behavior after its form steps: the
 /// `commandfor` command, else the `popovertarget` action.
-pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target: NodeId) {
+pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target: NodeId, trusted: bool, from_keyboard: bool) {
     let target = {
         let dom = page.dom.borrow();
         command_for_element(&dom, button)
     };
     let Some(target) = target else {
-        popover_target_activation(page, button, event_target);
+        popover_target_activation(page, button, event_target, trusted, from_keyboard);
         return;
     };
     let (raw, command, target_allowed, is_dialog, is_details) = {
@@ -1713,6 +1819,7 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
             Some(Command::Custom | Command::ToggleFullscreen | Command::RequestFullscreen | Command::ExitFullscreen) => true,
             Some(
                 Command::TogglePopover
+                | Command::ToggleMenu
                 | Command::ShowPopover
                 | Command::HidePopover
                 | Command::PageUp
@@ -1754,12 +1861,15 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
     let showing = page.dom.borrow().is_popover_showing(target);
     match command {
         Command::Custom => {}
-        Command::HidePopover | Command::TogglePopover if showing => {
+        Command::HidePopover | Command::TogglePopover | Command::ToggleMenu if showing => {
             let _ = hide_popover(page, target, true, true, false, Some(button));
         }
-        Command::ShowPopover | Command::TogglePopover => {
+        Command::ShowPopover | Command::TogglePopover | Command::ToggleMenu => {
             if check_popover_validity(page, target, false, false).unwrap_or(false) {
                 let _ = show_popover(page, target, false, Some(button));
+                if is_html(&page.dom.borrow(), target, "menulist") {
+                    focus_menulist_edge_item(page, target, trusted, from_keyboard, false);
+                }
             }
         }
         Command::HidePopover => {}
@@ -1808,6 +1918,83 @@ pub(crate) fn button_activation(page: &Rc<PageDom>, button: NodeId, event_target
         Command::ToggleFullscreen => crate::fullscreen::command_toggle(page, target),
         Command::RequestFullscreen => crate::fullscreen::command_request(page, target),
         Command::ExitFullscreen => crate::fullscreen::command_exit(page),
+    }
+}
+
+/// Focuses the first (or last when `last`) focusable menuitem inside an invoked `<menulist>`
+/// popover when activated from keyboard and allowed by user activation / permissions policy.
+pub(crate) fn focus_menulist_edge_item(
+    page: &Rc<PageDom>,
+    menulist: NodeId,
+    trusted: bool,
+    from_keyboard: bool,
+    last: bool,
+) {
+    if !from_keyboard || (!trusted && !crate::permissions_policy::feature_allowed(page, "focus-without-user-activation")) {
+        return;
+    }
+    let item = {
+        let dom = page.dom.borrow();
+        if !dom.is_popover_showing(menulist) || dom.focused(page.document()).ok().flatten().is_some_and(|f| dom.contains(menulist, f).unwrap_or(false)) {
+            return;
+        }
+        let mut items = Vec::new();
+        let mut stack = dom
+            .children(menulist)
+            .map(|c| {
+                let mut v: Vec<_> = c.collect();
+                v.reverse();
+                v
+            })
+            .unwrap_or_default();
+        while let Some(n) = stack.pop() {
+            let is_item = is_html(&dom, n, "menuitem")
+                || is_html(&dom, n, "menuitemcheckbox")
+                || is_html(&dom, n, "menuitemradio");
+            if is_item {
+                if dom.is_focusable(n).unwrap_or(false) {
+                    items.push(n);
+                }
+                continue;
+            }
+            if is_html(&dom, n, "menulist") || is_html(&dom, n, "menubar") {
+                continue;
+            }
+            if let Ok(ch) = dom.children(n) {
+                let v: Vec<_> = ch.collect();
+                for c in v.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        if last { items.pop() } else { items.into_iter().next() }
+    };
+    if let Some(item) = item {
+        crate::input::focus_element(page, item);
+    }
+}
+
+/// Hides the outermost showing `<menulist>` popover containing `el` (and any nested submenu
+/// `<menulist>` popovers inside it) when a menu item is activated.
+pub(crate) fn dismiss_ancestor_menulists(page: &Rc<PageDom>, el: NodeId) {
+    dismiss_ancestor_menulists_with_focus(page, el, true);
+}
+
+pub(crate) fn dismiss_ancestor_menulists_with_focus(page: &Rc<PageDom>, el: NodeId, focus_previous: bool) {
+    let outermost = {
+        let dom = page.dom.borrow();
+        let mut found = None;
+        let mut cur = Some(el);
+        while let Some(n) = cur {
+            if is_html(&dom, n, "menulist") && dom.is_popover_showing(n) {
+                found = Some(n);
+            }
+            cur = parent_or_host(&dom, n);
+        }
+        found
+    };
+    if let Some(menulist) = outermost {
+        let _ = hide_popover(page, menulist, focus_previous, true, false, None);
     }
 }
 
@@ -1884,6 +2071,11 @@ pub(crate) fn define_command_invoker<C: JsClass<Data = NodeData>>(def: &mut Clas
             n.page().dom.borrow_mut().set_attribute(n.id, "command", &v).js()
         },
     );
+}
+
+/// `HTMLSelectElement.selectedContentElement` reflecting `selectedcontentelement`.
+pub(crate) fn define_selected_content_element<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
+    reflect_element!(def, "selectedContentElement", "selectedcontentelement", InvokerTarget::SelectedContentElement);
 }
 
 /// [`crate::thread_state::reset_thread`]'s part: a dialog is in [`CANCELING`] only while its

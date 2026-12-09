@@ -240,9 +240,35 @@ pub(crate) fn response_policies(headers: &pyro_net::http::HeaderMap) -> (String,
 /// the document), else the document. `Ok` carries the guard the request should carry for its
 /// redirects (`None`: the page has no policy).
 pub fn check_request(page: &Rc<PageDom>, request: CspRequest, target: Option<NodeId>) -> Result<Option<Arc<RequestCsp>>, Blocked> {
+    check_request_located(page, request, target, None)
+}
+
+/// [`check_request`] with an explicit script [`SourceLocation`] for violations.
+pub fn check_request_located(
+    page: &Rc<PageDom>,
+    request: CspRequest,
+    target: Option<NodeId>,
+    location: Option<&SourceLocation>,
+) -> Result<Option<Arc<RequestCsp>>, Blocked> {
     match policy_list(page) {
-        Some(list) => check_request_with(page, list, request, target),
+        Some(list) => check_request_with_located(page, list, request, target, location),
         None => Ok(None),
+    }
+}
+
+/// [`check_request_located`] using a pre-captured CSP `PolicyList` snapshot when available
+/// (`Some(None)` means the document had no policies at request initiation time).
+pub fn check_image_request_located(
+    page: &Rc<PageDom>,
+    request: CspRequest,
+    target: Option<NodeId>,
+    location: Option<&SourceLocation>,
+    snapshot: Option<Option<Arc<PolicyList>>>,
+) -> Result<Option<Arc<RequestCsp>>, Blocked> {
+    match snapshot {
+        Some(Some(list)) => check_request_with_located(page, list, request, target, location),
+        Some(None) => Ok(None),
+        None => check_request_located(page, request, target, location),
     }
 }
 
@@ -253,7 +279,18 @@ pub fn check_request_with(
     request: CspRequest,
     target: Option<NodeId>,
 ) -> Result<Option<Arc<RequestCsp>>, Blocked> {
-    let outcome = list.pre_request(&request);
+    check_request_with_located(page, list, request, target, None)
+}
+
+fn check_request_with_located(
+    page: &Rc<PageDom>,
+    list: Arc<PolicyList>,
+    request: CspRequest,
+    target: Option<NodeId>,
+    location: Option<&SourceLocation>,
+) -> Result<Option<Arc<RequestCsp>>, Blocked> {
+    let mut outcome = list.pre_request(&request);
+    locate(&mut outcome.violations, location);
     report(page, outcome.violations, target);
     if outcome.blocked {
         return Err(Blocked);
@@ -346,6 +383,15 @@ pub fn inline_allowed_in_at(
 pub fn inserted_script_allowed(page: &Rc<PageDom>, nonce: &str, source: &str, target: NodeId) -> bool {
     let Some(list) = policy_list(page) else { return true };
     let outcome = list.inserted_script_inline_check(nonce, source);
+    report(page, outcome.violations, Some(target));
+    !outcome.blocked
+}
+
+/// [`inline_allowed`] for an inline `<script type="speculationrules">` element (`script_inserted`
+/// true when added by script rather than the HTML parser, so `'strict-dynamic'` trusts it).
+pub fn speculation_rules_allowed(page: &Rc<PageDom>, nonce: &str, source: &str, target: NodeId, script_inserted: bool) -> bool {
+    let Some(list) = policy_list(page) else { return true };
+    let outcome = list.speculation_rules_inline_check(nonce, source, script_inserted);
     report(page, outcome.violations, Some(target));
     !outcome.blocked
 }
@@ -682,7 +728,81 @@ const INTERNAL_URLS: [&str; 2] = ["pyro://", "lightpanda://"];
 /// engine reports it (unstripped).
 pub fn running_script_location(s: &Scope<'_>) -> Option<(String, u32, u32)> {
     let stack = s.current_stack().ok()?;
-    stack.lines().find_map(parse_stack_frame)
+    let mut offset = 0usize;
+    for raw_line in stack.split_inclusive('\n') {
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line == "eval code@" || line.starts_with("eval code@:") || line == "anonymous@" || line.starts_with("anonymous@:") {
+            let tail = caller_tail_after_natives(stack.get(offset..).unwrap_or(""));
+            if let Some(url) = EVAL_SOURCE_URLS.with(|m| m.borrow().get(tail).cloned()) {
+                return Some((url, 0, 0));
+            }
+        }
+        if let Some(found) = parse_stack_frame(line) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+std::thread_local! {
+    static EVAL_SOURCE_URLS: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+}
+
+/// Records any `//# sourceURL=` directive of string-compiled code (`eval`, `Function`) keyed by its
+/// caller stack tail, or clears a prior entry at that tail when none is present.
+pub(crate) fn note_eval_source_url(s: &Scope<'_>, code: &str) {
+    let Ok(stack) = s.current_stack() else { return };
+    let tail = caller_tail_after_natives(&stack);
+    let url = parse_source_url(code);
+    EVAL_SOURCE_URLS.with(|m| {
+        let mut map = m.borrow_mut();
+        match url {
+            Some(u) => {
+                if map.len() >= 256 && !map.contains_key(tail) {
+                    map.clear();
+                }
+                map.insert(tail.to_owned(), u);
+            }
+            None => {
+                map.remove(tail);
+            }
+        }
+    });
+}
+
+fn caller_tail_after_natives(stack: &str) -> &str {
+    let mut offset = 0usize;
+    for raw_line in stack.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let loc = line.split_once('@').map_or(line, |(_, l)| l);
+        if loc == "[native code]" || INTERNAL_URLS.iter().any(|p| loc.starts_with(p)) {
+            offset += raw_line.len();
+            continue;
+        }
+        break;
+    }
+    stack.get(offset..).unwrap_or("")
+}
+
+fn parse_source_url(code: &str) -> Option<String> {
+    for line in code.lines().rev() {
+        let trimmed = line.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r'));
+        let Some(rest) = trimmed.strip_prefix("//#").or_else(|| trimmed.strip_prefix("//@")) else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if let Some(val) = rest.strip_prefix("sourceURL=") {
+            let url = val.split(|c: char| c.is_ascii_whitespace()).next().unwrap_or("");
+            if !url.is_empty() {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// One JavaScriptCore stack line, `function@url:line:column` or `url:line:column`: its page
@@ -852,13 +972,18 @@ fn report_connection_allowlist(page: &Rc<PageDom>, violation: &Violation) {
 /// Sends the reports of `violations` found in the navigation response `response_url` (status
 /// `status`) that never became a document: no event is fired anywhere (`frame-ancestors`). `page`
 /// is the document that was in the frame, whose network sends them from the response's origin.
-pub fn report_response_violations(page: &Rc<PageDom>, violations: &[Violation], response_url: &str, status: u16) {
-    let origin = url::Url::parse(response_url).ok().map(|u| u.origin().ascii_serialization());
+pub fn report_response_violations(
+    page: &Rc<PageDom>,
+    violations: &[Violation],
+    response_url: &str,
+    status: u16,
+    reporting_headers: Option<&str>,
+) {
     for violation in violations {
         let (mut report, targets) = report_parts(violation);
         report.url = response_url.to_owned();
         report.status_code = status;
-        crate::csp_report::report_violation_from(page, &report, &targets, origin.as_deref());
+        crate::csp_report::report_response_violation(page, &report, &targets, response_url, reporting_headers);
     }
 }
 
@@ -878,6 +1003,8 @@ pub(crate) fn report_parts(
         status_code: violation.status_code,
         line: violation.line,
         column: violation.column,
+        eval_hash: violation.eval_hash.clone(),
+        url_hash: violation.url_hash.clone(),
         ..Default::default()
     };
     let targets =
@@ -915,6 +1042,8 @@ pub fn dispatch(s: &Scope<'_>, page: &Rc<PageDom>, violation: &Violation, target
     init.set_atom("statusCode", s.number(f64::from(violation.status_code)))?;
     init.set_atom("lineNumber", s.number(f64::from(violation.line)))?;
     init.set_atom("columnNumber", s.number(f64::from(violation.column)))?;
+    init.set_atom("evalHash", s.string(&violation.eval_hash))?;
+    init.set_atom("urlHash", s.string(&violation.url_hash))?;
     // For document targets (not workers), construct the event and dispatch natively so no JS frame
     // sits on the stack during dispatch (allowing per-listener microtask checkpoints, e.g. shadow DOM retargeting).
     let has_document = s.global().get_atom("document").ok().is_some_and(|v| v.is_object());
@@ -964,6 +1093,8 @@ mod tests {
             status_code: 200,
             report_uris: report_uris.iter().map(|u| u.to_string()).collect(),
             report_to: report_to.map(str::to_owned),
+            eval_hash: String::new(),
+            url_hash: String::new(),
         }
     }
 
@@ -1138,6 +1269,37 @@ mod tests {
         locate(&mut unlocated.violations, None);
         let v = &unlocated.violations[0];
         assert_eq!((v.source_file.as_str(), v.line, v.column), ("", 0, 0));
+    }
+
+    #[test]
+    fn eval_source_url_directives_parse() {
+        let script = "\n      eval('');\n      //# sourceURL=https://dummy.test/script1.js\n    ";
+        assert_eq!(parse_source_url(script).as_deref(), Some("https://dummy.test/script1.js"));
+        assert_eq!(parse_source_url("eval('');\n//@ sourceURL=script2.js"), Some("script2.js".to_owned()));
+        assert_eq!(parse_source_url("eval('');"), None);
+    }
+
+    #[test]
+    fn running_location_uses_registered_eval_source_url() {
+        let engine = pyro_js::Engine::new().unwrap();
+        let realm = engine.create_realm(Default::default()).unwrap();
+        let scope = realm.scope().unwrap();
+        let probe = scope.function("probe", |s, _, _| {
+            Ok(match SourceLocation::running(s) {
+                Some(loc) => s.string(&loc.source_file),
+                None => s.null(),
+            })
+        }).unwrap();
+        let code_for_eval = scope.function("codeForEval", |s, _, a| {
+            let text = crate::util::dom_string(a.get(0))?;
+            note_eval_source_url(s, &text);
+            Ok(s.string(&text))
+        }).unwrap();
+        let can_compile = scope.function("canCompile", |s, _, _| Ok(s.boolean(true))).unwrap();
+        scope.set_compile_strings_hooks(code_for_eval, can_compile);
+        scope.global().set_atom("probe", probe.value()).unwrap();
+        let res = scope.eval("eval({ toString: () => 'probe();\\n//# sourceURL=https://dummy.test/script1.js' });", Some("https://doc.test/page.html"), 1).unwrap();
+        assert_eq!(res.to_string().unwrap(), "https://dummy.test/script1.js");
     }
 }
 

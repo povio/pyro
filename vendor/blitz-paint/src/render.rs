@@ -1520,6 +1520,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(Color::BLACK),
                         None,
                         None,
+                        Some(node.id),
                         None,
                     );
                 }
@@ -4170,9 +4171,13 @@ fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
 
 fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
     match image_rendering {
-        ImageRendering::Auto => peniko::ImageQuality::Medium,
-        ImageRendering::CrispEdges => peniko::ImageQuality::Low,
-        ImageRendering::Pixelated => peniko::ImageQuality::Low,
+        ImageRendering::Auto | ImageRendering::Smooth | ImageRendering::Optimizequality => {
+            peniko::ImageQuality::Medium
+        },
+        ImageRendering::HighQuality => peniko::ImageQuality::High,
+        ImageRendering::CrispEdges | ImageRendering::Pixelated | ImageRendering::Optimizespeed => {
+            peniko::ImageQuality::Low
+        },
     }
 }
 
@@ -4225,7 +4230,13 @@ impl Privacy {
             if raster.tainting {
                 self.unclassified.set(true);
             } else {
-                self.allowed.borrow_mut().push(raster.data.id());
+                let mut allowed = self.allowed.borrow_mut();
+                allowed.push(raster.data.id());
+                if let Some(anim) = &raster.animation {
+                    for frame in &anim.frames {
+                        allowed.push(frame.blob.id());
+                    }
+                }
             }
         }
         true
@@ -6405,6 +6416,7 @@ impl ElementCx<'_, '_> {
                         None,
                         cut,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(self.node.id),
                         Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
@@ -6867,6 +6879,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(self.node.id),
                         Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
@@ -7356,6 +7369,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -7565,6 +7579,7 @@ impl ElementCx<'_, '_> {
                         transform,
                         self.scale,
                         recording,
+                        None,
                         None,
                         None,
                         None,

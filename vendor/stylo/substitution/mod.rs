@@ -683,6 +683,8 @@ bitflags! {
         const VAR = 1 << 7;
         /// The value depends on `accent-color` (`AccentColor` / `AccentColorText`).
         const ACCENT_COLOR = 1 << 8;
+        /// The value depends on `zoom` (e.g. a registered `<length>`/`<transform-*>` property).
+        const ZOOM = 1 << 9;
         /// All dependencies not depending on the root element.
         const NON_ROOT_DEPENDENCIES = Self::FONT_UNITS.0 | Self::LH_UNITS.0;
         /// All dependencies depending on the root element.
@@ -929,6 +931,7 @@ pub struct SubstitutionReplacementContext<'a, 'b, 'c, 't> {
     /// Number of random functions parsed during substitution of this declaration.
     pub(crate) early_random_count: i32,
     pub(crate) function_frame: Option<std::rc::Rc<function::Frame>>,
+    pub(crate) mixin_frame: Option<std::rc::Rc<function::Frame>>,
     /// Units consumed by typed function slots on the value's active substitution path.
     pub(crate) function_units: ReferenceFlags,
     pub(crate) function_dependencies: Option<std::rc::Rc<std::cell::RefCell<Vec<Name>>>>,
@@ -958,6 +961,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             consulted_attr_taint: false,
             early_random_count: 0,
             function_frame: None,
+            mixin_frame: computed_context.mixin_frame.clone(),
             function_units: ReferenceFlags::empty(),
             function_dependencies: None,
         }
@@ -1000,6 +1004,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
             consulted_attr_taint: false,
             early_random_count: self.early_random_count,
             function_frame: self.function_frame.clone(),
+            mixin_frame: self.mixin_frame.clone(),
             function_units: ReferenceFlags::empty(),
             function_dependencies: self.function_dependencies.clone(),
             seen: self.seen.clone(),
@@ -1092,18 +1097,25 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         // Easy case: no references involved.
         if references.is_empty() {
             let result = &css[start..end];
-            return Ok(Substitution::new(
+            if source.explicitly_attr_tainted {
+                if let Some(taint) = attr_taint {
+                    taint.push(0, result.len());
+                }
+            }
+            let mut sub = Substitution::new(
                 Cow::Borrowed(result),
                 first_token_type,
                 last_token_type,
                 Default::default(),
-            ));
+            );
+            sub.attr_tainted = source.explicitly_attr_tainted;
+            return Ok(sub);
         }
 
         let mut substituted = ComputedValue::empty(&source.url_data);
         let mut next_token_type = first_token_type;
         let mut cur_pos = start;
-        let mut attr_tainted = false;
+        let mut attr_tainted = source.explicitly_attr_tainted;
         for reference in references {
             if reference.start != cur_pos {
                 // A comment beside a substituted value is not part of the result (its tokens are

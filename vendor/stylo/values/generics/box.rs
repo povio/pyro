@@ -372,11 +372,14 @@ impl<I: ToCss> ToCss for LineClamp<I> {
 #[repr(u8)]
 pub enum Continue {
     /// Normal overflow behavior.
-    Auto,
+    Normal,
     /// Clamp content at block-size / max-lines (collapsing remaining content).
     Collapse,
     /// Discard overflowing content (e.g. overflow columns in multicol).
     Discard,
+    /// Legacy `-webkit-line-clamp` continuation behavior.
+    #[css(keyword = "-webkit-legacy")]
+    WebkitLegacy,
 }
 
 /// CSS Overflow 4 `block-ellipsis` / `block-overflow` property.
@@ -395,10 +398,11 @@ pub enum Continue {
 )]
 #[repr(C, u8)]
 pub enum BlockEllipsisProp {
-    /// Do not display an ellipsis (`none` / `no-ellipsis`).
-    None,
-    /// Display the default ellipsis (`auto`).
-    Auto,
+    /// Do not display an ellipsis (`no-ellipsis` / `none`).
+    #[css(keyword = "no-ellipsis")]
+    NoEllipsis,
+    /// Display the default ellipsis (`ellipsis` / `auto`).
+    Ellipsis,
     /// Display the given string.
     String(crate::values::AtomString),
 }
@@ -406,31 +410,7 @@ pub enum BlockEllipsisProp {
 impl crate::typed_om::ToTyped for BlockEllipsisProp {}
 
 /// CSS Overflow 4 `max-lines` property.
-#[derive(
-    Animate,
-    Clone,
-    ComputeSquaredDistance,
-    Debug,
-    Eq,
-    MallocSizeOf,
-    Parse,
-    PartialEq,
-    SpecifiedValueInfo,
-    ToAnimatedValue,
-    ToAnimatedZero,
-    ToComputedValue,
-    ToCss,
-    ToResolvedValue,
-    ToShmem,
-    ToTyped,
-)]
-#[repr(C, u8)]
-pub enum GenericMaxLinesProp<I> {
-    /// No line limit.
-    None,
-    /// Maximum number of lines.
-    Lines(I),
-}
+pub type GenericMaxLinesProp<I> = GenericMaxLines<I>;
 
 pub use self::GenericMaxLinesProp as MaxLinesProp;
 

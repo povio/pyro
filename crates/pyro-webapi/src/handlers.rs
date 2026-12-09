@@ -43,7 +43,7 @@ impl HasTarget for NodeData {
 macro_rules! global_events {
     ($callback:ident!($($args:tt)*)) => {
         $callback!($($args)* [
-            "abort", "auxclick", "beforeinput", "beforematch", "beforetoggle", "beforexrselect", "blur", "cancel", "canplay", "canplaythrough",
+            "abort", "auxclick", "beforefilter", "beforeinput", "beforematch", "beforetoggle", "beforexrselect", "blur", "cancel", "canplay", "canplaythrough",
             "change", "click", "close", "command", "contentvisibilityautostatechange", "contextlost", "contextmenu", "contextrestored", "copy", "cuechange", "cut",
             "dblclick", "drag", "dragend", "dragenter", "dragleave", "dragover", "dragstart", "drop",
             "durationchange", "emptied", "ended", "error", "focus", "formdata", "input", "installresult", "invalid", "keydown",
@@ -52,7 +52,8 @@ macro_rules! global_events {
             "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "scrollsnapchange", "scrollsnapchanging",
             "securitypolicyviolation", "seeked",
             "seeking", "select", "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend",
-            "timeupdate", "toggle", "volumechange", "waiting", "wheel", "mousewheel", "pointerdown", "pointerup", "pointermove", "pointerrawupdate",
+            "timeupdate", "toggle",
+            "volumechange", "waiting", "wheel", "mousewheel", "pointerdown", "pointerup", "pointermove", "pointerrawupdate",
             "pointerover", "pointerout", "pointerenter", "pointerleave", "pointercancel", "gotpointercapture",
             "lostpointercapture", "animationstart", "animationend", "animationiteration", "animationcancel",
             "transitionstart", "transitionend", "transitionrun", "transitioncancel", "webkitanimationstart",
@@ -66,7 +67,7 @@ macro_rules! window_events {
     ($callback:ident!($($args:tt)*)) => {
         $callback!($($args)* [
             "afterprint", "beforeprint", "beforeunload", "gamepadconnected", "gamepaddisconnected",
-            "hashchange", "languagechange", "message", "messageerror",
+            "hashchange", "languagechange", "message", "messageerror", "move",
             "offline", "online", "orientationchange", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate", "rejectionhandled",
             "storage", "unhandledrejection", "unload"
         ])
@@ -142,8 +143,8 @@ pub(crate) const DOCUMENT: &[&str] = document_events!(event_list!());
 /// element has which is [`element_handler`].
 pub(crate) const PERMISSION_ELEMENT: &[&str] =
     &["stream", "track", "location", "promptaction", "promptdismiss", "validationstatuschange"];
-/// HTML-in-Canvas: `HTMLCanvasElement.onpaint` (see [`element_handler`]).
-pub(crate) const CANVAS_ELEMENT: &[&str] = &["paint"];
+/// HTML-in-Canvas: `HTMLCanvasElement.onpaint` and `onelementgeometryupdate` (see [`element_handler`]).
+pub(crate) const CANVAS_ELEMENT: &[&str] = &["paint", "elementgeometryupdate"];
 /// Encrypted Media Extensions: `HTMLMediaElement.onencrypted` and `onwaitingforkey` (defined in `media.rs`), and
 /// Picture-in-Picture's `HTMLVideoElement.onenterpictureinpicture` / `onleavepictureinpicture` (`pip.rs`).
 pub(crate) const MEDIA_ELEMENT: &[&str] = &["encrypted", "waitingforkey", "enterpictureinpicture", "leavepictureinpicture"];
@@ -156,7 +157,7 @@ pub(crate) fn element_handler(local: &str, ty: &str) -> bool {
         "camera" | "microphone" => ty == "track",
         "geolocation" => matches!(ty, "location" | "promptaction" | "promptdismiss" | "validationstatuschange"),
         "install" => ty == "validationstatuschange",
-        "canvas" => ty == "paint",
+        "canvas" => matches!(ty, "paint" | "elementgeometryupdate"),
         "video" => MEDIA_ELEMENT.contains(&ty),
         // (Picture-in-Picture's handlers are `HTMLVideoElement`'s alone.)
         "audio" => MEDIA_ELEMENT.contains(&ty) && !ty.ends_with("pictureinpicture"),
@@ -290,6 +291,19 @@ pub(crate) fn content_attribute_changed(
     ty: &'static str,
     body: Option<&str>,
 ) -> JsResult<()> {
+    // HTML "event handler content attributes": if the element's node document has no
+    // browsing context (e.g. template.content, new Document(), DOMParser()), do nothing.
+    if !target.page.is_window_key(target.key) {
+        let doc = {
+            let dom = target.page.dom.borrow();
+            dom.key_node(target.key).and_then(|n| dom.node_document(n).ok())
+        };
+        if let Some(doc) = doc {
+            if doc != target.page.document() && crate::custom::sibling_document_page(&target.page, doc).is_none() {
+                return Ok(());
+            }
+        }
+    }
     match body {
         Some(body) if !target.page.scripting_disabled() => {
             if let Some(list) = crate::csp::policy_list(&target.page) {
@@ -307,6 +321,19 @@ pub(crate) fn content_attribute_changed(
         }
         _ => set_event_handler(s, target, ty, s.null()),
     }
+}
+
+fn in_svg_use_shadow(dom: &pyro_dom::Dom, mut node: pyro_dom::NodeId) -> bool {
+    while let Ok(root) = dom.root_node(node, false) {
+        let Some(host) = dom.fragment_host(root).ok().flatten() else {
+            return false;
+        };
+        if dom.element(host).is_ok_and(|e| &*e.name.ns == "http://www.w3.org/2000/svg" && &*e.name.local == "use") {
+            return true;
+        }
+        node = host;
+    }
+    false
 }
 
 /// HTML "getting the current value of the event handler": compiles a content attribute's handler
@@ -331,6 +358,9 @@ pub(crate) fn compile_handler<'s>(
     let (element, svg, body_or_frameset, form, document) = {
         let dom = page.dom.borrow();
         let element = if window { None } else { dom.key_node(key).filter(|&n| dom.element(n).is_ok()) };
+        if element.is_some_and(|n| in_svg_use_shadow(&dom, n)) {
+            return Ok(s.null());
+        }
         let e = element.and_then(|n| dom.element(n).ok());
         let svg = e.is_some_and(|e| &*e.name.ns == "http://www.w3.org/2000/svg");
         let body_or_frameset = e.is_some_and(|e| e.is_html() && matches!(&*e.name.local, "body" | "frameset"));

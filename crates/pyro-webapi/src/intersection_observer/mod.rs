@@ -312,6 +312,10 @@ pub fn lazy_load_intersects(page: &PageDom, target: NodeId) -> bool {
     geometry::measure(page, &options::lazy_load(), page, target).intersecting
 }
 
+pub(crate) fn has_observers(page: &PageDom) -> bool {
+    !page.intersections.observers.borrow().is_empty()
+}
+
 pub fn after_task(page: &PageDom) {
     if page.is_disposed() {
         return;

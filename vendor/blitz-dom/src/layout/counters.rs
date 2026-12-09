@@ -439,6 +439,14 @@ impl BaseDocument {
         self.generated_alt_text.get(&(node, before)).cloned()
     }
 
+    /// pyro: the resolved text of `node`'s `::marker` as of the last evaluation.
+    pub fn marker_text(&self, node: NodeId) -> Option<String> {
+        self.marker_texts.get(&node).cloned().or_else(|| {
+            let styles = self.nodes.get(node)?.primary_styles()?;
+            super::list::default_marker_text(self, node, &styles)
+        })
+    }
+
     /// Brings generated content up to date after a style traversal, before damage propagates: a
     /// `::first-letter` style that changed restyles the letter's inline layout
     /// (`first_letter::style_changed`), and counters and quotes are evaluated (see the module).

@@ -636,6 +636,9 @@ impl Display {
         }
         // pyro: `run-in` (or `run-in <display-inside>`) blockifies to `block` / `block <inside>`.
         if self.is_run_in() {
+            if self.is_pyro_ruby() {
+                return Display::PyroBlockRuby;
+            }
             return Display::from3(DisplayOutside::Block, self.inside(), self.is_list_item());
         }
         // pyro: `ruby` blockifies to `block ruby`, `ruby-text` to `block` (as Blink).
@@ -802,7 +805,9 @@ impl ToCss for Display {
         let inside = self.inside();
         if self.is_run_in() {
             dest.write_str("run-in")?;
-            if inside != DisplayInside::Flow {
+            if self.is_pyro_ruby() {
+                dest.write_str(" ruby")?;
+            } else if inside != DisplayInside::Flow {
                 dest.write_char(' ')?;
                 inside.to_css(dest)?;
             }
@@ -898,7 +903,7 @@ impl ToTyped for Display {
             return Err(());
         }
 
-        if self.is_run_in() && (inside != DisplayInside::Flow || self.is_list_item()) {
+        if self.is_run_in() && (inside != DisplayInside::Flow || self.is_pyro_ruby() || self.is_list_item()) {
             return Err(());
         }
 
@@ -986,7 +991,7 @@ impl Parse for Display {
             }
         }
 
-        if got_run_in && (outside.is_some() || got_math || got_ruby || layout_name.is_some()) {
+        if got_run_in && (outside.is_some() || got_math || layout_name.is_some()) {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
@@ -1001,7 +1006,11 @@ impl Parse for Display {
             return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
         }
         if got_ruby {
-            return Ok(Display(Display::new(outside, inside).0 | Display::RUBY_MASK));
+            let mut raw = Display::new(outside, inside).0 | Display::RUBY_MASK;
+            if got_run_in {
+                raw |= Display::RUN_IN_MASK;
+            }
+            return Ok(Display(raw));
         }
 
         if let Some(name) = layout_name {
@@ -1070,13 +1079,11 @@ pub type MaxLinesProp = GenericMaxLinesProp<PositiveInteger>;
 
 impl Parse for BlockEllipsisProp {
     fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
-            || input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
-        {
-            return Ok(Self::None);
+        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok() {
+            return Ok(Self::NoEllipsis);
         }
-        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
-            return Ok(Self::Auto);
+        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok() {
+            return Ok(Self::Ellipsis);
         }
         let s = input.expect_string()?.as_ref();
         Ok(Self::String(crate::values::AtomString::from(s)))
@@ -1540,6 +1547,7 @@ impl ToCss for ScrollSnapAlign {
 pub enum ScrollSnapStop {
     Normal,
     Always,
+    Before,
 }
 
 /// pyro: the `scroll-initial-target` property (CSS Scroll Snap 2): `none | nearest`. With
@@ -1982,14 +1990,19 @@ impl Parse for LineClamp {
             return Ok(Self::none());
         }
 
-        let mut max_lines = None;
+        let mut lines = None;
+        let mut auto = false;
         let mut block_ellipsis = None;
 
         loop {
-            if max_lines.is_none()
-                && let Ok(value) = input.try_parse(|i| MaxLines::parse(context, i))
+            if lines.is_none()
+                && let Ok(value) = input.try_parse(|i| PositiveInteger::parse(context, i))
             {
-                max_lines = Some(value);
+                lines = Some(value);
+                continue;
+            }
+            if !auto && input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+                auto = true;
                 continue;
             }
             if block_ellipsis.is_none()
@@ -2002,7 +2015,7 @@ impl Parse for LineClamp {
             break;
         }
 
-        if max_lines.is_none() && block_ellipsis.is_none() {
+        if lines.is_none() && !auto && block_ellipsis.is_none() {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
@@ -2011,7 +2024,10 @@ impl Parse for LineClamp {
             .is_ok();
 
         let block_ellipsis = block_ellipsis.unwrap_or(BlockEllipsis::Ellipsis);
-        let max_lines = max_lines.unwrap_or_else(MaxLines::auto);
+        let max_lines = match lines {
+            Some(value) => MaxLines::lines(value, auto),
+            None => MaxLines::auto(),
+        };
 
         Ok(Self {
             max_lines,
@@ -3244,6 +3260,9 @@ pub enum ReadingFlow {
     GridRows,
     GridColumns,
     GridOrder,
+    GridLanesFlow,
+    GridLanesTrack,
+    GridLanesOrder,
 }
 
 /// Whether the element's text is rendered aurally (CSS Speech Level 1).

@@ -248,7 +248,7 @@ fn block_edge_side(page: &PageDom, dom: &Dom, host: NodeId, mut node: NodeId, fo
     }
 }
 
-fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+pub(super) fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
     if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, false) {
         return None;
     }
@@ -258,7 +258,7 @@ fn leading_collapsed_ws_end(page: &PageDom, dom: &Dom, host: NodeId, node: NodeI
     (end > 0).then(|| pyro_dom::dom::utf16_len(&text[..end]))
 }
 
-fn trailing_collapsed_ws_start(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
+pub(super) fn trailing_collapsed_ws_start(page: &PageDom, dom: &Dom, host: NodeId, node: NodeId) -> Option<u32> {
     if !is_text(dom, node) || !super::whitespace::collapses(page, dom, node) || !block_edge_side(page, dom, host, node, true) {
         return None;
     }
@@ -337,9 +337,29 @@ pub(super) fn deletion_plan(
         return (caret, join.range(dom));
     }
     let mut p = editable_edge(dom, caret, !backward);
-    // Don't descend from a parent boundary into hidden content.
+    // Don't descend from a parent boundary into hidden content, or cross forward
+    // from an anonymous line's end into a child block (`foo{}<p><br>`).
     if p != caret && !rendered(page, dom, p.0) {
         p = caret;
+    } else if backward
+        && !is_text(dom, caret.0)
+        && layout_block_of(page, dom, p.0, host) != layout_block_of(page, dom, caret.0, host)
+        && dom.child_at(caret.0, caret.1).ok().flatten().is_some_and(|n| {
+            local(dom, n) == "br" && editing_host(dom, n) == Some(host)
+        })
+    {
+        p = caret;
+    } else if !backward
+        && !is_text(dom, caret.0)
+        && layout_block_of(page, dom, p.0, host) != layout_block_of(page, dom, caret.0, host)
+    {
+        let prev = deep_backward(dom, caret);
+        if prev != caret
+            && layout_block_of(page, dom, prev.0, host) == layout_block_of(page, dom, caret.0, host)
+            && !is_layout_block(page, dom, prev.0)
+        {
+            p = prev;
+        }
     }
     let mut normalized = caret;
     let mut right_ws_end = None;
@@ -411,9 +431,19 @@ pub(super) fn deletion_plan(
                     && text.starts_with(' ')
                     && collapses
                 {
-                    if let Some(prev) = dom.prev_sibling(p.0).ok().flatten().filter(|&n| {
-                        is_text(dom, n)
-                            && editing_host(dom, n) == Some(host)
+                    let same_block = layout_block_of(page, dom, p.0, host);
+                    let prev_text = dom.prev_sibling(p.0).ok().flatten().and_then(|sib| {
+                        if is_text(dom, sib) {
+                            Some(sib)
+                        } else {
+                            let edge = editable_edge(dom, (sib, len(dom, sib)), false);
+                            is_text(dom, edge.0).then_some(edge.0)
+                        }
+                    });
+                    if let Some(prev) = prev_text.filter(|&n| {
+                        editing_host(dom, n) == Some(host)
+                            && layout_block_of(page, dom, n, host) == same_block
+                            && rendered(page, dom, n)
                             && dom.char_data(n).ok().is_some_and(|s| s.ends_with(' '))
                             && super::whitespace::collapses(page, dom, n)
                     }) {
@@ -427,7 +457,26 @@ pub(super) fn deletion_plan(
             }
         }
     }
-    let span = at_edge(page, dom, host, p, backward).map(|(mut from, mut to)| {
+    let span = at_edge(page, dom, host, p, backward)
+        .or_else(|| {
+            // If `editable_edge` stepped into an empty element (e.g. `<custom-element></custom-element>`)
+            // and no other content was found in `host`, delete that empty element.
+            if p.0 != caret.0
+                && !is_text(dom, p.0)
+                && is_container(dom, p.0)
+                && !is_atomic_replaced(dom, p.0)
+                && dom.child_count(p.0).ok() == Some(0)
+                && is_editable(dom, p.0)
+                && editing_host(dom, p.0) == Some(host)
+                && !matches!(local(dom, p.0).as_str(), "td" | "th" | "li" | "dt" | "dd" | "caption")
+            {
+                if let (Ok(Some(parent)), Ok(idx)) = (dom.parent(p.0), dom.index_in_parent(p.0)) {
+                    return Some(((parent, idx), (parent, idx + 1)));
+                }
+            }
+            None
+        })
+        .map(|(mut from, mut to)| {
         // A paragraph boundary cannot merge through text-only elements or
         // across a table cell. Keep the advertised range collapsed there.
         let child_text_only = from.0 == to.0
@@ -444,7 +493,31 @@ pub(super) fn deletion_plan(
                     || in_text_only_element(dom, to.0)
                     || cell(dom, host, from.0) != cell(dom, host, to.0)))
         {
-            (p, p)
+            let br_target = if backward && cell(dom, host, from.0) != cell(dom, host, to.0) && cell(dom, host, to.0).is_some() {
+                if local(dom, from.0) == "br" && editing_host(dom, from.0) == Some(host) {
+                    dom.parent(from.0).ok().flatten().zip(dom.index_in_parent(from.0).ok()).map(|(bp, bi)| (bp, bi, from.0))
+                } else if !is_text(dom, from.0) && from.1 > 0 {
+                    dom.child_at(from.0, from.1 - 1).ok().flatten()
+                        .filter(|&c| local(dom, c) == "br" && editing_host(dom, c) == Some(host))
+                        .map(|c| (from.0, from.1 - 1, c))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((bp, bi, br)) = br_target.filter(|&(bp, _, br)| {
+                (bp == host || matches!(local(dom, bp).as_str(), "td" | "th"))
+                    && dom
+                        .prev_sibling(br)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|prev| local(dom, prev) != "br" && !is_layout_block(page, dom, prev))
+            }) {
+                ((bp, bi), (bp, bi + 1))
+            } else {
+                (p, p)
+            }
         } else {
             if from.0 == to.0 && to.1 == from.1 + 1 {
                 if let Ok(Some(child)) = dom.child_at(from.0, from.1) {
@@ -583,6 +656,7 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         index.and_then(|i| dom.child_at(node, i).ok().flatten())
     };
     let mut skipped = false;
+    let mut first_skipped_empty: Option<NodeId> = None;
     let (sibling, edge) = loop {
         while sibling.is_none() && node != host {
             sibling = if backward { dom.prev_sibling(node) } else { dom.next_sibling(node) }.ok()?;
@@ -605,6 +679,11 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
                             }
                         }
                     }
+                }
+            }
+            if let Some(empty) = first_skipped_empty {
+                if let (Ok(Some(parent)), Ok(idx)) = (dom.parent(empty), dom.index_in_parent(empty)) {
+                    return Some(((parent, idx), (parent, idx + 1)));
                 }
             }
             return skipped.then_some((p, p));
@@ -686,6 +765,9 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             && !matches!(local(dom, candidate).as_str(), "td" | "th" | "li" | "dt" | "dd" | "caption")
         {
             skipped = true;
+            if first_skipped_empty.is_none() {
+                first_skipped_empty = Some(candidate);
+            }
             node = candidate;
             sibling = None;
             continue;
@@ -696,7 +778,8 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             (candidate, 0)
         };
         let collapsed_inter_block_ws = is_text(dom, edge.0)
-            && layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host)
+            && (layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host)
+                || (p.0 == host && !is_text(dom, p.0)))
             && super::whitespace::collapses(page, dom, edge.0)
             && dom.char_data(edge.0).ok().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
             && page.layout().text_rect(dom, edge.0).is_none_or(|r| r.width == 0.0);
@@ -725,6 +808,11 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
         break (candidate, edge);
     };
     if layout_block_of(page, dom, edge.0, host) != layout_block_of(page, dom, p.0, host) {
+        if local(dom, edge.0) == "hr" && editing_host(dom, edge.0) == Some(host) {
+            let parent = dom.parent(edge.0).ok()??;
+            let offset = dom.index_in_parent(edge.0).ok()?;
+            return Some(((parent, offset), (parent, offset + 1)));
+        }
         let edge = if backward
             && super::is_user_input()
             && !is_text(dom, edge.0)
@@ -760,10 +848,32 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
     if !is_container(dom, sibling) || is_atomic_replaced(dom, sibling) {
         // A trailing break holding open its block is not a character. A
         // forward deletion can instead cross the next paragraph boundary.
-        if local(dom, sibling) == "br" && next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n)) {
-            let block = layout_block_of(page, dom, sibling, host);
+        let block = layout_block_of(page, dom, sibling, host);
+        let trailing_collapsed_only = |start_node: NodeId| {
+            let mut cur = next_in_block(dom, host, start_node);
+            while let Some(n) = cur {
+                if layout_block_of(page, dom, n, host) != block {
+                    break;
+                }
+                let ok_ws = is_text(dom, n)
+                    && super::whitespace::collapses(page, dom, n)
+                    && dom.char_data(n).ok().is_some_and(|s| s.bytes().all(|b| b.is_ascii_whitespace()))
+                    && page.layout().text_rect(dom, n).is_none_or(|r| r.width == 0.0);
+                if !ok_ws && rendered(page, dom, n) {
+                    return false;
+                }
+                cur = next_in_block(dom, host, n);
+            }
+            true
+        };
+        if local(dom, sibling) == "br"
+            && (next_in_block(dom, host, sibling).is_none_or(|n| is_layout_block(page, dom, n))
+                || (block != host && trailing_collapsed_only(sibling)))
+        {
             if !backward {
-                let after = {
+                let after = if block != host {
+                    dom.parent(block).ok().flatten().zip(dom.index_in_parent(block).ok()).map(|(p, i)| (p, i + 1))
+                } else {
                     let mut cur = sibling;
                     loop {
                         let Some(p_cur) = dom.parent(cur).ok().flatten() else { break None };

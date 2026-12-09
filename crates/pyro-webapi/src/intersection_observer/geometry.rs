@@ -229,7 +229,8 @@ fn is_visible(page: &PageDom, target: NodeId, intersection: Rect, frames: &[Fram
     {
         let dom = page.dom.borrow();
         let layout = page.layout();
-        if has_visual_effects(&dom, &layout, target)
+        if crate::html_in_canvas::owner_canvas(&dom, target).is_some()
+            || has_visual_effects(&dom, &layout, target)
             || covered(&dom, &layout, intersection, target)
             || shadowed(page, &dom, &layout, target, intersection)
         {
@@ -457,7 +458,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
         if options.lazy || !apply { viewport } else { options::expand(viewport, &options.scroll_margin) }
     };
     let same_origin_domain = |a: &PageDom, b: &PageDom| -> bool {
-        if a.document_isolation() != b.document_isolation() {
+        if (a.document_isolation() != 0) != (b.document_isolation() != 0) {
             return false;
         }
         match (a.document_domain(), b.document_domain()) {
@@ -492,12 +493,21 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                 intersection = intersection.and_then(|rect| clip(rect, scrolled(current_viewport, same_origin_scroll_margin), true, true));
                 same_origin_scroll_margin &= same_origin_domain(&parent, target_page);
                 let scroll_margin = if same_origin_scroll_margin { &options.scroll_margin } else { &zero_margin };
+                let child_svg_dims = {
+                    let child = holds.last().map_or(target_page, |p| &**p);
+                    child.dom.try_borrow().ok().and_then(|cdom| {
+                        pyro_dom::layout::Layout::svg_document_intrinsic_dims(&cdom, child.document())
+                    })
+                };
                 let pdom = parent.dom.borrow();
                 let playout = parent.layout();
                 let owner_rect = playout.bounding_client_rect(&pdom, owner);
                 let (ox, oy) = playout.content_offset(&pdom, owner).unwrap_or((0.0, 0.0));
                 let (w, h) = playout.content_size(&pdom, owner).unwrap_or((0.0, 0.0));
-                let (x, y) = (owner_rect.x + ox, owner_rect.y + oy);
+                let (fx, fy) = child_svg_dims
+                    .and_then(|dims| playout.svg_subdoc_placement(&pdom, owner, dims))
+                    .map_or((0.0, 0.0), |(fx, fy, _, _)| (fx, fy));
+                let (x, y) = (owner_rect.x + ox + fx, owner_rect.y + oy + fy);
                 dx += x;
                 dy += y;
                 if let Some(quad) = playout.box_quads(&pdom, owner).filter(|q| q.transformed && q.width > 0.0 && q.height > 0.0) {
@@ -513,11 +523,11 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                     if !area.is_finite() || area <= 1e-4 {
                         intersection = None;
                     } else {
-                        let map_rect = |r: Rect| -> Rect {
-                            let u0 = (ox + r.left()) / quad.width;
-                            let u1 = (ox + r.right()) / quad.width;
-                            let v0 = (oy + r.top()) / quad.height;
-                            let v1 = (oy + r.bottom()) / quad.height;
+                        let map_rect = |r: Rect, off_x: f64, off_y: f64| -> Rect {
+                            let u0 = (off_x + r.left()) / quad.width;
+                            let u1 = (off_x + r.right()) / quad.width;
+                            let v0 = (off_y + r.top()) / quad.height;
+                            let v1 = (off_y + r.bottom()) / quad.height;
                             let pt = |u: f64, v: f64| -> (f64, f64) {
                                 let w0 = (1.0 - u) * (1.0 - v);
                                 let w1 = u * (1.0 - v);
@@ -535,14 +545,14 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                             let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
                             Rect { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
                         };
-                        let content = map_rect(Rect { x: 0.0, y: 0.0, width: w, height: h });
+                        let content = map_rect(Rect { x: 0.0, y: 0.0, width: w, height: h }, ox, oy);
                         intersection = intersection
-                            .map(map_rect)
+                            .map(|r| map_rect(r, ox + fx, oy + fy))
                             .and_then(|r| clip(r, scrolled(content, same_origin_scroll_margin), true, true))
                             .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, scroll_margin));
                     }
                 } else {
-                    let content = Rect { x, y, width: w, height: h };
+                    let content = Rect { x: owner_rect.x + ox, y: owner_rect.y + oy, width: w, height: h };
                     intersection = intersection
                         .map(|r| Rect { x: r.x + x, y: r.y + y, ..r })
                         .and_then(|r| clip(r, scrolled(content, same_origin_scroll_margin), true, true))

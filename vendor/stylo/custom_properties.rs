@@ -331,6 +331,7 @@ impl ReferenceFlags {
                 Self::LH_UNITS => SingleNonCustomReference::LhUnits,
                 Self::COLOR_SCHEME => SingleNonCustomReference::ColorScheme,
                 Self::ACCENT_COLOR => SingleNonCustomReference::AccentColor,
+                Self::ZOOM => SingleNonCustomReference::Zoom,
                 Self::ROOT_FONT_UNITS
                 | Self::ROOT_LH_UNITS
                 | Self::VAR
@@ -352,6 +353,7 @@ pub enum SingleNonCustomReference {
     LhUnits,
     ColorScheme,
     AccentColor,
+    Zoom,
 }
 
 impl SingleNonCustomReference {
@@ -362,12 +364,13 @@ impl SingleNonCustomReference {
             Self::LhUnits => PrioritaryPropertyId::LineHeight,
             Self::ColorScheme => PrioritaryPropertyId::ColorScheme,
             Self::AccentColor => PrioritaryPropertyId::AccentColor,
+            Self::Zoom => PrioritaryPropertyId::Zoom,
         }
     }
 }
 
 /// A map from NonCustomReferenceMap to a T.
-pub struct NonCustomReferenceMap<T>([Option<T>; 4]);
+pub struct NonCustomReferenceMap<T>([Option<T>; 5]);
 
 impl<T> Default for NonCustomReferenceMap<T> {
     fn default() -> Self {

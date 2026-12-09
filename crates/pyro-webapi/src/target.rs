@@ -433,6 +433,9 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
         if let Some(inc) = pyro_js::entry_realm().filter(|r| r.id() != realm.id() && !r.is_disposed()) {
             t.page.listener_incumbents.borrow_mut().insert((t.key, handle.0), inc.downgrade());
         }
+        if let Some(loc) = crate::perf::script::capture_callback_location(&t.page, s) {
+            t.page.listener_locations.borrow_mut().insert((t.key, handle.0), loc);
+        }
         crate::smil::listener_added(&t.page, &ty);
         crate::sensors::listener_added(s, &t.page, t.key, &ty);
         maybe_pin(s, &t.page, t.key, obj);
@@ -468,6 +471,7 @@ fn remove_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: A
             let mut dom = t.page.dom.borrow_mut();
             if dom.remove_listener(t.key, &ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
                 drop(dom);
+                t.page.listener_locations.borrow_mut().remove(&(t.key, handle.0));
                 set_listener_slot(s, obj, arr, i, s.undefined())?;
             }
             break;
@@ -669,39 +673,16 @@ fn is_revoked_proxy(s: &Scope<'_>, value: Value<'_>) -> bool {
 
 impl ListenerInvoker for Invoker<'_> {
     fn invoke(&mut self, callback: ListenerHandle, current: TargetKey, _target: TargetKey) {
-        // HTML "check if we can run script": for a DOM node, its node document's global determines
-        // whether it is fully active (an adopted node follows its new document, not its creation realm).
-        let active = match current {
-            TargetKey::Node(_) => {
-                let doc = {
-                    let dom = self.page.dom.borrow();
-                    dom.key_node(current).and_then(|id| dom.node_document(id).ok())
-                };
-                match doc {
-                    Some(doc) if doc != self.page.document() => {
-                        if let Some(doc_page) = crate::custom::sibling_document_page(self.page, doc) {
-                            doc_page.is_fully_active()
-                        } else {
-                            self.page.is_fully_active()
-                        }
-                    }
-                    _ => self.page.is_fully_active(),
-                }
-            }
-            _ => self.page.is_fully_active(),
-        };
-        if !active {
-            return;
-        }
         // The relatedTarget as this invocation target sees it (DOM "invoke").
         self.event.fields.borrow_mut().related_target = self.event.state.borrow().related_target;
         let realm_id = RealmId((callback.0 >> 32) as u32);
         let is_handler = callback.0 as u32 & HANDLER_SLOT != 0;
         let slot = callback.0 as u32 & !HANDLER_SLOT;
         let Some(realm) = self.page.listener_realm(realm_id) else { return };
-        if realm.is_disposed() {
-            return;
-        }
+        // A lingering realm (e.g. an iframe that navigated away) still keeps its
+        // wrappers alive so a cross-realm listener owned by an active parent can run;
+        // `realm.scope()` rejects truly destroyed realms, and `cannot_run` below
+        // checks `is_fully_active()` on the callback's own realm.
         // An uncaught exception's `error` event is the throwing world's
         // affair (`lifecycle::report_exception`).
         if let Some((event, world)) = self.page.error_event_world.get() {
@@ -737,11 +718,13 @@ impl ListenerInvoker for Invoker<'_> {
         // current event and reports the exception.
         let cs = callback_scope.as_ref().unwrap_or(&s);
         // HTML "check if we can run script" for the callback's realm: a listener or handler
-        // function its embedder added to a document sandboxed without `allow-scripts` still
-        // runs (it is the embedder's script, not the document's).
-        let scripting_disabled =
-            page_of(cs).map_or_else(|_| self.page.scripting_disabled(), |p| p.scripting_disabled());
-        if scripting_disabled {
+        // function its embedder added to a document sandboxed without `allow-scripts` or to an
+        // inactive child document still runs if the callback's own document is fully active.
+        let cannot_run = page_of(cs).map_or_else(
+            |_| !self.page.is_fully_active() || self.page.scripting_disabled(),
+            |p| !p.is_fully_active() || p.scripting_disabled(),
+        );
+        if cannot_run {
             return;
         }
         // DOM "inner invoke": the callback's global (a Window) exposes the
@@ -758,12 +741,14 @@ impl ListenerInvoker for Invoker<'_> {
         let mut ev_root: Option<Value<'_>> = None;
         // Long Animation Frames' script entry of this listener (the call and the microtask
         // checkpoint it ends with; the exception report below is not part of it).
-        let span = crate::perf::script::ScriptSpan::begin(
+        let listener_loc = self.page.listener_locations.borrow().get(&(current, callback.0)).cloned();
+        let span = crate::perf::script::ScriptSpan::begin_with_location(
             self.page,
             &s,
             crate::perf::script::ScriptKind::EventListener,
             crate::perf::script::Invoker::Listener { event: &**self.event, target: current, this: Some(this) },
             Some(owner),
+            listener_loc,
         );
         let result = (|| -> JsResult<()> {
             let ev = wrap_event(&s, self.event)?;
@@ -817,12 +802,20 @@ impl ListenerInvoker for Invoker<'_> {
                 match handle_fn.as_object().filter(|h| h.is_function()) {
                     Some(h) if is_revoked_proxy(call_s, handle_fn) => {
                         let _ = h;
-                        return Err(JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()));
+                        return Err(JsError::thrown(pyro_js::Persistent::new(
+                            &s,
+                            JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()).to_value(&s),
+                        )));
                     }
                     Some(h) => {
                         h.call(Some(fo), &[ev])?;
                     }
-                    None => return Err(JsError::Type("The provided callback is not a function.".into())),
+                    None => {
+                        return Err(JsError::thrown(pyro_js::Persistent::new(
+                            &s,
+                            JsError::Type("The provided callback is not a function.".into()).to_value(&s),
+                        )));
+                    }
                 }
             }
             Ok(())
@@ -1229,15 +1222,18 @@ fn store_event_handler(
     let slot = handler_slot(s, target, object, ty)?;
     handler_set(s, object, &value_key, value)?;
     if let Some(slot) = slot {
+        let handle = handler_handle_for(s.realm_id(), slot);
         if value.is_null() {
-            let handle = handler_handle_for(s.realm_id(), slot);
             target.page.dom.borrow_mut().remove_listener(target.key, ty, handle, false);
+            target.page.listener_locations.borrow_mut().remove(&(target.key, handle.0));
             if let Some(array) = listener_array(s, object, false)? {
                 set_listener_slot(s, object, array, slot, s.undefined())?;
             }
             handler_set(s, object, &slot_key, s.undefined())?;
             if ty == "prioritychange" { crate::task_signal::sync_listener(s, object)?; }
             if ty == "change" { crate::layout_api::sync_media_listener(s, object); }
+        } else if let Some(loc) = crate::perf::script::capture_callback_location(&target.page, s) {
+            target.page.listener_locations.borrow_mut().insert((target.key, handle.0), loc);
         }
         return Ok(());
     }
@@ -1335,10 +1331,14 @@ fn store_event_handler(
     }
     set_listener_slot(s, object, array, slot, callback.value())?;
     handler_set(s, object, &slot_key, s.number(slot as f64))?;
+    let handle = handler_handle_for(s.realm_id(), slot);
+    if let Some(loc) = crate::perf::script::capture_callback_location(&target.page, s) {
+        target.page.listener_locations.borrow_mut().insert((target.key, handle.0), loc);
+    }
     target.page.dom.borrow_mut().add_listener(
         target.key,
         ty,
-        handler_handle_for(s.realm_id(), slot),
+        handle,
         AddOptions { capture: false, once: false, passive: None },
     );
     maybe_pin(s, &target.page, target.key, object);

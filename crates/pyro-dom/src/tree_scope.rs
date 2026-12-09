@@ -452,6 +452,26 @@ fn add_implicit_role_buckets(e: &ElementData, out: &mut ElementRoles) {
         "mark" => out.push_bucket(RoleId::Mark),
         "math" => out.push_bucket(RoleId::Math),
         "menu" | "ol" | "ul" => out.push_bucket(RoleId::List),
+        "menubar" => {
+            out.push_bucket(RoleId::Menubar);
+            out.push_bucket(RoleId::List);
+        }
+        "menulist" => {
+            out.push_bucket(RoleId::Menu);
+            out.push_bucket(RoleId::List);
+        }
+        "menuitem" => {
+            out.push_bucket(RoleId::Menuitem);
+            out.push_bucket(RoleId::Listitem);
+        }
+        "menuitemcheckbox" => {
+            out.push_bucket(RoleId::Menuitemcheckbox);
+            out.push_bucket(RoleId::Checkbox);
+        }
+        "menuitemradio" => {
+            out.push_bucket(RoleId::Menuitemradio);
+            out.push_bucket(RoleId::Radio);
+        }
         "meter" => out.push_bucket(RoleId::Meter),
         "nav" => out.push_bucket(RoleId::Navigation),
         "option" => out.push_bucket(RoleId::Option),

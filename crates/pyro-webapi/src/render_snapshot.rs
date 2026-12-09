@@ -55,6 +55,7 @@ pub struct RenderSnapshot {
     pub active: Option<u64>,
     pub focus_visible: bool,
     pub vertical_scroll_disabled: bool,
+    pub navigation_urls: (Option<String>, Option<String>, Option<String>),
     /// Bitmaps of the canvases drawn on (`PageDom::canvas_bitmaps_for_render`), in
     /// every form, with whether the RGBA rows are premultiplied.
     pub canvases: Vec<(NodeId, u32, u32, std::sync::Arc<Vec<u8>>, bool)>,
@@ -511,6 +512,7 @@ fn snapshot_of(
             active: dom.activated(document).map(pyro_dom::snapshot::render_key),
             focus_visible: dom.focus_visible(document),
             vertical_scroll_disabled: dom.vertical_scroll_disabled(document),
+            navigation_urls: dom.navigation_urls().clone(),
             canvases: Vec::new(),
             tainting_canvases: Vec::new(),
             xml_document: dom.is_xml_document(document),

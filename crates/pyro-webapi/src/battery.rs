@@ -41,6 +41,12 @@ pub(crate) fn get_battery<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Val
     if page.is_disposed() || !page.is_fully_active() {
         return Ok(s.undefined());
     }
+    if !crate::permissions_policy::check_feature(s, page, "battery") {
+        let deferred = s.deferred()?;
+        let err = pyro_js::JsError::dom("NotAllowedError", "Battery Status is disabled by permissions policy.").to_value(s);
+        deferred.reject(s, err)?;
+        return Ok(deferred.promise.get(s));
+    }
     crate::lifecycle::defer_until_activated(s, page, |s, page| {
         if !page.is_fully_active() {
             return Ok(s.undefined());

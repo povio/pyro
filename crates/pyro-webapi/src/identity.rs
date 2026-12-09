@@ -277,6 +277,11 @@ impl PageDom {
         };
         drop(identity);
         self.apply_embedder_defaults(&mut request.defaults);
+        request.web_bundle_pin = if request.destination != pyro_net::Destination::WebBundle {
+            request.defaults.web_bundles.as_ref().and_then(|wb| wb.pin(&request.url))
+        } else {
+            None
+        };
     }
 
     pub fn web_bundles(&self) -> Option<std::sync::Arc<pyro_net::web_bundle::WebBundleStore>> {

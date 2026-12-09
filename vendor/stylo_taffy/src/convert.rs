@@ -16,6 +16,7 @@ pub(crate) mod stylo {
         BorderSideWidth, Contain, LengthPercentage, Percentage,
     };
     pub(crate) use style::values::generics::NonNegative;
+    pub(crate) use style::values::generics::grid::Flex;
     pub(crate) use style::values::generics::length::{
         GenericLengthPercentageOrNormal, GenericMargin, GenericMaxSize, GenericSize,
     };
@@ -160,6 +161,20 @@ pub fn calc_size_auto(val: &stylo::Size) -> Option<taffy::CalcSizeFunction> {
     }
 }
 
+/// pyro: the calculation of a `calc-size(...)` value with a keyword basis for min-size.
+#[inline]
+pub fn calc_size_min_function(val: &stylo::Size) -> Option<taffy::CalcSizeFunction> {
+    match val.prepared_size() {
+        stylo::Size::CalcSizeAuto(calc)
+        | stylo::Size::CalcSizeStretch(calc)
+        | stylo::Size::CalcSizeFitContent(calc)
+        | stylo::Size::CalcSizeMinContent(calc)
+        | stylo::Size::CalcSizeMaxContent(calc)
+        | stylo::Size::CalcSizeContent(calc) => Some(calc_size_function(&calc.0)),
+        _ => None,
+    }
+}
+
 #[inline]
 pub fn min_size(val: &stylo::Size) -> taffy::LengthPercentageAuto {
     match val {
@@ -197,12 +212,12 @@ pub fn min_size_keyword(val: &stylo::Size) -> taffy::Dimension {
         | stylo::Size::CalcSizeAny(_)
         | stylo::Size::CalcSizePercentage(_)
         | stylo::Size::Auto
-        | stylo::Size::CalcSizeStretch(_)
-        | stylo::Size::CalcSizeAuto(_)
+        | stylo::Size::CalcSizeAuto(_) => taffy::Dimension::AUTO,
+        stylo::Size::CalcSizeStretch(_)
         | stylo::Size::CalcSizeFitContent(_)
         | stylo::Size::CalcSizeMinContent(_)
         | stylo::Size::CalcSizeContent(_)
-        | stylo::Size::CalcSizeMaxContent(_) => taffy::Dimension::AUTO,
+        | stylo::Size::CalcSizeMaxContent(_) => dimension(val.prepared_size()),
         keyword => dimension(keyword),
     }
 }
@@ -1064,7 +1079,7 @@ pub fn track_repeat(input: stylo::RepeatCount<i32>) -> taffy::RepetitionCount {
 
 #[inline]
 #[cfg(feature = "grid")]
-pub fn track_size(input: &stylo::TrackSize<stylo::LengthPercentage>) -> taffy::TrackSizingFunction {
+pub fn track_size(input: &stylo::TrackSize<stylo::LengthPercentage, stylo::Flex>) -> taffy::TrackSizingFunction {
     use taffy::MaxTrackSizingFunction;
 
     match input {
@@ -1096,7 +1111,7 @@ pub fn track_size(input: &stylo::TrackSize<stylo::LengthPercentage>) -> taffy::T
 #[inline]
 #[cfg(feature = "grid")]
 pub fn min_track(
-    input: &stylo::TrackBreadth<stylo::LengthPercentage>,
+    input: &stylo::TrackBreadth<stylo::LengthPercentage, stylo::Flex>,
 ) -> taffy::MinTrackSizingFunction {
     use taffy::prelude::*;
     match input {
@@ -1113,7 +1128,7 @@ pub fn min_track(
 #[inline]
 #[cfg(feature = "grid")]
 pub fn max_track(
-    input: &stylo::TrackBreadth<stylo::LengthPercentage>,
+    input: &stylo::TrackBreadth<stylo::LengthPercentage, stylo::Flex>,
 ) -> taffy::MaxTrackSizingFunction {
     use taffy::prelude::*;
 

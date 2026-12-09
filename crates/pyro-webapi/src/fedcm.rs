@@ -154,11 +154,22 @@ struct Approved {
     silent: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PushedAccount {
+    pub(crate) id: String,
+    pub(crate) email: String,
+    pub(crate) name: String,
+    pub(crate) given_name: String,
+    pub(crate) picture: String,
+}
+
 /// What a browser context remembers for FedCM.
 #[derive(Default)]
 pub(crate) struct State {
     /// Login status by IdP origin (`true`: logged in), oldest first. An origin that never said is not logged in.
     login: Vec<(String, bool)>,
+    /// Accounts pushed via `navigator.login.setStatus('logged-in', { accounts })`, by IdP origin.
+    pushed_accounts: FxHashMap<String, Vec<PushedAccount>>,
     /// The accounts the user connected to a site, oldest first.
     approved: Vec<Approved>,
     /// RP origins and when the cooldown after the user's declining ends.
@@ -193,6 +204,24 @@ impl State {
             self.login.remove(0);
         }
         self.login.push((origin.to_owned(), logged_in));
+        if !logged_in {
+            self.pushed_accounts.remove(origin);
+        }
+    }
+
+    pub(crate) fn set_pushed_accounts(&mut self, origin: &str, accounts: Option<Vec<PushedAccount>>) {
+        match accounts {
+            Some(list) => {
+                self.pushed_accounts.insert(origin.to_owned(), list);
+            }
+            None => {
+                self.pushed_accounts.remove(origin);
+            }
+        }
+    }
+
+    pub(crate) fn pushed_accounts(&self, origin: &str) -> Option<&[PushedAccount]> {
+        self.pushed_accounts.get(origin).map(Vec::as_slice)
     }
 
     /// Whether the user connected `account` (any account: `None`) of `idp` to `rp`.
@@ -234,7 +263,11 @@ impl State {
     }
 
     pub(crate) fn forget(&mut self, rp: &str, idp: &str, account: &str) {
-        self.approved.retain(|a| !(a.rp == rp && a.idp == idp && a.account == account));
+        if self.approved.iter().any(|a| a.rp == rp && a.idp == idp && a.account == account) {
+            self.approved.retain(|a| !(a.rp == rp && a.idp == idp && a.account == account));
+        } else {
+            self.approved.retain(|a| !(a.rp == rp && a.idp == idp));
+        }
     }
 
     /// `preventSilentAccess()` for `rp`: its connected accounts need the user again (until the user signs in).
@@ -501,6 +534,25 @@ fn finish_fetch(id: u64, result: Fetched) {
     (flight.cont)(result);
 }
 
+/// Prefetches a pushed account's picture URL on `navigator.login.setStatus` (Accounts Push API).
+fn prefetch_picture(page: &Rc<PageDom>, url: Url) {
+    let Some(net) = page.net.borrow().clone() else { return };
+    let mut request = Request::get(url, Destination::WebIdentity);
+    page.apply_request_defaults(&mut request);
+    request.top_level_site = None;
+    request.defaults.cookie_blocking = None;
+    request.defaults.embedder_policy = pyro_net::EmbedderPolicy::default();
+    request.defaults.embedder_origin = None;
+    request.defaults.corp_report = None;
+    request.defaults.ephemeral_cookies = None;
+    request.cross_site_ancestor = true;
+    request.origin = Some("null".to_owned());
+    request.credentials = Credentials::Omit;
+    request.redirect = RedirectMode::Follow;
+    request.cache = pyro_net::CacheMode::Default;
+    net.fetch(request, Box::new(|_| {}));
+}
+
 /// The request of kind `kind` to `url` for the site `rp` of `task`'s page: everything but the URL and the body is
 /// derived here, never taken from the caller. Mixed content, the document's Content Security Policy
 /// (`connect-src`), and a response that is not an answer (a redirect, a body over 1 MiB) end it as an error.
@@ -690,7 +742,41 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if !top_level && top_origin.as_deref() != Some(origin.as_str()) {
             return Err(JsError::dom("NotAllowedError", "Only a top-level document or a frame of its origin sets the login status."));
         }
-        state(&page.context_services()).borrow_mut().set_login(&origin, a.get(0).to_bool());
+        let logged_in = a.get(0).to_bool();
+        let pushed_arg = a.get(1);
+        let pushed = if logged_in && !pushed_arg.is_nullish() {
+            let raw = pushed_arg.to_string()?;
+            let base = Url::parse(&page.document_url()).ok();
+            let list = serde_json::from_str::<Vec<Json>>(&raw)
+                .map_err(|_| JsError::Type("The accounts are not valid.".into()))?;
+            let mut parsed = Vec::with_capacity(list.len());
+            for item in list {
+                let id = item.get("id").and_then(Json::as_str).unwrap_or("").to_owned();
+                let name = item.get("name").and_then(Json::as_str).unwrap_or("").to_owned();
+                let email = item.get("email").and_then(Json::as_str).unwrap_or("").to_owned();
+                let given_name = item.get("given_name").and_then(Json::as_str).unwrap_or("").to_owned();
+                let raw_pic = item.get("picture").and_then(Json::as_str).unwrap_or("");
+                let pic = if raw_pic.is_empty() {
+                    String::new()
+                } else if let Some(u) = base.as_ref().and_then(|b| b.join(raw_pic).ok()).filter(|u| matches!(u.scheme(), "http" | "https")) {
+                    prefetch_picture(&page, u.clone());
+                    u.to_string()
+                } else {
+                    raw_pic.to_owned()
+                };
+                parsed.push(PushedAccount { id, email, name, given_name, picture: pic });
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        let services = page.context_services();
+        let fedcm = state(&services);
+        let mut st = fedcm.borrow_mut();
+        st.set_login(&origin, logged_in);
+        if logged_in && pushed.is_some() {
+            st.set_pushed_accounts(&origin, pushed);
+        }
         Ok(s.undefined())
     })?;
     native.set_atom("setStatus", set_status.value())?;

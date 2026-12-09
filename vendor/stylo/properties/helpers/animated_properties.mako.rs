@@ -395,6 +395,10 @@ impl AnimationValue {
             },
             PropertyDeclaration::WithVariables(ref declaration) => {
                 let mut cache = Default::default();
+                let next_font_basis =
+                    context.for_font_affecting_property || declaration.id.uses_parent_font_metrics();
+                let previous_font_basis =
+                    std::mem::replace(&mut context.for_font_affecting_property, next_font_basis);
                 let substituted = {
                     let substitution_functions = &context.style().substitution_functions();
 
@@ -411,6 +415,7 @@ impl AnimationValue {
                         attribute_tracker,
                     )
                 };
+                context.for_font_affecting_property = previous_font_basis;
                 return AnimationValue::from_declaration(
                     &substituted,
                     context,
@@ -476,7 +481,11 @@ impl AnimationValue {
                 // inherited/non_inherited map accordingly.
                 let p = &style.custom_properties();
                 let value = p.inherited.get(name).or_else(|| p.non_inherited.get(name));
-                return Some(AnimationValue::Custom(CustomAnimatedValue::from_computed(name, value)))
+                return Some(AnimationValue::Custom(CustomAnimatedValue::from_computed(
+                    name,
+                    value,
+                    &crate::values::animated::Context { style },
+                )))
             }
         };
 
@@ -552,7 +561,17 @@ impl AnimationValue {
             AnimationValue::${prop.camel_case}(..) => unreachable!(),
             % endif
             % endfor
-            AnimationValue::Custom(..) => {},
+            AnimationValue::Custom(CustomAnimatedValue { name, value }) => {
+                let map = if style.custom_properties.inherited.get(name).is_some() {
+                    &mut style.custom_properties.inherited
+                } else {
+                    &mut style.custom_properties.non_inherited
+                };
+                match value {
+                    Some(value) => map.insert(name, value.clone()),
+                    None => map.remove(name),
+                }
+            },
         }
     }
 }
@@ -812,28 +831,11 @@ impl ToAnimatedZero for TopLayer {
 impl Animate for ClipRect {
     #[inline]
     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
-        use crate::values::computed::LengthOrAuto;
-        let animate_component = |this: &LengthOrAuto, other: &LengthOrAuto| {
-            let result = this.animate(other, procedure)?;
-            // pyro: an `auto` component accumulates with an `auto` one (Web Animations 2, iteration
-            // composite `accumulate`: the sum of two `auto`s is `auto`; WPT web-animations
-            // effect-value-iteration-composite-operation, incompatible clip rects).
-            if matches!(procedure, Procedure::Interpolate { .. } | Procedure::Accumulate { .. }) {
-                return Ok(result);
-            }
-            if result.is_auto() {
-                // FIXME(emilio): Why? A couple SMIL tests fail without this,
-                // but it seems extremely fishy.
-                return Err(());
-            }
-            Ok(result)
-        };
-
         Ok(ClipRect {
-            top: animate_component(&self.top, &other.top)?,
-            right: animate_component(&self.right, &other.right)?,
-            bottom: animate_component(&self.bottom, &other.bottom)?,
-            left: animate_component(&self.left, &other.left)?,
+            top: self.top.animate(&other.top, procedure)?,
+            right: self.right.animate(&other.right, procedure)?,
+            bottom: self.bottom.animate(&other.bottom, procedure)?,
+            left: self.left.animate(&other.left, procedure)?,
         })
     }
 }

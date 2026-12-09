@@ -9,27 +9,72 @@ use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
 use crate::values::CustomIdent;
 use crate::values::generics::grid::{
-    Flex, FlexUnit, GridTemplateComponent, ImplicitGridTracks, RepeatCount,
+    Flex, FlexUnit, ImplicitGridTracks, LineNameList, LineNameListValue, NameRepeat, RepeatCount,
+    TrackListValue as GenericTrackListValue, TrackRepeat as GenericTrackRepeat,
 };
-use crate::values::generics::grid::{LineNameList, LineNameListValue, NameRepeat, TrackBreadth};
-use crate::values::generics::grid::{TrackList, TrackListValue, TrackRepeat, TrackSize};
-use crate::values::specified::{Integer, LengthPercentage};
+use crate::values::specified::{
+    GridTemplateComponent, Integer, LengthPercentage, TrackBreadth, TrackList, TrackSize,
+};
+
+type TrackListValue = GenericTrackListValue<LengthPercentage, Integer, SpecifiedFlex>;
+type TrackRepeat = GenericTrackRepeat<LengthPercentage, Integer, SpecifiedFlex>;
+use crate::values::computed::{Context, ToComputedValue};
+use crate::values::specified::calc::{CalcNode, CalcNumeric, Leaf, MathFunction};
 use cssparser::{Parser, Token};
 use style_traits::{ParseError, StyleParseErrorKind};
 
-impl Flex {
-    /// Parse a single flexible length.
-    fn parse(input: &mut Parser) -> Result<Self, ParseError> {
+/// A specified `<flex>` value, either a plain `fr` dimension or a `calc()` expression.
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
+pub enum SpecifiedFlex {
+    /// A plain `<flex>` dimension.
+    Number(Flex),
+    /// A `calc()` expression resolving to `<flex>`.
+    Calc(Box<CalcNumeric>),
+}
+
+impl SpecifiedFlex {
+    /// Parse a single flexible length, including `calc()` expressions.
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         match *input.next()? {
             Token::Dimension {
                 value, ref unit, ..
-            } if FlexUnit::matches(unit) && value.is_sign_positive() => Ok(Self(value)),
+            } if FlexUnit::matches(unit) && value.is_sign_positive() => {
+                Ok(Self::Number(Flex(value)))
+            },
+            Token::Function(ref name) => {
+                let func = MathFunction::from_ident(name)
+                    .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
+                CalcNode::parse_flex(context, input, func).map(|c| Self::Calc(Box::new(c)))
+            },
             _ => Err(ParseError::unexpected_token()),
         }
     }
 }
 
-impl<L> TrackBreadth<L> {
+impl ToComputedValue for SpecifiedFlex {
+    type ComputedValue = Flex;
+
+    #[inline]
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        match *self {
+            Self::Number(f) => f,
+            Self::Calc(ref calc) => {
+                let v = calc.resolve(context, |result| match result {
+                    Ok(Leaf::Flex(f)) => f.0.max(0.0),
+                    _ => 0.0,
+                });
+                Flex(crate::values::normalize(v))
+            },
+        }
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        Self::Number(*computed)
+    }
+}
+
+impl TrackBreadth {
     fn parse_keyword(input: &mut Parser) -> Result<Self, ParseError> {
         #[derive(Parse)]
         enum TrackKeyword {
@@ -46,7 +91,7 @@ impl<L> TrackBreadth<L> {
     }
 }
 
-impl Parse for TrackBreadth<LengthPercentage> {
+impl Parse for TrackBreadth {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         // FIXME: This and other callers in this file should use
         // NonNegativeLengthPercentage instead.
@@ -56,7 +101,7 @@ impl Parse for TrackBreadth<LengthPercentage> {
             return Ok(TrackBreadth::Breadth(lp));
         }
 
-        if let Ok(f) = input.try_parse(Flex::parse) {
+        if let Ok(f) = input.try_parse(|i| SpecifiedFlex::parse(context, i)) {
             return Ok(TrackBreadth::Flex(f));
         }
 
@@ -64,7 +109,7 @@ impl Parse for TrackBreadth<LengthPercentage> {
     }
 }
 
-impl Parse for TrackSize<LengthPercentage> {
+impl Parse for TrackSize {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         if let Ok(b) = input.try_parse(|i| TrackBreadth::parse(context, i)) {
             return Ok(TrackSize::Breadth(b));
@@ -95,7 +140,7 @@ impl Parse for TrackSize<LengthPercentage> {
     }
 }
 
-impl Parse for ImplicitGridTracks<TrackSize<LengthPercentage>> {
+impl Parse for ImplicitGridTracks<TrackSize> {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         use style_traits::{Separator, Space};
         let track_sizes = Space::parse(input, |i| TrackSize::parse(context, i))?;
@@ -135,7 +180,7 @@ enum RepeatType {
     Fixed,
 }
 
-impl TrackRepeat<LengthPercentage, Integer> {
+impl TrackRepeat {
     fn parse_with_repeat_type(
         context: &ParserContext,
         input: &mut Parser,
@@ -199,7 +244,7 @@ impl TrackRepeat<LengthPercentage, Integer> {
     }
 }
 
-impl Parse for TrackList<LengthPercentage, Integer> {
+impl Parse for TrackList {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         let mut current_names = vec![];
         let mut names = vec![];
@@ -274,7 +319,7 @@ fn allow_grid_template_subgrids() -> bool {
     )
 }
 
-impl Parse for GridTemplateComponent<LengthPercentage, Integer> {
+impl Parse for GridTemplateComponent {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
             return Ok(GridTemplateComponent::None);
@@ -284,7 +329,7 @@ impl Parse for GridTemplateComponent<LengthPercentage, Integer> {
     }
 }
 
-impl GridTemplateComponent<LengthPercentage, Integer> {
+impl GridTemplateComponent {
     /// Parses a `GridTemplateComponent<LengthPercentage>` except `none` keyword.
     pub fn parse_without_none(
         context: &ParserContext,

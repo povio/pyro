@@ -355,7 +355,10 @@ impl EngineHost {
                                     };
                                     input::flush_mouse_capture_lost(press_doc, &flush_mouse);
                                 }
-                                if input::mouse_has_capture(press_doc) || press_chain.len() > 1 {
+                                let native_dragging = self.pages.get(&cmd.page).is_some_and(|state| state.native_drag.is_some());
+                                let drag_leaving_frame = native_dragging
+                                    || (kind == MouseKind::Moved && p.buttons & 1 != 0 && input::drag_pending(press_doc));
+                                if !drag_leaving_frame && (input::mouse_has_capture(press_doc) || press_chain.len() > 1) {
                                     if let Some(captured_frames) = self.transform_chain(&press_chain, p.x, p.y) {
                                         frames_buf = captured_frames;
                                     }
@@ -482,9 +485,10 @@ impl EngineHost {
                     } else if kind == MouseKind::Moved && p.buttons & 1 != 0 && input::drag_pending(press) {
                         // The pointer in the press document's viewport coordinates: down the chain's inverse transforms.
                         let mut at = Some((p.x, p.y));
-                        for (doc, owner) in &press_chain[..press_chain.len() - 1] {
+                        for (i, (doc, owner)) in press_chain[..press_chain.len() - 1].iter().enumerate() {
+                            let child = &press_chain[i + 1].0;
                             at = at.and_then(|(x, y)| {
-                                super::dom::FrameTransform::of_owner(doc, (*owner)?)?.inverse_point(x, y)
+                                super::dom::FrameTransform::of_owner_with_child(doc, (*owner)?, Some(child))?.inverse_point(x, y)
                             });
                         }
                         if let Some((x, y)) = at {
@@ -498,6 +502,23 @@ impl EngineHost {
                 // Without interception a drag that starts is still started, and driven here.
                 let dragged = match started {
                     Some(data) => Some(data),
+                    None if kind == MouseKind::Wheel && frames_buf.len() > 1 => {
+                        let (mut rem_x, mut rem_y) =
+                            input::dispatch_wheel_with_remainder(&page, &mouse).map_err(CdpError::server)?;
+                        if rem_x != 0.0 || rem_y != 0.0 {
+                            for (parent_doc, _, _, owner) in frames_buf[..frames_buf.len() - 1].iter().rev() {
+                                if parent_doc.is_disposed() {
+                                    break;
+                                }
+                                let Some(owner_el) = *owner else { break };
+                                (rem_x, rem_y) = input::chain_wheel_from_element(parent_doc, owner_el, rem_x, rem_y);
+                                if rem_x == 0.0 && rem_y == 0.0 {
+                                    break;
+                                }
+                            }
+                        }
+                        None
+                    }
                     None => input::dispatch_mouse_intercepting_drags(&page, kind, &mouse, true).map_err(CdpError::server)?,
                 };
                 let moved_frame_gone = kind == MouseKind::Moved
@@ -792,7 +813,8 @@ impl EngineHost {
             out.push((doc.clone(), x, y, *owner));
             if i + 1 < chain.len() {
                 let owner_id = (*owner)?;
-                (x, y) = super::dom::FrameTransform::of_owner(doc, owner_id)?.inverse_point(x, y)?;
+                let child = &chain[i + 1].0;
+                (x, y) = super::dom::FrameTransform::of_owner_with_child(doc, owner_id, Some(child))?.inverse_point(x, y)?;
             }
         }
         Some(out)
@@ -834,8 +856,12 @@ impl EngineHost {
                     let node = pyro_webapi::layout_api::hit_test(&page, x, y)?;
                     let frame_id = self.thread.browser.frame_of_owner(page_id, node)?;
                     let child = self.thread.browser.with_frame(page_id, &frame_id, |f| f.page_dom.clone()).flatten()?;
-                    // The child viewport starts at the iframe's content box.
-                    let local = super::dom::FrameTransform::of_owner(&page, node)?.inverse_point(x, y)?;
+                    // The child viewport starts at the iframe's content box (or the fitted SVG rect).
+                    let transform = super::dom::FrameTransform::of_owner_with_child(&page, node, Some(&child))?;
+                    let local = transform.inverse_point(x, y)?;
+                    if transform.outside_clip(local.0, local.1) {
+                        return None;
+                    }
                     Some((node, child, local))
                 })()
             } else {
@@ -896,9 +922,12 @@ impl EngineHost {
             else {
                 break;
             };
-            // The child viewport starts at the iframe's content box.
-            let Some(transform) = super::dom::FrameTransform::of_owner(&page, node) else { break };
+            // The child viewport starts at the iframe's content box (or the fitted SVG rect).
+            let Some(transform) = super::dom::FrameTransform::of_owner_with_child(&page, node, Some(&child)) else { break };
             let Some(local) = transform.inverse_point(x, y) else { break };
+            if transform.outside_clip(local.0, local.1) {
+                break;
+            }
             (x, y) = local;
             page = child;
         }

@@ -16,10 +16,10 @@ pub fn decode(bytes: &[u8]) -> Option<Pixmap> {
 }
 
 /// Rasterizes an SVG image at its natural size: premultiplied RGBA rows, and the width and height.
-pub type SvgDecoder = fn(&[u8], &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)>;
+pub type SvgDecoder = fn(&[u8], Option<&str>, &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)>;
 
 /// Rasterizes an SVG image at the requested target pixel dimensions `(width, height)`.
-pub type SvgSizedDecoder = fn(&[u8], u32, u32, &pyro_raster::PageRasters) -> Option<(Vec<u8>, pyro_raster::Reservation)>;
+pub type SvgSizedDecoder = fn(&[u8], u32, u32, Option<&str>, &pyro_raster::PageRasters) -> Option<(Vec<u8>, pyro_raster::Reservation)>;
 
 static SVG_DECODER: std::sync::OnceLock<SvgDecoder> = std::sync::OnceLock::new();
 static SVG_SIZED_DECODER: std::sync::OnceLock<SvgSizedDecoder> = std::sync::OnceLock::new();
@@ -42,10 +42,21 @@ pub fn decode_svg_bitmap_at_size(
     height: u32,
     page: &pyro_raster::PageRasters,
 ) -> Option<crate::Bitmap> {
+    decode_svg_bitmap_at_size_with_fragment(bytes, width, height, None, page)
+}
+
+/// Like [`decode_svg_bitmap_at_size`], applying `fragment` as the SVG `:target` element id.
+pub fn decode_svg_bitmap_at_size_with_fragment(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    fragment: Option<&str>,
+    page: &pyro_raster::PageRasters,
+) -> Option<crate::Bitmap> {
     if !valid_size(width, height) {
         return None;
     }
-    let (rgba, charge) = SVG_SIZED_DECODER.get()?(bytes, width, height, page)?;
+    let (rgba, charge) = SVG_SIZED_DECODER.get()?(bytes, width, height, fragment, page)?;
     let pixmap = crate::pixmap_from_premultiplied(rgba, width, height)?;
     let mut bitmap = crate::Bitmap::new(pixmap)?;
     bitmap.page_charge = Some(std::sync::Arc::new(charge));
@@ -74,7 +85,7 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
     // pyro: an SVG image, rasterized at its natural size by the registered decoder.
     if let Some(decoder) = SVG_DECODER.get().filter(|_| looks_like_svg(bytes)) {
-        let (rgba, w, h, _charge) = decoder(bytes, &Default::default())?;
+        let (rgba, w, h, _charge) = decoder(bytes, None, &Default::default())?;
         return crate::pixmap_from_premultiplied(rgba, w, h);
     }
     if pyro_raster::is_imageio_format(bytes) {
@@ -116,8 +127,18 @@ pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
 }
 
 pub fn decode_bitmap(bytes: &[u8], oriented: bool, page: &pyro_raster::PageRasters) -> Option<crate::Bitmap> {
+    decode_bitmap_with_fragment(bytes, oriented, None, page)
+}
+
+/// Like [`decode_bitmap`], applying `fragment` as the SVG `:target` element id when decoding SVG bytes.
+pub fn decode_bitmap_with_fragment(
+    bytes: &[u8],
+    oriented: bool,
+    fragment: Option<&str>,
+    page: &pyro_raster::PageRasters,
+) -> Option<crate::Bitmap> {
     let (pixmap, charge) = if looks_like_svg(bytes) {
-        let (rgba, width, height, charge) = SVG_DECODER.get()?(bytes, page)?;
+        let (rgba, width, height, charge) = SVG_DECODER.get()?(bytes, fragment, page)?;
         (crate::pixmap_from_premultiplied(rgba, width, height)?, charge)
     } else {
         let (stored_width, stored_height) = if pyro_raster::is_imageio_format(bytes) {
@@ -227,6 +248,7 @@ pub struct WideGamutBitmap {
     pub pixmap: crate::Bitmap,
     pub space: DecodedColorSpace,
     pub display_p3: Option<crate::Bitmap>,
+    pub float_pixels: Option<Vec<f32>>,
 }
 
 /// Wraps straight `rgba` bytes (`w` x `h`) into a `Bitmap` charged to `page`.
@@ -281,6 +303,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap,
                 space: DecodedColorSpace::SrgbLinear,
                 display_p3: None,
+                float_pixels: decode_raw_png_float(bytes),
             });
         }
         Some([12, 13, 0, 1]) => {
@@ -288,6 +311,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap,
                 space: DecodedColorSpace::DisplayP3,
                 display_p3: None,
+                float_pixels: decode_raw_png_float(bytes),
             });
         }
         Some([12, 8, 0, 1]) => {
@@ -295,6 +319,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap,
                 space: DecodedColorSpace::DisplayP3Linear,
                 display_p3: None,
+                float_pixels: decode_raw_png_float(bytes),
             });
         }
         _ => {}
@@ -305,6 +330,7 @@ pub fn decode_wide_gamut_bitmap(
                 pixmap: srgb,
                 space: DecodedColorSpace::Srgb,
                 display_p3: Some(p3),
+                float_pixels: None,
             });
         }
     }
@@ -339,6 +365,7 @@ pub fn decode_wide_gamut_bitmap(
             pixmap: p3_bitmap,
             space: DecodedColorSpace::DisplayP3,
             display_p3: None,
+            float_pixels: None,
         });
     }
     let srgb_bitmap = decode_bitmap(bytes, oriented, page)?;
@@ -346,7 +373,77 @@ pub fn decode_wide_gamut_bitmap(
         pixmap: srgb_bitmap,
         space: DecodedColorSpace::Srgb,
         display_p3: Some(p3_bitmap),
+        float_pixels: None,
     })
+}
+
+/// Decodes a 16-bit PNG into straight RGBA `f32` samples in `[0.0, 1.0]`.
+fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_ignore_text_chunk(true);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.bit_depth != png::BitDepth::Sixteen || !valid_size(info.width, info.height) {
+        return None;
+    }
+    let color = info.color_type;
+    let buf_size = reader.output_buffer_size()?;
+    if buf_size > MAX_DECODE_BYTES as usize {
+        return None;
+    }
+    let mut buf = vec![0u8; buf_size];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    let samples: Vec<f32> = buf[..frame.buffer_size()]
+        .chunks_exact(2)
+        .map(|c| f32::from(u16::from_be_bytes([c[0], c[1]])) / 65535.0)
+        .collect();
+    let pixels = (frame.width as usize) * (frame.height as usize);
+    let mut out = Vec::with_capacity(pixels * 4);
+    match color {
+        png::ColorType::Rgba if samples.len() >= pixels * 4 => out.extend_from_slice(&samples[..pixels * 4]),
+        png::ColorType::Rgb if samples.len() >= pixels * 3 => {
+            for p in samples[..pixels * 3].chunks_exact(3) {
+                out.extend_from_slice(&[p[0], p[1], p[2], 1.0]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha if samples.len() >= pixels * 2 => {
+            for p in samples[..pixels * 2].chunks_exact(2) {
+                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+            }
+        }
+        png::ColorType::Grayscale if samples.len() >= pixels => {
+            for &g in &samples[..pixels] {
+                out.extend_from_slice(&[g, g, g, 1.0]);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Encodes 16-bit RGBA pixels as a PNG with an optional `cICP` chunk.
+pub fn encode_rgba16_png_with_cicp(
+    rgba16: &[u16],
+    width: u32,
+    height: u32,
+    cicp: Option<[u8; 4]>,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Sixteen);
+    enc.set_compression(png::Compression::Fast);
+    let mut w = enc.write_header().ok()?;
+    if let Some(cicp) = cicp {
+        w.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp).ok()?;
+    }
+    let bytes: Vec<u8> = rgba16.iter().flat_map(|v| v.to_be_bytes()).collect();
+    w.write_image_data(&bytes).ok()?;
+    w.finish().ok()?;
+    Some(out)
 }
 
 /// Straight RGBA rows (`width` by `height`) in `encoding`.

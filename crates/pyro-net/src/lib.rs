@@ -13,6 +13,7 @@ pub mod cookies;
 pub mod cors;
 pub mod csp;
 pub mod data_url;
+pub mod direct_sockets;
 mod h2_probe;
 mod h3wt;
 mod inflate;
@@ -48,7 +49,7 @@ pub use client::{
     NetSettings, PausedRequest, PausedResponse, RequestCanceller, RequestInfo, ResponseDecision, ResponseSink,
 };
 pub use cookies::CookieJar;
-pub use dbsc::{KeyFactory, SessionKey};
+pub use dbsc::{DbscObservedSession, KeyFactory, SessionKey};
 pub use nel::{NelBody, NelReport, NelSxgBody, ReportingSink};
 /// HTTP types used by Request/ResponseHead for native consumers.
 pub use http;

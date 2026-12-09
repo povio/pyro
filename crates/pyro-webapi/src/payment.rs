@@ -41,7 +41,7 @@ pub(crate) fn define_globals<W: JsClass>(def: &mut ClassDef<W>)
 where
     W::Data: WindowHost,
 {
-    lazy_globals!(def, MODULE, "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent");
+    lazy_globals!(def, MODULE, "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent", "MerchantValidationEvent");
 }
 
 /// What the person at the Secure Payment Confirmation dialog does, as the automation sets it

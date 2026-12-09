@@ -29,7 +29,7 @@ impl NestingContext {
     fn parse_relative_for(rule_type: CssRuleType) -> ParseRelative {
         match rule_type {
             CssRuleType::Scope => ParseRelative::ForScope,
-            CssRuleType::Style => ParseRelative::ForNesting,
+            CssRuleType::Style | CssRuleType::Result => ParseRelative::ForNesting,
             _ => ParseRelative::No,
         }
     }
@@ -56,6 +56,15 @@ impl NestingContext {
     /// Save the current nesting context.
     pub fn save(&mut self, rule_type: CssRuleType) -> Self {
         let old = *self;
+        if matches!(
+            rule_type,
+            CssRuleType::PositionTry | CssRuleType::Keyframe | CssRuleType::Page
+        ) {
+            // Declaration restrictions follow the innermost declaration-bearing rule.
+            self.rule_types = CssRuleTypes::from_bits(
+                self.rule_types.bits() & !CssRuleTypes::DECLARATION_ALLOWED_TYPES.bits(),
+            );
+        }
         self.rule_types.insert(rule_type);
         let new_parse_relative = Self::parse_relative_for(rule_type);
         if new_parse_relative != ParseRelative::No {
@@ -307,10 +316,10 @@ impl<'a> ParserContext<'a> {
     /// Returns whether !important declarations are forbidden.
     #[inline]
     pub fn allows_important_declarations(&self) -> bool {
-        !self
-            .nesting_context
-            .rule_types
-            .intersects(CssRuleTypes::IMPORTANT_FORBIDDEN)
+        let types = self.nesting_context.rule_types;
+        !types.intersects(CssRuleTypes::IMPORTANT_FORBIDDEN)
+            && !(types.contains(CssRuleType::Mixin) && !types.contains(CssRuleType::Result))
+            && !types.contains(CssRuleType::Private)
     }
 
     /// Returns whether we can parse element-dependent values.

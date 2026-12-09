@@ -1005,7 +1005,18 @@
   };
 
   // ---------- CSSImageValue ----------
-  // An opaque image (`url()`), as Typed OM level 1 reifies <image> values; not constructible.
+  // An opaque image (`url()` or `<gradient>`), as Typed OM level 1 reifies <image> values; not constructible.
+  const isImageValueText = (text) => {
+    if (/^url\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^()'"\s]*)\)$/i.test(text)) return true;
+    const m = /^(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.exec(text);
+    if (!m) return false;
+    let d = 1;
+    for (let i = m[0].length; i < text.length; i++) {
+      if (text[i] === '(') d++;
+      else if (text[i] === ')' && !--d) return i === text.length - 1;
+    }
+    return false;
+  };
   class CSSImageValue extends CSSStyleValue {
     constructor(...args) { if (args[0] !== ILLEGAL) throw illegal(); super(ILLEGAL, args[1]); }
   }
@@ -1376,9 +1387,9 @@
     if (UNREIFIED.has(property)) return plain(property, text);
     // A grid line's number (with or without a name) is no single numeric value.
     if (/^grid-(row|column)-(start|end)$/.test(property) && !/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(text)) return plain(property, text);
-    if (/^-?[A-Za-z_][A-Za-z0-9_-]*$/.test(text)) return NAMED_COLORS.has(text.toLowerCase()) ? plain(property, text) : new CSSKeywordValue(text);
+    if (/^(?:--[A-Za-z0-9_-]+|-?[A-Za-z_][A-Za-z0-9_-]*)$/.test(text)) return NAMED_COLORS.has(text.toLowerCase()) ? plain(property, text) : new CSSKeywordValue(text);
     if (property === 'transform') { const t = transformFrom(text); if (t) return t; }
-    if (!shorthand && /^url\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^()'"\s]*)\)$/i.test(text)) return new CSSImageValue(ILLEGAL, text);
+    if (!shorthand && isImageValueText(text)) return new CSSImageValue(ILLEGAL, text);
     const n = parseNumeric(text);
     if (n) return n;
     return plain(property, text);
@@ -1427,7 +1438,7 @@
           case 'numeric': return parseNumeric(text) ?? plain(name, text);
           case 'transform-function': return transformFrom(text)?.[0] ?? plain(name, text);
           case 'transform': return transformFrom(text) ?? plain(name, text);
-          case 'image': if (/^url\(/i.test(text)) return new CSSImageValue(ILLEGAL, text);
+          case 'image': if (isImageValueText(text)) return new CSSImageValue(ILLEGAL, text);
         }
         return plain(name, text);
       });
@@ -1464,10 +1475,12 @@
   }
 
   // ---------- StylePropertyMap ----------
-  const nameOf = (property, what, iface) => {
+  const nameOf = (property, what, iface, src) => {
     property = `${property}`;
     const k = kind(property);
-    if (!k) throw new TypeError(`Failed to execute '${what}' on '${iface}': Invalid propertyName: ${property}`);
+    if (!k || (src?.privateOnly && k[1] !== 2)) {
+      throw new TypeError(`Failed to execute '${what}' on '${iface}': Invalid propertyName: ${property}`);
+    }
     return k;
   };
   let mapSource;
@@ -1487,19 +1500,19 @@
     get(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'get' on 'StylePropertyMapReadOnly': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'get', 'StylePropertyMapReadOnly');
+      const [name] = nameOf(property, 'get', 'StylePropertyMapReadOnly', src);
       return reifyMapValue(src, name, false)[0];
     }
     getAll(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'getAll' on 'StylePropertyMapReadOnly': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'getAll', 'StylePropertyMapReadOnly');
+      const [name] = nameOf(property, 'getAll', 'StylePropertyMapReadOnly', src);
       return reifyMapValue(src, name, true);
     }
     has(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'has' on 'StylePropertyMapReadOnly': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'has', 'StylePropertyMapReadOnly');
+      const [name] = nameOf(property, 'has', 'StylePropertyMapReadOnly', src);
       return src.get(name) !== '' || !!(src.computed && name.startsWith('--') && src.components(name)) || !!src.hasCustomEmpty?.(name);
     }
     get size() { return mapSource(this).names().length; }
@@ -1579,7 +1592,7 @@
       }
       // A value of the right type outside the property's range is kept, in calc() (which clamps).
       // (Only below the range: its absolute value must be valid, so a non-integer stays invalid for an integer.)
-      const below = v.value < 0 ? parse(name, unitText(-v.value, v.unit)) !== null : v.unit === 'number' && parse(name, '1') !== null && (Number.isInteger(v.value) || parse(name, '1.5') !== null)
+      const below = v.value < 0 ? v.unit !== 'fr' && parse(name, unitText(-v.value, v.unit)) !== null : v.unit === 'number' && parse(name, '1') !== null && (Number.isInteger(v.value) || parse(name, '1.5') !== null)
         // A grid line's 0 is no range violation: it is not a line at all.
         && !/^grid-(row|column)-(start|end)$/.test(name);
       if (isUnit(v) && below) {
@@ -1603,7 +1616,7 @@
     set(property, ...values) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': 1 argument required, but only 0 present.");
-      const [name, which] = nameOf(property, 'set', 'StylePropertyMap');
+      const [name, which] = nameOf(property, 'set', 'StylePropertyMap', src);
       const isList = LIST_VALUED.has(name) || SPACE_LIST_VALUED.has(name);
       if (values.length !== 1 && (which !== 0 || !isList)) {
         if (values.length === 0 || which === 2 || !isList) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
@@ -1624,12 +1637,12 @@
     append(property, ...values) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': 1 argument required, but only 0 present.");
-      const [name, which] = nameOf(property, 'append', 'StylePropertyMap');
+      const [name, which] = nameOf(property, 'append', 'StylePropertyMap', src);
       const isList = LIST_VALUED.has(name) || SPACE_LIST_VALUED.has(name);
       if (which !== 0 || !isList) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values");
       if (!values.length) return;
       const current = src.get(name);
-      if (CSS_WIDE.test(current) || /var\(/i.test(current)) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Invalid type for property");
+      if (CSS_WIDE.test(current) || /var\(/i.test(current) || (current === '' && src.names().includes(name))) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Invalid type for property");
       if (values.some((v) => v instanceof CSSUnparsedValue || (typeof v === 'string' && /var\(/i.test(v)))) {
         throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Invalid type for property");
       }
@@ -1644,7 +1657,7 @@
     delete(property) {
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'delete' on 'StylePropertyMap': 1 argument required, but only 0 present.");
-      const [name] = nameOf(property, 'delete', 'StylePropertyMap');
+      const [name] = nameOf(property, 'delete', 'StylePropertyMap', src);
       src.set(name, '');
     }
     clear() { mapSource(this).clear(); }
@@ -1660,10 +1673,11 @@
     return null;
   };
   // A declaration block's map (`element.attributeStyleMap`, `CSSStyleRule.styleMap`): one per block.
-  const declarationMap = (d) => {
+  const declarationMap = (d, privateOnly = false) => {
     let m = styleMaps.get(d);
     if (m) return m;
     m = new StylePropertyMap(ILLEGAL, {
+      privateOnly,
       get: (name) => d.getPropertyValue(name),
       typedText: (name) => native.typedNumericText(d, name),
       setTyped: (name, text) => native.setTypedNumeric(d, name, text),
@@ -1680,7 +1694,7 @@
   };
   const attributeStyleMap = (el) => declarationMap(declOf(el));
   // `element.computedStyleMap()`: the element's computed values (`getComputedStyle`).
-  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?)-(width|color)|accent-color|background-color|caret-color|column-rule-color|flood-color|lighting-color|outline-color|stop-color|text-decoration-color|text-emphasis-color|font-stretch)$/;
+  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?)-(width|color)|color|-webkit-tap-highlight-color|-webkit-text-emphasis-color|accent-color|background-color|caret-color|column-rule-color|fill-color|flood-color|lighting-color|outline-color|stop-color|text-decoration-color|text-emphasis-color|font-stretch)$/;
   // Standard names precede vendor-prefixed names, then custom names. Chrome orders custom
   // names by UTF-16 code unit (so `--💩`, a surrogate pair, sorts before `--豈` U+F900),
   // which is what css-typed-om's computed iterable test expects.

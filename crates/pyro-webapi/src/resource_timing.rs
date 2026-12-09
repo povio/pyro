@@ -58,6 +58,7 @@ pub enum Initiator {
     Track,
     Ping,
     Body,
+    Navigation,
     EarlyHints,
     Other,
 }
@@ -83,6 +84,7 @@ impl Initiator {
             Initiator::Track => "track",
             Initiator::Ping => "ping",
             Initiator::Body => "body",
+            Initiator::Navigation => "navigation",
             Initiator::EarlyHints => "early-hints",
             Initiator::Other => "other",
         }
@@ -122,6 +124,9 @@ pub struct FetchReport {
     /// The request's URL (the entry's `name`; redirects do not change it).
     pub url: String,
     pub initiator: Initiator,
+    /// Resource Timing `initiatorUrl`: the URL of the document, stylesheet, or script that
+    /// triggered this fetch (empty string when unknown/not applicable).
+    pub initiator_url: String,
     /// When the document started the fetch (`startTime`).
     pub start: Instant,
     /// When the body was complete or the fetch failed (`responseEnd`).
@@ -347,6 +352,7 @@ pub struct ResourceEntry {
     pub seq: u64,
     pub name: String,
     pub initiator: &'static str,
+    pub initiator_url: String,
     pub start: f64,
     pub redirect_start: f64,
     pub redirect_end: f64,
@@ -420,6 +426,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     let mut e = ResourceEntry {
         name: report.url.clone(),
         initiator: report.initiator.as_str(),
+        initiator_url: report.initiator_url.clone(),
         start,
         fetch_start: start,
         response_end: end,
@@ -447,7 +454,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     // (and `redirectStart`), and is exposed whatever the Timing-Allow-Origin check says.
     if let Some(worker) = t.worker_start {
         e.worker_start = ms(worker).max(e.worker_router_evaluation_start).max(start).max(0.1);
-        e.fetch_start = e.worker_start;
+        e.fetch_start = after(e.worker_start, t.fetch_start);
     } else if e.worker_cache_lookup_start > 0.0 {
         e.fetch_start = e.fetch_start.max(e.worker_cache_lookup_start);
     } else if e.worker_router_evaluation_start > 0.0 {
@@ -474,13 +481,27 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         // page's own worker still comes first). SECURITY: `fetchStart` was the final hop's start, which leaked
         // the redirect hops' duration past the TAO check. Chrome does the same.
         // Body sizes (encodedBodySize/decodedBodySize) are CORS-protected, not TAO-protected: a CORS-same-origin
-        // response exposes them even when Timing-Allow-Origin fails (unless handled by a Service Worker,
-        // where a filtered response without TAO hides body sizes).
-        if r.cors_same_origin && !r.opaque && t.worker_start.is_none() {
+        // response exposes them even when Timing-Allow-Origin fails (including on Service Worker passthrough).
+        if r.cors_same_origin && !r.opaque {
             e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
             e.decoded_body_size = r.decoded;
         }
         e.fetch_start = e.start.max(e.worker_start);
+        if e.worker_start > 0.0 {
+            e.domain_lookup_start = e.fetch_start;
+            e.domain_lookup_end = e.fetch_start;
+            e.connect_start = e.fetch_start;
+            e.connect_end = e.fetch_start;
+            e.request_start = e.fetch_start;
+            e.response_start = e.fetch_start;
+            e.final_response_headers_start = e.fetch_start;
+            if r.final_is_https.unwrap_or_else(|| report.url.starts_with("https:")) {
+                e.secure_connection_start = e.fetch_start;
+            }
+            if !r.from_cache {
+                e.transfer_size = HEADER_SIZE;
+            }
+        }
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
         e.redirect_count = 0;
@@ -780,6 +801,13 @@ impl PageDom {
         }
         entry.seq = rt.next_seq.replace(rt.next_seq.get() + 1);
         let entry = Rc::new(entry);
+        crate::document_policy::check_guardrails_resource(
+            self,
+            &report.url,
+            entry.response_status,
+            &entry.content_type,
+            entry.content_encoding,
+        );
         if !rt.full_pending.get() && rt.buffer.borrow().len() < rt.limit.get() {
             rt.buffer.borrow_mut().push(entry.clone());
         } else {
@@ -844,6 +872,72 @@ pub(crate) fn dispose(page: &PageDom) {
     page.resource_timings.release();
 }
 
+thread_local! {
+    /// Propagated script initiator URL for scheduled tasks/microtasks (`setTimeout`,
+    /// `setInterval`, `queueMicrotask`, `scheduler.postTask`, `requestAnimationFrame`,
+    /// `requestIdleCallback`).
+    static TASK_INITIATOR_URL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with `TASK_INITIATOR_URL` set to `url`, restoring any previous value on exit.
+pub fn with_initiator_url<R>(url: Option<String>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<String>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            TASK_INITIATOR_URL.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let previous = TASK_INITIATOR_URL.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), url));
+    let _guard = Guard(previous);
+    f()
+}
+
+fn parse_stack_url(frame: &str) -> Option<String> {
+    let location = frame.split_once('@').map_or(frame, |(_, location)| location);
+    let (rest, _col) = location.rsplit_once(':')?;
+    let (url, _line) = rest.rsplit_once(':')?;
+    if url.is_empty()
+        || url.starts_with("pyro://")
+        || url.starts_with("lightpanda://")
+        || url.starts_with("init-script:")
+        || !url.contains(':')
+    {
+        return None;
+    }
+    Some(url.to_owned())
+}
+
+fn resolve_initiator_frame_url(s: &pyro_js::Scope<'_>, mut url: String) -> String {
+    if url.starts_with("https://opaque.invalid/pyro-sanitized/") {
+        if let Ok(page) = crate::target::page_of(s) {
+            if let Some(real) = page.resolve_sanitized_script_url(&url) {
+                url = real;
+            }
+        }
+    }
+    url
+}
+
+/// Returns the active script URL acting as initiator right now (`TASK_INITIATOR_URL`, or the
+/// bottommost script frame on `s`'s stack or the entry realm's stack).
+pub fn current_initiator_url(s: Option<&pyro_js::Scope<'_>>) -> Option<String> {
+    if let Some(url) = TASK_INITIATOR_URL.with(|slot| slot.borrow().clone()) {
+        return Some(url);
+    }
+    let from_scope = |scope: &pyro_js::Scope<'_>| -> Option<String> {
+        let stack = scope.current_stack().ok()?;
+        let raw = stack.lines().rev().find_map(parse_stack_url)?;
+        Some(resolve_initiator_frame_url(scope, raw))
+    };
+    if let Some(scope) = s {
+        return from_scope(scope);
+    }
+    let realm = pyro_js::entry_realm()?;
+    let scope = realm.scope().ok()?;
+    from_scope(&scope)
+}
+
 /// `sink` reporting the fetch it receives to `page`'s timeline when it ends
 /// (an aborted fetch has no entry). The report is queued for the page before
 /// the sink sees the end, so once the fetch's consumer has seen it, a read
@@ -856,7 +950,20 @@ pub fn timed_sink(
     render_blocking: bool,
     sink: ResponseSink,
 ) -> ResponseSink {
-    timed_sink_with(page, initiator, url, render_blocking, true, sink)
+    timed_sink_with(page, initiator, url, None, render_blocking, true, sink)
+}
+
+/// Like [`timed_sink`], with an explicit `initiator_url` (`None` falls back to
+/// the currently active script URL or document URL).
+pub fn timed_sink_initiated(
+    page: &Rc<PageDom>,
+    initiator: Initiator,
+    url: &pyro_net::Url,
+    initiator_url: Option<String>,
+    render_blocking: bool,
+    sink: ResponseSink,
+) -> ResponseSink {
+    timed_sink_with(page, initiator, url, initiator_url, render_blocking, true, sink)
 }
 
 /// [`timed_sink`] for a consumer whose own page-thread task for the fetch's
@@ -868,13 +975,25 @@ pub fn timed_sink_carried(
     url: &pyro_net::Url,
     sink: ResponseSink,
 ) -> ResponseSink {
-    timed_sink_with(page, initiator, url, false, false, sink)
+    timed_sink_with(page, initiator, url, None, false, false, sink)
+}
+
+/// [`timed_sink_carried`] with an explicit `initiator_url`.
+pub fn timed_sink_carried_initiated(
+    page: &Rc<PageDom>,
+    initiator: Initiator,
+    url: &pyro_net::Url,
+    initiator_url: Option<String>,
+    sink: ResponseSink,
+) -> ResponseSink {
+    timed_sink_with(page, initiator, url, initiator_url, false, false, sink)
 }
 
 fn timed_sink_with(
     page: &Rc<PageDom>,
     initiator: Initiator,
     url: &pyro_net::Url,
+    initiator_url: Option<String>,
     render_blocking: bool,
     post: bool,
     mut sink: ResponseSink,
@@ -886,6 +1005,7 @@ fn timed_sink_with(
     if !page.resource_timings.registered.replace(true) {
         PAGES.with(|pages| pages.borrow_mut().insert(page.id(), Rc::downgrade(page)));
     }
+    let initiator_url = initiator_url.unwrap_or_else(|| current_initiator_url(None).unwrap_or_else(|| page.document_url()));
     let page_id = page.id();
     let inbox = page.resource_timings.inbox.clone();
     let pending_nav_fallbacks = page.resource_timings.pending_nav_fallbacks.clone();
@@ -899,6 +1019,7 @@ fn timed_sink_with(
     let mut report = Some(FetchReport {
         url: url.as_str().to_owned(),
         initiator,
+        initiator_url,
         start,
         end: start,
         response: None,
@@ -1026,6 +1147,7 @@ pub(crate) fn push_report(page: &Rc<PageDom>, report: FetchReport) {
 pub(crate) fn timed_sink_callback(
     initiator: Initiator,
     url: &pyro_net::Url,
+    initiator_url: String,
     on_report: impl FnOnce(FetchReport) + Send + 'static,
     mut sink: ResponseSink,
 ) -> ResponseSink {
@@ -1036,6 +1158,7 @@ pub(crate) fn timed_sink_callback(
     let mut report = Some(FetchReport {
         url: url.as_str().to_owned(),
         initiator,
+        initiator_url,
         start,
         end: start,
         response: None,
@@ -1113,6 +1236,7 @@ mod tests {
         let r = FetchReport {
             url: url.into(),
             initiator: Initiator::Fetch,
+            initiator_url: String::new(),
             start: base + Duration::from_millis(10),
             end: base + Duration::from_millis(50),
             response,

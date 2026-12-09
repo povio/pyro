@@ -13,7 +13,7 @@ use taffy::ResolveOrZero;
 #[cfg(feature = "grid")]
 use style::values::{
     computed::{GridTemplateAreas, LengthPercentage},
-    generics::grid::{TrackListValue, TrackRepeat, TrackSize},
+    generics::grid::{Flex, TrackListValue, TrackRepeat, TrackSize},
     specified::position::NamedArea,
 };
 
@@ -67,6 +67,9 @@ bitflags! {
         /// it scrollbars are overlay scrollbars, which take no space.
         const CLASSIC_SCROLLBARS = 1 << 15;
         const IS_AUDIO_CONTROL = 1 << 16;
+        /// pyro: an anonymous fieldset content box inherits `height` (but not `min-height`/`max-height`)
+        /// from the outer `<fieldset>` (HTML § 15.3.13).
+        const IGNORE_BLOCK_MIN_MAX = 1 << 17;
     }
 }
 
@@ -413,8 +416,8 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     fn calc_size_min(&self) -> taffy::Size<Option<taffy::CalcSizeFunction>> {
         let position_styles = self.style.get_position();
         self.size(taffy::Size {
-            width: convert::calc_size_auto(&position_styles.min_width),
-            height: convert::calc_size_auto(&position_styles.min_height),
+            width: convert::calc_size_min_function(&position_styles.min_width),
+            height: convert::calc_size_min_function(&position_styles.min_height),
         })
     }
 
@@ -445,7 +448,8 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
         // pyro: `min-height` (block-axis min-size) does not apply to table cells (CSS 2.1 §10.7;
         // Chromium ignores it: WPT `flex-align-baseline-table-001`, `grid-align-baseline-table-001`).
         if !size.height.is_auto()
-            && self.effective_display().inside() == stylo::DisplayInside::TableCell
+            && (self.flags.contains(StyleFlags::IGNORE_BLOCK_MIN_MAX)
+                || self.effective_display().inside() == stylo::DisplayInside::TableCell)
         {
             size.height = taffy::style_helpers::auto();
         }
@@ -458,10 +462,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             return taffy::Size::auto();
         }
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let mut size = self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
-        })
+        });
+        if self.flags.contains(StyleFlags::IGNORE_BLOCK_MIN_MAX) {
+            size.height = taffy::style_helpers::auto();
+        }
+        size
     }
 
     #[inline]
@@ -1147,13 +1155,13 @@ impl<'a> taffy::TemplateLineNames<'a, Atom> for StyloLineNameIter<'a> {
         Self: 'b;
 }
 #[cfg(feature = "grid")]
-pub struct RepetitionWrapper<'a>(&'a TrackRepeat<LengthPercentage, i32>);
+pub struct RepetitionWrapper<'a>(&'a TrackRepeat<LengthPercentage, i32, Flex>);
 #[cfg(feature = "grid")]
 impl taffy::GenericRepetition for RepetitionWrapper<'_> {
     type CustomIdent = Atom;
 
     type RepetitionTrackList<'a>
-        = SliceMapIter<'a, stylo::TrackSize<LengthPercentage>, taffy::TrackSizingFunction>
+        = SliceMapIter<'a, stylo::TrackSize<LengthPercentage, Flex>, taffy::TrackSizingFunction>
     where
         Self: 'a;
 
@@ -1180,7 +1188,7 @@ impl taffy::GenericRepetition for RepetitionWrapper<'_> {
 #[cfg(feature = "grid")]
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     #[inline]
-    fn template_rows_source(&self) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32> {
+    fn template_rows_source(&self) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32, Flex> {
         let position_styles = self.style.get_position();
         &position_styles.grid_template_rows
     }
@@ -1188,7 +1196,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     #[inline]
     fn template_columns_source(
         &self,
-    ) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32> {
+    ) -> &stylo::GenericGridTemplateComponent<LengthPercentage, i32, Flex> {
         let position_styles = self.style.get_position();
         &position_styles.grid_template_columns
     }
@@ -1233,16 +1241,16 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     type TemplateTrackList<'a>
         = core::iter::Map<
-        core::slice::Iter<'a, TrackListValue<LengthPercentage, i32>>,
+        core::slice::Iter<'a, TrackListValue<LengthPercentage, i32, Flex>>,
         fn(
-            &'a TrackListValue<LengthPercentage, i32>,
+            &'a TrackListValue<LengthPercentage, i32, Flex>,
         ) -> taffy::GenericGridTemplateComponent<Atom, RepetitionWrapper<'a>>,
     >
     where
         Self: 'a;
 
     type AutoTrackList<'a>
-        = SliceMapIter<'a, TrackSize<LengthPercentage>, taffy::TrackSizingFunction>
+        = SliceMapIter<'a, TrackSize<LengthPercentage, Flex>, taffy::TrackSizingFunction>
     where
         Self: 'a;
 

@@ -71,6 +71,16 @@ pub struct ScreenOrientation {
 /// The emulated output device. Port of upstream `Viewport.zig:19-44` plus the
 /// emulation fields CDP's `Emulation.setEmulatedMedia` and
 /// `Emulation.setTouchEmulationEnabled` feed.
+/// User contrast preference (`prefers-contrast`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContrastPref {
+    #[default]
+    NoPreference,
+    More,
+    Less,
+    Custom,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Viewport {
     /// CSS px. `window.innerWidth`, `(width)`. With [`Viewport::mobile`] the
@@ -87,6 +97,12 @@ pub struct Viewport {
     pub color_scheme: ColorScheme,
     /// `prefers-reduced-motion: reduce`.
     pub reduced_motion: bool,
+    /// `prefers-reduced-transparency: reduce`.
+    pub reduced_transparency: bool,
+    /// `prefers-reduced-data: reduce`.
+    pub reduced_data: bool,
+    /// `prefers-contrast`.
+    pub contrast: ContrastPref,
     /// `device-posture: folded` (Device Posture automation, CDP `Emulation.setDevicePostureOverride`); the
     /// posture is `continuous` otherwise.
     pub device_posture_folded: bool,
@@ -109,6 +125,12 @@ pub struct Viewport {
     /// one) and is shown at a page scale ([`crate::viewport_meta`]). Child
     /// frames ignore it.
     pub mobile: bool,
+    /// Per-page scrollbar gutter mode override (CDP `Emulation.setScrollbarTypeOverride`).
+    /// `None` uses the process default ([`blitz_dom::current_scrollbar_mode`]).
+    pub classic_scrollbars: Option<bool>,
+    /// Per-page viewport `<meta>` processing override (CDP `Emulation.setViewportMetaOverride`).
+    /// `None` follows `mobile`.
+    pub viewport_meta: Option<bool>,
 }
 
 impl Default for Viewport {
@@ -122,6 +144,9 @@ impl Default for Viewport {
             screen_height: None,
             color_scheme: ColorScheme::Light,
             reduced_motion: false,
+            reduced_transparency: false,
+            reduced_data: false,
+            contrast: ContrastPref::NoPreference,
             device_posture_folded: false,
             forced_colors: false,
             hover: true,
@@ -129,6 +154,8 @@ impl Default for Viewport {
             orientation: None,
             print: false,
             mobile: false,
+            classic_scrollbars: None,
+            viewport_meta: None,
         }
     }
 }
@@ -571,6 +598,37 @@ fn eval_name_value(name: &[u8], value: &[u8], viewport: &Viewport) -> bool {
                 false
             }
         }
+        "prefers-reduced-transparency" => {
+            if v.eq_ignore_ascii_case("reduce") {
+                viewport.reduced_transparency
+            } else if v.eq_ignore_ascii_case("no-preference") {
+                !viewport.reduced_transparency
+            } else {
+                false
+            }
+        }
+        "prefers-reduced-data" => {
+            if v.eq_ignore_ascii_case("reduce") {
+                viewport.reduced_data
+            } else if v.eq_ignore_ascii_case("no-preference") {
+                !viewport.reduced_data
+            } else {
+                false
+            }
+        }
+        "prefers-contrast" => {
+            if v.eq_ignore_ascii_case("more") {
+                viewport.contrast == ContrastPref::More
+            } else if v.eq_ignore_ascii_case("less") {
+                viewport.contrast == ContrastPref::Less
+            } else if v.eq_ignore_ascii_case("custom") {
+                viewport.contrast == ContrastPref::Custom
+            } else if v.eq_ignore_ascii_case("no-preference") {
+                viewport.contrast == ContrastPref::NoPreference
+            } else {
+                false
+            }
+        }
         "device-posture" => {
             if v.eq_ignore_ascii_case("folded") {
                 viewport.device_posture_folded
@@ -623,6 +681,9 @@ fn eval_boolean(name: &[u8], viewport: &Viewport) -> bool {
         "orientation" => true,
         "prefers-color-scheme" => true,
         "prefers-reduced-motion" => viewport.reduced_motion,
+        "prefers-reduced-transparency" => viewport.reduced_transparency,
+        "prefers-reduced-data" => viewport.reduced_data,
+        "prefers-contrast" => viewport.contrast != ContrastPref::NoPreference,
         "device-posture" => true,
         "forced-colors" => viewport.forced_colors,
         "hover" | "any-hover" => viewport.hover,

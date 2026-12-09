@@ -187,7 +187,8 @@
   // ----- ReadableStream operations --------------------------------------
 
   const rsLocked = (st) => st.reader !== undefined;
-  const rsNew = () => ({ state: 'readable', reader: undefined, storedError: undefined, disturbed: false, controller: undefined, wrapper: undefined });
+  let realmApi;
+  const rsNew = () => ({ state: 'readable', reader: undefined, storedError: undefined, disturbed: false, controller: undefined, wrapper: undefined, realm: realmApi });
 
   function rsClose(st, canceled = false) {
     st.state = 'closed';
@@ -199,7 +200,7 @@
     if (rd.byob && !canceled) return;
     const reqs = rd.reqs;
     rd.reqs = [];
-    for (let i = 0; i < reqs.length; i++) reqs[i].close(undefined);
+    for (let i = 0; i < reqs.length; i++) reqs[i].close(undefined, result);
   }
   function rsError(st, e) {
     st.state = 'errored';
@@ -299,7 +300,7 @@
     const st = c.stream;
     const rd = st.reader;
     if (rd && rd.reqs.length > 0) {
-      rd.reqs.shift().chunk(chunk);
+      rd.reqs.shift().chunk(chunk, result);
     } else {
       let size;
       try {
@@ -820,8 +821,8 @@
       if (canceled1 && canceled2) cancelP.resolve(rsCancel(st, [reason1, reason2]));
       return cancelP.promise;
     };
-    const b1 = makeStream(true, noop, pull1, cancel(true), 0, () => 1);
-    const b2 = makeStream(true, noop, pull2, cancel(false), 0, () => 1);
+    const b1 = st.realm.makeStream(true, noop, pull1, cancel(true), 0, () => 1);
+    const b2 = st.realm.makeStream(true, noop, pull2, cancel(false), 0, () => 1);
     c1 = b1.controller;
     c2 = b2.controller;
     forwardError(rd);
@@ -895,8 +896,8 @@
       if (canceled1 && canceled2) cancelP.resolve(rsCancel(st, [reason1, reason2]));
       return cancelP.promise;
     };
-    const b1 = makeStream(false, noop, pull, cancel(true), 1, () => 1);
-    const b2 = makeStream(false, noop, pull, cancel(false), 1, () => 1);
+    const b1 = st.realm.makeStream(false, noop, pull, cancel(true), 1, () => 1);
+    const b2 = st.realm.makeStream(false, noop, pull, cancel(false), 1, () => 1);
     c1 = b1.controller;
     c2 = b2.controller;
     b1.owning = b2.owning = st.owning;
@@ -973,34 +974,39 @@
       const e = new TypeErrorC('The destination writable stream closed before all data could be piped to it.');
       shutdown(preventCancel ? undefined : () => rsCancel(src, e), true, e);
     }
+    const doRead = () => {
+      if (shuttingDown) return;
+      readerRead(reader, {
+        // ReadableStreamPipeTo "chunk steps": the write happens in a queued microtask, so a source
+        // `enqueue()` returns before the destination's `write()` runs; the next read starts after it.
+        // `currentWrite` is set at once to a promise that follows the queued write, so a shutdown
+        // that starts in between still waits for this chunk ("wait until every chunk that has
+        // been read has been written") and never releases the writer under it.
+        chunk(value) {
+          const queued = defer();
+          currentWrite = queued.promise;
+          microtask(() => {
+            let write;
+            try {
+              write = writerWrite(writer, value);
+            } catch (e) {
+              write = rejected(e);
+            }
+            queued.resolve(then(write, undefined, noop));
+            step();
+          });
+        },
+        close: noop,
+        error: noop,
+      });
+    };
     const step = () => {
       if (shuttingDown) return;
-      then(writer.ready.promise, () => {
-        if (shuttingDown) return;
-        readerRead(reader, {
-          // ReadableStreamPipeTo "chunk steps": the write happens in a queued microtask, so a source
-          // `enqueue()` returns before the destination's `write()` runs; the next read starts after it.
-          // `currentWrite` is set at once to a promise that follows the queued write, so a shutdown
-          // that starts in between still waits for this chunk ("wait until every chunk that has
-          // been read has been written") and never releases the writer under it.
-          chunk(value) {
-            const queued = defer();
-            currentWrite = queued.promise;
-            microtask(() => {
-              let write;
-              try {
-                write = writerWrite(writer, value);
-              } catch (e) {
-                write = rejected(e);
-              }
-              queued.resolve(then(write, undefined, noop));
-              step();
-            });
-          },
-          close: noop,
-          error: noop,
-        });
-      }, noop);
+      if (!wsCloseQueued(dest) && !dest.backpressure && dest.state === 'writable') {
+        doRead();
+      } else {
+        then(writer.ready.promise, doRead, noop);
+      }
     };
     step();
     return done.promise;
@@ -1069,12 +1075,13 @@
     }
     getReader(options = undefined) {
       if (!isRS(this)) throw invalid('ReadableStream', 'getReader');
+      const st = ReadableStream$s.get(this);
       const d = dictionary(options, 'getReader');
       const modeRaw = d.mode;
       const mode = modeRaw === undefined ? undefined : `${modeRaw}`;
-      if (mode === undefined) return new ReadableStreamDefaultReader(this);
+      if (mode === undefined) return st.realm.newDefaultReader(this);
       if (mode !== 'byob') throw new TypeErrorC(`Failed to execute 'getReader' on 'ReadableStream': The provided value '${mode}' is not a valid enum value of type ReadableStreamReaderMode.`);
-      return new ReadableStreamBYOBReader(this);
+      return st.realm.newBYOBReader(this);
     }
     pipeThrough(transform, options = undefined) {
       if (!isRS(this)) throw invalid('ReadableStream', 'pipeThrough');
@@ -1176,7 +1183,7 @@
         d.reject(e);
       },
     });
-    return d.promise;
+    return then(d.promise, (r) => r);
   };
   const iterReturn = (state, value) => {
     if (state.finished) return resolved(result(value, true));
@@ -1204,14 +1211,16 @@
       writable: true, enumerable: true, configurable: true,
     },
     return: {
-      value: function (value) {
-        const state = iterators.get(this);
-        if (!state) return rejected(new TypeErrorC('Illegal invocation'));
-        const run = () => iterReturn(state, value);
-        const p = state.ongoing ? then(state.ongoing, run, run) : run();
-        state.ongoing = handled(p);
-        return p;
-      },
+      value: ({
+        return(value) {
+          const state = iterators.get(this);
+          if (!state) return rejected(new TypeErrorC('Illegal invocation'));
+          const run = () => iterReturn(state, value);
+          const p = state.ongoing ? then(state.ongoing, run, run) : run();
+          state.ongoing = handled(p);
+          return p;
+        },
+      }).return,
       writable: true, enumerable: true, configurable: true,
     },
     [Symbol.toStringTag]: { value: 'ReadableStream AsyncIterator', configurable: true },
@@ -1393,8 +1402,8 @@
       if (!ReadableStreamDefaultReader$r.get(this).stream) return rejected(released('read from'));
       const d = defer();
       readerRead(ReadableStreamDefaultReader$r.get(this), {
-        chunk: (v) => d.resolve(result(v, false)),
-        close: () => d.resolve(result(undefined, true)),
+        chunk: (v, mk = result) => d.resolve(mk(v, false)),
+        close: (_v, mk = result) => d.resolve(mk(undefined, true)),
         error: (e) => d.reject(e),
       });
       return d.promise;
@@ -1471,6 +1480,11 @@
       if (ReadableStreamBYOBReader$r.get(this).stream) readerRelease(ReadableStreamBYOBReader$r.get(this));
     }
   }
+  realmApi = {
+    newDefaultReader: (s) => new ReadableStreamDefaultReader(s),
+    newBYOBReader: (s) => new ReadableStreamBYOBReader(s),
+    makeStream: (byte, start, pullAlg, cancelAlg, hwm, size) => makeStream(byte, start, pullAlg, cancelAlg, hwm, size),
+  };
 
   // ----- WritableStream --------------------------------------------------
 
@@ -1931,11 +1945,16 @@
     }, (reason) => {
       if (c.finish) return c.finish.promise;
       const w = ts.writable;
+      const preState = w.state;
+      const preStarted = w.controller.started;
       c.finish = defer();
       const p = c.cancelAlg(reason);
+      const changedInCancel = w.state !== preState;
       tcClear(c);
       then(p, () => {
-        if (w.state === 'errored') return c.finish.reject(w.storedError);
+        if (w.state === 'errored' && (preState === 'errored' || changedInCancel || preStarted)) {
+          return c.finish.reject(w.storedError);
+        }
         wcErrorIfNeeded(w.controller, reason);
         tsUnblockWrite(ts);
         c.finish.resolve(undefined);
@@ -2362,7 +2381,7 @@
         disentangle(port);
       }
     }, (e) => rcError(c, e));
-    c = rcSetup(st, false, undefined, () => {
+    c = rcSetup(st, false, noop, () => {
       pack(port, 'pull', undefined);
       return resolved();
     }, (reason) => {
@@ -2527,7 +2546,11 @@
           bcEnqueue(c, r.value);
           const next = apply(read, source, []);
           ahead = next;
-          then(next, noop, (e) => {
+          then(next, (nr) => {
+            if (ahead !== next || !nr.done) return;
+            ahead = undefined;
+            if (rcCanClose(c)) bcSourceClose(c);
+          }, (e) => {
             if (ahead !== next) return; // a pull took it and reports its failure
             ahead = undefined;
             rcError(c, e);

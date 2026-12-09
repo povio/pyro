@@ -476,14 +476,17 @@ pub(crate) fn form_submission(
     if !dom.is_connected(form).unwrap_or(false) {
         return None;
     }
-    let action = attr_override(&dom, form, submitter, "action", "formaction").filter(|a| !a.is_empty());
+    let raw_action = attr_override(&dom, form, submitter, "action", "formaction").filter(|a| !a.is_empty());
     let doc = dom.node_document(form).ok()?;
     let doc_url = dom.document_data(doc).ok()?.url.to_string();
-    let action = match action {
-        Some(a) => crate::html::resolve_url(&dom, form, &a),
+    let action = match raw_action.as_deref() {
+        Some(a) => crate::html::resolve_url(&dom, form, a),
         None => doc_url,
     };
     let mut url = url::Url::parse(&action).ok()?;
+    if raw_action.as_deref().is_some_and(|raw| pyro_net::is_potentially_dangling_markup(raw, &url)) {
+        return None;
+    }
     let enctype = attr_override(&dom, form, submitter, "enctype", "formenctype").map(|e| e.to_ascii_lowercase());
     let target = attr_override(&dom, form, submitter, "target", "formtarget")
         .filter(|t| !t.is_empty() && t != "_self")

@@ -151,10 +151,22 @@ pub enum PseudoClass {
     AnimatedImage,
     ToolFormActive,
     ToolSubmitActive,
+    Filtered,
+    ActiveOption,
+    NavigationSource,
     InRange,
     OutOfRange,
     UserValid,
     UserInvalid,
+    Paused,
+    Playing,
+    Seeking,
+    Buffering,
+    Stalled,
+    Muted,
+    VolumeLocked,
+    Future,
+    Past,
     /// `:state(ident)`: a custom state of the element's `CustomStateSet`.
     State(Atom),
     /// `:has-slotted` / `:has-slotted(<compound-selector>)`.
@@ -225,10 +237,22 @@ impl ToCss for PseudoClass {
             AnimatedImage => ":animated-image",
             ToolFormActive => ":tool-form-active",
             ToolSubmitActive => ":tool-submit-active",
+            Filtered => ":filtered",
+            ActiveOption => ":active-option",
+            NavigationSource => ":navigation-source",
             InRange => ":in-range",
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
             UserInvalid => ":user-invalid",
+            Paused => ":paused",
+            Playing => ":playing",
+            Seeking => ":seeking",
+            Buffering => ":buffering",
+            Stalled => ":stalled",
+            Muted => ":muted",
+            VolumeLocked => ":volume-locked",
+            Future => ":future",
+            Past => ":past",
         })
     }
 }
@@ -334,10 +358,22 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("animated-image", AnimatedImage),
                 ("tool-form-active", ToolFormActive),
                 ("tool-submit-active", ToolSubmitActive),
+                ("filtered", Filtered),
+                ("active-option", ActiveOption),
+                ("navigation-source", NavigationSource),
                 ("in-range", InRange),
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
                 ("user-invalid", UserInvalid),
+                ("paused", Paused),
+                ("playing", Playing),
+                ("seeking", Seeking),
+                ("buffering", Buffering),
+                ("stalled", Stalled),
+                ("muted", Muted),
+                ("volume-locked", VolumeLocked),
+                ("future", Future),
+                ("past", Past),
                 ("has-slotted", HasSlotted(None)),
             ],
         );
@@ -440,7 +476,7 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 parser.expect_exhausted().map_err(|_| invalid())?;
                 return Ok(PseudoElement("picker(select)".to_owned()));
             }
-            "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" => {
+            "view-transition-group" | "view-transition-group-children" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" => {
                 let pseudo = style::selector_parser::transition_selector(&lower, parser).map_err(|_| invalid())?;
                 return Ok(PseudoElement(pseudo.to_css_string()[2..].to_owned()));
             }
@@ -1010,16 +1046,25 @@ impl Dom {
     /// fragment, which the document keeps as an atom (`DocumentData::url_target`).
     fn is_url_target(&self, idx: u32) -> bool {
         let n = self.n(idx);
-        if let NodeKind::Document(d) = &self.n(n.owner_doc).kind {
-            if let Some(target_idx) = d.text_target {
-                return idx == target_idx;
-            }
+        let NodeKind::Document(d) = &self.n(n.owner_doc).kind else { return false };
+        if let Some(target_idx) = d.text_target {
+            return idx == target_idx;
         }
-        let Some(id) = n.element().and_then(|e| e.id_atom()) else { return false };
+        let Some(frag) = d.url_target.as_ref() else { return false };
+        let Some(e) = n.element() else { return false };
         if !n.in_document_tree() {
             return false;
         }
-        matches!(&self.n(n.owner_doc).kind, NodeKind::Document(d) if d.url_target.as_ref() == Some(id))
+        if e.id_atom() == Some(frag) {
+            return true;
+        }
+        if e.is_html() && e.name.local == local_name!("a") && e.attr_local(&local_name!("name")) == Some(&**frag) {
+            let owner_doc = self.id_of(n.owner_doc);
+            if !self.is_xml_document(owner_doc) {
+                return self.url_target_element(owner_doc) == Some(self.id_of(idx));
+            }
+        }
+        false
     }
 
     pub(crate) fn matches_state(&self, idx: u32, pc: &PseudoClass) -> bool {
@@ -1047,7 +1092,9 @@ impl Dom {
             // whose group has no checked radio button, a progress bar without a value.
             Indeterminate => match self.html_local(idx).map(|l| &**l) {
                 Some("input") => match self.input_type_idx(idx) {
-                    crate::forms::InputType::Checkbox => e.control().is_some_and(|c| c.indeterminate),
+                    crate::forms::InputType::Checkbox => {
+                        e.attr_local(&local_name!("switch")).is_none() && e.control().is_some_and(|c| c.indeterminate)
+                    }
                     crate::forms::InputType::Radio => {
                         self.radio_group(idx).into_iter().all(|r| !self.checkedness_idx(r))
                     }
@@ -1057,7 +1104,7 @@ impl Dom {
                 _ => false,
             },
             Disabled => self.is_disabled_idx(idx),
-            Enabled => (self.is_form_control_idx(idx) || self.is_face_idx(idx)) && !self.is_disabled_idx(idx),
+            Enabled => (self.is_form_control_idx(idx) || self.is_face_idx(idx) || self.is_menu_item_idx(idx)) && !self.is_disabled_idx(idx),
             State(s) => self.has_custom_state_idx(idx, s),
             Required => self.required_applies_idx(idx) && e.attr_local(&local_name!("required")).is_some(),
             // HTML: every `input`, `select` and `textarea` that is not required, also one `required`
@@ -1105,6 +1152,9 @@ impl Dom {
                     && matches!(self.input_type_idx(idx), crate::forms::InputType::Checkbox | crate::forms::InputType::Radio)
                     && e.attr_local(&local_name!("checked")).is_some())
                     || (e.is_html()
+                        && matches!(&*e.name.local, "menuitemcheckbox" | "menuitemradio")
+                        && e.attr("defaultchecked").is_some())
+                    || (e.is_html()
                         && e.name.local == local_name!("option")
                         && e.attr_local(&local_name!("selected")).is_some())
                     // A form's default button (HTML: "the form's default button").
@@ -1144,6 +1194,17 @@ impl Dom {
                         "details" | "dialog" => e.attr_local(&local_name!("open")).is_some(),
                         // A customizable select whose picker is open.
                         "select" => self.is_select_picker_open_idx(idx),
+                        // A menuitem currently invoking a showing popover via submenu or `command="toggle-menu"`.
+                        "menuitem" => {
+                            let is_toggle_menu = self.n(idx).parent != NIL
+                                && self.html_local(self.n(idx).parent).is_some_and(|l| &**l == "submenu")
+                                || e.attr("command").is_some_and(|c| c.eq_ignore_ascii_case("toggle-menu"));
+                            if !is_toggle_menu {
+                                return false;
+                            }
+                            let id = self.id_of(idx);
+                            self.popover_invoker_pairs().into_iter().any(|(_, inv)| inv == id)
+                        }
                         _ => false,
                     }
             }
@@ -1162,6 +1223,16 @@ impl Dom {
             AnimatedImage => self.is_animated_image_idx(idx),
             ToolFormActive => self.is_tool_form_active_idx(idx),
             ToolSubmitActive => self.is_tool_submit_active_idx(idx),
+            NavigationSource => self.is_navigation_source_idx(idx),
+            Paused => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).paused,
+            Playing => self.is_html_media_idx(idx) && !self.media_css_state(self.id_of(idx)).paused,
+            Seeking => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).seeking,
+            Buffering => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).buffering,
+            Stalled => self.is_html_media_idx(idx) && self.media_css_state(self.id_of(idx)).stalled,
+            Muted => self.matches_media_muted_idx(idx),
+            VolumeLocked | Future | Past => false,
+            Filtered => self.is_option_filtered_idx(idx),
+            ActiveOption => self.is_active_option_idx(idx),
             HasSlotted(_) => false,
         }
     }
@@ -1192,8 +1263,8 @@ impl Dom {
         if anc == node {
             return true;
         }
-        if !stop_at_select_picker && self.top_layer().is_empty() {
-            return self.shadow_including_inclusive_ancestor(anc, node);
+        if !stop_at_select_picker && self.top_layer().is_empty() && self.shadow_root_count() == 0 {
+            return self.is_inclusive_ancestor(anc, node);
         }
         let mut cur = node;
         loop {
@@ -1202,6 +1273,12 @@ impl Dom {
             }
             if self.n(cur).is_element() && self.top_layer_rank(self.id_of(cur)).is_some() {
                 return false;
+            }
+            if self.shadow_root_count() != 0 {
+                if let Some(slot) = self.find_slot(cur, false) {
+                    cur = slot;
+                    continue;
+                }
             }
             let p = self.n(cur).parent;
             if stop_at_select_picker

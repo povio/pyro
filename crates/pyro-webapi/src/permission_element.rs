@@ -233,8 +233,15 @@ pub(crate) fn invalid_reason(page: &PageDom, el: NodeId) -> &'static str {
         }
     }
     let style = |n: NodeId, property: &str| layout.computed_style_value(&dom, n, property);
+    let display = style(el, "display");
+    let bad_display = !display.is_empty()
+        && display != "none"
+        && !matches!(
+            display.as_str(),
+            "block" | "inline-block" | "flow-root" | "flex" | "inline-flex" | "grid" | "inline-grid" | "inline flow-root"
+        );
     let faint = |v: String| v.parse::<f64>().is_ok_and(|opacity| opacity < 1.0);
-    if faint(style(el, "opacity")) || low_contrast(&layout, &dom, el) {
+    if bad_display || faint(style(el, "opacity")) || low_contrast(&layout, &dom, el) {
         return "style_invalid";
     }
     let mut ancestors = Vec::new();
@@ -491,21 +498,71 @@ fn capture(page: &Rc<PageDom>, s: &Scope<'_>, el: NodeId, kind: &str) {
     }
 }
 
+const VIDEO_CONSTRAINT_KEYS: &[&str] = &[
+    "width", "height", "aspectRatio", "frameRate", "facingMode", "resizeMode", "deviceId", "groupId",
+    "whiteBalanceMode", "exposureMode", "focusMode", "exposureCompensation", "exposureTime",
+    "colorTemperature", "iso", "brightness", "contrast", "saturation", "sharpness",
+    "focusDistance", "pan", "tilt", "zoom", "torch",
+];
+
+const AUDIO_CONSTRAINT_KEYS: &[&str] = &[
+    "sampleRate", "sampleSize", "echoCancellation", "autoGainControl", "noiseSuppression",
+    "voiceIsolation", "latency", "channelCount", "deviceId", "groupId",
+];
+
+/// Sanitizes a `MediaTrackConstraintSet` dictionary to scalar values only (no `{exact}`/`{ideal}`/`advanced`
+/// ranges, and only keys matching the track kind).
+fn sanitize_constraints<'s>(
+    s: &Scope<'s>,
+    dict: pyro_js::Object<'s>,
+    allowed: &[&'static str],
+) -> Result<Value<'s>, JsError> {
+    let out = s.object();
+    for &key in allowed {
+        let v = dict.get_atom(key)?;
+        if v.is_number() || v.is_boolean() || v.is_string() {
+            out.set_atom(key, v)?;
+        }
+    }
+    Ok(out.value())
+}
+
 /// The `getUserMedia` constraints of a click on a `<usermedia>`, `<camera>` or `<microphone>`: a
 /// `<usermedia>` asks for both unless its constraints leave one out (then the missing one is a
 /// plain request), a `<camera>` or `<microphone>` for one track, constrained by its dictionary.
 fn capture_request<'s>(s: &Scope<'s>, kind: &str, dictionary: Option<Value<'s>>) -> Result<Value<'s>, JsError> {
     let request = s.object();
     match kind {
-        "camera" => request.set_atom("video", dictionary.unwrap_or_else(|| s.boolean(true)))?,
-        "microphone" => request.set_atom("audio", dictionary.unwrap_or_else(|| s.boolean(true)))?,
+        "camera" => {
+            let v = match dictionary.and_then(|d| d.as_object()) {
+                Some(d) => sanitize_constraints(s, d, VIDEO_CONSTRAINT_KEYS)?,
+                None => s.boolean(true),
+            };
+            request.set_atom("video", v)?;
+        }
+        "microphone" => {
+            let v = match dictionary.and_then(|d| d.as_object()) {
+                Some(d) => sanitize_constraints(s, d, AUDIO_CONSTRAINT_KEYS)?,
+                None => s.boolean(true),
+            };
+            request.set_atom("audio", v)?;
+        }
         _ => {
-            for name in ["video", "audio"] {
+            for (name, keys) in [("video", VIDEO_CONSTRAINT_KEYS), ("audio", AUDIO_CONSTRAINT_KEYS)] {
                 let given = match dictionary.and_then(|d| d.as_object()) {
                     Some(d) => d.get_atom(name)?,
                     None => s.undefined(),
                 };
-                request.set_atom(name, if given.is_undefined() { s.boolean(true) } else { given })?;
+                let sanitized = if given.is_undefined() || given.is_null() {
+                    s.boolean(true)
+                } else if given.is_boolean() {
+                    given
+                } else if let Some(obj) = given.as_object() {
+                    sanitize_constraints(s, obj, keys)?
+                } else {
+                    s.boolean(true)
+                };
+                request.set_atom(name, sanitized)?;
             }
         }
     }

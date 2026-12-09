@@ -592,3 +592,123 @@ pub enum FieldSizing {
     Fixed,
     Content,
 }
+
+/// Target frame for `nav-up`, `nav-down`, `nav-left`, `nav-right` (CSS UI 4 § 8.2).
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[typed(todo_derive_fields)]
+pub enum NavTarget {
+    Current,
+    Root,
+    TargetName(crate::OwnedStr),
+}
+
+impl ToCss for NavTarget {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        match self {
+            NavTarget::Current => dest.write_str("current"),
+            NavTarget::Root => dest.write_str("root"),
+            NavTarget::TargetName(s) => {
+                cssparser::serialize_string(s, dest)
+            }
+        }
+    }
+}
+
+/// Directional focus navigation value for `nav-up`, `nav-down`, `nav-left`, `nav-right` (CSS UI 4 § 8.2).
+/// https://drafts.csswg.org/css-ui/#nav-dir
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[typed(todo_derive_fields)]
+pub enum NavDir {
+    Auto,
+    Id {
+        id: crate::OwnedStr,
+        target: Option<NavTarget>,
+    },
+}
+
+impl ToCss for NavDir {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        match self {
+            NavDir::Auto => dest.write_str("auto"),
+            NavDir::Id { id, target } => {
+                dest.write_char('#')?;
+                cssparser::serialize_identifier(id, dest)?;
+                if let Some(target) = target {
+                    dest.write_char(' ')?;
+                    target.to_css(dest)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Parse for NavDir {
+    fn parse(
+        _context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+            return Ok(NavDir::Auto);
+        }
+        let token = input.next()?.clone();
+        let id = match token {
+            cssparser::Token::IDHash(ref id) => crate::OwnedStr::from(id.as_ref().to_owned()),
+            _ => {
+                return Err(cssparser::ParseError {
+                    kind: cssparser::ParseErrorKind::Custom(StyleParseErrorKind::UnspecifiedError),
+                })
+            }
+        };
+        let target = input
+            .try_parse(|i| -> Result<NavTarget, ParseError> {
+                let token = i.next()?.clone();
+                match token {
+                    cssparser::Token::Ident(ref ident) if ident.eq_ignore_ascii_case("current") => {
+                        Ok(NavTarget::Current)
+                    }
+                    cssparser::Token::Ident(ref ident) if ident.eq_ignore_ascii_case("root") => {
+                        Ok(NavTarget::Root)
+                    }
+                    cssparser::Token::QuotedString(ref s) => {
+                        Ok(NavTarget::TargetName(crate::OwnedStr::from(s.as_ref().to_owned())))
+                    }
+                    _ => Err(cssparser::ParseError {
+                        kind: cssparser::ParseErrorKind::Custom(StyleParseErrorKind::UnspecifiedError),
+                    }),
+                }
+            })
+            .ok();
+        Ok(NavDir::Id { id, target })
+    }
+}

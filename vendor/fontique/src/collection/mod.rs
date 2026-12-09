@@ -228,6 +228,18 @@ impl Collection {
         self.inner.unregister_font(family, width, style, weight)
     }
 
+    /// Removes all fonts registered for `@font-face` rules owned by `sheet_id`.
+    /// Returns `true` if any font was removed.
+    pub fn unregister_rule_fonts(&mut self, sheet_id: u64) -> bool {
+        self.inner.unregister_rule_fonts(sheet_id)
+    }
+
+    /// Updates `precedence` for registered `@font-face` fonts keyed by `rule_key`.
+    /// Returns `true` if any font's precedence changed.
+    pub fn update_rule_precedences(&mut self, active: &std::collections::HashMap<u64, u64>) -> bool {
+        self.inner.update_rule_precedences(active)
+    }
+
     /// Clears this collection. Un-registers all fonts previously registered via
     /// [`Self::register_fonts`], and unsets all previously-set generic families
     /// and fallbacks. This will not remove any system fonts.
@@ -584,6 +596,51 @@ impl Inner {
             .is_some()
     }
 
+    /// Removes all fonts registered for `@font-face` rules owned by `sheet_id`.
+    /// Returns `true` if any font was removed.
+    pub fn unregister_rule_fonts(&mut self, sheet_id: u64) -> bool {
+        if sheet_id == 0 {
+            return false;
+        }
+        #[cfg(feature = "std")]
+        let removed = if let Some(shared) = &self.shared {
+            let removed = shared.data.lock().unwrap().unregister_rule_fonts(sheet_id);
+            if removed {
+                shared.bump_version();
+            }
+            removed
+        } else {
+            self.data.unregister_rule_fonts(sheet_id)
+        };
+        #[cfg(not(feature = "std"))]
+        let removed = self.data.unregister_rule_fonts(sheet_id);
+        if removed {
+            self.sync_shared();
+        }
+        removed
+    }
+
+    /// Updates `precedence` for registered `@font-face` fonts keyed by `rule_key`.
+    /// Returns `true` if any font's precedence changed.
+    pub fn update_rule_precedences(&mut self, active: &std::collections::HashMap<u64, u64>) -> bool {
+        #[cfg(feature = "std")]
+        let changed = if let Some(shared) = &self.shared {
+            let changed = shared.data.lock().unwrap().update_rule_precedences(active);
+            if changed {
+                shared.bump_version();
+            }
+            changed
+        } else {
+            self.data.update_rule_precedences(active)
+        };
+        #[cfg(not(feature = "std"))]
+        let changed = self.data.update_rule_precedences(active);
+        if changed {
+            self.sync_shared();
+        }
+        changed
+    }
+
     /// Clears this collection. Un-registers all fonts previously registered via
     /// [`Self::register_fonts`], and unsets all previously-set generic families
     /// and fallbacks. This will not remove any system fonts.
@@ -910,6 +967,60 @@ impl CommonData {
         *family = FamilyInfo::new(family_name.clone(), new_fonts);
 
         Some(())
+    }
+
+    fn unregister_rule_fonts(&mut self, sheet_id: u64) -> bool {
+        let mut removed = false;
+        for (id, slot) in self.families.iter_mut() {
+            let Some(family) = slot.as_mut() else {
+                continue;
+            };
+            if !family.fonts().iter().any(|f| f.sheet_id() == sheet_id) {
+                continue;
+            }
+            let Some(name) = self.family_names.get_by_id(*id) else {
+                continue;
+            };
+            let new_fonts = family
+                .fonts()
+                .iter()
+                .filter(|f| f.sheet_id() != sheet_id)
+                .cloned();
+            *family = FamilyInfo::new(name.clone(), new_fonts);
+            removed = true;
+        }
+        removed
+    }
+
+    fn update_rule_precedences(&mut self, active: &std::collections::HashMap<u64, u64>) -> bool {
+        let mut changed = false;
+        for (id, slot) in self.families.iter_mut() {
+            let Some(family) = slot.as_mut() else {
+                continue;
+            };
+            let any_dirty = family.fonts().iter().any(|f| {
+                let key = f.rule_key();
+                key != 0 && active.get(&key).is_some_and(|&p| p != f.precedence())
+            });
+            if !any_dirty {
+                continue;
+            }
+            let Some(name) = self.family_names.get_by_id(*id) else {
+                continue;
+            };
+            let new_fonts = family.fonts().iter().cloned().map(|mut f| {
+                let key = f.rule_key();
+                if key != 0
+                    && let Some(&p) = active.get(&key)
+                {
+                    f.set_precedence(p);
+                }
+                f
+            });
+            *family = FamilyInfo::new(name.clone(), new_fonts);
+            changed = true;
+        }
+        changed
     }
 
     fn clear(&mut self) {

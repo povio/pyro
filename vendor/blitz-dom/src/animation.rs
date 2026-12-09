@@ -101,6 +101,8 @@ pub struct TextKeyframe {
     pub composite: Option<Composite>,
     /// Declarations, as in a `style` attribute.
     pub declarations: String,
+    /// Whether this keyframe's custom property value is `attr()`-tainted.
+    pub attr_tainted: bool,
 }
 
 /// One keyframe effect in effect now.
@@ -228,6 +230,10 @@ pub struct ElementEffects {
     /// pyro: animations in effect on a top-layer element's `::backdrop`: their values go into
     /// the backdrop's style (`ElementData::sampled_backdrop`, paint).
     pub backdrop: Vec<Effect>,
+    /// pyro: animations in effect on the element's `::first-letter`.
+    pub first_letter: Vec<Effect>,
+    /// pyro: animations in effect on the element's `::first-line`.
+    pub first_line: Vec<Effect>,
     /// pyro: animations in effect on an `<option>`'s `::checkmark`.
     pub checkmark: Vec<Effect>,
     /// pyro: animations in effect on a `<select>`'s `::picker-icon`.
@@ -267,6 +273,8 @@ impl ElementEffects {
             && self.current.is_empty()
             && self.marker.is_empty()
             && self.backdrop.is_empty()
+            && self.first_letter.is_empty()
+            && self.first_line.is_empty()
             && self.checkmark.is_empty()
             && self.picker_icon.is_empty()
             && self.pseudos.iter().all(PseudoEffects::is_empty)
@@ -278,6 +286,8 @@ impl ElementEffects {
         self.own()
             .chain(&self.marker)
             .chain(&self.backdrop)
+            .chain(&self.first_letter)
+            .chain(&self.first_line)
             .chain(&self.checkmark)
             .chain(&self.picker_icon)
     }
@@ -353,6 +363,10 @@ struct Sampled {
     marker: Option<AnimationValueMap>,
     /// pyro: the values of the effects on the element's `::backdrop`.
     backdrop: Option<AnimationValueMap>,
+    /// pyro: the values of the effects on the element's `::first-letter`.
+    first_letter: Option<AnimationValueMap>,
+    /// pyro: the values of the effects on the element's `::first-line`.
+    first_line: Option<AnimationValueMap>,
     checkmark: Option<AnimationValueMap>,
     picker_icon: Option<AnimationValueMap>,
     /// pyro: the values of the effects on `::before` and `::after` (animations, transitions).
@@ -478,16 +492,29 @@ impl BaseDocument {
                 }
             }
             let block = keyframe_block(specified, &base);
-            let ids: Vec<_> = block.normal_declaration_iter().map(|d| d.id().to_owned()).collect();
-            if ids.is_empty() && easing.is_none() && composite.is_none() { return; }
-            let locked = ServoArc::new(self.guard.wrap(block));
-            let rules = tree.update_rule_at_level(CascadeLevel::new(CascadeOrigin::Animations), LayerOrder::root(),
-                Some(locked.borrow_arc()), &base_rules, &shared.guards, &mut false).unwrap_or_else(|| base_rules.clone());
-            let computed = cascade_for(node, pseudo, &mut context, rules, &base);
-            let values = ids.into_iter().map(|id| {
-                let id = id.as_borrowed();
-                (id.name().into_owned(), computed.computed_value_to_string(id), base.computed_value_to_string(id))
-            }).collect();
+            let ids: Vec<_> = block
+                .normal_declaration_iter()
+                .map(|d| d.id().to_owned())
+                .filter(|id| match id.as_borrowed() {
+                    PropertyDeclarationId::Custom(name) => !std::ptr::eq(
+                        self.stylist.get_custom_property_registration(name),
+                        style::properties_and_values::rule::Descriptors::unregistered(),
+                    ),
+                    _ => true,
+                })
+                .collect();
+            let values = if ids.is_empty() {
+                Vec::new()
+            } else {
+                let locked = ServoArc::new(self.guard.wrap(block));
+                let rules = tree.update_rule_at_level(CascadeLevel::new(CascadeOrigin::Animations), LayerOrder::root(),
+                    Some(locked.borrow_arc()), &base_rules, &shared.guards, &mut false).unwrap_or_else(|| base_rules.clone());
+                let computed = cascade_for(node, pseudo, &mut context, rules, &base);
+                ids.into_iter().map(|id| {
+                    let id = id.as_borrowed();
+                    (id.name().into_owned(), computed.computed_value_to_string(id), base.computed_value_to_string(id))
+                }).collect()
+            };
             frames.push((offset, easing, composite, values, range));
         };
         if let Some(animation) = &animation {
@@ -504,6 +531,9 @@ impl BaseDocument {
             }
         } else if let Some(css) = generated {
             step(0.0, None, &parse_declarations_at(css, &self.url.url_extra_data()));
+        }
+        if frames.iter().all(|(_, _, _, values, _)| values.is_empty()) {
+            frames.clear();
         }
         Some(frames)
     }
@@ -599,9 +629,9 @@ impl BaseDocument {
                 Keyframes::Css { name:name.clone(),easing:Some(easing.into()),composite:Composite::Replace }
             } else if let Some((_,css)) = generated.filter(|(id,_)| id == name) {
                 *budget = budget.checked_sub(2)?;
-                Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone() },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new()}] }))
+                Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone(),attr_tainted:false },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new(),attr_tainted:false}] }))
             } else { continue; };
-            state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,&mut context,&mut easings)));
+            state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,None,&mut context,&mut easings)));
             state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,iteration_accumulate:0,timeline:None,range_offsets:None});
         }
         if let Some(values) = sample(&state,&mut easings).animations {
@@ -611,6 +641,105 @@ impl BaseDocument {
             }
         }
         Some(style)
+    }
+
+    /// pyro: cascades `effects` at the transitions origin on top of `base` (using `base` as the
+    /// underlying style for `add`/`accumulate` composite and implicit keyframes, so `UA !important`
+    /// declarations still win while normal/author rules are overridden). Returns `None` when none of
+    /// the effects produce an animated value.
+    pub fn cascade_transition_effects(
+        &self,
+        id: NodeId,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        base: &ComputedValues,
+        effects: &[Effect],
+    ) -> Option<ServoArc<ComputedValues>> {
+        if effects.is_empty() {
+            return None;
+        }
+        let node = self.get_node(id)?;
+        let _thread = crate::stylo::LayoutThreadScope::enter();
+        let guard = self.guard.read();
+        let shared = SharedStyleContext {
+            traversal_flags: TraversalFlags::empty(),
+            stylist: &self.stylist,
+            options: GLOBAL_STYLE_DATA.options.clone(),
+            guards: StylesheetGuards::same(&guard),
+            visited_styles_enabled: true,
+            animations: self.animations.clone(),
+            current_time_for_animations: 0.0,
+            snapshot_map: &self.snapshots,
+            registered_speculative_painters: &crate::stylo::RegisteredPaintersImpl,
+        };
+        let mut thread = ThreadLocalStyleContext::new();
+        let mut context = StyleContext { shared: &shared, thread_local: &mut thread };
+        let primary = if pseudo.is_some() {
+            Some(
+                node.primary_styles()
+                    .map(|s| (*s).clone())
+                    .or_else(|| self.resolve_undisplayed_style(id))?,
+            )
+        } else {
+            None
+        };
+        let pseudo_info = pseudo.and_then(|p| primary.clone().map(|prim| (p.clone(), prim)));
+        let base_key = BaseKey {
+            rules: base.rules().clone(),
+            parent: 0,
+            base_style: ServoArc::new(base.clone()),
+            siblings: SiblingDependency::capture(base.flags, node, &mut context.thread_local.tree_counting_caches),
+            pseudo: pseudo_info.clone(),
+        };
+        let mut easings = FxHashMap::default();
+        let mut map = AnimationValueMap::default();
+        for effect in effects {
+            let resolved = resolve(self, node, &base_key, &effect.keyframes, None, &mut context, &mut easings);
+            let progress = match &effect.easing {
+                Some(text) => match easing(&mut easings, text) {
+                    Some(f) => calculate(&f, effect.progress, effect.before),
+                    None => effect.progress,
+                },
+                None => effect.progress,
+            };
+            for (i, (property, prop_base)) in resolved.properties.iter().enumerate() {
+                let underlying = map.get(property).cloned().or_else(|| prop_base.clone());
+                if let Some(value) = sample_property(
+                    &resolved,
+                    i,
+                    progress,
+                    underlying.as_ref(),
+                    effect.composite,
+                    effect.iteration_accumulate,
+                    effect.before,
+                    effect.range_offsets.as_deref(),
+                ) {
+                    map.insert(property.clone(), value);
+                }
+            }
+        }
+        if map.is_empty() {
+            return None;
+        }
+        let block = ServoArc::new(self.guard.wrap(PropertyDeclarationBlock::from_animation_value_map(&map)));
+        let rule_tree = shared.stylist.rule_tree();
+        let rules = rule_tree.remove_transition_rule_if_applicable(base.rules());
+        let rules = rule_tree
+            .update_rule_at_level(
+                CascadeLevel::new(CascadeOrigin::Transitions),
+                LayerOrder::root(),
+                Some(block.borrow_arc()),
+                &rules,
+                &shared.guards,
+                &mut false,
+            )
+            .unwrap_or(rules);
+        Some(cascade_for(
+            node,
+            pseudo_info.as_ref().map(|(p, prim)| (p, prim)),
+            &mut context,
+            rules,
+            base,
+        ))
     }
     /// Replaces the document's sampled animations: the effects of each element
     /// in effect now (an element left out has none). Elements whose sampled
@@ -815,10 +944,21 @@ impl BaseDocument {
     /// style now: the before-change style of a pseudo-element that had no box. `None`: no
     /// `@starting-style` rule applies to it, or it has no style.
     pub fn pseudo_starting_style(&self, id: crate::NodeId, pseudo: u8) -> Option<ServoArc<ComputedValues>> {
-        let which = PSEUDOS.get(usize::from(pseudo.checked_sub(1)?))?;
         let node = self.nodes.get(id)?;
         let primary = node.primary_styles().map(|s| (*s).clone())?;
-        let style = node.borrow_data()?.styles.pseudos.get(which).cloned()?;
+        let (which, style) = if pseudo == 4 {
+            let which = &style::selector_parser::PseudoElement::Backdrop;
+            let style = self.pseudo_element_style_in_tree(id, which, false, false)?;
+            (which, style)
+        } else if pseudo == 5 {
+            let which = &style::selector_parser::PseudoElement::PickerSelect;
+            let style = self.pseudo_element_style_in_tree(id, which, false, false)?;
+            (which, style)
+        } else {
+            let which = PSEUDOS.get(usize::from(pseudo.checked_sub(1)?))?;
+            let style = node.borrow_data()?.styles.pseudos.get(which).cloned()?;
+            (which, style)
+        };
         if !style::rule_tree::RuleTree::has_starting_style(style.rules()) {
             return None;
         }
@@ -932,10 +1072,49 @@ impl BaseDocument {
                         node,
                         &base,
                         &keyframes,
+                        None,
                         &mut context,
                         &mut state.easings,
                     );
                     element.resolved.push((keyframes, resolved));
+                }
+                let mut var_resolved: Vec<(Keyframes, Resolved)> = Vec::new();
+                let has_animated_custom = element.resolved.iter().any(|(_, r)| {
+                    r.properties
+                        .iter()
+                        .any(|(p, _)| matches!(p.as_borrowed(), PropertyDeclarationId::Custom(..)))
+                });
+                if has_animated_custom
+                    && element.effects.own().any(|e| keyframes_has_var(self, node, &e.keyframes, &shared))
+                {
+                    let pre = sample_with_overrides(element, &[], &mut state.easings);
+                    let mut custom_block = PropertyDeclarationBlock::new();
+                    for map in [&pre.transitions, &pre.animations].into_iter().flatten() {
+                        for (prop_id, anim_val) in map {
+                            if let PropertyDeclarationId::Custom(..) = prop_id.as_borrowed() {
+                                custom_block.push(anim_val.uncompute(), Importance::Normal);
+                            }
+                        }
+                    }
+                    if custom_block.any_normal() {
+                        for effect in element.effects.own() {
+                            if !keyframes_has_var(self, node, &effect.keyframes, &shared)
+                                || var_resolved.iter().any(|(k, _)| *k == effect.keyframes)
+                            {
+                                continue;
+                            }
+                            let resolved = resolve(
+                                self,
+                                node,
+                                &base,
+                                &effect.keyframes,
+                                Some(&custom_block),
+                                &mut context,
+                                &mut state.easings,
+                            );
+                            var_resolved.push((effect.keyframes.clone(), resolved));
+                        }
+                    }
                 }
                 // pyro: the keyframes of the effects on `::before`/`::after`, against the
                 // pseudo-element's style without the values sampled into it.
@@ -1013,7 +1192,7 @@ impl BaseDocument {
                         if ps.resolved.iter().any(|(k, _)| *k == keyframes) {
                             continue;
                         }
-                        let resolved = resolve(self, node, &base, &keyframes, &mut context, &mut state.easings);
+                        let resolved = resolve(self, node, &base, &keyframes, None, &mut context, &mut state.easings);
                         ps.resolved.push((keyframes, resolved));
                     }
                 }
@@ -1049,12 +1228,12 @@ impl BaseDocument {
                             if ps.resolved.iter().any(|(k, _)| *k == keyframes) {
                                 continue;
                             }
-                            let resolved = resolve(self, node, &base, &keyframes, &mut context, &mut state.easings);
+                            let resolved = resolve(self, node, &base, &keyframes, None, &mut context, &mut state.easings);
                             ps.resolved.push((keyframes, resolved));
                         }
                     }
                 }
-                let sampled = sample(element, &mut state.easings);
+                let sampled = sample_with_overrides(element, &var_resolved, &mut state.easings);
                 if sampled != element.sampled {
                     element.sampled = sampled;
                     restyle.push(*id);
@@ -1093,6 +1272,18 @@ impl BaseDocument {
             values
         }));
         let backdrop = block(sampled.backdrop);
+        let restrict = |map: Option<AnimationValueMap>, pseudo: style::selector_parser::PseudoElement| {
+            block(map.map(|mut values| {
+                let restriction = pseudo.property_restriction();
+                values.retain(|property, _| match property.as_borrowed() {
+                    PropertyDeclarationId::Longhand(id) => id.flags().contains(restriction),
+                    PropertyDeclarationId::Custom(..) => true,
+                });
+                values
+            }))
+        };
+        let first_letter = restrict(sampled.first_letter, style::selector_parser::PseudoElement::FirstLetter);
+        let first_line = restrict(sampled.first_line, style::selector_parser::PseudoElement::FirstLine);
         let checkmark = block(sampled.checkmark);
         let picker_icon = block(sampled.picker_icon);
         let [(before_a, before_t), (after_a, after_t)] = sampled.pseudos;
@@ -1108,6 +1299,37 @@ impl BaseDocument {
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
         }
+        let Some(data) = node.element_data_mut() else {
+            return;
+        };
+        let mut first_letter_changed = false;
+        let mut first_line_changed = false;
+        if data.sampled_first_letter().is_some() || first_letter.is_some() {
+            first_letter_changed = true;
+            data.rare_mut().sampled_first_letter = first_letter;
+            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
+            node.mark_damaged();
+        }
+        let Some(data) = node.element_data_mut() else {
+            return;
+        };
+        if data.sampled_first_line().is_some() || first_line.is_some() {
+            first_line_changed = true;
+            data.rare_mut().sampled_first_line = first_line;
+            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
+            node.mark_damaged();
+        }
+        if first_letter_changed {
+            self.first_letter_styles = true;
+            crate::layout::first_letter::style_changed(self, id);
+        }
+        if first_line_changed {
+            self.first_line_styles = true;
+            crate::layout::first_line::style_changed(self, id);
+        }
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
         let Some(data) = node.element_data_mut() else {
             return;
         };
@@ -1141,9 +1363,6 @@ impl BaseDocument {
                 }
             }
         }
-        if sync_select_pseudos {
-            crate::layout::construct::sync_base_select_pseudos(self, id);
-        }
         let Some(node) = self.nodes.get_mut(id) else {
             return;
         };
@@ -1175,7 +1394,14 @@ impl BaseDocument {
             node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
+            sync_select_pseudos = true;
         }
+        if sync_select_pseudos {
+            crate::layout::construct::sync_base_select_pseudos(self, id);
+        }
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
         let Some(data) = node.element_data_mut() else {
             return;
         };
@@ -1446,6 +1672,14 @@ fn keyframe_block(
     block: &PropertyDeclarationBlock,
     base: &ComputedValues,
 ) -> PropertyDeclarationBlock {
+    keyframe_block_with(block, base, false)
+}
+
+fn keyframe_block_with(
+    block: &PropertyDeclarationBlock,
+    base: &ComputedValues,
+    attr_tainted: bool,
+) -> PropertyDeclarationBlock {
     let mut out = PropertyDeclarationBlock::new();
     for declaration in block.normal_declaration_iter() {
         if let PropertyDeclarationId::Longhand(id) = declaration.id() {
@@ -1453,12 +1687,52 @@ fn keyframe_block(
                 continue;
             }
         }
-        out.push(
-            declaration.to_physical(base.writing_mode),
-            Importance::Normal,
-        );
+        let mut physical = declaration.to_physical(base.writing_mode);
+        if attr_tainted {
+            if let PropertyDeclaration::Custom(c) = &mut physical {
+                if let style::properties::CustomDeclarationValue::Unparsed(u) = &mut c.value {
+                    ServoArc::make_mut(u).explicitly_attr_tainted = true;
+                }
+            }
+        }
+        out.push(physical, Importance::Normal);
     }
     out
+}
+
+fn keyframes_has_var(
+    doc: &BaseDocument,
+    node: &Node,
+    keyframes: &Keyframes,
+    shared: &SharedStyleContext<'_>,
+) -> bool {
+    let contains_var = |s: &str| s.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var("));
+    match keyframes {
+        Keyframes::Text(text) => text.frames.iter().any(|f| contains_var(&f.declarations)),
+        Keyframes::Css { name, .. } => {
+            let animation = match animation_name_scope(doc, node) {
+                Some(scope) => shared.stylist.lookup_keyframes_scoped(name, scope, node),
+                None => shared.stylist.lookup_keyframes(name, node),
+            };
+            animation.is_some_and(|a| {
+                let guard = &shared.guards.author;
+                a.steps.iter().chain(a.steps_with_range_name.iter()).any(|step| {
+                    matches!(
+                        &step.value,
+                        KeyframesStepValue::Declarations { block }
+                            if block.read_with(guard).normal_declaration_iter().any(|d| match d {
+                                PropertyDeclaration::WithVariables(_) => true,
+                                PropertyDeclaration::Custom(c) => matches!(
+                                    &c.value,
+                                    style::properties::CustomDeclarationValue::Unparsed(u) if contains_var(&u.css)
+                                ),
+                                _ => false,
+                            })
+                    )
+                })
+            })
+        }
+    }
 }
 
 /// `keyframes` resolved for `node` against `base`.
@@ -1467,6 +1741,7 @@ fn resolve<'a>(
     node: &'a Node,
     base: &BaseKey,
     keyframes: &Keyframes,
+    var_custom: Option<&PropertyDeclarationBlock>,
     context: &mut StyleContext<'_, &'a Node>,
     easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
 ) -> Resolved {
@@ -1563,9 +1838,10 @@ fn resolve<'a>(
             implicit_easing = None;
             let url = doc.url.url_extra_data();
             for frame in &text.frames {
-                let block = keyframe_block(
+                let block = keyframe_block_with(
                     &parse_declarations_at(&frame.declarations, &url),
                     &base.base_style,
+                    frame.attr_tainted,
                 );
                 let easing = frame
                     .easing
@@ -1613,8 +1889,16 @@ fn resolve<'a>(
                     }
                     _ => None,
                 });
+                let mut decls = block.clone();
+                if let Some(extra) = var_custom {
+                    for d in extra.normal_declaration_iter() {
+                        if !decls.contains(d.id()) {
+                            decls.push(d.clone(), Importance::Normal);
+                        }
+                    }
+                }
                 let locked: ServoArc<Locked<PropertyDeclarationBlock>> =
-                    ServoArc::new(doc.guard.wrap(block));
+                    ServoArc::new(doc.guard.wrap(decls));
                 let mut important_rules_changed = false;
                 let rules = rule_tree
                     .update_rule_at_level(
@@ -1669,9 +1953,17 @@ fn composite_of(c: style::values::specified::animation::AnimationComposition) ->
     }
 }
 
-/// The element's values now: its effects sampled with their resolved keyframes.
 fn sample(
     element: &ElementState,
+    easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
+) -> Sampled {
+    sample_with_overrides(element, &[], easings)
+}
+
+/// The element's values now: its effects sampled with their resolved keyframes.
+fn sample_with_overrides(
+    element: &ElementState,
+    var_resolved: &[(Keyframes, Resolved)],
     easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>,
 ) -> Sampled {
     let level_of = |all: &[(Keyframes, Resolved)], effects: &[Effect], easings: &mut FxHashMap<Arc<str>, Option<TimingFunction>>| {
@@ -1680,9 +1972,10 @@ fn sample(
         }
         let mut map = AnimationValueMap::default();
         for effect in effects {
-            let Some((_, resolved)) = all
+            let Some((_, resolved)) = var_resolved
                 .iter()
                 .find(|(k, _)| *k == effect.keyframes)
+                .or_else(|| all.iter().find(|(k, _)| *k == effect.keyframes))
             else {
                 continue;
             };
@@ -1742,6 +2035,8 @@ fn sample(
         transitions: level(&element.effects.transitions, easings),
         marker: level(&element.effects.marker, easings),
         backdrop: level(&element.effects.backdrop, easings),
+        first_letter: level(&element.effects.first_letter, easings),
+        first_line: level(&element.effects.first_line, easings),
         checkmark: level(&element.effects.checkmark, easings),
         picker_icon: level(&element.effects.picker_icon, easings),
         pseudos: [pseudo(0, easings), pseudo(1, easings)],
@@ -1778,6 +2073,7 @@ fn sample_property(
         offset: f64,
         easing: Option<&'a TimingFunction>,
         value: AnimationValue,
+        composite: Option<Composite>,
     }
     let compose = |value: &AnimationValue, composite: Composite| -> AnimationValue {
         let procedure = match composite {
@@ -1806,7 +2102,8 @@ fn sample_property(
             Some(Frame {
                 offset,
                 easing: f.easing.as_ref(),
-                value: compose(value, f.composite.unwrap_or(effect_composite)),
+                value: value.clone(),
+                composite: Some(f.composite.unwrap_or(effect_composite)),
             })
         })
         .collect();
@@ -1828,6 +2125,7 @@ fn sample_property(
                 offset: 0.0,
                 easing: resolved.implicit_easing.as_ref(),
                 value,
+                composite: None,
             },
         );
     }
@@ -1840,6 +2138,7 @@ fn sample_property(
                 offset: 1.0,
                 easing: resolved.implicit_easing.as_ref(),
                 value,
+                composite: None,
             },
         );
     }
@@ -1860,6 +2159,11 @@ fn sample_property(
                     f.value = value;
                 }
             }
+        }
+    }
+    for f in frames.iter_mut() {
+        if let Some(c) = f.composite {
+            f.value = compose(&f.value, c);
         }
     }
     let at = |offset: f64| frames.iter().filter(|f| f.offset == offset).count();

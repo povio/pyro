@@ -307,9 +307,15 @@ impl Dom {
     /// entry `auto`) is `auto_width`, the image's concrete width in CSS px; `None` leaves the
     /// `auto` entry out, as for an image that is not lazy.
     pub fn picture_candidate_auto(&self, img: NodeId, viewport: &Viewport, auto_width: Option<f64>) -> Option<Candidate> {
+        self.picture_candidate_auto_2d(img, viewport, auto_width.map(|w| (w, None)))
+    }
+
+    /// [`Dom::picture_candidate`] where `sizes="auto"` of a lazy-loaded `<img>` uses
+    /// `(auto_width, cover_height)` (using `FitMode::Cover` when `object-fit: cover`).
+    pub fn picture_candidate_auto_2d(&self, img: NodeId, viewport: &Viewport, auto_size: Option<(f64, Option<f64>)>) -> Option<Candidate> {
         let i = self.check(img).ok()?;
         let lazy = self.n(i).element().and_then(|e| e.attr_local(&markup5ever::local_name!("loading"))).is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
-        let auto = auto_width.filter(|_| lazy);
+        let auto = auto_size.filter(|_| lazy);
         let parent = self.n(i).parent;
         let html =
             |idx: u32, local: &str| self.n(idx).element().is_some_and(|e| e.is_html() && &*e.name.local == local);
@@ -361,7 +367,7 @@ impl Dom {
 
     /// The candidate the `<img>`'s own `srcset` selects; its `src` counts as
     /// a 1x candidate when the set has no 1x one and no width descriptors.
-    fn own_srcset_source(&self, img: u32, viewport: &Viewport, auto: Option<f64>) -> Option<Candidate> {
+    fn own_srcset_source(&self, img: u32, viewport: &Viewport, auto: Option<(f64, Option<f64>)>) -> Option<Candidate> {
         let e = self.n(img).element()?;
         let srcset = e.attr_local(&markup5ever::local_name!("srcset"))?;
         let size = parse_source_size_auto(e.attr_local(&markup5ever::local_name!("sizes")), viewport, auto);
@@ -448,18 +454,25 @@ fn element_attr_aspect_ratio(e: &crate::node::ElementData) -> Option<f64> {
 /// [`source_size`] with HTML's `auto`: a first entry `auto` is `auto` (the lazy image's concrete
 /// width) when given, else left out.
 pub fn source_size_auto(sizes: Option<&str>, viewport: &Viewport, auto: Option<f64>) -> f64 {
-    parse_source_size_auto(sizes, viewport, auto).fallback_width()
+    parse_source_size_auto(sizes, viewport, auto.map(|w| (w, None))).fallback_width()
 }
 
 pub fn source_size(sizes: Option<&str>, viewport: &Viewport) -> f64 {
     parse_source_size(sizes, viewport).fallback_width()
 }
 
-fn parse_source_size_auto(sizes: Option<&str>, viewport: &Viewport, auto: Option<f64>) -> ParsedSourceSize {
+fn parse_source_size_auto(sizes: Option<&str>, viewport: &Viewport, auto: Option<(f64, Option<f64>)>) -> ParsedSourceSize {
     let Some(sizes) = sizes else { return parse_source_size(None, viewport) };
     let entries = split_top_level_commas(sizes);
     if entries.first().is_some_and(|first| first.trim().eq_ignore_ascii_case("auto")) {
-        if let Some(width) = auto {
+        if let Some((width, cover_height)) = auto {
+            if let Some(height) = cover_height {
+                return ParsedSourceSize::Fit {
+                    fit: FitMode::Cover,
+                    width: width.max(0.0),
+                    height: height.max(0.0),
+                };
+            }
             return ParsedSourceSize::Width(width.max(0.0));
         }
         let rest = entries[1..].join(",");
@@ -671,6 +684,14 @@ pub(crate) fn sizes_device(viewport: &Viewport) -> style::device::Device {
                 _ => style::queries::values::PrefersColorScheme::Light,
             },
             prefers_reduced_motion: viewport.reduced_motion,
+            prefers_reduced_transparency: viewport.reduced_transparency,
+            prefers_reduced_data: viewport.reduced_data,
+            prefers_contrast: match viewport.contrast {
+                crate::media::ContrastPref::NoPreference => style::servo::media_features::PrefersContrast::NoPreference,
+                crate::media::ContrastPref::More => style::servo::media_features::PrefersContrast::More,
+                crate::media::ContrastPref::Less => style::servo::media_features::PrefersContrast::Less,
+                crate::media::ContrastPref::Custom => style::servo::media_features::PrefersContrast::Custom,
+            },
             device_posture_folded: viewport.device_posture_folded,
             forced_colors: if viewport.forced_colors {
                 style::values::specified::color::ForcedColors::Active

@@ -471,15 +471,26 @@ impl HttpCache {
     }
 
     /// Removes the responses of `url`'s origin (`Clear-Site-Data: "cache"`).
-    pub fn clear_origin(&mut self, url: &Url) {
+    /// Removes the responses of `url`'s origin in `partition` (`Clear-Site-Data: "cache"`
+    /// partitioned by top-level site and ancestor cross-site bit).
+    pub fn clear_origin_in_partition(&mut self, url: &Url, partition: Option<&str>) {
         let origin = url.origin();
         let bytes = &mut self.bytes;
         self.entries.retain(|key, variants| {
-            let keep = Url::parse(key).map_or(true, |k| k.origin() != origin);
-            if !keep {
-                *bytes -= variants.iter().map(|e| e.size).sum::<usize>();
+            if Url::parse(key).is_ok_and(|k| k.origin() == origin) {
+                let mut removed = 0usize;
+                variants.retain(|e| {
+                    let drop_it = e.partition.as_deref() == partition;
+                    if drop_it {
+                        removed += e.size;
+                    }
+                    !drop_it
+                });
+                *bytes -= removed;
+                !variants.is_empty()
+            } else {
+                true
             }
-            keep
         });
         self.prune_nvs();
     }
@@ -675,6 +686,42 @@ impl HttpCache {
                 self.nvs_index.remove(path);
             }
         }
+    }
+
+    /// Whether a final response to `method` for `url` may be stored (RFC 9111 §3).
+    pub fn storable_request(
+        &self,
+        method: &http::Method,
+        url: &Url,
+        status: StatusCode,
+        response: &HeaderMap,
+        request: &HeaderMap,
+        mode: CacheMode,
+    ) -> bool {
+        if *method == http::Method::GET {
+            return self.storable(status, response, request, mode);
+        }
+        if !matches!(*method, http::Method::POST | http::Method::PATCH) || self.shared {
+            return false;
+        }
+        // RFC 9111 §3 / §4.4: responses to POST/PATCH may only be stored (for subsequent GET/HEAD)
+        // when they include explicit freshness information AND a `Content-Location` that resolves
+        // to the same URI as the effective request URI (ignoring fragments).
+        let Some(cl_raw) = response.get(header::CONTENT_LOCATION).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let Ok(mut cl) = url.join(cl_raw.trim()) else {
+            return false;
+        };
+        cl.set_fragment(None);
+        let mut req_uri = url.clone();
+        req_uri.set_fragment(None);
+        if cl != req_uri {
+            return false;
+        }
+        let resp = Directives::parse(response, false);
+        let explicit = resp.max_age.is_some() || response.contains_key(header::EXPIRES);
+        explicit && self.storable(status, response, request, mode)
     }
 
     /// Whether a final response may be stored (RFC 9111 §3, plus the scope above).

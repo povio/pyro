@@ -432,15 +432,31 @@ impl DocumentMutator<'_> {
         if !is_lp_state(name) {
             return;
         }
+        let bits = crate::has_invalidation::pyro_state_bits(value);
+        let focused = bits.contains(ElementState::FOCUS);
+        if focused && self.doc.focus_node_id != Some(node_id) {
+            self.doc.focus_node_id = Some(node_id);
+            self.doc.cv_scroll = None;
+            if !self.doc.cv_auto.is_empty() {
+                self.doc.nodes[node_id].mark_ancestors_dirty();
+            }
+        } else if !focused && self.doc.focus_node_id == Some(node_id) {
+            self.doc.focus_node_id = None;
+            self.doc.cv_scroll = None;
+            if !self.doc.cv_auto.is_empty() {
+                self.doc.nodes[node_id].mark_ancestors_dirty();
+            }
+        }
         let node = &mut self.doc.nodes[node_id];
         let Some(el) = node.element_data() else { return };
         if el.name.local != local_name!("select") {
             return;
         }
-        let open = crate::has_invalidation::pyro_state_bits(value).contains(ElementState::OPEN);
+        let open = bits.contains(ElementState::OPEN);
         if el.element_state.contains(ElementState::OPEN) != open {
             node.insert_damage(ALL_DAMAGE);
             node.mark_ancestors_dirty();
+            node.mark_damaged();
         }
     }
 
@@ -747,7 +763,14 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("object", "data")
             // pyro: an `<object>`'s image (`load_image`).
             || (tag, attr) == tag_and_attr!("object", "type")
+            || (engine && *tag == local_name!("object") && &**attr == "state")
         {
+            if engine {
+                let node = &mut self.doc.nodes[node_id];
+                node.clear_layout_cache();
+                node.insert_damage(ALL_DAMAGE);
+                node.mark_ancestors_dirty();
+            }
             self.load_image(node_id);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
@@ -1094,6 +1117,28 @@ impl DocumentMutator<'_> {
         self.mutations_occurred |= node_is_in_document;
     }
 
+    /// Sets the OffscreenCanvas placeholder intrinsic size on a `<canvas>` element.
+    pub fn set_canvas_placeholder_size(&mut self, node_id: NodeId, size: Option<(u32, u32)>) -> bool {
+        let Some(el) = self.doc.nodes[node_id].element_data_mut() else {
+            return false;
+        };
+        let current = el.canvas_data().and_then(|c| c.placeholder_size);
+        if current == size {
+            return false;
+        }
+        if let Some(canvas) = el.canvas_data_mut() {
+            canvas.placeholder_size = size;
+        } else if let Some(s) = size {
+            el.special_data = SpecialElementData::Canvas(Box::new(CanvasData {
+                custom_paint_source_id: 0,
+                placeholder_size: Some(s),
+            }));
+        }
+        self.doc.nodes[node_id].insert_damage(ALL_DAMAGE);
+        self.mutations_occurred |= self.doc.nodes[node_id].flags.is_in_document();
+        true
+    }
+
     /// Remove the node from it's parent but don't drop it
     pub fn remove_node(&mut self, node_id: NodeId) {
         // A removed element inside a `:has()` argument changes its anchors.
@@ -1105,6 +1150,7 @@ impl DocumentMutator<'_> {
         self.process_removed_subtree(node_id);
         self.doc.unlist_hoisted_leaving(node_id);
 
+        let child_index = self.doc.nodes[node_id].child_index();
         let node = &mut self.doc.nodes[node_id];
 
         // Update child_idx values
@@ -1112,8 +1158,12 @@ impl DocumentMutator<'_> {
             self.mutations_occurred |= node_is_in_document;
             let parent = &mut self.doc.nodes[parent_id];
             parent.insert_damage(CHILDREN_CHANGED);
-            let index = parent.index_of_child(node_id).unwrap_or(0);
-            parent.children.retain(|id| *id != node_id);
+            let index = child_index.unwrap_or(0);
+            if parent.children.get(index) == Some(&node_id) {
+                parent.children.remove(index);
+            } else {
+                parent.children.retain(|id| *id != node_id);
+            }
             if node_is_in_document {
                 let removed_element = self.doc.nodes[node_id].is_element();
                 self.restyle_for_child_list_change(parent_id, index..index, removed_element);
@@ -1320,6 +1370,29 @@ impl DocumentMutator<'_> {
         node.mark_ancestors_dirty();
     }
 
+    fn restyle_shadow_parts(&mut self, host_id: NodeId) {
+        let mut stack = self.doc.nodes[host_id].children.clone();
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.doc.nodes.get(id) else { continue };
+            if node.is_assigned_slot() {
+                continue;
+            }
+            let is_part = node
+                .element_data()
+                .is_some_and(|e| e.attr(local_name!("part")).is_some());
+            let has_exportparts = node.is_shadow_host()
+                && node
+                    .element_data()
+                    .is_some_and(|e| e.attr(local_name!("exportparts")).is_some());
+            if !node.is_shadow_host() || has_exportparts {
+                stack.extend_from_slice(&node.children);
+            }
+            if is_part {
+                self.doc.nodes[id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            }
+        }
+    }
+
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
         // pyro: `exportparts` changes which `::part()` rules match descendants in nested shadow trees.
         if &**attr == "exportparts" {
@@ -1330,6 +1403,12 @@ impl DocumentMutator<'_> {
                 }
                 node.mark_ancestors_dirty();
             }
+        }
+        // pyro: `::part()` rules in an outer tree can read attributes from the shadow host via
+        // `attr()`, so an attribute change on a shadow host may invalidate `[part]` elements
+        // inside its shadow root (and nested shadow roots via `exportparts`).
+        if self.doc.nodes[node_id].is_shadow_host() && self.doc.nodes[node_id].flags.is_in_document() {
+            self.restyle_shadow_parts(node_id);
         }
         // pyro: an operator's `lspace`, `rspace` and `form` decide the spacing of its embellished
         // operator, which may be an ancestor (`mathml_operator`).
@@ -1428,20 +1507,26 @@ impl DocumentMutator<'_> {
         // Mark ancestors dirty so the style traversal visits this subtree.
         node.mark_ancestors_dirty();
         if let Some(parent_id) = picture_parent {
-            if self.doc.nodes[parent_id]
-                .data
-                .is_element_with_tag_name(&local_name!("picture"))
-            {
-                let children = self.doc.nodes[parent_id].children.clone();
-                for child_id in children {
-                    if self.doc.nodes[child_id]
-                        .data
-                        .is_element_with_tag_name(&local_name!("img"))
-                    {
-                        self.doc.nodes[child_id].set_restyle_hint(RestyleHint::restyle_subtree());
-                        self.doc.nodes[child_id].mark_damaged();
-                    }
+            self.restyle_picture_images(parent_id);
+        }
+    }
+
+    fn restyle_picture_images(&mut self, parent_id: NodeId) {
+        if !self.doc.nodes[parent_id]
+            .data
+            .is_element_with_tag_name(&local_name!("picture"))
+        {
+            return;
+        }
+        let children = self.doc.nodes[parent_id].children.clone();
+        for child_id in children {
+            let child = &mut self.doc.nodes[child_id];
+            if child.data.is_element_with_tag_name(&local_name!("img")) {
+                if let Some(element) = child.element_data_mut() {
+                    element.attrs.forget_presentational_hints();
                 }
+                child.set_restyle_hint(RestyleHint::restyle_subtree());
+                child.mark_damaged();
             }
         }
     }
@@ -1546,14 +1631,36 @@ impl DocumentMutator<'_> {
             // argument's `:nth-child()`, `:first-child` or `:last-child`
             // (`invalidate_relative_selectors_for_ts_state`); the inserted children are
             // covered by their own insertion.
+            let used_ts = self.doc.relative_ts_state_dependencies();
             let positional = TSStateForInvalidation::NTH
                 | TSStateForInvalidation::NTH_EDGE_FIRST
                 | TSStateForInvalidation::NTH_EDGE_LAST;
-            for id in parent.children[..changed.start]
-                .iter()
-                .chain(&parent.children[changed.end..])
-            {
-                self.doc.invalidate_relative_selectors_for_ts_state(*id, positional);
+            if used_ts.intersects(positional) {
+                if used_ts.contains(TSStateForInvalidation::NTH) {
+                    for id in parent.children[..changed.start]
+                        .iter()
+                        .chain(&parent.children[changed.end..])
+                    {
+                        self.doc.invalidate_relative_selectors_for_ts_state(*id, positional);
+                    }
+                } else {
+                    if used_ts.contains(TSStateForInvalidation::NTH_EDGE_FIRST) {
+                        if let Some(first) = parent.children.iter().copied().find(is_element) {
+                            self.doc.invalidate_relative_selectors_for_ts_state(
+                                first,
+                                TSStateForInvalidation::NTH_EDGE_FIRST,
+                            );
+                        }
+                    }
+                    if used_ts.contains(TSStateForInvalidation::NTH_EDGE_LAST) {
+                        if let Some(last) = parent.children.iter().rev().copied().find(is_element) {
+                            self.doc.invalidate_relative_selectors_for_ts_state(
+                                last,
+                                TSStateForInvalidation::NTH_EDGE_LAST,
+                            );
+                        }
+                    }
+                }
             }
         } else {
             let children = mem::take(&mut self.doc.nodes[parent_id].children);
@@ -1634,16 +1741,7 @@ impl DocumentMutator<'_> {
             self.doc.invalidate_slot_dependents(parent_id);
         }
         if is_picture {
-            let children = self.doc.nodes[parent_id].children.clone();
-            for child_id in children {
-                if self.doc.nodes[child_id]
-                    .data
-                    .is_element_with_tag_name(&local_name!("img"))
-                {
-                    self.doc.nodes[child_id].set_restyle_hint(RestyleHint::restyle_subtree());
-                    self.doc.nodes[child_id].mark_damaged();
-                }
-            }
+            self.restyle_picture_images(parent_id);
         }
     }
 
@@ -2416,6 +2514,8 @@ impl<'doc> DocumentMutator<'doc> {
         if self.doc.remove_shadow_stylesheet(node_id) {
             return;
         }
+        self.doc.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
+        self.doc.adopted_stylesheets.remove(&node_id);
         let guard = self.doc.guard.read();
         self.doc.stylist.remove_stylesheet(stylesheet, &guard);
         self.doc
@@ -2653,6 +2753,7 @@ impl<'doc> DocumentMutator<'doc> {
                 self.recompute_is_animating = true;
                 let canvas_data = SpecialElementData::Canvas(Box::new(CanvasData {
                     custom_paint_source_id,
+                    placeholder_size: None,
                 }));
                 node.element_data_mut().unwrap().special_data = canvas_data;
             }

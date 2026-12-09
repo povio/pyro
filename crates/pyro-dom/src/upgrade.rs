@@ -145,6 +145,20 @@ impl Dom {
         std::mem::take(&mut self.upgrades.queued)
     }
 
+    /// Takes only `Created` upgrade reactions (keeping `Connected` candidates queued).
+    pub fn take_created_upgrade_reactions(&mut self) -> Vec<UpgradeCandidate> {
+        let mut created = Vec::new();
+        let mut rest = Vec::new();
+        for item in std::mem::take(&mut self.upgrades.queued) {
+            match item {
+                UpgradeCandidate::Created { .. } => created.push(item),
+                UpgradeCandidate::Connected(_) => rest.push(item),
+            }
+        }
+        self.upgrades.queued = rest;
+        created
+    }
+
     /// Put back reactions a caller took but could not run yet, ahead of any
     /// queued since, keeping their order.
     pub fn requeue_upgrade_reactions(&mut self, mut items: Vec<UpgradeCandidate>) {

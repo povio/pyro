@@ -519,6 +519,7 @@ pub(crate) fn bind(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
             }
             page.flush_mutation_events(Some(s));
             page.update_render_blocking();
+            crate::custom::run_created_upgrades(&page);
             crate::custom::run_reactions(&page);
             crate::custom::run_upgrades(&page);
             crate::css_modules::drain_shadow_adopted(&page);
@@ -607,6 +608,7 @@ fn hook_pending_slow(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> b
         || dom.has_changed_popovers()
         || dom.has_removed_fullscreen()
         || dom.has_details_toggles()
+        || dom.has_closed_dialogs()
         || dom.has_pending_shadow_adopted()
         || dom.has_media_events()
         || dom.has_pending_resource_hook()

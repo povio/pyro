@@ -24,3 +24,8 @@ pub type Content = generics::GenericContent<Image>;
 
 /// A computed content item.
 pub type ContentItem = generics::GenericContentItem<Image>;
+
+/// A computed value for the `bookmark-level` property.
+pub type BookmarkLevel = generics::GenericBookmarkLevel<crate::values::computed::PositiveInteger>;
+
+pub use generics::BookmarkState;

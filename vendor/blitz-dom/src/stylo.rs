@@ -157,25 +157,32 @@ impl crate::document::BaseDocument {
         // pyro: the primary styles highlight styles inherit through are about to change.
         self.highlight_style_cache.get_mut().clear();
 
-        // pyro: shadow roots' sheets (`crate::shadow`).
-        self.flush_shadow_styles();
-
         let guard = self.guard.clone();
         let guards = StylesheetGuards {
             author: &guard.read(),
             ua_or_user: &guard.read(),
         };
+        let rebuilds = self.stylist.num_rebuilds();
+        let invalidations = self.stylist.flush(&guards);
+        let doc_rebuilt = self.stylist.num_rebuilds() != rebuilds;
+
+        if doc_rebuilt {
+            self.sync_font_face_precedences();
+        }
+
+        // pyro: shadow roots' sheets (`crate::shadow`), flushed after document stylist so
+        // shadow `@apply` sees updated document `@mixin`s.
+        self.flush_shadow_styles(doc_rebuilt);
+
         let root = TDocument::as_node(&&self.nodes[self.root_node_id])
             .first_element_child()
             .unwrap()
             .as_element()
             .unwrap();
 
-        let rebuilds = self.stylist.num_rebuilds();
-        let invalidations = self.stylist.flush(&guards);
         // pyro: a rule `counter()` reads may have come, gone or moved between layers
         // (`layout::counters::Lookup`): the walk's texts are made again.
-        if self.generated_counters && self.stylist.num_rebuilds() != rebuilds {
+        if self.generated_counters && doc_rebuilt {
             self.counters_dirty = true;
         }
         invalidations.process_style(root, Some(&self.snapshots));
@@ -455,69 +462,186 @@ impl crate::document::BaseDocument {
         size: Option<&ComputedValues>, line_height: Option<&ComputedValues>,
         root_size: Option<&ComputedValues>,
     ) -> Option<Arc<ComputedValues>> {
+        self.sampled_transition_style(id, pseudo, &[], size, line_height, root_size)
+    }
+
+    /// Recompute `id` (or `pseudo`) along a top-down ancestor chain of custom-property and
+    /// font-relative transition overrides, leaving stored primary styles untouched.
+    pub fn sampled_transition_style(
+        &self,
+        id: NodeId,
+        pseudo: Option<&PseudoElement>,
+        custom_chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String, bool)>)],
+        size: Option<&ComputedValues>,
+        line_height: Option<&ComputedValues>,
+        root_size: Option<&ComputedValues>,
+    ) -> Option<Arc<ComputedValues>> {
         use style::computed_value_flags::ComputedValueFlags;
         use style::context::CascadeInputs;
         use style::properties::{FirstLineReparenting, LonghandId};
         use style::values::computed::{LineHeight, NonNegativeLength, ToComputedValue};
-        let node = self.get_node(id)?;
         let primary = |n: &Node| n.primary_styles().map(|s| (*s).clone()).or_else(|| self.resolve_undisplayed_style(n.id));
-        let base = match pseudo {
-            Some(p) => self.pseudo_element_style(id, p, false)?,
-            None => primary(node)?,
-        };
-        if !base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) { return None }
-        let parent_node = if pseudo.is_some() { Some(node) } else { TElement::inheritance_parent(&node) };
-        let parent = parent_node.and_then(primary);
-        let mut layout_parent_node = parent_node;
-        let mut layout_parent = parent.clone();
-        while layout_parent.as_ref().is_some_and(|s| s.is_display_contents()) {
-            layout_parent_node = layout_parent_node.and_then(|n| TElement::inheritance_parent(&n));
-            layout_parent = layout_parent_node.and_then(primary);
+        if custom_chain.is_empty() {
+            let node = self.get_node(id)?;
+            let base = match pseudo {
+                Some(p) => self.pseudo_element_style(id, p, false)?,
+                None => primary(node)?,
+            };
+            if !base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS) {
+                return None;
+            }
         }
+        let default_chain;
+        let chain: &[(NodeId, Option<PseudoElement>, Vec<(String, String, bool)>)] = if custom_chain.is_empty() {
+            default_chain = [(id, pseudo.cloned(), Vec::new())];
+            &default_chain
+        } else {
+            custom_chain
+        };
 
         let _scope = LayoutThreadScope::enter();
         let guard = self.guard.read();
         let guards = StylesheetGuards::same(&guard);
         let level = CascadeLevel::new(CascadeOrigin::Transitions);
-        let mut block = base.rules().self_and_ancestors().find(|r| r.cascade_level() == level)
-            .and_then(|r| r.style_source()).map(|s| s.read(&guard).clone()).unwrap_or_default();
-        if let Some(s) = size {
-            let mut context = style::values::resolved::Context {
-                style: s, for_property: style::properties::PropertyId::NonCustom(LonghandId::FontSize.into()), current_longhand: None,
-            };
-            block.push(s.computed_or_resolved_declaration(LonghandId::FontSize, Some(&mut context)), Importance::Normal);
+        let first_node = self.get_node(chain[0].0)?;
+        let initial_parent_node = if chain[0].1.is_some() {
+            Some(first_node)
+        } else {
+            TElement::inheritance_parent(&first_node)
+        };
+        let mut prev_style = initial_parent_node.and_then(primary);
+        let mut layout_parent_node = initial_parent_node;
+        let mut prev_layout_parent = prev_style.clone();
+        while prev_layout_parent.as_ref().is_some_and(|s| s.is_display_contents()) {
+            layout_parent_node = layout_parent_node.and_then(|n| TElement::inheritance_parent(&n));
+            prev_layout_parent = layout_parent_node.and_then(primary);
         }
-        if let Some(s) = line_height {
-            // Preserve unitless line-height and unzoom absolute lengths before cascading them again.
-            let value = match s.slow_clone_line_height() {
-                LineHeight::Length(l) => LineHeight::Length(NonNegativeLength::new(s.effective_zoom.unzoom(l.0.px()))),
-                value => value,
-            };
-            block.push(PropertyDeclaration::LineHeight(ToComputedValue::from_computed_value(&value)), Importance::Normal);
-        }
-        let block = Arc::new(self.guard.wrap(block));
-        let mut inputs = CascadeInputs::new_from_style(&base);
-        for path in [&mut inputs.rules, &mut inputs.visited_rules].into_iter().flatten() {
-            if let Some(new_path) = self.stylist.rule_tree().update_rule_at_level(
-                level, LayerOrder::root(), Some(block.borrow_arc()), path, &guards, &mut false,
-            ) {
-                *path = new_path;
-            }
-        }
+
         let prev_root = root_size.map(|rs| {
             let prev = self.stylist.device().root_font_size().px();
             let next = rs.effective_zoom.unzoom(rs.get_font().font_size.computed_size().px());
             self.stylist.device().set_root_font_size(next);
             prev
         });
-        let result = self.stylist.cascade_style_and_visited(
-            Some(node), pseudo, &inputs, &guards, parent.as_deref(), layout_parent.as_deref(),
-            FirstLineReparenting::No, &Default::default(), None, &mut Default::default(), &mut Default::default(),
-        );
+
+        let mut final_style = None;
+        for (idx, (step_id, step_pseudo, vars)) in chain.iter().enumerate() {
+            let Some(node) = self.get_node(*step_id) else {
+                final_style = None;
+                break;
+            };
+            let Some(base) = (match step_pseudo.as_ref() {
+                Some(p) => self.pseudo_element_style(*step_id, p, false),
+                None => primary(node),
+            }) else {
+                final_style = None;
+                break;
+            };
+            let is_last = idx + 1 == chain.len();
+            let apply_font = is_last
+                && (size.is_some() || line_height.is_some())
+                && base.flags.contains(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS);
+            let mut inputs = CascadeInputs::new_from_style(&base);
+            if apply_font || !vars.is_empty() {
+                let mut block = base
+                    .rules()
+                    .self_and_ancestors()
+                    .find(|r| r.cascade_level() == level)
+                    .and_then(|r| r.style_source())
+                    .map(|s| s.read(&guard).clone())
+                    .unwrap_or_default();
+                if apply_font {
+                    if let Some(s) = size {
+                        let mut context = style::values::resolved::Context {
+                            style: s,
+                            for_property: style::properties::PropertyId::NonCustom(LonghandId::FontSize.into()),
+                            current_longhand: None,
+                        };
+                        block.push(
+                            s.computed_or_resolved_declaration(LonghandId::FontSize, Some(&mut context)),
+                            Importance::Normal,
+                        );
+                    }
+                    if let Some(s) = line_height {
+                        let value = match s.slow_clone_line_height() {
+                            LineHeight::Length(l) => LineHeight::Length(NonNegativeLength::new(s.effective_zoom.unzoom(l.0.px()))),
+                            value => value,
+                        };
+                        block.push(
+                            PropertyDeclaration::LineHeight(ToComputedValue::from_computed_value(&value)),
+                            Importance::Normal,
+                        );
+                    }
+                }
+                if !vars.is_empty() {
+                    use std::fmt::Write as _;
+                    let mut var_css = String::new();
+                    for (name, val, _) in vars {
+                        let _ = write!(&mut var_css, "{name}: {val};");
+                    }
+                    let parsed = style::properties::declaration_block::parse_style_attribute(
+                        &var_css,
+                        &self.url.url_extra_data(),
+                        None,
+                        style::context::QuirksMode::NoQuirks,
+                        style::stylesheets::CssRuleType::Style,
+                    );
+                    let tainted_names: Vec<&str> = vars
+                        .iter()
+                        .filter(|(_, _, tainted)| *tainted)
+                        .map(|(name, _, _)| name.strip_prefix("--").unwrap_or(name.as_str()))
+                        .collect();
+                    for decl in parsed.normal_declaration_iter() {
+                        let mut decl = decl.clone();
+                        if let style::properties::PropertyDeclaration::Custom(ref mut custom) = decl {
+                            if tainted_names.iter().any(|n| &*custom.name == *n) {
+                                if let style::properties::CustomDeclarationValue::Unparsed(ref mut u) = custom.value {
+                                    style::servo_arc::Arc::make_mut(u).explicitly_attr_tainted = true;
+                                }
+                            }
+                        }
+                        block.push(decl, Importance::Normal);
+                    }
+                }
+                let block = Arc::new(self.guard.wrap(block));
+                for path in [&mut inputs.rules, &mut inputs.visited_rules].into_iter().flatten() {
+                    if let Some(new_path) = self.stylist.rule_tree().update_rule_at_level(
+                        level,
+                        LayerOrder::root(),
+                        Some(block.borrow_arc()),
+                        path,
+                        &guards,
+                        &mut false,
+                    ) {
+                        *path = new_path;
+                    }
+                }
+            }
+            let result = self.stylist.cascade_style_and_visited(
+                Some(node),
+                step_pseudo.as_ref(),
+                &inputs,
+                &guards,
+                prev_style.as_deref(),
+                prev_layout_parent.as_deref(),
+                FirstLineReparenting::No,
+                &Default::default(),
+                None,
+                &mut Default::default(),
+                &mut Default::default(),
+            );
+            prev_style = Some(result.clone());
+            if !result.is_display_contents() {
+                prev_layout_parent = Some(result.clone());
+            }
+            if is_last {
+                final_style = Some(result);
+            }
+        }
         if let Some(prev) = prev_root {
             self.stylist.device().set_root_font_size(prev);
         }
-        Some(result)
+        final_style
     }
 
     /// A read-only cascade without a single-rule embedder stylesheet. The normal
@@ -596,6 +720,11 @@ impl crate::document::BaseDocument {
     /// node. Returns `None` for non-elements and elements outside the document.
     pub fn resolve_undisplayed_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
         Some(self.resolve_undisplayed_styles(node_id, None)?.primary().clone())
+    }
+
+    /// Resolve `node_id`'s style with forced colors suppressed (for CSS Typed OM).
+    pub fn resolve_unforced_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
+        style::properties::with_unforced_colors(|| self.resolve_undisplayed_style(node_id))
     }
 
     /// pyro: [`Self::resolve_undisplayed_style`] with caches the caller keeps
@@ -733,6 +862,12 @@ impl crate::document::BaseDocument {
             }
             style::selector_parser::PseudoElement::PickerIcon => {
                 node.element_data().and_then(|e| e.sampled_picker_icon())
+            }
+            style::selector_parser::PseudoElement::FirstLetter => {
+                node.element_data().and_then(|e| e.sampled_first_letter())
+            }
+            style::selector_parser::PseudoElement::FirstLine => {
+                node.element_data().and_then(|e| e.sampled_first_line())
             }
             _ => None,
         };
@@ -900,10 +1035,54 @@ impl crate::document::BaseDocument {
                 author: &guard.read(),
                 ua_or_user: &guard.read(),
             };
-            // pyro: `::highlight(<name>)` rules share one map; the name must match.
+            // pyro: `::highlight(<name>)` and `::scroll-button(...)` rules share one map;
+            // the argument must match.
             let wanted = pseudo.clone();
-            let matches = move |pe: &PseudoElement| wanted.matches_transition_selector(pe)
-                || (wanted.is_highlight() && *pe == PseudoElement::Highlight(style::selector_parser::ANY_HIGHLIGHT));
+            let wm = primary.writing_mode;
+            let matches = move |pe: &PseudoElement| {
+                wanted.matches_transition_selector(pe)
+                    || (wanted.is_highlight()
+                        && *pe == PseudoElement::Highlight(style::selector_parser::ANY_HIGHLIGHT))
+                    || match wanted {
+                        PseudoElement::ScrollButtonAll => pe.is_scroll_button(),
+                        PseudoElement::ScrollButtonBlockStart => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 0, wm)
+                        }
+                        PseudoElement::ScrollButtonInlineStart => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 1, wm)
+                        }
+                        PseudoElement::ScrollButtonInlineEnd => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 2, wm)
+                        }
+                        PseudoElement::ScrollButtonBlockEnd => {
+                            crate::layout::scroll_markers::scroll_button_matches(pe, 3, wm)
+                        }
+                        PseudoElement::ScrollButtonUp
+                        | PseudoElement::ScrollButtonDown
+                        | PseudoElement::ScrollButtonLeft
+                        | PseudoElement::ScrollButtonRight => {
+                            use style::logical_geometry::PhysicalSide;
+                            let side = match wanted {
+                                PseudoElement::ScrollButtonUp => PhysicalSide::Top,
+                                PseudoElement::ScrollButtonDown => PhysicalSide::Bottom,
+                                PseudoElement::ScrollButtonLeft => PhysicalSide::Left,
+                                PseudoElement::ScrollButtonRight => PhysicalSide::Right,
+                                _ => unreachable!(),
+                            };
+                            let dir = if wm.block_start_physical_side() == side {
+                                0
+                            } else if wm.inline_start_physical_side() == side {
+                                1
+                            } else if wm.inline_end_physical_side() == side {
+                                2
+                            } else {
+                                3
+                            };
+                            crate::layout::scroll_markers::scroll_button_matches(pe, dir, wm)
+                        }
+                        _ => false,
+                    }
+            };
             let lazy = self.stylist.lazily_compute_pseudo_element_style_in_tree(
                 &guards,
                 node,
@@ -911,7 +1090,10 @@ impl crate::document::BaseDocument {
                 RuleInclusion::All,
                 &primary,
                 false,
-                (pseudo.is_highlight() || pseudo.transition_argument().is_some()).then_some(&matches as &dyn Fn(&PseudoElement) -> bool),
+                (pseudo.is_highlight()
+                    || pseudo.transition_argument().is_some()
+                    || pseudo.is_scroll_button())
+                .then_some(&matches as &dyn Fn(&PseudoElement) -> bool),
                 only_child,
             );
             if *pseudo == PseudoElement::Marker {
@@ -964,10 +1146,14 @@ impl crate::document::BaseDocument {
     /// ancestor sets `color` (so a child highlight inherits that value; without one the colour is
     /// the initial `currentcolor` of highlights, which each element resolves against its own colour:
     /// WPT css-pseudo `highlight-currentcolor-root-implicit-default-001`).
-    fn inherited_highlight_entry(&self, node_id: NodeId, pseudo: &style::selector_parser::PseudoElement) -> (Option<Arc<ComputedValues>>, bool) {
-        let Some(node) = self.nodes.get(node_id) else { return (None, false) };
+    fn inherited_highlight_entry(
+        &self,
+        node_id: NodeId,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> (Option<Arc<ComputedValues>>, Option<style::properties::PropertyDeclaration>) {
+        let Some(node) = self.nodes.get(node_id) else { return (None, None) };
         if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
-            return (None, false);
+            return (None, None);
         }
         // No rule for the pseudo-element in any sheet that applies here and no shadow sheet in the
         // document (whose `::slotted()`/`::part()` rules a light-tree ancestor chain can miss):
@@ -978,27 +1164,32 @@ impl crate::document::BaseDocument {
             && !self.stylist.may_have_rules_for_pseudo(node, pseudo)
             && node.containing_shadow_host_id().is_none()
         {
-            return (None, false);
+            return (None, None);
         }
         let generation = self.stylesheet_generation;
-        if let Some((known, style, explicit)) = self.highlight_style_cache.borrow().get(&(node_id, pseudo.clone())) {
+        if let Some((known, style, color_decl)) = self.highlight_style_cache.borrow().get(&(node_id, pseudo.clone())) {
             if *known == generation {
-                return (style.clone(), *explicit);
+                return (style.clone(), color_decl.clone());
             }
         }
-        let (style, explicit) = self.compute_inherited_highlight_style(node_id, node, pseudo);
-        self.highlight_style_cache.borrow_mut().insert((node_id, pseudo.clone()), (generation, style.clone(), explicit));
-        (style, explicit)
+        let (style, color_decl) = self.compute_inherited_highlight_style(node_id, node, pseudo);
+        self.highlight_style_cache.borrow_mut().insert((node_id, pseudo.clone()), (generation, style.clone(), color_decl.clone()));
+        (style, color_decl)
     }
 
-    fn compute_inherited_highlight_style(&self, node_id: NodeId, node: &Node, pseudo: &style::selector_parser::PseudoElement) -> (Option<Arc<ComputedValues>>, bool) {
-        let (parent, parent_explicit) = node.parent.filter(|&p| self.nodes.get(p).is_some_and(|p| p.is_element()))
-            .map_or((None, false), |p| crate::util::ensure_stack(|| self.inherited_highlight_entry(p, pseudo)));
+    fn compute_inherited_highlight_style(
+        &self,
+        node_id: NodeId,
+        node: &Node,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> (Option<Arc<ComputedValues>>, Option<style::properties::PropertyDeclaration>) {
+        let (parent, parent_color_decl) = node.parent.filter(|&p| self.nodes.get(p).is_some_and(|p| p.is_element()))
+            .map_or((None, None), |p| crate::util::ensure_stack(|| self.inherited_highlight_entry(p, pseudo)));
         let primary = match node.try_stylo_element_data().and_then(|d| d.get()).and_then(|d| d.styles.get_primary().cloned()) {
             Some(primary) => primary,
             None => match self.resolve_undisplayed_styles(node_id, None) {
                 Some(styles) => styles.primary().clone(),
-                None => return (None, false),
+                None => return (None, None),
             },
         };
         let _layout_thread_scope = LayoutThreadScope::enter();
@@ -1032,7 +1223,7 @@ impl crate::document::BaseDocument {
             let text = composite.mutate_inherited_text();
             let from = parent.get_inherited_text();
             // The colour is inherited only where a highlight rule set it: otherwise it is `currentcolor`.
-            if parent_explicit {
+            if parent_color_decl.is_some() {
                 text.copy_color_from(from);
             }
             text.copy_text_shadow_from(from);
@@ -1040,23 +1231,60 @@ impl crate::document::BaseDocument {
             text.copy_text_underline_position_from(from);
             composite
         };
-        let own_color = lazy.as_ref().is_some_and(|style| Self::rules_set_color(style, &guards));
-        let explicit = parent_explicit || own_color;
+        let own_color_decl = lazy.as_ref().and_then(|style| Self::rules_color_declaration(style, &guards));
+        let effective_color_decl = own_color_decl.clone().or_else(|| parent_color_decl.clone());
+        let with_inherited_color = |rules: style::rule_tree::StrongRuleNode| -> style::rule_tree::StrongRuleNode {
+            if own_color_decl.is_none()
+                && let Some(ref decl) = parent_color_decl
+            {
+                let block = Arc::new(self.guard.wrap(
+                    style::properties::PropertyDeclarationBlock::with_one(
+                        decl.clone(),
+                        style::properties::Importance::Normal,
+                    ),
+                ));
+                if let Some(updated) = self.stylist.rule_tree().update_rule_at_level(
+                    style::rule_tree::CascadeLevel::new(style::rule_tree::CascadeOrigin::PresHints),
+                    style::stylesheets::layer_rule::LayerOrder::root(),
+                    Some(block.borrow_arc()),
+                    &rules,
+                    &guards,
+                    &mut false,
+                ) {
+                    return updated;
+                }
+            }
+            rules
+        };
         let result = match (lazy, parent) {
             // Nothing along the chain: the plain originating-element inheritance (the caller's) stands.
             (None, None) => None,
             (Some(style), None) => Some(style),
             (None, Some(parent)) => {
                 let composite = inheriting_parent(&parent);
-                let mut inherited = style::properties::StyleBuilder::for_inheritance(self.stylist.device(), Some(&self.stylist), Some(&composite), Some(pseudo)).build();
+                let mut inherited = if parent_color_decl.is_some() {
+                    let rules = with_inherited_color(self.stylist.rule_tree().root().clone());
+                    let inputs = style::context::CascadeInputs {
+                        rules: Some(rules),
+                        ..Default::default()
+                    };
+                    let originating_color = *primary.get_inherited_text().get_color();
+                    let previous = style::values::specified::color::HIGHLIGHT_ORIGINATING_COLOR.replace(Some(originating_color));
+                    let cascaded = self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(&composite), Some(node));
+                    style::values::specified::color::HIGHLIGHT_ORIGINATING_COLOR.set(previous);
+                    cascaded
+                } else {
+                    style::properties::StyleBuilder::for_inheritance(self.stylist.device(), Some(&self.stylist), Some(&composite), Some(pseudo)).build()
+                };
                 // (A style built by inheritance resets the properties that are not inherited.)
                 Self::inherit_highlight_resets(Arc::make_mut(&mut inherited), &parent, |_| false);
                 Some(inherited)
             }
             (Some(style), Some(parent)) => {
                 // Only the rules carry over: the visited style is never exposed.
+                let rules = with_inherited_color(style.rules().clone());
                 let inputs = style::context::CascadeInputs {
-                    rules: Some(style.rules().clone()),
+                    rules: Some(rules),
                     flags: style.flags.for_cascade_inputs(),
                     ..Default::default()
                 };
@@ -1074,7 +1302,7 @@ impl crate::document::BaseDocument {
                 Some(cascaded)
             }
         };
-        (result, explicit)
+        (result, effective_color_decl)
     }
 
     /// The properties that apply to highlight pseudo-elements and are not inherited: a highlight
@@ -1107,8 +1335,26 @@ impl crate::document::BaseDocument {
     }
 
     /// Whether a rule that `style` was cascaded from declares `color`.
-    fn rules_set_color(style: &ComputedValues, guards: &StylesheetGuards) -> bool {
-        Self::rules_set_longhand(style, guards, style::properties::LonghandId::Color)
+    fn rules_color_declaration(style: &ComputedValues, guards: &StylesheetGuards) -> Option<style::properties::PropertyDeclaration> {
+        use style::properties::{LonghandId, PropertyDeclarationId};
+        let rules = style.rules.as_ref()?;
+        for node in rules.self_and_ancestors() {
+            if let Some(source) = node.style_source() {
+                let want_important = node.cascade_level().is_important();
+                for (declaration, importance) in source
+                    .read(node.cascade_level().guard(guards))
+                    .declaration_importance_iter()
+                    .rev()
+                {
+                    if importance.important() == want_important
+                        && matches!(declaration.id(), PropertyDeclarationId::Longhand(LonghandId::Color))
+                    {
+                        return Some(declaration.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Whether a rule that `style` was cascaded from declares `longhand`.
@@ -1595,6 +1841,9 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::AnimatedImage => self.element_state().contains(style::selector_parser::ANIMATED_IMAGE),
             NonTSPseudoClass::ToolFormActive => self.element_state().contains(style::selector_parser::TOOL_FORM_ACTIVE),
             NonTSPseudoClass::ToolSubmitActive => self.element_state().contains(style::selector_parser::TOOL_SUBMIT_ACTIVE),
+            NonTSPseudoClass::Filtered => self.element_state().contains(style::selector_parser::FILTERED),
+            NonTSPseudoClass::ActiveOption => self.element_state().contains(style::selector_parser::ACTIVE_OPTION),
+            NonTSPseudoClass::NavigationSource => self.element_state().contains(style::selector_parser::NAVIGATION_SOURCE),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)
@@ -1611,6 +1860,27 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::PyroActiveViewTransitionScope => {
                 self.element_state().contains(ElementState::ACTIVE_VIEW_TRANSITION)
             }
+            NonTSPseudoClass::Paused => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::PAUSED)
+            }
+            NonTSPseudoClass::Playing => {
+                self.is_html_media_element() && !self.element_state().contains(ElementState::PAUSED)
+            }
+            NonTSPseudoClass::Seeking => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::SEEKING)
+            }
+            NonTSPseudoClass::Buffering => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::BUFFERING)
+            }
+            NonTSPseudoClass::Stalled => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::STALLED)
+            }
+            NonTSPseudoClass::Muted => {
+                self.is_html_media_element() && self.element_state().contains(ElementState::MUTED)
+            }
+            NonTSPseudoClass::VolumeLocked
+            | NonTSPseudoClass::Future
+            | NonTSPseudoClass::Past => false,
             // pyro: a root whose view transition is active (pyro-dom's `view-transition-active`
             // token), and one of whose types is listed (`vt-types=`).
             NonTSPseudoClass::ActiveViewTransition => {
@@ -1835,6 +2105,12 @@ impl<'a> TElement for BlitzNode<'a> {
 
     type TraversalChildrenIterator = Traverser<'a>;
 
+    fn is_html_media_element(&self) -> bool {
+        self.element_data().is_some_and(|d| {
+            d.name.ns == markup5ever::ns!(html) && matches!(&*d.name.local, "audio" | "video")
+        })
+    }
+
     // pyro: the box of an element's `::before` or `::after` is that pseudo-element: the rules of
     // `::before::marker` / `::after::marker` are looked up for it (`layout::list`).
     fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
@@ -1866,6 +2142,23 @@ impl<'a> TElement for BlitzNode<'a> {
         } else {
             None
         }
+    }
+
+    fn is_pseudo_hovered(&self, pseudo: &PseudoElement) -> bool {
+        let target = match *pseudo {
+            PseudoElement::Before => self.before(),
+            PseudoElement::After => self.after(),
+            PseudoElement::Marker => self
+                .element_data()
+                .and_then(|e| e.marker_combined_box.or(e.marker_style)),
+            PseudoElement::PickerSelect => self.picker(),
+            _ => None,
+        };
+        target.is_some_and(|id| {
+            self.tree()
+                .get(id)
+                .is_some_and(|n| n.element_state().contains(ElementState::HOVER))
+        })
     }
 
     fn as_node(&self) -> Self::ConcreteNode {
@@ -2905,7 +3198,14 @@ impl Node {
                     _ => None,
                 }
             };
-            if let (Some(w), Some(h)) = (dimension(local_name!("width")), dimension(local_name!("height"))) {
+            let (w, h) = if *tag == local_name!("canvas")
+                && let Some((pw, ph)) = elem.canvas_data().and_then(|c| c.placeholder_size)
+            {
+                (Some(pw as f32), Some(ph as f32))
+            } else {
+                (dimension(local_name!("width")), dimension(local_name!("height")))
+            };
+            if let (Some(w), Some(h)) = (w, h) {
                 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
                 use style::values::generics::ratio::Ratio;
                 use style::values::specified::NonNegativeNumber;
@@ -3125,7 +3425,16 @@ impl Node {
                     | "marker-start" | "marker-mid" | "marker-end" | "mask-type")
                     || (matches!(&**name, "filter" | "mask") && *tag != local_name!("svg")))
             {
-                for declaration in parse_svg_presentation_attr(&**name, value) {
+                let url_data = self
+                    .tree()
+                    .inline_url_data
+                    .as_ref()
+                    .map(|own| style::stylesheets::UrlExtraData(own.clone()));
+                let decls = match &url_data {
+                    Some(data) => parse_presentation_attr_with(&**name, value, data),
+                    None => parse_svg_presentation_attr(&**name, value),
+                };
+                for declaration in decls {
                     push_style(declaration);
                 }
             }
@@ -3713,12 +4022,15 @@ impl Node {
             }
 
             // pyro: HTML `[hidden]` (HTML § 15.3.1): applies only to HTML elements (not SVG);
-            // `hidden="until-found"` maps to `content-visibility: hidden`, otherwise `display: none`
+            // `hidden="until-found"` maps to `content-visibility: hidden` (except `<embed>`, whose
+            // `[hidden]` UA rule makes it a 0x0 inline box), otherwise `display: none`
             // (not `<embed>` or table columns/rows/groups, which use UA stylesheet rules).
             if *name == local_name!("hidden") && elem.name.ns == ns!(html) {
                 if value.eq_ignore_ascii_case("until-found") {
-                    use style::values::specified::box_::ContentVisibility;
-                    push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
+                    if *tag != local_name!("embed") {
+                        use style::values::specified::box_::ContentVisibility;
+                        push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
+                    }
                 } else if !matches!(
                     *tag,
                     local_name!("embed")
@@ -3982,6 +4294,20 @@ impl crate::BaseDocument {
             .into_iter()
             .any(|origin| data.borrow_for_origin(origin).relative_invalidation_map_attributes().used)
             || self.nodes.shadow_roots.values().any(|root| root.styles.data.relative_invalidation_map_attributes().used)
+    }
+
+    pub(crate) fn relative_ts_state_dependencies(&self) -> TSStateForInvalidation {
+        let data = self.stylist.cascade_data();
+        use style::stylesheets::Origin;
+        let mut state = [Origin::UserAgent, Origin::User, Origin::Author]
+            .into_iter()
+            .fold(TSStateForInvalidation::empty(), |acc, origin| {
+                acc | data.borrow_for_origin(origin).relative_invalidation_map_attributes().ts_state_dependencies
+            });
+        for root in self.nodes.shadow_roots.values() {
+            state |= root.styles.data.relative_invalidation_map_attributes().ts_state_dependencies;
+        }
+        state
     }
 
     fn invalidate_relative_selectors(
@@ -4251,7 +4577,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 let derived = match new_primary {
                     Some(style) => {
                         let collapsed = el.collapsed_border();
-                        let fieldset = el.is_fieldset() || el.is_rendered_legend_candidate();
+                        let fieldset = el.skips_table_layout_styles();
                         let key = (
                             (&**style) as *const ComputedValues as usize,
                             collapsed.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),
@@ -4275,7 +4601,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 if let (Some(style), Some(stylo)) = (new_primary, el.try_stylo_element_data()) {
                     stylo
                         .layout_styles()
-                        .assert_current(style, el.collapsed_border(), el.is_fieldset(), el.id);
+                        .assert_current(style, el.collapsed_border(), el.skips_table_layout_styles(), el.id);
                 }
             }
             if collapsed_edges_changed {

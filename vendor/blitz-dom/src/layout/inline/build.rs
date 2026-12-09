@@ -1002,9 +1002,17 @@ fn push_inside_marker(
             clone: false,
         });
     }
+    let empty_after_marker = node.before().is_none()
+        && node.after().is_none()
+        && node.children.iter().all(|&id| match &nodes[id].data {
+            crate::node::NodeData::Comment { .. } => true,
+            crate::node::NodeData::Text(t) => t.content.bytes().all(|b| b.is_ascii_whitespace()),
+            _ => nodes[id].primary_styles().is_some_and(|s| s.get_box().display.is_none()),
+        });
     let inline_item = node
         .primary_styles()
-        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline);
+        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline)
+        || empty_after_marker;
     let space = if inline_item { '\u{a0}' } else { ' ' };
     match marker {
         _ if combined.is_some() => {}
@@ -1958,6 +1966,9 @@ fn build_inline_layout_with(
         };
         let tag_name = &element_data.name.local;
         let style = node.primary_styles();
+        bidi_scan.relative |= style
+            .as_deref()
+            .is_some_and(|s| matches!(s.clone_position(), PositionProperty::Relative | PositionProperty::Sticky));
         if annotations.ruby_state.ruby.is_none() {
             annotations.ruby_state.ruby = Some(node.parent.unwrap_or(node_id));
             annotations.ruby_state.anon_ruby = true;
@@ -3658,13 +3669,7 @@ impl FoundAnnotations {
         style: Option<&style::properties::ComputedValues>,
     ) -> bool {
         self.is_ruby_annotation(tag_name, style)
-            || (self.ruby_state.ruby.is_none()
-                && (*tag_name == local_name!("rt")
-                    || *tag_name == local_name!("rtc")
-                    || style.is_some_and(|s| {
-                        let d = s.clone_display();
-                        d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                    })))
+            || (self.ruby_state.ruby.is_none() && is_ruby_annotation_style(tag_name, style))
     }
 
     /// Whether an element of this name or display is a ruby annotation here: an `<rt>` (or an
@@ -3674,13 +3679,7 @@ impl FoundAnnotations {
         tag_name: &markup5ever::LocalName,
         style: Option<&style::properties::ComputedValues>,
     ) -> bool {
-        self.ruby_state.ruby.is_some()
-            && (*tag_name == local_name!("rt")
-                || *tag_name == local_name!("rtc")
-                || style.is_some_and(|s| {
-                    let d = s.clone_display();
-                    d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                }))
+        self.ruby_state.ruby.is_some() && is_ruby_annotation_style(tag_name, style)
     }
 
     /// The annotation `node_id` paired with its corresponding base in the current segment.
@@ -3831,25 +3830,44 @@ enum RubySiblingKind {
     TextContainer,
 }
 
+fn is_ruby_annotation_style(
+    tag_name: &markup5ever::LocalName,
+    style: Option<&style::properties::ComputedValues>,
+) -> bool {
+    match style {
+        Some(s) => {
+            let d = s.clone_display();
+            d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
+        }
+        None => *tag_name == local_name!("rt") || *tag_name == local_name!("rtc"),
+    }
+}
+
 fn ruby_sibling_kind(sib: &crate::Node) -> Option<RubySiblingKind> {
     if let Some(el) = sib.element_data() {
-        if sib.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
-            return None;
-        }
-        if *el.name.local == local_name!("rt")
-            || sib.display_style().is_some_and(|d| d == Display::PyroRubyText)
-        {
-            return Some(RubySiblingKind::DirectAnnotation);
-        }
-        if *el.name.local == local_name!("rtc")
-            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_text_container())
-        {
-            return Some(RubySiblingKind::TextContainer);
-        }
-        if *el.name.local == local_name!("rb")
-            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base())
-        {
-            return Some(RubySiblingKind::ExplicitBase);
+        if let Some(d) = sib.display_style() {
+            if d.is_none() {
+                return None;
+            }
+            if d == Display::PyroRubyText {
+                return Some(RubySiblingKind::DirectAnnotation);
+            }
+            if d.is_pyro_ruby_text_container() {
+                return Some(RubySiblingKind::TextContainer);
+            }
+            if d.is_pyro_ruby_base() {
+                return Some(RubySiblingKind::ExplicitBase);
+            }
+        } else {
+            if *el.name.local == local_name!("rt") {
+                return Some(RubySiblingKind::DirectAnnotation);
+            }
+            if *el.name.local == local_name!("rtc") {
+                return Some(RubySiblingKind::TextContainer);
+            }
+            if *el.name.local == local_name!("rb") {
+                return Some(RubySiblingKind::ExplicitBase);
+            }
         }
         if &*el.name.local == "rbc"
             || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base_container())
@@ -4016,6 +4034,7 @@ fn ruby_inline_room(
     let mut out: Vec<(usize, f32, f32, f32)> = Vec::new();
     let mut empty_lead: Vec<(usize, f32)> = Vec::new();
     let mut post_tab_trail: Vec<(usize, f32)> = Vec::new();
+    let mut atom_used: Vec<f32> = vec![0.0; atoms.len()];
     for (annotation, holder, base_idx, base_node) in built {
         let TextAnnotationKind::Ruby { base } = &annotation.kind else {
             continue;
@@ -4152,20 +4171,23 @@ fn ruby_inline_room(
                 if matches!(ch, '\u{2060}' | '\u{2061}') {
                     continue;
                 }
+                let avail = (*adv - atom_used[i]).max(0.0);
                 if is_ruby_overhang_space(ch) {
-                    overhang += *adv;
+                    overhang += avail;
                     continue;
                 }
                 if is_fullwidth_closing_punct(ch) {
-                    overhang += if base_font_size > 0.0 {
+                    let step = if base_font_size > 0.0 {
                         if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
                     } else {
                         *adv * 0.5
                     };
+                    overhang += step.min(avail);
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    let step = if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    overhang += step.min(avail);
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-                    overhang += (0.5 * rt_font_size).min(*adv);
+                    overhang += (0.5 * rt_font_size).min(*adv).min(avail);
                 }
                 break;
             }
@@ -4201,6 +4223,8 @@ fn ruby_inline_room(
                     } else {
                         *adv
                     };
+                    let used = eff_adv.min((trail - overhang).max(0.0));
+                    atom_used[i] += used;
                     overhang += eff_adv;
                     x_pos += eff_adv;
                     if ch == '\t' {
@@ -4209,17 +4233,21 @@ fn ruby_inline_room(
                     i += 1;
                     continue;
                 }
-                if is_fullwidth_opening_punct(ch) {
-                    overhang += if base_font_size > 0.0 {
+                let step = if is_fullwidth_opening_punct(ch) {
+                    if base_font_size > 0.0 {
                         if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
                     } else {
                         *adv * 0.5
-                    };
+                    }
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 }
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-                    overhang += (0.5 * rt_font_size).min(*adv);
-                }
+                    (0.5 * rt_font_size).min(*adv)
+                } else {
+                    0.0
+                };
+                atom_used[i] += step.min((trail - overhang).max(0.0));
+                overhang += step;
                 break;
             }
             if overhang < trail && let Some((tab_byte, _)) = last_tab {

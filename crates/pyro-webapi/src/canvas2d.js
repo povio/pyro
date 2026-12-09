@@ -41,7 +41,7 @@
   function webidl(C, tag) {
     for (const proto of [C.prototype, C]) {
       for (const name of getOwnPropertyNames(proto)) {
-        if (name === 'constructor' || name === 'prototype' || name === 'length' || name === 'name') continue;
+        if (proto === C ? (name === 'prototype' || name === 'length' || name === 'name') : name === 'constructor') continue;
         const desc = getOwnPropertyDescriptor(proto, name);
         if (desc.get) defineProperty(desc.get, 'name', {value: `get ${name}`, configurable: true});
         if (desc.set) defineProperty(desc.set, 'name', {value: `set ${name}`, configurable: true});
@@ -504,8 +504,11 @@
       return this;
     }
     setMatrixValue(text) {
-      const parsed = parseTransform(String(text));
       const s = st(this);
+      if (!arguments.length) {
+        throw new TypeErrorC("Failed to execute 'setMatrixValue' on 'DOMMatrix': 1 argument required, but only 0 present.");
+      }
+      const parsed = parseTransform(String(text));
       s.m = parsed.m; s.is2D = parsed.is2D;
       return this;
     }
@@ -1258,7 +1261,11 @@
     const start = MathC.min(s, e);
     const top = baselineShift(a, a.snap[12]) - a.ascent;
     const height = a.ascent + a.descent;
-    if (start === e) return [new DOMRect(a.dx + caretX(a, e), top, 0, height)];
+    const frac = a.snap[11] === 'center' ? 0.5 : a.snap[11] === 'right' ? 1 : 0;
+    let visualWidth = 0;
+    for (const c of a.visual) visualWidth += c.width;
+    const dx = -visualWidth * frac;
+    if (start === e) return [new DOMRect(dx + caretX(a, e), top, 0, height)];
     const stretches = [];
     for (const c of overlapping(a, start, e).sort((p, q) => p.x - q.x || p.width - q.width)) {
       const last = stretches[stretches.length - 1];
@@ -1266,7 +1273,7 @@
       if (last && c.x >= last.left - 0.01 && c.x <= last.right + 0.01) last.right = MathC.max(last.right, c.x + c.width);
       else stretches.push({ left: c.x, right: c.x + c.width });
     }
-    return stretches.map((r) => new DOMRect(a.dx + r.left, top, r.right - r.left, height));
+    return stretches.map((r) => new DOMRect(dx + r.left, top, r.right - r.left, height));
   }
   // The values of the TextMetrics of the clusters `list` taken as a text of their own.
   function rangeMetrics(a, list) {
@@ -1633,7 +1640,7 @@
   webidl(CanvasFilter, 'CanvasFilter');
 
   return {
-    DOMRectList, DOMRectReadOnly, DOMRect, SVGRect: DOMRect, DOMQuad, DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix,
+    DOMRectList, DOMRectReadOnly, DOMRect, SVGRect: DOMRect, DOMQuad, DOMPointReadOnly, DOMPoint, SVGPoint: DOMPoint, DOMMatrixReadOnly, DOMMatrix, SVGMatrix: DOMMatrix, WebKitCSSMatrix: DOMMatrix,
     geometryParts(value) {
       const mutable = mutableGeometry.has(value);
       const p = pointState.get(value);

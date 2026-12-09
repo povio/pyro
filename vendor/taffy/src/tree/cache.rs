@@ -96,12 +96,12 @@ struct CacheKey {
 
 impl CacheKey {
     #[inline(always)]
-    #[allow(dead_code)]
     /// Return the parent size with the extra bits that encode the requested axis masked out
     fn parent_size(&self) -> u64 {
         self.parent_size & NON_SIGN_BITS_MASK
     }
 
+    #[allow(dead_code)]
     /// Return the parent size with the extra bits that encode the requested axis masked out
     /// And the y-axis value masked out
     fn x_axis_parent_size(&self) -> u64 {
@@ -265,7 +265,7 @@ impl Cache {
                     let Some(entry) = entry else { continue };
                     if entry.key.kd_available_space == key.kd_available_space
                         && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
-                        && (entry.key.x_axis_parent_size() == key.x_axis_parent_size())
+                        && entry.key.parent_size() == key.parent_size()
                         && entry.key.size_is_valid_for(&key)
                     {
                         self.recently_used_entries |= 1 << index;

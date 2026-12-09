@@ -294,10 +294,16 @@ impl Dom {
     }
 }
 
-/// pyro: the render key of `id`'s `::before` (`pseudo` 1) or `::after` (2) box: the element's
-/// with the pseudo-element in its two top bits (which generations never reach).
+/// pyro: the render key of `id`'s `::before` (`pseudo` 1), `::after` (2), or `::scroll-button(...)`
+/// (4..=7) box: the element's with the pseudo-element in its top bits (which generations never reach).
 pub fn pseudo_render_key(id: NodeId, pseudo: u8) -> u64 {
-    render_key(id) | ((pseudo as u64 & 3) << 62)
+    if pseudo >= 8 {
+        render_key(id) | ((pseudo as u64 & 0x1f) << 54)
+    } else if pseudo >= 4 {
+        render_key(id) | ((pseudo as u64 & 7) << 59)
+    } else {
+        render_key(id) | ((pseudo as u64 & 3) << 62)
+    }
 }
 
 /// Tree scope of a node being serialized: index into the shadow hosts
@@ -319,8 +325,9 @@ enum Step {
     /// Text standing for element `.0`'s children.
     Synthetic(u32, String, TextKind),
     /// pyro: a slot of a `<details>` element's user-agent shadow tree (render key, whether it is
-    /// the content slot, its assigned nodes and their scope).
-    DetailsSlot(u64, bool, Vec<u32>, Scope),
+    /// the content slot, its assigned nodes and their scope, and optional owner node for
+    /// fallback "Details" text when the summary slot is empty).
+    DetailsSlot(u64, bool, Vec<u32>, Scope, Option<u32>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -820,7 +827,7 @@ impl Dom {
                     sink.close("link");
                     continue;
                 }
-                Step::DetailsSlot(key, content, kids, kids_scope) => {
+                Step::DetailsSlot(key, content, kids, kids_scope, fallback_details) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("slot"));
                     let marker = |name: &str| RAttr {
                         name: Cow::Owned(QualName::new(None, state_ns(&walk_nonce).into(), name.into())),
@@ -834,7 +841,13 @@ impl Dom {
                     sink.open(key, "slot", &name, &attrs, false, false);
                     tags.push("slot".into());
                     stack.push(Step::Close);
-                    push_children(&mut stack, &kids, kids_scope);
+                    if kids.is_empty() {
+                        if let Some(details_n) = fallback_details {
+                            stack.push(Step::Synthetic(details_n, "Details".into(), TextKind::Node));
+                        }
+                    } else {
+                        push_children(&mut stack, &kids, kids_scope);
+                    }
                     continue;
                 }
                 Step::Enter(n, scope) => (n, scope),
@@ -974,10 +987,39 @@ impl Dom {
                     // Only the declaration parser consumes this private snapshot value.
                     // pyro: a `style` attribute CSP blocked declares nothing in the renderer too.
                     let blocked_style = self.style_attribute_blocked_idx(n);
-                    if let Some(style) = if blocked_style { Some("") } else { e.semantic_inline_style() } {
+                    let cascade_style: Option<Cow<'_, str>> = if blocked_style {
+                        Some(Cow::Borrowed(""))
+                    } else if let Some(cascade) = e.cascade_inline_style() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        match (e.inline_style_base_url(), doc_base) {
+                            (Some(b), Some(cur)) if b != cur => {
+                                Some(Cow::Owned(crate::stylo::declarations::freeze_css_urls(cascade, b)))
+                            }
+                            _ => Some(Cow::Borrowed(cascade)),
+                        }
+                    } else if let Some(style) = e.semantic_inline_style() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        match (e.inline_style_base_url(), doc_base) {
+                            (Some(b), Some(cur)) if b != cur => {
+                                Some(Cow::Owned(crate::stylo::declarations::freeze_css_urls(style, b)))
+                            }
+                            _ => Some(Cow::Borrowed(style)),
+                        }
+                    } else if let Some(b) = e.inline_style_base_url() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        if doc_base.is_some_and(|cur| b != cur) {
+                            e.attr_local(&markup5ever::local_name!("style"))
+                                .map(|attr| Cow::Owned(crate::stylo::declarations::freeze_css_urls(attr, b)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(style) = cascade_style {
                         attrs.push(RAttr {
                             name: Cow::Owned(QualName::new(None, STATE_NS.into(), "inline-declarations".into())),
-                            value: Cow::Borrowed(style),
+                            value: style,
                             valueless: false,
                         });
                     }
@@ -1214,8 +1256,8 @@ impl Dom {
                         });
                         let rest: Vec<u32> = kids.iter().copied().filter(|&k| Some(k) != summary).collect();
                         let key = render_key(id);
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope));
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope));
+                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope, None));
+                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope, summary.is_none().then_some(n)));
                     } else if rendered_shadow {
                         hosts.push((n, scope));
                         // pyro: its light `<style>` children no slot takes still style its tree scope:
@@ -1228,7 +1270,7 @@ impl Dom {
                         // (the shadow tree's slots looked up once for all of them)
                         let unassigned = if styles.is_empty() { styles } else { self.unassigned_children(n, styles) };
                         if !unassigned.is_empty() {
-                            stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope));
+                            stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope, None));
                         }
                         self.push_adopted(&mut stack, opts, e.shadow_root, &mut emitted);
                         self.push_dom_children(&mut stack, e.shadow_root, hosts.len() - 1);
@@ -1296,7 +1338,7 @@ impl Dom {
         {
             return false;
         }
-        !(e.semantic_inline_style().is_some()
+        !(e.has_inline_style_backing()
             || self.style_attribute_blocked_idx(idx)
             || self.render_states(idx).is_some()
             || self.render_custom_states(idx).is_some()
@@ -1725,8 +1767,23 @@ impl Dom {
         let control = matches!(local, "input" | "textarea" | "select" | "button" | "output");
         let kind = e.is_html()
             && (control
-                || matches!(local, "form" | "fieldset" | "option" | "optgroup" | "details" | "dialog" | "progress" | "menulist")
+                || matches!(
+                    local,
+                    "form"
+                        | "fieldset"
+                        | "option"
+                        | "optgroup"
+                        | "details"
+                        | "dialog"
+                        | "datalist"
+                        | "progress"
+                        | "menulist"
+                        | "menuitem"
+                        | "menuitemcheckbox"
+                        | "menuitemradio"
+                )
                 || e.attr("popover").is_some()
+                || self.is_popover_showing_idx(n)
                 // An interest invoker and its target (any element) carry their state.
                 || self.is_interest_source_idx(n)
                 || self.is_interest_target_idx(n)
@@ -1735,6 +1792,7 @@ impl Dom {
                 || self.is_animated_image_idx(n)
                 || self.is_tool_form_active_idx(n)
                 || self.is_tool_submit_active_idx(n)
+                || self.is_navigation_source_idx(n)
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1742,6 +1800,7 @@ impl Dom {
         // A `<video>` with known metadata reports its video size the same way.
         let is_image = local == "img"
             || local == "video"
+            || local == "object"
             || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")));
         let natural = (e.is_html() && is_image).then(|| self.natural_size(self.id_of(n))).flatten();
         // The directionality of an element whose content decides it (`dir=auto`, `<bdi>`).
@@ -1754,7 +1813,8 @@ impl Dom {
         let vt_active = self.view_transition_active_idx(n);
         let fullscreen = self.is_fullscreen_idx(n);
         let picture_in_picture = self.is_picture_in_picture_idx(n);
-        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture {
+        let is_media = e.is_html() && matches!(local, "audio" | "video");
+        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture && !is_media {
             return None;
         }
         let mut out = String::new();
@@ -1795,6 +1855,9 @@ impl Dom {
             (AnimatedImage, "animated-image"),
             (ToolFormActive, "tool-form-active"),
             (ToolSubmitActive, "tool-submit-active"),
+            (Filtered, "filtered"),
+            (ActiveOption, "active-option"),
+            (NavigationSource, "navigation-source"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),
@@ -1831,6 +1894,23 @@ impl Dom {
                 out.push(' ');
             }
             out.push_str("picture-in-picture");
+        }
+        if is_media {
+            let ms = self.media_css_state(self.id_of(n));
+            for (on, name) in [
+                (ms.paused, "media-paused"),
+                (ms.seeking, "media-seeking"),
+                (ms.buffering, "media-buffering"),
+                (ms.stalled, "media-stalled"),
+                (self.matches_media_muted_idx(n), "media-muted"),
+            ] {
+                if on {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(name);
+                }
+            }
         }
         if let Some(contained) = scope {
             if !out.is_empty() {

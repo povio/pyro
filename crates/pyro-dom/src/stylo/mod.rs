@@ -120,6 +120,7 @@ pub(crate) fn enable_features() {
         style_config::set_pref!("layout.css.cross-fade.enabled", true);
         style_config::set_pref!("layout.css.background-clip.border-area.enabled", true);
         style_config::set_pref!("layout.css.revert-rule.enabled", true);
+        style_config::set_pref!("layout.css.white-space-collapse.preserve-spaces.enabled", true);
     });
 }
 
@@ -135,7 +136,11 @@ pub(crate) fn property_id(name: &str) -> Option<style::properties::PropertyId> {
             return id.clone();
         }
         enable_features();
-        let id = PropertyId::parse_enabled_for_all_content(name).ok();
+        let id = if name.starts_with("--") && name.bytes().any(|b| b.is_ascii_whitespace()) {
+            None
+        } else {
+            PropertyId::parse_enabled_for_all_content(name).ok()
+        };
         let mut ids = ids.borrow_mut();
         if ids.len() < 4096 {
             ids.insert(name.into(), id.clone());
@@ -199,6 +204,9 @@ fn serialize_inner(style: &ComputedValues, name: &str, resolve_used: bool) -> Op
             let mut out = String::new();
             let declarations: Vec<_> = declarations.iter().collect();
             shorthand.longhands_to_css(&declarations, &mut out).ok()?;
+            if shorthand == style::properties::ShorthandId::ListStyle && has_ctx.is_some() && out == "outside" {
+                return Some("outside none disc".to_owned());
+            }
             Some(resolved_alignment(shorthand.name(), out))
         }
         Err(declaration) => {
@@ -443,6 +451,9 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     use style::properties::{parse_one_declaration_into, SourcePropertyDeclaration};
     use style::stylesheets::{CssRuleType, Origin};
     ensure_parse_prefs();
+    if property.starts_with("--") && property.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
     let Ok(id) = style::properties::PropertyId::parse_enabled_for_all_content(property) else {
         let lower = property.to_ascii_lowercase();
         return crate::gecko_only::handles(&lower) && !value.trim().is_empty();
@@ -508,6 +519,30 @@ pub fn supports_condition(text: &str) -> bool {
         Some(condition) => condition.eval(&mut context),
         None => parse(&format!("({text})")).is_some_and(|condition| condition.eval(&mut context)),
     }
+}
+
+/// Parses an `@navigation` prelude using Stylo and returns its canonical serialization.
+pub fn navigation_condition(text: &str) -> Option<String> {
+    use style::stylesheets::{CssRuleType, NavigationCondition, Origin};
+    use style_traits::ToCss;
+    ensure_parse_prefs();
+    let url = url_data();
+    let context = style::parser::ParserContext::new(
+        Origin::Author,
+        &url,
+        Some(CssRuleType::Navigation),
+        style_traits::ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    let mut parser = cssparser::Parser::new(text);
+    let cond = parser
+        .parse_entirely(|p| NavigationCondition::parse_prelude(&context, p))
+        .ok()?;
+    Some(cond.to_css_string())
 }
 
 /// A lone `selector(<selector>)` that names WebVTT's `::cue` or `::cue(...)`: Stylo's selector parser does

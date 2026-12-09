@@ -24,7 +24,7 @@ use crate::node::{
     element_flags, shadow_flags, ElementData, FragmentData, NodeId, NodeKind, QuirksMode, ShadowRootMode, NIL,
 };
 
-mod streaming;
+pub mod streaming;
 pub use streaming::StreamingFragmentParser;
 
 /// Shared handle to a page's DOM store.
@@ -77,6 +77,10 @@ struct Sink<A: DomAccess> {
     pending_custom: RefCell<Vec<(u32, Vec<Attribute>)>>,
     /// `pending_custom` is not empty: what each insertion tests.
     has_pending_custom: Cell<bool>,
+    /// Placeholders replaced when an autonomous custom element's constructor
+    /// returned a different element (`placeholder_idx -> constructed_idx`).
+    remapped_custom: RefCell<FxHashMap<u32, u32>>,
+    has_remapped_custom: Cell<bool>,
     quirks: Cell<Option<QuirksMode>>,
     // html5ever keeps raw handles across script pauses, including detached elements.
     pins: RefCell<Vec<NodeId>>,
@@ -112,6 +116,8 @@ impl<A: DomAccess> Sink<A> {
             fragment_document_registry: None,
             pending_custom: RefCell::new(Vec::new()),
             has_pending_custom: Cell::new(false),
+            remapped_custom: RefCell::new(FxHashMap::default()),
+            has_remapped_custom: Cell::new(false),
             quirks: Cell::new(None),
             pins: RefCell::new(vec![id]),
             declarative: RefCell::new(Vec::new()),
@@ -292,8 +298,9 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         self.doc
     }
     fn elem_name<'a>(&'a self, target: &'a u32) -> ElemNameRef {
+        let target = self.resolve_handle(*target);
         self.dom.with(|d| {
-            let name = &d.n(*target).element().expect("element").name;
+            let name = &d.n(target).element().expect("element").name;
             ElemNameRef { ns: name.ns.clone(), local: name.local.clone() }
         })
     }
@@ -305,9 +312,18 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         // construction (`Sink::settle_custom`). Decided under the creation's
         // borrow: until a window defines a name, one set test per element.
         let template = flags.template;
-        if name.ns == markup5ever::ns!(html) && &*name.local == "selectedcontent" {
+        if name.ns == markup5ever::ns!(html)
+            && ((&*name.local == "selectedcontent")
+                || (&*name.local == "select"
+                    && attrs.iter().any(|a| a.name.ns == ns!() && &*a.name.local == "selectedcontentelement")))
+        {
             self.selectedcontent.set(true);
-            self.dom.with(|d| d.selectedcontent_seen = true);
+            self.dom.with(|d| {
+                d.selectedcontent_seen = true;
+                if &*name.local == "select" {
+                    d.selectedcontent_attr_seen = true;
+                }
+            });
         }
         let created = self.dom.with(|d| {
             // HTML "create an element for a token": the token's `is` attribute is the is value
@@ -370,12 +386,14 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         self.append_to(*parent, NIL, child);
     }
     fn append_based_on_parent_node(&self, element: &u32, prev_element: &u32, child: NodeOrText<u32>) {
+        let element = self.resolve_handle(*element);
+        let prev_element = self.resolve_handle(*prev_element);
         // A replaced element has no parent: the place it stands for is its position.
-        let has_parent = self.dom.with(|d| d.n(*element).parent != NIL) || (self.filter.is_some() && self.forwarded(*element).is_some());
+        let has_parent = self.dom.with(|d| d.n(element).parent != NIL) || (self.filter.is_some() && self.forwarded(element).is_some());
         if has_parent {
-            self.append_before_sibling(element, child);
+            self.append_before_sibling(&element, child);
         } else {
-            self.append(prev_element, child);
+            self.append(&prev_element, child);
         }
     }
     fn append_doctype_to_document(&self, name: StrTendril, public_id: StrTendril, system_id: StrTendril) {
@@ -397,8 +415,9 @@ impl<A: DomAccess> TreeSink for Sink<A> {
     }
     fn mark_script_already_started(&self, node: &u32) {
         if self.stream_invalid() { return; }
+        let node = self.resolve_handle(*node);
         self.dom.with(|d| {
-            if let Some(e) = d.n_mut(*node).element_mut() {
+            if let Some(e) = d.n_mut(node).element_mut() {
                 e.flags |= element_flags::SCRIPT_ALREADY_STARTED;
             }
         });
@@ -407,20 +426,22 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         if self.stream_invalid() {
             return;
         }
+        let node = self.resolve_handle(*node);
         {
             let mut declarative = self.declarative.borrow_mut();
-            if declarative.last().is_some_and(|d| d.0 == *node) {
+            if declarative.last().is_some_and(|d| d.0 == node) {
                 declarative.pop();
             }
         }
-        self.dom.with(|d| d.resources_element_popped(*node));
+        self.dom.with(|d| d.resources_element_popped(node));
     }
     fn maybe_clone_an_option_into_selectedcontent(&self, option: &u32) {
         if !self.selectedcontent.get() || self.stream_invalid() {
             return;
         }
+        let option = self.resolve_handle(*option);
         let queued = self.dom.with(|d| {
-            d.maybe_clone_option_into_selectedcontent(*option);
+            d.maybe_clone_option_into_selectedcontent(option);
             d.custom_reactions_queued()
         });
         if queued {
@@ -428,13 +449,14 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         }
     }
     fn get_template_contents(&self, target: &u32) -> u32 {
-        if let Some(d) = self.declarative.borrow().iter().rev().find(|d| d.0 == *target) {
+        let target = self.resolve_handle(*target);
+        if let Some(d) = self.declarative.borrow().iter().rev().find(|d| d.0 == target) {
             return d.1;
         }
-        self.dom.with(|d| d.n(*target).element().map(|e| e.template_contents()).unwrap_or(NIL))
+        self.dom.with(|d| d.n(target).element().map(|e| e.template_contents()).unwrap_or(NIL))
     }
     fn same_node(&self, x: &u32, y: &u32) -> bool {
-        x == y
+        self.resolve_handle(*x) == self.resolve_handle(*y)
     }
     fn set_quirks_mode(&self, mode: H5Quirks) {
         if self.stream_invalid() { return; }
@@ -454,10 +476,12 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         if self.stream_invalid() {
             return;
         }
+        let sibling = self.resolve_handle(*sibling);
+        let mut new_node = self.resolve_child(new_node);
         if self.filter.is_some() {
             // A replaced sibling (a table the tree builder foster parents around) is the place
             // its children went to: insert there.
-            if let Some((parent, before)) = self.forwarded(*sibling) {
+            if let Some((parent, before)) = self.forwarded(sibling) {
                 self.append_to(parent, before, new_node);
                 return;
             }
@@ -468,12 +492,12 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             ChildFilter::Drop => return,
             ChildFilter::Replace(id) => replaced = Some(id),
         }
-        let parent = self.dom.with(|d| d.n(*sibling).parent);
+        let parent = self.dom.with(|d| d.n(sibling).parent);
         if parent == NIL {
             return;
         }
         if let Some(id) = replaced {
-            self.attach_replaced(id, parent, *sibling);
+            self.attach_replaced(id, parent, sibling);
             return;
         }
         if let (Some(patches), NodeOrText::AppendNode(node)) = (&self.patches, &new_node) {
@@ -481,13 +505,13 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                 return;
             }
         }
-        self.settle_custom(parent, &new_node);
+        self.settle_custom(parent, &mut new_node);
         if self.stream_invalid() {
             return;
         }
         let queued = self.dom.with(|d| {
             // The constructor may have moved the sibling.
-            let parent = d.n(*sibling).parent;
+            let parent = d.n(sibling).parent;
             if parent != NIL {
                 // HTML "appropriate place for inserting a node": a location inside a template
                 // element (a table a script moved into one) is inside its template contents,
@@ -500,7 +524,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                     .filter(|&contents| contents != NIL);
                 let (target, before) = match contents {
                     Some(contents) => (contents, NIL),
-                    None => (parent, *sibling),
+                    None => (parent, sibling),
                 };
                 if !cannot_insert(d, target, &new_node) {
                     insert_node(d, target, before, new_node);
@@ -514,9 +538,10 @@ impl<A: DomAccess> TreeSink for Sink<A> {
     }
     fn add_attrs_if_missing(&self, target: &u32, attrs: Vec<Attribute>) {
         if self.stream_invalid() { return; }
+        let target = self.resolve_handle(*target);
         self.dom.with(|d| {
             let mut style_added = false;
-            let element_name = self.filter.as_ref().and_then(|_| d.n(*target).element().map(|e| e.name.clone()));
+            let element_name = self.filter.as_ref().and_then(|_| d.n(target).element().map(|e| e.name.clone()));
             let mut nonce_added = false;
             for a in attrs {
                 if let (Some(filter), Some(name)) = (&self.filter, &element_name) {
@@ -524,27 +549,27 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                         continue;
                     }
                 }
-                let Some(el) = d.n_mut(*target).element_mut() else { return };
+                let Some(el) = d.n_mut(target).element_mut() else { return };
                 if !el.attrs.iter().any(|x| x.name == a.name) {
                     style_added |= a.name.ns == ns!() && a.name.local == local_name!("style");
                     nonce_added |= a.name.ns == ns!() && a.name.local == local_name!("nonce");
-                    d.note_style_attr(*target, &a.name, None);
-                    let change = crate::dom::Change::attr(*target, &a.name);
+                    d.note_style_attr(target, &a.name, None);
+                    let change = crate::dom::Change::attr(target, &a.name);
                     let name = a.name.clone();
                     let attr = crate::node::Attr { name: a.name, value: (&*a.value).into() };
-                    d.edit_attrs(*target, &name, |el| el.push_attr(attr));
+                    d.edit_attrs(target, &name, |el| el.push_attr(attr));
                     d.bump_tree();
                     d.note(change);
                 }
             }
-            d.note_inline_handlers(*target);
+            d.note_inline_handlers(target);
             if style_added {
-                d.note_inline_style(*target);
+                d.note_inline_style(target);
             }
             // A dangling `<body nonce=...` or `<html nonce=...` merges its attributes into the
             // existing element: its nonce is hidden as any other (a CSS selector must not see it).
             if nonce_added {
-                d.hide_nonces(*target);
+                d.hide_nonces(target);
             }
         });
     }
@@ -553,50 +578,67 @@ impl<A: DomAccess> TreeSink for Sink<A> {
     /// popped at once (a `<form>` in `<table>`), so the ancestor walk of `form_owner_idx` misses it.
     fn associate_with_form(&self, target: &u32, form: &u32, nodes: (&u32, Option<&u32>)) {
         if self.stream_invalid() { return; }
+        let target = self.resolve_handle(*target);
+        let form = self.resolve_handle(*form);
+        let node0 = self.resolve_handle(*nodes.0);
         self.dom.with(|d| {
-            if d.root_idx(*nodes.0) != d.root_idx(*form) {
+            if d.root_idx(node0) != d.root_idx(form) {
                 return;
             }
             // A form that is an ancestor of the place the element goes to is found by the ancestor
             // walk, and must not be remembered: the remembered one would outlive the element's
             // removal with an ancestor and its insertion elsewhere in the form's tree (the element
             // would keep a form it no longer is inside of; Chrome's form owner is null then).
-            let mut up = *nodes.0;
+            let mut up = node0;
             while up != NIL {
-                if up == *form {
+                if up == form {
                     return;
                 }
                 up = d.n(up).parent;
             }
-            let form = d.id_of(*form);
-            if let Some(e) = d.n_mut(*target).element_mut() {
+            let form = d.id_of(form);
+            if let Some(e) = d.n_mut(target).element_mut() {
                 e.set_parser_form(Some(form));
             }
         });
     }
     fn remove_from_parent(&self, target: &u32) {
         if self.stream_invalid() { return; }
+        let target = self.resolve_handle(*target);
         self.dom.with(|d| {
-            if d.n(*target).parent != NIL {
-                d.unlink_raw(*target);
+            if d.n(target).parent != NIL {
+                d.unlink_raw(target);
             }
         });
     }
     fn reparent_children(&self, node: &u32, new_parent: &u32) {
         if self.stream_invalid() { return; }
+        let node = self.resolve_handle(*node);
+        let new_parent = self.resolve_handle(*new_parent);
         self.dom.with(|d| {
-            let kids: Vec<u32> = d.child_idx_iter(*node).collect();
+            let kids: Vec<u32> = d.child_idx_iter(node).collect();
             for k in kids {
                 d.unlink_raw(k);
-                d.link_raw(k, *new_parent, NIL);
+                d.link_raw(k, new_parent, NIL);
             }
         });
+        if self.filter.is_some() {
+            for (parent, _) in self.forwards.borrow_mut().values_mut() {
+                if *parent == node {
+                    *parent = new_parent;
+                }
+            }
+        }
     }
     fn allow_declarative_shadow_roots(&self, _intended_parent: &u32) -> bool {
         self.dom.insertion_position().is_some() || self.dom.with(|d| d.allows_declarative_shadow_roots(self.doc))
     }
     fn attach_declarative_shadow(&self, host: &u32, template: &u32, attrs: &[Attribute]) -> bool {
         if self.stream_invalid() { return false; }
+        let host_resolved = self.resolve_handle(*host);
+        let template_resolved = self.resolve_handle(*template);
+        let host = &host_resolved;
+        let template = &template_resolved;
         let template_name = self.filter.as_ref().map(|_| self.dom.with(|d| d.n(*template).element().unwrap().name.clone()));
         if let (Some(filter), Some(template_name)) = (&self.filter, &template_name) {
             // A host the filter replaces with its children is not in the tree: its template stays a
@@ -683,6 +725,11 @@ impl<A: DomAccess> Sink<A> {
 
     /// `append` at the resolved place: `parent` and the sibling `before` (NIL: the end).
     fn append_to(&self, mut parent: u32, mut before: u32, child: NodeOrText<u32>) {
+        parent = self.resolve_handle(parent);
+        if before != NIL {
+            before = self.resolve_handle(before);
+        }
+        let mut child = self.resolve_child(child);
         if self.filter.is_some() && (self.forwarded(parent).is_some() || (before != NIL && self.forwarded(before).is_some())) {
             (parent, before) = self.resolve_place(parent, before);
         }
@@ -720,7 +767,7 @@ impl<A: DomAccess> Sink<A> {
                 }
             }
         }
-        self.settle_custom(parent, &child);
+        let settled = self.settle_custom(parent, &mut child);
         if self.stream_invalid() {
             return;
         }
@@ -728,7 +775,11 @@ impl<A: DomAccess> Sink<A> {
             // A constructor or script can move the anchor between tokens.
             // An anchor that is no longer a child of `parent` (script moved it): the end.
             let before = if before != NIL && d.n(before).parent != parent { NIL } else { before };
-            if !cannot_insert(d, parent, &child) {
+            // HTML "insert an element at the adjusted insertion location": if the newly
+            // created custom element already has a parent (e.g. from its constructor or
+            // attributeChangedCallback), keep it where that callback placed it.
+            let already_parented = settled && matches!(child, NodeOrText::AppendNode(n) if d.n(n).parent != NIL);
+            if !already_parented && !cannot_insert(d, parent, &child) {
                 insert_node(d, parent, before, child);
             }
             d.custom_reactions_queued() || d.has_upgrade_candidates()
@@ -850,6 +901,7 @@ impl<A: DomAccess> Sink<A> {
             local_name!("select") => d.select_seen = true,
             local_name!("dialog") => d.dialog_seen = true,
             local_name!("input") => d.input_seen = true,
+            _ if matches!(&*name.local, "menuitemcheckbox" | "menuitemradio") => d.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 d.iframe_seen = true;
                 track_iframe = true;
@@ -963,48 +1015,79 @@ impl<A: DomAccess> Sink<A> {
     /// Inlined: until the parser holds such an element back, one test per
     /// insertion.
     #[inline(always)]
-    fn settle_custom(&self, parent: u32, child: &NodeOrText<u32>) {
-        if let NodeOrText::AppendNode(n) = child {
-            if self.has_pending_custom.get() {
-                self.settle_pending_custom(parent, n);
-            }
+    fn resolve_handle(&self, h: u32) -> u32 {
+        if self.has_remapped_custom.get() {
+            self.remapped_custom.borrow().get(&h).copied().unwrap_or(h)
+        } else {
+            h
         }
     }
 
+    #[inline(always)]
+    fn resolve_child(&self, child: NodeOrText<u32>) -> NodeOrText<u32> {
+        match child {
+            NodeOrText::AppendNode(n) => NodeOrText::AppendNode(self.resolve_handle(n)),
+            other => other,
+        }
+    }
+
+    #[inline(always)]
+    fn settle_custom(&self, parent: u32, child: &mut NodeOrText<u32>) -> bool {
+        if let NodeOrText::AppendNode(n) = child {
+            if self.has_pending_custom.get() {
+                return self.settle_pending_custom(parent, n);
+            }
+        }
+        false
+    }
+
     #[inline(never)]
-    fn settle_pending_custom(&self, parent: u32, n: &u32) {
+    fn settle_pending_custom(&self, parent: u32, n: &mut u32) -> bool {
+        let placeholder = *n;
         let attrs = {
             let mut pending = self.pending_custom.borrow_mut();
             if pending.is_empty() {
-                return;
+                return false;
             }
-            let Some(k) = pending.iter().position(|(p, _)| p == n) else { return };
+            let Some(k) = pending.iter().position(|(p, _)| *p == placeholder) else { return false };
             let attrs = pending.swap_remove(k).1;
             self.has_pending_custom.set(!pending.is_empty());
             attrs
         };
-        let n = *n;
         let attrs: Vec<(QualName, String)> = attrs.into_iter().map(|a| (a.name, a.value.to_string())).collect();
         let hooks = self.dom.with(|d| {
-            assign_parser_registry(d, n, parent);
+            assign_parser_registry(d, placeholder, parent);
             // No registry (a `customelementregistry` attribute, or a parent without one): no definition to look up.
-            if d.has_explicit_null_registry(n) {
+            if d.has_explicit_null_registry(placeholder) {
                 return None;
             }
-            let (name, is) = d.n(n).element().map(|e| (e.name.clone(), e.is_value.clone()))?;
+            let (name, is) = d.n(placeholder).element().map(|e| (e.name.clone(), e.is_value.clone()))?;
             let doc = self.doc_owner(d);
             (d.n(parent).owner_doc == doc).then(|| d.parser_custom_elements(doc, &name, is.as_ref())).flatten()
         });
         let constructed = match hooks {
             Some(hooks) => {
-                let el = self.dom.with(|d| d.id_of(n));
-                matches!(hooks.construct(el, &attrs), crate::custom::ParserConstruct::Constructed)
+                let el = self.dom.with(|d| d.id_of(placeholder));
+                match hooks.construct(el, &attrs) {
+                    crate::custom::ParserConstruct::Constructed => true,
+                    crate::custom::ParserConstruct::Replaced(new_el) => {
+                        let new_idx = self.dom.with(|d| d.check(new_el).unwrap_or(placeholder));
+                        if new_idx != placeholder {
+                            self.remapped_custom.borrow_mut().insert(placeholder, new_idx);
+                            self.has_remapped_custom.set(true);
+                            *n = new_idx;
+                        }
+                        true
+                    }
+                    crate::custom::ParserConstruct::NotDefined | crate::custom::ParserConstruct::Failed => false,
+                }
             }
             None => false,
         };
         if !constructed {
-            self.dom.with(|d| d.set_parsed_attributes(n, attrs));
+            self.dom.with(|d| d.set_parsed_attributes(placeholder, attrs));
         }
+        true
     }
 
     /// The element queue of a parser insertion: the reactions it queued
@@ -2087,6 +2170,9 @@ fn parse_fragment_with(
     }
     // Temporary document for the parser; nodes are adopted into `owner`.
     let tmp_id = dom.create_document(crate::node::DocumentKind::Html, "about:blank");
+    if let Ok(owner_base) = dom.document_base_url(owner_id).map(str::to_owned) {
+        let _ = dom.set_document_base_url(tmp_id, Some(&owner_base));
+    }
     dom.set_allow_declarative_shadow_roots(tmp_id, matches!(mode, FragmentMode::Modern { .. }))?;
     let tmp = tmp_id.idx;
     let registry = if dom.n(ctx).element().is_some_and(|e| e.template_contents() != NIL) {
@@ -2116,12 +2202,13 @@ fn parse_fragment_with(
         // The detached parser cannot see markers outside its output. Without
         // a PI opener in the input there can be no target, so keep the ordinary
         // parser path for fragments without processing instructions.
-        let patches_enabled = matches!(
+        let patches_enabled = ((matches!(
             mode,
-            FragmentMode::Setter | FragmentMode::Insertion | FragmentMode::Range | FragmentMode::Modern { run_scripts: false }
-        ) && filter.is_none()
+            FragmentMode::Setter | FragmentMode::Insertion | FragmentMode::Range
+        ) && filter.is_none())
+            || mode == FragmentMode::Modern { run_scripts: false })
             && (!scripts || mode == FragmentMode::Range)
-            && html.contains("<?")
+            && (html.contains("<?") || html.contains("for"))
             && !dom.is_xml_document(owner_id);
         let document_registry = dom.registry_idx(owner);
         let mut sink = Sink::new(Borrowed(RefCell::new(&mut *dom)), tmp, flags, false);

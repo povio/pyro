@@ -542,6 +542,36 @@ pub enum TextAlignLast {
     MatchParent,
 }
 
+/// Specified and computed value of text-align-all.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[allow(missing_docs)]
+#[repr(u8)]
+pub enum TextAlignAll {
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+    Justify,
+    MatchParent,
+}
+
 /// Specified value of text-align keyword value.
 #[derive(
     Clone,
@@ -1296,6 +1326,7 @@ pub enum RubyPosition {
     AlternateUnder,
     Over,
     Under,
+    InterCharacter,
 }
 
 impl Parse for RubyPosition {
@@ -1306,6 +1337,13 @@ impl Parse for RubyPosition {
             .is_ok();
         if alternate && input.is_exhausted() {
             return Ok(RubyPosition::AlternateOver);
+        }
+        if !alternate
+            && input
+                .try_parse(|i| i.expect_ident_matching("inter-character"))
+                .is_ok()
+        {
+            return Ok(RubyPosition::InterCharacter);
         }
         // Parse over / under
         let over = try_match_ident_ignore_ascii_case! { input,
@@ -1337,14 +1375,41 @@ impl ToCss for RubyPosition {
             RubyPosition::AlternateUnder => "alternate under",
             RubyPosition::Over => "over",
             RubyPosition::Under => "under",
+            RubyPosition::InterCharacter => "inter-character",
         })
     }
 }
 
 impl SpecifiedValueInfo for RubyPosition {
     fn collect_completion_keywords(f: KeywordsCollectFn) {
-        f(&["alternate", "over", "under"])
+        f(&["alternate", "over", "under", "inter-character"])
     }
+}
+
+/// Specified and computed value of `ruby-merge`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[allow(missing_docs)]
+#[repr(u8)]
+pub enum RubyMerge {
+    Separate,
+    Merge,
+    Auto,
 }
 
 /// Specified value for the text-autospace property

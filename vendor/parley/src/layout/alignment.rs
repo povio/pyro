@@ -210,11 +210,13 @@ pub(crate) fn align<B: Brush>(
                     continue;
                 }
 
-                // Justified alignment doesn't apply if there are no whitespace gaps to adjust. In
-                // that case, start-align, i.e., left-align for LTR text and right-align for RTL
-                // text.
+                // Justified alignment doesn't apply if there are no whitespace gaps to adjust.
+                // Per CSS Text 3 § 7.3, `text-align-last: justify` centers lines that cannot be
+                // justified; otherwise fall back to start-align (left for LTR, right for RTL).
                 if line.num_justification_opportunities == 0 {
-                    if is_rtl {
+                    if is_last_line && options.last_line_alignment == Some(Alignment::Justify) {
+                        line.metrics.offset += snapped_free_space() * 0.5;
+                    } else if is_rtl {
                         line.metrics.offset += free_space;
                     }
                     continue;

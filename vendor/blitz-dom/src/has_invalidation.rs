@@ -72,10 +72,19 @@ pub(crate) const PYRO_STATES: ElementState = ElementState::VALID
     .union(style::selector_parser::INTEREST_TARGET)
     .union(style::selector_parser::GRANTED)
     .union(style::selector_parser::XR_OVERLAY)
+    .union(style::selector_parser::ANIMATED_IMAGE)
     .union(style::selector_parser::TOOL_FORM_ACTIVE)
     .union(style::selector_parser::TOOL_SUBMIT_ACTIVE)
+    .union(style::selector_parser::FILTERED)
+    .union(style::selector_parser::ACTIVE_OPTION)
+    .union(style::selector_parser::NAVIGATION_SOURCE)
     .union(ElementState::FULLSCREEN)
-    .union(ElementState::PICTURE_IN_PICTURE);
+    .union(ElementState::PICTURE_IN_PICTURE)
+    .union(ElementState::PAUSED)
+    .union(ElementState::SEEKING)
+    .union(ElementState::BUFFERING)
+    .union(ElementState::STALLED)
+    .union(ElementState::MUTED);
 
 /// The element states a [`PYRO_STATE_NS`] `state` attribute value (`None`: no
 /// such attribute) stands for. An element is `:read-only` unless the value
@@ -109,10 +118,20 @@ pub(crate) fn pyro_state_bits(value: Option<&str>) -> ElementState {
             "animated-image" => style::selector_parser::ANIMATED_IMAGE,
             "tool-form-active" => style::selector_parser::TOOL_FORM_ACTIVE,
             "tool-submit-active" => style::selector_parser::TOOL_SUBMIT_ACTIVE,
+            "filtered" => style::selector_parser::FILTERED,
+            "active-option" => style::selector_parser::ACTIVE_OPTION,
+            "navigation-source" => style::selector_parser::NAVIGATION_SOURCE,
             // pyro: an element whose fullscreen flag is set (`:fullscreen`).
             "fullscreen" => ElementState::FULLSCREEN,
             // pyro: the video in Picture-in-Picture (`:picture-in-picture`).
             "picture-in-picture" => ElementState::PICTURE_IN_PICTURE,
+            // pyro: HTMLMediaElement selector states (`:paused`, `:playing`, `:seeking`,
+            // `:buffering`, `:stalled`, `:muted`).
+            "media-paused" => ElementState::PAUSED,
+            "media-seeking" => ElementState::SEEKING,
+            "media-buffering" => ElementState::BUFFERING,
+            "media-stalled" => ElementState::STALLED,
+            "media-muted" => ElementState::MUTED,
             // pyro: the scope of an active element-scoped view transition
             // (`:-pyro-active-view-transition-scope` in the UA sheet).
             "view-transition-scope" => ElementState::ACTIVE_VIEW_TRANSITION,

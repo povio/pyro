@@ -408,7 +408,7 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
             let utf16 = utf16_offsets(text);
             let mut at = f64::from(glyph_run.offset());
             let mut next = 0;
-            for cluster in run.visual_clusters() {
+            for cluster in glyph_run.visual_clusters() {
                 let bytes = cluster.text_range();
                 let advance = f64::from(cluster.advance());
                 let count = cluster.glyphs().count().min(glyphs.len() - next);

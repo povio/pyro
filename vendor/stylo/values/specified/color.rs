@@ -855,8 +855,10 @@ impl Color {
     /// Returns transparent value.
     #[inline]
     pub fn transparent() -> Self {
-        // We should probably set authored to "transparent", but maybe it doesn't matter.
-        Self::from_absolute_color(AbsoluteColor::TRANSPARENT_BLACK)
+        Color::Absolute(Box::new(Absolute {
+            color: AbsoluteColor::TRANSPARENT_BLACK,
+            authored: Some("transparent".into()),
+        }))
     }
 
     /// Create a color from an [`AbsoluteColor`].
@@ -1181,23 +1183,78 @@ impl Parse for ColorPropertyValue {
 /// auto | <color>
 pub type ColorOrAuto = GenericColorOrAuto<Color>;
 
-/// caret-color
-pub type CaretColor = GenericCaretColor<Color>;
+/// caret-color (`auto | <color> [auto | <color>]?`)
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
+pub struct CaretColor(pub ColorOrAuto, pub Option<ColorOrAuto>);
 
 /// pyro: outline-color.
 pub type OutlineColor = crate::values::generics::color::GenericOutlineColor<Color>;
+
+impl ToCss for CaretColor {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        self.0.to_css(dest)?;
+        if let Some(ref text) = self.1 {
+            dest.write_char(' ')?;
+            text.to_css(dest)?;
+        }
+        Ok(())
+    }
+}
 
 impl Parse for CaretColor {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         // pyro: and the optional colour of the text under a block caret, after a colour.
         let caret = ColorOrAuto::parse(context, input)?;
         let text = match caret {
-            GenericColorOrAuto::Auto => GenericColorOrAuto::Auto,
+            GenericColorOrAuto::Auto => None,
             GenericColorOrAuto::Color(_) => {
-                input.try_parse(|input| ColorOrAuto::parse(context, input)).unwrap_or(GenericColorOrAuto::Auto)
+                input.try_parse(|input| ColorOrAuto::parse(context, input)).ok()
             },
         };
-        Ok(GenericCaretColor(caret, text))
+        Ok(Self(caret, text))
+    }
+}
+
+impl ToComputedValue for CaretColor {
+    type ComputedValue = crate::values::computed::color::CaretColor;
+
+    #[inline]
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        GenericCaretColor(
+            self.0.to_computed_value(context),
+            self.1
+                .as_ref()
+                .map_or(GenericColorOrAuto::Auto, |c| c.to_computed_value(context)),
+        )
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        Self(
+            ColorOrAuto::from_computed_value(&computed.0),
+            match &computed.1 {
+                GenericColorOrAuto::Auto => None,
+                text => Some(ColorOrAuto::from_computed_value(text)),
+            },
+        )
+    }
+}
+
+impl SpecifiedValueInfo for CaretColor {
+    fn collect_completion_keywords(f: KeywordsCollectFn) {
+        ColorOrAuto::collect_completion_keywords(f);
+    }
+}
+
+impl ToTyped for CaretColor {
+    fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+        if self.1.is_some() {
+            return Err(());
+        }
+        self.0.to_typed(dest)
     }
 }
 
@@ -1259,6 +1316,20 @@ impl ColorScheme {
         Self {
             idents: Default::default(),
             bits: ColorSchemeFlags::empty(),
+        }
+    }
+
+    /// Returns `light dark` (used when forced-colors mode forces color-scheme).
+    pub fn light_dark() -> Self {
+        Self {
+            idents: crate::ArcSlice::from_iter(
+                [
+                    CustomIdent(crate::Atom::from("light")),
+                    CustomIdent(crate::Atom::from("dark")),
+                ]
+                .into_iter(),
+            ),
+            bits: ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK,
         }
     }
 
@@ -1451,6 +1522,10 @@ impl Parse for DynamicRangeLimit {
                 };
                 Ok((limit, percentage))
             })?;
+            // CSS Color HDR: dynamic-range-limit-mix() requires at least 2 arguments and a non-zero sum.
+            if items.len() < 2 || items.iter().all(|(_, p)| p.resolve() == Some(0.0)) {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
             Ok(Self::Mix(items.into_boxed_slice()))
         })
     }

@@ -269,7 +269,8 @@
   // a SecurityPolicyViolationEvent fired at the document (the worker global in a worker), in a
   // task, bubbling and composed.
   const violationFields = ['documentURI', 'referrer', 'blockedURI', 'effectiveDirective', 'violatedDirective',
-    'originalPolicy', 'sourceFile', 'sample', 'disposition', 'statusCode', 'lineNumber', 'columnNumber'];
+    'originalPolicy', 'sourceFile', 'sample', 'disposition', 'statusCode', 'lineNumber', 'columnNumber',
+    'evalHash', 'urlHash'];
   const violationData = newWeakMap();
   class SecurityPolicyViolationEvent extends EventBase {
     // IDL `constructor(DOMString type, optional SecurityPolicyViolationEventInit eventInitDict = {})`: length 1.

@@ -297,8 +297,7 @@ impl Drop for BlitzGeometry {
 }
 
 /// pyro-dom's render tree as pyro-render takes it.
-/// pyro-dom's animated values as pyro-render takes them.
-pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_render::AnimationFrame {
+fn animation_effect(e: &pyro_dom::animation::Effect) -> pyro_render::animation::Effect {
     use pyro_dom::animation as a;
     use pyro_render::animation as b;
     let composite = |c: a::Composite| match c {
@@ -306,7 +305,7 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
         a::Composite::Add => b::Composite::Add,
         a::Composite::Accumulate => b::Composite::Accumulate,
     };
-    let effect = |e: &a::Effect| b::Effect {
+    b::Effect {
         keyframes: match &e.keyframes {
             a::Keyframes::Css { name, easing, composite: c } => {
                 b::Keyframes::Css { name: style::Atom::from(&**name), easing: easing.clone(), composite: composite(*c) }
@@ -320,6 +319,7 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                         easing: f.easing.clone(),
                         composite: f.composite.map(composite),
                         declarations: f.declarations.clone(),
+                        attr_tainted: f.attr_tainted,
                     })
                     .collect(),
             })),
@@ -339,7 +339,13 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
             duration_ms: t.duration_ms,
             pseudo: t.pseudo,
         }),
-    };
+    }
+}
+
+/// pyro-dom's animated values as pyro-render takes them.
+pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_render::AnimationFrame {
+    use pyro_render::animation as b;
+    let effect = animation_effect;
     frame
         .elements
         .iter()
@@ -352,6 +358,8 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                     current: el.current.iter().map(effect).collect(),
                     marker: el.marker.iter().map(effect).collect(),
                     backdrop: el.backdrop.iter().map(effect).collect(),
+                    first_letter: el.first_letter.iter().map(effect).collect(),
+                    first_line: el.first_line.iter().map(effect).collect(),
                     checkmark: el.checkmark.iter().map(effect).collect(),
                     picker_icon: el.picker_icon.iter().map(effect).collect(),
                     pseudos: std::array::from_fn(|i| b::PseudoEffects {
@@ -506,6 +514,7 @@ impl BlitzGeometry {
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
             vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            navigation_urls: dom.navigation_urls().clone(),
             active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
             visited_urls: Vec::new(),
             focus_visible: dom.focus_visible(style.document()),
@@ -602,6 +611,7 @@ impl BlitzGeometry {
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
             vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            navigation_urls: dom.navigation_urls().clone(),
             active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
             visited_urls: Vec::new(),
             focus_visible: dom.focus_visible(style.document()),
@@ -634,11 +644,12 @@ impl BlitzGeometry {
     /// The pointer's and focus's elements, which the node list does not carry.
     fn sync_interaction(&self, dom: &Dom, style: &StyleEngine, style_only: bool) {
         let doc = style.document();
-        let hovered = dom.hovered(doc).map(pyro_dom::snapshot::render_key);
+        let hovered = dom.hovered_render_key(doc);
         let focused = dom.focused(doc).ok().flatten().map(pyro_dom::snapshot::render_key);
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
         let vertical_scroll_disabled = dom.vertical_scroll_disabled(doc);
+        let navigation_urls = dom.navigation_urls().clone();
         let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
         // pyro: what the selection holds relevant to the user (`content-visibility: auto`).
         let selection = dom
@@ -651,9 +662,10 @@ impl BlitzGeometry {
                     // (A selection change is journaled for the engine only while an element follows it.)
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
-                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, style_only);
+                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, navigation_urls, style_only);
                     let target_states = r.scroll_target_states(self.page);
                     dom.set_scroll_target_states(
+                        doc,
                         target_states
                             .into_iter()
                             .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
@@ -708,6 +720,7 @@ impl BlitzGeometry {
                 hover: v.hover,
             },
             pyro_render::media_environment(v),
+            v.classic_scrollbars.unwrap_or_else(pyro_render::default_classic_scrollbars),
         );
         let now = (dom.version(), style.observation_stamp(dom).1, viewport, style.invalidations());
         let last = self.synced.replace(Some(now));
@@ -737,7 +750,7 @@ impl BlitzGeometry {
             same_base = { let previous = self.snapshot_base.borrow(); previous.0 == base.text && previous.1 == location }
                 && self.snapshot_quirks.get()
                     == (dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document()));
-            let same_media = vp.5 == viewport.5 && vp.6 == viewport.6;
+            let same_media = vp.5 == viewport.5 && vp.6 == viewport.6 && vp.7 == viewport.7;
             if let (Some(restyled), true) = (restyled, same_media && same_base) {
                 let profiling = pyro_render::profiling::on();
                 let no_dom_changes = version == now.0 && restyled.is_empty();
@@ -756,6 +769,7 @@ impl BlitzGeometry {
                             let mut r = r.try_borrow_mut().ok()?;
                             let r = r.as_mut()?;
                             guarded(r, self.page, |r| {
+                                r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                                 r.sync_dom_fast(
                                     self.page,
                                     &changes,
@@ -812,6 +826,7 @@ impl BlitzGeometry {
                             if let Some(frames) = frames.as_ref() {
                                 r.set_frame_table(self.page, frames.clone());
                             }
+                            r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                             r.sync_delta_with_anchors(
                                 self.page,
                                 &ops,
@@ -845,6 +860,8 @@ impl BlitzGeometry {
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
+                    r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                     let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
                         let t = pyro_render::profiling::on().then(Instant::now);
                         let sheets = RefCell::new(HashMap::new());
@@ -876,6 +893,8 @@ impl BlitzGeometry {
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                    r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
+                    r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
                     if style_only {
                         r.sync_style(&snap, &fetcher).ok()
                     } else {
@@ -1318,6 +1337,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_content_visibility_auto(self.page))))
     }
 
+    fn has_anchor_sources(&self) -> bool {
+        RENDERER.with(|r| r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_anchor_sources(self.page))))
+    }
+
     fn content_visibility_skipped(&self, key: u64, ancestors: bool) -> bool {
         RENDERER.with(|r| {
             r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.content_visibility_skipped(self.page, key, ancestors)))
@@ -1376,17 +1399,16 @@ impl GeometrySource for BlitzGeometry {
 
     fn element_quads(&self, key: u64) -> Option<pyro_dom::layout::ExternalQuads> {
         let q = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_quads(self.page, key))?;
-        Some(pyro_dom::layout::ExternalQuads {
-            border: q.border,
-            transformed: q.transformed,
-            border_widths: q.border_widths,
-            padding: q.padding,
-            margin: q.margin,
-            width: q.width,
-            height: q.height,
-            fragments: q.fragments,
-            fixed: q.fixed,
-        })
+        Some(external_quads(q))
+    }
+
+    fn container_matches(&self, key: u64, condition: &str) -> Option<bool> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.container_matches(self.page, key, condition))
+    }
+
+    fn transition_pseudo_quads(&self, key: u64, pseudo: &style::selector_parser::PseudoElement) -> Option<pyro_dom::layout::ExternalQuads> {
+        let q = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.transition_pseudo_quads(self.page, key, pseudo))?;
+        Some(external_quads(q))
     }
 
     fn hit_plane(&self, key: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::HitPlane> {
@@ -1463,6 +1485,16 @@ impl GeometrySource for BlitzGeometry {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
                     r.set_page_canvases(self.page, &imgs);
+                }
+            }
+        });
+    }
+
+    fn set_image_time_ms(&self, ms: f64) {
+        RENDERER.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(r) = r.as_mut() {
+                    r.set_page_image_time_ms(self.page, ms);
                 }
             }
         });
@@ -1589,6 +1621,10 @@ impl GeometrySource for BlitzGeometry {
         Some(style)
     }
 
+    fn element_unforced_style(&self, key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_unforced_style(self.page, key))
+    }
+
     fn generated_hit(&self, owner: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::GeneratedHit> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.generated_hit(self.page, owner, x, y))
     }
@@ -1599,6 +1635,14 @@ impl GeometrySource for BlitzGeometry {
 
     fn grid_item_starts(&self, owner: u64) -> Vec<(u64, u16, u16)> {
         RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.grid_item_starts(self.page, owner))).unwrap_or_default())
+    }
+
+    fn grid_lanes_items(&self, owner: u64) -> Vec<pyro_dom::geometry::GridLanesItem> {
+        RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.grid_lanes_items(self.page, owner))).unwrap_or_default())
+    }
+
+    fn fieldset_legend_extra(&self, owner: u64) -> f64 {
+        RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.fieldset_legend_extra(self.page, owner))).unwrap_or(0.0))
     }
 
     fn css_animation_frames(&self, key: u64, name: &str) -> Option<Vec<pyro_dom::animation::CssKeyframeStep>> {
@@ -1615,6 +1659,29 @@ impl GeometrySource for BlitzGeometry {
         root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<pyro_dom::timing::StyleSnapshot> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_font_style(self.page, key, pseudo, size, line_height, root_size))
+    }
+
+    fn sampled_transition_style(
+        &self,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String, bool)>)],
+        size: Option<&style::properties::ComputedValues>,
+        line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_transition_style(self.page, key, pseudo, custom_chain, size, line_height, root_size))
+    }
+
+    fn cascade_transition_effects(
+        &self,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        base: &style::properties::ComputedValues,
+        effects: &[pyro_dom::animation::Effect],
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        let converted: Vec<_> = effects.iter().map(animation_effect).collect();
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.cascade_transition_effects(self.page, key, pseudo, base, &converted))
     }
 
     fn element_timing_style(
@@ -1781,6 +1848,19 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.anchor_used(self.page, key))
     }
 
+    fn rendered_try_style(&self, key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.rendered_try_style(self.page, key))
+    }
+
+    fn position_try_keys(&self) -> Vec<u64> {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| r.position_try_keys(self.page)))
+                .unwrap_or_default()
+        })
+    }
+
     fn take_anchor_evals(&self) -> Vec<(u64, [Option<f32>; 10], [Option<f32>; 10])> {
         RENDERER.with(|r| {
             r.try_borrow_mut()
@@ -1813,8 +1893,17 @@ impl GeometrySource for BlitzGeometry {
         pseudo: u8,
         axis: u8,
         inset: [(u8, f64); 2],
-    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64)> {
+    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64, f64)> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.timeline_state(self.page, source, subject, pseudo, axis, inset))
+    }
+
+    fn named_timeline(
+        &self,
+        target: u64,
+        pseudo: u8,
+        name: &str,
+    ) -> Option<(u64, u8, bool, String, String)> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.named_timeline(self.page, target, pseudo, name))
     }
 
     fn element_pseudo_style(
@@ -1826,8 +1915,16 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_pseudo_style(self.page, key, pseudo, generated_only))
     }
 
+    fn first_line_text_len(&self, key: u64) -> Option<usize> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.first_line_text_len(self.page, key))
+    }
+
     fn generated_alt_text(&self, key: u64, before: bool) -> Option<String> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.generated_alt_text(self.page, key, before))
+    }
+
+    fn generated_marker_text(&self, key: u64) -> Option<String> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.generated_marker_text(self.page, key))
     }
 
     fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
@@ -1947,6 +2044,7 @@ pub fn paint_viewport_capture(
             hover: v.hover,
         },
         pyro_render::media_environment(v),
+        v.classic_scrollbars.unwrap_or_else(pyro_render::default_classic_scrollbars),
     );
 
     // Fast path: check if the browser thread's Mirror is already at the exact state cached
@@ -2572,5 +2670,19 @@ mod tests {
         assert_eq!(color(&layout), "rgb(0, 255, 0)", "after replace_all(child)");
         dom.borrow_mut().replace_all(host, None).unwrap();
         assert_eq!(color(&layout), "rgb(0, 0, 255)", "after replace_all(None)");
+    }
+}
+
+fn external_quads(q: pyro_render::BoxQuads) -> pyro_dom::layout::ExternalQuads {
+    pyro_dom::layout::ExternalQuads {
+        border: q.border,
+        transformed: q.transformed,
+        border_widths: q.border_widths,
+        padding: q.padding,
+        margin: q.margin,
+        width: q.width,
+        height: q.height,
+        fragments: q.fragments,
+        fixed: q.fixed,
     }
 }

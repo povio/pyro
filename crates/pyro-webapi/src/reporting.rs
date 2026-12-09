@@ -71,13 +71,40 @@ pub(crate) fn queue_csp_violation(s: &Scope<'_>, page: &Rc<PageDom>, v: &csp_rep
     let _ = MODULE.helper(s, page, "queue", &[s.string("csp-violation"), s.string(&url), s.string(&body)]);
 }
 
+/// Resolved `src` of the currently executing classic `<script>`, stripped for reporting, if any.
+fn current_script_src(page: &PageDom) -> Option<String> {
+    let node = page.current_script()?;
+    let d = page.dom.borrow();
+    let raw = d.get_attribute(node, "src").ok().flatten()?;
+    let doc = d.node_document(node).ok()?;
+    let base = d.document_base_url(doc).ok()?;
+    let resolved = pyro_net::Url::parse(base).ok()?.join(raw.trim()).ok()?;
+    Some(csp_report::strip_url_for_report(resolved.as_str()))
+}
+
+/// Calls `callerSource` with `doc_url` and the current external script URL (if any) so reports can
+/// recover query strings stripped by JSC's `Error.stack`.
+pub(crate) fn caller_source_json(s: &Scope<'_>, page: &Rc<PageDom>, doc_url: &str) -> Option<String> {
+    let script_url = current_script_src(page).unwrap_or_default();
+    MODULE
+        .helper(s, page, "callerSource", &[s.string(doc_url), s.string(&script_url)])
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
 /// A `deprecation` report for `id` from `page`'s document, made in `s`, the realm of the
 /// script that called the deprecated API (its innermost page frame is the report's source
 /// location). The first time per realm only. It goes to the realm's observers, then to the
 /// document's `default` endpoint when it has one. Nothing here throws into the caller.
 pub fn deprecation(s: &Scope<'_>, page: &Rc<PageDom>, id: &str, message: &str) {
     let url = csp_report::strip_url_for_report(&page.document_url());
-    let Ok(body) = MODULE.helper(s, page, "deprecation", &[s.string(id), s.string(message), s.string(&url)]) else {
+    let script_url = current_script_src(page).unwrap_or_default();
+    let Ok(body) = MODULE.helper(
+        s,
+        page,
+        "deprecation",
+        &[s.string(id), s.string(message), s.string(&url), s.string(&script_url)],
+    ) else {
         return;
     };
     let Some(body) = body.as_string() else { return };

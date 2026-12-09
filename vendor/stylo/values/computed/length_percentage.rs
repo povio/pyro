@@ -271,7 +271,10 @@ impl LengthPercentage {
                     );
                     Self::new_length(Length::new(number))
                 },
-                ComputedLeaf::Angle(..) | ComputedLeaf::Time(..) | ComputedLeaf::Resolution(..) => {
+                ComputedLeaf::Angle(..)
+                | ComputedLeaf::Time(..)
+                | ComputedLeaf::Resolution(..)
+                | ComputedLeaf::Flex(..) => {
                     debug_assert!(
                         false,
                         "The final result of a <length-percentage> should never be an angle, time, or resolution"
@@ -367,7 +370,7 @@ impl LengthPercentage {
     pub fn resolve_size(&self, size: Length, basis: Length) -> Length {
         match self.unpack() {
             Unpacked::Length(l) => l,
-            Unpacked::Percentage(p) => (basis * p.0).normalized(),
+            Unpacked::Percentage(p) => (basis * p.0).finite(),
             Unpacked::Calc(c) => c.resolve_size(size, basis),
         }
     }
@@ -748,7 +751,7 @@ impl CalcLengthPercentage {
             })
             .unwrap()
         {
-            Length::new(self.clamping_mode.clamp(px.px())).normalized()
+            Length::new(self.clamping_mode.clamp(px.px())).finite()
         } else {
             unreachable!(
                 "resolve_map should turn percentages to lengths, and parsing should ensure that we don't end up with a number"
@@ -932,6 +935,7 @@ impl specified::CalcLengthPercentage {
             Leaf::Resolution(r) => {
                 ComputedLeaf::Resolution(specified::Resolution::new(r).to_computed_value(context))
             },
+            Leaf::Flex(f) => ComputedLeaf::Flex(f),
             Leaf::ColorComponent(..) => unreachable!("Shouldn't have parsed"),
             Leaf::TreeCountingFunction(t) => {
                 ComputedLeaf::Number(t.to_computed_value(context) as f32)
@@ -1050,6 +1054,7 @@ impl specified::CalcLengthPercentage {
                 ComputedLeaf::Resolution(r) => {
                     Leaf::Resolution(NoCalcResolution::from_dppx(r.dppx()))
                 },
+                ComputedLeaf::Flex(f) => Leaf::Flex(*f),
             }),
         })
     }

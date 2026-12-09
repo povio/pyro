@@ -17,7 +17,9 @@ impl Browser {
     pub(crate) fn clear_origin_storage(&self, context: ContextId, origin: &str) {
         let Some(state) = self.contexts.iter().find(|c| c.id == context) else { return };
         state.local_storage.clear_origin(origin);
-        state.services.unregister_origin_service_workers(origin);
+        if !origin.contains('^') {
+            state.services.unregister_origin_service_workers(origin);
+        }
     }
 
     /// Whether a cookie of `site` was created in `context` after its jar had `sequence`.

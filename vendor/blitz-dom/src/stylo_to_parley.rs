@@ -58,6 +58,14 @@ pub(crate) fn generic_font_family(input: stylo::GenericFontFamily) -> parley::Ge
         stylo::GenericFontFamily::Fantasy => parley::GenericFamily::Fantasy,
         stylo::GenericFontFamily::Math => parley::GenericFamily::Math,
         stylo::GenericFontFamily::SystemUi => parley::GenericFamily::SystemUi,
+        stylo::GenericFontFamily::UiSerif => parley::GenericFamily::UiSerif,
+        stylo::GenericFontFamily::UiSansSerif => parley::GenericFamily::UiSansSerif,
+        stylo::GenericFontFamily::UiMonospace => parley::GenericFamily::UiMonospace,
+        stylo::GenericFontFamily::UiRounded => parley::GenericFamily::UiRounded,
+        stylo::GenericFontFamily::Fangsong => parley::GenericFamily::FangSong,
+        stylo::GenericFontFamily::Kai
+        | stylo::GenericFontFamily::KhmerMul
+        | stylo::GenericFontFamily::Nastaliq => parley::GenericFamily::SansSerif,
     }
 }
 
@@ -74,6 +82,10 @@ pub(crate) fn fallback_font_family(
         matches!(family, stylo::SingleFontFamily::Generic(generic) if *generic != stylo::GenericFontFamily::Math)
     });
     (!names_generic).then_some(parley::GenericFamily::Serif)
+}
+
+pub(crate) fn scoped_family_name(scope: usize, name: &str) -> String {
+    format!("__pyro_s{scope}_{name}")
 }
 
 /// pyro: whether `family` names a hidden system font: macOS's own UI fonts go by names that start
@@ -95,29 +107,26 @@ pub(crate) fn query_font_family(input: &stylo::SingleFontFamily) -> parley::Quer
                     break 'ret parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
                 }
                 #[cfg(target_os = "macos")]
-                match name {
-                    "BlinkMacSystemFont" | "ui-sans-serif" => {
-                        break 'ret parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
-                    }
-                    "ui-serif" => break 'ret parley::QueryFamily::Named(".New York"),
-                    "ui-monospace" => break 'ret parley::QueryFamily::Named("Menlo"),
-                    "ui-rounded" => break 'ret parley::QueryFamily::Named(".SF NS Rounded"),
-                    _ => {}
-                }
-                #[cfg(not(target_os = "macos"))]
-                match name {
-                    "ui-serif" => break 'ret parley::QueryFamily::Generic(parley::GenericFamily::Serif),
-                    "ui-sans-serif" | "ui-rounded" => {
-                        break 'ret parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
-                    }
-                    "ui-monospace" => break 'ret parley::QueryFamily::Generic(parley::GenericFamily::Monospace),
-                    _ => {}
+                if name == "BlinkMacSystemFont" {
+                    break 'ret parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
                 }
 
                 break 'ret parley::QueryFamily::Named(name);
             }
         }
         stylo::SingleFontFamily::Generic(generic) => {
+            #[cfg(target_os = "macos")]
+            match generic {
+                stylo::GenericFontFamily::UiSansSerif => {
+                    return parley::QueryFamily::Generic(parley::GenericFamily::SystemUi);
+                }
+                stylo::GenericFontFamily::UiSerif => return parley::QueryFamily::Named(".New York"),
+                stylo::GenericFontFamily::UiMonospace => return parley::QueryFamily::Named("Menlo"),
+                stylo::GenericFontFamily::UiRounded => {
+                    return parley::QueryFamily::Named(".SF NS Rounded");
+                }
+                _ => {}
+            }
             parley::QueryFamily::Generic(self::generic_font_family(*generic))
         }
     }
@@ -808,70 +817,62 @@ pub(crate) fn style(
     let font_features = self::font_features(font_styles, letter_spacing != 0.0);
 
     // Convert font family
-    let mut families: Vec<_> = font_styles
-        .font_family
-        .families
-        .list
-        .iter()
-        .filter(|family| !is_hidden_family(family))
-        .map(|family| match family {
+    let tree_scope = font_styles.font_family.tree_scope;
+    let mut families = Vec::with_capacity(font_styles.font_family.families.list.len() + 1);
+    for family in font_styles.font_family.families.list.iter() {
+        if is_hidden_family(family) {
+            continue;
+        }
+        match family {
             stylo::SingleFontFamily::FamilyName(name) => {
-                'ret: {
-                    let name = name.name.as_str();
-
-                    // Legacy web compatibility
-                    #[cfg(target_vendor = "apple")]
-                    if name == "-apple-system" {
-                        break 'ret parley::FontFamilyName::Generic(
-                            parley::GenericFamily::SystemUi,
-                        );
-                    }
-                    #[cfg(target_os = "macos")]
-                    match name {
-                        "BlinkMacSystemFont" | "ui-sans-serif" => {
-                            break 'ret parley::FontFamilyName::Generic(
-                                parley::GenericFamily::SystemUi,
-                            );
-                        }
-                        "ui-serif" => {
-                            break 'ret parley::FontFamilyName::Named(Cow::Borrowed(".New York"));
-                        }
-                        "ui-monospace" => {
-                            break 'ret parley::FontFamilyName::Named(Cow::Borrowed("Menlo"));
-                        }
-                        "ui-rounded" => {
-                            break 'ret parley::FontFamilyName::Named(Cow::Borrowed(".SF NS Rounded"));
-                        }
-                        _ => {}
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    match name {
-                        "ui-serif" => {
-                            break 'ret parley::FontFamilyName::Generic(
-                                parley::GenericFamily::Serif,
-                            );
-                        }
-                        "ui-sans-serif" | "ui-rounded" => {
-                            break 'ret parley::FontFamilyName::Generic(
-                                parley::GenericFamily::SystemUi,
-                            );
-                        }
-                        "ui-monospace" => {
-                            break 'ret parley::FontFamilyName::Generic(
-                                parley::GenericFamily::Monospace,
-                            );
-                        }
-                        _ => {}
-                    }
-
-                    break 'ret parley::FontFamilyName::Named(Cow::Owned(name.to_string()));
+                let name = name.name.as_str();
+                if tree_scope != 0 {
+                    families.push(parley::FontFamilyName::Named(Cow::Owned(
+                        scoped_family_name(tree_scope, name),
+                    )));
                 }
+                // Legacy web compatibility
+                #[cfg(target_vendor = "apple")]
+                if name == "-apple-system" {
+                    families.push(parley::FontFamilyName::Generic(
+                        parley::GenericFamily::SystemUi,
+                    ));
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                if name == "BlinkMacSystemFont" {
+                    families.push(parley::FontFamilyName::Generic(
+                        parley::GenericFamily::SystemUi,
+                    ));
+                    continue;
+                }
+                families.push(parley::FontFamilyName::Named(Cow::Owned(name.to_string())));
             }
             stylo::SingleFontFamily::Generic(generic) => {
-                parley::FontFamilyName::Generic(self::generic_font_family(*generic))
+                #[cfg(target_os = "macos")]
+                match generic {
+                    stylo::GenericFontFamily::UiSansSerif => {
+                        families.push(parley::FontFamilyName::Generic(parley::GenericFamily::SystemUi));
+                        continue;
+                    }
+                    stylo::GenericFontFamily::UiSerif => {
+                        families.push(parley::FontFamilyName::Named(Cow::Borrowed(".New York")));
+                        continue;
+                    }
+                    stylo::GenericFontFamily::UiMonospace => {
+                        families.push(parley::FontFamilyName::Named(Cow::Borrowed("Menlo")));
+                        continue;
+                    }
+                    stylo::GenericFontFamily::UiRounded => {
+                        families.push(parley::FontFamilyName::Named(Cow::Borrowed(".SF NS Rounded")));
+                        continue;
+                    }
+                    _ => {}
+                }
+                families.push(parley::FontFamilyName::Generic(self::generic_font_family(*generic)));
             }
-        })
-        .collect();
+        }
+    }
     families.extend(
         self::fallback_font_family(&font_styles.font_family.families)
             .map(parley::FontFamilyName::Generic),

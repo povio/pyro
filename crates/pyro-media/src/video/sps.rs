@@ -7,6 +7,10 @@ pub(super) struct SpsInfo {
     /// colour_primaries, transfer_characteristics and matrix_coefficients are all BT.709 (1) and
     /// video_full_range_flag is 0.
     pub bt709_limited: bool,
+    /// matrix_coefficients of the VUI colour description, when it carries one.
+    pub matrix: Option<u8>,
+    /// video_full_range_flag of the VUI.
+    pub full_range: bool,
     /// bitstream_restriction max_num_reorder_frames, when the VUI carries one.
     pub reorder: Option<u32>,
 }
@@ -136,7 +140,7 @@ pub(super) fn parse(nal: &[u8]) -> Option<SpsInfo> {
             r.ue()?;
         }
     }
-    let mut info = SpsInfo { profile, bt709_limited: false, reorder: None };
+    let mut info = SpsInfo { profile, bt709_limited: false, matrix: None, full_range: false, reorder: None };
     if !r.flag()? {
         return Some(info);
     }
@@ -151,8 +155,10 @@ pub(super) fn parse(nal: &[u8]) -> Option<SpsInfo> {
     if r.flag()? {
         r.u(3)?;
         let full_range = r.flag()?;
+        info.full_range = full_range;
         if r.flag()? {
             let (primaries, transfer, matrix) = (r.u(8)?, r.u(8)?, r.u(8)?);
+            info.matrix = Some(matrix as u8);
             info.bt709_limited = primaries == 1 && transfer == 1 && matrix == 1 && !full_range;
         }
     }

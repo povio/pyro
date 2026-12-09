@@ -26,7 +26,7 @@ use thin_vec::ThinVec;
 
 pub use crate::values::specified::text::{
     HyphenateCharacter, Hyphens, LineBreak, MozControlCharacterVisibility, OverflowWrap, RubyAlign,
-    RubyOverhang, RubyPosition, TextAlignLast, TextAutospace, TextDecorationSkipSpaces, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextBoxEdge, TextBoxTrim, TextCombineUpright,
+    RubyMerge, RubyOverhang, RubyPosition, TextAlignAll, TextAlignLast, TextAutospace, TextDecorationSkipSpaces, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextBoxEdge, TextBoxTrim, TextCombineUpright,
     TextDecorationLine, TextDecorationSkipInk, TextDecorationStyle, TextEmphasisPosition,
     TextJustify, TextOverflow, TextRendering, TextSecurity, TextSizeAdjust, TextTransform,
     TextUnderlinePosition, TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse, WordBreak,
