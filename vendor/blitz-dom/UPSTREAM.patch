@@ -78815,7 +78815,7 @@ diff --git a/packages/blitz-dom/src/node/svg_css.rs b/packages/blitz-dom/src/nod
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/node/svg_css.rs
-@@ -0,0 +1,7321 @@
+@@ -0,0 +1,7341 @@
 +//! pyro: an inline `<svg>` subtree as a standalone SVG document for usvg, with
 +//! the page's CSS applied.
 +//!
@@ -79938,15 +79938,22 @@ new file mode 100644
 +/// The declarations that paint an element of a text's shadow copy: its fills and strokes that
 +/// are not `none` in the shadow's colour, with their colours' alphas times its alpha. The text
 +/// itself (`top`) gets the paints it has, inherited ones included (`inherited`); an element in
-+/// it only those it has of its own (it inherits the rest from the copy).
++/// it only those it has of its own (it inherits the rest from the copy). When `suppress_fill` is
++/// true (`paint-order` puts `stroke` before `fill` and a stroke is painted), only the stroke casts
++/// the shadow, matching Chromium.
 +fn shadow_paint_declarations(
 +    own: [Option<Option<f64>>; 2],
 +    inherited: [Option<f64>; 2],
 +    top: bool,
++    suppress_fill: bool,
 +    [r, g, b, a]: [u8; 4],
 +    out: &mut String,
 +) {
 +    for (i, name) in ["fill", "stroke"].into_iter().enumerate() {
++        if i == 0 && suppress_fill {
++            out.push_str("fill:none;");
++            continue;
++        }
 +        let paint = match (own[i], top) {
 +            (Some(paint), _) => paint,
 +            (None, true) => inherited[i],
@@ -81203,10 +81210,10 @@ new file mode 100644
 +                Vec::new()
 +            });
 +            shadows.extend(selection_shadows.into_iter().map(|shadow| TextShadow { root: node.id, selected_only: true, ..shadow }));
-+            for (shadow_idx, shadow) in shadows.into_iter().rev().enumerate() {
++            for shadow in shadows.into_iter().rev() {
 +                let _ = write!(self.out, "<g transform=\"translate({} {})\"", num(shadow.dx), num(shadow.dy));
 +                if shadow.deviation > 0.0 {
-+                    let filter_id = format!("__pyro_ts_{}_{}", node.id, shadow_idx);
++                    let filter_id = self.new_id("ts");
 +                    let _ = write!(
 +                        self.defs,
 +                        "<filter id=\"{filter_id}\" color-interpolation-filters=\"sRGB\" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\"><feGaussianBlur stdDeviation=\"{}\"/></filter>",
@@ -81771,7 +81778,20 @@ new file mode 100644
 +                let own = [own_paint(data, style, &author, true), own_paint(data, style, &author, false)];
 +                let top = shadow.root == node.id;
 +                let inherited = if top { self.inherited_paints(node) } else { [None, None] };
-+                shadow_paint_declarations(own, inherited, top, shadow.color, &mut declarations);
++                let order = parse_paint_order(&computed_value(style, LonghandId::PaintOrder));
++                let stroke_first = order.iter().position(|&p| p == PaintLayer::Stroke)
++                    < order.iter().position(|&p| p == PaintLayer::Fill);
++                let has_stroke = own[1]
++                    .unwrap_or_else(|| if top { inherited[1] } else { self.inherited_paints(node)[1] })
++                    .is_some();
++                shadow_paint_declarations(
++                    own,
++                    inherited,
++                    top,
++                    stroke_first && has_stroke,
++                    shadow.color,
++                    &mut declarations,
++                );
 +            }
 +            if is_root {
 +                for &(id, name, initial) in INHERITED_FROM_HTML {

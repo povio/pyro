@@ -542,3 +542,51 @@ fn shape_inside_vertical_renders_lines_when_trailing_space_hangs() {
     let dark = img.data.chunks_exact(4).filter(|p| p[0] < 50 && p[1] < 50 && p[2] < 50).count();
     assert!(dark > 200, "vertical shape-inside should render wrapped lines even when trailing space hangs past height (dark={dark})");
 }
+
+#[test]
+fn svg_text_shadow_blur_renders_halo() {
+    let img = render(
+        r##"<svg width="160" height="100" style="font: bold 36px sans-serif; text-shadow: 0 35px 6px #0000ff">
+            <text x="15" y="40">HH</text></svg>"##,
+    );
+    let soft_blue = img
+        .data
+        .chunks_exact(4)
+        .filter(|p| p[2] == 255 && p[0] > 0 && p[0] < 255)
+        .count();
+    assert!(soft_blue > 20, "blurred SVG text-shadow must produce soft halo pixels, got {soft_blue}");
+}
+
+#[test]
+fn svg_text_shadow_paint_order_stroke_suppresses_fill_shadow() {
+    let stroke_only = render(
+        r##"<svg width="140" height="110" style="font: bold 32px sans-serif">
+            <text x="15" y="32" style="fill: none; stroke: #008000; stroke-width: 2px; text-shadow: 0 50px 0 #0000ff">OO</text></svg>"##,
+    );
+    let paint_order_stroke = render(
+        r##"<svg width="140" height="110" style="font: bold 32px sans-serif">
+            <text x="15" y="32" style="fill: #008000; stroke: #008000; stroke-width: 2px; paint-order: stroke; text-shadow: 0 50px 0 #0000ff">OO</text></svg>"##,
+    );
+    let paint_order_normal = render(
+        r##"<svg width="140" height="110" style="font: bold 32px sans-serif">
+            <text x="15" y="32" style="fill: #008000; stroke: #008000; stroke-width: 2px; text-shadow: 0 50px 0 #0000ff">OO</text></svg>"##,
+    );
+    // In the offset shadow band (y=45..110), paint-order: stroke casts only the stroke's shadow,
+    // whereas paint-order: normal casts both fill and stroke shadows.
+    assert_eq!(
+        max_difference(&paint_order_stroke, &stroke_only, (0, 45, 140, 110)),
+        0,
+        "paint-order: stroke shadow must match fill:none stroke shadow"
+    );
+    let count_blue = |img: &RgbaImage| -> usize {
+        (45..110)
+            .flat_map(|y| (0..140).map(move |x| px(img, x, y)))
+            .filter(|&p| p == BLUE)
+            .count()
+    };
+    assert!(count_blue(&stroke_only) > 0, "stroke-only shadow should be visible");
+    assert!(
+        count_blue(&paint_order_normal) > count_blue(&stroke_only),
+        "paint-order: normal should include fill in its shadow"
+    );
+}
