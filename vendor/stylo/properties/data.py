@@ -628,6 +628,7 @@ class Longhand(Property):
                 "BlockStepAlign",
                 "BlockStepInsert",
                 "BlockStepRound",
+                "BookmarkState",
                 "WhiteSpaceCollapse",
                 "FontVariantCaps",
                 "FontVariantPosition",

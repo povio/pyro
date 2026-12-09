@@ -82,7 +82,9 @@ pub use self::color::{
 };
 pub use self::column::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
 pub use self::corner_shape::{CornerShape, CornerShapeRect};
-pub use self::counters::{Content, ContentItem, CounterIncrement, CounterReset, CounterSet};
+pub use self::counters::{
+    BookmarkLevel, BookmarkState, Content, ContentItem, CounterIncrement, CounterReset, CounterSet,
+};
 pub use self::easing::TimingFunction;
 pub use self::effects::{Blend, BoxShadow, BoxShadowOffset, BoxShadowPosition, Filter, SimpleShadow};
 pub use self::flex::FlexBasis;

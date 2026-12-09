@@ -2148,6 +2148,22 @@ spec = "https://drafts.csswg.org/css-content/#propdef-quotes"
 servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
+[bookmark-level]
+type = "BookmarkLevel"
+initial = "computed::BookmarkLevel::None"
+struct = "counters"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-content/#propdef-bookmark-level"
+affects = "layout"
+
+[bookmark-state]
+type = "BookmarkState"
+initial = "computed::BookmarkState::Open"
+struct = "counters"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-content/#propdef-bookmark-state"
+affects = "layout"
+
 [resize]
 type = "Resize"
 initial = "computed::Resize::None"
