@@ -158,6 +158,9 @@ pub struct TimelineBuffers {
     pub(super) loaf: super::loaf::LoafState,
     /// Container Timing's roots and what was painted in them (`perf/container.rs`).
     pub(super) container: RefCell<super::container::ContainerState>,
+    /// Currently painted `elementtiming` candidates (`perf/element.rs`): an element that leaves
+    /// paint (e.g. `display: none`) and is painted again later emits a fresh entry.
+    pub(super) element_painted: RefCell<rustc_hash::FxHashSet<(pyro_dom::NodeId, super::scan::Kind, Option<String>)>>,
 }
 
 /// Navigation ids are process-unique and never 0 (0 reads as "absent": a worker's entries).
