@@ -100,7 +100,6 @@ $cmakeArgs = @(
     "-DPERL_EXECUTABLE=$perlBin",
     "-DICU_ROOT=$icuRoot",
     '-DENABLE_STATIC_JSC=ON',
-    '-DUSE_SYSTEM_MALLOC=ON',
     '-DDEVELOPER_MODE=OFF',
     '-DENABLE_TOOLS=OFF'
 )
@@ -121,10 +120,10 @@ if ($jitObjects.Count -eq 0) {
     throw "no JavaScriptCoreJIT/LowLevelInterpreterLib objects found in $build/build.ninja"
 }
 
-& ninja -C $build -j $jobs JavaScriptCore WTF @jitObjects
+& ninja -C $build -j $jobs JavaScriptCore WTF bmalloc @jitObjects
 if ($LASTEXITCODE -ne 0) { throw "ninja build failed" }
 
-foreach ($piece in @('JavaScriptCore.lib', 'WTF.lib')) {
+foreach ($piece in @('JavaScriptCore.lib', 'WTF.lib', 'bmalloc.lib')) {
     if (-not (Test-Path (Join-Path $build "lib\$piece"))) {
         throw "missing $piece under $build\lib"
     }
@@ -136,11 +135,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'lib'), (Join-Path $tm
 Copy-Item (Join-Path $inputs 'REVISION') (Join-Path $tmp 'inputs\')
 Copy-Item (Join-Path $inputs 'patches\*.patch') (Join-Path $tmp 'inputs\patches\')
 
-# Merge JavaScriptCore.lib, JavaScriptCoreJIT .obj files, and WTF.lib into one static archive.
+# Merge JavaScriptCore.lib, JavaScriptCoreJIT/LowLevelInterpreterLib .obj files, WTF.lib, and bmalloc.lib into one static archive.
 $libTool = if (Get-Command 'llvm-lib' -ErrorAction SilentlyContinue) { 'llvm-lib' } else { 'lib.exe' }
 $mergedOut = Join-Path $tmp 'lib\JavaScriptCore.lib'
 $rsp = Join-Path $build 'pyro-jsc-merge.rsp'
-$rspLines = @("/OUT:$mergedOut", 'lib/JavaScriptCore.lib', 'lib/WTF.lib') + $jitObjects
+$rspLines = @("/OUT:$mergedOut", 'lib/JavaScriptCore.lib', 'lib/WTF.lib', 'lib/bmalloc.lib') + $jitObjects
 [System.IO.File]::WriteAllLines($rsp, $rspLines)
 
 Push-Location $build
