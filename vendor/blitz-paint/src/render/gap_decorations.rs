@@ -233,7 +233,7 @@ impl ElementCx<'_, '_> {
         } else {
             self.grid_gap_rules(&mut rules);
         }
-        self.paint_gap_rules(scene, clip_rect, &rules, flex, cap_overflow_only);
+        self.paint_gap_rules(scene, clip_rect, &rules, (flex, flex), cap_overflow_only);
     }
 
     /// Extends vertical gap rules of a broken flex, grid, or grid-lanes container through the empty space
@@ -284,16 +284,20 @@ impl ElementCx<'_, '_> {
             let end_inset = self.inset_px(cap_end, None, width);
             let to = to_y - end_inset;
             let thickness = (width * scale).round().max(1.0);
-            let across = if width - rule.gap_half * 2.0 < -0.5
-                && let Some((origin, exact_x, painted_left, _)) =
-                    self.context.column_inline_offsets(self.node, self.node.final_layout().location.x, scale)
+            let col_offset_y = self.context.column_block_offset.get() * scale;
+            let has_col_inline = self.context.column_inline_offsets(self.node, self.node.final_layout().location.x, scale);
+            let across = if let Some((origin, exact_x, painted_left, _)) = has_col_inline
+                && (!rule.snap_outwards || width - rule.gap_half * 2.0 < -0.5)
             {
                 let exact_x_px = f64::from(origin + exact_x) * scale;
                 (exact_x_px + rule.center * scale - thickness / 2.0).round() - painted_left
             } else {
                 (rule.center * scale - thickness / 2.0).round()
             };
-            let (p_from, p_to) = ((from_y * scale).round(), (to * scale).round());
+            let (p_from, p_to) = (
+                (from_y * scale + col_offset_y).round() - col_offset_y,
+                (to * scale + col_offset_y).round() - col_offset_y,
+            );
             if p_to <= p_from {
                 continue;
             }
@@ -806,10 +810,10 @@ impl ElementCx<'_, '_> {
         }
         let mut rules = Vec::new();
         self.multicol_gap_rules(&mut rules);
-        self.paint_gap_rules(scene, clip_rect, &rules, true, false);
+        self.paint_gap_rules(scene, clip_rect, &rules, (true, false), false);
     }
 
-    fn paint_gap_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect, rules: &[GapRule], merge_solid: bool, cap_overflow_only: bool) {
+    fn paint_gap_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect, rules: &[GapRule], merge_solid: (bool, bool), cap_overflow_only: bool) {
         if rules.is_empty() {
             return;
         }
@@ -912,18 +916,20 @@ impl ElementCx<'_, '_> {
                 // When fragmented inside a multi-column container with fractional column widths,
                 // snap inline coordinates in the column's global device-pixel grid so rules align
                 // with column-snapped boxes and reference elements.
-                let (exact_x_px, painted_x_px) = if !vertical_wm
+                let col_offset_y = self.context.column_block_offset.get() * scale;
+                let col_err_y = self.context.column_block_rounding_error.get() * scale;
+                let (has_col_inline, exact_x_px, painted_x_px) = if !vertical_wm
                     && let Some((origin, exact_x, painted_left, _)) = self.context.column_inline_offsets(
                         self.node,
                         self.node.final_layout().location.x,
                         scale,
                     )
                 {
-                    (f64::from(origin + exact_x) * scale, painted_left)
+                    (true, f64::from(origin + exact_x) * scale, painted_left)
                 } else {
-                    (0.0, 0.0)
+                    (false, 0.0, 0.0)
                 };
-                let snap_x = |css_x: f64| (exact_x_px + css_x * scale).round() - painted_x_px;
+                let snap_x = |css_x: f64| (exact_x_px + css_x * scale + 1e-4).round() - painted_x_px;
                 let mut thickness = (width * scale).round().max(1.0);
                 let (horizontal, across, p_from, p_to) = if !vertical_wm {
                     let center_px = rule.center * scale;
@@ -931,8 +937,8 @@ impl ElementCx<'_, '_> {
                     let across = if rule.vertical {
                         if outwards {
                             snap_x(rule.center - rule.gap_half)
-                        } else if width - rule.gap_half * 2.0 < -0.5 {
-                            (exact_x_px + center_px - thickness / 2.0).round() - painted_x_px
+                        } else if has_col_inline || width - rule.gap_half * 2.0 < -0.5 {
+                            (exact_x_px + center_px - thickness / 2.0 + 1e-4).round() - painted_x_px
                         } else {
                             (center_px - thickness / 2.0).round()
                         }
@@ -950,7 +956,10 @@ impl ElementCx<'_, '_> {
                         thickness = (far - across).max(thickness);
                     }
                     let (pf, pt) = if rule.vertical {
-                        ((from * scale).round(), (to * scale).round())
+                        (
+                            (from * scale + col_offset_y + col_err_y).round() - col_offset_y,
+                            (to * scale + col_offset_y + col_err_y).round() - col_offset_y,
+                        )
                     } else {
                         (snap_x(from), snap_x(to))
                     };
@@ -971,7 +980,8 @@ impl ElementCx<'_, '_> {
                 if p_to <= p_from {
                     continue;
                 }
-                if merge_solid && style == BorderStyle::Solid {
+                let merge = if rule.row { merge_solid.0 } else { merge_solid.1 };
+                if merge && style == BorderStyle::Solid {
                     if let Some(entry) = solid_runs.iter_mut().find(|e| e.1 == horizontal && e.2 == across && e.3 == thickness && e.4 == color) {
                         entry.5.push((p_from, p_to));
                     } else {
@@ -1042,8 +1052,19 @@ impl ElementCx<'_, '_> {
             if !found {
                 return None;
             }
+            let strip_end = self
+                .context
+                .dom
+                .column_fragments(container_id)
+                .and_then(|cols| {
+                    cols.fragments
+                        .iter()
+                        .find(|f| f.start == frag_start && f.end == frag_end && f.strip_end.is_finite())
+                        .map(|f| f.strip_end)
+                })
+                .unwrap_or(frag_end);
             let lo = if frag_start.is_finite() { frag_start as f64 - box_y } else { f64::NEG_INFINITY };
-            let hi = if frag_end.is_finite() { frag_end as f64 - box_y } else { f64::INFINITY };
+            let hi = if strip_end.is_finite() { strip_end as f64 - box_y } else { f64::INFINITY };
             Some((lo, hi))
         })
     }
@@ -1110,9 +1131,13 @@ impl ElementCx<'_, '_> {
                     )
             })
         };
+        let mut frag_cross_spans: Vec<(f64, f64)> = Vec::with_capacity(lines.len());
         let regions: Vec<Vec<Option<(f64, f64, Option<f64>)>>> = lines
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(line_idx, line)| {
+                let mut cross_lo = f64::INFINITY;
+                let mut cross_hi = f64::NEG_INFINITY;
                 let mut items: Vec<(f64, f64, bool, bool, Option<f64>)> = line
                     .items
                     .iter()
@@ -1138,6 +1163,10 @@ impl ElementCx<'_, '_> {
                             }
                             _ => true,
                         };
+                        if in_frag && row {
+                            cross_lo = cross_lo.min(y0);
+                            cross_hi = cross_hi.max(y1);
+                        }
                         let suppressed_mono = mono && !in_frag && frag_bounds.is_some_and(|(frag_lo, _)| y0 < frag_lo - 0.5);
                         let mono_overflow_end = frag_bounds
                             .filter(|&(_, frag_hi)| mono && in_frag && y1 > frag_hi + 0.5)
@@ -1146,6 +1175,11 @@ impl ElementCx<'_, '_> {
                         Some(((start - before.max(0.0)) as f64, (start + size + after.max(0.0)) as f64, in_frag, suppressed_mono, mono_overflow_end))
                     })
                     .collect();
+                if row && frag_bounds.is_some() && cross_hi > cross_lo {
+                    frag_cross_spans.push((cross_lo, cross_hi));
+                } else {
+                    frag_cross_spans.push(spans[line_idx]);
+                }
                 items.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let mut gaps: Vec<Option<(f64, f64, Option<f64>)>> = items
                     .windows(2)
@@ -1282,7 +1316,7 @@ impl ElementCx<'_, '_> {
         // `flex-gap-decorations-009`, `-045`: it does not go on into the other rule, and `-059`: the space
         // `align-content` adds around lines is no junction).
         for (k, line_regions) in regions.iter().enumerate() {
-            let (from, to) = spans[k];
+            let (from, to) = if row && frag_bounds.is_some() { frag_cross_spans[k] } else { spans[k] };
             let before = if k > 0 { cross[k - 1].map(|(lo, hi)| Join { gap: hi - lo, row, index: k - 1, total: lines_total, touched: true, continued: false }) } else { None };
             let after = cross.get(k).copied().flatten().map(|(lo, hi)| Join { gap: hi - lo, row, index: k, total: lines_total, touched: true, continued: false });
             // (The ends of the rule are the low and high ones; the neighbour in flex order is on the high side

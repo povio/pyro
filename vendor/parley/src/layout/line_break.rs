@@ -1749,6 +1749,42 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     self.state.line.x -= if rtl { k2 } else { k1 };
                 }
             }
+            let shaped = &self.layout.data.shaped_text;
+            if shy.is_none()
+                && let Some(last) = last
+            {
+                let is_ws = |index: u32| {
+                    let chars = shaped.shaped_clusters()[index as usize].chars_range();
+                    !chars.is_empty()
+                        && shaped.characters()[chars.start as usize..chars.end as usize]
+                            .iter()
+                            .all(|ch| ch.whitespace != Whitespace::None)
+                };
+                if is_ws(last) {
+                    let mut ws_first = last;
+                    while ws_first > self.state.line.clusters.start && is_ws(ws_first - 1) {
+                        ws_first -= 1;
+                    }
+                    if ws_first > self.state.line.clusters.start {
+                        let content_last = ws_first - 1;
+                        if let (Some(rtl), Some(ws_rtl)) =
+                            (shaped.cluster_is_rtl(content_last), shaped.cluster_is_rtl(ws_first))
+                            && rtl == ws_rtl
+                        {
+                            let (left, right) = if rtl {
+                                (ws_first, content_last)
+                            } else {
+                                (content_last, ws_first)
+                            };
+                            if let Some((k1, k2)) = shaped.legacy_kern_across(left, right) {
+                                self.layout.data.shift_edge_cluster(left, 0.0, -k1);
+                                self.layout.data.shift_edge_cluster(right, -k2, -k2);
+                                self.state.line.x -= k1 + k2;
+                            }
+                        }
+                    }
+                }
+            }
         }
         // pyro: a line ending after an ideograph or a letter drops the space `text-autospace`
         // put after it.
