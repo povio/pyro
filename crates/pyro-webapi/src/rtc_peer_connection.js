@@ -2372,6 +2372,7 @@
           obj: this, port, label: snap.label || '', ordered: !!snap.ordered,
           maxPacketLifeTime: snap.maxPacketLifeTime ?? null, maxRetransmits: snap.maxRetransmits ?? null,
           protocol: snap.protocol || '', negotiated: !!snap.negotiated, id: snap.id ?? null,
+          priority: snap.priority || 'low',
           state: snap.readyState || 'connecting', buffered: 0, threshold: snap.threshold || 0,
           binaryType: snap.binaryType || 'arraybuffer', maxMsg: snap.maxMsg || 262144, detached: false,
         };
@@ -2403,7 +2404,7 @@
       }
       channels.set(this, {
         obj: this, P, label, ordered: init.ordered, maxPacketLifeTime: init.maxPacketLifeTime, maxRetransmits: init.maxRetransmits, protocol: init.protocol,
-        negotiated: init.negotiated, id: init.id, state: 'connecting', binaryType: 'arraybuffer', threshold: 0, buffered: 0,
+        negotiated: init.negotiated, id: init.id, priority: init.priority || 'low', state: 'connecting', binaryType: 'arraybuffer', threshold: 0, buffered: 0,
         remote: null, queue: [], draining: false, closingPending: false,
         messagesSent: 0, bytesSent: 0, messagesReceived: 0, bytesReceived: 0,
         detached: false, transferLocked: false, bridgePort: null,
@@ -2416,7 +2417,7 @@
     get protocol() { return chan(this, 'protocol').protocol; }
     get negotiated() { return chan(this, 'negotiated').negotiated; }
     get id() { return chan(this, 'id').id; }
-    get priority() { chan(this, 'priority'); return 'low'; }
+    get priority() { return chan(this, 'priority').priority; }
     get readyState() { const c = chan(this, 'readyState'); return c.detached ? 'closed' : c.state; }
     get bufferedAmount() { return chan(this, 'bufferedAmount').buffered; }
     get bufferedAmountLowThreshold() { return chan(this, 'bufferedAmountLowThreshold').threshold; }
@@ -3146,7 +3147,7 @@
     P.dcOpened++;
     const remoteInit = {
       ordered: c.ordered, maxPacketLifeTime: c.maxPacketLifeTime, maxRetransmits: c.maxRetransmits,
-      protocol: c.protocol, negotiated: false, id: c.id,
+      protocol: c.protocol, negotiated: false, id: c.id, priority: c.priority,
     };
     const rch = new RTCDataChannel(token, Q, c.label, remoteInit);
     const rc = channels.get(rch);
@@ -5324,6 +5325,7 @@
         maxRetransmits: d.maxRetransmits === undefined ? null : toUnsigned(d.maxRetransmits, 16, `${what}: Failed to read the 'maxRetransmits' property`, true),
         protocol, negotiated: d.negotiated === undefined ? false : !!d.negotiated,
         id: d.id === undefined ? null : toUnsigned(d.id, 16, `${what}: Failed to read the 'id' property`, true),
+        priority: d.priority === undefined ? 'low' : toEnum(d.priority, PRIORITIES, what),
       };
       // [[DataChannelId]] only exists for a negotiated channel (createDataChannel step 15); otherwise `id` is
       // ignored (after the range conversion above) and stays null until the SCTP transport picks one.
@@ -5505,7 +5507,7 @@
     const snap = JSON.stringify({
       label: c.label, ordered: c.ordered, maxPacketLifeTime: c.maxPacketLifeTime,
       maxRetransmits: c.maxRetransmits, protocol: c.protocol, negotiated: c.negotiated,
-      id: c.id, readyState: initialState, maxMsg: c.P.sctp ? sctpTransports.get(c.P.sctp).max : SCTP_CAN_SEND,
+      id: c.id, priority: c.priority, readyState: initialState, maxMsg: c.P.sctp ? sctpTransports.get(c.P.sctp).max : SCTP_CAN_SEND,
       threshold: c.threshold, binaryType: c.binaryType,
     });
     return [snap, mc.port2];

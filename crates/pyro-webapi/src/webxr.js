@@ -708,6 +708,7 @@
       this._activeUniforms = [];
       this._uniformLocs = new MapC();
       this._uniformValues = new MapC();
+      this._attribLocs = new MapC();
       this._linked = false;
     }
   }
@@ -1001,38 +1002,60 @@
     }
     return st.defaultRgba;
   };
+  const drawTexViaScratch = (src, w, h) => {
+    if (w <= 0 || h <= 0) return null;
+    let scratch = null;
+    if (typeof globalThis.OffscreenCanvas === 'function') {
+      scratch = new globalThis.OffscreenCanvas(w, h);
+    } else if (globalThis.document && typeof globalThis.document.createElement === 'function') {
+      scratch = globalThis.document.createElement('canvas');
+      scratch.width = w;
+      scratch.height = h;
+    }
+    if (!scratch) return null;
+    const ctx2d = scratch.getContext('2d');
+    if (!ctx2d || typeof ctx2d.drawImage !== 'function' || typeof ctx2d.getImageData !== 'function') return null;
+    ctx2d.drawImage(src, 0, 0, w, h);
+    return ctx2d.getImageData(0, 0, w, h).data;
+  };
   const uploadTexSource = (st, tex, src, reqW, reqH, isSub = false, xoff = 0, yoff = 0) => {
     if (!tex || !src) return;
     let imgData = null;
     let w = 0, h = 0;
-    if (globalThis.VideoFrame && src instanceof globalThis.VideoFrame) {
+    const G = globalThis;
+    if (G.VideoFrame && src instanceof G.VideoFrame) {
       if (isClosedVideoFrame(src)) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
       w = reqW || src.displayWidth || 0;
       h = reqH || src.displayHeight || 0;
-      if (w <= 0 || h <= 0) return;
-      let scratch = null;
-      if (typeof globalThis.OffscreenCanvas === 'function') {
-        scratch = new globalThis.OffscreenCanvas(w, h);
-      } else if (globalThis.document && typeof globalThis.document.createElement === 'function') {
-        scratch = globalThis.document.createElement('canvas');
-        scratch.width = w;
-        scratch.height = h;
-      }
-      if (!scratch) return;
-      const ctx2d = scratch.getContext('2d');
-      if (!ctx2d || typeof ctx2d.drawImage !== 'function' || typeof ctx2d.getImageData !== 'function') return;
-      ctx2d.drawImage(src, 0, 0, w, h);
-      imgData = ctx2d.getImageData(0, 0, w, h).data;
-    } else if (globalThis.HTMLCanvasElement && src instanceof globalThis.HTMLCanvasElement) {
+      imgData = drawTexViaScratch(src, w, h);
+    } else if (G.HTMLCanvasElement && src instanceof G.HTMLCanvasElement) {
       const ctx2d = src.getContext('2d');
-      if (!ctx2d || typeof ctx2d.getImageData !== 'function') return;
       w = reqW || src.width || 0;
       h = reqH || src.height || 0;
-      if (w <= 0 || h <= 0) return;
-      imgData = ctx2d.getImageData(0, 0, w, h).data;
-    } else {
-      return;
+      if (ctx2d && typeof ctx2d.getImageData === 'function' && w > 0 && h > 0) {
+        imgData = ctx2d.getImageData(0, 0, w, h).data;
+      } else {
+        imgData = drawTexViaScratch(src, w, h);
+      }
+    } else if (G.HTMLImageElement && src instanceof G.HTMLImageElement) {
+      if (!src.complete) return;
+      w = reqW || src.naturalWidth || 0;
+      h = reqH || src.naturalHeight || 0;
+      imgData = drawTexViaScratch(src, w, h);
+    } else if (G.HTMLVideoElement && src instanceof G.HTMLVideoElement) {
+      w = reqW || src.videoWidth || 0;
+      h = reqH || src.videoHeight || 0;
+      imgData = drawTexViaScratch(src, w, h);
+    } else if ((G.ImageBitmap && src instanceof G.ImageBitmap) || (G.OffscreenCanvas && src instanceof G.OffscreenCanvas)) {
+      w = reqW || src.width || 0;
+      h = reqH || src.height || 0;
+      imgData = drawTexViaScratch(src, w, h);
+    } else if (G.ImageData && src instanceof G.ImageData) {
+      w = reqW || src.width || 0;
+      h = reqH || src.height || 0;
+      if (w > 0 && h > 0 && src.data) imgData = src.data;
     }
+    if (!imgData || w <= 0 || h <= 0) return;
     if (isSub && tex._info.rgba && tex._info.width > 0 && tex._info.height > 0) {
       const tw = tex._info.width;
       const th = tex._info.height;
@@ -1485,7 +1508,22 @@
       const u = p._activeUniforms[index];
       return u ? new WebGLActiveInfo(token, u.name, u.size, u.type) : null;
     }
-    getAttribLocation() { return 0; }
+    getAttribLocation(p, name) {
+      if (!(p instanceof WebGLProgram)) return -1;
+      const n = String(name);
+      if (p._attribLocs.has(n)) return p._attribLocs.get(n);
+      let found = false;
+      for (const sh of p._shaders) {
+        if (sh._type === GL_CONSTS.VERTEX_SHADER && sh._source && sh._source.includes(n)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found && p._shaders.size > 0) return -1;
+      const loc = p._attribLocs.size;
+      p._attribLocs.set(n, loc);
+      return loc;
+    }
     bindAttribLocation() {}
     getUniformLocation(p, name) {
       const n = String(name);
@@ -1516,6 +1554,8 @@
       a.type = type;
       a.normalized = !!normalized;
       a.stride = stride;
+      a.buffer = st.boundBuf;
+      a.offset = offset | 0;
       st.vertexAttribs.set(index, a);
     }
     getVertexAttrib(index, pname) {
@@ -1875,16 +1915,38 @@
           const src = st.boundTex2D._info.rgba;
           const tw = st.boundTex2D._info.width, th = st.boundTex2D._info.height;
           const cm = st.colorMask;
+          let uMin = 0, vMin = 0, uMax = 1, vMax = 1;
+          for (const [name, loc] of st.program._attribLocs) {
+            if (!name.toLowerCase().includes('tex')) continue;
+            const attr = st.vertexAttribs.get(loc);
+            const tdata = attr && attr.enabled && attr.buffer && attr.buffer._data;
+            if (tdata && tdata.length >= 2) {
+              uMin = Infinity; vMin = Infinity; uMax = -Infinity; vMax = -Infinity;
+              for (let i = 0; i + 1 < tdata.length; i += 2) {
+                const u = tdata[i], v = tdata[i + 1];
+                if (u < uMin) uMin = u;
+                if (u > uMax) uMax = u;
+                if (v < vMin) vMin = v;
+                if (v > vMax) vMax = v;
+              }
+              break;
+            }
+          }
           for (let y = 0; y < dh; y++) {
-            const sy = Math.min(th - 1, Math.floor((y + 0.5) * th / dh));
+            const fy = Math.max(0, Math.min(th - 1, (vMin + ((y + 0.5) / dh) * (vMax - vMin)) * th - 0.5));
+            const y0 = Math.floor(fy), y1 = Math.min(th - 1, y0 + 1), wy = fy - y0;
             for (let x = 0; x < dw; x++) {
-              const sx = Math.min(tw - 1, Math.floor((x + 0.5) * tw / dw));
-              const si = (sy * tw + sx) * 4;
+              const fx = Math.max(0, Math.min(tw - 1, (uMin + ((x + 0.5) / dw) * (uMax - uMin)) * tw - 0.5));
+              const x0 = Math.floor(fx), x1 = Math.min(tw - 1, x0 + 1), wx = fx - x0;
+              const i00 = (y0 * tw + x0) * 4, i10 = (y0 * tw + x1) * 4;
+              const i01 = (y1 * tw + x0) * 4, i11 = (y1 * tw + x1) * 4;
               const di = (y * dw + x) * 4;
-              if (cm[0]) dst[di] = src[si];
-              if (cm[1]) dst[di + 1] = src[si + 1];
-              if (cm[2]) dst[di + 2] = src[si + 2];
-              if (cm[3]) dst[di + 3] = src[si + 3];
+              for (let c = 0; c < 4; c++) {
+                if (!cm[c]) continue;
+                const top = src[i00 + c] * (1 - wx) + src[i10 + c] * wx;
+                const bot = src[i01 + c] * (1 - wx) + src[i11 + c] * wx;
+                dst[di + c] = Math.round(top * (1 - wy) + bot * wy);
+              }
             }
           }
         } else if (!usesTex && mode === GL_CONSTS.TRIANGLES) {
