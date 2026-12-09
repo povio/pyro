@@ -248,6 +248,43 @@ pub(crate) fn request_paint(page: &Rc<PageDom>, canvas: NodeId) {
     }
 }
 
+/// A `<canvas>` element `el` was drawn into (e.g. WebGL): if it is inside a
+/// `<canvas content=drawable>`, sync its bitmap and mark ancestor drawable
+/// canvases as owing a `paint` event.
+pub(crate) fn invalidate_drawn_canvas(page: &Rc<PageDom>, el: NodeId) {
+    if !page.dom.borrow().drawable_canvas_seen() {
+        return;
+    }
+    let has_owner = {
+        let dom = page.dom.borrow();
+        dom.is_connected(el).unwrap_or(false) && owner_canvas(&dom, el).is_some()
+    };
+    if !has_owner {
+        return;
+    }
+    page.sync_frame_resources();
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let mut state = page.html_in_canvas.borrow_mut();
+    let rendered = |n: NodeId| {
+        let mut cur = Some(n);
+        while let Some(a) = cur {
+            if dom.element(a).is_ok()
+                && layout.style().computed_value(&dom, a, "display").as_deref() == Some("none")
+            {
+                return false;
+            }
+            cur = parent(&dom, a);
+        }
+        dom.is_connected(n).unwrap_or(false)
+    };
+    state.attribute(&dom, &rendered, el, false);
+    drop(state);
+    if let Some(hooks) = page.hooks() {
+        hooks.request_animation_frame();
+    }
+}
+
 /// Whether `page` has any drawable canvas or pending `paint` requests.
 pub fn has_paint_work(page: &PageDom) -> bool {
     !page.is_disposed()
