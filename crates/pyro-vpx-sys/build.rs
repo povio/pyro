@@ -170,7 +170,11 @@ fn main() {
     cc::Build::new().file("enc.c").include(&src).warnings(false).compile("pyro_vpx_enc");
 
     println!("cargo:rustc-link-search=native={}", dir.display());
-    println!("cargo:rustc-link-lib=static=vpx");
+    if is_windows {
+        println!("cargo:rustc-link-lib=static:-bundle=vpx");
+    } else {
+        println!("cargo:rustc-link-lib=static=vpx");
+    }
     if os != "macos" && os != "windows" {
         println!("cargo:rustc-link-lib=m");
     }
@@ -281,6 +285,7 @@ fn build_windows(src: &Path, dir: &Path, args: &[String], stamp: &str, arch: &st
         .arg(&vcxproj)
         .arg("/p:Configuration=Release")
         .arg(format!("/p:Platform={platform}"))
+        .arg("/p:WholeProgramOptimization=false")
         .arg("/p:TrackFileAccess=false")
         .arg("/m")
         .arg("/nologo")
