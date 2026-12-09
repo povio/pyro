@@ -1596,6 +1596,7 @@ impl EngineHost {
         let title = page.document_title();
         let dom = page.dom.borrow();
         let layout = page.layout();
+        layout.sync_before_rect_query(&dom);
         let only_path = describe_target.and_then(|t| {
             let mut path = Vec::new();
             let mut cur = Some(t);
