@@ -2680,6 +2680,7 @@ impl PageDom {
         crate::credentials::dispose(self);
         crate::websocket::dispose(self);
         crate::webtransport::dispose(self);
+        crate::direct_sockets::dispose(self);
         self.cookie_observers.borrow_mut().clear();
         crate::dbsc_observer::dispose(self);
         if self.disposed.get() {

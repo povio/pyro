@@ -820,6 +820,7 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
     crate::fetch::cancel_realm(page, realm);
     crate::websocket::cancel_realm(realm);
     crate::webtransport::cancel_realm(realm);
+    crate::direct_sockets::cancel_realm(realm);
     crate::cookie_store::events::detach(page, realm);
     crate::dbsc_observer::cancel_realm(page, realm);
     crate::xhr::detach_realm(page, realm);

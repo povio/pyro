@@ -13,6 +13,7 @@ pub mod cookies;
 pub mod cors;
 pub mod csp;
 pub mod data_url;
+pub mod direct_sockets;
 mod h2_probe;
 mod h3wt;
 mod inflate;

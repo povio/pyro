@@ -87,6 +87,8 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("deferred-fetch-minimal", Star),
         ("digital-credentials-create", SelfOrigin),
         ("digital-credentials-get", SelfOrigin),
+        ("direct-sockets", SelfOrigin),
+        ("direct-sockets-multicast", SelfOrigin),
         ("display-capture", SelfOrigin),
         ("encrypted-media", SelfOrigin),
         ("focus-without-user-activation", Star),

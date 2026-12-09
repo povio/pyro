@@ -2428,6 +2428,7 @@ impl JsClass for WorkerGlobalScope {
         crate::storage_manager::define_globals(def);
         crate::websocket::define_worker_globals(def);
         crate::webtransport::define_worker_globals(def);
+        crate::direct_sockets::define_worker_globals(def);
         def.getter("indexedDB", |s, g| crate::indexeddb::window_factory(s, &g.target.page));
         def.getter("caches", |s, g| crate::cache_storage::caches(s, &g.target.page));
         crate::cache_storage::define_globals(def);

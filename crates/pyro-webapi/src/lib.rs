@@ -211,6 +211,7 @@ pub(crate) mod webaudio;
 pub(crate) mod webnn;
 pub mod websocket;
 pub mod webtransport;
+pub mod direct_sockets;
 pub mod window;
 pub(crate) mod preferences;
 pub mod window_features;
