@@ -912,6 +912,7 @@ impl Dom {
                 }
                 false
             }
+            "menuitem" | "menuitemcheckbox" | "menuitemradio" => e.attr_local(&local_name!("disabled")).is_some(),
             _ => self.face_disabled_idx(idx),
         }
     }
@@ -957,31 +958,146 @@ impl Dom {
         textual && e.attr_local(&local_name!("readonly")).is_none() && !self.is_disabled_idx(idx)
     }
 
+    pub(crate) fn is_menu_item_idx(&self, idx: u32) -> bool {
+        matches!(
+            self.html_local(idx).map(|l| &**l),
+            Some("menuitem" | "menuitemcheckbox" | "menuitemradio")
+        )
+    }
+
+    pub(crate) fn is_menu_checkable_idx(&self, idx: u32) -> bool {
+        matches!(self.html_local(idx).map(|l| &**l), Some("menuitemcheckbox" | "menuitemradio"))
+    }
+
+    pub(crate) fn is_menuitemradio_idx(&self, idx: u32) -> bool {
+        self.html_local(idx).is_some_and(|l| &**l == "menuitemradio")
+    }
+
+    /// Content-model violation check across a connected menu tree (`<menubar>`, `<menulist>`,
+    /// `<submenu>`, `<fieldset>`). Any invalid direct child element or non-whitespace text inside
+    /// a `<menubar>`, `<menulist>`, `<submenu>`, or `<fieldset>` forces the entire menu tree into
+    /// violation mode.
+    pub fn is_menu_tree_violating(&self, id: NodeId) -> bool {
+        let mut root_menu = None;
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            let local = self.element(n).ok().filter(|e| e.is_html()).map(|e| &*e.name.local);
+            match local {
+                Some("menubar" | "menulist") => root_menu = Some(n),
+                Some("submenu" | "fieldset") => {}
+                _ => {
+                    if cur != Some(id) {
+                        break;
+                    }
+                }
+            }
+            cur = self.parent_element(n).ok().flatten();
+        }
+        let Some(root) = root_menu else { return false };
+
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let tag = self.element(node).ok().filter(|e| e.is_html()).map(|e| e.name.local.clone());
+            let Ok(children) = self.children(node) else { continue };
+            for child in children {
+                if self.node_type(child) == Ok(crate::node::NodeType::Text) {
+                    if self.text_content_ref(child).ok().flatten().is_some_and(|t| !t.trim().is_empty()) {
+                        return true;
+                    }
+                    continue;
+                }
+                let Ok(e) = self.element(child) else { continue };
+                if !e.is_html() {
+                    return true;
+                }
+                let in_fieldset = tag.as_deref() == Some("fieldset");
+                let in_submenu = tag.as_deref() == Some("submenu");
+                match &*e.name.local {
+                    "menubar" | "menulist" => stack.push(child),
+                    "submenu" => {
+                        if in_fieldset {
+                            return true;
+                        }
+                        stack.push(child);
+                    }
+                    "fieldset" if !in_fieldset && !in_submenu => stack.push(child),
+                    "legend" if in_fieldset => {}
+                    "menuitem" | "menuitemcheckbox" | "menuitemradio" | "hr" | "script" | "template" => {}
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn checkedness_idx(&self, idx: u32) -> bool {
-        if !self.is_input(idx) || !matches!(self.input_type_idx(idx), InputType::Checkbox | InputType::Radio) {
+        if !((self.is_input(idx) && matches!(self.input_type_idx(idx), InputType::Checkbox | InputType::Radio))
+            || self.is_menu_checkable_idx(idx))
+        {
             return false;
         }
         self.raw_checkedness_idx(idx)
     }
-    /// The checkedness an input of any type keeps (only checkboxes and
-    /// radios use it).
+    /// The checkedness an input of any type or checkable menu item keeps.
     fn raw_checkedness_idx(&self, idx: u32) -> bool {
         let Some(e) = self.n(idx).element() else { return false };
         match e.control() {
             Some(c) if c.dirty_checked => c.checked.unwrap_or(false),
+            _ if self.is_menu_checkable_idx(idx) => e.attr("defaultchecked").is_some(),
             _ => e.attr_local(&local_name!("checked")).is_some(),
         }
     }
     pub fn checked(&self, id: NodeId) -> DomResult<bool> {
         Ok(self.checkedness_idx(self.check(id)?))
     }
-    /// The `checked` IDL attribute: an input's checkedness whatever its type.
+    /// The `checked` IDL attribute: an input's checkedness whatever its type, or a checkable menu item's.
     pub fn checked_idl(&self, id: NodeId) -> DomResult<bool> {
         let i = self.check(id)?;
-        Ok(self.is_input(i) && self.raw_checkedness_idx(i))
+        Ok((self.is_input(i) || self.is_menu_checkable_idx(i)) && self.raw_checkedness_idx(i))
     }
 
-    /// `input.checked = v`; unchecks other radios in the group when set.
+    /// Exclusivity group of a `<menuitemradio>` element: either siblings within its nearest
+    /// ancestor `<fieldset>` inside the menu, or directly within its owning `<menulist>`/`<menubar>`.
+    pub fn menuitem_radio_group(&self, idx: u32) -> Vec<u32> {
+        let mut scope = NIL;
+        let mut cur = self.n(idx).parent;
+        while cur != NIL {
+            match self.html_local(cur).map(|l| &**l) {
+                Some("fieldset" | "menulist" | "menubar") => {
+                    scope = cur;
+                    break;
+                }
+                _ => cur = self.n(cur).parent,
+            }
+        }
+        if scope == NIL {
+            return vec![idx];
+        }
+        let mut out = Vec::new();
+        let mut node = self.n(scope).first_child;
+        while node != NIL {
+            let is_boundary = matches!(
+                self.html_local(node).map(|l| &**l),
+                Some("fieldset" | "menulist" | "menubar")
+            );
+            if self.is_menuitemradio_idx(node) {
+                out.push(node);
+            }
+            if is_boundary {
+                // Do not descend into nested fieldsets or nested menus.
+                while node != NIL && node != scope && self.n(node).next == NIL {
+                    node = self.n(node).parent;
+                }
+                node = if node == NIL || node == scope { NIL } else { self.n(node).next };
+            } else {
+                node = self.following_in(node, scope);
+            }
+        }
+        out
+    }
+
+    /// `input.checked = v` or `menuitemcheckbox`/`menuitemradio`.checked = v;
+    /// unchecks other radios in the group when set.
     pub fn set_checked(&mut self, id: NodeId, v: bool) -> DomResult<()> {
         let i = self.check(id)?;
         {
@@ -989,13 +1105,22 @@ impl Dom {
             c.checked = Some(v);
             c.dirty_checked = true;
         }
-        if v && self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
-            for other in self.radio_group(i) {
-                if other != i {
-                    let oid = self.id_of(other);
-                    let c = self.control_state_mut(oid)?;
-                    c.checked = Some(false);
-                    c.dirty_checked = true;
+        if v {
+            let group = if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
+                Some(self.radio_group(i))
+            } else if self.is_menuitemradio_idx(i) {
+                Some(self.menuitem_radio_group(i))
+            } else {
+                None
+            };
+            if let Some(group) = group {
+                for other in group {
+                    if other != i {
+                        let oid = self.id_of(other);
+                        let c = self.control_state_mut(oid)?;
+                        c.checked = Some(false);
+                        c.dirty_checked = true;
+                    }
                 }
             }
         }
@@ -1024,17 +1149,35 @@ impl Dom {
         }
     }
 
+    fn menuitemradio_joined_group(&mut self, i: u32, pending: &[u32]) {
+        if !self.is_menuitemradio_idx(i) || !self.checkedness_idx(i) {
+            return;
+        }
+        for other in self.menuitem_radio_group(i) {
+            if other != i && !pending.contains(&other) && self.checkedness_idx(other) {
+                let oid = self.id_of(other);
+                if let Ok(c) = self.control_state_mut(oid) {
+                    c.checked = Some(false);
+                    c.dirty_checked = true;
+                }
+            }
+        }
+    }
+
     /// After `nodes` were inserted: their radios that became connected or got
     /// a form owner join a group, in tree order (the last checked one stays
     /// checked). A disconnected tree without a form updates nothing, as in
     /// Chrome.
     pub(crate) fn radios_after_insert(&mut self, nodes: &[u32], connected: bool) {
         let mut radios = Vec::new();
+        let mut menu_radios = Vec::new();
         for &k in nodes {
             let mut cur = k;
             while cur != NIL {
                 if self.is_input(cur) && self.input_type_idx(cur) == InputType::Radio {
                     radios.push(cur);
+                } else if self.is_menuitemradio_idx(cur) {
+                    menu_radios.push(cur);
                 }
                 cur = self.following_in(cur, k);
             }
@@ -1043,6 +1186,9 @@ impl Dom {
             if connected || self.form_owner_idx(r) != NIL {
                 self.radio_joined_group(r, &radios[k + 1..]);
             }
+        }
+        for (k, &r) in menu_radios.iter().enumerate() {
+            self.menuitemradio_joined_group(r, &menu_radios[k + 1..]);
         }
     }
 
@@ -1061,6 +1207,15 @@ impl Dom {
     /// changes, and a `checked` attribute added while the checkedness is not
     /// dirty checks it; an email input's `multiple` sanitizes its value again.
     pub(crate) fn input_after_attr(&mut self, i: u32, local: &str, old: Option<&str>) {
+        if self.is_menuitemradio_idx(i) {
+            if local == "defaultchecked"
+                && old.is_none()
+                && !self.n(i).element().and_then(|e| e.control()).is_some_and(|c| c.dirty_checked)
+            {
+                self.menuitemradio_joined_group(i, &[]);
+            }
+            return;
+        }
         if !self.is_input(i) {
             return;
         }
@@ -1411,44 +1566,27 @@ impl Dom {
         }
         NIL
     }
-    /// A select's "enabled selectedcontent" (HTML): none for a multiple
-    /// select, else its first selectedcontent descendant unless that one is
-    /// disabled, which it is inside a nested select.
-    fn enabled_selectedcontent(&self, select: u32) -> u32 {
-        if self.is_multiple(select) {
-            return NIL;
-        }
-        let mut cur = self.following_in(select, select);
-        while cur != NIL && self.html_local(cur).map(|l| &**l) != Some("selectedcontent") {
-            cur = self.following_in(cur, select);
-        }
-        if cur == NIL {
-            return NIL;
-        }
-        let mut p = self.n(cur).parent;
-        while p != select {
-            if p == NIL || self.html_local(p) == Some(&local_name!("select")) {
-                return NIL;
-            }
-            p = self.n(p).parent;
-        }
-        cur
-    }
     /// "Maybe clone an option into selectedcontent" (HTML), which the HTML
     /// parser runs whenever it pops an option off its stack of open
-    /// elements: a selected option of a select with an enabled
-    /// selectedcontent has its children cloned into that selectedcontent.
+    /// elements: a selected option of a select with enabled
+    /// selectedcontent elements has its children cloned into them.
     pub(crate) fn maybe_clone_option_into_selectedcontent(&mut self, opt: u32) {
+        if self.html_local(opt) == Some(&local_name!("select")) {
+            self.selectedcontent_select_popped(opt);
+            return;
+        }
         if self.html_local(opt) != Some(&local_name!("option")) {
             return;
         }
         let select = self.option_nearest_ancestor_select(opt);
-        if select == NIL || !self.option_selected_idx(opt) {
+        if select == NIL || self.is_multiple(select) || !self.option_selected_idx(opt) {
             return;
         }
-        let selectedcontent = self.enabled_selectedcontent(select);
-        if selectedcontent != NIL {
-            let _ = self.clone_selected_option_into(opt, selectedcontent);
+        let scs = self.select_selectedcontents(select);
+        if !scs.is_empty() {
+            for selectedcontent in scs {
+                let _ = self.clone_selected_option_into(opt, selectedcontent);
+            }
             self.note_selectedcontent_option(select, opt);
         }
     }
@@ -1500,8 +1638,27 @@ impl Dom {
         }
         out
     }
-    fn is_multiple(&self, select: u32) -> bool {
+    pub(crate) fn is_multiple(&self, select: u32) -> bool {
         self.n(select).element().unwrap().attr_local(&local_name!("multiple")).is_some()
+    }
+    /// Whether `el` is an HTML `<select>` rendering as a drop-down box (not
+    /// `multiple` and display size <= 1), so it can have a `::picker(select)`
+    /// popover.
+    pub fn is_select_dropdown_box(&self, el: NodeId) -> bool {
+        self.check(el).is_ok_and(|i| self.is_select_dropdown_box_idx(i))
+    }
+    pub(crate) fn is_select_dropdown_box_idx(&self, select: u32) -> bool {
+        if self.html_local(select) != Some(&local_name!("select")) {
+            return false;
+        }
+        let Some(e) = self.n(select).element() else { return false };
+        let multiple = e.attr_local(&local_name!("multiple")).is_some();
+        let size = e
+            .attr_local(&local_name!("size"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(if multiple { 4 } else { 1 });
+        size <= 1
     }
     /// Selectedness setting algorithm applied on read: single selects with
     /// display size 1 select their first non-disabled option when none is.
@@ -1688,6 +1845,68 @@ impl Dom {
         self.value(self.id_of(idx)).unwrap_or_default()
     }
 
+    /// Exact UTF-16 code units of `.value` when it contains lone surrogates.
+    pub fn value_wtf16(&self, id: NodeId) -> DomResult<Option<&[u16]>> {
+        if self.value_wtf16.is_empty() && self.attr_wtf16.is_empty() {
+            return Ok(None);
+        }
+        let i = self.check(id)?;
+        let e = self.n(i).element().ok_or(DomError::Type("not an element"))?;
+        let local = if e.is_html() { &*e.name.local } else { "" };
+        if let Some(u) = self.value_wtf16.get(&i) {
+            return Ok(Some(&**u));
+        }
+        if matches!(local, "input" | "button" | "option" | "output" | "param" | "li" | "meter" | "progress")
+            && e.control().and_then(|c| c.value.as_ref()).is_none()
+        {
+            return self.get_attribute_wtf16(id, "value");
+        }
+        Ok(None)
+    }
+
+    /// `.value` setter preserving exact UTF-16 code units for lone surrogates.
+    pub fn set_value_wtf16(&mut self, id: NodeId, units: &[u16]) -> DomResult<()> {
+        let lossy = String::from_utf16_lossy(units);
+        self.set_value(id, &lossy)?;
+        if String::from_utf16(units).is_err() {
+            let i = self.check(id)?;
+            let local = self.html_local(i).cloned().ok_or(DomError::Type("not an HTML element"))?;
+            match &*local {
+                "input" => {
+                    let ty = self.input_type_idx(i);
+                    match ty.value_mode() {
+                        ValueMode::Value if matches!(ty, InputType::Text | InputType::Search | InputType::Tel | InputType::Password) => {
+                            let clean: Vec<u16> = units.iter().copied().filter(|&u| u != 0x000A && u != 0x000D).collect();
+                            self.value_wtf16.insert(i, clean.into_boxed_slice());
+                        }
+                        ValueMode::Default | ValueMode::DefaultOn => {
+                            self.set_attribute_wtf16(id, "value", units)?;
+                        }
+                        _ => {}
+                    }
+                }
+                "textarea" => {
+                    let mut clean = Vec::with_capacity(units.len());
+                    let mut idx = 0;
+                    while idx < units.len() {
+                        if units[idx] == 0x000D {
+                            clean.push(0x000A);
+                            if units.get(idx + 1) == Some(&0x000A) {
+                                idx += 1;
+                            }
+                        } else {
+                            clean.push(units[idx]);
+                        }
+                        idx += 1;
+                    }
+                    self.value_wtf16.insert(i, clean.into_boxed_slice());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// `.value` getter for input/textarea/select/option/button.
     pub fn value(&self, id: NodeId) -> DomResult<String> {
         let i = self.check(id)?;
@@ -1742,6 +1961,9 @@ impl Dom {
     /// `.value` setter. A changed text value moves selection to the end; an unchanged value preserves it.
     pub fn set_value(&mut self, id: NodeId, v: &str) -> DomResult<()> {
         let i = self.check(id)?;
+        if !self.value_wtf16.is_empty() {
+            self.value_wtf16.remove(&i);
+        }
         let local = self.html_local(i).cloned().ok_or(DomError::Type("not an HTML element"))?;
         match &*local {
             "input" => {
@@ -2047,6 +2269,14 @@ impl Dom {
         Ok(self.selection_snapshot(id)?.range)
     }
 
+    pub fn control_selection_generation(&self, id: NodeId) -> u32 {
+        self.check(id)
+            .ok()
+            .and_then(|i| self.n(i).element())
+            .and_then(|e| e.control())
+            .map_or(0, |c| c.selection_generation)
+    }
+
     pub fn set_selection_range(&mut self, id: NodeId, start: u32, end: u32) -> DomResult<()> {
         let len = utf16_len(&self.edit_text(self.check(id)?)?);
         let end = end.min(len);
@@ -2054,6 +2284,7 @@ impl Dom {
         let c = self.control_state_mut(id)?;
         c.selection = (start, end);
         c.selection_set = true;
+        c.selection_generation = c.selection_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -2250,6 +2481,23 @@ impl Dom {
             }
             _ => NIL,
         }
+    }
+    /// The render key of the hovered element (or its hovered pseudo-element), if any.
+    pub fn hovered_render_key(&self, doc: NodeId) -> Option<u64> {
+        let d = self.check(doc).ok()?;
+        let i = self.hovered_idx(d);
+        if i == NIL {
+            return None;
+        }
+        let id = self.id_of(i);
+        let pseudo = match &self.n(d).kind {
+            NodeKind::Document(dd) => dd.hovered_pseudo,
+            _ => None,
+        };
+        Some(match pseudo {
+            Some(p) => crate::snapshot::pseudo_render_key(id, p),
+            None => crate::snapshot::render_key(id),
+        })
     }
     /// The element the pointer is over (`:hover`), if any.
     pub fn hovered(&self, doc: NodeId) -> Option<NodeId> {
@@ -2462,8 +2710,9 @@ impl Dom {
                 // A media element showing its controls takes the focus itself (Chrome's
                 // `HTMLMediaElement::SupportsFocus`; its internal controls are not separate stops here).
                 "video" | "audio" => e.attr_local(&local_name!("controls")).is_some(),
-                // Permission elements are buttons (WICG PEPC; `Dom::tab_index` is 0 too).
-                "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
+                // Permission elements and menu items are buttons/controls: a tab stop.
+                "geolocation" | "install" | "usermedia" | "camera" | "microphone" | "menuitem"
+                | "menuitemcheckbox" | "menuitemradio" => true,
                 // An object showing a document is a navigable container, focusable as an iframe.
                 "object" => self.is_document_object(id),
                 // An option is focusable while its select's picker is open.
@@ -2518,7 +2767,10 @@ impl Dom {
         // Nothing focused: the body, or null without one (as Chromium, which does not fall back to
         // the document element: WPT html/editing/focus focusing-disconnected-noop).
         if root == doc {
-            return Ok(in_tree.or(self.body(doc)?));
+            let fallback = self.body(doc)?.or_else(|| {
+                self.document_element(doc).ok().flatten().filter(|&el| !self.element(el).is_ok_and(|e| e.is_html()))
+            });
+            return Ok(in_tree.or(fallback));
         }
         Ok(in_tree)
     }
@@ -2526,6 +2778,17 @@ impl Dom {
     /// Sets the focused element. Event dispatch (blur/focusout/focus/focusin)
     /// is the caller's responsibility; returns the previously focused node.
     pub fn set_focused(&mut self, doc: NodeId, el: Option<NodeId>) -> DomResult<Option<NodeId>> {
+        self.set_focused_inner(doc, el, true)
+    }
+
+    /// Non-event teardown for a detached/navigated document: clears `doc`'s
+    /// focused element and removes only `doc` from `focus_reset` so sibling or
+    /// parent documents sharing this `Dom` keep their queued `focusreset`.
+    pub fn clear_focused_on_teardown(&mut self, doc: NodeId) -> DomResult<Option<NodeId>> {
+        self.set_focused_inner(doc, None, false)
+    }
+
+    fn set_focused_inner(&mut self, doc: NodeId, el: Option<NodeId>, explicit: bool) -> DomResult<Option<NodeId>> {
         let d = self.check(doc)?;
         let new = match el {
             Some(e) => self.check(e)?,
@@ -2544,7 +2807,11 @@ impl Dom {
         }
         // An explicit focus update (focus(), blur(), a click) cancels the `focusreset` the removal
         // of a focused element queued, in every document: the focus was set deliberately since.
-        self.focus_reset.clear();
+        if explicit {
+            self.focus_reset.clear();
+        } else {
+            self.focus_reset.retain(|&x| x != d);
+        }
         // :focus / :focus-within participate in style matching (the style
         // cache compares the focused elements).
         self.bump();
@@ -2552,16 +2819,23 @@ impl Dom {
         Ok(self.opt_id(prev))
     }
     pub fn set_hovered(&mut self, doc: NodeId, el: Option<NodeId>) -> DomResult<()> {
+        self.set_hovered_with_pseudo(doc, el, None)
+    }
+
+    pub fn set_hovered_with_pseudo(&mut self, doc: NodeId, el: Option<NodeId>, pseudo: Option<u8>) -> DomResult<()> {
         let d = self.check(doc)?;
         let new = match el {
             Some(e) => self.check(e)?,
             None => NIL,
         };
-        if self.hovered_idx(d) == new {
+        let pseudo = (new != NIL).then_some(pseudo).flatten();
+        let same_pseudo = matches!(&self.n(d).kind, NodeKind::Document(dd) if dd.hovered_pseudo == pseudo);
+        if self.hovered_idx(d) == new && same_pseudo {
             return Ok(());
         }
         if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
             dd.hovered = new;
+            dd.hovered_pseudo = pseudo;
         }
         self.bump();
         self.note(crate::dom::Change::Pseudo);

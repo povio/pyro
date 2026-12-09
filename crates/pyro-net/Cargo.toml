@@ -47,6 +47,7 @@ sha2 = "0.10"
 # WebTransport (src/webtransport.rs): QUIC on the net thread's tokio runtime, with the rustls and ring already linked
 # for https (no aws-lc, no platform verifier). HTTP/3 framing is our own (src/h3wt.rs).
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "fs", "macros"] }
 # No subscriber is installed anywhere in pyro, so every `tracing` event of h2 and quinn is dead code in a release build:
 # this feature (release builds only, debug keeps them for `cargo test`) compiles the events out instead of keeping

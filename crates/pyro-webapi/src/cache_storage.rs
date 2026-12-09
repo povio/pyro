@@ -251,7 +251,11 @@ struct Stored {
     headers: Vec<(String, String)>,
     redirected: bool,
     timing_allow_failed: bool,
+    used_credentials: bool,
     internal_head: Option<(u16, Vec<(String, String)>)>,
+    /// Internal response final URL and pre-redirect request URL for network responses.
+    source_url: Option<String>,
+    first_url: Option<String>,
     /// In the pieces the network delivered it in, which whatever else keeps
     /// the response's bytes (the protocol's body store) shares.
     body: Option<Vec<Bytes>>,
@@ -326,6 +330,10 @@ fn begin_put<'s>(
     let (url, method, headers) =
         crate::request::cache_key(s, request).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
     let (is_reload_navigation, is_history_navigation) = crate::request::navigation_flags(s, request);
+    let omit_creds = crate::request::credentials_omit(s, request);
+    let storer_credentialless = crate::target::page_of(s)
+        .is_ok_and(|p| p.embedder_policy() == pyro_net::EmbedderPolicy::Credentialless);
+    let used_credentials = !omit_creds && !storer_credentialless;
     if via == Via::Put {
         let scheme = pyro_net::Url::parse(&url).map(|u| u.scheme().to_owned()).unwrap_or_default();
         if scheme != "http" && scheme != "https" {
@@ -365,7 +373,10 @@ fn begin_put<'s>(
                     headers: snap.headers,
                     redirected: snap.redirected,
                     timing_allow_failed: snap.timing_allow_failed,
+                    used_credentials,
                     internal_head: snap.internal_head,
+                    source_url: snap.source_url,
+                    first_url: snap.first_url,
                     body,
                 };
                 finish(s, Ok(Entry { url, request_url, method, headers, is_reload_navigation, is_history_navigation, response: Arc::new(stored) }));
@@ -487,9 +498,9 @@ fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<V
         s,
         stored.corp.as_deref(),
         &stored.kind,
-        // An opaque response has no URL of its own to read; the request's is where it came from
-        // (what the embedder policy check compares), and `response.url` still reads empty.
-        if stored.kind == "opaque" { request_url } else { &stored.url },
+        // An opaque response has no URL of its own to read; its internal network URL (or the
+        // request's fallback) is kept for CORP checks while `response.url` still reads empty.
+        if stored.kind == "opaque" { stored.source_url.as_deref().unwrap_or(request_url) } else { &stored.url },
         stored.status,
         stored.status_text.clone(),
         stored.headers.clone(),
@@ -497,6 +508,7 @@ fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<V
         stored.timing_allow_failed,
         stored.body.clone(),
         stored.internal_head.as_ref(),
+        stored.first_url.as_deref(),
     )
 }
 
@@ -511,11 +523,14 @@ fn embedder_policy_check(s: &Scope<'_>, page: &Rc<PageDom>, request_url: &str, s
     if stored.kind != "opaque" {
         return Ok(());
     }
-    let (enforced, report_only) = (page.embedder_policy(), page.embedder_reporting().report_only);
-    if enforced == UnsafeNone && report_only == UnsafeNone {
+    let reporting = page.embedder_reporting();
+    let (enforced, report_only) = (page.embedder_policy(), reporting.report_only);
+    let has_secondary = reporting.extra_dip != UnsafeNone || reporting.extra_dip_report_only != UnsafeNone;
+    if enforced == UnsafeNone && report_only == UnsafeNone && !has_secondary {
         return Ok(());
     }
-    let Ok(url) = pyro_net::Url::parse(request_url) else { return Ok(()) };
+    let check_url = stored.source_url.as_deref().unwrap_or(request_url);
+    let Ok(url) = pyro_net::Url::parse(check_url) else { return Ok(()) };
     let mut request = pyro_net::Request::get(url.clone(), pyro_net::Destination::Fetch);
     request.mode = pyro_net::RequestMode::NoCors;
     request.origin = s.realm().origin();
@@ -523,11 +538,35 @@ fn embedder_policy_check(s: &Scope<'_>, page: &Rc<PageDom>, request_url: &str, s
     if let Some(corp) = stored.corp.as_deref().and_then(|c| pyro_net::http::HeaderValue::from_str(c).ok()) {
         headers.insert(pyro_net::http::HeaderName::from_static("cross-origin-resource-policy"), corp);
     }
-    if report_only != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, report_only) {
-        crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), true);
+    let effective = |policy| {
+        if policy == pyro_net::EmbedderPolicy::Credentialless && stored.used_credentials {
+            pyro_net::EmbedderPolicy::RequireCorp
+        } else {
+            policy
+        }
+    };
+    let blocked_without_coep = pyro_net::cors::corp_blocks_under(&request, &url, &headers, UnsafeNone);
+    let (eff_ro, eff_enforced) = (effective(report_only), effective(enforced));
+    let (eff_dip_ro, eff_dip_enforced) = (effective(reporting.extra_dip_report_only), effective(reporting.extra_dip));
+    if !blocked_without_coep {
+        if eff_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_ro) {
+            crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), true, reporting.report_only_dip);
+        }
+        if eff_dip_ro != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_dip_ro) {
+            crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), true, true);
+        }
     }
-    if enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, enforced) {
-        crate::coep_report::queue_violation(page, Some(s), "corp", request_url, Some(""), false);
+    let primary_blocked = eff_enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_enforced);
+    let secondary_blocked = eff_dip_enforced != UnsafeNone && pyro_net::cors::corp_blocks_under(&request, &url, &headers, eff_dip_enforced);
+    if primary_blocked || secondary_blocked {
+        if !blocked_without_coep {
+            if primary_blocked {
+                crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), false, reporting.dip);
+            }
+            if secondary_blocked {
+                crate::coep_report::queue_violation_as(page, Some(s), "corp", request_url, Some(""), false, true);
+            }
+        }
         return Err(JsError::Type("Failed to execute 'match' on 'Cache': the cached response is blocked by the Cross-Origin-Embedder-Policy".into()));
     }
     Ok(())
@@ -878,7 +917,10 @@ mod tests {
                 headers: Vec::new(),
                 redirected: false,
                 timing_allow_failed: false,
+                used_credentials: false,
                 internal_head: None,
+                source_url: None,
+                first_url: None,
                 body: Some(vec![Bytes::from_static(body)]),
             }),
         })

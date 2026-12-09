@@ -1703,6 +1703,13 @@ fn distribute_table_row_heights(
         AvailableSpace::Definite(size) => Some(f32_max(0.0, size - gutters_total)),
         _ => None,
     };
+    if pct_basis.is_some() {
+        for r in 0..dom_row_count {
+            if plan.row_percent_height.get(r).copied().flatten().is_some() {
+                local_constrained[r] = true;
+            }
+        }
+    }
     let mut remaining_pct_budget = pct_basis.unwrap_or(0.0);
 
     let group_height = |tracks: &[GridTrack], start: usize, end: usize, empty_h: f32| -> f32 {

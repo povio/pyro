@@ -73,6 +73,8 @@ pub struct Violation {
     pub status_code: u16,
     pub line: u32,
     pub column: u32,
+    pub eval_hash: String,
+    pub url_hash: String,
 }
 
 /// Where a policy sends its reports: its `report-uri` references as written, and its `report-to`
@@ -185,6 +187,12 @@ pub fn serialize_csp_report(v: &Violation) -> String {
         put("line-number", v.line.into());
         put("column-number", v.column.into());
     }
+    if !v.eval_hash.is_empty() {
+        put("eval-hash", v.eval_hash.clone().into());
+    }
+    if !v.url_hash.is_empty() {
+        put("url-hash", v.url_hash.clone().into());
+    }
     let mut outer = Map::new();
     outer.insert("csp-report".to_owned(), Json::Object(body));
     Json::Object(outer).to_string()
@@ -233,6 +241,12 @@ pub(crate) fn csp_violation_body(v: &Violation) -> Map<String, Json> {
     put("statusCode", v.status_code.into());
     put("lineNumber", if located { v.line.into() } else { Json::Null });
     put("columnNumber", if located { v.column.into() } else { Json::Null });
+    if !v.eval_hash.is_empty() {
+        put("evalHash", v.eval_hash.clone().into());
+    }
+    if !v.url_hash.is_empty() {
+        put("urlHash", v.url_hash.clone().into());
+    }
     body
 }
 
@@ -327,6 +341,8 @@ pub(crate) struct ReportState {
     /// layout engine's later fetch of the same image must not report again
     /// ([`PageDom::note_blocked_image`]), with the `<img>` the note belongs to.
     blocked_images: Vec<(NodeId, String)>,
+    /// Script source locations where an `<img>`'s `src` or `srcset` was set under CSP.
+    image_locations: Vec<(NodeId, crate::csp::SourceLocation)>,
     /// Deduplication set of already-sent violation reports for this document (Chrome/CSP3:
     /// duplicate identical reports from the same document are suppressed).
     seen_reports: rustc_hash::FxHashSet<u64>,
@@ -431,6 +447,54 @@ impl PageDom {
             None => false,
         }
     }
+
+    /// Records the running script's location for an `<img>` whose `src`/`srcset` was just set
+    /// under CSP, so the async image CSP check can report `sourceFile`/`lineNumber`/`columnNumber`.
+    pub fn note_image_source_location(&self, s: &pyro_js::Scope<'_>, node: NodeId) {
+        if !crate::csp::has_policies(self) {
+            return;
+        }
+        let Some(mut loc) = crate::csp::SourceLocation::running(s) else { return };
+        // JSC's property-set frame points at `.` (1 column past the receiver); step back to the receiver.
+        if loc.column > 1 {
+            loc.column -= 1;
+        }
+        let mut state = self.csp_reports.borrow_mut();
+        let state = state.for_doc(self.document());
+        state.image_locations.retain(|(n, _)| *n != node);
+        if state.image_locations.len() < MAX_BLOCKED_IMAGES {
+            state.image_locations.push((node, loc));
+        }
+    }
+
+    /// Records the running script's location for all `<img>` nodes queued since `from`
+    /// during `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write`.
+    pub fn note_fragment_image_source_locations(&self, s: &pyro_js::Scope<'_>, from: usize) {
+        if !crate::csp::has_policies(self) {
+            return;
+        }
+        let nodes = self.dom.borrow().pending_image_nodes_since(from);
+        if nodes.is_empty() {
+            return;
+        }
+        let Some(loc) = crate::csp::SourceLocation::running(s) else { return };
+        let mut state = self.csp_reports.borrow_mut();
+        let state = state.for_doc(self.document());
+        for node in nodes {
+            state.image_locations.retain(|(n, _)| *n != node);
+            if state.image_locations.len() < MAX_BLOCKED_IMAGES {
+                state.image_locations.push((node, loc.clone()));
+            }
+        }
+    }
+
+    /// Takes the script source location recorded for `node`, if any.
+    pub fn take_image_source_location(&self, node: NodeId) -> Option<crate::csp::SourceLocation> {
+        let mut state = self.csp_reports.borrow_mut();
+        let state = state.for_doc(self.document());
+        let pos = state.image_locations.iter().position(|(n, _)| *n == node)?;
+        Some(state.image_locations.remove(pos).1)
+    }
 }
 
 /// How a report goes out. The two kinds share nothing but the POST.
@@ -461,11 +525,37 @@ type Planned = (Url, Delivery, String);
 /// names a group, that group's endpoint gets the report, and nothing goes out when the document
 /// has no endpoint of that name. Otherwise each http(s) `report-uri` gets one, resolved against
 /// the violation's URL.
+#[cfg(test)]
 fn plan(page: &PageDom, v: &Violation, targets: &ReportTargets) -> Vec<Planned> {
+    plan_with(page, v, targets, None)
+}
+
+fn plan_with(
+    page: &PageDom,
+    v: &Violation,
+    targets: &ReportTargets,
+    response: Option<(&Url, Option<&str>)>,
+) -> Vec<Planned> {
     let mut state = page.csp_reports.borrow_mut();
     let state = state.for_doc(page.document());
     if let Some(group) = &targets.group {
-        let Some(endpoint) = state.endpoint(group).or_else(|| crate::reporting_store::report_to_endpoint(page, group)) else {
+        let endpoint = if let Some((base, headers)) = response {
+            let (endpoints, report_to) = match headers.and_then(|v| v.split_once('\n')) {
+                Some((e, r)) => ((!e.is_empty()).then_some(e), Some(r)),
+                None => (headers, None),
+            };
+            if let (Some(report_to), true) = (report_to, pyro_net::is_potentially_trustworthy_url(base)) {
+                crate::reporting_store::apply_report_to(&page.context_services(), base, report_to);
+            }
+            let own = endpoints
+                .filter(|_| pyro_net::is_potentially_trustworthy_url(base))
+                .map(|e| parse_reporting_endpoints(e, base))
+                .and_then(|list| list.into_iter().rfind(|(n, _)| n == group).map(|(_, u)| u));
+            own.or_else(|| crate::reporting_store::report_to_endpoint_for(page, base, group))
+        } else {
+            state.endpoint(group).or_else(|| crate::reporting_store::report_to_endpoint(page, group))
+        };
+        let Some(endpoint) = endpoint else {
             return Vec::new();
         };
         if !state.take_slot() {
@@ -525,14 +615,41 @@ pub(crate) fn completed(page: &PageDom, v: &Violation) -> Violation {
 /// Delivers the reports of violation `v` of the page's document to `targets` (CSP 3 "report a
 /// violation", after its event). Returns the number of requests started.
 pub fn report_violation(page: &Rc<PageDom>, v: &Violation, targets: &ReportTargets) -> usize {
-    report_violation_from(page, v, targets, None)
+    report_violation_inner(page, v, targets, None, None)
 }
 
-/// [`report_violation`] for a violation of a response that never became a document (a
-/// `frame-ancestors` one): `page` only supplies the network and the slots, and `origin` (the
-/// response's, `None`: the page's) is the report request's origin, so a report to the embedder's
-/// origin is cross-origin for it and carries no cookies.
+/// Delivers reports of a blocked navigation response (`frame-ancestors`), resolving `report-to`
+/// groups against `response_url` and `reporting_headers` rather than the parent document.
+pub fn report_response_violation(
+    page: &Rc<PageDom>,
+    v: &Violation,
+    targets: &ReportTargets,
+    response_url: &str,
+    reporting_headers: Option<&str>,
+) -> usize {
+    let base = Url::parse(response_url).ok();
+    let origin = base.as_ref().map(|u| u.origin().ascii_serialization());
+    report_violation_inner(
+        page,
+        v,
+        targets,
+        origin.as_deref(),
+        base.as_ref().map(|b| (b, reporting_headers)),
+    )
+}
+
+/// [`report_violation`] for a violation of a response that never became a document.
 pub fn report_violation_from(page: &Rc<PageDom>, v: &Violation, targets: &ReportTargets, origin: Option<&str>) -> usize {
+    report_violation_inner(page, v, targets, origin, None)
+}
+
+fn report_violation_inner(
+    page: &Rc<PageDom>,
+    v: &Violation,
+    targets: &ReportTargets,
+    origin: Option<&str>,
+    response: Option<(&Url, Option<&str>)>,
+) -> usize {
     if targets.group.is_none() && targets.uris.is_empty() {
         return 0;
     }
@@ -559,7 +676,7 @@ pub fn report_violation_from(page: &Rc<PageDom>, v: &Violation, targets: &Report
         }
     }
     let mut started = 0;
-    for (endpoint, delivery, body) in plan(page, &v, targets) {
+    for (endpoint, delivery, body) in plan_with(page, &v, targets, response) {
         let mut request = report_request(page, endpoint, delivery, body);
         if let Some(origin) = origin {
             request.origin = Some(origin.to_owned());

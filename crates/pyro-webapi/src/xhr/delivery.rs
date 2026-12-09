@@ -9,6 +9,7 @@ pub(super) struct Delivery {
     pub chunks: Vec<Bytes>,
     pub bytes: usize,
     pub terminal: Option<Result<(), NetError>>,
+    pub terminal_at: Option<Instant>,
     pub closed: bool,
     scheduled: bool,
     last_progress: Option<Instant>,
@@ -22,6 +23,7 @@ impl Delivery {
             chunks: Vec::new(),
             bytes: 0,
             terminal: None,
+            terminal_at: None,
             closed: false,
             scheduled: false,
             last_progress: None,
@@ -100,12 +102,14 @@ pub(super) fn receive(
             ResponseEvent::Finished { .. } => {
                 wire.frontier.terminal = true;
                 wire.terminal = Some(Ok(()));
+                wire.terminal_at = Some(Instant::now());
                 wire.closed = true;
                 true
             }
             ResponseEvent::Failed(error) => {
                 wire.frontier.terminal = true;
                 wire.terminal = Some(Err(error));
+                wire.terminal_at = Some(Instant::now());
                 wire.closed = true;
                 // Owner delivery clears buffers after making the failure visible.
                 true
@@ -123,7 +127,7 @@ pub(super) fn receive(
     }
 }
 
-fn pump(page_id: u64, id: RequestId) {
+pub(super) fn pump(page_id: u64, id: RequestId) {
     let Some(page) = PAGES.with(|p| p.borrow().get(&page_id).and_then(Weak::upgrade)) else { return };
     let Some(job) = page.xhr_state.jobs.borrow().get(&id).cloned() else { return };
     let xhr = &job.xhr;

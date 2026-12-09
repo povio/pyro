@@ -111,6 +111,8 @@ pub enum ResourceKind {
     /// SVG `<image>`: fetched for its `load`/`error` events (the renderer
     /// draws the image itself).
     SvgImage,
+    /// `<template for="..." src="...">`: external partial update fragment.
+    Template,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -140,6 +142,10 @@ pub struct ResourceEvent {
 pub(crate) struct ResourceQueue {
     pub(crate) enabled: bool,
     pub(crate) events: Vec<ResourceEvent>,
+    /// Index into `events` already attributed to the script that pushed them.
+    pub(crate) attributed: usize,
+    /// Initiator script URL captured when a resource/iframe event was triggered by script.
+    pub(crate) initiators: rustc_hash::FxHashMap<NodeId, String>,
     /// Each `<style>`'s count of children changes (HTML: each one replaces its CSS style sheet
     /// object, also when its text stays the same).
     pub(crate) sheet_generations: rustc_hash::FxHashMap<NodeId, u32>,
@@ -160,6 +166,10 @@ pub(crate) struct ResourceQueue {
     pub(crate) current_src_updates: Vec<NodeId>,
     /// Whether a synchronous post-callback hook needs to inspect preload/web-bundle resource events.
     pub(crate) hook_pending: bool,
+    /// Monotonic sequence bumped each time an `<img>` load/update resource event is queued.
+    pub(crate) image_seq: u64,
+    /// Latest `image_seq` for each `<img>` node still waiting in `events`.
+    pub(crate) image_seqs: rustc_hash::FxHashMap<NodeId, u64>,
 }
 
 impl Dom {
@@ -168,6 +178,7 @@ impl Dom {
         self.resources.enabled = on;
         if !on {
             self.take_resource_events();
+            self.resources.image_seqs.clear();
         }
     }
 
@@ -211,6 +222,17 @@ impl Dom {
     /// Whether pending preload or web-bundle resource events need a synchronous post-callback pass.
     pub fn has_pending_resource_hook(&self) -> bool {
         self.resources.hook_pending
+    }
+
+    /// Whether any `<img>` load/update events are waiting in the resource-event queue.
+    pub fn has_pending_image_events(&self) -> bool {
+        !self.resources.image_seqs.is_empty()
+    }
+
+    /// Snapshots `(node, image_seq)` for pending `<img>` resource events so embedders can
+    /// capture the document's CSP policy before later mutations in the same JS turn.
+    pub fn peek_image_events(&self) -> Vec<(NodeId, u64)> {
+        self.resources.image_seqs.iter().map(|(&n, &s)| (n, s)).collect()
     }
 
     /// Marks synchronous preload / web-bundle resource hooks as handled for the events seen so far.
@@ -296,6 +318,27 @@ impl Dom {
         out
     }
 
+    /// Connected `<link rel=stylesheet>` nodes queued in `resources.events` awaiting fetch.
+    pub fn pending_stylesheet_links(&self, document: NodeId) -> Vec<NodeId> {
+        if self.resources.events.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for ev in &self.resources.events {
+            if ev.kind == ResourceKind::Stylesheet
+                && !matches!(ev.reason, ResourceReason::Removed | ResourceReason::Unlinked)
+                && self.check(ev.node).is_ok()
+                && self.is_connected(ev.node).unwrap_or(false)
+                && self.owner_document(ev.node).ok().flatten() == Some(document)
+                && self.element(ev.node).is_ok_and(|e| e.is_html() && e.name.local == local_name!("link"))
+                && !out.contains(&ev.node)
+            {
+                out.push(ev.node);
+            }
+        }
+        out
+    }
+
     /// Peeks pending `<link>` preload/prefetch/modulepreload resource events for `document` in
     /// order, returning `(node, is_removed)` without draining the queue.
     pub fn peek_preload_events(&self, document: NodeId) -> Vec<(NodeId, bool)> {
@@ -315,10 +358,60 @@ impl Dom {
         out
     }
 
+    /// Attributes any resource events queued since the last check to `initiator_url` (or marks
+    /// them as parser/non-script-initiated when `initiator_url` is `None`).
+    pub fn attribute_pending_resource_events(&mut self, initiator_url: Option<&str>) {
+        let start = self.resources.attributed.min(self.resources.events.len());
+        if start >= self.resources.events.len() {
+            return;
+        }
+        self.resources.attributed = self.resources.events.len();
+        if let Some(url) = initiator_url {
+            for ev in &self.resources.events[start..] {
+                if ev.reason != ResourceReason::Removed {
+                    if self.resources.initiators.len() < 4096 || self.resources.initiators.contains_key(&ev.node) {
+                        self.resources.initiators.insert(ev.node, url.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records the script initiator URL for `node` (e.g. an iframe whose load was queued).
+    pub fn set_resource_initiator(&mut self, node: NodeId, url: &str) {
+        if self.resources.initiators.len() < 4096 || self.resources.initiators.contains_key(&node) {
+            self.resources.initiators.insert(node, url.to_owned());
+        }
+    }
+
+    /// Returns the recorded script initiator URL for `node`, if any.
+    pub fn resource_initiator(&self, node: NodeId) -> Option<&str> {
+        self.resources.initiators.get(&node).map(String::as_str)
+    }
+
+    /// Current count of queued resource events, used as a checkpoint before fragment/write parsing.
+    pub fn resource_event_len(&self) -> usize {
+        self.resources.events.len()
+    }
+
+    /// Pending image resource nodes queued since `start` (`resource_event_len()`).
+    pub fn pending_image_nodes_since(&self, start: usize) -> Vec<NodeId> {
+        self.resources
+            .events
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|ev| ev.kind == ResourceKind::Img && ev.reason != ResourceReason::Removed)
+            .map(|ev| ev.node)
+            .collect()
+    }
+
     /// Drains pending resource events. Node ids stay valid until the next
     /// `collect_garbage`.
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {
         self.resources.hook_pending = false;
+        self.resources.attributed = 0;
+        self.resources.image_seqs.clear();
         let events = std::mem::take(&mut self.resources.events);
         for ev in &events {
             self.release(ev.node);
@@ -336,6 +429,7 @@ impl Dom {
                 kept.push(*ev);
             }
         }
+        self.resources.attributed += kept.len();
         kept.append(&mut self.resources.events);
         self.resources.events = kept;
     }
@@ -374,6 +468,7 @@ impl Dom {
                         .any(|t| {
                             t.eq_ignore_ascii_case("modulepreload")
                                 || t.eq_ignore_ascii_case("preload")
+                                || t.eq_ignore_ascii_case("preconnect")
                                 || t.eq_ignore_ascii_case("prefetch")
                                 || t.eq_ignore_ascii_case("manifest")
                                 || t.eq_ignore_ascii_case("icon")
@@ -387,6 +482,13 @@ impl Dom {
             local_name!("img") => ResourceKind::Img,
             local_name!("object") if e.is_html() => ResourceKind::Object,
             local_name!("embed") if e.is_html() => ResourceKind::Embed,
+            local_name!("template")
+                if e.is_html()
+                    && e.attr_local(&local_name!("for")).is_some()
+                    && e.attr_local(&local_name!("src")).is_some() =>
+            {
+                ResourceKind::Template
+            }
             // HTML: refresh, default-style, and referrer `<meta>` pragmas act in post-insertion
             // steps when inserted into the document tree (connected, not in a shadow tree).
             local_name!("meta")
@@ -418,7 +520,11 @@ impl Dom {
         // itself. Its subtree has one node that can be anything to the four
         // passes below, so that node's kind is looked at once, not once per
         // pass and walk.
-        if self.subtree_has_one_element_at_most(node) {
+        if self.subtree_has_one_element_at_most(node)
+            && !(self.selectedcontent_seen
+                && (self.is_selectedcontent(node)
+                    || self.html_local(node) == Some(&local_name!("option"))))
+        {
             self.details_after_insert(node);
             if (self.iframe_seen || self.tool_forms_seen || self.is_html_meta(node) || self.is_webmcp_form_idx(node))
                 && self.is_connected_idx(node)
@@ -579,6 +685,16 @@ impl Dom {
     pub(crate) fn resources_after_attr(&mut self, idx: u32, local: &str, added: bool) {
         if matches!(local, "src" | "srcset" | "sizes" | "width" | "crossorigin" | "referrerpolicy") {
             self.note_current_src_update(idx);
+        }
+        if matches!(local, "src" | "srcset") && self.is_html_img(idx) {
+            let has_source = self.n(idx).element().is_some_and(|e| {
+                e.attr_local(&local_name!("src")).is_some_and(|v| !v.is_empty())
+                    || e.attr_local(&local_name!("srcset")).is_some_and(|v| !v.is_empty())
+            });
+            if !has_source {
+                let id = self.id_of(idx);
+                self.set_animated_image(id, false);
+            }
         }
         // HTML "relevant mutations": a `<source>` that is a previous sibling of an `<img>` in a
         // `<picture>` had its `srcset`, `sizes`, `media` or `type` set, changed or removed.
@@ -777,6 +893,12 @@ impl Dom {
             self.add_ref(ev.node).expect("live resource node");
             self.resources.events.push(ev);
         }
+        if kind == ResourceKind::Img && reason != ResourceReason::Removed {
+            self.resources.image_seq = self.resources.image_seq.wrapping_add(1).max(1);
+            self.resources.image_seqs.insert(ev.node, self.resources.image_seq);
+            self.resources.hook_pending = true;
+            self.touch_hook();
+        }
         if kind == ResourceKind::Preload || (kind == ResourceKind::Script && self.is_web_bundle_script(idx)) {
             self.resources.hook_pending = true;
             self.touch_hook();
@@ -905,7 +1027,7 @@ impl Dom {
             kind,
             src: src.map(str::to_owned),
             async_: e.attr_local(&local_name!("async")).is_some(),
-            defer: !svg && e.attr_local(&local_name!("defer")).is_some(),
+            defer: e.attr_local(&local_name!("defer")).is_some(),
             nomodule: !svg && (e.attr_local(&local_name!("nomodule")).is_some() || !for_window_onload(e)),
             parser_inserted: e.flags & element_flags::PARSER_INSERTED != 0,
             already_started: e.flags & element_flags::SCRIPT_ALREADY_STARTED != 0,

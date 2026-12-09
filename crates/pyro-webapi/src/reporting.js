@@ -272,25 +272,43 @@
     add(new Report(token, String(type), String(url), body));
   };
 
+  // Strip query and fragment to match JavaScriptCore's `Error.stack` frame URLs so
+  // query-bearing document/script URLs are restored in `sourceFile` when possible.
+  const stripQF = (u) => {
+    const q = u.indexOf('?');
+    const h = u.indexOf('#');
+    const end = q >= 0 && h >= 0 ? (q < h ? q : h) : (q >= 0 ? q : h);
+    return end >= 0 ? u.slice(0, end) : u;
+  };
+  const restoreQuery = (file, docUrl, scriptUrl) => {
+    if (typeof scriptUrl === 'string' && scriptUrl !== '' && stripQF(scriptUrl) === file) {
+      return scriptUrl.split('#')[0];
+    }
+    if (typeof docUrl === 'string' && docUrl !== '' && stripQF(docUrl) === file) {
+      return docUrl.split('#')[0];
+    }
+    return file.split('#')[0];
+  };
+
   // The innermost frame on the stack outside the engine's own scripts.
-  const callerLocation = () => {
+  const callerLocation = (docUrl, scriptUrl) => {
     const stack = String(new ErrorC().stack || '');
     for (const line of stack.split('\n')) {
       const at = line.indexOf('@');
       const m = /^(.*):(\d+):(\d+)$/.exec(at >= 0 ? line.slice(at + 1) : line);
       if (m === null || m[1].startsWith('pyro://') || m[1] === '') continue;
-      return { sourceFile: m[1].split('#')[0], lineNumber: +m[2], columnNumber: +m[3] };
+      return { sourceFile: restoreQuery(m[1], docUrl, scriptUrl), lineNumber: +m[2], columnNumber: +m[3] };
     }
     return null;
   };
 
   const deprecated = new Set();
-  const deprecation = (id, message, url) => {
+  const deprecation = (id, message, url, scriptUrl) => {
     id = String(id);
     if (deprecated.has(id)) return null;
     deprecated.add(id);
     // (No page frame on the stack: the document's URL, with no line or column.)
-    const at = callerLocation() || { sourceFile: String(url), lineNumber: null, columnNumber: null };
+    const at = callerLocation(url, scriptUrl) || { sourceFile: String(url), lineNumber: null, columnNumber: null };
     const fields = {
       id, message: String(message), sourceFile: at.sourceFile, lineNumber: at.lineNumber,
       columnNumber: at.columnNumber, anticipatedRemoval: null,
@@ -302,7 +320,7 @@
 
   // The innermost page frame of the calling script, as JSON (null: none), for reports the engine
   // makes on behalf of a script (permissions_policy.rs).
-  const callerSource = () => JSONStringify(callerLocation());
+  const callerSource = (docUrl, scriptUrl) => JSONStringify(callerLocation(docUrl, scriptUrl));
 
   return { ReportingObserver, ReportBody, CSPViolationReportBody, queue, deprecation, callerSource };
 })

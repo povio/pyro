@@ -118,6 +118,13 @@
     }
     return out;
   };
+  const OLDER_CODECS = /^(vorbis|opus|mp4a|pcm|vp8|vp9|av1|av01|avc1|avc3|hvc1|hev1)(\.|$)/i;
+  const maySupportAsync = (text) => {
+    const m = /^\s*(audio|video)\/(webm|matroska|x-matroska)\s*;\s*codecs\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;]*?))\s*$/i.exec(text);
+    if (!m) return false;
+    const list = (m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : m[5] !== undefined ? m[5] : '').split(',').map((s) => s.trim()).filter(Boolean);
+    return list.length > 0 && !list.some((c) => OLDER_CODECS.test(c));
+  };
   const typeSupported = (text) => {
     if (text === '') return true;
     const t = parseType(text);
@@ -486,7 +493,8 @@
         if (keyMs !== keyMs || keyMs === Infinity || keyMs === -Infinity) throw new TypeErrorC("Failed to construct 'MediaRecorder': The provided double value is non-finite.");
       }
       const keyCount = o.videoKeyFrameIntervalCount === undefined ? undefined : ulong(o.videoKeyFrameIntervalCount);
-      if (mimeType !== '' && !typeSupported(mimeType)) throw domError('NotSupportedError', `Failed to construct 'MediaRecorder': ${MIME_ERROR}.`);
+      const asyncUnsupported = mimeType !== '' && !typeSupported(mimeType) && maySupportAsync(mimeType);
+      if (mimeType !== '' && !typeSupported(mimeType) && !asyncUnsupported) throw domError('NotSupportedError', `Failed to construct 'MediaRecorder': ${MIME_ERROR}.`);
       if (keyMs !== undefined && keyCount !== undefined) {
         throw domError('NotSupportedError', "Failed to construct 'MediaRecorder': videoKeyFrameIntervalDuration and videoKeyFrameIntervalCount cannot both be set.");
       }
@@ -506,7 +514,7 @@
       recorders.set(this, {
         object: this, stream, mimeType, state: 'inactive', session: null, totalBps, keyMs, keyCount, mode,
         audioBitsPerSecond, videoBitsPerSecond, parsed: mimeType === '' ? null : parseType(mimeType),
-        sent: false, sentAt: 0, lastTimecode: 0,
+        asyncUnsupported, sent: false, sentAt: 0, lastTimecode: 0,
       });
     }
     get stream() { return recOf(this, 'stream').stream; }
@@ -525,6 +533,15 @@
       const videoTrack = live.find((t) => t.kind === 'video') || null;
       const audioTrack = live.find((t) => t.kind === 'audio') || null;
       if (!videoTrack && !audioTrack) throw domError('NotSupportedError', "Failed to execute 'start' on 'MediaRecorder': The stream has no live track to record.");
+      if (st.asyncUnsupported) {
+        st.state = 'recording';
+        queue(() => {
+          if (st.state === 'inactive') return;
+          st.state = 'inactive';
+          fire(st, new ErrorEventC('error', { error: domError('NotSupportedError', MIME_ERROR), message: 'NotSupportedError' }));
+        });
+        return;
+      }
       const parsed = st.parsed;
       if (videoTrack && parsed && parsed.audioOnly) throw domError('NotSupportedError', "Failed to execute 'start' on 'MediaRecorder': An audio type cannot record a video track.");
       // A track whose content the page may not read (a cross-origin media element without CORS) is not recorded.
@@ -649,6 +666,7 @@
     stop() {
       const st = recOf(this, 'stop');
       if (st.state === 'inactive') return;
+      if (!st.session) { st.state = 'inactive'; return; }
       finish(st, st.session, null);
     }
 

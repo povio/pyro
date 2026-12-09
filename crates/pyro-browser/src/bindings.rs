@@ -138,6 +138,55 @@ impl Hooks {
     }
 }
 
+/// Collects every active `PageDom` in `host`'s frame tree (optionally excluding `exclude`).
+fn collect_tree_pages(host: &crate::frames::FrameHost, exclude: Option<FrameKey>, out: &mut Vec<Rc<pyro_webapi::PageDom>>) {
+    let mut stack = vec![FrameKey { page: host.page, child: None }];
+    while let Some(key) = stack.pop() {
+        if Some(key) != exclude {
+            out.extend(host.page_dom(key));
+        }
+        stack.extend(host.child_keys(key));
+    }
+}
+
+fn disconnect_child_frame(
+    host: &Rc<crate::frames::FrameHost>,
+    page: FrameKey,
+    loader: &crate::LoaderId,
+    node: pyro_dom::NodeId,
+    key: FrameKey,
+) {
+    // Chrome: the removed frame's documents get `pagehide` and `visibilitychange` (the frame's,
+    // then its descendants'), and the frame itself `unload` when its container's `allow` lets it,
+    // synchronously after the removal and before the frame goes. HTML's "destroy a child
+    // navigable" fires none; pyro follows Chrome. This runs after the DOM mutation (the
+    // post-removal flush), outside any DOM borrow: a listener may re-insert the iframe (a
+    // Connected event the flush handles after this), remove other nodes, or navigate the parent.
+    let documents = host.subtree_documents(key);
+    if let Some(first) = documents.first() {
+        if first.is_dispatching_load() {
+            host.quiet_reinserts.borrow_mut().push((node, Rc::downgrade(first)));
+        }
+    }
+    // `unload` fires at the frame's own document when its permissions policy allows it.
+    let unload = documents.first().is_some_and(|d| pyro_webapi::permissions_policy::unload_allowed(d));
+    for (i, document) in documents.iter().enumerate() {
+        pyro_webapi::lifecycle::removed(document, i == 0 && unload);
+    }
+    // The listeners may have navigated or closed this page, or the frame may be gone already.
+    if !host.matches(page, loader) {
+        return;
+    }
+    if let Some(key) = host.owner(node).filter(|k| *k == key) {
+        // The Navigation API's ongoing navigation of each removed document aborts while it is
+        // still fully active (its `event.signal` listeners run), before the frame goes.
+        host.abort_navigations_of_subtree(key);
+        if host.owner(node).filter(|k| *k == key).is_some() {
+            host.detach(key);
+        }
+    }
+}
+
 impl PageHooks for Hooks {
     fn container(&self) -> pyro_webapi::FrameContainer {
         use pyro_webapi::FrameContainer;
@@ -187,6 +236,120 @@ impl PageHooks for Hooks {
         out
     }
 
+    fn same_origin_ancestors(&self) -> Vec<Rc<pyro_webapi::PageDom>> {
+        let Some(host) = self.frames.upgrade() else { return Vec::new() };
+        if !host.matches(self.page, &self.loader) {
+            return Vec::new();
+        }
+        host.same_origin_ancestor_keys(self.page)
+            .into_iter()
+            .filter_map(|anc| host.page_dom(anc))
+            .filter(|dom| !dom.is_disposed() && !dom.is_detached())
+            .collect()
+    }
+
+    fn page_id_for_realm(&self, realm: pyro_js::RealmId) -> Option<u64> {
+        let pages = self.browsing_context_group_pages();
+        pages.into_iter().find(|p| p.owns_realm(realm)).map(|p| p.id())
+    }
+
+    fn script_window_relation(&self, source_page_id: u64) -> pyro_webapi::ScriptWindowRelation {
+        use pyro_webapi::ScriptWindowRelation;
+        let Some(host) = self.frames.upgrade() else { return ScriptWindowRelation::Other };
+        if !host.matches(self.page, &self.loader) {
+            return ScriptWindowRelation::Other;
+        }
+        let Some(me) = host.frame(self.page) else { return ScriptWindowRelation::Other };
+        let same = |f: &crate::Frame| {
+            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
+        };
+        // Check within this frame tree first (`self`, `descendant`, `ancestor`, `same-page`).
+        let mut target_key = None;
+        for k in host.keys() {
+            if let Some(dom) = host.page_dom(k) {
+                if dom.id() == source_page_id {
+                    if dom.is_disposed() || dom.is_detached() || host.container_removed(k) {
+                        return ScriptWindowRelation::Other;
+                    }
+                    target_key = Some(k);
+                    break;
+                }
+            }
+        }
+        if let Some(target) = target_key {
+            let Some(tf) = host.frame(target) else { return ScriptWindowRelation::Other };
+            if !same(&tf) {
+                return ScriptWindowRelation::Other;
+            }
+            if target == self.page {
+                return ScriptWindowRelation::SelfWindow;
+            }
+            let mut cur = target;
+            for _ in 0..64 {
+                let p = host.parent_key(cur);
+                if p == cur {
+                    break;
+                }
+                if p == self.page {
+                    return ScriptWindowRelation::Descendant;
+                }
+                cur = p;
+            }
+            let mut cur = self.page;
+            for _ in 0..64 {
+                let p = host.parent_key(cur);
+                if p == cur {
+                    break;
+                }
+                if p == target {
+                    return ScriptWindowRelation::Ancestor;
+                }
+                cur = p;
+            }
+            return ScriptWindowRelation::SamePage;
+        }
+        // Fallback: same-origin page elsewhere in the browsing context group (e.g. opener/popup).
+        for peer in self.browsing_context_group_pages() {
+            if peer.id() == source_page_id && !peer.is_disposed() && !peer.is_frame_detached() {
+                let peer_origin = peer.origin_key();
+                let my_origin = me.origin.as_str();
+                if peer_origin == my_origin && my_origin != "null" {
+                    return ScriptWindowRelation::SamePage;
+                }
+            }
+        }
+        ScriptWindowRelation::Other
+    }
+
+    fn script_window_object<'s>(
+        &self,
+        scope: &pyro_js::Scope<'s>,
+        target_page_id: u64,
+    ) -> Option<pyro_js::Value<'s>> {
+        let host = self.frames.upgrade()?;
+        if !host.matches(self.page, &self.loader) {
+            return None;
+        }
+        let me = host.frame(self.page)?;
+        let same = |f: &crate::Frame| {
+            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
+        };
+        for k in host.keys() {
+            let Some(dom) = host.page_dom(k) else { continue };
+            if dom.id() == target_page_id {
+                if dom.is_disposed() || dom.is_detached() || host.container_removed(k) {
+                    return None;
+                }
+                let tf = host.frame(k)?;
+                if !same(&tf) {
+                    return None;
+                }
+                return host.window_value(scope, self.page, k).ok();
+            }
+        }
+        None
+    }
+
     fn is_secure_context(&self) -> Option<bool> {
         let host = self.frames.upgrade()?;
         let url = host.nav(self.page)?.url();
@@ -203,14 +366,44 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return Vec::new();
         }
-        let top = FrameKey { page: self.page.page, child: None };
         let mut out = Vec::new();
-        let mut stack = vec![top];
-        while let Some(key) = stack.pop() {
-            if key != self.page {
-                out.extend(host.page_dom(key));
+        collect_tree_pages(&host, Some(self.page), &mut out);
+        out
+    }
+    fn browsing_context_group_pages(&self) -> Vec<Rc<pyro_webapi::PageDom>> {
+        let Some(host) = self.frames.upgrade() else { return Vec::new() };
+        if !host.matches(self.page, &self.loader) {
+            return Vec::new();
+        }
+        let group = host.cluster_group.get();
+        let mut out = Vec::new();
+        collect_tree_pages(&host, Some(self.page), &mut out);
+        let mut seen = vec![host.page];
+        for peer in host.dom_group() {
+            if peer.cluster_group.get() == group && !seen.contains(&peer.page) {
+                seen.push(peer.page);
+                collect_tree_pages(&peer, None, &mut out);
             }
-            stack.extend(host.child_keys(key));
+        }
+        if !host.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
+            let mut cur = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+            while let Some(opener) = cur {
+                if opener.cluster_group.get() != group || seen.contains(&opener.page) {
+                    break;
+                }
+                seen.push(opener.page);
+                collect_tree_pages(&opener, None, &mut out);
+                for peer in opener.dom_group() {
+                    if peer.cluster_group.get() == group && !seen.contains(&peer.page) {
+                        seen.push(peer.page);
+                        collect_tree_pages(&peer, None, &mut out);
+                    }
+                }
+                if opener.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
+                    break;
+                }
+                cur = opener.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+            }
         }
         out
     }
@@ -471,6 +664,7 @@ impl PageHooks for Hooks {
                 accept_signature: None,
                 ch_width: None,
                 integrity: request.integrity,
+                initiator_url: None,
             };
             let done_cell = Rc::new(std::cell::RefCell::new(Some(done)));
             let make_completion = || -> crate::loader::FetchDone {
@@ -491,15 +685,27 @@ impl PageHooks for Hooks {
                     }
                 })
             };
-            let retry_anonymous = kind == crate::ResourceKind::Fetch
-                && fetch_req.crossorigin.is_none()
-                && request.credentials == pyro_net::Credentials::SameOrigin;
+            let same_origin = frame.origin != "null" && crate::loader::origin_of(&fetch_req.url) == frame.origin;
+            let retry_crossorigin = if kind == crate::ResourceKind::Fetch
+                && same_origin
+                && request.credentials == pyro_net::Credentials::SameOrigin
+            {
+                if fetch_req.crossorigin.as_deref() == Some("anonymous") {
+                    Some(None)
+                } else if fetch_req.crossorigin.is_none() {
+                    Some(Some("anonymous".to_owned()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             match b.claim_preload(page, &fetch_req, make_completion()) {
                 Ok(Some(cancel)) => cancel.disarm(),
                 Ok(None) => {}
-                Err(_) if retry_anonymous => {
-                    let anon_req = crate::FetchRequest { crossorigin: Some("anonymous".to_owned()), ..fetch_req };
-                    match b.claim_preload(page, &anon_req, make_completion()) {
+                Err(_) if retry_crossorigin.is_some() => {
+                    let retry_req = crate::FetchRequest { crossorigin: retry_crossorigin.unwrap(), ..fetch_req };
+                    match b.claim_preload(page, &retry_req, make_completion()) {
                         Ok(Some(cancel)) => cancel.disarm(),
                         Ok(None) => {}
                         Err(_) => {
@@ -698,11 +904,15 @@ impl PageHooks for Hooks {
                 child.main_frame.loaded = false;
             }
         }
+        let sync_leaving = host
+            .as_ref()
+            .and_then(|host| host.nav(self.page))
+            .is_some_and(|nav| nav.leaving_document());
         let page = self.page;
         let loader = self.loader.clone();
         self.sched.post(TaskSource::DomManipulation, move |b| {
             if b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) {
-                b.document_reopened(page);
+                b.document_reopened(page, sync_leaving);
             }
         });
     }
@@ -844,54 +1054,57 @@ impl PageHooks for Hooks {
             key = parent;
         }
     }
+    fn frame_viewport_placement(&self) -> Option<(f64, f64, f64, f64)> {
+        let host = self.frames.upgrade()?;
+        let (parent_id, owner, child) = host.with_frame(self.page, |f| (f.parent.clone(), f.owner, f.page_dom.clone()))?;
+        let parent_key = host.key(&parent_id?)?;
+        let parent_dom = host.page_dom(parent_key)?;
+        let child_dom = child?;
+        pyro_webapi::layout_api::svg_subdoc_placement(&parent_dom, owner?, &child_dom)
+    }
     fn iframe_disconnected(&self, node: pyro_dom::NodeId) {
         let Some(host) = self.frames.upgrade() else { return };
         if !host.matches(self.page, &self.loader) {
             return;
         }
-        let Some(key) = host.owner(node) else { return };
-        // Chrome: the removed frame's documents get `pagehide` and `visibilitychange` (the frame's,
-        // then its descendants'), and the frame itself `unload` when its container's `allow` lets it,
-        // synchronously after the removal and before the frame goes. HTML's "destroy a child
-        // navigable" fires none; pyro follows Chrome. This runs after the DOM mutation (the
-        // post-removal flush), outside any DOM borrow: a listener may re-insert the iframe (a
-        // Connected event the flush handles after this), remove other nodes, or navigate the parent.
-        let documents = host.subtree_documents(key);
-        if let Some(first) = documents.first() {
-            if first.is_dispatching_load() {
-                host.quiet_reinserts.borrow_mut().push((node, Rc::downgrade(first)));
-            }
-        }
-        // `unload` fires at the frame's own document when its permissions policy allows it.
-        let unload = documents.first().is_some_and(|d| pyro_webapi::permissions_policy::feature_allowed(d, "unload"));
-        for (i, document) in documents.iter().enumerate() {
-            pyro_webapi::lifecycle::removed(document, i == 0 && unload);
-        }
-        // The listeners may have navigated or closed this page, or the frame may be gone already.
+        let Some(key) = host.owner(node).filter(|k| host.parent_key(*k) == self.page) else { return };
+        disconnect_child_frame(&host, self.page, &self.loader, node, key);
+    }
+    fn object_disconnected(&self, node: pyro_dom::NodeId) {
+        let Some(host) = self.frames.upgrade() else { return };
         if !host.matches(self.page, &self.loader) {
             return;
         }
-        if let Some(key) = host.owner(node).filter(|k| *k == key) {
-            // The Navigation API's ongoing navigation of each removed document aborts while it is
-            // still fully active (its `event.signal` listeners run), before the frame goes.
-            host.abort_navigations_of_subtree(key);
-            if host.owner(node).filter(|k| *k == key).is_some() {
-                host.detach(key);
+        let Some(key) = host.owner(node).filter(|k| host.parent_key(*k) == self.page) else { return };
+        let (page, loader) = (self.page, self.loader.clone());
+        let weak_host = self.frames.clone();
+        host.sched.post(pyro_runtime::TaskSource::DomManipulation, move |_| {
+            let Some(host) = weak_host.upgrade() else { return };
+            if !host.matches(page, &loader) {
+                return;
             }
-        }
+            if host.owner(node) == Some(key) {
+                disconnect_child_frame(&host, page, &loader, node, key);
+            }
+        });
     }
     fn iframe_attribute_changed(&self, node: pyro_dom::NodeId, attr: pyro_webapi::IframeAttribute) {
         let Some(host) = self.frames.upgrade() else { return };
         if !host.matches(self.page, &self.loader) {
             return;
         }
-        let Some(key) = host.owner(node) else { return };
+        let Some((owner_host, key)) = host
+            .owner_in_group(node)
+            .filter(|(h, k)| !Rc::ptr_eq(h, &host) || h.parent_key(*k) == self.page)
+        else {
+            return;
+        };
         // The container's `name` names its child navigable when that is created only: a later
         // change leaves the child's `window.name` as it is (as in Chrome; WPT
         // nested-browsing-contexts/name-attribute).
         if attr != pyro_webapi::IframeAttribute::Name && attr != pyro_webapi::IframeAttribute::Sandbox {
-            if let Some(frame) = host.frame(key) {
-                host.queue_attributes(key, frame.loader_id);
+            if let Some(frame) = owner_host.frame(key) {
+                owner_host.queue_attributes(key, frame.loader_id);
             }
         }
     }
@@ -901,11 +1114,23 @@ impl PageHooks for Hooks {
         node: pyro_dom::NodeId,
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
         let Some(host) = self.frames.upgrade() else { return Ok(Some(scope.null())) };
-        let Some(key) = host.owner(node) else { return Ok(Some(scope.null())) };
-        if host.container_removed(key) {
+        let Some((owner_host, key)) = host.owner_in_group(node) else { return Ok(Some(scope.null())) };
+        if owner_host.container_removed(key) {
             return Ok(Some(scope.null()));
         }
-        host.document_value(scope, self.page, key).map(Some)
+        if Rc::ptr_eq(&owner_host, &host) {
+            host.document_value(scope, self.page, key).map(Some)
+        } else {
+            owner_host.document_value_across(scope, &host, self.page, key).map(Some)
+        }
+    }
+    fn frame_page_dom(&self, node: pyro_dom::NodeId) -> Option<Rc<PageDom>> {
+        let host = self.frames.upgrade()?;
+        let (owner_host, key) = host.owner_in_group(node)?;
+        if owner_host.container_removed(key) {
+            return None;
+        }
+        owner_host.page_dom(key)
     }
     fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
         let Some(host) = self.frames.upgrade() else { return (None, None) };
@@ -1003,6 +1228,29 @@ impl PageHooks for Hooks {
             _ => Ok(scope.null()),
         }
     }
+    fn opener_page(&self) -> Option<Rc<PageDom>> {
+        if self.page.child.is_some() {
+            return None;
+        }
+        let host = self.frames.upgrade()?;
+        if !host.matches(self.page, &self.loader) {
+            return None;
+        }
+        let opener = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade)?;
+        let target = host
+            .opener_frame
+            .get()
+            .filter(|k| k.page == opener.page && opener.frame(*k).is_some())
+            .unwrap_or_else(|| FrameKey::from(opener.page));
+        opener.page_dom(target)
+    }
+    fn is_auxiliary_browsing_context(&self) -> bool {
+        self.page.child.is_none()
+            && self
+                .frames
+                .upgrade()
+                .is_some_and(|host| host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some())
+    }
 
     fn coop_side(&self) -> Option<Rc<dyn std::any::Any>> {
         let host = self.frames.upgrade()?;
@@ -1010,6 +1258,11 @@ impl PageHooks for Hooks {
             return None;
         }
         Some(Rc::new(crate::coop_report::CoopSide { host: Rc::downgrade(&host), key: self.page }))
+    }
+
+    fn blank_navigation_coop(&self) -> Option<Box<dyn std::any::Any>> {
+        let host = self.frames.upgrade()?;
+        Some(Box::new(crate::loader::coop_of_blank_navigation_in(&host, self.page)))
     }
 
     fn coop_access(
@@ -1058,11 +1311,16 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return None;
         }
-        let key = host.owner(node)?;
-        if host.container_removed(key) {
+        let (owner_host, key) = host.owner_in_group(node)?;
+        if owner_host.container_removed(key) && !owner_host.page_dom(key).is_some_and(|d| d.in_unload()) {
             return None;
         }
-        match host.window_value(scope, self.page, key) {
+        let result = if Rc::ptr_eq(&owner_host, &host) {
+            host.window_value(scope, self.page, key)
+        } else {
+            owner_host.foreign_window(scope, key, (&host, self.page))
+        };
+        match result {
             Ok(v) => Some(v),
             Err(e) => {
                 scope.report_exception(&e);
@@ -1083,15 +1341,22 @@ impl PageHooks for Hooks {
             .document_tree_child_keys(self.page)
             .into_iter()
             .find(|&c| !host.container_removed(c) && host.with_frame(c, |f| f.name == name).unwrap_or(false))?;
-        let has_name_attr = host
-            .with_frame(child, |f| f.owner)
-            .flatten()
-            .is_some_and(|owner| host.dom.borrow().get_attribute(owner, "name").ok().flatten() == Some(name));
-        if has_name_attr || host.same_origin_domain(self.page, child) {
+        if host.same_origin_domain(self.page, child) {
             host.window_value_for_incumbent(scope, self.page, child).ok().map(Some)
         } else {
             Some(None)
         }
+    }
+
+    fn named_child_may_exist(&self, hash: u64) -> bool {
+        let Some(host) = self.frames.upgrade() else { return false };
+        if !host.matches(self.page, &self.loader) {
+            return false;
+        }
+        host.document_tree_child_keys(self.page).into_iter().any(|c| {
+            !host.container_removed(c)
+                && host.with_frame(c, |f| !f.name.is_empty() && pyro_dom::window_name_hash(f.name.encode_utf16()) == hash).unwrap_or(false)
+        })
     }
 
     fn remote_poster(&self) -> Option<RemotePoster> {
@@ -1101,8 +1366,10 @@ impl PageHooks for Hooks {
         Some(Arc::new(move |task| {
             let loader = loader.clone();
             let _ = handle.post(move |b| {
-                if b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) {
+                if b.has_live_or_bfcached_loader(page, &loader) {
                     task();
+                } else {
+                    b.defer_bfcache_task_for_loader(page.page, &loader, task);
                 }
             });
         }))
@@ -1122,6 +1389,7 @@ impl Browser {
         page: FrameKey,
         url: &str,
         loader: &LoaderId,
+        allow_sticky_activation: bool,
     ) -> Result<Rc<PageDom>, JsError> {
         let state = self.page(page.page).ok_or(JsError::ContextDestroyed)?;
         let settings = crate::frames::Settings {
@@ -1139,6 +1407,7 @@ impl Browser {
             net: self.context_net(state.context).cloned(),
             viewport: state.viewport.clone(),
             window_chrome: state.frames.settings.borrow().window_chrome,
+            script_sizable: state.frames.settings.borrow().script_sizable,
             user_agent: state.user_agent_override.clone(),
             extra_headers: state.extra_http_headers.clone(),
             cache_disabled: state.cache_disabled,
@@ -1150,7 +1419,7 @@ impl Browser {
         if page.child.is_none() {
             *state.frames.root.borrow_mut() = state.main_frame.clone();
         }
-        let dom = create(&state.frames, page, url, loader)?;
+        let dom = create(&state.frames, page, url, loader, allow_sticky_activation)?;
         // HTML "prerendering": every document of a prerender's tree, until it is activated.
         if state.prerender.is_some() {
             dom.set_prerendering(true);
@@ -1320,6 +1589,10 @@ impl Browser {
                 if image_nodes.insert(event.node) {
                     self.embed_event(target, event.node);
                 }
+            } else if event.kind == pyro_dom::script::ResourceKind::Template {
+                if event.reason != pyro_dom::script::ResourceReason::Removed {
+                    self.template_src_event(target, event.node);
+                }
             } else if event.kind == pyro_dom::script::ResourceKind::Preload {
                 if preload_nodes.insert(event.node) {
                     self.preload_event(target, event.node);
@@ -1434,6 +1707,9 @@ impl Hooks {
                             // not observe `beforeunload` for that initial about:blank navigation.
                             if !request.url.is_empty() && !request.url.eq_ignore_ascii_case("about:blank") {
                                 dom.mark_before_unload_fired(true);
+                            }
+                            if ticket.explicit_blank() {
+                                dom.note_blank_requested();
                             }
                             ticket.attach_page(dom);
                         }
@@ -1698,18 +1974,23 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
     if opens_context && request.method == "GET" {
         if let Some(source) = javascript_url_source(&request.url) {
             // If targeting an existing named popup, check initiator & target CSP on that popup
-            // instead of opening a new window.
+            // instead of opening a new window, and navigate it when allowed.
             if let Some(name) = request.target.as_deref().filter(|n| !n.eq_ignore_ascii_case("_blank")) {
                 if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
                     if let Some(target_dom) = pyro_webapi::named_popup_page(&dom, name) {
-                        if target_dom.origin_key() == dom.origin_key()
-                            && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url))
-                        {
+                        let same_origin = target_dom.origin_key() == dom.origin_key()
+                            && (target_dom.document_isolation() != 0) == (dom.document_isolation() != 0);
+                        let mut allowed = same_origin
+                            && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url));
+                        if allowed {
                             let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &target_dom));
                             if !same_doc {
-                                let _ = pyro_webapi::csp::NavigationInitiator::of(&target_dom)
+                                allowed = pyro_webapi::csp::NavigationInitiator::of(&target_dom)
                                     .allows_javascript_url(&request.url);
                             }
+                        }
+                        if allowed {
+                            let _ = pyro_webapi::navigate_named_popup(&dom, name, &request.url, request.user_initiated);
                         }
                         return;
                     }
@@ -1717,6 +1998,22 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             }
             // A blocked script does not run; the popup still opens, on about:blank.
             let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url));
+            let source = if allowed {
+                if let Some(init) = initiator.as_ref() {
+                    if let Some(init_realm) = init.page.main_world_realm() {
+                        init_realm
+                            .scope()
+                            .ok()
+                            .and_then(|init_scope| pyro_webapi::trusted_types::javascript_url_script(&init_scope, &init.page, &source))
+                    } else {
+                        Some(source)
+                    }
+                } else {
+                    Some(source)
+                }
+            } else {
+                None
+            };
             let realm = request.popup.as_ref().and_then(|ticket| {
                 let prebuilt = ticket.take_prebuilt()?;
                 let realm = prebuilt.downcast_ref::<crate::frames::PrebuiltPopup>().and_then(|p| {
@@ -1734,7 +2031,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             // window opens on about:blank and the script never runs.
             // One the initiator's CSP blocks runs nowhere either: the
             // popup opens on about:blank.
-            popup_script = realm.filter(|_| allowed).map(|realm| (realm, source));
+            popup_script = realm.zip(source);
             request.url = "about:blank".into();
         }
     }
@@ -1869,16 +2166,14 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 }
             }
             if let Some((realm, source)) = popup_script {
-                if let Ok(scope) = realm.scope() {
-                    // A string result is the popup's document (HTML "navigate to a javascript: URL"); it
-                    // waits for the popup page the embedder is about to make (`Browser::adopt_popup`).
-                    if let (Some(html), Some(ticket)) = (crate::frames::javascript_url_result(&scope, &source), popup_ticket) {
-                        b.popup_documents.retain(|(t, _)| t.strong_count() > 0);
-                        if b.popup_documents.len() >= 64 {
-                            b.popup_documents.remove(0);
-                        }
-                        b.popup_documents.push((Rc::downgrade(&ticket), html));
+                if let Some(ticket) = popup_ticket {
+                    // Defer evaluation until after adopt_popup so window.open("javascript:...")
+                    // runs its script in a queued task (HTML "navigate to a javascript: URL").
+                    b.popup_documents.retain(|(t, _)| t.strong_count() > 0);
+                    if b.popup_documents.len() >= 64 {
+                        b.popup_documents.remove(0);
                     }
+                    b.popup_documents.push((Rc::downgrade(&ticket), (realm, source)));
                 }
             }
         }
@@ -1949,6 +2244,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id())),
                 initiator_csp,
                 initiator_base_url,
+                user_activated: Some(user_gesture),
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )
@@ -2093,11 +2389,12 @@ pub(crate) fn create(
     page: FrameKey,
     url: &str,
     loader: &LoaderId,
+    allow_sticky_activation: bool,
 ) -> Result<Rc<PageDom>, JsError> {
     let frame = host.frame(page).ok_or(JsError::ContextDestroyed)?;
     let settings = host.settings.borrow().clone();
     let dom = host.dom.clone();
-    let doc = if url == "about:blank" {
+    let doc = if crate::matches_about_blank(url) {
         pyro_dom::parse::parse_document(&dom, url, BLANK_MARKUP)
     } else {
         dom.borrow_mut().create_document(pyro_dom::DocumentKind::Html, url)
@@ -2112,7 +2409,7 @@ pub(crate) fn create(
     dom.borrow_mut()
         .set_document_base_url(
             doc,
-            (crate::matches_about_blank(url) || url == "about:srcdoc").then_some(frame.base_url.as_str()),
+            (crate::matches_about_blank(url) || crate::matches_about_srcdoc(url)).then_some(frame.base_url.as_str()),
         )
         .map_err(|e| JsError::type_error(format!("{e:?}")))?;
     let bindings = PageDom::new(dom, doc);
@@ -2129,6 +2426,7 @@ pub(crate) fn create(
     }));
     let (is_popup, left, top) = settings.window_chrome;
     bindings.set_window_chrome(is_popup, left, top);
+    bindings.set_script_sizable(settings.script_sizable);
     // HTML "credentialless": a frame whose container has the attribute, and every frame below a
     // credentialless one, is in the anonymous partition of its top-level document: its own cookies
     // and storage areas, shared by the credentialless frames of that document alone.
@@ -2149,7 +2447,7 @@ pub(crate) fn create(
     viewport.mobile &= page.child.is_none();
     bindings.set_viewport(viewport);
     if page.child.is_some() {
-        bindings.set_frame_viewport_source(frame_viewport_source(host, &frame, doc));
+        bindings.set_frame_viewport_source(frame_viewport_source(host, &frame, Rc::downgrade(&bindings), doc));
     }
     // pyro: its iframes showing responsively embedded documents take their content's size.
     bindings.set_responsive_frames_source(Some(crate::responsive_frames::source(host, page)));
@@ -2161,20 +2459,22 @@ pub(crate) fn create(
     }
     bindings.set_opaque_origin(frame.sandbox.opaque);
     // HTML § 7.4.2.2: preserve sticky user activation (but not transient activation)
-    // when navigating a browsing context to a same-origin document.
-    if let Some(prev) = frame.page_dom.as_ref().filter(|p| p.has_dom_sticky_activation()) {
-        let prev_url = prev
-            .dom
-            .borrow()
-            .document_url_parsed(prev.document())
-            .ok()
-            .flatten()
-            .map(|u| u.to_string())
-            .unwrap_or_default();
-        let prev_origin = frame_origin(host, page, &prev_url, prev.has_opaque_origin());
-        let new_origin = frame_origin(host, page, url, frame.sandbox.opaque);
-        if prev_origin.is_some() && prev_origin == new_origin {
-            bindings.inherit_sticky_activation();
+    // when navigating a browsing context to a same-origin document without cross-origin redirects.
+    if allow_sticky_activation {
+        if let Some(prev) = frame.page_dom.as_ref().filter(|p| p.has_dom_sticky_activation()) {
+            let prev_url = prev
+                .dom
+                .borrow()
+                .document_url_parsed(prev.document())
+                .ok()
+                .flatten()
+                .map(|u| u.to_string())
+                .unwrap_or_default();
+            let prev_origin = frame_origin(host, page, &prev_url, prev.has_opaque_origin());
+            let new_origin = frame_origin(host, page, url, frame.sandbox.opaque);
+            if prev_origin.is_some() && prev_origin == new_origin {
+                bindings.inherit_sticky_activation();
+            }
         }
     }
     // CSP `'self'` in a sandboxed document: its precursor origin, the one it would have without
@@ -2271,7 +2571,7 @@ pub(crate) fn create(
     bindings.set_document_domain_sandboxed(frame.sandbox.document_domain_blocked);
     // HTML: `about:blank` / `about:srcdoc` aliases its parent's origin including
     // live `document.domain` mutations (when not sandboxed with an opaque origin).
-    if page.child.is_some() && !frame.sandbox.opaque && (url == "about:blank" || url == "about:srcdoc") {
+    if page.child.is_some() && !frame.sandbox.opaque && (crate::matches_about_blank(url) || crate::matches_about_srcdoc(url)) {
         let parent_key = host.parent_key(page);
         let same_origin = host
             .with_frame(parent_key, |pf| pf.origin == frame.origin && pf.origin != "null")
@@ -2282,6 +2582,7 @@ pub(crate) fn create(
             }
         }
     }
+    bindings.set_automatic_features_sandboxed(frame.sandbox.automatic_features_blocked);
     bindings.set_forms_sandboxed(frame.sandbox.forms_blocked);
     bindings.set_storage_access_sandboxed(frame.sandbox.storage_access_blocked);
     bindings.set_presentation_sandboxed(frame.sandbox.presentation_blocked);
@@ -2289,9 +2590,6 @@ pub(crate) fn create(
         frame_id: Some(frame.id.0),
         loader_id: Some(loader.0.clone()),
     });
-    // After the frame id: a navigation a service worker handled reserved
-    // the new client's id under it.
-    bindings.set_context_services(settings.services);
     bindings.create_window_target(doc);
     bindings.set_ready_state(doc, "loading");
     *bindings.net.borrow_mut() = settings.net;
@@ -2304,6 +2602,9 @@ pub(crate) fn create(
         observer: host.observer.clone(),
         frames: Rc::downgrade(host),
     })));
+    // After hooks and the frame id: `document_created` checks `page.hooks()`, and a navigation a
+    // service worker handled reserved the new client's id under the frame id.
+    bindings.set_context_services(settings.services);
     Ok(bindings)
 }
 
@@ -2319,25 +2620,33 @@ pub(crate) fn create(
 fn frame_viewport_source(
     host: &Rc<crate::frames::FrameHost>,
     frame: &crate::Frame,
+    child: std::rc::Weak<PageDom>,
     document: pyro_dom::NodeId,
 ) -> Option<pyro_webapi::FrameViewportSource> {
     let owner = frame.owner?;
     let parent = host.key(frame.parent.as_ref()?)?;
     let parent = Rc::downgrade(&host.page_dom(parent)?);
-    type Synced = (((u64, u64, u32, u32), u64), pyro_dom::media::Viewport);
+    type Synced = (((u64, u64, u32, u32), u64), Option<pyro_dom::IntrinsicDims>, pyro_dom::media::Viewport);
     let last: std::cell::RefCell<Option<Synced>> = Default::default();
     Some(Rc::new(move || {
         let parent = parent.upgrade()?;
+        let child_svg_dims = child.upgrade().and_then(|c| {
+            let dom = c.dom.try_borrow().ok()?;
+            pyro_dom::layout::Layout::svg_document_intrinsic_dims(&dom, c.document())
+        });
         let layout = parent.try_layout()?;
         let dom = parent.dom.try_borrow().ok()?;
         let stamp = layout.observation_stamp(&dom);
-        if let Some((s, v)) = last.borrow().as_ref() {
+        if let Some((s, dims, v)) = last.borrow().as_ref() {
             // The stamp covers the parent's viewport (a style generation).
-            if *s == stamp {
+            if *s == stamp && *dims == child_svg_dims {
                 return Some(v.clone());
             }
         }
-        let (mut width, mut height) = layout.content_size(&dom, owner)?;
+        let (mut width, mut height) = child_svg_dims
+            .and_then(|dims| layout.svg_subdoc_placement(&dom, owner, dims))
+            .map(|(_, _, fw, fh)| (fw, fh))
+            .or_else(|| layout.content_size(&dom, owner))?;
         if dom.frame_content_size(owner).is_some() && dom.is_responsively_embedded(document) {
             let (by_width, by_height) = layout.frame_sizing_axes(&dom, owner);
             if by_width {
@@ -2348,6 +2657,12 @@ fn frame_viewport_source(
             }
         }
         let mut viewport = layout.viewport().clone();
+        let owner_zoom = layout.effective_zoom(&dom, owner);
+        if owner_zoom > 0.0 && owner_zoom != 1.0 {
+            width /= owner_zoom;
+            height /= owner_zoom;
+            viewport.device_scale_factor *= owner_zoom;
+        }
         if let Some(scheme) = layout.frame_color_scheme(&dom, owner) {
             viewport.color_scheme = scheme;
         }
@@ -2356,7 +2671,7 @@ fn frame_viewport_source(
         viewport.width = width.round() as u32;
         viewport.height = height.round() as u32;
         viewport.mobile = false;
-        *last.borrow_mut() = Some((stamp, viewport.clone()));
+        *last.borrow_mut() = Some((stamp, child_svg_dims, viewport.clone()));
         Some(viewport)
     }))
 }

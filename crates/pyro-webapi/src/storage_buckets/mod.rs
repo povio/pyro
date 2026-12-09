@@ -9,7 +9,7 @@ use pyro_js::{ClassDef, Engine, JsClass, JsError, JsResult, NoParent, Object, Ro
 
 use crate::page::PageDom;
 use crate::util::arg_string;
-use catalog::{Bucket, Error, Options, StorageKey};
+use catalog::{Bucket, Durability, Error, Options, StorageKey};
 
 pub(crate) fn storage_key(s: &Scope<'_>, page: &PageDom) -> Option<StorageKey> {
     // The document's browser-owned origin policy takes precedence over the
@@ -86,10 +86,21 @@ fn finite_number(s: &Scope<'_>, value: Value<'_>) -> JsResult<f64> {
 }
 
 fn options(s: &Scope<'_>, dictionary: Value<'_>) -> JsResult<Options> {
-    let mut options = Options { expires: None, persisted: false, quota: None };
+    let mut options = Options { durability: Durability::Relaxed, expires: None, persisted: false, quota: None };
     if dictionary.is_nullish() { return Ok(options); }
     let object = dictionary.as_object().ok_or_else(|| JsError::Type("Expected a StorageBucketOptions dictionary.".into()))?;
     // Web IDL dictionary members are read in lexicographic order.
+    let durability = object.get_atom("durability")?;
+    if !durability.is_undefined() {
+        let value = durability.to_string()?;
+        options.durability = match value.as_str() {
+            "strict" => Durability::Strict,
+            "relaxed" => Durability::Relaxed,
+            _ => return Err(JsError::Type(format!(
+                "Failed to read the 'durability' property from 'StorageBucketOptions': The provided value '{value}' is not a valid enum value of type StorageBucketDurability."
+            ).into())),
+        };
+    }
     let expires = object.get_atom("expires")?;
     if !expires.is_undefined() {
         options.expires = Some(finite_number(s, expires)?);
@@ -170,6 +181,10 @@ impl JsClass for StorageBucket {
         def.getter("name", |s, data| Ok(s.string(&data.bucket.name)));
         def.promise_method("persist", 0, persistence);
         def.promise_method("persisted", 0, persistence);
+        def.promise_method("durability", 0, |s, data, _| {
+            let bucket = data.bucket.clone();
+            task(s, &data.page, move |s, _| Ok(s.string(bucket.durability().map_err(api_error)?)))
+        });
         def.promise_method("estimate", 0, |s, data, _| {
             let bucket = data.bucket.clone();
             task(s, &data.page, move |s, _| {
@@ -195,6 +210,9 @@ impl JsClass for StorageBucket {
         });
         def.getter_this("indexedDB", |s, data, this| {
             endpoint(s, this, "lpBucketIDB", || crate::indexeddb::bucket_factory(s, &owner(&data.page)?, &data.bucket))
+        });
+        def.getter_this("locks", |s, data, this| {
+            endpoint(s, this, "lpBucketLocks", || crate::web_locks::bucket_locks(s, &owner(&data.page)?, data.bucket.lock_id()))
         });
         def.getter_this("caches", |s, data, this| {
             endpoint(s, this, "lpBucketCaches", || crate::cache_storage::bucket_caches(s, &owner(&data.page)?, &data.bucket))

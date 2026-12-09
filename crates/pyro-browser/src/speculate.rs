@@ -261,6 +261,7 @@ impl Requester {
             accept_signature: None,
             ch_width: None,
             integrity: None,
+            initiator_url: None,
         }
     }
 }
@@ -459,10 +460,7 @@ impl Browser {
                     }
                     let dest = crate::loader::csp_dest(&request)?;
                     let parsed = url::Url::parse(&request.url).ok()?;
-                    if list.pre_request(&pyro_net::csp::CspRequest::new(parsed, dest)).blocked
-                        || pyro_net::csp::effective_directive(dest)
-                            .is_some_and(|e| list.policies.iter().any(|p| p.directive_for(e).is_some()))
-                    {
+                    if list.pre_request(&pyro_net::csp::CspRequest::new(parsed, dest)).blocked {
                         return None;
                     }
                 }

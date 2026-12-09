@@ -358,17 +358,25 @@ fn validate_preflight(status: u16, resp: &HeaderMap, req: &Request, origin: &str
     })
 }
 
-/// Preflight cache keyed by (origin, url, credentials).
+/// Preflight cache keyed by `(origin, url, credentials, partition_key, cross_site_ancestor)`
+/// (Fetch § 4.5.3 CORS-preflight cache).
 #[derive(Default)]
 pub struct PreflightCache {
-    map: FxHashMap<(String, String, bool), PreflightEntry>,
+    map: FxHashMap<(String, String, bool, Option<String>, bool), PreflightEntry>,
 }
 
 const PREFLIGHT_CACHE_CAP: usize = 1024;
 
 impl PreflightCache {
-    fn key(req: &Request, origin: &str) -> (String, String, bool) {
-        (origin.to_owned(), req.url.as_str().to_owned(), req.credentials == Credentials::Include)
+    fn key(req: &Request, origin: &str) -> (String, String, bool, Option<String>, bool) {
+        let partition = req.pool_partition.clone().or_else(|| req.top_level_site.clone());
+        (
+            origin.to_owned(),
+            req.url.as_str().to_owned(),
+            req.credentials == Credentials::Include,
+            partition,
+            req.cross_site_ancestor,
+        )
     }
     /// True if a fresh cache entry covers the request's method and headers.
     pub fn covers(&mut self, req: &Request, origin: &str) -> bool {
@@ -497,5 +505,31 @@ mod client_hint_tests {
         assert!(!safe("width", "wide"));
         assert!(!safe("dpr", "1.2.3"));
         assert!(!safe("ect", "5g"));
+    }
+
+    #[test]
+    fn preflight_cache_is_partitioned_by_top_level_site_and_cross_site_ancestor() {
+        let mut cache = PreflightCache::default();
+        let mut resp = HeaderMap::new();
+        resp.insert("access-control-allow-origin", HeaderValue::from_static("https://a.test"));
+        resp.insert("access-control-allow-headers", HeaderValue::from_static("x-print"));
+
+        let make_req = |top: &str, cross: bool| {
+            let mut req = Request::get(Url::parse("https://other.test/stream").unwrap(), Destination::Fetch);
+            req.headers.insert(header::HeaderName::from_static("x-print"), HeaderValue::from_static("1"));
+            req.top_level_site = Some(top.into());
+            req.cross_site_ancestor = cross;
+            req
+        };
+
+        let req_a = make_req("https://a.test", false);
+        cache.record(200, &resp, &req_a, "https://a.test").unwrap();
+        assert!(cache.covers(&req_a, "https://a.test"));
+
+        let req_b = make_req("https://b.test", false);
+        assert!(!cache.covers(&req_b, "https://a.test"));
+
+        let req_cross = make_req("https://a.test", true);
+        assert!(!cache.covers(&req_cross, "https://a.test"));
     }
 }

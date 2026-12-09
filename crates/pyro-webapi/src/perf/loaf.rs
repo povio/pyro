@@ -57,8 +57,23 @@ pub const ENABLED: bool = true;
 /// that never got to render (when it was short): the update starts a new one.
 const GAP_MS: f64 = 10.0;
 
+/// Maximum conditional user timing entries retained per animation frame.
+const MAX_USER_TIMING: usize = 200;
+
 /// Hidden key of the cached empty `scripts` array on an entry's wrapper.
 const SCRIPTS_KEY: &str = "lpLoafScripts";
+/// Hidden key of the cached `userTimingEntries` array on an entry's wrapper.
+const USER_TIMING_KEY: &str = "lpLoafUserTiming";
+
+#[derive(Clone)]
+pub struct ConditionalEntry {
+    name: String,
+    is_mark: bool,
+    start: f64,
+    duration: f64,
+    taken_at: f64,
+    source_page_id: u64,
+}
 
 #[derive(Default)]
 struct Inner {
@@ -80,6 +95,8 @@ struct Inner {
     scripts: Vec<ScriptRecord>,
     /// Start times of all top-level entry points (including `< 5 ms`) since the last frame closed.
     script_starts: Vec<f64>,
+    /// Conditional marks and measures taken during the open frame.
+    user_timing: Vec<ConditionalEntry>,
 }
 
 impl Inner {
@@ -176,6 +193,7 @@ struct Frame {
     layout_duration: f64,
     script_count: u32,
     scripts: Rc<Vec<ScriptRecord>>,
+    user_timing: Rc<Vec<ConditionalEntry>>,
 }
 
 impl TimelineEntry for Frame {
@@ -219,6 +237,7 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
         def.getter("layoutDuration", |s, d| Ok(s.number(d.frame.layout_duration)));
         def.getter("scriptCount", |s, d| Ok(s.number(f64::from(d.frame.script_count))));
         def.getter_this("scripts", |s, d, this| scripts(s, &d.frame, this));
+        def.getter_this("userTimingEntries", |s, d, this| user_timing_entries(s, &d.frame, this));
         def.method_this("toJSON", 0, |s, d, this, _a| {
             let f = &d.frame;
             let o = s.object();
@@ -234,8 +253,9 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
             o.set("presentationTime", s.number(f.presentation))?;
             o.set("styleDuration", s.number(f.style_duration))?;
             o.set("layoutDuration", s.number(f.layout_duration))?;
-            o.set("scriptCount", s.number(f64::from(f.script_count)))?;
+            o.set("scriptCount", s.number(f.script_count as f64))?;
             o.set("scripts", scripts(s, f, this)?)?;
+            o.set("userTimingEntries", user_timing_entries(s, f, this)?)?;
             Ok(o.value())
         });
     }
@@ -251,10 +271,206 @@ fn scripts<'s>(s: &Scope<'s>, frame: &Frame, this: pyro_js::Object<'s>) -> JsRes
     Ok(list)
 }
 
+pub struct UserTimingEntryData {
+    base: PerformanceEntryData,
+    source_page_id: u64,
+}
+
+pub struct PerformanceLongAnimationFrameUserTiming;
+
+impl JsClass for PerformanceLongAnimationFrameUserTiming {
+    const NAME: &'static str = "PerformanceLongAnimationFrameUserTiming";
+    type Data = UserTimingEntryData;
+    type Parent = PerformanceEntry;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &UserTimingEntryData| &d.base);
+        def.getter("window", |s, d| {
+            let Ok(page) = crate::target::page_of(s) else {
+                return Ok(s.null());
+            };
+            if page.id() == d.source_page_id {
+                return if !page.is_disposed() && !page.is_detached() {
+                    Ok(s.global().value())
+                } else {
+                    Ok(s.null())
+                };
+            }
+            let window = page.hooks().and_then(|h| h.script_window_object(s, d.source_page_id));
+            Ok(window.unwrap_or_else(|| s.null()))
+        });
+        def.method("toJSON", 0, |s, d, _a| {
+            let o = s.object();
+            o.set("name", s.string(&d.base.name))?;
+            o.set("entryType", s.string(d.base.entry_type))?;
+            o.set("startTime", s.number(d.base.start))?;
+            o.set("duration", s.number(d.base.duration))?;
+            Ok(o.value())
+        });
+    }
+}
+
+fn user_timing_entries<'s>(s: &Scope<'s>, frame: &Frame, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
+    if let Some(list) = s.get_hidden(this, USER_TIMING_KEY)?.filter(|v| !v.is_undefined()) {
+        return Ok(list);
+    }
+    let mut wrapped = Vec::with_capacity(frame.user_timing.len());
+    for entry in frame.user_timing.iter() {
+        let base = PerformanceEntryData::new(
+            &entry.name,
+            if entry.is_mark { "mark-conditional" } else { "measure-conditional" },
+            entry.start,
+            entry.duration,
+        );
+        let obj = s.wrap::<PerformanceLongAnimationFrameUserTiming>(
+            UserTimingEntryData { base, source_page_id: entry.source_page_id },
+            None,
+        )?;
+        wrapped.push(obj.value());
+    }
+    let array = s.array(&wrapped)?;
+    if let Ok(obj) = s.global().get_atom("Object").and_then(|o| o.as_object().ok_or(pyro_js::JsError::ContextDestroyed)) {
+        if let Ok(freeze) = obj.get_atom("freeze").and_then(|f| f.as_object().ok_or(pyro_js::JsError::ContextDestroyed)) {
+            let _ = freeze.call(Some(obj), &[array.value()]);
+        }
+    }
+    let list = array.value();
+    s.set_hidden(this, USER_TIMING_KEY, list)?;
+    Ok(list)
+}
+
+/// Records `performance.markConditional(name, options?)` on `page`'s open frame.
+pub fn mark_conditional(s: &Scope<'_>, page: &PageDom, a: &pyro_js::Args<'_>, now: f64) -> JsResult<()> {
+    a.require(1, "Performance.markConditional")?;
+    let name = a.get(0).to_string()?;
+    let options = a.get(1);
+    if !options.is_nullish() && options.as_object().is_none() {
+        return Err(pyro_js::JsError::Type("The mark options are not an object.".into()));
+    }
+    let start = match options.as_object().and_then(|o| o.get("startTime").ok()).filter(|v| !v.is_undefined()) {
+        Some(v) => {
+            let t = v.to_number()?;
+            if !t.is_finite() {
+                return Err(pyro_js::JsError::Type("startTime is not a finite number.".into()));
+            }
+            if t < 0.0 {
+                return Err(pyro_js::JsError::Type(format!("'{name}' cannot have a negative start time.").into()));
+            }
+            t
+        }
+        None => now,
+    };
+    let _ = s;
+    let mut st = page.timeline().loaf.inner.borrow_mut();
+    if st.user_timing.len() < MAX_USER_TIMING {
+        st.user_timing.push(ConditionalEntry {
+            name,
+            is_mark: true,
+            start,
+            duration: 0.0,
+            taken_at: now,
+            source_page_id: page.id(),
+        });
+    }
+    Ok(())
+}
+
+/// Records `performance.measureConditional(name, startOrOptions?, endMark?)` on `page`'s open frame.
+pub fn measure_conditional(s: &Scope<'_>, page: &PageDom, a: &pyro_js::Args<'_>, now: f64) -> JsResult<()> {
+    a.require(1, "Performance.measureConditional")?;
+    let name = a.get(0).to_string()?;
+    let end_arg = a.opt(2).filter(|v| !v.is_undefined());
+    let arg1 = a.get(1);
+    let options = arg1.as_object();
+    let get_opt = |k: &str| -> JsResult<Option<Value<'_>>> {
+        Ok(options
+            .map(|o| o.get(k))
+            .transpose()?
+            .filter(|v| !v.is_undefined()))
+    };
+    let (opt_start, opt_end, opt_duration) = (get_opt("start")?, get_opt("end")?, get_opt("duration")?);
+    let is_options = opt_start.is_some() || opt_end.is_some() || opt_duration.is_some();
+    if is_options {
+        if end_arg.is_some() {
+            return Err(pyro_js::JsError::Type(
+                "If a non-empty measure options object is given, endMark must not be.".into(),
+            ));
+        }
+        if opt_start.is_none() && opt_end.is_none() {
+            return Err(pyro_js::JsError::Type("The measure options need at least one of start and end.".into()));
+        }
+        if opt_start.is_some() && opt_end.is_some() && opt_duration.is_some() {
+            return Err(pyro_js::JsError::Type("The measure options cannot have all of start, duration and end.".into()));
+        }
+    }
+    let _ = s;
+    let mut st = page.timeline().loaf.inner.borrow_mut();
+    let resolve_mark = |mark_name: &str| -> f64 {
+        st.user_timing
+            .iter()
+            .rev()
+            .find(|e| e.is_mark && e.name == mark_name)
+            .map_or(0.0, |e| e.start)
+    };
+    let resolve_val = |v: Value<'_>| -> JsResult<f64> {
+        if v.is_number() {
+            let t = v.to_number()?;
+            if t < 0.0 {
+                return Err(pyro_js::JsError::Type("A measure cannot start or end at a negative time.".into()));
+            }
+            return Ok(t);
+        }
+        Ok(resolve_mark(&v.to_string()?))
+    };
+    let duration_opt = opt_duration.map(|d| d.to_number()).transpose()?;
+    let end_time = match (end_arg, opt_end, opt_start, duration_opt) {
+        (Some(mark), ..) => resolve_mark(&mark.to_string()?),
+        (None, Some(end), ..) => resolve_val(end)?,
+        (None, None, Some(start), Some(dur)) => resolve_val(start)? + dur,
+        _ => now,
+    };
+    let start_time = match (opt_start, duration_opt, opt_end) {
+        (Some(start), ..) => resolve_val(start)?,
+        (None, Some(dur), Some(end)) => resolve_val(end)? - dur,
+        _ if !is_options && !arg1.is_nullish() && options.is_none() => resolve_mark(&arg1.to_string()?),
+        _ => 0.0,
+    };
+    if st.user_timing.len() < MAX_USER_TIMING {
+        st.user_timing.push(ConditionalEntry {
+            name,
+            is_mark: false,
+            start: start_time,
+            duration: end_time - start_time,
+            taken_at: now,
+            source_page_id: page.id(),
+        });
+    }
+    Ok(())
+}
+
+/// Copies pending conditional user timing entries from a same-origin `descendant` frame into
+/// `ancestor`'s open frame buffer, converted to `ancestor`'s clock via `offset_ms`.
+pub fn merge_descendant_user_timing(ancestor: &PageDom, descendant: &PageDom, offset_ms: f64) {
+    let items: Vec<ConditionalEntry> = {
+        let d_st = descendant.timeline().loaf.inner.borrow();
+        if d_st.user_timing.is_empty() {
+            return;
+        }
+        d_st.user_timing.clone()
+    };
+    let mut a_st = ancestor.timeline().loaf.inner.borrow_mut();
+    for mut item in items {
+        item.start = (item.start + offset_ms).max(0.0);
+        item.taken_at = (item.taken_at + offset_ms).max(0.0);
+        a_st.user_timing.push(item);
+    }
+}
+
 /// Registers the module's classes (`JsClass`es); called once per engine when ENABLED.
 pub fn register(engine: &pyro_js::Engine) {
     pyro_dom::layout::set_style_layout_timing(true);
     engine.register::<PerformanceLongAnimationFrameTiming>();
+    engine.register::<PerformanceLongAnimationFrameUserTiming>();
     engine.register::<script::PerformanceScriptTiming>();
 }
 
@@ -264,6 +480,18 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
     if task.is_nested() || page.is_disposed() || !super::longtask::ran_script(page) {
         return;
     }
+    on_task_inner(page, task);
+}
+
+/// Records a task from a same-origin descendant frame for `page`'s Long Animation Frame timeline.
+pub fn on_descendant_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
+    if task.is_nested() || page.is_disposed() {
+        return;
+    }
+    on_task_inner(page, task);
+}
+
+fn on_task_inner(page: &Rc<PageDom>, task: &super::TaskInfo) {
     // The long promise reactions this task ran (natively settled promises: `scripts`).
     settled_scripts(page);
     let ask = {
@@ -280,16 +508,20 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
             kept_starts.retain(|t| *t >= task.start - SCRIPT_EPSILON_MS);
             let mut pending = std::mem::take(&mut st.ui_pending);
             pending.retain(|(_, from, _)| *from >= task.start - SCRIPT_EPSILON_MS);
+            let mut kept_ut = std::mem::take(&mut st.user_timing);
+            kept_ut.retain(|e| e.taken_at >= task.start - SCRIPT_EPSILON_MS);
             st.discard();
             st.scripts = kept;
             st.script_starts = kept_starts;
             st.ui_pending = pending;
+            st.user_timing = kept_ut;
         }
         let start = match st.frame_start {
             Some(start) => start,
             None => {
                 st.scripts.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
                 st.script_starts.retain(|t| *t >= task.start - SCRIPT_EPSILON_MS);
+                st.user_timing.retain(|e| e.taken_at >= task.start - SCRIPT_EPSILON_MS);
                 st.frame_start = Some(task.start);
                 task.start
             }
@@ -299,7 +531,8 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
         st.longest = st.longest.max(own);
         st.last_end = task.end;
         let ask = !st.requested && task.end - start > LONG_TASK_MS;
-        st.requested |= ask;
+        let pending_frame = !st.requested && page.hooks().is_some_and(|h| h.animation_frame_pending());
+        st.requested |= ask || pending_frame;
         ask
     };
     // A long frame ends at the next rendering update, whether or not anything else asks for one.
@@ -339,6 +572,8 @@ fn settled_scripts(page: &PageDom) {
                 forced_style_and_layout: 0.0,
                 forced_style: 0.0,
                 forced_layout: 0.0,
+                source_page_id: page.id(),
+                attribution: crate::page::ScriptWindowRelation::SelfWindow,
             },
         );
     }
@@ -389,6 +624,10 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
         scripts.retain(|r| r.start >= start - SCRIPT_EPSILON_MS);
         let mut script_starts = std::mem::take(&mut st.script_starts);
         script_starts.retain(|t| *t >= start - SCRIPT_EPSILON_MS);
+        let mut user_timing = std::mem::take(&mut st.user_timing);
+        user_timing.retain(|e| e.taken_at >= start - SCRIPT_EPSILON_MS);
+        user_timing.sort_by(|a, b| a.start.total_cmp(&b.start));
+        user_timing.truncate(MAX_USER_TIMING);
         let script_count = (script_starts.len().max(scripts.len())) as u32;
         st.discard();
         st.closed_until = frame.presented;
@@ -423,6 +662,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             layout_duration,
             script_count,
             scripts: Rc::new(scripts),
+            user_timing: Rc::new(user_timing),
         })
     };
     if let Some(long) = long {

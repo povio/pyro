@@ -197,12 +197,29 @@ impl Default for NameCache {
     }
 }
 
+/// HTMLMediaElement selector state flags mirrored from `pyro-webapi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaCssState {
+    pub paused: bool,
+    pub seeking: bool,
+    pub buffering: bool,
+    pub stalled: bool,
+    pub muted: Option<bool>,
+}
+
+impl Default for MediaCssState {
+    fn default() -> Self {
+        Self { paused: true, seeking: false, buffering: false, stalled: false, muted: None }
+    }
+}
+
 /// HTML attributes reflecting a single invoker target.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvokerTarget {
     InterestFor,
     CommandFor,
     PopoverTarget,
+    SelectedContentElement,
 }
 
 impl InvokerTarget {
@@ -211,6 +228,7 @@ impl InvokerTarget {
             Self::InterestFor => "interestfor",
             Self::CommandFor => "commandfor",
             Self::PopoverTarget => "popovertarget",
+            Self::SelectedContentElement => "selectedcontentelement",
         }
     }
 }
@@ -245,6 +263,10 @@ pub struct Dom {
     walk: Vec<Walk>,
     /// Lazily-built Euler-tour `(enter, exit)` + `subtree_mask` cache (`select_query::EulerWalk`).
     pub(crate) euler_cache: std::cell::RefCell<Option<crate::select_query::EulerWalk>>,
+    /// Per-element connect generation for active CSS animations/transitions: bumped when an
+    /// animated element (or any ancestor) is disconnected from the document, even if re-parented
+    /// in the same task.
+    animated_nodes: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u64>>,
     /// True once any tree scope has lazily materialized its [`SemanticIndex`].
     /// False by default so non-semantic pages pay a single bool check on mutations.
     pub(crate) has_semantic_index: std::cell::Cell<bool>,
@@ -344,6 +366,11 @@ pub struct Dom {
     /// Exact UTF-16 code units for `CharacterData` nodes that contain lone
     /// surrogates, keyed by slot; absent when valid UTF-8 suffices.
     pub(crate) char_wtf16: rustc_hash::FxHashMap<u32, Box<[u16]>>,
+    /// Exact UTF-16 code units for element attributes (`(slot, lower_name)`) containing
+    /// lone surrogates; absent when valid UTF-8 suffices.
+    pub(crate) attr_wtf16: rustc_hash::FxHashMap<(u32, String), Box<[u16]>>,
+    /// Exact UTF-16 code units for form control `.value` containing lone surrogates, keyed by slot.
+    pub(crate) value_wtf16: rustc_hash::FxHashMap<u32, Box<[u16]>>,
     /// Effective `class` tokens for elements with an active SMIL `class` animation, keyed by
     /// slot; absent when only the `class` attribute applies.
     pub(crate) smil_classes: rustc_hash::FxHashMap<u32, crate::node::ClassAtoms>,
@@ -353,6 +380,8 @@ pub struct Dom {
     /// Explicitly reflected ARIA element references (e.g. `el.ariaLabelledByElements = [...]`)
     /// mirrored from `PageDom` so accessibility / `id_refs` can read them with `referenceTarget`.
     pub(crate) aria_explicit_refs: rustc_hash::FxHashMap<(NodeId, &'static str), Vec<NodeId>>,
+    /// OffscreenCanvas placeholder intrinsic sizes (`transferControlToOffscreen()`), by node.
+    pub(crate) canvas_placeholder_sizes: rustc_hash::FxHashMap<NodeId, (u32, u32)>,
     /// The document each iframe shows as the renderer paints it (by slot): its render HTML, URL and
     /// scroll position (`set_frame_documents`, snapshot `srcdoc` + `data-pyro-frame-*`).
     pub(crate) frame_documents: rustc_hash::FxHashMap<u32, FrameDocument>,
@@ -407,6 +436,8 @@ pub struct Dom {
     /// pyro: `:target-current` (bit 0), `:target-before` (bit 1), `:target-after` (bit 2) states
     /// synced from the layout engine for `scroll-target-group: auto` links.
     pub(crate) scroll_target_states: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u8>>,
+    /// HTMLMediaElement CSS selector state per `<audio>`/`<video>` node.
+    pub(crate) media_css_states: rustc_hash::FxHashMap<NodeId, MediaCssState>,
     /// Only controls with registered ranges have an entry. Weak references
     /// let unobserved ranges die independently of their control.
     pub(crate) value_ranges: rustc_hash::FxHashMap<u32, Vec<std::rc::Weak<crate::forms::OpaqueRange>>>,
@@ -416,6 +447,8 @@ pub struct Dom {
     /// A `<selectedcontent>` was created: the select steps of
     /// `crate::selectedcontent` run (none before, at no cost).
     pub(crate) selectedcontent_seen: bool,
+    /// A `selectedcontentelement` attribute or JS property target was set.
+    pub(crate) selectedcontent_attr_seen: bool,
     /// A `<select>` was created: the selectedness steps of insertions and
     /// removals (`Dom::options_after_insert`) run (none before).
     pub(crate) select_seen: bool,
@@ -431,9 +464,16 @@ pub struct Dom {
     /// mutations start no update.
     pub(crate) selectedcontent_updating: bool,
     /// Updates queued for a microtask (`run_selectedcontent_updates`): a
-    /// select whose options were removed or moved (`false`), or a moved
-    /// selectedcontent (`true`).
+    /// `<select>` and whether to force-update all of its `<selectedcontent>`s.
     pub(crate) selectedcontent_pending: Vec<(NodeId, bool)>,
+    /// True while `flush_mutation_events` is draining post-connection steps,
+    /// so `selectedcontent_filled_in_flush` only records elements filled in
+    /// the current flush batch.
+    pub(crate) selectedcontent_flushing: bool,
+    /// `<selectedcontent>`s already filled by `update_select_selectedcontent`
+    /// during the current post-connection flush batch, so a trailing
+    /// `IframeChange::SelectedContent` in the same batch does not double-fill.
+    pub(crate) selectedcontent_filled_in_flush: Vec<u32>,
     pub(crate) live_iterators: Vec<std::rc::Weak<crate::live_iterator::LiveIterator>>,
     /// The document whose window a node was created for, by node slot: for
     /// the nodes that moved to a document of another window, and for the
@@ -454,7 +494,7 @@ pub struct Dom {
     /// `ElementInternals` state (`internals`).
     pub(crate) internals: crate::internals::InternalsStore,
     /// Explicitly reflected invoker targets. Generation-checked handles are weak.
-    invoker_targets: rustc_hash::FxHashMap<(u32, InvokerTarget), NodeId>,
+    pub(crate) invoker_targets: rustc_hash::FxHashMap<(u32, InvokerTarget), NodeId>,
     /// Modal dialogs and showing popovers (`top_layer`).
     pub(crate) top_layer: crate::top_layer::TopLayer,
     /// Active validation bubble `(reported_control, anchor_element, message)` shown by `reportValidity()`.
@@ -466,6 +506,10 @@ pub struct Dom {
     /// view transition is active, with the transition's types that `:active-view-transition-type()`
     /// can match (`Dom::set_view_transition_active`).
     pub(crate) view_transition_actives: rustc_hash::FxHashMap<NodeId, Box<[Box<str>]>>,
+    /// Active navigation URLs `(at, from, to)` for `@navigation` / `if(navigation(...))`.
+    pub(crate) navigation_urls: (Option<String>, Option<String>, Option<String>),
+    /// Active `:navigation-source` element, if any.
+    pub(crate) navigation_source: Option<NodeId>,
     /// Queued `<details>` toggles and whether accordions are in use.
     pub(crate) details: crate::details::DetailsState,
     /// Nonces hidden from content attributes (`nonce`).
@@ -520,6 +564,7 @@ impl Dom {
             slots: Vec::new(),
             walk: Vec::new(),
             euler_cache: std::cell::RefCell::new(None),
+            animated_nodes: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
             free_elements: Vec::new(),
@@ -553,9 +598,12 @@ impl Dom {
             svg_strings: Default::default(),
             svg_pans: Default::default(),
             char_wtf16: Default::default(),
+            attr_wtf16: Default::default(),
+            value_wtf16: Default::default(),
             smil_classes: Default::default(),
             script_texts: Default::default(),
             aria_explicit_refs: Default::default(),
+            canvas_placeholder_sizes: Default::default(),
             frame_documents: Default::default(),
             snapshot_nonces: Default::default(),
             sheet_policies: Default::default(),
@@ -589,15 +637,19 @@ impl Dom {
             selection_hint: None,
             selection_tracked: std::cell::Cell::new(false),
             scroll_target_states: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
+            media_css_states: Default::default(),
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,
+            selectedcontent_attr_seen: false,
             select_seen: false,
             dialog_seen: false,
             input_seen: false,
             options_batch_removal: false,
             selectedcontent_updating: false,
+            selectedcontent_flushing: false,
             selectedcontent_pending: Vec::new(),
+            selectedcontent_filled_in_flush: Vec::new(),
             live_iterators: Vec::new(),
             creation_docs: Default::default(),
             upgrades: Default::default(),
@@ -613,6 +665,8 @@ impl Dom {
             validation_bubble: None,
             view_transition_scopes: Default::default(),
             view_transition_actives: Default::default(),
+            navigation_urls: Default::default(),
+            navigation_source: None,
             details: Default::default(),
             nonces: Default::default(),
             natural_sizes: Default::default(),
@@ -988,6 +1042,38 @@ impl Dom {
             self.journal_floor.set(self.version);
         }
     }
+    /// Updates the CSS selector state of an `<audio>`/`<video>` element and bumps the DOM revision on change.
+    pub fn set_media_css_state(&mut self, id: NodeId, next: MediaCssState) {
+        let prev = self.media_css_states.get(&id).copied().unwrap_or_default();
+        if prev == next {
+            return;
+        }
+        if next == MediaCssState::default() {
+            self.media_css_states.remove(&id);
+        } else {
+            self.media_css_states.insert(id, next);
+        }
+        self.bump();
+    }
+
+    pub(crate) fn media_css_state(&self, id: NodeId) -> MediaCssState {
+        self.media_css_states.get(&id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn is_html_media_idx(&self, idx: u32) -> bool {
+        self.n(idx).element().is_some_and(|e| e.is_html() && matches!(&*e.name.local, "audio" | "video"))
+    }
+
+    pub(crate) fn matches_media_muted_idx(&self, idx: u32) -> bool {
+        if !self.is_html_media_idx(idx) {
+            return false;
+        }
+        let st = self.media_css_state(self.id_of(idx));
+        st.muted.unwrap_or_else(|| {
+            self.n(idx).element().is_some_and(|e| e.attr_local(&local_name!("muted")).is_some())
+        })
+    }
+
     /// Bumped only by node insertion/removal, attribute changes and
     /// character-data changes (not by form-control state, focus or hover),
     /// i.e. the mutations that invalidate XPath iterator results.
@@ -1395,6 +1481,7 @@ impl Dom {
             fragment_parse_host: false,
             focused: NIL,
             hovered: NIL,
+            hovered_pseudo: None,
             activated: NIL,
             activated_alone: false,
             focus_visible: false,
@@ -1496,7 +1583,21 @@ impl Dom {
     /// in tree order whose id is the URL's fragment, in the document tree.
     pub fn url_target_element(&self, doc: NodeId) -> Option<NodeId> {
         let id = self.document_data(doc).ok()?.url_target.clone()?;
-        self.get_element_by_id(doc, &id).ok().flatten()
+        if let Some(el) = self.get_element_by_id(doc, &id).ok().flatten() {
+            return Some(el);
+        }
+        // HTML "the indicated part of the document": fall back to the first `<a>`
+        // element whose `name` attribute matches the fragment.
+        if !self.is_xml_document(doc) {
+            return self.descendants(doc).ok()?.find(|&nid| {
+                self.element(nid).is_ok_and(|e| {
+                    e.is_html()
+                        && e.name.local == local_name!("a")
+                        && e.attr_local(&local_name!("name")) == Some(&*id)
+                })
+            });
+        }
+        None
     }
 
     /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths.
@@ -1863,6 +1964,52 @@ impl Dom {
         self.document_data(doc).ok()?.meta_referrer_policy
     }
 
+    /// HTML's `<meta name=color-scheme>` (CSS Color Adjust 1 § 2.2): the first document-tree
+    /// `<meta name="color-scheme">` whose `content` parses as valid gives the page's supported
+    /// color schemes.
+    pub fn page_color_scheme(&self, doc: NodeId) -> style::values::specified::color::ColorSchemeFlags {
+        use style::values::specified::color::ColorSchemeFlags;
+        let Ok(doc_idx) = self.check(doc) else { return ColorSchemeFlags::empty() };
+        let mut i = doc_idx;
+        while i != NIL {
+            let n = self.n(i);
+            if n.in_document_tree() {
+                if let Some(e) = n.element() {
+                    if e.is_html()
+                        && e.name.local == local_name!("meta")
+                        && e.attr_local(&local_name!("name")).is_some_and(|name| name.trim().eq_ignore_ascii_case("color-scheme"))
+                    {
+                        if let Some(content) = e.attr_local(&local_name!("content")) {
+                            let mut has_normal = false;
+                            let mut count = 0usize;
+                            let mut flags = ColorSchemeFlags::empty();
+                            for token in content.split_ascii_whitespace() {
+                                count += 1;
+                                if token.eq_ignore_ascii_case("normal") {
+                                    has_normal = true;
+                                } else if token.eq_ignore_ascii_case("light") {
+                                    flags |= ColorSchemeFlags::LIGHT;
+                                } else if token.eq_ignore_ascii_case("dark") {
+                                    flags |= ColorSchemeFlags::DARK;
+                                } else if token.eq_ignore_ascii_case("only") {
+                                    flags |= ColorSchemeFlags::ONLY;
+                                }
+                            }
+                            if count == 1 && has_normal {
+                                return ColorSchemeFlags::empty();
+                            }
+                            if count > 0 && !has_normal && flags.intersects(ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK) {
+                                return flags;
+                            }
+                        }
+                    }
+                }
+            }
+            i = self.following_in(i, doc_idx);
+        }
+        ColorSchemeFlags::empty()
+    }
+
     /// [`Dom::process_viewport_meta`] for the `<meta>` elements of an
     /// inserted subtree, in tree order.
     pub(crate) fn process_viewport_metas(&mut self, root: u32) {
@@ -2141,7 +2288,19 @@ impl Dom {
             (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "href").ok().flatten().map(|href| (id, href)))?
         })?;
         let fallback = url::Url::parse(self.document_fallback_base_url(doc).ok()?).ok();
-        let url = url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?;
+        // HTML "set the frozen base URL": "encoding-parse a URL", the query in the document's encoding.
+        let encoder = Self::url_query_encoder(self.charset(doc));
+        let url = match encoder.as_ref() {
+            Some(encode) => {
+                let encode: &dyn Fn(&str) -> std::borrow::Cow<'_, [u8]> = &|q| std::borrow::Cow::Owned(encode(q));
+                url::Url::options().base_url(fallback.as_ref()).encoding_override(Some(encode)).parse(href).ok()?
+            }
+            None => url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?,
+        };
+        // Fetch "potentially dangling markup": ignore a `<base href>` whose raw URL contains `\n`/`\r`/`\t` and `<`.
+        if matches!(url.scheme(), "http" | "https") && href.contains(['\n', '\r', '\t']) && href.contains('<') {
+            return None;
+        }
         (!matches!(url.scheme(), "data" | "javascript")).then_some((el, url))
     }
     fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {
@@ -2182,6 +2341,16 @@ impl Dom {
         }
         self.bump();
         self.bump_style_text();
+        Ok(())
+    }
+
+    /// Sets only the document's character encoding label (an initial `about:blank` document takes
+    /// its creator's, HTML "initialise the Document object").
+    pub fn set_charset(&mut self, doc: NodeId, charset: &'static str) -> DomResult<()> {
+        let i = self.check(doc)?;
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            d.charset = charset;
+        }
         Ok(())
     }
 
@@ -2431,6 +2600,7 @@ impl Dom {
             local_name!("select") => self.select_seen = true,
             local_name!("dialog") => self.dialog_seen = true,
             local_name!("input") => self.input_seen = true,
+            _ if matches!(&*name.local, "menuitemcheckbox" | "menuitemradio") => self.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 self.iframe_seen = true;
                 track_iframe = true;
@@ -2784,6 +2954,12 @@ impl Dom {
             // Setting the content attribute clears its explicit target, even
             // on a same-value write. Install the new reference after that step.
             self.invoker_targets.insert((invoker.idx, attr), target);
+            if attr == InvokerTarget::SelectedContentElement {
+                self.selectedcontent_attr_seen = true;
+                if self.selectedcontent_seen {
+                    self.selectedcontent_after_attr(invoker.idx, "selectedcontentelement");
+                }
+            }
         } else {
             self.remove_attribute_ns(invoker, None, attr.name())?;
         }
@@ -2995,6 +3171,9 @@ impl Dom {
             let parent = self.n(cur).parent;
             if parent == NIL {
                 return matches!(self.n(cur).kind, NodeKind::Document(_));
+            }
+            if self.html_local(parent).is_some_and(|l| matches!(&**l, "video" | "audio")) {
+                return false;
             }
             if self.n(parent).element().is_some_and(|e| e.shadow_root != NIL) {
                 let Some(slot) = self.find_slot(cur, false) else { return false };
@@ -3783,6 +3962,7 @@ impl Dom {
         }
         let new_prev = if child == NIL { self.n(parent).last_child } else { self.n(child).prev };
         self.link(node, parent, child);
+        self.options_after_insert(&[node], parent);
         self.slots_after_move(old_parent, parent, node);
         self.resources_after_move(node, old_parent);
         self.media_after_move(node);
@@ -4187,6 +4367,9 @@ impl Dom {
         self.top_layer_before_remove(node);
         self.validation_bubble_before_remove(node);
         let disconnect = self.reactions.any_custom && self.is_connected_idx(parent);
+        if self.is_connected_idx(node) && !self.animated_nodes.borrow().is_empty() {
+            self.disconnect_animated_nodes(node);
+        }
         self.note_removal(node);
         self.add_transient_observers(parent, node);
         if !self.live_ranges.is_empty() {
@@ -4218,6 +4401,42 @@ impl Dom {
         self.candidates.push(node);
     }
 
+    /// Whether `i` is `ancestor` or a descendant of `ancestor` (including across shadow hosts).
+    fn is_inclusive_descendant_idx(&self, mut i: u32, ancestor: u32) -> bool {
+        loop {
+            if i == ancestor {
+                return true;
+            }
+            let p = self.n(i).parent;
+            i = match &self.n(i).kind {
+                NodeKind::Fragment(f) if p == NIL && f.shadow.is_some() => f.host,
+                _ => p,
+            };
+            if i == NIL {
+                return false;
+            }
+        }
+    }
+
+    pub fn track_animated_node(&self, el: NodeId) -> u64 {
+        *self.animated_nodes.borrow_mut().entry(el).or_insert(0)
+    }
+
+    pub fn animated_connect_gen(&self, el: NodeId) -> Option<u64> {
+        self.animated_nodes.borrow().get(&el).copied()
+    }
+
+    fn disconnect_animated_nodes(&self, removed: u32) {
+        let mut map = self.animated_nodes.borrow_mut();
+        for (&el, gen) in map.iter_mut() {
+            if let Ok((el_idx, _)) = self.live(el) {
+                if self.is_inclusive_descendant_idx(el_idx, removed) {
+                    *gen += 1;
+                }
+            }
+        }
+    }
+
     /// HTML's focus fixup rule: when the focused element leaves the
     /// document (it is `node` or inside it, already unlinked), the document
     /// has no focused element any more (`activeElement` is the body). No
@@ -4228,22 +4447,7 @@ impl Dom {
             NodeKind::Document(d) if d.focused != NIL => d.focused,
             _ => return,
         };
-        let mut i = focused;
-        let inside = loop {
-            if i == node {
-                break true;
-            }
-            let p = self.n(i).parent;
-            // The top of a shadow tree continues at its host: removing the host removes the tree.
-            i = match &self.n(i).kind {
-                NodeKind::Fragment(f) if p == NIL && f.shadow.is_some() => f.host,
-                _ => p,
-            };
-            if i == NIL {
-                break false;
-            }
-        };
-        if !inside {
+        if !self.is_inclusive_descendant_idx(focused, node) {
             return;
         }
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
@@ -4318,10 +4522,16 @@ impl Dom {
                     let source = if registry == RegistryAssociation::Null && parent != NIL
                         && !matches!(&self.n(parent).kind, NodeKind::Fragment(f) if f.shadow.is_none()) {
                         self.registry_idx(parent)
+                    } else if registry == RegistryAssociation::Default && self.is_inert_doc(doc) {
+                        RegistryAssociation::Default
                     } else {
                         self.registry_idx(doc)
                     };
-                    source.effective_global()
+                    if source == RegistryAssociation::Default && self.is_inert_doc(doc) {
+                        RegistryAssociation::Default
+                    } else {
+                        source.effective_global()
+                    }
                 } else if let Some(flags) = shadow_flags {
                     if registry == RegistryAssociation::Null && flags & shadow_flags::KEEP_REGISTRY_NULL != 0 {
                         RegistryAssociation::Null
@@ -4600,8 +4810,11 @@ impl Dom {
                     Box::new(ControlState {
                         selection: (0, 0),
                         selection_set: false,
+                        selection_generation: 0,
                         selection_direction: None,
                         selectedcontent_option: None,
+                        pending_selectedcontent_update: false,
+                        queued_selectedcontent_update: false,
                         // `<output>` has no cloning steps: a clone's default value is its text.
                         output_default_override: None,
                         ..(*c).clone()
@@ -4886,6 +5099,30 @@ impl Dom {
         Ok(&self.el(id)?.1.attrs)
     }
 
+    /// `setAttribute(qualifiedName, value)` preserving exact UTF-16 code units when `units` contains lone surrogates.
+    pub fn set_attribute_wtf16(&mut self, id: NodeId, name: &str, units: &[u16]) -> DomResult<()> {
+        let lossy = String::from_utf16_lossy(units);
+        self.set_attribute(id, name, &lossy)?;
+        if String::from_utf16(units).is_err() {
+            if let Ok((i, n)) = self.live(id) {
+                if let Some(el) = n.element() {
+                    let key = self.html_lower(el, n.owner_doc, name).into_owned();
+                    self.attr_wtf16.insert((i, key), units.to_vec().into_boxed_slice());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Exact UTF-16 code units of attribute `name`, if it holds lone surrogates.
+    pub fn get_attribute_wtf16(&self, id: NodeId, name: &str) -> DomResult<Option<&[u16]>> {
+        if self.attr_wtf16.is_empty() {
+            return Ok(None);
+        }
+        let (i, el) = self.el(id)?;
+        let n = self.n(i);
+        let key = self.html_lower(el, n.owner_doc, name);
+        Ok(self.attr_wtf16.get(&(i, key.into_owned())).map(|u| &**u))
+    }
     /// `setAttribute(qualifiedName, value)`.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> DomResult<()> {
         validate_attribute_name(name)?;
@@ -4930,6 +5167,27 @@ impl Dom {
         self.aria_explicit_refs.iter().find_map(|(&(nid, a), v)| (nid == id && a == attr).then_some(v.as_slice()))
     }
 
+    /// Records the OffscreenCanvas placeholder intrinsic size for a `<canvas>` element.
+    pub fn set_canvas_placeholder_size(&mut self, id: NodeId, w: u32, h: u32) {
+        if self.canvas_placeholder_sizes.insert(id, (w, h)) != Some((w, h)) {
+            self.bump();
+            if let Ok((i, _)) = self.live(id) {
+                self.note(Change::State(i));
+            }
+        }
+    }
+
+    /// Returns `(render_key, (width, height))` for live OffscreenCanvas placeholder `<canvas>` elements.
+    pub fn canvas_placeholder_sizes(&self) -> Vec<(u64, (u32, u32))> {
+        if self.canvas_placeholder_sizes.is_empty() {
+            return Vec::new();
+        }
+        self.canvas_placeholder_sizes
+            .iter()
+            .filter_map(|(&id, &size)| self.live(id).ok().map(|_| (crate::snapshot::render_key(id), size)))
+            .collect()
+    }
+
     /// Set both the CSSOM serialization and the style parser's backing in one DOM mutation.
     pub fn set_cssom_inline_style(&mut self, id: NodeId, canonical: String, semantic: Option<String>) -> DomResult<()> {
         self.set_cssom_inline_style_with_typed_values(id, canonical, semantic, None)
@@ -4938,11 +5196,47 @@ impl Dom {
     pub fn set_cssom_inline_style_with_typed_values(
         &mut self, id: NodeId, canonical: String, semantic: Option<String>, typed: Option<crate::stylo::declarations::TypedStyleValues>,
     ) -> DomResult<()> {
+        let doc_id = self.id_of(self.n(self.el(id)?.0).owner_doc);
+        let source = semantic.as_deref().unwrap_or(&canonical);
+        let base_url = Self::contains_css_url_icase(source)
+            .then(|| self.document_base_url(doc_id).ok().map(std::sync::Arc::<str>::from))
+            .flatten();
+        self.set_cssom_inline_style_full(id, canonical, semantic, typed, None, base_url)
+    }
+
+    /// Reads `(source_text, cascade_override, stored_base_url, current_doc_base_url)` for an
+    /// element's inline style when checking base URL preservation across incremental CSSOM edits.
+    pub fn inline_style_url_state(
+        &self,
+        id: NodeId,
+    ) -> DomResult<(Option<String>, Option<String>, Option<std::sync::Arc<str>>, String)> {
+        let (i, el) = self.el(id)?;
+        let doc_id = self.id_of(self.n(i).owner_doc);
+        let cur_base = self.document_base_url(doc_id).unwrap_or("about:blank").to_owned();
+        let source = el
+            .semantic_inline_style()
+            .or_else(|| el.attr_local(&local_name!("style")))
+            .map(str::to_owned);
+        let cascade = el.cascade_inline_style().map(str::to_owned);
+        let old_base = el.semantic_style().and_then(|s| s.base_url.clone());
+        Ok((source, cascade, old_base, cur_base))
+    }
+
+    pub fn set_cssom_inline_style_full(
+        &mut self,
+        id: NodeId,
+        canonical: String,
+        semantic: Option<String>,
+        typed: Option<crate::stylo::declarations::TypedStyleValues>,
+        cascade: Option<String>,
+        base_url: Option<std::sync::Arc<str>>,
+    ) -> DomResult<()> {
         let (i, el) = self.el(id)?;
         let local = local_name!("style");
         let slot = el.attrs.iter().position(|a| a.name.local == local && a.name.ns == ns!());
-        let backing = (semantic.is_some() || typed.is_some()).then(|| {
-            std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed })
+        let url_seen = base_url.is_some() || Self::contains_css_url_icase(&canonical);
+        let backing = (semantic.is_some() || typed.is_some() || cascade.is_some() || base_url.is_some()).then(|| {
+            std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed, cascade, base_url })
         });
         let semantic_only = el.semantic_style() != backing.as_ref() && slot.is_some_and(|k| *el.attrs[k].value == *canonical);
         // pyro: a CSSOM write is no `style` attribute CSP checks (as Chrome).
@@ -4950,6 +5244,9 @@ impl Dom {
             Some(k) => dom.change_attr(i, k, &canonical),
             None => dom.append_attr(i, QualName::new(None, ns!(), local.clone()), &canonical),
         });
+        if url_seen {
+            self.inline_url_seen = true;
+        }
         let el = self.n_mut(i).element_mut().unwrap();
         el.set_semantic_style(backing);
         el.set_checked_style_backing(true);
@@ -5062,6 +5359,7 @@ impl Dom {
                 "interestfor" => Some(InvokerTarget::InterestFor),
                 "commandfor" => Some(InvokerTarget::CommandFor),
                 "popovertarget" => Some(InvokerTarget::PopoverTarget),
+                "selectedcontentelement" => Some(InvokerTarget::SelectedContentElement),
                 _ => None,
             };
             if let Some(attr) = attr { self.invoker_targets.remove(&(i, attr)); }
@@ -5232,6 +5530,7 @@ impl Dom {
 
     pub(crate) fn change_attr(&mut self, i: u32, k: usize, value: &str) {
         let unchanged = self.svg_strings.is_empty()
+            && self.attr_wtf16.is_empty()
             && self.invoker_targets.is_empty()
             && self.svg_points.is_empty()
             && self.svg_numbers.is_empty()
@@ -5247,6 +5546,16 @@ impl Dom {
             // custom element reactions, named items, and resource hooks.
             let name = self.n(i).element().unwrap().attrs[k].name.clone();
             if name.ns == ns!() && name.local == local_name!("style") {
+                if !self.nonces.cssom_style_write {
+                    let had_cascade = self.n(i).element().is_some_and(|e| e.cascade_inline_style().is_some());
+                    let el = self.n_mut(i).element_mut().unwrap();
+                    el.set_semantic_style(None);
+                    el.set_checked_style_backing(false);
+                    if had_cascade {
+                        self.bump();
+                        self.note(Change::attr(i, &name));
+                    }
+                }
                 self.note_inline_style(i);
             }
             self.tree_version = self.tree_version.wrapping_add(1);
@@ -5262,6 +5571,9 @@ impl Dom {
             return;
         }
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        if !self.attr_wtf16.is_empty() {
+            self.attr_wtf16.remove(&(i, name.local.to_string()));
+        }
         let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
         if name.ns == ns!() && name.local == local_name!("style") {
             let el = self.n_mut(i).element_mut().unwrap();
@@ -5336,6 +5648,9 @@ impl Dom {
     }
     fn remove_attr_at(&mut self, i: u32, k: usize) {
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        if !self.attr_wtf16.is_empty() {
+            self.attr_wtf16.remove(&(i, name.local.to_string()));
+        }
         let attr = self.edit_attrs(i, &name, |el| {
             if name.ns == ns!() && name.local == local_name!("style") {
                 el.set_semantic_style(None);
@@ -6353,7 +6668,12 @@ impl Dom {
         self.forget_hyperlink_blob(i);
         if !self.value_ranges.is_empty() { self.disconnect_value_ranges(i); }
         if !self.invoker_targets.is_empty() {
-            for attr in [InvokerTarget::InterestFor, InvokerTarget::CommandFor, InvokerTarget::PopoverTarget] {
+            for attr in [
+                InvokerTarget::InterestFor,
+                InvokerTarget::CommandFor,
+                InvokerTarget::PopoverTarget,
+                InvokerTarget::SelectedContentElement,
+            ] {
                 self.invoker_targets.remove(&(i, attr));
             }
         }
@@ -6371,6 +6691,8 @@ impl Dom {
             self.svg_strings.remove(&(i, StringListAttribute::SystemLanguage));
         }
         if !self.char_wtf16.is_empty() { self.char_wtf16.remove(&i); }
+        if !self.attr_wtf16.is_empty() { self.attr_wtf16.retain(|(slot, _), _| *slot != i); }
+        if !self.value_wtf16.is_empty() { self.value_wtf16.remove(&i); }
         if !self.smil_classes.is_empty() { self.smil_classes.remove(&i); }
         if owner == i {
             let doc = self.id_of(i);

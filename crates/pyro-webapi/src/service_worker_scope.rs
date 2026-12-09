@@ -37,6 +37,7 @@ use crate::worker::{Shared, MAX_QUEUED_BYTES};
 pub(crate) struct ServiceStart {
     pub version: u64,
     pub registration: u64,
+    pub registry_id: u64,
     pub(crate) partition_key: Option<String>,
     pub(crate) cookie_site_context: pyro_net::cookies::SiteContext,
     pub(crate) cookies: Arc<crate::cookie_store::subscriptions::Subscriptions>,
@@ -61,6 +62,7 @@ pub(crate) struct RouterTiming {
     pub matched_source: Option<&'static str>,
     pub final_source: Option<&'static str>,
     pub suppress_worker_start: bool,
+    pub fetch_start: Option<std::time::Instant>,
 }
 
 /// A request a controlled client made, on its way through the worker.
@@ -90,6 +92,29 @@ pub(crate) struct FetchJob {
     pub router_timing: Arc<Mutex<RouterTiming>>,
     /// Number of redirects already followed for this fetch.
     pub redirect_count: u8,
+}
+
+fn record_buffer_event(buffer: &Arc<Mutex<PreloadBuffer>>, event: &ResponseEvent) -> bool {
+    let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+    match event {
+        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
+        ResponseEvent::Response(head) => {
+            buffer.head = Some(head.clone());
+            false
+        }
+        ResponseEvent::Data(bytes) => {
+            buffer.body.push(bytes.clone());
+            false
+        }
+        ResponseEvent::Finished { .. } => {
+            buffer.done = Some(Ok(()));
+            true
+        }
+        ResponseEvent::Failed(error) => {
+            buffer.done = Some(Err(error.to_string()));
+            true
+        }
+    }
 }
 
 /// What a navigation preload request has delivered so far; the net thread fills it, and the
@@ -125,38 +150,59 @@ struct RaceInner {
 /// the network, held events included.
 pub(crate) struct Race {
     inner: Mutex<RaceInner>,
+    tee: Arc<Mutex<PreloadBuffer>>,
+    notify: (u64, u64, RemotePoster),
 }
 
 impl Race {
-    fn new(sink: ResponseSink, router_timing: Arc<Mutex<RouterTiming>>) -> Arc<Race> {
-        Arc::new(Race { inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new(), router_timing }) })
+    fn new(
+        sink: ResponseSink,
+        router_timing: Arc<Mutex<RouterTiming>>,
+        version: u64,
+        key: u64,
+        poster: RemotePoster,
+    ) -> (Arc<Race>, Arc<Mutex<PreloadBuffer>>) {
+        let tee = Arc::new(Mutex::new(PreloadBuffer::default()));
+        let race = Arc::new(Race {
+            inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new(), router_timing }),
+            tee: tee.clone(),
+            notify: (version, key, poster),
+        });
+        (race, tee)
     }
 
     /// The sink of the network request.
     fn network_sink(self: &Arc<Self>) -> ResponseSink {
         let race = self.clone();
         Box::new(move |event| {
-            let mut guard = race.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let inner = &mut *guard;
-            match inner.winner {
-                Some(Side::Worker) => {}
-                Some(Side::Network) => (inner.sink)(event),
-                None => {
-                    if matches!(&event, ResponseEvent::Response(head) if head.status.is_success()) {
-                        inner.winner = Some(Side::Network);
-                        {
-                            let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
-                            rt.final_source = Some("network");
-                            rt.suppress_worker_start = true;
+            let finished = record_buffer_event(&race.tee, &event);
+            {
+                let mut guard = race.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let inner = &mut *guard;
+                match inner.winner {
+                    Some(Side::Worker) => {}
+                    Some(Side::Network) => (inner.sink)(event),
+                    None => {
+                        if matches!(&event, ResponseEvent::Response(head) if head.status.is_success()) {
+                            inner.winner = Some(Side::Network);
+                            {
+                                let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                                rt.final_source = Some("network");
+                                rt.suppress_worker_start = true;
+                            }
+                            for held in std::mem::take(&mut inner.held) {
+                                (inner.sink)(held);
+                            }
+                            (inner.sink)(event);
+                        } else {
+                            inner.held.push(event);
                         }
-                        for held in std::mem::take(&mut inner.held) {
-                            (inner.sink)(held);
-                        }
-                        (inner.sink)(event);
-                    } else {
-                        inner.held.push(event);
                     }
                 }
+            }
+            if finished {
+                let (version, key, poster) = (race.notify.0, race.notify.1, &race.notify.2);
+                poster(Box::new(move || deliver(version, SwUp::RaceDone(key))));
             }
         })
     }
@@ -250,6 +296,10 @@ thread_local! {
     static NEXT_KEY: Cell<u64> = const { Cell::new(1) };
     /// Navigation preload requests under way, by the key of the fetch job they belong to.
     static PRELOADS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
+    /// Race-network request buffers available to `fetch(event.request)` inside the handler.
+    static RACE_BUFFERS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
+    /// Keys of race buffers whose handler called `fetch(event.request)` before completion.
+    static RACE_WAITERS: RefCell<std::collections::HashSet<u64>> = RefCell::default();
     /// Queries sent to the browser thread and not answered yet.
     static QUERIES: Cell<usize> = const { Cell::new(0) };
     static UP: RefCell<Option<(u64, RemotePoster)>> = const { RefCell::new(None) };
@@ -260,6 +310,17 @@ pub(crate) fn record_imported_script(url: String, bytes: Bytes, is_module: bool)
         if let Some((version, poster)) = up.borrow().as_ref() {
             let version = *version;
             poster(Box::new(move || deliver(version, SwUp::ImportedScript { url, bytes, is_module })));
+        }
+    });
+}
+
+/// Balances the `active_events` hold taken when a message task is queued to a worker thread,
+/// emitted after `message()` has posted any synchronous client replies to the upward channel.
+pub(crate) fn finish_queued_message() {
+    UP.with(|up| {
+        if let Some((version, poster)) = up.borrow().as_ref() {
+            let version = *version;
+            poster(Box::new(move || deliver(version, SwUp::EventActivity(-1))));
         }
     });
 }
@@ -294,6 +355,8 @@ pub(crate) fn tear_down() {
     drop(PENDING.with(|p| std::mem::take(&mut *p.borrow_mut())));
     drop(FETCH_SIGNALS.with(|m| std::mem::take(&mut *m.borrow_mut())));
     drop(PRELOADS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_BUFFERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_WAITERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
 }
 
 fn next_key() -> u64 {
@@ -444,6 +507,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let post = s.function("postToClient", move |s, _, a| {
         let client = a.get(0).to_string()?;
         let options = crate::structured_clone::transfer_options(s, a.opt(2))?;
+        let reserved_only = a.opt(3).is_some_and(|v| v.to_bool());
         let message = crate::structured_clone::encode_message(s, a.get(1), options)?;
         // As a dedicated worker's postMessage: past the budget, wait for the
         // browser thread to take what is queued. One message may exceed it alone.
@@ -459,7 +523,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             std::thread::sleep(Duration::from_millis(1));
         }
         let queued = Queued::new(shared.clone(), size);
-        up(&p, SwUp::PostToClient { client, message, queued });
+        up(&p, SwUp::PostToClient { client, message, reserved_only, queued });
         Ok(s.undefined())
     })?;
     native.set_atom("postToClient", post.value())?;
@@ -474,6 +538,40 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("done", done.value())?;
+    let p_bg = poster.clone();
+    let bg_done = s.function("bgFetchDone", move |s, _, a| {
+        let reg_id = a.get(0).to_number()? as u64;
+        let id = a.get(1).to_string()?;
+        up(&p_bg, SwUp::BackgroundFetchDone { reg_id, id });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("bgFetchDone", bg_done.value())?;
+    native.set_atom(
+        "makeBackgroundFetchRegistration",
+        s.function("makeBackgroundFetchRegistration", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let ctor = crate::navigator_extras::member(s, &page, "makeBackgroundFetchRegistration")?;
+            ctor.as_object()
+                .ok_or(JsError::ContextDestroyed)?
+                .call(None, &[a.get(0)])
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "makeBackgroundFetchRecord",
+        s.function("makeBackgroundFetchRecord", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let ctor = crate::navigator_extras::member(s, &page, "makeBackgroundFetchRecord")?;
+            ctor.as_object()
+                .ok_or(JsError::ContextDestroyed)?
+                .call(None, &[a.get(0)])
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "makeBgResponse",
+        s.function("makeBgResponse", |s, _, a| crate::service_worker::make_bg_response(s, &a))?.value(),
+    )?;
     let observe = s.function("observeFetch", |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         PENDING.with(|pending| {
@@ -590,14 +688,16 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("setRouterTiming", router_fn.value())?;
-    let race_fn = s.function("startRace", |s, _, a| {
+    let p_race = poster.clone();
+    let race_fn = s.function("startRace", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         PENDING.with(|pending| {
             let mut pending = pending.borrow_mut();
             let Some(job) = pending.get_mut(&key).filter(|job| job.race.is_none()) else { return };
             let Some(request) = job.request.clone() else { return };
             let Some(sink) = job.sink.take() else { return };
-            let race = Race::new(sink, job.router_timing.clone());
+            let (race, tee) = Race::new(sink, job.router_timing.clone(), version, key, p_race.clone());
+            RACE_BUFFERS.with(|rb| rb.borrow_mut().insert(key, tee));
             job.net.fetch_with_id(job.id, request, race.network_sink());
             job.sink = Some(race.worker_sink());
             job.race = Some(race);
@@ -605,6 +705,51 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("startRace", race_fn.value())?;
+    let take_race_fn = s.function("takeRaceResponse", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let ready = RACE_BUFFERS.with(|rb| {
+            let mut rb = rb.borrow_mut();
+            let Some(buffer) = rb.get(&key) else {
+                return Some(Err("No pending race network request for fetch event".to_owned()));
+            };
+            if buffer.lock().unwrap_or_else(PoisonError::into_inner).done.is_some() {
+                let buf = rb.remove(&key).expect("checked");
+                Some(buffer_to_response(s, &buf, "race network"))
+            } else {
+                RACE_WAITERS.with(|rw| {
+                    rw.borrow_mut().insert(key);
+                });
+                None
+            }
+        });
+        match ready {
+            Some(Ok(response)) => {
+                let out = s.object();
+                out.set_atom("ready", s.boolean(true))?;
+                out.set_atom("ok", s.boolean(true))?;
+                out.set_atom("response", response)?;
+                Ok(out.value())
+            }
+            Some(Err(msg)) => {
+                let out = s.object();
+                out.set_atom("ready", s.boolean(true))?;
+                out.set_atom("ok", s.boolean(false))?;
+                out.set_atom("error", s.string(&msg))?;
+                Ok(out.value())
+            }
+            None => Ok(s.null()),
+        }
+    })?;
+    native.set_atom("takeRaceResponse", take_race_fn.value())?;
+    let drop_race_fn = s.function("dropRaceResponse", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let waiting = RACE_WAITERS.with(|rw| rw.borrow().contains(&key));
+        if !waiting {
+            RACE_BUFFERS.with(|rb| rb.borrow_mut().remove(&key));
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("dropRaceResponse", drop_race_fn.value())?;
     let p = poster.clone();
     let start_preload = s.function("startPreload", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
@@ -616,33 +761,21 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             let buffer = Arc::new(Mutex::new(PreloadBuffer::default()));
             let (sink_buffer, poster) = (buffer.clone(), p.clone());
             let sink: ResponseSink = Box::new(move |event| {
-                let finished = {
-                    let mut buffer = sink_buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                    match event {
-                        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
-                        ResponseEvent::Response(head) => {
-                            buffer.head = Some(head);
-                            false
-                        }
-                        ResponseEvent::Data(bytes) => {
-                            buffer.body.push(bytes);
-                            false
-                        }
-                        ResponseEvent::Finished { .. } => {
-                            buffer.done = Some(Ok(()));
-                            true
-                        }
-                        ResponseEvent::Failed(error) => {
-                            buffer.done = Some(Err(error.to_string()));
-                            true
-                        }
-                    }
-                };
-                if finished {
+                if record_buffer_event(&sink_buffer, &event) {
                     poster(Box::new(move || deliver(version, SwUp::PreloadDone(key))));
                 }
             });
             PRELOADS.with(|preloads| preloads.borrow_mut().insert(key, buffer));
+            let sink = match crate::target::page_of(s) {
+                Ok(page) => crate::resource_timing::timed_sink(
+                    &page,
+                    crate::resource_timing::Initiator::Navigation,
+                    &request.url,
+                    false,
+                    sink,
+                ),
+                Err(_) => sink,
+            };
             job.net.fetch_with_id(job.net.next_request_id(), request, sink);
             true
         });
@@ -689,9 +822,24 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("failFetch", fail.value())?;
+    let mark_fetch_start = s.function("markFetchStart", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        PENDING.with(|p| {
+            if let Some(job) = p.borrow().get(&key) {
+                let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                rt.fetch_start = Some(std::time::Instant::now());
+            }
+        });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("markFetchStart", mark_fetch_start.value())?;
     native.set_atom(
         "makeContentIndex",
         crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makeContentIndex")?,
+    )?;
+    native.set_atom(
+        "makePushManager",
+        crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makePushManager")?,
     )?;
     let info = s.object();
     info.set_atom("scope", s.string(&start.scope))?;
@@ -732,24 +880,20 @@ fn preload_request(navigation: &Request, header: &str) -> Option<Request> {
     Some(request)
 }
 
-/// The navigation preload request of job `key` ended (the browser thread told the worker): its
-/// `Response` (a network error rejects `preloadResponse`) goes to the glue.
-pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
-    let Some(buffer) = PRELOADS.with(|p| p.borrow_mut().remove(&key)) else { return };
+fn buffer_to_response<'s>(
+    s: &Scope<'s>,
+    buffer: &Arc<Mutex<PreloadBuffer>>,
+    label: &str,
+) -> Result<Value<'s>, String> {
     let (head, body, done) = {
         let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
         (buffer.head.take(), std::mem::take(&mut buffer.body), buffer.done.take())
     };
-    let failure = |message: &str| call(s, "preloadFailed", &[s.number(key as f64), s.string(message)]);
-    // Service Worker "handle fetch": `preloadResponse` settles when the response's headers are in; a body
-    // that breaks afterwards (a chunked encoding cut short) fails the reading of the body, never the
-    // promise. The body kept is what arrived before the error.
     let (Some(head), Some(_)) = (head, done.clone()) else {
-        failure(&match done {
-            Some(Err(error)) => format!("The service worker navigation preload request failed with network error: {error}"),
-            _ => "The service worker navigation preload request failed with network error: no response".to_owned(),
+        return Err(match done {
+            Some(Err(error)) => format!("The service worker {label} request failed with network error: {error}"),
+            _ => format!("The service worker {label} request failed with network error: no response"),
         });
-        return;
     };
     let kind = match head.kind {
         ResponseKind::Basic => "basic",
@@ -771,9 +915,8 @@ pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
     };
     let body = (!matches!(head.kind, ResponseKind::OpaqueRedirect) || !body.is_empty()).then_some(body);
     let internal_head = (head.kind == ResponseKind::OpaqueRedirect).then_some((head.status.as_u16(), internal_headers));
-    // The preload response's own Cross-Origin-Resource-Policy travels with it (checked where it is used).
     let corp = head.headers.get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    match crate::response::stored_with_internal_head(
+    crate::response::stored_with_internal_head(
         s,
         corp.as_deref(),
         kind,
@@ -785,9 +928,35 @@ pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
         head.timing.timing_allow_failed,
         body,
         internal_head.as_ref(),
-    ) {
+        None,
+    )
+    .map_err(|_| format!("The service worker {label} response could not be made"))
+}
+
+/// The navigation preload request of job `key` ended (the browser thread told the worker): its
+/// `Response` (a network error rejects `preloadResponse`) goes to the glue.
+pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
+    let Some(buffer) = PRELOADS.with(|p| p.borrow_mut().remove(&key)) else { return };
+    match buffer_to_response(s, &buffer, "navigation preload") {
         Ok(response) => call(s, "preloadDone", &[s.number(key as f64), response]),
-        Err(_) => failure("The service worker navigation preload response could not be made"),
+        Err(message) => call(s, "preloadFailed", &[s.number(key as f64), s.string(&message)]),
+    }
+}
+
+/// The race network request of job `key` ended: if the handler called `fetch(event.request)`,
+/// settle its promise with the shared network response (otherwise clean up if not waiting).
+pub(crate) fn race_ready(s: &Scope<'_>, key: u64) {
+    let waiting = RACE_WAITERS.with(|rw| rw.borrow_mut().remove(&key));
+    if !waiting {
+        return;
+    }
+    let Some(buffer) = RACE_BUFFERS.with(|p| p.borrow_mut().remove(&key)) else {
+        call(s, "raceFailed", &[s.number(key as f64), s.string("The service worker race network request failed")]);
+        return;
+    };
+    match buffer_to_response(s, &buffer, "race network") {
+        Ok(response) => call(s, "raceDone", &[s.number(key as f64), response]),
+        Err(message) => call(s, "raceFailed", &[s.number(key as f64), s.string(&message)]),
     }
 }
 
@@ -1079,11 +1248,21 @@ fn respond_head(
     // An opaque response hides its headers and URL from script; the ones it came with decide the
     // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
-    if let Some((corp, source_url)) = info.source.as_ref().filter(|_| kind == ResponseKind::Opaque) {
+    let mut report_first_url: Option<pyro_net::Url> = None;
+    if let Some((corp, source_url, first_url)) = info.source.as_ref().filter(|_| kind == ResponseKind::Opaque) {
         if let Some(value) = corp.as_deref().and_then(|c| HeaderValue::from_str(c).ok()) {
             headers.insert(HeaderName::from_static("cross-origin-resource-policy"), value);
         }
         checked = pyro_net::Url::parse(source_url).ok();
+        report_first_url = first_url
+            .as_deref()
+            .and_then(|u| pyro_net::Url::parse(u).ok())
+            .or_else(|| checked.clone());
+    } else if let Some((_, source_url, first_url)) = info.source.as_ref() {
+        report_first_url = first_url
+            .as_deref()
+            .and_then(|u| pyro_net::Url::parse(u).ok())
+            .or_else(|| pyro_net::Url::parse(source_url).ok());
     }
     // Fetch "main fetch": a service worker response whose URL differs from the request's must pass
     // the request's CSP check (as a redirect, ignoring path components), and a no-cors request's
@@ -1093,7 +1272,24 @@ fn respond_head(
             sink(ResponseEvent::Failed(NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into())));
             return false;
         }
-        if let Err(error) = pyro_net::client::corp_check(&request, url, &headers) {
+        // HTML COEP/DIP `credentialless`: an opaque response loaded with credentials (e.g. by an
+        // `unsafe-none` service worker) must still satisfy `Cross-Origin-Resource-Policy`.
+        let credentialless_upgrade = kind == ResponseKind::Opaque
+            && !info.credentialless_opaque
+            && request.defaults.embedder_policy == pyro_net::EmbedderPolicy::Credentialless;
+        let corp_request = if credentialless_upgrade || (report_first_url.is_some() && request.defaults.corp_report.is_some()) {
+            let mut adjusted = request.clone();
+            if credentialless_upgrade {
+                adjusted.defaults.embedder_policy = pyro_net::EmbedderPolicy::RequireCorp;
+            }
+            if let (Some(first), Some(report)) = (report_first_url, adjusted.defaults.corp_report.as_mut()) {
+                report.first_url = Some(first);
+            }
+            Some(adjusted)
+        } else {
+            None
+        };
+        if let Err(error) = pyro_net::client::corp_check(corp_request.as_ref().unwrap_or(&request), url, &headers) {
             sink(ResponseEvent::Failed(error));
             return false;
         }
@@ -1110,11 +1306,21 @@ fn respond_head(
         .and_then(|v| v.to_str().ok())
         .map(pyro_net::parse_content_type)
         .unwrap_or_default();
+    let mut multipart_boundary = pyro_net::extract_mime_boundary(&headers);
     // A navigation's document (and an opaque subresource's MIME check) uses the internal response's MIME.
     if navigation || kind == ResponseKind::Opaque {
         if let Some((internal_mime, internal_charset)) = &info.internal_mime {
             mime = internal_mime.clone();
             charset = internal_charset.clone();
+        }
+        if multipart_boundary.is_none() {
+            if let Some(internal) = &info.internal_headers {
+                multipart_boundary = internal
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    .filter_map(|(_, v)| pyro_net::parse_content_type_boundary(v))
+                    .last();
+            }
         }
     }
     // Timing-Allow-Origin check for filtered (opaque / CORS) responses returned by a service worker.
@@ -1157,6 +1363,7 @@ fn respond_head(
         headers,
         mime,
         charset,
+        multipart_boundary,
         redirected,
         from_cache: false,
         from_prefetch_cache: false,
@@ -1195,6 +1402,57 @@ pub(crate) fn registration_state(s: &Scope<'_>, json: &str, update_found: bool) 
 
 pub(crate) fn lifecycle(s: &Scope<'_>, kind: Lifecycle) {
     call_event(s, if kind == Lifecycle::Install { "install" } else { "activate" }, &[]);
+}
+
+pub(crate) fn background_fetch_event(s: &Scope<'_>, payload: crate::service_worker::BgFetchEventPayload) {
+    let build = (|| -> JsResult<(Value<'_>, Value<'_>)> {
+        let meta = s.object();
+        meta.set_atom("regId", s.number(payload.reg_id as f64))?;
+        meta.set_atom("id", s.string(&payload.id))?;
+        meta.set_atom("eventType", s.string(&payload.event_type))?;
+        meta.set_atom("uploadTotal", s.number(payload.upload_total as f64))?;
+        meta.set_atom("uploaded", s.number(payload.uploaded as f64))?;
+        meta.set_atom("downloadTotal", s.number(payload.download_total as f64))?;
+        meta.set_atom("downloaded", s.number(payload.downloaded as f64))?;
+        meta.set_atom("result", s.string(&payload.result))?;
+        meta.set_atom("failureReason", s.string(&payload.failure_reason))?;
+
+        fn make_headers<'a>(s: &Scope<'a>, pairs: &[(String, String)]) -> JsResult<Value<'a>> {
+            let mut list = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let p = s.array(&[s.string(k), s.string(v)])?;
+                list.push(p.value());
+            }
+            Ok(s.array(&list)?.value())
+        }
+
+        let mut recs = Vec::with_capacity(payload.records.len());
+        for rec in &payload.records {
+            let item = s.object();
+            item.set_atom("reqUrl", s.string(&rec.req_url))?;
+            item.set_atom("reqMethod", s.string(&rec.req_method))?;
+            item.set_atom("reqHeaders", make_headers(s, &rec.req_headers)?)?;
+            let req_body = match &rec.req_body {
+                Some(bytes) => crate::encoding::uint8_array(s, bytes)?,
+                None => s.null(),
+            };
+            item.set_atom("reqBody", req_body)?;
+            item.set_atom("ok", s.boolean(rec.ok))?;
+            item.set_atom("aborted", s.boolean(rec.aborted))?;
+            item.set_atom("resUrl", s.string(&rec.res_url))?;
+            item.set_atom("resStatus", s.number(f64::from(rec.res_status)))?;
+            item.set_atom("resStatusText", s.string(&rec.res_status_text))?;
+            item.set_atom("resKind", s.string(&rec.res_kind))?;
+            item.set_atom("resHeaders", make_headers(s, &rec.res_headers)?)?;
+            item.set_atom("resBody", crate::encoding::uint8_array(s, &rec.res_body)?)?;
+            recs.push(item.value());
+        }
+        Ok((meta.value(), s.array(&recs)?.value()))
+    })();
+    match build {
+        Ok((meta, recs)) => call_event(s, "dispatchBackgroundFetch", &[meta, recs]),
+        Err(err) => s.report_exception(&err),
+    }
 }
 
 pub(crate) fn reply(s: &Scope<'_>, id: u64, result: Result<String, (String, String)>) {
@@ -1355,7 +1613,14 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         }
     }
     let is_navigation = request.mode == pyro_net::RequestMode::Navigate;
+    let body_from_stream = request.body_from_stream;
     let preload = job.preload.clone();
+    {
+        let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+        if rt.fetch_start.is_none() {
+            rt.fetch_start = Some(std::time::Instant::now());
+        }
+    }
     let key = next_key();
     let (client, resulting) = (job.client_id.clone(), job.resulting_client_id.clone());
     job.dispatched = true;
@@ -1365,6 +1630,7 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         let job = s.object();
         job.set_atom("id", s.number(key as f64))?;
         job.set_atom("request", value)?;
+        job.set_atom("bodyFromStream", s.boolean(body_from_stream))?;
         job.set_atom("clientId", s.string(&client))?;
         job.set_atom("resultingClientId", s.string(&resulting))?;
         job.set_atom("isNavigation", s.boolean(is_navigation))?;
@@ -1400,6 +1666,8 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     }
     // Navigation preloads belong to a fetch job; `tear_down` drops them with the job table.
     drop(PRELOADS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_BUFFERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_WAITERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
     NEXT_KEY.set(1);
     None
 }

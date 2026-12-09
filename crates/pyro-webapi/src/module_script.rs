@@ -15,7 +15,10 @@ use pyro_js::{JsError, JsResult, ModuleRequest, ModuleType, Scope};
 /// request's module type. `None` when it does, else the TypeError message.
 pub fn mime_error(ty: ModuleType, mime: &str, url: &str) -> Option<String> {
     let (ok, expected) = match ty {
-        ModuleType::JavaScript => (pyro_net::is_javascript_mime(mime), "a JavaScript"),
+        ModuleType::JavaScript => (
+            pyro_net::is_javascript_mime(mime) || mime.eq_ignore_ascii_case("application/wasm"),
+            "a JavaScript",
+        ),
         ModuleType::Json => (pyro_net::is_json_mime(mime), "a JSON"),
         ModuleType::Css => (mime == "text/css", "a CSS"),
         // HTML creates a text module from any successful response MIME.
@@ -38,6 +41,20 @@ pub fn mime_error(ty: ModuleType, mime: &str, url: &str) -> Option<String> {
         );
     }
     Some(message)
+}
+
+/// HTML "fetch a single module script": check the response MIME type and return
+/// the UTF-8 module script text (synthesizing the ES module wrapper when the
+/// response is `application/wasm`).
+pub fn decode_module_source(ty: ModuleType, mime: &str, body: &[u8], url: &str) -> Result<String, String> {
+    let essence = pyro_net::parse_content_type(mime).0;
+    if let Some(e) = mime_error(ty, &essence, url) {
+        return Err(e);
+    }
+    if ty == ModuleType::JavaScript && essence.eq_ignore_ascii_case("application/wasm") {
+        return Ok(crate::wasm_esm::transpile(body));
+    }
+    Ok(utf8_decode(body))
 }
 
 /// Encoding "UTF-8 decode", which module scripts of every type use whatever

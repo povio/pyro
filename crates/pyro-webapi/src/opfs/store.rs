@@ -129,28 +129,43 @@ impl LockMode {
     }
 }
 
+struct FileLock {
+    id: u64,
+    mode: LockMode,
+    owner: crate::page::BfCacheOwner,
+}
+
+static NEXT_LOCK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct File {
     bytes: Vec<u8>,
     mtime: i64,
-    lock: Option<(LockMode, usize)>,
+    locks: Vec<FileLock>,
 }
 
 impl File {
-    fn acquire(&mut self, mode: LockMode) -> Result<()> {
-        match &mut self.lock {
-            None => self.lock = Some((mode, 1)),
-            Some((current, count)) if *current == mode && mode.shared() => *count += 1,
-            Some(_) => return Err(Error::Locked),
+    fn acquire(&mut self, id: u64, mode: LockMode, owner: crate::page::BfCacheOwner) -> Result<()> {
+        let compatible = |existing: LockMode| existing == mode && mode.shared();
+        if self.locks.iter().any(|l| !compatible(l.mode) && !l.owner.is_in_bfcache()) {
+            return Err(Error::Locked);
         }
+        for l in &self.locks {
+            if !compatible(l.mode) {
+                l.owner.evict_if_bfcached("opfs");
+            }
+        }
+        self.locks.retain(|l| compatible(l.mode));
+        self.locks.push(FileLock { id, mode, owner });
         Ok(())
     }
 
-    fn release(&mut self) {
-        match &mut self.lock {
-            Some((_, 1)) => self.lock = None,
-            Some((_, count)) => *count -= 1,
-            None => unreachable!("each live lease holds a file lock"),
-        }
+    fn release(&mut self, id: u64) {
+        self.locks.retain(|l| l.id != id);
+    }
+
+    fn evict_bfcached_and_is_locked(&mut self) -> bool {
+        self.locks.retain(|l| !l.owner.evict_if_bfcached("opfs"));
+        !self.locks.is_empty()
     }
 }
 
@@ -168,7 +183,7 @@ impl Entry {
     fn new(kind: Kind) -> Self {
         let data = match kind {
             Kind::Directory => Data::Directory(BTreeSet::new()),
-            Kind::File => Data::File(File { bytes: Vec::new(), mtime: now_ms(), lock: None }),
+            Kind::File => Data::File(File { bytes: Vec::new(), mtime: now_ms(), locks: Vec::new() }),
         };
         Self { data, uuid: None }
     }
@@ -349,22 +364,26 @@ impl Tree {
         if ancestor || descendant { Err(Error::Locked) } else { Ok(()) }
     }
 
-    fn prepare_remove(&self, path: Path, kind: Option<Kind>, recursive: bool) -> Result<Plan> {
+    fn prepare_remove(&mut self, path: Path, kind: Option<Kind>, recursive: bool) -> Result<Plan> {
         self.check_reservation(&path)?;
         let entry = self
             .entries
             .get(&path)
             .filter(|entry| kind.is_none_or(|kind| entry.kind() == kind))
             .ok_or(Error::Missing)?;
+        let non_empty_dir =
+            !path.is_empty() && !recursive && matches!(&entry.data, Data::Directory(children) if !children.is_empty());
+        if non_empty_dir {
+            return Err(Error::InvalidModification);
+        }
         let mut deleted = Vec::new();
-        for (key, entry) in self.entries.range(path.clone()..).take_while(|(key, _)| key.starts_with(&path)) {
-            if matches!(&entry.data, Data::File(file) if file.lock.is_some()) {
-                return Err(Error::Locked);
+        for (key, entry) in self.entries.range_mut(path.clone()..).take_while(|(key, _)| key.starts_with(&path)) {
+            if let Data::File(file) = &mut entry.data {
+                if file.evict_bfcached_and_is_locked() {
+                    return Err(Error::Locked);
+                }
             }
             deleted.push(key.clone());
-        }
-        if !path.is_empty() && !recursive && matches!(&entry.data, Data::Directory(children) if !children.is_empty()) {
-            return Err(Error::InvalidModification);
         }
         Ok(Plan::Remove { path, deleted })
     }
@@ -641,15 +660,17 @@ impl Handle {
         tree.check_reservation(&source)?;
         match self.kind {
             Kind::File => {
-                if tree.file_mut(&source)?.lock.is_some() {
+                if tree.file_mut(&source)?.evict_bfcached_and_is_locked() {
                     return Err(Error::Locked);
                 }
             }
             Kind::Directory => {
                 tree.dir_mut(&source)?;
-                for (_, entry) in tree.entries.range(source.clone()..).take_while(|(k, _)| k.starts_with(&source)) {
-                    if matches!(&entry.data, Data::File(file) if file.lock.is_some()) {
-                        return Err(Error::Locked);
+                for (_, entry) in tree.entries.range_mut(source.clone()..).take_while(|(k, _)| k.starts_with(&source)) {
+                    if let Data::File(file) = &mut entry.data {
+                        if file.evict_bfcached_and_is_locked() {
+                            return Err(Error::Locked);
+                        }
                     }
                 }
             }
@@ -663,11 +684,14 @@ impl Handle {
         target.push(new_name.unwrap_or(old_name).to_owned());
         tree.check_reservation(&target)?;
         if source != target {
-            if let Some(entry) = tree.entries.get(&target) {
-                match (&self.kind, &entry.data) {
+            if let Some(entry) = tree.entries.get_mut(&target) {
+                match (&self.kind, &mut entry.data) {
                     (Kind::Directory, _) | (_, Data::Directory(_)) => return Err(Error::InvalidModification),
-                    (Kind::File, Data::File(file)) if file.lock.is_some() => return Err(Error::Locked),
-                    (Kind::File, Data::File(_)) => {}
+                    (Kind::File, Data::File(file)) => {
+                        if file.evict_bfcached_and_is_locked() {
+                            return Err(Error::Locked);
+                        }
+                    }
                 }
             }
         }
@@ -704,16 +728,31 @@ impl Handle {
         tree.file_mut(&lock(&self.path)).map(|_| ())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn writable(&self, keep: bool, exclusive: bool) -> Result<Lease> {
+        self.writable_with_owner(keep, exclusive, crate::page::BfCacheOwner::None)
+    }
+
+    pub(crate) fn writable_with_owner(
+        &self,
+        keep: bool,
+        exclusive: bool,
+        owner: crate::page::BfCacheOwner,
+    ) -> Result<Lease> {
         let mode = if exclusive { LockMode::Exclusive } else { LockMode::Siloed };
-        self.open(mode, Some(keep))
+        self.open(mode, Some(keep), owner)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sync(&self, mode: Mode) -> Result<Lease> {
-        self.open(LockMode::Sync(mode), None)
+        self.sync_with_owner(mode, crate::page::BfCacheOwner::None)
     }
 
-    fn open(&self, mode: LockMode, keep: Option<bool>) -> Result<Lease> {
+    pub(crate) fn sync_with_owner(&self, mode: Mode, owner: crate::page::BfCacheOwner) -> Result<Lease> {
+        self.open(LockMode::Sync(mode), None, owner)
+    }
+
+    fn open(&self, mode: LockMode, keep: Option<bool>, owner: crate::page::BfCacheOwner) -> Result<Lease> {
         if self.kind != Kind::File {
             return Err(Error::WrongKind);
         }
@@ -729,14 +768,16 @@ impl Handle {
         } else {
             None
         };
+        let lock_id = NEXT_LOCK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = tree.file_mut(&path)?;
-        file.acquire(mode)?;
+        file.acquire(lock_id, mode, owner)?;
         let pending = keep.map(|copy| if copy { file.bytes.clone() } else { Vec::new() });
         tree.staged += size as u64;
         Ok(Lease {
             tree: self.tree.clone(),
             origin: self.origin.clone(),
             path,
+            lock_id,
             mode,
             pending,
             reservation,
@@ -884,6 +925,7 @@ pub(crate) struct Lease {
     tree: Arc<Mutex<Tree>>,
     origin: Arc<str>,
     path: Path,
+    lock_id: u64,
     mode: LockMode,
     pending: Option<Vec<u8>>,
     reservation: Option<Reservation>,
@@ -1054,7 +1096,7 @@ impl Lease {
         tree.staged -= pending.as_ref().map_or(0, |b| b.len() as u64);
         let mut reservation = self.reservation.take();
         if let Ok(file) = tree.file_mut(&self.path) {
-            file.release();
+            file.release(self.lock_id);
         }
         if !commit {
             return Ok(());

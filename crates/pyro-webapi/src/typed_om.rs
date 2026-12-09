@@ -83,8 +83,13 @@ pub(crate) fn attribute_style_map<'s>(s: &Scope<'s>, page: &Rc<PageDom>, element
 }
 
 /// `CSSStyleRule.styleMap`: the map of the rule's declaration block `style`.
-pub(crate) fn declaration_map<'s>(s: &Scope<'s>, page: &Rc<PageDom>, style: Value<'s>) -> JsResult<Value<'s>> {
-    MODULE.helper(s, page, "declarationMap", &[style])
+pub(crate) fn declaration_map<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    style: Value<'s>,
+    private_only: bool,
+) -> JsResult<Value<'s>> {
+    MODULE.helper(s, page, "declarationMap", &[style, s.boolean(private_only)])
 }
 
 /// `element.computedStyleMap()`.

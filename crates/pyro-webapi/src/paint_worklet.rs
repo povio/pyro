@@ -534,6 +534,7 @@ impl Settle {
                 "TypeError" => Some(pyro_js::JsError::Type(msg.into()).to_value(&cs)),
                 "RangeError" => Some(pyro_js::JsError::Range(msg.into()).to_value(&cs)),
                 "ReferenceError" => Some(pyro_js::JsError::Reference(msg.into()).to_value(&cs)),
+                "AbortError" => Some(pyro_js::JsError::dom("AbortError", &msg).to_value(&cs)),
                 _ => None,
             }
         });
@@ -613,11 +614,8 @@ pub fn force_graph_fallback_for_tests(on: bool) {
     FORCE_GRAPH_FALLBACK.set(on);
 }
 
-/// `CSS.paintWorklet`: the realm's paint `Worklet` in a secure context, else none.
+/// `CSS.paintWorklet`: the realm's paint `Worklet`.
 pub(crate) fn paint_worklet<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Value<'s>>> {
-    if !crate::secure_context::secure(s, page) {
-        return Ok(None);
-    }
     MODULE.module(s, page)?.get("paintWorklet").map(Some)
 }
 

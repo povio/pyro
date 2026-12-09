@@ -685,6 +685,19 @@ fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Mark
     })
 }
 
+/// pyro: the default `::marker` text of a `list-item` (`content: normal`).
+pub(super) fn default_marker_text(doc: &BaseDocument, item: NodeId, styles: &style::properties::ComputedValues) -> Option<String> {
+    let number = doc.list_item_numbers.0.get(&item).copied().unwrap_or(1);
+    let list_style_type = styles.get_list_style_type();
+    let marker = custom_counter_marker(doc, item, list_style_type, number)
+        .or_else(|| marker_for_style(list_style_type, number))?;
+    Some(match marker {
+        Marker::Char(c) => c.to_string(),
+        Marker::String(s) => s,
+        Marker::Image { .. } => return None,
+    })
+}
+
 // Override the font to our specific bullet font when rendering bullets
 fn font_for_bullet_style(list_style_type: &ListStyleType) -> Option<FontFamily<'static>> {
     if list_style_type.0.is_bullet() {

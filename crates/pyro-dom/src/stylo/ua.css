@@ -218,11 +218,7 @@ option {
     cursor: default;
 }
 
-/* Not rendered (Chrome: no box; its getComputedStyle says inline). */
-source,
-track {
-    display: none;
-}
+/* pyro: `source` and `track` are not hidden (HTML § 15.3.1): they compute `inline` and render no box. */
 
 /* To ensure http://www.w3.org/TR/REC-html40/struct/dirlang.html#style-bidi:
  *
@@ -572,8 +568,8 @@ table:-moz-table-border-nonzero>th {
     border-style: inset;
 }
 
-/* collapse only if rules are really specified */
-table[rules]:not([rules="none" i], [rules=""]) {
+/* HTML §15.3.9 tables: collapse borders whenever rules attribute is present and non-empty */
+table[rules]:not([rules=""]) {
     border-collapse: collapse;
 }
 
@@ -1036,6 +1032,11 @@ iframe:fullscreen {
     overlay: auto;
 }
 
+::backdrop {
+    position: fixed;
+    inset: 0;
+}
+
 :fullscreen::backdrop {
     position: fixed;
     inset: 0;
@@ -1304,6 +1305,10 @@ dialog:popover-open {
 /* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete
    transition of it keeps an element there past its removal). Not `!important` as in the spec:
    the sampled transition values rank below important declarations here. */
+*|*:not(:modal):not(:popover-open):not(:fullscreen) {
+    overlay: none !important;
+}
+
 dialog:modal, :popover-open {
     overlay: auto;
 }

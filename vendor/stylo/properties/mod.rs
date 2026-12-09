@@ -812,6 +812,10 @@ fn parse_non_custom_property_declaration_value_into(
             cssparser::Token::Ident(ident) => {
                 if let Ok(wk) = CSSWideKeyword::from_ident(ident)
                     && input.expect_exhausted().is_ok()
+                    && !matches!(
+                        context.property_declaration_context.property_id(),
+                        Some(PropertyIdRef::NonCustom(id)) if id == LonghandId::PageOrientation.into()
+                    )
                 {
                     parsed_wide_keyword(declarations, wk);
                     let _ = input.seen_arbitrary_substitution_functions();

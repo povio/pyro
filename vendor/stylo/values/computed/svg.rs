@@ -72,6 +72,6 @@ impl Default for SVGOpacity {
     }
 }
 
-/// `none | <length [0,∞]> | <number [0,∞]>`
+/// `none | <length [0,∞]>`
 pub type SVGPathLength =
-    generic::GenericSVGPathLength<crate::values::computed::NonNegativeLengthOrNumber>;
+    generic::GenericSVGPathLength<crate::values::computed::NonNegativeLength>;

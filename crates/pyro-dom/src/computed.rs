@@ -125,6 +125,7 @@ pub fn is_length_property(name: &str) -> bool {
             | "font-size"
             | "letter-spacing"
             | "word-spacing"
+            | "path-length"
             | "text-indent"
             | "border-top-width"
             | "border-right-width"

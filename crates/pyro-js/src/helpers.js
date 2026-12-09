@@ -25,6 +25,9 @@
   const reflectGOPD = Reflect.getOwnPropertyDescriptor;
   const reflectDefine = Reflect.defineProperty;
   const reflectDelete = Reflect.deleteProperty;
+  const reflectGetPrototypeOf = Reflect.getPrototypeOf;
+  const reflectSetPrototypeOf = Reflect.setPrototypeOf;
+  const reflectIsExtensible = Reflect.isExtensible;
   const ProxyC = Proxy;
   const reflectPreventExtensions = Reflect.preventExtensions;
   const reflectConstruct = Reflect.construct;
@@ -387,6 +390,16 @@
     populated,
     hooks,
     DOMException,
+    // Returns GetFunctionRealm(target)'s Object.prototype without re-reading target.prototype,
+    // handling BoundFunction exotic objects (whose wrapper object lives in the binding realm).
+    newTargetRealmProto(target) {
+      const probe = new ProxyC(target, {
+        get(t, k, r) {
+          return k === 'prototype' ? undefined : reflectGet(t, k, r);
+        },
+      });
+      return getPrototypeOf(reflectConstruct(O, [], probe));
+    },
     // Every interface of a new realm in one call (realm.rs install_classes):
     // `names` are the interface names separated by newlines, `data` an
     // Int32Array of [parent index or -1, constructor length, flags] per
@@ -970,11 +983,22 @@
         return f;
       });
       // The cross-origin Location: `href` to set, `replace()`, nothing else.
+      // When the proxy dynamically becomes same-origin-domain (`document.domain`),
+      // forward to the target window's real `Location`.
+      const realLoc = () => {
+        const w = window();
+        return w === null ? null : reflectGet(w, 'location', w);
+      };
       const crossLocation = (origin) => crossKept(origin, 'location', () => {
+        let locProxy;
         const location = () => reflectGet(standIn, 'location', standIn);
         const replace = (url) => { const l = location(); apply(reflectGet(l, 'replace', l), l, [url]); };
         named(replace, 'replace', 1);
-        const setHref = (v) => { const l = location(); reflectSet(l, 'href', v, l); };
+        const setHref = function (v) {
+          if (this !== locProxy) throw new TypeError('Illegal invocation');
+          const l = location();
+          reflectSet(l, 'href', v, l);
+        };
         named(setHref, 'set href', 1);
         const keys = () => ['href', 'replace', 'then', toStringTag, symbolHasInstance, symbolIsConcatSpreadable];
         const describe = (k) => {
@@ -983,20 +1007,72 @@
           if (undefinedNames(k)) return data(undefined, false);
           return deny(k);
         };
-        return new ProxyC(objectCreate(null), {
+        locProxy = new ProxyC(objectCreate(null), {
           __proto__: null,
-          get(t, k) { const d = describe(k); if ('value' in d) return d.value; return deny(k); },
-          set(t, k, v) { if (k === 'href') { setHref(v); return true; } return deny(k); },
-          has(t, k) { describe(k); return true; },
-          deleteProperty(t, k) { return deny(k); },
-          defineProperty(t, k) { return deny(k); },
-          getOwnPropertyDescriptor(t, k) { return describe(k); },
-          ownKeys() { return keys(); },
-          getPrototypeOf() { return null; },
-          setPrototypeOf(t, v) { return v === null; },
-          isExtensible() { return true; },
-          preventExtensions() { return false; },
+          get(t, k, r) {
+            const l = realLoc();
+            if (l !== null) {
+              const v = reflectGet(l, k, r === locProxy ? l : r);
+              return typeof v === 'function' ? new ProxyC(v, { __proto__: null, apply: (f, ta, args) => apply(f, ta === locProxy ? l : ta, args) }) : v;
+            }
+            const d = describe(k);
+            if ('value' in d) return d.value;
+            return deny(k);
+          },
+          set(t, k, v, receiver) {
+            const l = realLoc();
+            if (l !== null) return reflectSet(l, k, v, receiver === locProxy ? l : receiver);
+            if (k === 'href') { apply(setHref, receiver, [v]); return true; }
+            return deny(k);
+          },
+          has(t, k) {
+            const l = realLoc();
+            if (l !== null) return reflectHas(l, k);
+            describe(k);
+            return true;
+          },
+          deleteProperty(t, k) {
+            const l = realLoc();
+            if (l !== null) return reflectDelete(l, k);
+            return deny(k);
+          },
+          defineProperty(t, k, d) {
+            const l = realLoc();
+            if (l !== null) return reflectDefine(l, k, d);
+            return deny(k);
+          },
+          getOwnPropertyDescriptor(t, k) {
+            const l = realLoc();
+            if (l !== null) {
+              const d = reflectGOPD(l, k);
+              if (d !== undefined && !d.configurable) d.configurable = true;
+              return d;
+            }
+            return describe(k);
+          },
+          ownKeys() {
+            const l = realLoc();
+            if (l !== null) return reflectOwnKeys(l);
+            return keys();
+          },
+          getPrototypeOf() {
+            const l = realLoc();
+            return l !== null ? reflectGetPrototypeOf(l) : null;
+          },
+          setPrototypeOf(t, v) {
+            const l = realLoc();
+            return l !== null ? reflectSetPrototypeOf(l, v) : v === null;
+          },
+          isExtensible() {
+            const l = realLoc();
+            return l !== null ? reflectIsExtensible(l) : true;
+          },
+          preventExtensions() {
+            const l = realLoc();
+            return l !== null ? reflectPreventExtensions(l) : false;
+          },
         });
+        return locProxy;
       });
       // The getter and setter pair kept per (origin, key), described afresh.
       const accessors = ({ get, set }) => ({ __proto__: null, describe: () => ({ __proto__: null, get, set, enumerable: false, configurable: true }) });
@@ -1015,7 +1091,11 @@
             named(get, 'get ' + k, 0);
             let set;
             if (k === 'location') {
-              set = (v) => { const l = reflectGet(standIn, 'location', standIn); reflectSet(l, 'href', v, l); };
+              set = function (v) {
+                if (this !== proxy) throw new TypeError('Illegal invocation');
+                const l = reflectGet(standIn, 'location', standIn);
+                reflectSet(l, 'href', v, l);
+              };
               named(set, 'set location', 1);
             }
             return { __proto__: null, get, set };
@@ -1057,7 +1137,13 @@
           if (k === 'top' || k === 'parent') return reflectGet(standIn, k, standIn);
           if (SELF[k]) return proxy;
           if (w === null) return k in expandos ? expandos[k] : fromStandIn(k);
-          if (k === 'opener') return fromStandIn(k);
+          if (k === 'opener') {
+            if (w !== null && reflectHas(w, k)) {
+              const desc = reflectGOPD(w, k);
+              if (desc && 'value' in desc) return desc.value;
+            }
+            return fromStandIn(k);
+          }
           if (isIndex(k)) {
             const c = child(k);
             if (c !== undefined) {
@@ -1071,19 +1157,32 @@
           if (coop[0] === true && value !== undefined && isIndex(k)) note('indexed');
           return wrap(value, window);
         },
-        set(t, k, v) {
+        set(t, k, v, receiver) {
           const w = target();
           if (k === 'location') note(k);
           if (isCross(w)) {
             if (k === 'location') {
+              if (receiver !== proxy) throw new TypeError('Illegal invocation');
               const l = reflectGet(standIn, 'location', standIn);
               return reflectSet(l, 'href', v, l);
             }
             return deny(k);
           }
           if (isIndex(k)) return false;
-          // `opener` and `location` keep the stand-in's state too.
-          if (k === 'opener' || k === 'location') return reflectSet(standIn, k, v, standIn);
+          // `opener` keeps the stand-in's state too; `location` only while there is no live Window.
+          if (w === null && k === 'opener' && v !== null) {
+            reflectSet(standIn, k, v, standIn);
+            return reflectSet(expandos, k, v, expandos);
+          }
+          if (w !== null && k === 'opener') {
+            if (v === null) {
+              try {
+                reflectSet(standIn, k, v, standIn);
+              } catch (_) {}
+            }
+            return reflectSet(w, k, v, w);
+          }
+          if (k === 'opener' || (k === 'location' && w === null)) return reflectSet(standIn, k, v, standIn);
           if (w === null) return reflectSet(expandos, k, v, expandos);
           return reflectSet(w, k, v, w);
         },

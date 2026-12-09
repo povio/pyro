@@ -1470,9 +1470,6 @@ pub(crate) fn cursor_images(style: &style::properties::ComputedValues) -> Vec<st
 }
 
 pub(crate) fn shape_image(style: &style::properties::ComputedValues) -> &[style::values::computed::Image] {
-    if style.get_box().float == style::computed_values::float::T::None {
-        return &[];
-    }
     match &style.get_box().shape_outside {
         style::values::computed::basic_shape::ShapeOutside::Image(image) => std::slice::from_ref(image),
         _ => &[],
@@ -1567,9 +1564,9 @@ mod shape_image_tests {
 
     #[test]
     fn shape_images_load_with_cors_apart_from_other_images() {
-        // Not a float: shape-outside does not apply, nothing is fetched.
+        // Even when not a float, shape-outside: url(...) fetches in CORS mode (WPT fetch-request-css-images).
         let (_, net, _) = doc_with("shape-outside: url(http://other.test/a.svg)");
-        assert!(net.requests().is_empty(), "{:?}", net.requests());
+        assert_eq!(net.requests(), vec![("http://other.test/a.svg".to_string(), true)]);
 
         // An image of that URL already loaded without CORS (an `<img>`'s) does not stand in.
         let url = Some("http://other.test/a.svg");

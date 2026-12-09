@@ -155,17 +155,18 @@ pub(crate) fn progress_bounded(timing: &Timing, local: f64, rate: f64, (at_start
     let backwards = rate < 0.0;
     let before_active = timing.delay.min(end).max(0.0);
     let active_after = (timing.delay + active).min(end).max(0.0);
-    let at = |a: f64, b: f64| if at_start || at_end { (a - b).abs() < 1e-9 } else { a == b };
-    let phase_before = local < before_active || (backwards && at(local, before_active) && !at_start);
-    let phase_after =
-        !phase_before && (local > active_after || (!backwards && at(local, active_after) && !at_end));
+    let at = |a: f64, b: f64| if at_start || at_end { (a - b).abs() < 1e-5 } else { a == b };
+    let at_start_hit = at_start && at(local, before_active);
+    let at_end_hit = at_end && at(local, active_after);
+    let phase_before = (local < before_active && !at_start_hit) || (backwards && at(local, before_active) && !at_start);
+    let phase_after = !phase_before && ((local > active_after && !at_end_hit) || (!backwards && at(local, active_after) && !at_end));
     let active_time = if phase_before {
         match timing.fill {
             Fill::Backwards | Fill::Both => (local - timing.delay).max(0.0),
             _ => return None,
         }
     } else if !phase_after {
-        local - timing.delay
+        (local - timing.delay).min(active).max(0.0)
     } else {
         match timing.fill {
             Fill::Forwards | Fill::Both => (local - timing.delay).min(active).max(0.0),
@@ -269,7 +270,7 @@ fn scroll_time(page: &PageDom, r: &ScrollRef) -> Option<f64> {
         return None;
     }
     let layout = page.try_layout()?;
-    let (offset, start, end) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset)?;
+    let (offset, start, end, _) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset)?;
     if end > start {
         Some((offset - start) / (end - start) * 100.0)
     } else if r.subject.is_some() {
@@ -281,15 +282,22 @@ fn scroll_time(page: &PageDom, r: &ScrollRef) -> Option<f64> {
 
 /// Whether the scroll position of `r`'s timeline is at the start or the end of its scroll range
 /// (a view progress timeline's end is not known here: false).
-fn scroll_bounds(page: &PageDom, r: &ScrollRef) -> (bool, bool) {
+fn scroll_bounds(page: &PageDom, r: &ScrollRef, s: &Scripted) -> (bool, bool) {
     if r.inactive {
         return (false, false);
     }
     let Some(layout) = page.try_layout() else { return (false, false) };
-    let Some((offset, _, end)) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset) else {
+    let Some((offset, _, _, scroll_max)) = layout.style().timeline_state(r.source, r.subject, r.pseudo, r.axis, r.inset) else {
         return (false, false);
     };
-    (offset <= 0.0, r.subject.is_none() && offset >= end)
+    let duration = s.timing.duration.max(0.0);
+    let active = if duration == 0.0 || s.timing.iterations == 0.0 { 0.0 } else { duration * s.timing.iterations };
+    let end = (s.timing.delay + active + s.timing.end_delay).max(0.0);
+    let active_after = (s.timing.delay + active).min(end).max(0.0);
+    let unclamped = scroll_time(page, r).and_then(|tt| Some((tt - s.start?) * s.rate));
+    let at_start = offset <= 0.0 || (s.rate == -1.0 && offset >= scroll_max);
+    let at_end = offset >= scroll_max && unclamped.is_none_or(|u| u <= active_after + 1e-5);
+    (at_start, at_end)
 }
 
 impl Scripted {
@@ -322,10 +330,14 @@ pub(crate) enum Pseudo {
     PickerIcon,
     /// pyro: a `<select>`'s `::picker(select)`.
     PickerSelect,
+    /// pyro: an element's `::first-letter`.
+    FirstLetter,
+    /// pyro: an element's `::first-line`.
+    FirstLine,
 }
 
 impl Pseudo {
-    /// animations.js's code: 0 none, 1 `::marker`, 2 `::before`, 3 `::after`, 4 `::backdrop`, 5 `::checkmark`, 6 `::picker-icon`, 7 `::picker(select)`.
+    /// animations.js's code: 0 none, 1 `::marker`, 2 `::before`, 3 `::after`, 4 `::backdrop`, 5 `::checkmark`, 6 `::picker-icon`, 7 `::picker(select)`, 8 `::first-letter`, 9 `::first-line`.
     pub(crate) fn from_code(code: f64) -> Pseudo {
         match code as i32 {
             1 => Pseudo::Marker,
@@ -335,6 +347,8 @@ impl Pseudo {
             5 => Pseudo::Checkmark,
             6 => Pseudo::PickerIcon,
             7 => Pseudo::PickerSelect,
+            8 => Pseudo::FirstLetter,
+            9 => Pseudo::FirstLine,
             _ => Pseudo::None,
         }
     }
@@ -347,6 +361,9 @@ impl Pseudo {
             Some(pyro_dom::style::PseudoElement::After) => Pseudo::After,
             Some(pyro_dom::style::PseudoElement::Marker) => Pseudo::Marker,
             Some(pyro_dom::style::PseudoElement::PickerSelect) => Pseudo::PickerSelect,
+            Some(pyro_dom::style::PseudoElement::Backdrop) => Pseudo::Backdrop,
+            Some(pyro_dom::style::PseudoElement::FirstLetter) => Pseudo::FirstLetter,
+            Some(pyro_dom::style::PseudoElement::FirstLine) => Pseudo::FirstLine,
         }
     }
 
@@ -486,6 +503,7 @@ pub(crate) fn keyframes(frames: Vec<(f64, Option<String>, Option<String>, String
                 easing: easing.filter(|e| e != "linear"),
                 composite: composite.as_deref().and_then(Composite::parse),
                 declarations,
+                attr_tainted: false,
             })
             .collect(),
     })
@@ -584,6 +602,8 @@ impl Builder {
             Level::Current => e.current.push(effect),
             Level::Marker => e.marker.push(effect),
             Level::Backdrop => e.backdrop.push(effect),
+            Level::FirstLetter => e.first_letter.push(effect),
+            Level::FirstLine => e.first_line.push(effect),
             Level::Checkmark => e.checkmark.push(effect),
             Level::PickerIcon => e.picker_icon.push(effect),
             Level::PseudoTransition(i) => e.pseudos[i].transitions.push(effect),
@@ -605,6 +625,10 @@ enum Level {
     Marker,
     /// pyro: in effect on the element's `::backdrop` (`ElementAnimations::backdrop`).
     Backdrop,
+    /// pyro: in effect on the element's `::first-letter` (`ElementAnimations::first_letter`).
+    FirstLetter,
+    /// pyro: in effect on the element's `::first-line` (`ElementAnimations::first_line`).
+    FirstLine,
     /// pyro: in effect on an `<option>`'s `::checkmark` (`ElementAnimations::checkmark`).
     Checkmark,
     /// pyro: in effect on a `<select>`'s `::picker-icon` (`ElementAnimations::picker_icon`).
@@ -918,12 +942,27 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             _ => longhand_impact(t.name()),
         });
         // An effect script gave the object replaces the transition's.
-        let (el, keyframes) = match overrides.get(&t.id()) {
-            Some(s) if !s.keyframes.frames.is_empty() => (s.el.unwrap_or(t.el()), s.keyframes.clone()),
-            _ => (t.el(), keyframes),
+        let (el, keyframes, composite, iteration_accumulate) = match overrides.get(&t.id()) {
+            Some(s) if s.replaced_keyframes || !s.keyframes.frames.is_empty() => (
+                s.el.unwrap_or(t.el()),
+                s.keyframes.clone(),
+                s.composite,
+                if s.iteration_accumulate { p.iteration } else { 0 },
+            ),
+            Some(s) => (
+                t.el(),
+                keyframes,
+                s.composite,
+                if s.iteration_accumulate { p.iteration } else { 0 },
+            ),
+            None => (t.el(), keyframes, Composite::Replace, 0),
         };
-        // On the element's `::before`/`::after`/`::picker(select)`: at its transitions level.
+        if keyframes.frames.is_empty() {
+            continue;
+        }
+        // On the element's `::before`/`::after`/`::backdrop`/`::picker(select)`: at its transitions level.
         let level = match Pseudo::of(t.pseudo()) {
+            Pseudo::Backdrop => Level::Backdrop,
             Pseudo::PickerSelect => Level::PickerTransition,
             p => match p.generated_index() {
                 Some(i) => Level::PseudoTransition(i),
@@ -935,8 +974,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             progress: p.progress,
             before: p.before,
             easing,
-            composite: Composite::Replace,
-            iteration_accumulate: 0,
+            composite,
+            iteration_accumulate,
             timeline: None,
         };
         visit(el, level, effect);
@@ -1032,7 +1071,10 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             None => (t.local_ms(now), 1.0, own_timing, t.is_paused()),
         };
         let Some(local) = clock.local(&timing, local, rate) else { continue };
-        let bounds = overrides.get(&t.id()).and_then(|s| s.scroll.as_ref()).map_or((false, false), |r| scroll_bounds(page, r));
+        let bounds = overrides
+            .get(&t.id())
+            .and_then(|s| s.scroll.as_ref().map(|r| scroll_bounds(page, r, s)))
+            .unwrap_or((false, false));
         let Some((p, level)) = in_effect_or_current_bounded(&timing, local, rate, settled, bounds) else { continue };
         let moves = p.moving && !held;
         motion.add(moves, remaining_ms(&timing, local, rate), || match overrides.get(&t.id()) {
@@ -1079,6 +1121,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             (Pseudo::None, level) => level,
             (Pseudo::Marker, Level::Animation) => Level::Marker,
             (Pseudo::Backdrop, Level::Animation) => Level::Backdrop,
+            (Pseudo::FirstLetter, Level::Animation) => Level::FirstLetter,
+            (Pseudo::FirstLine, Level::Animation) => Level::FirstLine,
             (Pseudo::Checkmark, Level::Animation) => Level::Checkmark,
             (Pseudo::PickerIcon, Level::Animation) => Level::PickerIcon,
             (Pseudo::PickerSelect, Level::Animation) => Level::PickerAnimation,
@@ -1095,7 +1139,7 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         let Some(el) = s.el else { continue };
         let Some(local) = s.current_on(page, now) else { continue };
         let Some(local) = clock.local(&s.timing, local, s.rate) else { continue };
-        let bounds = s.scroll.as_ref().map_or((false, false), |r| scroll_bounds(page, r));
+        let bounds = s.scroll.as_ref().map_or((false, false), |r| scroll_bounds(page, r, s));
         let Some((p, level)) = in_effect_or_current_bounded(&s.timing, local, s.rate, settled, bounds) else { continue };
         // (One on a progress-based timeline moves with scrolling: the stamp follows the scroll.)
         let moves = p.moving && s.hold.is_none() && s.rate != 0.0 && s.scroll.is_none();
@@ -1114,6 +1158,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             (Pseudo::None, level) => level,
             (Pseudo::Marker, Level::Animation) => Level::Marker,
             (Pseudo::Backdrop, Level::Animation) => Level::Backdrop,
+            (Pseudo::FirstLetter, Level::Animation) => Level::FirstLetter,
+            (Pseudo::FirstLine, Level::Animation) => Level::FirstLine,
             (Pseudo::Checkmark, Level::Animation) => Level::Checkmark,
             (Pseudo::PickerIcon, Level::Animation) => Level::PickerIcon,
             (Pseudo::PickerSelect, Level::Animation) => Level::PickerAnimation,
@@ -1128,6 +1174,13 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             }
         }
         visit(el, level, effect);
+    }
+    // pyro: a moving transform (or other box-moving value) of an anchor moves what is positioned
+    // by it, which can change that box's size (`position-area`): where anchor positioning is in
+    // use, such motion is observed by a ResizeObserver as well (WPT css-anchor-position
+    // `transform-010` to `-017`).
+    if motion.geometry && !motion.resizing && page.layout.try_borrow().is_ok_and(|layout| layout.style().has_anchor_sources()) {
+        motion.resizing = true;
     }
     motion
 }
@@ -1310,6 +1363,29 @@ impl Source {
         let state = &page.animation_events;
         let (_, transitions) = state.try_timelines()?;
         if transitions.is_empty() { return None }
+        if let (Some(dom), Some(layout)) = (page.dom.try_borrow().ok(), page.try_layout()) {
+            if let Some(effects) = replaced_transition_effects(
+                state,
+                &transitions,
+                el,
+                pseudo,
+                self.now(&page),
+                Some(&page),
+                layout.style(),
+                &dom,
+                true,
+            ) {
+                let base = match pseudo {
+                    Some(p) => layout.style().pseudo_style(&dom, el, p, true)?,
+                    None => layout.style().stylo_style(&dom, el)?,
+                };
+                let cascaded = layout.style().cascade_transition_effects(el, pseudo, &base, &effects)?;
+                if pyro_dom::stylo::serialize(&base, longhand)? != pyro_dom::stylo::serialize(&cascaded, longhand)? {
+                    return Some(pyro_dom::animation::TransitionValue::Style(cascaded));
+                }
+                return None;
+            }
+        }
         let mut font_size = None;
         let mut line_height = None;
         let mut root_font_size = None;
@@ -1370,18 +1446,28 @@ impl Source {
                             if !pyro_dom::animation::is_inherited_longhand(&cur_style, prop) {
                                 return None;
                             }
-                            let next_el = match cur_pseudo {
-                                Some(_) => cur_el,
-                                None => pyro_dom::style::flat_tree_parent_element_id(&dom, cur_el)?,
+                            let (next_el, next_pseudo) = match cur_pseudo {
+                                Some(_) => (cur_el, None),
+                                None => {
+                                    let parent = pyro_dom::style::flat_tree_parent_element_id(&dom, cur_el)?;
+                                    if dom.is_select_dropdown_box(parent) && !dom.is_select_invoker_descendant(parent, cur_el) {
+                                        (parent, Some(pyro_dom::style::PseudoElement::PickerSelect))
+                                    } else {
+                                        (parent, None)
+                                    }
+                                }
                             };
                             if let Some(t) = transitions.iter().rev().find(|t| {
-                                t.is_live() && t.el() == next_el && t.pseudo().is_none() && matches_prop(t, prop)
+                                t.is_live() && t.el() == next_el && t.pseudo() == next_pseudo && matches_prop(t, prop)
                             }) {
                                 return Some(t);
                             }
-                            cur_style = style_engine.stylo_style(&dom, next_el)?;
+                            cur_style = match next_pseudo {
+                                Some(p) => style_engine.pseudo_style(&dom, next_el, p, false)?,
+                                None => style_engine.stylo_style(&dom, next_el)?,
+                            };
                             cur_el = next_el;
-                            cur_pseudo = None;
+                            cur_pseudo = next_pseudo;
                         }
                     };
                     if components.is_none() {
@@ -1419,7 +1505,55 @@ impl Source {
                 }
             }
         }
-        let mut out = if font_size.is_some() || line_height.is_some() || root_font_size.is_some() {
+        let custom_chain = if include_font_dependencies && !longhand.starts_with("--")
+            && transitions.iter().any(|t| t.is_live() && t.name().starts_with("--"))
+        {
+            if let Ok(dom) = page.dom.try_borrow() {
+                let mut steps: Vec<(NodeId, Option<pyro_dom::style::PseudoElement>, Vec<(String, String, bool)>)> = Vec::new();
+                let mut cur = Some((el, pseudo));
+                let mut highest_non_empty = None;
+                while let Some((cur_el, cur_pseudo)) = cur {
+                    let mut vars: Vec<(String, String, bool)> = Vec::new();
+                    for t in transitions.iter().filter(|t| {
+                        t.is_live() && t.el() == cur_el && t.pseudo() == cur_pseudo && t.name().starts_with("--")
+                    }) {
+                        let sampled = match self.sample_timeline(&page, t) {
+                            Some(pyro_dom::animation::TransitionValue::Text(val)) => Some((val, false)),
+                            Some(pyro_dom::animation::TransitionValue::TaintedText(val)) => Some((val, true)),
+                            _ => None,
+                        };
+                        if let Some((val, tainted)) = sampled {
+                            if let Some((_, existing, existing_tainted)) = vars.iter_mut().find(|(n, _, _)| n == t.name()) {
+                                *existing = val;
+                                *existing_tainted = tainted;
+                            } else {
+                                vars.push((t.name().to_owned(), val, tainted));
+                            }
+                        }
+                    }
+                    if !vars.is_empty() {
+                        highest_non_empty = Some(steps.len());
+                    }
+                    steps.push((cur_el, cur_pseudo, vars));
+                    cur = match cur_pseudo {
+                        Some(_) => Some((cur_el, None)),
+                        None => pyro_dom::style::flat_tree_parent_element_id(&dom, cur_el).map(|p| (p, None)),
+                    };
+                }
+                if let Some(top) = highest_non_empty {
+                    steps.truncate(top + 1);
+                    steps.reverse();
+                    steps
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut out = if !custom_chain.is_empty() || font_size.is_some() || line_height.is_some() || root_font_size.is_some() {
             let sampled = |timeline| match self.sample_timeline(&page, timeline) {
                 Some(pyro_dom::animation::TransitionValue::Style(style)) => Some(style),
                 _ => None,
@@ -1427,10 +1561,18 @@ impl Source {
             let size = font_size.and_then(sampled);
             let line = line_height.and_then(sampled);
             let root_size = root_font_size.and_then(sampled);
-            if size.is_some() || line.is_some() || root_size.is_some() {
+            if !custom_chain.is_empty() || size.is_some() || line.is_some() || root_size.is_some() {
                 let layout = page.try_layout()?;
                 let dom = page.dom.try_borrow().ok()?;
-                layout.style().sampled_font_style(&dom, el, pseudo, longhand, size.as_deref(), line.as_deref(), root_size.as_deref())
+                if !custom_chain.is_empty() {
+                    layout.style().sampled_transition_style(
+                        &dom, el, pseudo, longhand, &custom_chain, size.as_deref(), line.as_deref(), root_size.as_deref(),
+                    )
+                } else {
+                    layout.style().sampled_font_style(
+                        &dom, el, pseudo, longhand, size.as_deref(), line.as_deref(), root_size.as_deref(),
+                    )
+                }
             } else { None }
         } else { None };
         if out.is_none() {
@@ -1498,7 +1640,12 @@ pub(crate) fn sample_timeline_with(
     // browser, whose timeline time moves only at frames.
     let scripted = state.scripted.try_borrow().ok()?;
     let (sample, easing) = if let Some(effect) = scripted.values().find(|effect| effect.css == Some(t.id())) {
-        if effect.el != Some(el) || effect.pseudo != Pseudo::of(pseudo) || effect.scroll.is_some() || !effect.keyframes.frames.is_empty() {
+        if effect.el != Some(el)
+            || effect.pseudo != Pseudo::of(pseudo)
+            || effect.scroll.is_some()
+            || effect.replaced_keyframes
+            || !effect.keyframes.frames.is_empty()
+        {
             return None;
         }
         (progress(&effect.timing, effect.current(now)?, effect.rate)?, Some(effect.easing.as_deref().unwrap_or("linear")))
@@ -1512,6 +1659,107 @@ pub(crate) fn sample_timeline_with(
         (progress(&transition_timing(t), local, 1.0)?, Some(t.easing().unwrap_or("ease")))
     };
     pyro_dom::animation::transition_value(longhand, before, after, sample.progress, sample.before, easing, au_per_dev_px)
+}
+
+/// Live CSS transition effects on `(el, pseudo)` when any of them has script-replaced keyframes
+/// (`KeyframeEffect.setKeyframes`). `None` when none has replaced keyframes so callers can take the
+/// fast single-property path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replaced_transition_effects(
+    state: &crate::animation_events::State,
+    transitions: &[crate::animation_events::Timeline],
+    el: NodeId,
+    pseudo: Option<pyro_dom::style::PseudoElement>,
+    now: f64,
+    page: Option<&PageDom>,
+    style: &pyro_dom::style::StyleEngine,
+    dom: &pyro_dom::Dom,
+    require_same_after: bool,
+) -> Option<Vec<Effect>> {
+    let scripted = state.scripted.try_borrow().ok()?;
+    let removed = state.effect_removed.try_borrow().ok()?;
+    let target_pseudo = Pseudo::of(pseudo);
+    let targets_slot = |t: &crate::animation_events::Timeline, ov: Option<&Scripted>| {
+        let ov_el = ov.and_then(|s| s.el).unwrap_or_else(|| t.el());
+        let ov_pseudo = ov.map(|s| s.pseudo).unwrap_or_else(|| Pseudo::of(t.pseudo()));
+        ov_el == el && ov_pseudo == target_pseudo
+    };
+    let any_replaced = transitions.iter().any(|t| {
+        if !t.is_live() || t.has_ended() || removed.contains(&t.id()) {
+            return false;
+        }
+        let ov = scripted.values().find(|s| s.css == Some(t.id()));
+        targets_slot(t, ov) && ov.is_some_and(|s| s.replaced_keyframes || !s.keyframes.frames.is_empty())
+    });
+    if !any_replaced {
+        return None;
+    }
+    let current_style = if require_same_after {
+        let current = match pseudo {
+            None => style.stylo_style(dom, el),
+            Some(p) => style.pseudo_style(dom, el, p, false),
+        };
+        current.map(|c| match style.anchor_used(el) {
+            Some(px) => pyro_dom::animation::with_anchor_px(&c, &px, |_| true).unwrap_or(c),
+            None => c,
+        })
+    } else {
+        None
+    };
+    let mut effects = Vec::new();
+    for t in transitions.iter().filter(|t| t.is_live() && !t.has_ended() && !removed.contains(&t.id())) {
+        let ov = scripted.values().find(|s| s.css == Some(t.id()));
+        if !targets_slot(t, ov) {
+            continue;
+        }
+        let (p, easing, composite, iteration_accumulate, keyframes) = if let Some(s) = ov {
+            let local = match page {
+                Some(page) => s.current_on(page, now),
+                None => s.current(now),
+            };
+            let Some(local) = local else { continue };
+            let Some(p) = progress(&s.timing, local, s.rate) else { continue };
+            let keyframes = if s.replaced_keyframes || !s.keyframes.frames.is_empty() {
+                s.keyframes.clone()
+            } else {
+                let Some(kf) = t.keyframes() else { continue };
+                kf
+            };
+            if keyframes.frames.is_empty() {
+                continue;
+            }
+            (
+                p,
+                s.easing.clone(),
+                s.composite,
+                if s.iteration_accumulate { p.iteration } else { 0 },
+                keyframes,
+            )
+        } else {
+            if now - t.start_ms() >= t.delay_ms + t.duration_ms {
+                continue;
+            }
+            if let (Some(current), Some((_, after))) = (&current_style, t.styles.as_ref()) {
+                if !pyro_dom::animation::same_computed_value(t.name(), current, after) {
+                    continue;
+                }
+            }
+            let local = ((now - t.start_ms()) / FRAME_MS).floor().max(0.0) * FRAME_MS;
+            let Some(p) = progress(&transition_timing(t), local, 1.0) else { continue };
+            let Some(keyframes) = t.keyframes() else { continue };
+            (p, Some(Arc::from(t.easing().unwrap_or("ease"))), Composite::Replace, 0, keyframes)
+        };
+        effects.push(Effect {
+            keyframes: Keyframes::Text(keyframes),
+            progress: p.progress,
+            before: p.before,
+            easing,
+            composite,
+            iteration_accumulate,
+            timeline: None,
+        });
+    }
+    Some(effects)
 }
 
 impl PageDom {

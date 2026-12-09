@@ -357,10 +357,11 @@ where
         if mode.get().is_some() { mode.set(Some(true)); true } else { false }
     }) {
         dest.write_str("-0")?;
-    } else if unit.is_empty()
-        && REPARSE_SIGNED_ZERO.with(|mode| mode.get().is_some())
+    } else if ((unit.is_empty()
         && IN_EASING.with(|depth| depth.get() > 0)
-        && IN_CALCULATION.with(|depth| depth.get() == 0)
+        && IN_CALCULATION.with(|depth| depth.get() == 0))
+        || unit == "dppx")
+        && REPARSE_SIGNED_ZERO.with(|mode| mode.get().is_some())
         && !six_digits_give_back(v)
     {
         // pyro: for reparsing, a `cubic-bezier()` number at full precision where six significant

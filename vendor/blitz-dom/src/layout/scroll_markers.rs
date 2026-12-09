@@ -83,8 +83,23 @@ impl Node {
         self.element_data()?.scroll()
     }
 
+    /// pyro: the element's `::scroll-button()` boxes in `[block-start, inline-start, inline-end, block-end]` order.
+    pub fn scroll_buttons(&self) -> Option<[Option<NodeId>; 4]> {
+        self.scroll_pseudos().map(|p| p.buttons)
+    }
+
+    /// pyro: the element's `::scroll-marker` box.
+    pub fn scroll_marker(&self) -> Option<NodeId> {
+        self.scroll_pseudos()?.marker
+    }
+
+    /// pyro: the element's `::scroll-marker-group` box.
+    pub fn scroll_marker_group(&self) -> Option<NodeId> {
+        self.scroll_pseudos()?.group
+    }
+
     /// pyro: the scroll pseudo-element this node is the box of, and its originating element.
-    pub(crate) fn scroll_pseudo(&self) -> Option<(PseudoElement, NodeId)> {
+    pub fn scroll_pseudo(&self) -> Option<(PseudoElement, NodeId)> {
         match self.data {
             NodeData::AnonymousBlock(ref data) => data.scroll()?.pseudo.clone(),
             _ => None,

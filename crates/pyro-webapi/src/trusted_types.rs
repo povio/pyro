@@ -168,12 +168,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     natives.set_atom("createParserOptions", create_options.value())?;
     // A violation's report delivery (csp_report), after its event: the violated policy's
     // `report-uri` (not a `<meta>` policy's) or `report-to`. Args: policy text, report-only,
-    // from a `<meta>`, directive, blocked, sample. Workers send none yet
-    // (their report delivery belongs with the worker CSP hooks).
+    // from a `<meta>`, directive, blocked, sample.
     let deliver = s.function("deliverReport", |s, _this, a| {
-        if crate::worker_scope::is_worker(s) {
-            return Ok(s.undefined());
-        }
         if let Ok(page) = crate::target::page_of(s) {
             let text = |i: usize| crate::util::dom_string(a.get(i));
             let violation = crate::csp_report::Violation {
@@ -233,6 +229,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                             return Err(eval_refused(s, eval_error.as_ref()));
                         }
                     }
+                    crate::csp::note_eval_source_url(s, &text);
                     s.string(&text)
                 }
                 None => s.null(),
@@ -243,7 +240,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let code = crate::util::dom_string(a.get(1))?;
             let rest: Vec<Value<'_>> = a.iter().skip(2).collect();
             let Ok(page) = crate::target::page_of(s) else { return Ok(s.boolean(true)) };
-            Ok(s.boolean(can_compile(s, &page, &kind, &code, &rest)?))
+            let allowed = can_compile(s, &page, &kind, &code, &rest)?;
+            if allowed && (kind == "eval" || kind == "function") {
+                crate::csp::note_eval_source_url(s, &code);
+            }
+            Ok(s.boolean(allowed))
         })?;
         s.set_compile_strings_hooks(code_for_eval, can_compile_fn);
         if let Ok(page) = crate::target::page_of(s) {

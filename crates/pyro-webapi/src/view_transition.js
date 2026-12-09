@@ -14,6 +14,7 @@
   const states = new WeakMap();
   // The running transition of each scope (a document or an element).
   const active = new WeakMap();
+  const live = new Set();
   const pending = new Map();
   let pumpQueued = false;
 
@@ -78,9 +79,14 @@
     unmark(st);
     st.phase = 'done';
     if (active.get(st.scope) === st.self) active.delete(st.scope);
+    live.delete(st);
     st.finished.resolve();
   }
   function capture(st) {
+    if (st.scope === st.root && st.scope.ownerDocument && st.scope === st.scope.ownerDocument.documentElement) {
+      skip(st, new DOMException('Transition scope became the document element', 'InvalidStateError'));
+      return false;
+    }
     if (captureValid(st.root, st.phase === 'pending-capture', false, st.scope)) return true;
     skip(st, new DOMException('Cannot capture view transition state', 'InvalidStateError'));
     return false;
@@ -229,6 +235,7 @@
     st.phase = 'done';
     if (st.timer !== null) { clearTimeoutFn.call(global, st.timer); st.timer = null; }
     if (active.get(st.scope) === st.self) active.delete(st.scope);
+    live.delete(st);
     if (!st.readySettled) { st.readySettled = true; st.ready.reject(reason); }
     // A document that is not fully active runs no tasks: its callback runs
     // from a microtask so `finished` still settles.
@@ -338,6 +345,7 @@
     const prior = active.get(scope);
     if (prior !== undefined) skip(states.get(prior), abortError('Old view transition aborted by new view transition.'));
     active.set(scope, self);
+    live.add(st);
     if (hidden) {
       skip(st, new DOMException('Document is hidden', 'InvalidStateError'));
       return self;
@@ -394,6 +402,7 @@
     st.admitted = captureValid(root, false, false, scope, true);
     if (!st.admitted) return null;
     active.set(scope, st.self);
+    live.add(st);
     return st.self;
   }
   // The old state, once `pageswap`'s listeners ran: false when script skipped the transition or the
@@ -412,6 +421,7 @@
     typeSetOwners.set(st.types, st);
     markActive(st);
     active.set(scope, st.self);
+    live.add(st);
     return st.self;
   }
   // The inbound transition's update callback is done as soon as `pagereveal`'s listeners ran; the
@@ -424,5 +434,29 @@
     animate(st);
   }
 
-  return { start, startOutbound, captureOutbound, startInbound, revealed, ViewTransition, ViewTransitionTypeSet, active: scope => active.get(scope) || null };
+  function syncOne(st) {
+    if (!st || st.phase !== 'animating' || !st.runs) return;
+    syncGeometry(st.root, st.scope);
+    const entries = transitionAnimations(st.root, true);
+    st.runs.sync(entries === null ? [] : entries);
+    native.sample(st.root, st.runs.sample(), st.runs.scripted());
+  }
+
+  function syncSample(scope) {
+    if (scope === undefined) {
+      for (const st of live) syncOne(st);
+      return;
+    }
+    const self = active.get(scope);
+    if (self) syncOne(states.get(self));
+  }
+
+  function skipAll() {
+    for (const st of Array.from(live)) {
+      if (st.phase !== 'done') {
+        skip(st, abortError('Document is entering back-forward cache.'));
+      }
+    }
+  }
+  return { start, startOutbound, captureOutbound, startInbound, revealed, syncSample, skipAll, ViewTransition, ViewTransitionTypeSet, active: scope => active.get(scope) || null };
 })

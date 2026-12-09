@@ -58,16 +58,22 @@ pub(super) fn blocked(page: &PageDom, url: &Url) -> bool {
     page.cookie_blocking().is_some_and(|b| b.blocks(url))
 }
 
-fn query_url(page: &PageDom, mut creation: Url, option: Option<String>) -> JsResult<Url> {
+fn query_url(s: &Scope<'_>, page: &PageDom, mut creation: Url, option: Option<String>) -> JsResult<Url> {
     if let Some(option) = option {
         let dom = page.dom.borrow();
         let base = dom.document_base_url(page.document()).ok().and_then(|value| Url::parse(value).ok());
         let mut parsed = Url::options()
-            .base_url(base.as_ref())
+            .base_url(base.as_ref().or(Some(&creation)))
             .parse(&option)
             .map_err(|_| JsError::Type("Invalid CookieStore URL.".into()))?;
         parsed.set_fragment(None);
         creation.set_fragment(None);
+        if s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_some() {
+            if parsed.origin() != creation.origin() {
+                return Err(JsError::Type("The cookie URL must be same-origin with the service worker.".into()));
+            }
+            return Ok(parsed);
+        }
         if parsed != creation {
             return Err(JsError::Type("The cookie URL must match this environment's creation URL.".into()));
         }
@@ -163,7 +169,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             if first && name.is_none() && option.is_none() {
                 return Err(JsError::Type("CookieStore.get requires a cookie name or URL.".into()));
             }
-            let url = query_url(&page, creation, option)?;
+            let url = query_url(s, &page, creation, option)?;
             let partition = page.cookie_partition_key();
             let site = page.cookie_site_context();
             let net = network(&page)?;

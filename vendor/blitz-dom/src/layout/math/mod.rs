@@ -645,7 +645,7 @@ fn token_ink_extents(node: &Node, margin: &taffy::Rect<f32>) -> Option<(f32, f32
     use skrifa::instance::{LocationRef, Size as SkrifaSize};
     use skrifa::raw::TableProvider as _;
     let element = node.element_data()?;
-    if element.name.ns != ns!(mathml) || kind_by_name(&element.name.local) != Some(MathKind::Token) {
+    if element.name.ns != ns!(mathml) || !matches!(kind_by_name(&element.name.local), Some(MathKind::Token | MathKind::Operator)) {
         return None;
     }
     let inline = element.inline_layout_data.as_ref()?;

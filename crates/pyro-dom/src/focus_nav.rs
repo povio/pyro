@@ -44,8 +44,9 @@ impl Dom {
         let default_zero = if el.is_html() {
             match &*el.name.local {
                 "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea" => true,
-                // Permission elements are buttons: a tab stop (the user may focus them).
-                "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
+                // Permission elements and menu items default to tabIndex = 0.
+                "geolocation" | "install" | "usermedia" | "camera" | "microphone" | "menuitem"
+                | "menuitemcheckbox" | "menuitemradio" => true,
                 "summary" => self.is_details_summary(id),
                 _ => false,
             }
@@ -114,6 +115,25 @@ impl Dom {
     ) -> Option<NodeId> {
         FocusNavigation::new(self, Some(layout)).next(doc, current, backward, area)
     }
+
+    /// Tab traversal from `current`, placing `current` at `start_tabindex` in its scope's
+    /// tabindex order when `current` is an anchor left behind by removing a focused positive-tabindex node.
+    pub fn sequential_focus_target_with_tabindex(
+        &self,
+        doc: NodeId,
+        current: Option<NodeId>,
+        start_tabindex: Option<i32>,
+        backward: bool,
+        area: &dyn Fn(NodeId) -> bool,
+        layout: &crate::layout::Layout,
+    ) -> Option<NodeId> {
+        let mut nav = FocusNavigation::new(self, Some(layout));
+        nav.start_tabindex = current
+            .zip(start_tabindex)
+            .filter(|&(_, t)| t > 0)
+            .and_then(|(c, t)| self.check(c).ok().map(|i| (i, t)));
+        nav.next(doc, current, backward, area)
+    }
 }
 
 /// The reading-flow order of an element's children, as sequential
@@ -143,6 +163,10 @@ use style::values::computed::ReadingFlow;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use rustc_hash::FxHashMap;
 
+fn is_order_flow(flow: ReadingFlow) -> bool {
+    matches!(flow, ReadingFlow::GridOrder | ReadingFlow::GridLanesOrder)
+}
+
 /// Per-navigation readback. It expires before listeners can mutate the DOM or styles.
 struct FocusNavigation<'a> {
     dom: &'a Dom,
@@ -151,6 +175,9 @@ struct FocusNavigation<'a> {
     grid_contents: std::cell::RefCell<rustc_hash::FxHashSet<u32>>,
     /// Each radio group's tab stop, by member (one group scan per group).
     radio_targets: std::cell::RefCell<FxHashMap<u32, Option<u32>>>,
+    /// Virtual `(node_idx, positive_tabindex)` for a sequential-focus starting anchor
+    /// left behind when a focused element with positive `tabindex` was removed.
+    start_tabindex: Option<(u32, i32)>,
 }
 
 impl std::ops::Deref for FocusNavigation<'_> {
@@ -166,6 +193,7 @@ impl<'a> FocusNavigation<'a> {
             flows: Default::default(),
             grid_contents: Default::default(),
             radio_targets: Default::default(),
+            start_tabindex: None,
         }
     }
 
@@ -186,9 +214,10 @@ impl<'a> FocusNavigation<'a> {
                 let display = s.get_box().display;
                 match (s.get_position().reading_flow, display.inside()) {
                     (ReadingFlow::SourceOrder, DisplayInside::Flow) if display.outside() == DisplayOutside::Block => ReadingFlow::SourceOrder,
-                    (ReadingFlow::SourceOrder, DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid) => ReadingFlow::SourceOrder,
+                    (ReadingFlow::SourceOrder, DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) => ReadingFlow::SourceOrder,
                     (f @ (ReadingFlow::FlexFlow | ReadingFlow::FlexVisual), DisplayInside::Flex) => f,
                     (f @ (ReadingFlow::GridOrder | ReadingFlow::GridRows | ReadingFlow::GridColumns), DisplayInside::Grid) => f,
+                    (f @ (ReadingFlow::GridLanesOrder | ReadingFlow::GridLanesTrack | ReadingFlow::GridLanesFlow), DisplayInside::GridLanes) => f,
                     _ => ReadingFlow::Normal,
                 }
             });
@@ -196,10 +225,10 @@ impl<'a> FocusNavigation<'a> {
             break flow;
         };
         if contents.is_empty() { return result; }
-        let inherited = if result == ReadingFlow::GridOrder { result } else { ReadingFlow::Normal };
+        let inherited = if is_order_flow(result) { result } else { ReadingFlow::Normal };
         for item in contents {
             self.flows.borrow_mut().insert(item, inherited);
-            if inherited == ReadingFlow::GridOrder { self.grid_contents.borrow_mut().insert(item); }
+            if is_order_flow(inherited) { self.grid_contents.borrow_mut().insert(item); }
         }
         inherited
     }
@@ -216,7 +245,7 @@ impl<'a> FocusNavigation<'a> {
     }
 
     fn is_grid_contents(&self, i: u32) -> bool {
-        self.flow(i) == ReadingFlow::GridOrder && self.grid_contents.borrow().contains(&i)
+        is_order_flow(self.flow(i)) && self.grid_contents.borrow().contains(&i)
     }
 
     fn roots(&self, owner: u32) -> Vec<u32> {
@@ -272,20 +301,132 @@ impl<'a> FocusNavigation<'a> {
                 }
             }
         }
+        if matches!(flow, ReadingFlow::GridLanesTrack | ReadingFlow::GridLanesFlow) {
+            let container = self.id_of(owner);
+            if let (Some(style), Some(source)) = (layout.style().stylo_style(self.dom, container), layout.synced_geometry_source(self.dom)) {
+                use style::values::specified::position::GridLanesDirection;
+                let pos = style.get_position();
+                let is_rows = if pos.grid_lanes_direction.contains(GridLanesDirection::ROW) {
+                    true
+                } else if pos.grid_lanes_direction.contains(GridLanesDirection::COLUMN) {
+                    false
+                } else {
+                    matches!(pos.grid_template_columns, style::values::computed::GridTemplateComponent::None)
+                        && !matches!(pos.grid_template_rows, style::values::computed::GridTemplateComponent::None)
+                };
+                let wm = style.writing_mode;
+                let (is_x, reverse_coord) = match (is_rows, wm.is_vertical()) {
+                    (true, false) => (true, !wm.is_bidi_ltr()),
+                    (false, false) => (false, false),
+                    (false, true) => (true, !wm.is_vertical_lr()),
+                    (true, true) => (false, !wm.is_bidi_ltr()),
+                };
+                let items = source.grid_lanes_items(crate::snapshot::render_key(container));
+                if flow == ReadingFlow::GridLanesTrack {
+                    for it in items {
+                        let track = usize::from(if is_rows { it.row_start } else { it.column_start });
+                        let raw = if is_x { f64::from(it.x) } else { f64::from(it.y) };
+                        let coord = if reverse_coord { -raw } else { raw };
+                        let stack = ((coord * 16.0) + 1e7).clamp(0.0, usize::MAX as f64 - 1.0).round() as usize;
+                        placements.insert(it.key, (track, stack));
+                    }
+                } else {
+                    let mut entries: Vec<(u64, usize, f64, f64)> = items
+                        .into_iter()
+                        .map(|it| {
+                            let track = usize::from(if is_rows { it.row_start } else { it.column_start });
+                            let (pos, len) = if is_x {
+                                (f64::from(it.x), f64::from(it.width))
+                            } else {
+                                (f64::from(it.y), f64::from(it.height))
+                            };
+                            let (start, end) = if reverse_coord { (-(pos + len), -pos) } else { (pos, pos + len) };
+                            (it.key, track, start, end)
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| {
+                        a.1.cmp(&b.1)
+                            .then_with(|| a.2.total_cmp(&b.2))
+                            .then_with(|| a.3.total_cmp(&b.3))
+                    });
+                    // Partition placed items into across-track reading rows/columns using the 2/3-overlap rule.
+                    let mut remaining = entries;
+                    let mut rank = 0usize;
+                    let mut prev_end: Option<f64> = None;
+                    while !remaining.is_empty() {
+                        let mut row_start = f64::INFINITY;
+                        let mut row_end = f64::NEG_INFINITY;
+                        let mut last_track = None;
+                        for &(_, track, s, e) in &remaining {
+                            if last_track != Some(track) {
+                                last_track = Some(track);
+                                row_start = row_start.min(s);
+                                row_end = row_end.max(e);
+                            }
+                        }
+                        let region_start = prev_end.unwrap_or(row_start);
+                        let reg_len = row_end - region_start;
+                        let mut next_remaining = Vec::with_capacity(remaining.len());
+                        let mut row_taken = 0usize;
+                        let mut cur_track = None;
+                        let mut stop_track = false;
+                        for item in remaining {
+                            let (key, track, s, e) = item;
+                            if cur_track != Some(track) {
+                                cur_track = Some(track);
+                                stop_track = false;
+                            }
+                            let len = e - s;
+                            let overlap = (e.min(row_end) - s.max(row_start)).max(0.0);
+                            let in_row = len <= 0.0 || overlap * 3.0 >= len * 2.0 - 1e-4;
+                            if !stop_track && in_row {
+                                placements.insert(key, (rank, 0));
+                                rank += 1;
+                                row_taken += 1;
+                                if reg_len > 0.0 && (e - region_start) * 3.0 > reg_len * 2.0 + 1e-4 {
+                                    stop_track = true;
+                                }
+                            } else {
+                                next_remaining.push(item);
+                            }
+                        }
+                        if row_taken == 0 {
+                            let (best_idx, _) = next_remaining
+                                .iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| a.2.total_cmp(&b.2).then_with(|| a.1.cmp(&b.1)))
+                                .unwrap();
+                            let (key, _, _, e) = next_remaining.remove(best_idx);
+                            placements.insert(key, (rank, 0));
+                            rank += 1;
+                            prev_end = Some(e);
+                        } else {
+                            prev_end = Some(row_end);
+                        }
+                        remaining = next_remaining;
+                    }
+                }
+            }
+        }
         roots.sort_by_cached_key(|&i| {
             let id = self.id_of(i);
             let style = layout.style().stylo_style(self.dom, id);
-            if flow == ReadingFlow::GridOrder && style.as_ref().is_some_and(|s| s.get_box().display.inside() == DisplayInside::Contents) {
+            if is_order_flow(flow) && style.as_ref().is_some_and(|s| s.get_box().display.inside() == DisplayInside::Contents) {
                 if let Some((reading, order)) = self.contents_order(i, layout) { return (false, reading, (0, 0), order); }
             }
             let reading = style.as_ref().map_or(0, |s| s.get_position().reading_order);
             // CSS Display 4 reading-flow: a box out of the grid's flow (absolutely positioned) is
             // no grid item: it is visited after every item that is in flow, in DOM order within
             // its `reading-order` (its `order` does not place it).
-            let out_of_flow = flow == ReadingFlow::GridOrder
+            let out_of_flow = is_order_flow(flow)
                 && style.as_ref().is_some_and(|s| s.get_box().position.is_absolutely_positioned());
             let order = if flow == ReadingFlow::SourceOrder || out_of_flow { 0 } else { style.as_ref().map_or(0, |s| s.get_position().order) };
-            let position = placements.get(&crate::snapshot::render_key(id)).copied().unwrap_or_default();
+            let default_pos = if matches!(flow, ReadingFlow::GridLanesTrack | ReadingFlow::GridLanesFlow) {
+                (usize::MAX, usize::MAX)
+            } else {
+                (0, 0)
+            };
+            let position = placements.get(&crate::snapshot::render_key(id)).copied().unwrap_or(default_pos);
             (out_of_flow, reading, position, order)
         });
     }
@@ -293,7 +434,7 @@ impl<'a> FocusNavigation<'a> {
     fn is_scope_owner(&self, i: u32) -> bool {
         self.n(i).element().is_some_and(|e| e.shadow_root != NIL) || self.is_slot(i)
             || self.flow(i) != ReadingFlow::Normal || self.flow(self.n(i).parent) != ReadingFlow::Normal
-            || self.flow(self.flat_parent(i)) == ReadingFlow::GridOrder
+            || is_order_flow(self.flow(self.flat_parent(i)))
             || self.invoked_popover(i).is_some()
     }
 
@@ -353,7 +494,7 @@ impl<'a> FocusNavigation<'a> {
     fn scope_items_ordered(&self, owner: u32, sort_tabindex: bool) -> Vec<u32> {
         let flow = self.flow(owner);
         let mut roots = self.roots(owner);
-        if flow == ReadingFlow::GridOrder && roots.iter().any(|&i| self.is_slot(i) && self.is_grid_contents(i)) {
+        if is_order_flow(flow) && roots.iter().any(|&i| self.is_slot(i) && self.is_grid_contents(i)) {
             let mut expanded = Vec::new();
             let mut pending = roots.into_iter().rev().collect::<Vec<_>>();
             while let Some(i) = pending.pop() {
@@ -389,9 +530,16 @@ impl<'a> FocusNavigation<'a> {
         // Stable: equal keys keep tree order.
         if flow != ReadingFlow::Normal { return self.place_invoked_popovers(out); }
         if sort_tabindex {
-            out.sort_by_key(|&i| match self.tabindex_attr(i) {
-                Some(t) if t > 0 => (0, t),
-                _ => (1, 0),
+            out.sort_by_key(|&i| {
+                if let Some((start_node, t)) = self.start_tabindex {
+                    if i == start_node {
+                        return (0, t);
+                    }
+                }
+                match self.tabindex_attr(i) {
+                    Some(t) if t > 0 => (0, t),
+                    _ => (1, 0),
+                }
             });
         }
         self.place_invoked_popovers(out)
@@ -507,9 +655,36 @@ impl<'a> FocusNavigation<'a> {
         target == Some(i)
     }
 
+    /// Invoked popovers of `invoker` in tree order (showing popovers in the same document
+    /// outside `invoker` whose popover invoker is `invoker`).
+    fn invoked_popovers_of(&self, invoker: u32) -> Vec<u32> {
+        if !self.has_popover_invokers() {
+            return Vec::new();
+        }
+        let mut out: Vec<u32> = self
+            .popover_invoker_pairs()
+            .into_iter()
+            .filter_map(|(popover, _)| {
+                let p = self.check(popover).ok()?;
+                (self.invoked_popover(p) == Some(invoker)).then_some(p)
+            })
+            .collect();
+        out.sort_by(|a, b| match (a == b, self.tree_order_before(*a, *b)) {
+            (true, _) => std::cmp::Ordering::Equal,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => std::cmp::Ordering::Greater,
+        });
+        out
+    }
+
     fn enter_forward(&self, i: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
         if self.tabbable(i, area) {
             return Some(i);
+        }
+        for p in self.invoked_popovers_of(i) {
+            if let Some(r) = self.enter_forward(p, area) {
+                return Some(r);
+            }
         }
         if self.enters(i) {
             return self.first_in(i, area);
@@ -518,7 +693,9 @@ impl<'a> FocusNavigation<'a> {
     }
 
     fn enter_backward(&self, i: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
-        if self.enters(i) {
+        // When `i` has invoked popovers, its own scope follows them in forward order, so
+        // `enter_backward_in_scope` visits `i`'s scope before stepping into its popovers.
+        if self.enters(i) && self.invoked_popovers_of(i).is_empty() {
             if let Some(r) = self.last_in(i, area) {
                 return Some(r);
             }
@@ -526,12 +703,26 @@ impl<'a> FocusNavigation<'a> {
         self.tabbable(i, area).then_some(i)
     }
 
+    fn enter_backward_in_scope(&self, items: &[u32], pos: usize, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
+        let i = items[pos];
+        if let Some(invoker) = self.invoked_popover(i) {
+            let is_last = items.get(pos + 1).and_then(|&next| self.invoked_popover(next)) != Some(invoker);
+            if is_last && self.enters(invoker) && !self.is_slot(invoker) {
+                if let Some(r) = self.last_in(invoker, area) {
+                    return Some(r);
+                }
+            }
+        }
+        self.enter_backward(i, area)
+    }
+
     fn first_in(&self, owner: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
         self.scope_items(owner).into_iter().find_map(|i| self.enter_forward(i, area))
     }
 
     fn last_in(&self, owner: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
-        self.scope_items(owner).into_iter().rev().find_map(|i| self.enter_backward(i, area))
+        let items = self.scope_items(owner);
+        (0..items.len()).rev().find_map(|idx| self.enter_backward_in_scope(&items, idx, area))
     }
 
     /// The element Tab (`backward`: Shift+Tab) moves focus to from
@@ -550,21 +741,51 @@ impl<'a> FocusNavigation<'a> {
             let r = if backward { self.last_in(d, area) } else { self.first_in(d, area) };
             return r.map(|i| self.id_of(i));
         };
-        // A focused scope owner's own scope comes right after it.
-        if !backward && self.is_scope_owner(cur) {
-            if let Some(r) = self.first_in(cur, area) {
-                return Some(self.id_of(r));
+        // A focused scope owner's invoked popovers come right after it, then its own scope.
+        if !backward {
+            for p in self.invoked_popovers_of(cur) {
+                if let Some(r) = self.enter_forward(p, area) {
+                    return Some(self.id_of(r));
+                }
+            }
+            if self.is_scope_owner(cur) {
+                if let Some(r) = self.first_in(cur, area) {
+                    return Some(self.id_of(r));
+                }
             }
         }
+        let mut exited_owner: Option<u32> = None;
         loop {
             let owner = self.scope_of(cur)?;
-            let negative = self.tabindex_attr(cur).is_some_and(|t| t < 0);
+            let negative = !self.start_tabindex.is_some_and(|(s, _)| s == cur)
+                && self.tabindex_attr(cur).is_some_and(|t| t < 0);
             let items = self.scope_items_ordered(owner, !negative);
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {
-                items[..pos].iter().rev().find_map(|&i| self.enter_backward(i, area))
+                if let Some(invoker) = self.invoked_popover(cur) {
+                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) && self.is_slot(invoker) {
+                        if let Some(r) = self.last_in(invoker, area) {
+                            return Some(self.id_of(r));
+                        }
+                    }
+                }
+                (0..pos).rev().find_map(|idx| self.enter_backward_in_scope(&items, idx, area))
             } else {
-                items[pos + 1..].iter().find_map(|&i| self.enter_forward(i, area))
+                let mut start = pos + 1;
+                if exited_owner == Some(cur) {
+                    while start < items.len() && self.invoked_popover(items[start]) == Some(cur) {
+                        start += 1;
+                    }
+                }
+                if let Some(invoker) = self.invoked_popover(cur) {
+                    let is_last = items.get(start).and_then(|&n| self.invoked_popover(n)) != Some(invoker);
+                    if is_last && self.enters(invoker) {
+                        if let Some(r) = self.first_in(invoker, area) {
+                            return Some(self.id_of(r));
+                        }
+                    }
+                }
+                items[start..].iter().find_map(|&i| self.enter_forward(i, area))
             };
             if let Some(r) = found {
                 return Some(self.id_of(r));
@@ -572,10 +793,20 @@ impl<'a> FocusNavigation<'a> {
             if matches!(self.n(owner).kind, NodeKind::Document(_)) {
                 return None;
             }
-            if backward && self.tabbable(owner, area) {
-                return Some(self.id_of(owner));
+            if backward {
+                if !self.is_slot(owner) {
+                    for p in self.invoked_popovers_of(owner).into_iter().rev() {
+                        if let Some(r) = self.enter_backward(p, area) {
+                            return Some(self.id_of(r));
+                        }
+                    }
+                }
+                if self.tabbable(owner, area) {
+                    return Some(self.id_of(owner));
+                }
             }
             cur = owner;
+            exited_owner = Some(owner);
         }
     }
 
@@ -706,5 +937,58 @@ mod tests {
         // Without an invoker the popover keeps its tree position.
         dom.borrow_mut().set_popover_invoker(p, None);
         assert_eq!(order(&dom.borrow(), doc, false), ["b1", "in1", "in2", "b2", "inv", "b3"]);
+    }
+
+    #[test]
+    fn invoked_popover_with_shadow_host_invoker() {
+        let dom = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(
+            &dom,
+            "about:blank",
+            "<div tabindex=0 id=host></div><button tabindex=0 id=after></button>\
+             <div popover id=p><button tabindex=0 id=in_p></button></div>",
+        );
+        let [host, p] = ids(&dom.borrow(), doc, &["host", "p"])[..] else { unreachable!() };
+        {
+            let mut d = dom.borrow_mut();
+            let sr = d.attach_shadow(host, crate::node::ShadowRootMode::Open).unwrap();
+            let span = d.create_element(doc, "span").unwrap();
+            d.set_attribute(span, "id", "in_shadow").unwrap();
+            d.set_attribute(span, "tabindex", "0").unwrap();
+            d.append_child(sr, span).unwrap();
+            d.set_popover_showing(p, true).unwrap();
+            d.set_popover_invoker(p, Some(host));
+        }
+        let d = dom.borrow();
+        assert_eq!(order(&d, doc, false), ["host", "in_p", "in_shadow", "after"]);
+        assert_eq!(order(&d, doc, true), ["after", "in_shadow", "in_p", "host"]);
+    }
+
+    #[test]
+    fn slotted_popover_and_invoker() {
+        let dom = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(
+            &dom,
+            "about:blank",
+            "<div id=host><button id=btn_inv slot=invoker>Click</button><button id=inner>Next</button></div>",
+        );
+        let [host, _inner] = ids(&dom.borrow(), doc, &["host", "inner"])[..] else { unreachable!() };
+        {
+            let mut d = dom.borrow_mut();
+            let sr = d.attach_shadow(host, crate::node::ShadowRootMode::Open).unwrap();
+            let inv = d.create_element(doc, "slot").unwrap();
+            d.set_attribute(inv, "id", "inv").unwrap();
+            d.set_attribute(inv, "name", "invoker").unwrap();
+            let pop = d.create_element(doc, "slot").unwrap();
+            d.set_attribute(pop, "id", "pop").unwrap();
+            d.set_attribute(pop, "popover", "manual").unwrap();
+            d.append_child(sr, inv).unwrap();
+            d.append_child(sr, pop).unwrap();
+            d.set_popover_showing(pop, true).unwrap();
+            d.set_popover_invoker(pop, Some(inv));
+        }
+        let d = dom.borrow();
+        assert_eq!(order(&d, doc, false), ["inner", "btn_inv"]);
+        assert_eq!(order(&d, doc, true), ["inner", "btn_inv"]);
     }
 }

@@ -107,7 +107,7 @@ fn compare_points(page: &PageDom, a: Point, b: Point) -> JsResult<i8> {
     compare_points_in(&dom, a, b)
 }
 
-fn compare_points_in(dom: &Dom, a: Point, b: Point) -> JsResult<i8> {
+pub(crate) fn compare_points_in(dom: &Dom, a: Point, b: Point) -> JsResult<i8> {
     if a.0 == b.0 {
         return Ok(a.1.cmp(&b.1) as i8);
     }
@@ -169,12 +169,41 @@ fn set_boundary(r: &RangeData, s: &Scope<'_>, a: &Args<'_>, start: bool) -> JsRe
 }
 
 fn set_point(r: &RangeData, node: NodeId, offset: u32, start: bool) -> JsResult<()> {
-    let mut dom = r.page.dom.borrow_mut();
-    check_point(&dom, node, offset)?;
-    let (s, e) = (r.live.start(), r.live.end());
     let p = (node, offset);
-    let other = if start { e } else { s };
-    let same_root = dom.root_node(node, false).js()? == dom.root_node(other.0, false).js()?;
+    let (s, e, same_root, is_selected, in_doc) = {
+        let dom = r.page.dom.borrow();
+        check_point(&dom, node, offset)?;
+        let (s, e) = (r.live.start(), r.live.end());
+        let other = if start { e } else { s };
+        let same_root = dom.root_node(node, false).js()? == dom.root_node(other.0, false).js()?;
+        let is_selected = r.page.selection.borrow().as_ref().is_some_and(|sel| Rc::ptr_eq(&sel.range, &r.owner));
+        let in_doc = dom.is_connected(node).unwrap_or(false) && dom.node_document(node).ok() == Some(r.page.document());
+        (s, e, same_root, is_selected, in_doc)
+    };
+    if !same_root && is_selected && in_doc {
+        let mut slot = r.page.selection.borrow_mut();
+        if let Some(sel) = slot.as_mut() {
+            let (cs, ce) = sel.composed.as_ref().map_or((s, e), |c| (c.live.start(), c.live.end()));
+            let (new_s, new_e) = {
+                let dom = r.page.dom.borrow();
+                if start {
+                    let end = if composed_order(&dom, p, ce)? > 0 { p } else { ce };
+                    (p, end)
+                } else {
+                    let begin = if composed_order(&dom, p, cs)? < 0 { p } else { cs };
+                    (begin, p)
+                }
+            };
+            if let Some(composed) = sel.composed.as_ref() {
+                r.page.dom.borrow_mut().set_live_range(&composed.live, new_s, new_e).js()?;
+            } else if let Ok(composed) = RangeOwner::new(&r.page, new_s, new_e) {
+                composed.live.track_shadow_host_removal();
+                sel.composed = Some(composed);
+            }
+            sel.cross_tree = true;
+        }
+    }
+    let mut dom = r.page.dom.borrow_mut();
     // Moving one end past the other, or to another tree, collapses onto it.
     if start {
         let end = if !same_root || compare_points_in(&dom, p, e)? > 0 { p } else { e };
@@ -188,6 +217,35 @@ fn set_point(r: &RangeData, node: NodeId, offset: u32, start: bool) -> JsResult<
 fn points(r: &RangeData) -> (NodeId, u32, NodeId, u32) {
     let (s, e) = (r.live.start(), r.live.end());
     (s.0, s.1, e.0, e.1)
+}
+
+/// Sets both endpoints of a range atomically; when it backs the active selection,
+/// clears cross-tree state and syncs the composed selection range within its single tree.
+fn set_range_endpoints(r: &RangeData, start: Point, end: Point) -> JsResult<()> {
+    let (is_selected, in_shadow, in_doc) = {
+        let dom = r.page.dom.borrow();
+        let is_selected = r.page.selection.borrow().as_ref().is_some_and(|sel| Rc::ptr_eq(&sel.range, &r.owner));
+        let in_shadow = dom.root_node(start.0, false).js()? != r.page.document();
+        let in_doc = dom.is_connected(start.0).unwrap_or(false) && dom.node_document(start.0).ok() == Some(r.page.document());
+        (is_selected, in_shadow, in_doc)
+    };
+    if is_selected && in_doc {
+        let mut slot = r.page.selection.borrow_mut();
+        if let Some(sel) = slot.as_mut() {
+            sel.cross_tree = false;
+            if in_shadow {
+                if let Some(composed) = sel.composed.as_ref() {
+                    r.page.dom.borrow_mut().set_live_range(&composed.live, start, end).js()?;
+                } else if let Ok(composed) = RangeOwner::new(&r.page, start, end) {
+                    composed.live.track_shadow_host_removal();
+                    sel.composed = Some(composed);
+                }
+            } else {
+                sel.composed = None;
+            }
+        }
+    }
+    r.page.dom.borrow_mut().set_live_range(&r.live, start, end).js()
 }
 
 fn before_after(r: &RangeData, s: &Scope<'_>, a: &Args<'_>, start: bool, after: bool) -> JsResult<()> {
@@ -270,6 +328,53 @@ fn selected_table_text(page: &PageDom, dom: &Dom, start: Point, end: Point) -> O
 }
 
 /// Text content of the range (Range.toString()).
+fn rendered_pieces(dom: &Dom, root: NodeId, (sn, so): Point, (en, eo): Point) -> JsResult<rustc_hash::FxHashMap<NodeId, String>> {
+    let mut pieces = rustc_hash::FxHashMap::default();
+    for n in std::iter::once(root).chain(dom.descendants(root).js()?) {
+        match dom.node_type(n) {
+            Ok(NodeType::Text | NodeType::CDataSection) => {
+                let len = dom.char_length(n).js()?;
+                if compare_points_in(dom, (n, len), (sn, so))? <= 0 || compare_points_in(dom, (n, 0), (en, eo))? >= 0 {
+                    continue;
+                }
+                let start = if n == sn { so } else { 0 };
+                let end = if n == en { eo } else { len };
+                pieces.insert(n, dom.substring_data(n, start, end.saturating_sub(start)).js()?);
+            }
+            // A `<br>` the range contains is a line break of the selected text.
+            Ok(NodeType::Element) if dom.element(n).is_ok_and(|e| &*e.name.local == "br") => {
+                if compare_points_in(dom, (n, 0), (sn, so))? > 0 && compare_points_in(dom, (n, 0), (en, eo))? < 0 {
+                    pieces.insert(n, String::new());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(pieces)
+}
+
+pub(crate) fn clipboard_text(page: &PageDom, start: Point, end: Point) -> String {
+    let rendered = {
+        let dom = page.dom.borrow();
+        let Ok(root) = dom.root_node(start.0, false) else { return String::new() };
+        if dom.root_node(end.0, false).ok() != Some(root) {
+            return String::new();
+        }
+        if matches!(dom.node_type(root), Ok(NodeType::Document)) {
+            if let Some(text) = selected_table_text(page, &dom, start, end) {
+                Some(text)
+            } else if let Ok(pieces) = rendered_pieces(&dom, root, start, end) {
+                dom.rendered_clipboard_text(page.layout().style(), root, &pieces).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    rendered.unwrap_or_else(|| crate::edit_commands::selection_text(page, start, end))
+}
+
 fn range_text(r: &RangeData, rendered: bool) -> JsResult<String> {
     let page = r.page();
     let (sn, so, en, eo) = points(r);
@@ -289,27 +394,7 @@ fn range_text(r: &RangeData, rendered: bool) -> JsResult<String> {
         if (sn, so) == (en, eo) {
             return Ok(String::new());
         }
-        let mut pieces = rustc_hash::FxHashMap::default();
-        for n in std::iter::once(root).chain(dom.descendants(root).js()?) {
-            match dom.node_type(n) {
-                Ok(NodeType::Text | NodeType::CDataSection) => {
-                    let len = dom.char_length(n).js()?;
-                    if compare_points_in(&dom, (n, len), (sn, so))? <= 0 || compare_points_in(&dom, (n, 0), (en, eo))? >= 0 {
-                        continue;
-                    }
-                    let start = if n == sn { so } else { 0 };
-                    let end = if n == en { eo } else { len };
-                    pieces.insert(n, dom.substring_data(n, start, end.saturating_sub(start)).js()?);
-                }
-                // A `<br>` the range contains is a line break of the selected text.
-                Ok(NodeType::Element) if dom.element(n).is_ok_and(|e| &*e.name.local == "br") => {
-                    if compare_points_in(&dom, (n, 0), (sn, so))? > 0 && compare_points_in(&dom, (n, 0), (en, eo))? < 0 {
-                        pieces.insert(n, String::new());
-                    }
-                }
-                _ => {}
-            }
-        }
+        let pieces = rendered_pieces(&dom, root, (sn, so), (en, eo))?;
         return dom.rendered_range_text(page.layout().style(), root, &pieces).js();
     }
     let mut out = String::new();
@@ -620,8 +705,15 @@ impl JsClass for Range {
         def.method("setEndBefore", 1, |s, r, a| before_after(r, s, &a, false, false).map(|_| s.undefined()));
         def.method("setEndAfter", 1, |s, r, a| before_after(r, s, &a, false, true).map(|_| s.undefined()));
         def.method("selectNode", 1, |s, r, a| {
-            before_after(r, s, &a, true, false)?;
-            before_after(r, s, &a, false, true)?;
+            a.require(1, "Range.selectNode")?;
+            let node = boundary_node(s, &r.page, a.get(0), "Range.selectNode")?;
+            let (parent, idx) = {
+                let dom = r.page.dom.borrow();
+                let p =
+                    dom.parent(node).js()?.ok_or_else(|| JsError::dom("InvalidNodeTypeError", "The node has no parent."))?;
+                (p, dom.index_in_parent(node).js()?)
+            };
+            set_range_endpoints(r, (parent, idx), (parent, idx + 1))?;
             Ok(s.undefined())
         });
         def.method("selectNodeContents", 1, |s, r, a| {
@@ -631,13 +723,13 @@ impl JsClass for Range {
                 return Err(JsError::dom("InvalidNodeTypeError", "The node provided is a doctype."));
             }
             let len = node_length(&r.page, node)?;
-            r.page.dom.borrow_mut().set_live_range(&r.live, (node, 0), (node, len)).js()?;
+            set_range_endpoints(r, (node, 0), (node, len))?;
             Ok(s.undefined())
         });
         def.method("collapse", 0, |s, r, a| {
             let (start, end) = (r.live.start(), r.live.end());
             let p = if a.get(0).to_bool() { start } else { end };
-            r.page.dom.borrow_mut().set_live_range(&r.live, p, p).js()?;
+            set_range_endpoints(r, p, p)?;
             Ok(s.undefined())
         });
         def.method("cloneRange", 0, |s, r, _a| {
@@ -964,21 +1056,169 @@ pub(crate) fn range_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, start: Point, e
 /// `opacity` out of the inline styles, as Chrome's does (w3c/clipboard-apis#246; WPT clipboard-apis
 /// clipboard-copy-selection-style-opacity): pasted elsewhere, content that faded in its source
 /// would stay faded.
+const COPY_VAR_PROPS: &[&str] = &[
+    "color",
+    "background-color",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "text-decoration-line",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+
+fn collect_cloned_elements(dom: &Dom, s: Point, e: Point, out: &mut Vec<NodeId>) {
+    if s == e || (s.0 == e.0 && is_char_data(dom, s.0).unwrap_or(false)) {
+        return;
+    }
+    let Ok(parts) = partition(dom, s, e) else { return };
+    if let Some(f) = parts.first_partial {
+        if !is_char_data(dom, f).unwrap_or(true) {
+            if dom.node_type(f).ok() == Some(NodeType::Element) {
+                out.push(f);
+            }
+            if let Ok(len) = node_length_in(dom, f) {
+                collect_cloned_elements(dom, s, (f, len), out);
+            }
+        }
+    }
+    for c in parts.contained {
+        if let Ok(ds) = dom.descendants(c) {
+            for d in ds {
+                if dom.node_type(d).ok() == Some(NodeType::Element) {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    if let Some(l) = parts.last_partial {
+        if !is_char_data(dom, l).unwrap_or(true) {
+            if dom.node_type(l).ok() == Some(NodeType::Element) {
+                out.push(l);
+            }
+            collect_cloned_elements(dom, (l, 0), e, out);
+        }
+    }
+}
+
+fn collect_authored_var_decls(
+    dom: &Dom,
+    layout: Option<&pyro_dom::layout::Layout>,
+    el: NodeId,
+    seen: &mut rustc_hash::FxHashSet<String>,
+    decls: &mut Vec<(String, String)>,
+) {
+    let Some(layout) = layout else { return };
+    let Some(engine) = layout.synced_geometry_source(dom) else { return };
+    let ws = layout.computed_style_value(dom, el, "white-space");
+    let authored = engine.authored_editing_style(pyro_dom::snapshot::render_key(el), COPY_VAR_PROPS, &ws);
+    for (name, specified) in authored {
+        if (!specified.is_empty() && !specified.to_ascii_lowercase().contains("var(")) || !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let resolved = layout.computed_style_value(dom, el, name);
+        if !resolved.is_empty() {
+            decls.push((name.to_owned(), resolved));
+        }
+    }
+}
+
+fn format_copy_style(mut decls: Vec<(String, String)>) -> Option<String> {
+    let sides = ["padding-top", "padding-right", "padding-bottom", "padding-left"];
+    let pad_vals: Vec<Option<String>> = sides
+        .iter()
+        .map(|s| decls.iter().find(|(k, _)| k == s).map(|(_, v)| v.clone()))
+        .collect();
+    if let [Some(t), Some(r), Some(b), Some(l)] = pad_vals.as_slice() {
+        if t == r && t == b && t == l {
+            let pos = decls.iter().position(|(k, _)| sides.contains(&k.as_str())).unwrap_or(decls.len());
+            decls.retain(|(k, _)| !sides.contains(&k.as_str()));
+            decls.insert(pos.min(decls.len()), ("padding".to_owned(), t.clone()));
+        }
+    }
+    if decls.is_empty() {
+        None
+    } else {
+        let joined: Vec<String> = decls.into_iter().map(|(k, v)| format!("{k}: {v}")).collect();
+        Some(format!("{};", joined.join("; ")))
+    }
+}
+
+fn copied_element_style(dom: &Dom, layout: Option<&pyro_dom::layout::Layout>, el: NodeId) -> Option<String> {
+    let raw = dom.get_attribute(el, "style").ok().flatten();
+    let mut decls = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut has_opacity = false;
+    let mut resolved_inline_var = false;
+    if let Some(ref style) = raw {
+        for part in split_style_decls(style) {
+            let Some((name, val)) = part.split_once(':') else { continue };
+            let prop = name.trim().to_ascii_lowercase();
+            if prop.is_empty() || prop == "opacity" {
+                has_opacity |= prop == "opacity";
+                continue;
+            }
+            if !seen.insert(prop.clone()) {
+                continue;
+            }
+            let trimmed = val.trim();
+            let resolved = if trimmed.to_ascii_lowercase().contains("var(") {
+                resolved_inline_var = true;
+                layout
+                    .map(|l| l.computed_style_value(dom, el, &prop))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| trimmed.to_owned())
+            } else {
+                trimmed.to_owned()
+            };
+            decls.push((prop, resolved));
+        }
+    }
+    let before_vars = decls.len();
+    collect_authored_var_decls(dom, layout, el, &mut seen, &mut decls);
+    let added_vars = decls.len() > before_vars;
+    if !has_opacity && !resolved_inline_var && !added_vars {
+        return None;
+    }
+    Some(format_copy_style(decls).unwrap_or_default())
+}
+
 pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<String> {
-    // Preserve inline styles declared on enclosing inline ancestors (e.g. selecting the text
-    // inside `<span style="font-weight: bold;">`) with their computed values.
-    let wrapper_style = {
+    // Preserve inline styles and inline formatting tags declared on enclosing inline ancestors
+    // (e.g. selecting the text inside `<span style="font-weight: bold;">` or `<b>`) with their computed values.
+    let (wrapper_style, wrapper_tags, mathml_tags, element_styles) = {
         let dom = page.dom.borrow();
         let layout = page.try_layout();
         let common = common_ancestor(&dom, start.0, end.0).ok();
+        let host = common.and_then(|c| crate::editing::editing_host(&dom, c));
         let mut el = common.and_then(|c| {
             if dom.node_type(c).ok() == Some(NodeType::Element) { Some(c) } else { dom.parent_element(c).ok().flatten() }
         });
         let mut decls = Vec::new();
+        let mut tags = Vec::new();
+        let mut math_tags = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(cur) = el {
-            if crate::editing::is_block(&dom, cur) {
+            if dom.element(cur).is_ok_and(|e| e.namespace() == &markup5ever::ns!(mathml)) {
+                if Some(cur) != host {
+                    math_tags.push(crate::editing::local(&dom, cur));
+                }
+                if crate::editing::local(&dom, cur) == "math" {
+                    el = dom.parent_element(cur).ok().flatten();
+                    continue;
+                }
+                el = dom.parent_element(cur).ok().flatten();
+                continue;
+            }
+            if crate::editing::is_block(&dom, cur) || Some(cur) == host {
                 break;
+            }
+            let tag = crate::editing::local(&dom, cur);
+            if matches!(tag.as_str(), "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "code" | "mark" | "small" | "sub" | "sup") {
+                tags.push(tag);
             }
             if let Ok(Some(raw)) = dom.get_attribute(cur, "style") {
                 for part in split_style_decls(&raw) {
@@ -992,29 +1232,83 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
                         .map(|l| l.computed_style_value(&dom, cur, &prop))
                         .filter(|v| !v.is_empty())
                         .unwrap_or_else(|| val.trim().to_owned());
-                    decls.push(format!("{prop}: {resolved}"));
+                    decls.push((prop, resolved));
                 }
             }
+            collect_authored_var_decls(&dom, layout.as_deref(), cur, &mut seen, &mut decls);
             el = dom.parent_element(cur).ok().flatten();
         }
-        if decls.is_empty() { None } else { Some(format!("{};", decls.join("; "))) }
+        let mut cloned_sources = Vec::new();
+        collect_cloned_elements(&dom, start, end, &mut cloned_sources);
+        let styles: Vec<Option<String>> = cloned_sources
+            .into_iter()
+            .map(|src| copied_element_style(&dom, layout.as_deref(), src))
+            .collect();
+        (format_copy_style(decls), tags, math_tags, styles)
     };
     let mut dom = page.dom.borrow_mut();
     let frag = contents(&mut dom, start, end, false).ok()?;
-    let restyled: Vec<(NodeId, String)> = dom
+    let frag_els: Vec<NodeId> = dom
         .descendants(frag)
         .ok()?
         .filter(|&n| dom.node_type(n).ok() == Some(NodeType::Element))
-        .filter_map(|n| Some((n, without_opacity(dom.get_attribute(n, "style").ok()??)?)))
         .collect();
-    for (n, style) in restyled {
-        let _ = if style.is_empty() { dom.remove_attribute(n, "style").map(|_| ()) } else { dom.set_attribute(n, "style", &style) };
+    let frag_has_mathml = frag_els
+        .iter()
+        .any(|&n| dom.element(n).is_ok_and(|e| e.namespace() == &markup5ever::ns!(mathml)));
+    if frag_els.len() == element_styles.len() {
+        for (n, opt) in frag_els.into_iter().zip(element_styles) {
+            if let Some(style) = opt {
+                let _ = if style.is_empty() {
+                    dom.remove_attribute(n, "style").map(|_| ())
+                } else {
+                    dom.set_attribute(n, "style", &style)
+                };
+            }
+        }
+    } else {
+        let restyled: Vec<(NodeId, String)> = frag_els
+            .into_iter()
+            .filter_map(|n| Some((n, without_opacity(dom.get_attribute(n, "style").ok()??)?)))
+            .collect();
+        for (n, style) in restyled {
+            let _ = if style.is_empty() { dom.remove_attribute(n, "style").map(|_| ()) } else { dom.set_attribute(n, "style", &style) };
+        }
     }
-    let html = dom.inner_html(frag).ok()?;
-    Some(match wrapper_style {
-        Some(style) if !html.is_empty() => format!("<span style=\"{}\">{html}</span>", style.replace('&', "&amp;").replace('"', "&quot;")),
-        _ => html,
-    })
+    if !mathml_tags.is_empty() || frag_has_mathml {
+        let ws_nodes: Vec<NodeId> = dom
+            .descendants(frag)
+            .ok()?
+            .filter(|&n| {
+                dom.node_type(n).ok() == Some(NodeType::Text)
+                    && dom.char_data(n).is_ok_and(|s| s.chars().all(char::is_whitespace))
+                    && dom.parent_element(n).ok().flatten().is_some_and(|p| {
+                        dom.element(p).is_ok_and(|e| {
+                            e.namespace() == &markup5ever::ns!(mathml)
+                                && !matches!(&**e.local_name(), "mi" | "mn" | "mo" | "ms" | "mtext")
+                        })
+                    })
+            })
+            .collect();
+        for n in ws_nodes {
+            if let Ok(Some(p)) = dom.parent(n) {
+                let _ = dom.remove_child(p, n);
+            }
+        }
+    }
+    let mut html = dom.inner_html(frag).ok()?;
+    if !html.is_empty() {
+        for tag in mathml_tags {
+            html = format!("<{tag}>{html}</{tag}>");
+        }
+        if let Some(style) = wrapper_style {
+            html = format!("<span style=\"{}\">{html}</span>", style.replace('&', "&amp;").replace('"', "&quot;"));
+        }
+        for tag in wrapper_tags {
+            html = format!("<{tag}>{html}</{tag}>");
+        }
+    }
+    Some(html)
 }
 
 /// Declarations split at the `;`s outside strings and parentheses.

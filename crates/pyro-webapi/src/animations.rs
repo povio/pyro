@@ -52,6 +52,7 @@ where
         "ScrollTimeline",
         "ViewTimeline",
         "TimelineTrigger",
+        "EventTrigger",
         "WorkletAnimation",
         "GroupEffect",
         "SequenceEffect",
@@ -352,6 +353,19 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("fireCssEvent", fire_css_event.value())?;
+    let in_skipped_contents = s.function("inSkippedContents", |s, _this, a| {
+        let Ok(page) = page_of(s) else { return Ok(s.boolean(false)) };
+        let Some(node) = crate::node::opt_node_arg(s, a.get(0), "inSkippedContents")? else {
+            return Ok(s.boolean(false));
+        };
+        let skipped = page.dom.try_borrow().is_ok_and(|dom| {
+            dom.is_alive(node)
+                && dom.is_connected(node).unwrap_or(false)
+                && page.try_layout().is_some_and(|l| l.style().in_ancestors_skipped_contents(&dom, node))
+        });
+        Ok(s.boolean(skipped))
+    })?;
+    natives.set_atom("inSkippedContents", in_skipped_contents.value())?;
     // `report(key, state)`: an Animation object's state after a change, for
     // the values sampled into the cascade (animation_frame.rs); `state` null
     // once it has no effect.
@@ -359,11 +373,16 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         // A page going away has nothing left to sample.
         let Ok(page) = page_of(s) else { return Ok(s.undefined()) };
         let key = a.get(0).to_number()? as u64;
+        let target_node = match a.get(1).as_object() {
+            Some(o) => o.get_index(0).ok().and_then(|v| s.unwrap::<crate::node::Node>(v)),
+            None => a.opt(2).and_then(|v| s.unwrap::<crate::node::Node>(v)),
+        };
+        let target_page = target_node.map(|n| n.page().clone()).unwrap_or(page);
         let state = match a.get(1).as_object() {
             Some(o) => Some(reported(s, o)?),
             None => None,
         };
-        crate::animation_frame::report(&page, key, state);
+        crate::animation_frame::report(&target_page, key, state);
         Ok(s.undefined())
     })?;
     natives.set_atom("report", report.value())?;
@@ -395,11 +414,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let Some(geometry) = layout.synced_geometry_source(&dom) else { return Ok(s.null()) };
             let key = |id: pyro_dom::NodeId| pyro_dom::snapshot::render_key(id);
             let state = geometry.timeline_state(source.map(key), subject.map(key), pseudo, axis, inset);
-            state.map(|(offset, start, end, src, contain, size)| {
-                (offset, start, end, src.and_then(|k| pyro_dom::geometry::node_of(&dom, k)), contain, size)
+            state.map(|(offset, start, end, src, contain, size, max)| {
+                (offset, start, end, src.and_then(|k| pyro_dom::geometry::node_of(&dom, k)), contain, size, max)
             })
         };
-        let Some((offset, start, end, src, contain, size)) = state else { return Ok(s.null()) };
+        let Some((offset, start, end, src, contain, size, max)) = state else { return Ok(s.null()) };
         let src = crate::node::node_value(s, &page, src)?;
         Ok(s.array(&[
             s.number(offset),
@@ -409,10 +428,60 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             s.number(contain.0),
             s.number(contain.1),
             s.number(size),
+            s.number(max),
         ])?
         .value())
     })?;
     natives.set_atom("timelineState", timeline_state.value())?;
+    let element_zoom = s.function("elementZoom", |s, _this, a| {
+        let page = page_of(s)?;
+        let Some(el) = crate::node::opt_node_arg(s, a.get(0), "target")? else {
+            return Ok(s.number(1.0));
+        };
+        let dom = page.dom.borrow();
+        let zoom = page
+            .layout()
+            .style()
+            .stylo_style(&dom, el)
+            .map_or(1.0, |st| f64::from(st.effective_zoom.value()));
+        Ok(s.number(zoom))
+    })?;
+    natives.set_atom("elementZoom", element_zoom.value())?;
+    let named_timeline = s.function("namedTimeline", |s, _this, a| {
+        let page = page_of(s)?;
+        let Some(target) = crate::node::opt_node_arg(s, a.get(0), "target")? else {
+            return Ok(s.null());
+        };
+        let pseudo = a.get(1).to_number().unwrap_or(0.0) as u8;
+        let name = a.get(2).to_string()?;
+        let resolved = {
+            let dom = page.dom.borrow();
+            let layout = page.layout();
+            let _ = layout.synced_geometry_source(&dom);
+            layout.style().named_timeline(target, pseudo, &name).and_then(|(key, decl_pseudo, is_scroll, axis, inset)| {
+                let decl_node = pyro_dom::geometry::node_of(&dom, key)?;
+                Some((decl_node, decl_pseudo, is_scroll, axis, inset))
+            })
+        };
+        let Some((decl_node, decl_pseudo, is_scroll, axis, inset)) = resolved else {
+            return Ok(s.null());
+        };
+        let el = crate::node::node_value(s, &page, Some(decl_node))?;
+        let pseudo_val = match decl_pseudo {
+            2 => s.string("::before"),
+            3 => s.string("::after"),
+            _ => s.null(),
+        };
+        Ok(s.array(&[
+            el,
+            pseudo_val,
+            s.boolean(is_scroll),
+            s.string(&axis),
+            s.string(&inset),
+        ])?
+        .value())
+    })?;
+    natives.set_atom("namedTimeline", named_timeline.value())?;
     // `pushScroll()`: scroll timelines take the scroll position of now (after a frame passed).
     let push_scroll = s.function("pushScroll", |s, _this, _a| {
         let page = page_of(s)?;
@@ -451,6 +520,12 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("destroyWorkletAnimator", destroy_worklet.value())?;
+    let has_worklet_animator = s.function("hasWorkletAnimator", |s, _this, a| {
+        let name = a.get(0).to_string()?;
+        let ok = page_of(s).is_ok_and(|page| crate::animation_worklet::has_animator(&page, &name));
+        Ok(s.boolean(ok))
+    })?;
+    natives.set_atom("hasWorkletAnimator", has_worklet_animator.value())?;
     let has_browsing_context = s.function("hasBrowsingContext", |s, _this, args| {
         let Some(id) = crate::node::opt_node_arg(s, args.get(0), "hasBrowsingContext")? else {
             return Ok(s.boolean(false));
@@ -479,6 +554,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.array(&list)?.value())
     })?;
     natives.set_atom("physicalProperties", physical_properties.value())?;
+    let keyframe_priority = s.function("keyframePriority", |s, _this, args| {
+        let prop = args.get(0).to_string()?;
+        Ok(s.number(pyro_dom::stylo::declarations::keyframe_priority(&prop) as f64))
+    })?;
+    natives.set_atom("keyframePriority", keyframe_priority.value())?;
     Ok(natives)
 }
 
@@ -616,6 +696,9 @@ fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Objec
                     Some(pyro_dom::style::PseudoElement::After) => s.string("::after"),
                     Some(pyro_dom::style::PseudoElement::Marker) => s.string("::marker"),
                     Some(pyro_dom::style::PseudoElement::PickerSelect) => s.string("::picker(select)"),
+                    Some(pyro_dom::style::PseudoElement::Backdrop) => s.string("::backdrop"),
+                    Some(pyro_dom::style::PseudoElement::FirstLetter) => s.string("::first-letter"),
+                    Some(pyro_dom::style::PseudoElement::FirstLine) => s.string("::first-line"),
                 },
                 match &run.timeline {
                     Some((text, start, end)) => s.array(&[s.string(text), s.string(start), s.string(end)])?.value(),
@@ -636,6 +719,7 @@ fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Objec
                 },
                 s.string(&run.keyframe_easing),
                 s.number(run.generation as f64),
+                s.string(&run.composition),
             ])?
             .value(),
         );
@@ -658,7 +742,7 @@ fn collect_sibling_animations<'s>(
         if other.is_disposed() || other.origin_key() != page.origin_key() {
             continue;
         }
-        let Ok(Some(sib_mod)) = existing(&ss, &other) else { continue };
+        let Ok(Some(sib_mod)) = with_css_runs(&ss, &other) else { continue };
         let sib_args: Vec<Value<'_>> = held_args.iter().map(|p| p.get(&ss)).collect();
         let Ok(res) = call(sib_mod, method, &sib_args) else { continue };
         let Some(arr) = res.as_object() else { continue };
@@ -680,6 +764,7 @@ pub(crate) fn element_animations<'s>(
 ) -> JsResult<Value<'s>> {
     let mut out = Vec::new();
     let opt = a.get(0);
+    crate::view_transition::sync_all_if_active(s, page);
     if let Some(module) = with_css_runs(s, page)? {
         let res = call(module, "elementAnimations", &[el, opt])?;
         if let Some(arr) = res.as_object() {
@@ -696,6 +781,7 @@ pub(crate) fn element_animations<'s>(
 /// `Document.getAnimations()` and `ShadowRoot.getAnimations()`.
 pub(crate) fn root_animations<'s>(s: &Scope<'s>, page: &Rc<PageDom>, root: Value<'s>) -> JsResult<Value<'s>> {
     let mut out = Vec::new();
+    crate::view_transition::sync_all_if_active(s, page);
     if let Some(module) = with_css_runs(s, page)? {
         let res = call(module, "rootAnimations", &[root])?;
         if let Some(arr) = res.as_object() {
@@ -716,6 +802,17 @@ pub(crate) fn run_object<'s>(s: &Scope<'s>, id: u64) -> JsResult<Value<'s>> {
     match with_css_runs(s, &page)? {
         Some(module) => call(module, "cssObject", &[s.number(id as f64)]),
         None => Ok(s.null()),
+    }
+}
+
+/// Settles pending JS animation promises (`ready`/`finished`) before firing a CSS event.
+pub(crate) fn before_css_event(page: &Rc<PageDom>, id: u64, ty: &str) {
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(s) = realm.scope() else { return };
+    if let Ok(Some(module)) = existing(&s, page) {
+        if let Err(error) = call(module, "beforeCssEvent", &[s.number(id as f64), s.string(ty)]) {
+            s.report_exception(&error);
+        }
     }
 }
 

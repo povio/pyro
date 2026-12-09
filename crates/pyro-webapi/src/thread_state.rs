@@ -131,7 +131,7 @@ pub const STATICS: &[&str] = &[
 /// first static that still holds something of them; the thread must then not
 /// serve another client.
 pub fn reset_thread() -> Result<(), &'static str> {
-    let checks: [fn() -> Option<&'static str>; 41] = [
+    let checks: [fn() -> Option<&'static str>; 42] = [
         crate::dom_pages_leftover,
         crate::abort::thread_leftover,
         crate::coep_report::thread_leftover,
@@ -170,6 +170,7 @@ pub fn reset_thread() -> Result<(), &'static str> {
         crate::webaudio::thread_leftover,
         crate::websocket::thread_leftover,
         crate::webtransport::thread_leftover,
+        crate::direct_sockets::thread_leftover,
         crate::worker::thread_leftover,
         crate::xhr::thread_leftover,
         crate::view_transition::thread_leftover,

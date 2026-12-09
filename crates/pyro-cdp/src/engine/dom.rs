@@ -747,35 +747,48 @@ pub(super) struct FrameTransform {
     origin: (f64, f64),
     x_axis: (f64, f64),
     y_axis: (f64, f64),
+    clip: Option<(f64, f64)>,
 }
 
 impl FrameTransform {
-    pub(super) fn of_owner(page: &PageDom, owner: NodeId) -> Option<Self> {
+    pub(super) fn of_owner_with_child(page: &PageDom, owner: NodeId, child: Option<&PageDom>) -> Option<Self> {
+        let placement = child.and_then(|c| pyro_webapi::layout_api::svg_subdoc_placement(page, owner, c));
+        let (fx, fy, clip) = match placement {
+            Some((fx, fy, fw, fh)) => (fx, fy, Some((fw, fh))),
+            None => (0.0, 0.0, None),
+        };
         let layout = page.layout();
         let dom = page.dom.borrow();
         let rect = layout.client_rect(&dom, owner)?;
         let inset = layout.content_offset(&dom, owner).unwrap_or_default();
+        let (ox, oy) = (inset.0 + fx, inset.1 + fy);
         if let Some(q) = layout.box_quads(&dom, owner).filter(|q| q.transformed && q.width > 0.0 && q.height > 0.0) {
             let x_axis = ((q.border[2] - q.border[0]) / q.width, (q.border[3] - q.border[1]) / q.width);
             let y_axis = ((q.border[6] - q.border[0]) / q.height, (q.border[7] - q.border[1]) / q.height);
             Some(Self {
                 origin: (
-                    q.border[0] + inset.0 * x_axis.0 + inset.1 * y_axis.0,
-                    q.border[1] + inset.0 * x_axis.1 + inset.1 * y_axis.1,
+                    q.border[0] + ox * x_axis.0 + oy * y_axis.0,
+                    q.border[1] + ox * x_axis.1 + oy * y_axis.1,
                 ),
                 x_axis,
                 y_axis,
+                clip,
             })
         } else {
             Some(Self {
                 origin: (
-                    pyro_dom::layout::layout_unit(rect.x + inset.0),
-                    pyro_dom::layout::layout_unit(rect.y + inset.1),
+                    pyro_dom::layout::layout_unit(rect.x + ox),
+                    pyro_dom::layout::layout_unit(rect.y + oy),
                 ),
                 x_axis: (1.0, 0.0),
                 y_axis: (0.0, 1.0),
+                clip,
             })
         }
+    }
+
+    pub(super) fn outside_clip(&self, x: f64, y: f64) -> bool {
+        self.clip.is_some_and(|(w, h)| x < 0.0 || y < 0.0 || x >= w || y >= h)
     }
 
     fn quad(&self, mut q: [f64; 8]) -> [f64; 8] {
@@ -930,8 +943,13 @@ impl EngineHost {
                 .with_frame(page_id, &parent_id, |f| (f.parent.clone(), f.owner, f.page_dom.clone()));
             let (parent, parent_owner, dom) = parent.ok_or_else(stale)?;
             let dom = dom.ok_or_else(stale)?;
+            let child = self
+                .thread
+                .browser
+                .frame_of_owner(page_id, owner)
+                .and_then(|fid| self.thread.browser.with_frame(page_id, &fid, |f| f.page_dom.clone()).flatten());
             transforms.push(
-                FrameTransform::of_owner(&dom, owner)
+                FrameTransform::of_owner_with_child(&dom, owner, child.as_deref())
                     .ok_or_else(|| CdpError::server("Frame owner does not have a layout object"))?,
             );
             cur = (parent, parent_owner);

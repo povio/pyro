@@ -229,6 +229,12 @@ pub struct Raster {
 /// post-orientation density `(density_x, density_y)` when consistent with the image's
 /// decoded dimensions, or `(1.0, 1.0)` otherwise.
 pub fn jpeg_exif_density(bytes: &[u8]) -> (f32, f32) {
+    let (dx, dy) = jpeg_exif_density_f64(bytes);
+    (dx as f32, dy as f32)
+}
+
+/// [`jpeg_exif_density`] without narrowing the density ratio to `f32`.
+pub fn jpeg_exif_density_f64(bytes: &[u8]) -> (f64, f64) {
     if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
         return (1.0, 1.0);
     }
@@ -238,7 +244,7 @@ pub fn jpeg_exif_density(bytes: &[u8]) -> (f32, f32) {
     exif_density_for_dims(bytes, w, h, orientation)
 }
 
-fn exif_density_for_dims(bytes: &[u8], raw_w: u32, raw_h: u32, orientation: u8) -> (f32, f32) {
+fn exif_density_for_dims(bytes: &[u8], raw_w: u32, raw_h: u32, orientation: u8) -> (f64, f64) {
     let Some(tiff) = find_jpeg_exif_tiff(bytes) else {
         return (1.0, 1.0);
     };
@@ -342,7 +348,6 @@ fn exif_density_for_dims(bytes: &[u8], raw_w: u32, raw_h: u32, orientation: u8) 
     if expected_w != pw || expected_h != ph {
         return (1.0, 1.0);
     }
-    let (dx, dy) = (dx as f32, dy as f32);
     if (5..=8).contains(&orientation) { (dy, dx) } else { (dx, dy) }
 }
 
@@ -940,7 +945,8 @@ fn decode_reserved(
     };
     let raw_dims = (image.width(), image.height());
     let density = if format == RasterFormat::Image(image::ImageFormat::Jpeg) {
-        exif_density_for_dims(bytes, raw_dims.0, raw_dims.1, orientation.to_exif())
+        let (dx, dy) = exif_density_for_dims(bytes, raw_dims.0, raw_dims.1, orientation.to_exif());
+        (dx as f32, dy as f32)
     } else {
         (1.0, 1.0)
     };

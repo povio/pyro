@@ -60,6 +60,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                     }
                 }
             }
+            crate::html_in_canvas::invalidate_drawn_canvas(&page, el);
         }
         Ok(s.undefined())
     })?;

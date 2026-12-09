@@ -57,16 +57,22 @@ impl DeclarationBlock {
     /// The declarations of `text` (a `style` attribute or a rule's block);
     /// invalid ones are dropped.
     pub fn parse(text: &str) -> DeclarationBlock {
+        Self::parse_with_quirks(text, false)
+    }
+
+    /// Like [`Self::parse`], parsing in `QuirksMode::Quirks` when `quirks` is true.
+    pub fn parse_with_quirks(text: &str, quirks: bool) -> DeclarationBlock {
         if text.trim().is_empty() {
             return DeclarationBlock(PropertyDeclarationBlock::new());
         }
         super::enable_features();
         let url = url_data();
+        let mode = if quirks { QuirksMode::Quirks } else { QuirksMode::NoQuirks };
         DeclarationBlock(style::properties::parse_style_attribute(
             text,
             &url,
             None,
-            QuirksMode::NoQuirks,
+            mode,
             CssRuleType::Style,
         ))
     }
@@ -111,7 +117,11 @@ impl DeclarationBlock {
     /// `None`: `name` is no property or `value` is invalid for it, and the
     /// block is unchanged; else whether the block changed.
     pub fn set(&mut self, name: &str, value: &str, important: bool) -> Option<bool> {
-        self.set_in_rule(name, value, important, CssRuleType::Style)
+        self.set_with_quirks(name, value, important, false)
+    }
+
+    pub fn set_with_quirks(&mut self, name: &str, value: &str, important: bool, quirks: bool) -> Option<bool> {
+        self.set_in_rule_with_quirks(name, value, important, CssRuleType::Style, quirks)
     }
 
     pub fn set_page(&mut self, name: &str, value: &str, important: bool) -> Option<bool> {
@@ -119,11 +129,23 @@ impl DeclarationBlock {
     }
 
     pub fn set_in_rule(&mut self, name: &str, value: &str, important: bool, rule: CssRuleType) -> Option<bool> {
+        self.set_in_rule_with_quirks(name, value, important, rule, false)
+    }
+
+    fn set_in_rule_with_quirks(
+        &mut self,
+        name: &str,
+        value: &str,
+        important: bool,
+        rule: CssRuleType,
+        quirks: bool,
+    ) -> Option<bool> {
         let id = property_id(name)?;
         if !id.allowed_in_rule(rule.into()) { return None; }
         super::enable_features();
         let mut source = SourcePropertyDeclaration::default();
         let url = url_data();
+        let mode = if quirks { QuirksMode::Quirks } else { QuirksMode::NoQuirks };
         style::properties::parse_one_declaration_into(
             &mut source,
             id,
@@ -132,7 +154,7 @@ impl DeclarationBlock {
             &url,
             None,
             ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
+            mode,
             rule,
         )
         .ok()?;
@@ -293,8 +315,12 @@ fn more_than_six_digits(bytes: &[u8]) -> bool {
 /// serializes (`margin: 1px 2px;`, `color: rgb(255, 0, 0);`); `None` when
 /// `name` is no property or `value` is invalid for it.
 pub fn declaration_text(name: &str, value: &str, important: bool) -> Option<String> {
+    declaration_text_with_quirks(name, value, important, false)
+}
+
+pub fn declaration_text_with_quirks(name: &str, value: &str, important: bool, quirks: bool) -> Option<String> {
     let mut block = DeclarationBlock(PropertyDeclarationBlock::new());
-    block.set(name, value, important)?;
+    block.set_with_quirks(name, value, important, quirks)?;
     Some(block.css_text())
 }
 
@@ -341,6 +367,21 @@ pub fn overlaps(a: &str, b: &str) -> bool {
             s == t || s.longhands().any(|l| l.is_longhand_of(t) || t.longhands().any(|m| same_or_logical(l, m)))
         }
         _ => false,
+    }
+}
+
+/// Cascade priority for keyframe declaration ordering (lower comes first, higher wins).
+pub fn keyframe_priority(name: &str) -> i32 {
+    use style::properties::PropertyDeclarationId as Id;
+    let Some(id) = property_id(name) else { return 3 };
+    match id.as_shorthand() {
+        Ok(s) => {
+            let count = s.longhands().count() as i32;
+            let logical = s.longhands().any(|l| l.is_logical());
+            if logical { -1000 - count } else { -count }
+        }
+        Err(Id::Longhand(l)) => if l.is_logical() { 1 } else { 2 },
+        Err(Id::Custom(_)) => 3,
     }
 }
 
@@ -401,6 +442,102 @@ pub fn normalized_value(name: &str, value: &str) -> Option<String> {
     let mut block = DeclarationBlock(PropertyDeclarationBlock::new());
     block.set(name, value, false)?;
     Some(block.value(name))
+}
+
+/// Rewrites relative CSS `url(...)` references in `css` against `base`, keeping `#fragment`
+/// and invalid/empty URLs intact. Used for cascade-only inline declarations when `<base>` changes.
+pub fn freeze_css_urls(css: &str, base: &str) -> String {
+    if !crate::Dom::contains_css_url_icase(css) {
+        return css.to_owned();
+    }
+    let Ok(base_url) = url::Url::parse(base) else {
+        return css.to_owned();
+    };
+    let mut parser = cssparser::Parser::new(css);
+    let mut out = String::new();
+    let mut last = 0usize;
+    rewrite_urls_in_block(css, &base_url, &mut parser, &mut last, &mut out);
+    if out.is_empty() {
+        return css.to_owned();
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn rewrite_urls_in_block(
+    css: &str,
+    base_url: &url::Url,
+    parser: &mut cssparser::Parser<'_>,
+    last: &mut usize,
+    out: &mut String,
+) {
+    use cssparser::Token;
+    loop {
+        let token_start = parser.position().byte_index();
+        let Ok(token) = parser.next_including_whitespace_and_comments().cloned() else {
+            break;
+        };
+        match token {
+            Token::UnquotedUrl(raw) => {
+                if !raw.is_empty() && !raw.starts_with('#') {
+                    if let Ok(resolved) = base_url.join(&raw) {
+                        if out.is_empty() {
+                            out.reserve(css.len() + 64);
+                        }
+                        out.push_str(&css[*last..token_start]);
+                        out.push_str("url(");
+                        let _ = cssparser::serialize_string(resolved.as_str(), out);
+                        out.push(')');
+                        *last = parser.position().byte_index();
+                    }
+                }
+            },
+            Token::Function(ref name) if name.eq_ignore_ascii_case("url") => {
+                let mut replacement: Option<(String, usize)> = None;
+                let _ = parser.parse_nested_block(|nested| {
+                    while let Ok(t) = nested.next_including_whitespace_and_comments().cloned() {
+                        match t {
+                            Token::WhiteSpace(_) | Token::Comment(_) => continue,
+                            Token::QuotedString(raw) => {
+                                let after_str = nested.position().byte_index();
+                                if !raw.is_empty() && !raw.starts_with('#') {
+                                    if let Ok(resolved) = base_url.join(&raw) {
+                                        let mut serialized = String::from("url(");
+                                        let _ = cssparser::serialize_string(resolved.as_str(), &mut serialized);
+                                        replacement = Some((serialized, after_str));
+                                    }
+                                }
+                                break;
+                            },
+                            _ => break,
+                        }
+                    }
+                    while nested.next_including_whitespace_and_comments().is_ok() {}
+                    Ok::<_, cssparser::ParseError<()>>(())
+                });
+                if let Some((serialized, after_str)) = replacement {
+                    if out.is_empty() {
+                        out.reserve(css.len() + 64);
+                    }
+                    out.push_str(&css[*last..token_start]);
+                    out.push_str(&serialized);
+                    let end = parser.position().byte_index();
+                    out.push_str(&css[after_str..end]);
+                    *last = end;
+                }
+            },
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                let _ = parser.parse_nested_block(|nested| {
+                    rewrite_urls_in_block(css, base_url, nested, last, out);
+                    Ok::<_, cssparser::ParseError<()>>(())
+                });
+            },
+            _ => {},
+        }
+    }
 }
 
 #[cfg(test)]

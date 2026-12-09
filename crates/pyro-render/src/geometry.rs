@@ -89,15 +89,17 @@ pub struct StickyBox {
 fn layout_placement(doc: &BaseDocument, node: &blitz_dom::Node) -> Affine {
     let location = doc.physical_unrounded_layout(node.id).location;
     // Blitz lays out an SVG `<foreignObject>` as a root (ignoring SVG `x`/`y` and applying CSS
-    // margin to `location`); its placement in its `<svg>` container is its SVG `(x, y)` only.
-    let (base_x, base_y) = if is_svg_foreign_object(node) {
+    // margin to `location`); its placement in its `<svg>` container is its SVG `(x, y)` inside
+    // any intermediate SVG transforms/viewBoxes.
+    let delta = node.anchor_scroll_offset();
+    if is_svg_foreign_object(node) {
         let attr_px = |name: &str| {
             node.element_data()
                 .and_then(|e| e.attr(blitz_dom::LocalName::from(name)))
                 .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
                 .unwrap_or(0.0)
         };
-        node.primary_styles().map_or_else(
+        let (base_x, base_y) = node.primary_styles().map_or_else(
             || (attr_px("x"), attr_px("y")),
             |s| {
                 let svg = s.get_svg();
@@ -106,12 +108,11 @@ fn layout_placement(doc: &BaseDocument, node: &blitz_dom::Node) -> Affine {
                     svg.y.to_pixel_length(Default::default()).px() as f64,
                 )
             },
-        )
-    } else {
-        (location.x as f64, location.y as f64)
-    };
-    let delta = node.anchor_scroll_offset();
-    Affine::translate((base_x + delta.x, base_y + delta.y))
+        );
+        return doc.foreign_object_svg_transform(node.id)
+            * Affine::translate((base_x + delta.x, base_y + delta.y));
+    }
+    Affine::translate((location.x as f64 + delta.x, location.y as f64 + delta.y))
 }
 
 fn own_transform(node: &blitz_dom::Node, scale: f64) -> Affine {
@@ -986,7 +987,10 @@ impl Geometry {
                         None => (strip.x0, strip.x1),
                     };
                     let mut piece = Rect::new(x0, y0, x1, y1) + kurbo::Vec2::new(f.offset.x as f64, f.offset.y as f64);
-                    if y1 == f64::from(f.end) && columns.owner_spends_slot(chain[0].id, f.end) {
+                    if y1 == f64::from(f.end)
+                        && (columns.owner_spends_slot(chain[0].id, f.end)
+                            || (!for_hit && strip.y1 > f64::from(f.end) + 0.5))
+                    {
                         piece.y1 = piece.y1.max(f64::from(f.top + f.height));
                     }
                     out.push((piece, (strip.height() > 0.0).then_some(y1 - y0)));
@@ -1016,6 +1020,13 @@ impl Geometry {
         };
         let l = doc.physical_unrounded_layout(id);
         let plane = chain[0].plane_3d().filter(|plane| is_projective_plane(plane));
+        let own_2d = (local.is_none() && plane.is_none() && !all_translations).then(|| {
+            let own_t = own_transform(chain[0], scale);
+            let [a, b, c, d, _, _] = own_t.as_coeffs();
+            let half = kurbo::Point::new(l.size.width as f64 * 0.5, l.size.height as f64 * 0.5);
+            let shift = (own_t * half) - half;
+            (Affine::new([a, b, c, d, 0.0, 0.0]), shift)
+        });
         let into_strip = if plane.is_some() {
             let parent = if chain.len() > 1 {
                 let scroll = chain[1].scroll_offset();
@@ -1024,6 +1035,14 @@ impl Geometry {
                 Affine::IDENTITY
             };
             parent * Affine::translate((f64::from(l.location.x), f64::from(l.location.y)))
+        } else if own_2d.is_some() {
+            let parent = if chain.len() > 1 {
+                let scroll = chain[1].scroll_offset();
+                to_strip(&chain[1..]) * Affine::translate((-scroll.x, -scroll.y))
+            } else {
+                Affine::IDENTITY
+            };
+            parent * layout_placement(doc, chain[0])
         } else {
             to_strip(&chain)
         };
@@ -1035,6 +1054,16 @@ impl Geometry {
         // holds stays one box (WPT css-overflow/scroll-markers/targeted-column-scroll-marker-*).
         if out.iter().any(|&(_, height)| height.is_some_and(|height| height >= 1.0)) {
             out.retain(|&(_, height)| height.is_none_or(|height| height >= 1.0));
+        }
+        if let Some((linear, shift)) = own_2d {
+            for (piece, _) in &mut out {
+                let cx = (piece.x0 + piece.x1) * 0.5;
+                let cy = (piece.y0 + piece.y1) * 0.5;
+                let xf = Affine::translate((cx + shift.x, cy + shift.y))
+                    * linear
+                    * Affine::translate((-cx, -cy));
+                *piece = xf.transform_rect_bbox(*piece);
+            }
         }
         if let Some(plane) = plane {
             let origin = into_strip * kurbo::Point::ZERO;
@@ -1120,7 +1149,7 @@ impl Geometry {
         let client_width = (l.size.width - l.border.left - l.border.right - l.scrollbar_size.width).max(0.0) as f64;
         let client_height = (l.size.height - l.border.top - l.border.bottom - l.scrollbar_size.height).max(0.0) as f64;
         // Scrollable overflow is kept in device px.
-        let o = node.scrollable_overflow().scale_from_origin(1.0 / doc.viewport().scale_f64());
+        let o = node.scroll_area_overflow().scale_from_origin(1.0 / doc.viewport().scale_f64());
         // A box whose scroll origin is at the end of an axis (Taffy's scrollable overflow carries
         // it: `direction: rtl`, `row-reverse`, `column-reverse`, `wrap-reverse`) scrolls over the
         // overflow on its start side, from the padding box's end edge; one at the start, over
@@ -1187,16 +1216,7 @@ impl Geometry {
         // pyro: HTML § 15.3.13: a scrolling `<fieldset>`'s anonymous scrollable content box
         // excludes its rendered `<legend>`, so the legend's height past the top border is not
         // part of `scrollHeight`.
-        let legend_extra = if node.primary_styles().is_some_and(|s| {
-            !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
-        }) {
-            doc.fieldset_rendered_legend(id).and_then(|lid| doc.get_node(lid)).map_or(0.0, |legend| {
-                let ll = legend.unrounded_layout();
-                ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
-            })
-        } else {
-            0.0
-        };
+        let legend_extra = fieldset_legend_extra(doc, id);
         let scroll_height = if measure_height_from_bottom {
             client_height.max((l.size.height - l.border.bottom - g.3) as f64 - o.y0)
         } else {
@@ -1278,11 +1298,13 @@ impl Geometry {
             (b.client_width, b.client_height, b.scroll_width, b.scroll_height) = (0.0, 0.0, 0.0, 0.0);
         }
         let unit = |v: f64| v.signum() * ((v.abs() * 64.0 + 0.01).trunc() / 64.0);
+        let x = unit(b.x);
+        let y = unit(b.y);
         Some(LayoutBox {
-            x: unit(b.x),
-            y: unit(b.y),
-            width: unit(b.width),
-            height: unit(b.height),
+            x,
+            y,
+            width: (unit(b.x + b.width) - x).max(0.0),
+            height: (unit(b.y + b.height) - y).max(0.0),
             client_width: unit(b.client_width),
             client_height: unit(b.client_height),
             scroll_width: unit(b.scroll_width),
@@ -1447,7 +1469,7 @@ impl Geometry {
         }
         if doc.get_node(id).is_some_and(|node| node.is_split_inline()) {
             let mut r = self.inline_union(doc, id);
-            if b.width > 0.0 || b.height > 0.0 {
+            if (b.width > 0.0 && b.height > 0.0) || (r.is_none() && (b.width > 0.0 || b.height > 0.0)) {
                 let own = Rect::new(b.x, b.y, b.x + b.width, b.y + b.height);
                 r = Some(r.map_or(own, |acc| acc.union(own)));
             }
@@ -1861,6 +1883,24 @@ impl Geometry {
                 }
             }
         }
+        if acc.is_none() {
+            if let Some(dom_idx) = context.row_groups.iter().position(|g| g.node_id == group) {
+                if let Some(&(_, start_y, _)) =
+                    context.empty_group_boxes.borrow().iter().find(|&&(idx, _, _)| idx == dom_idx)
+                {
+                    let grid_top = context.grid_box.borrow().map_or(0.0, |(top, _)| f64::from(top));
+                    let local = Rect::new(
+                        columns.0,
+                        f64::from(start_y) + grid_top,
+                        columns.0,
+                        f64::from(start_y) + grid_top,
+                    ) + group_offset;
+                    let b = LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed);
+                    let (x, y) = (unit(b.x), unit(b.y));
+                    acc = Some(Rect::new(x, y, x, y));
+                }
+            }
+        }
         Some(acc.map(|r| (r, fragmented.then_some(first_origin).flatten())))
     }
 
@@ -2016,6 +2056,14 @@ impl Geometry {
             }
             !cache.asked.insert(root_id)
         });
+        let inline_parent = |n: NodeId| {
+            let p = doc.get_node(n)?.parent?;
+            if doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(n)) {
+                doc.get_node(p)?.parent
+            } else {
+                Some(p)
+            }
+        };
         if indexed {
             let key = (std::ptr::from_ref::<blitz_dom::node::TextLayout>(text) as usize, text.layout.len(), origin.as_coeffs().map(f64::to_bits));
             let cached = {
@@ -2040,15 +2088,21 @@ impl Geometry {
                         let top = line_block_start(doc, root_id, line_origin, &line.metrics(), scale);
                         origin = shift(top) * origin;
                     }
+                    let phantom = line.metrics().advance == 0.0
+                        && !line.items().any(|item| matches!(item, parley::PositionedLayoutItem::InlineBox(b) if !b.kind.is_span_edge() || b.width > 0.0));
                     for item in line.items() {
-                        let (start, r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
+                        let (start, mut r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
+                        if phantom {
+                            r.x1 = r.x0;
+                            r.y1 = r.y0;
+                        }
                         let scaled = |r: Rect| Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale);
                         let slot = items.len() as u32;
                         // The element the fragment starts in and its ancestors below the root.
                         let mut cur = start;
                         while let Some(n) = cur.filter(|&n| n != root_id) {
                             by_element.push((n, slot));
-                            cur = doc.get_node(n).and_then(|n| n.parent);
+                            cur = inline_parent(n);
                         }
                         items.push(IndexedItem {
                             start,
@@ -2057,6 +2111,20 @@ impl Geometry {
                             rect: scaled(r),
                             own_rect: scaled(span_edge_box(doc, &item, r, scale)),
                         });
+                    }
+                    if !text.annotations.is_empty() {
+                        for (ann_id, r) in blitz_paint::ruby_annotation_rects(&line, &text.annotations, &text.text, doc, scale) {
+                            let scaled = Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale);
+                            let slot = items.len() as u32;
+                            by_element.push((ann_id, slot));
+                            items.push(IndexedItem {
+                                start: Some(ann_id),
+                                origin: inline_item_origin(doc, root_id, Some(ann_id), text, t, origin),
+                                line: index,
+                                rect: scaled,
+                                own_rect: scaled,
+                            });
+                        }
                     }
                 }
                 by_element.sort_by_key(|&(n, _)| n.as_u64());
@@ -2094,7 +2162,7 @@ impl Geometry {
                 if n == root_id {
                     return false;
                 }
-                cur = doc.get_node(n).and_then(|n| n.parent);
+                cur = inline_parent(n);
             }
             false
         };
@@ -2104,14 +2172,28 @@ impl Geometry {
                 let top = line_block_start(doc, root_id, line_origin, &line.metrics(), scale);
                 origin = shift(top) * origin;
             }
+            let phantom = line.metrics().advance == 0.0
+                && !line.items().any(|item| matches!(item, parley::PositionedLayoutItem::InlineBox(b) if !b.kind.is_span_edge() || b.width > 0.0));
             for item in line.items() {
                 let (start, mut r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
+                if phantom {
+                    r.x1 = r.x0;
+                    r.y1 = r.y0;
+                }
                 if within(start) {
                     let origin = inline_item_origin(doc, root_id, start, text, t, origin);
                     if start == Some(id) {
                         r = span_edge_box(doc, &item, r, scale);
                     }
                     f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                }
+            }
+            if !text.annotations.is_empty() {
+                for (ann_id, r) in blitz_paint::ruby_annotation_rects(&line, &text.annotations, &text.text, doc, scale) {
+                    if ann_id == id {
+                        let origin = inline_item_origin(doc, root_id, Some(ann_id), text, t, origin);
+                        f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                    }
                 }
             }
             // pyro: a `<br>` has the rect of its line's end: no inline size, the content area's block
@@ -2147,6 +2229,14 @@ impl Geometry {
                         (origin, Rect::new(x, m.block_min_coord as f64, x, m.block_max_coord as f64))
                     });
                     f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                }
+            }
+            if !text.annotations.is_empty() {
+                for (ann_id, r) in blitz_paint::ruby_annotation_rects(&line, &text.annotations, &text.text, doc, scale) {
+                    if ann_id == id {
+                        let origin = inline_item_origin(doc, root_id, Some(ann_id), text, t, origin);
+                        f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                    }
                 }
             }
         }
@@ -2191,59 +2281,96 @@ impl Geometry {
                 fixed: e.fixed,
             });
         }
-        if !self.in_layout_tree(doc, id) {
-            let style = style?;
-            let (b, p, m) = (style.get_border(), style.get_padding(), style.get_margin());
-            let border = [
-                used_border(&b.border_top_width, b.border_top_style),
-                used_border(&b.border_right_width, b.border_right_style),
-                used_border(&b.border_bottom_width, b.border_bottom_style),
-                used_border(&b.border_left_width, b.border_left_style),
-            ];
-            let padding =
-                [side(&p.padding_top.0), side(&p.padding_right.0), side(&p.padding_bottom.0), side(&p.padding_left.0)];
-            let margin_side = |v: &style::values::computed::Margin| match v {
-                style::values::generics::length::GenericMargin::LengthPercentage(lp) => side(lp),
-                _ => 0.0,
-            };
-            let margin = [0.0, margin_side(&m.margin_right), 0.0, margin_side(&m.margin_left)];
-            let mut lines: Vec<(Affine, Rect)> = Vec::new();
-            let mut last_line = usize::MAX;
-            self.inline_items(doc, id, &mut |origin, line, r| {
-                if line == last_line {
-                    if let Some((first_origin, acc)) = lines.last_mut() {
-                        let [_, _, _, _, first_x, first_y] = first_origin.as_coeffs();
-                        let [_, _, _, _, x, y] = origin.as_coeffs();
-                        let delta = first_origin.inverse() * kurbo::Point::new(x, y);
-                        let shifted = if x == first_x && y == first_y { r } else { r + delta.to_vec2() };
-                        *acc = acc.union(shifted);
+        let is_split = node.is_split_inline();
+        if !self.in_layout_tree(doc, id) || is_split {
+            if let Some(style) = style {
+                let (b, p, m) = (style.get_border(), style.get_padding(), style.get_margin());
+                let border = [
+                    used_border(&b.border_top_width, b.border_top_style),
+                    used_border(&b.border_right_width, b.border_right_style),
+                    used_border(&b.border_bottom_width, b.border_bottom_style),
+                    used_border(&b.border_left_width, b.border_left_style),
+                ];
+                let padding =
+                    [side(&p.padding_top.0), side(&p.padding_right.0), side(&p.padding_bottom.0), side(&p.padding_left.0)];
+                let margin_side = |v: &style::values::computed::Margin| match v {
+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => side(lp),
+                    _ => 0.0,
+                };
+                let margin = [0.0, margin_side(&m.margin_right), 0.0, margin_side(&m.margin_left)];
+                let mut lines: Vec<(Affine, Rect)> = Vec::new();
+                let mut last_line = usize::MAX;
+                let push_line = |lines: &mut Vec<(Affine, Rect)>, last_line: &mut usize, origin: Affine, line: usize, r: Rect| {
+                    if line == *last_line {
+                        if let Some((first_origin, acc)) = lines.last_mut() {
+                            let [_, _, _, _, first_x, first_y] = first_origin.as_coeffs();
+                            let [_, _, _, _, x, y] = origin.as_coeffs();
+                            let delta = first_origin.inverse() * kurbo::Point::new(x, y);
+                            let shifted = if x == first_x && y == first_y { r } else { r + delta.to_vec2() };
+                            *acc = acc.union(shifted);
+                        }
+                    } else {
+                        *last_line = line;
+                        lines.push((origin, r));
+                    }
+                };
+                let collect_ok = if is_split {
+                    if let Some((roots, _)) = find_inline_roots(doc, id) {
+                        let mut line_base = 0;
+                        for root_id in roots {
+                            let before = lines.len();
+                            let added = self
+                                .root_inline_items(doc, id, root_id, line_base, &mut |origin, line, r| {
+                                    push_line(&mut lines, &mut last_line, origin, line, r);
+                                })
+                                .unwrap_or(0);
+                            line_base += added;
+                            if lines.len() == before && doc.get_node(root_id).is_some_and(|n| n.is_split_edge()) {
+                                if let Some(pb) = self.laid_out(doc, root_id) {
+                                    let (x, y) = (pb.x + pb.border[3] + pb.padding[3], pb.y + pb.border[0] + pb.padding[0]);
+                                    last_line = usize::MAX;
+                                    lines.push((Affine::IDENTITY, Rect::new(x, y, x, y)));
+                                }
+                            }
+                        }
+                        lines.len() >= 2
+                    } else {
+                        false
                     }
                 } else {
-                    last_line = line;
-                    lines.push((origin, r));
+                    self.inline_items(doc, id, &mut |origin, line, r| {
+                        push_line(&mut lines, &mut last_line, origin, line, r);
+                    })
+                    .is_some()
+                };
+                if collect_ok {
+                    let count = lines.len();
+                    let fragments: Vec<[f64; 8]> = lines
+                        .into_iter()
+                        .map(|(origin, r)| {
+                            let r = Rect::new(r.x0, r.y0 - border[0] - padding[0], r.x1, r.y1 + border[2] + padding[2]);
+                            quad(origin, r)
+                        })
+                        .collect();
+                    if let Some(bounds) = fragments.iter().map(quad_bounds).reduce(|a, b| a.union(b)) {
+                        let fixed = self.transform(doc, id).is_some_and(|(_, fixed)| fixed);
+                        return Some(BoxQuads {
+                            border: quad(Affine::IDENTITY, bounds),
+                            transformed: false,
+                            border_widths: border,
+                            padding,
+                            margin,
+                            width: bounds.width(),
+                            height: bounds.height(),
+                            fragments: if count > 1 { fragments } else { Vec::new() },
+                            fixed,
+                        });
+                    }
                 }
-            })?;
-            let count = lines.len();
-            let fragments: Vec<[f64; 8]> = lines
-                .into_iter()
-                .map(|(origin, r)| {
-                    let r = Rect::new(r.x0, r.y0 - border[0] - padding[0], r.x1, r.y1 + border[2] + padding[2]);
-                    quad(origin, r)
-                })
-                .collect();
-            let bounds = fragments.iter().map(quad_bounds).reduce(|a, b| a.union(b))?;
-            let fixed = self.transform(doc, id).is_some_and(|(_, fixed)| fixed);
-            return Some(BoxQuads {
-                border: quad(Affine::IDENTITY, bounds),
-                transformed: false,
-                border_widths: border,
-                padding,
-                margin,
-                width: bounds.width(),
-                height: bounds.height(),
-                fragments: if count > 1 { fragments } else { Vec::new() },
-                fixed,
-            });
+            }
+            if !self.in_layout_tree(doc, id) {
+                return None;
+            }
         }
         let l = doc.physical_unrounded_layout(id);
         let margin = [l.margin.top, l.margin.right, l.margin.bottom, l.margin.left].map(f64::from);
@@ -3228,4 +3355,20 @@ pub(crate) fn hidden_by_clamp(doc: &blitz_dom::BaseDocument, id: blitz_dom::Node
         current = node.layout_parent.get().and_then(|parent| doc.get_node(parent));
     }
     false
+}
+
+/// pyro: HTML § 15.3.13: vertical offset past a scrolling `<fieldset>`'s top border occupied
+/// by its rendered `<legend>`.
+pub(crate) fn fieldset_legend_extra(doc: &BaseDocument, id: NodeId) -> f64 {
+    let Some(node) = doc.get_node(id) else { return 0.0 };
+    if !node.primary_styles().is_some_and(|s| {
+        !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
+    }) {
+        return 0.0;
+    }
+    let l = doc.physical_unrounded_layout(id);
+    doc.fieldset_rendered_legend(id).and_then(|lid| doc.get_node(lid)).map_or(0.0, |legend| {
+        let ll = legend.unrounded_layout();
+        ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
+    })
 }

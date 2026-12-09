@@ -301,6 +301,7 @@
         sourceElement: init.sourceElement ?? null,
         handlers: [],
         precommit: [],
+        deferHandlers: [],
         trusted: false,
         dispatching: false,
         // HTML NavigateEvent "interception state" and "scroll behavior".
@@ -380,6 +381,30 @@
         throw invalidState("Failed to execute 'scroll' on 'NavigateEvent': scroll() may only be called after commit, and only once.");
       }
       processScroll(d);
+    }
+    deferPageSwap(options = undefined) {
+      const d = eventData.get(this);
+      if (d === undefined) throw new TypeErrorC('Illegal invocation');
+      if (!native.active()) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': The document is not fully active.");
+      }
+      if (!d.trusted) {
+        throw new DOMExceptionC("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may only be called on a trusted event.", 'SecurityError');
+      }
+      if (!d.dispatching) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may only be called while the navigate event is being dispatched.");
+      }
+      if (d.navigationType === 'traverse') {
+        throw new DOMExceptionC("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may not be called on a traverse navigation.", 'SecurityError');
+      }
+      if (this.defaultPrevented) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may not be called on a canceled event.");
+      }
+      const handler = options === undefined || options === null ? undefined : options.handler;
+      if (typeof handler !== 'function') {
+        throw new TypeErrorC("Failed to execute 'deferPageSwap' on 'NavigateEvent': Failed to read the 'handler' property: The provided value is not a function.");
+      }
+      d.deferHandlers.push(handler);
     }
   }
   for (const key of ['navigationType', 'destination', 'canIntercept', 'userInitiated', 'hashChange', 'signal', 'formData', 'downloadRequest', 'info', 'hasUAVisualTransition', 'sourceElement']) {
@@ -504,8 +529,9 @@
   // focus away and back still counts as having moved it: `focusEpoch` counts the focus changes.
   let focusEpoch = 0;
   const countFocus = (e) => {
-    // Disabling a focused control blurs it via focus fixup (not a script/user focus move).
-    if (e.type === 'focusout' && e.relatedTarget === null && e.target && e.target.disabled === true) return;
+    // Disabling a focused control or losing window focus to another frame blurs it without the
+    // page moving focus itself.
+    if (e.type === 'focusout' && e.relatedTarget === null && ((e.target && e.target.disabled === true) || !document.hasFocus())) return;
     focusEpoch++;
   };
   addListener.call(window, 'focusin', countFocus, true);
@@ -513,8 +539,10 @@
   const resetFocus = (o) => {
     if (o.handlers.length === 0 || o.event.focusReset === 'manual' || !native.active()) return;
     const active = document.activeElement;
-    const disabledBlur = o.focused && o.focused.disabled === true && (active === null || active === document.body || active === document.documentElement);
-    if (focusEpoch !== o.focusEpoch || (active !== o.focused && !disabledBlur)) return;
+    const bodyActive = active === null || active === document.body || active === document.documentElement;
+    const disabledBlur = o.focused && o.focused.disabled === true && bodyActive;
+    const windowBlur = !document.hasFocus() && bodyActive;
+    if (focusEpoch !== o.focusEpoch || (active !== o.focused && !disabledBlur && !windowBlur)) return;
     // HTML "potentially reset the focus": the document's first autofocus element that can take focus
     // (the autofocus candidates, whatever the document's autofocus processed flag says) gets it;
     // else the focus goes back to the document and the sequential focus navigation starting point
@@ -522,7 +550,8 @@
     for (const el of querySelectorAllF.call(document, '[autofocus]')) {
       if (el.closest('dialog') !== null) continue;
       try {
-        el.focus();
+        if (o.event.userInitiated) native.focusElement(el);
+        else el.focus();
       } catch (e) {
         continue;
       }
@@ -572,6 +601,7 @@
       o.transitionFinished.reject(error);
       if (transition === o.transition) transition = null;
     }
+    if (o.exposeCss && ongoing === null && transition === null) native.clearNavigation();
   };
 
   // The same-document commit of the ongoing navigation. The native side commits only a URL the
@@ -645,6 +675,7 @@
         o.commitState = state;
         destination.state = state;
       }
+      if (o.exposeCss) native.setNavigation(o.fromUrl, o.fromUrl, o.url, o.sourceElement);
     }
     addHandler(handler) {
       if (arguments.length === 0) {
@@ -744,12 +775,16 @@
     });
     const d = eventData.get(event);
     d.trusted = true;
+    const fromUrl = from !== null ? from.url : location.href;
+    const exposeCss = sameDocument || native.canRewrite(url);
     const o = {
       type, from, result, controller, handlers: [], transition: null, transitionFinished: null, transitionCommitted: null, state, event: d, eventObject: event, href: location.href, focused: document.activeElement, focusEpoch,
       // A navigation with precommit handlers: not committed while `pending`; `url`, `type` and `commitState` can be redirected.
       precommit: [], pending: false, url, key, commitState: state, transitionData: null,
+      fromUrl, sourceElement: sourceElement || null, exposeCss,
     };
     ongoing = o;
+    if (exposeCss) native.setNavigation(fromUrl, fromUrl, url, o.sourceElement);
     d.dispatching = true;
     try {
       dispatch(navigation, event);
@@ -783,9 +818,17 @@
       }
       return 'intercept';
     }
+    if (d.deferHandlers.length > 0) {
+      o.deferHandlers = d.deferHandlers;
+      return 'deferPageSwap';
+    }
     // A download (`<a download>`) is not a navigation that commits or fails: once its event was not
     // canceled or intercepted, nothing is ongoing, and neither `navigatesuccess` nor `navigateerror` follows.
-    if (downloadRequest !== null && ongoing === o) ongoing = null;
+    if (downloadRequest !== null && ongoing === o) {
+      ongoing = null;
+      if (o.exposeCss && transition === null) native.clearNavigation();
+    }
+    if (o.exposeCss && !sameDocument && transition === null) native.clearNavigation();
     return 'proceed';
   };
 
@@ -794,6 +837,9 @@
     const entry = current();
     const from = o !== null && o.from !== null ? o.from : lastEntry;
     lastEntry = entry;
+    if (o !== null && o.exposeCss) {
+      native.setNavigation(o.url, o.fromUrl, o.url, o.sourceElement);
+    }
     // The navigation committed: `committed` (and `transition.committed`) fulfill before any listener
     // runs, so a navigation a `currententrychange` or `dispose` listener starts aborts this one's
     // `finished` only (WPT intercept-and-navigate, dispose-same-document-navigate-during).
@@ -828,9 +874,9 @@
             processScroll(o.event);
           }
         }
-        resetFocus(o);
         o.event.interception = 'finished';
         ongoing = null;
+        resetFocus(o);
         // HTML: `navigatesuccess` fires with `navigation.transition` still
         // set; then the method's and the transition's `finished` resolve and
         // the transition is cleared.
@@ -838,6 +884,7 @@
         if (o.result !== null) o.result.finished.resolve(entry);
         if (o.transitionFinished !== null) o.transitionFinished.resolve();
         if (o.transition !== null && transition === o.transition) transition = null;
+        if (o.exposeCss && ongoing === null && transition === null) native.clearNavigation();
     };
     if (o.handlers.length === 0) {
       PromiseC.resolve().then(succeed);
@@ -932,6 +979,25 @@
     if (decision === 'cancel') return apiResult(result);
     if (decision === 'defer') {
       runPrecommit(ongoing);
+      return apiResult(result);
+    }
+    if (decision === 'deferPageSwap') {
+      const o = ongoing;
+      const resume = () => {
+        if (ongoing !== o || !native.active()) return;
+        if (type === 'reload') {
+          native.reload();
+        } else if (native.navigate(url, type === 'replace', state, explicitPush)) {
+          onCommit(type);
+        }
+      };
+      PromiseC.all(o.deferHandlers.map((h) => {
+        try {
+          return PromiseC.resolve(h());
+        } catch (e) {
+          return PromiseC.reject(e);
+        }
+      })).then(resume, resume);
       return apiResult(result);
     }
     if (decision === 'intercept') {

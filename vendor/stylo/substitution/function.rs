@@ -12,12 +12,12 @@ use crate::custom_properties::{Name, VariableValue};
 use crate::derives::*;
 use crate::properties::{CSSWideKeyword, PropertyIdRef};
 use crate::properties_and_values::{syntax::Descriptor, value::SpecifiedValue};
-use crate::stylesheets::FunctionRule;
-use crate::stylesheets::function_rule::FunctionStatement;
+use crate::stylesheets::function_rule::{FunctionStatement, Parameter};
+use crate::stylesheets::{CssRule, FunctionRule, MixinCallSpec, MixinRule, UrlExtraData};
 use crate::values::computed::ToComputedValue;
 use cssparser::{Delimiter, Parser};
 use servo_arc::Arc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use style_traits::{ParseError, StyleParseErrorKind};
@@ -35,12 +35,15 @@ type Value = (VariableValue, bool);
 #[derive(Clone)]
 enum Binding {
     Pending(Arc<VariableValue>),
+    WideKeyword(CSSWideKeyword),
     Resolving,
     Ready(Option<Value>),
 }
 
 pub(crate) struct Frame {
-    pub(crate) rule: Arc<FunctionRule>,
+    pub(crate) rule: Option<Arc<FunctionRule>>,
+    pub(crate) mixin_rule: Option<Arc<MixinRule>>,
+    is_mixin: bool,
     result: Arc<VariableValue>,
     scope_skip: usize,
     parent: Option<Rc<Frame>>,
@@ -48,6 +51,7 @@ pub(crate) struct Frame {
     parameters: RefCell<Vec<Option<Value>>>,
     locals: RefCell<Vec<(Name, Binding)>>,
     resolving: RefCell<Vec<usize>>,
+    cycle_detected: Cell<bool>,
 }
 
 fn owned(v: Substitution, source: &VariableValue) -> Value {
@@ -57,8 +61,37 @@ fn owned(v: Substitution, source: &VariableValue) -> Value {
 }
 
 impl Frame {
+    fn frame_name(&self) -> &Atom {
+        if let Some(ref r) = self.rule {
+            &r.name
+        } else {
+            &self.mixin_rule.as_ref().expect("frame must have function or mixin rule").name
+        }
+    }
+
+    fn param_slice(&self) -> &[Parameter] {
+        if let Some(ref r) = self.rule {
+            &r.parameters
+        } else if let Some(ref r) = self.mixin_rule {
+            &r.parameters
+        } else {
+            &[]
+        }
+    }
+
     fn parameter(&self, name: &Name) -> Option<usize> {
-        self.rule.parameters.iter().position(|p| &p.name == name)
+        self.param_slice().iter().position(|p| &p.name == name)
+    }
+
+    pub(crate) fn has_binding(&self, name: &Name) -> bool {
+        let mut cur = Some(self);
+        while let Some(f) = cur {
+            if f.parameter(name).is_some() || f.locals.borrow().iter().any(|(n, _)| n == name) {
+                return true;
+            }
+            cur = f.parent.as_deref();
+        }
+        false
     }
 
     fn typed(
@@ -72,7 +105,7 @@ impl Frame {
         let (v, tainted) = value;
         // The synthetic name supplies the function/slot pair to random()'s existing
         // property-scoped identity machinery. Source names include the leading dashes.
-        let function = self.rule.name.to_string();
+        let function = self.frame_name().to_string();
         let slot = slot.map_or_else(|| "result".to_owned(), |n| format!("--{n}"));
         let name = Atom::from(format!("{}-{slot}", &function[2..]));
         let base = cx.parser_context(&v.url_data);
@@ -101,7 +134,8 @@ impl Frame {
             cx.attribute_tracker,
         );
         nested.seen = cx.seen.clone();
-        nested.function_frame = Some(self.clone());
+        nested.function_frame = (!self.is_mixin).then(|| self.clone());
+        nested.mixin_frame = self.is_mixin.then(|| self.clone());
         nested.function_dependencies = cx.function_dependencies.clone();
         let v = nested.substitute_variable_value(source, None).ok().map(|v| {
             let (mut value, taint) = owned(v, source);
@@ -113,7 +147,11 @@ impl Frame {
     }
 
     pub(crate) fn outer(self: &Rc<Self>, name: &Name, cx: &mut SubstitutionReplacementContext) -> Option<Value> {
-        let previous = std::mem::replace(&mut cx.function_frame, self.parent.clone());
+        let (prev_fn, prev_mx) = if self.is_mixin {
+            (None, std::mem::replace(&mut cx.mixin_frame, self.parent.clone()))
+        } else {
+            (std::mem::replace(&mut cx.function_frame, self.parent.clone()), None)
+        };
         let previous_units = std::mem::take(&mut cx.function_units);
         let value = super::var::VarFunction::resolve_custom_property(name, cx).map(|v| {
             let (mut value, taint) = owned(v, &self.result);
@@ -121,7 +159,11 @@ impl Frame {
             (value, taint)
         });
         cx.function_units = previous_units;
-        cx.function_frame = previous;
+        if self.is_mixin {
+            cx.mixin_frame = prev_mx;
+        } else {
+            cx.function_frame = prev_fn;
+        }
         value
     }
 
@@ -141,7 +183,7 @@ impl Frame {
         let mut cur = Some(self);
         while let Some(f) = cur {
             if let Some(i) = f.parameter(name) {
-                return Some(Some(&f.rule.parameters[i].syntax));
+                return Some(Some(&f.param_slice()[i].syntax));
             }
             if f.locals.borrow().iter().any(|(n, _)| n == name) {
                 return Some(None);
@@ -160,6 +202,25 @@ impl Frame {
         let state = self.locals.borrow()[index].1.clone();
         let source = match state {
             Binding::Ready(result) => return result,
+            Binding::WideKeyword(kw) => {
+                self.locals.borrow_mut()[index].1 = Binding::Resolving;
+                self.resolving.borrow_mut().push(index);
+                let parameter = self.parameter(name);
+                let syntax = parameter.map(|i| &self.param_slice()[i].syntax);
+                let value = match kw {
+                    CSSWideKeyword::Initial => parameter.and_then(|i| self.parameters.borrow()[i].clone()),
+                    CSSWideKeyword::Inherit => self.outer(name, cx).and_then(|v| self.typed(Some(name), v, syntax, cx)),
+                    _ => None,
+                };
+                self.resolving.borrow_mut().pop();
+                let state = &mut self.locals.borrow_mut()[index].1;
+                return if matches!(state, Binding::Resolving) {
+                    *state = Binding::Ready(value.clone());
+                    value
+                } else {
+                    None
+                };
+            },
             Binding::Resolving => {
                 // Invalidate exactly the bindings in the cycle, including when a reference has a fallback.
                 let active = self.resolving.borrow();
@@ -177,13 +238,14 @@ impl Frame {
         self.resolving.borrow_mut().push(index);
         let value = self.substitute(&source, cx).and_then(|v| {
             let parameter = self.parameter(name);
+            let syntax = parameter.map(|i| &self.param_slice()[i].syntax);
             let keyword = CSSWideKeyword::parse(&mut Parser::new(&v.0.css));
             match keyword {
                 Ok(CSSWideKeyword::Initial) => parameter.and_then(|i| self.parameters.borrow()[i].clone()),
                 Ok(CSSWideKeyword::Inherit) =>
-                    self.outer(name, cx).and_then(|v| self.typed(Some(name), v, parameter.map(|i| &self.rule.parameters[i].syntax), cx)),
+                    self.outer(name, cx).and_then(|v| self.typed(Some(name), v, syntax, cx)),
                 Ok(_) => None,
-                Err(_) => self.typed(Some(name), v, parameter.map(|i| &self.rule.parameters[i].syntax), cx),
+                Err(_) => self.typed(Some(name), v, syntax, cx),
             }
         });
         self.resolving.borrow_mut().pop();
@@ -202,7 +264,11 @@ pub(super) fn local_value(
     name: &Name,
     cx: &mut SubstitutionReplacementContext,
 ) -> Option<Option<Substitution<'static>>> {
-    let mut frame = cx.function_frame.clone();
+    let mut frame = if cx.function_frame.is_some() {
+        cx.function_frame.clone()
+    } else {
+        cx.mixin_frame.clone()
+    };
     while let Some(f) = frame {
         let local = f.locals.borrow().iter().position(|(n, _)| n == name);
         let value = if let Some(i) = local {
@@ -219,6 +285,142 @@ pub(super) fn local_value(
         }));
     }
     None
+}
+
+fn collect_mixin_locals(
+    rules: &[CssRule],
+    guard: &crate::shared_lock::SharedRwLockReadGuard,
+    cx: &SubstitutionReplacementContext,
+    locals: &mut Vec<(Name, Binding)>,
+    url_data: &UrlExtraData,
+) {
+    use crate::properties::{CustomDeclarationValue, PropertyDeclaration};
+    use style_traits::ToCss;
+    for rule in rules {
+        match rule {
+            CssRule::NestedDeclarations(decl_block) => {
+                for decl in decl_block.read_with(guard).block.read_with(guard).declarations() {
+                    if let PropertyDeclaration::Custom(custom) = decl {
+                        let binding = match &custom.value {
+                            CustomDeclarationValue::Unparsed(val) => Binding::Pending(val.clone()),
+                            CustomDeclarationValue::CSSWideKeyword(kw) => Binding::WideKeyword(*kw),
+                            CustomDeclarationValue::Parsed(val) => {
+                                let css = val.to_css_string();
+                                Binding::Pending(Arc::new(VariableValue::new(
+                                    css,
+                                    url_data,
+                                    cssparser::TokenSerializationType::Nothing,
+                                    cssparser::TokenSerializationType::Nothing,
+                                )))
+                            },
+                        };
+                        if let Some(existing) = locals.iter_mut().find(|(n, _)| n == &custom.name) {
+                            existing.1 = binding;
+                        } else {
+                            locals.push((custom.name.clone(), binding));
+                        }
+                    }
+                }
+            },
+            CssRule::Media(media) => {
+                if cx.computed_context.matches_function_media(cx.stylist, &media.media_queries.read_with(guard)) {
+                    collect_mixin_locals(&media.rules.read_with(guard).0, guard, cx, locals, url_data);
+                }
+            },
+            CssRule::Supports(supports) => {
+                if supports.enabled {
+                    collect_mixin_locals(&supports.rules.read_with(guard).0, guard, cx, locals, url_data);
+                }
+            },
+            CssRule::Container(container) => {
+                if container.conditions.0.iter().any(|c| cx.computed_context.matches_function_container(cx.stylist, c)) {
+                    collect_mixin_locals(&container.rules.read_with(guard).0, guard, cx, locals, url_data);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Evaluates parameters, defaults, and local custom properties for a mixin invocation.
+pub(crate) fn evaluate_mixin_frame(
+    spec: &MixinCallSpec,
+    guards: &crate::shared_lock::StylesheetGuards,
+    substitution_functions: &super::ComputedSubstitutionFunctions,
+    stylist: &crate::stylist::Stylist,
+    computed_context: &crate::values::computed::Context,
+    attribute_tracker: &mut crate::dom::AttributeTracker,
+) -> Option<Rc<Frame>> {
+    if spec.args.len() > spec.mixin.parameters.len() {
+        return None;
+    }
+    let parent = if let Some(ref p) = spec.parent {
+        Some(evaluate_mixin_frame(p, guards, substitution_functions, stylist, computed_context, attribute_tracker)?)
+    } else {
+        None
+    };
+    let mut cx = SubstitutionReplacementContext::new(
+        None,
+        substitution_functions,
+        stylist,
+        computed_context,
+        attribute_tracker,
+    );
+    cx.mixin_frame = parent.clone();
+    let mut hasher = DefaultHasher::new();
+    spec.mixin.name.hash(&mut hasher);
+    ((&*spec.mixin as *const MixinRule) as usize).hash(&mut hasher);
+    parent.as_ref().map(|f| f.seed).hash(&mut hasher);
+    let dummy_result = Arc::new(VariableValue::new(
+        String::new(),
+        &spec.mixin.url_data,
+        cssparser::TokenSerializationType::Nothing,
+        cssparser::TokenSerializationType::Nothing,
+    ));
+    let frame = Rc::new(Frame {
+        parameters: RefCell::new(vec![None; spec.mixin.parameters.len()]),
+        locals: Default::default(),
+        resolving: Default::default(),
+        cycle_detected: Cell::new(false),
+        seed: hasher.finish(),
+        rule: None,
+        mixin_rule: Some(spec.mixin.clone()),
+        is_mixin: true,
+        result: dummy_result,
+        scope_skip: 0,
+        parent,
+    });
+    let mut supplied_args = Vec::with_capacity(spec.mixin.parameters.len());
+    for (index, param) in spec.mixin.parameters.iter().enumerate() {
+        let arg = spec.args.get(index);
+        let supplied = arg
+            .and_then(|arg| cx.substitute_variable_value(arg, None).ok().map(|v| owned(v, arg)))
+            .and_then(|v| frame.typed(Some(&param.name), v, Some(&param.syntax), &cx));
+        supplied_args.push(supplied);
+        frame.locals.borrow_mut().push((param.name.clone(), Binding::Ready(None)));
+    }
+    for (index, (param, supplied)) in spec.mixin.parameters.iter().zip(supplied_args).enumerate() {
+        let value = if let Some(v) = supplied {
+            frame.locals.borrow_mut()[index].1 = Binding::Ready(Some(v.clone()));
+            Some(v)
+        } else if let Some(ref default) = param.default {
+            frame.locals.borrow_mut()[index].1 = Binding::Pending(default.clone());
+            frame.local(index, &param.name, &mut cx)
+        } else {
+            None
+        };
+        frame.parameters.borrow_mut()[index] = value;
+    }
+    frame.locals.borrow_mut().clear();
+    let guard = spec.scope.origin().guard(guards);
+    let mut resolved_locals = Vec::new();
+    collect_mixin_locals(&spec.mixin.rules.read_with(guard).0, guard, &cx, &mut resolved_locals, &spec.mixin.url_data);
+    let local_names: Vec<Name> = resolved_locals.iter().map(|(n, _)| n.clone()).collect();
+    frame.locals.borrow_mut().extend(resolved_locals);
+    for (index, name) in local_names.iter().enumerate() {
+        let _ = frame.local(index, name, &mut cx);
+    }
+    Some(frame)
 }
 
 /// Whether an unbraced argument's text is a named argument without a value: a dashed identifier
@@ -258,6 +460,14 @@ fn collect_statements(
             }
             FunctionStatement::Container(conditions, nested) => {
                 if conditions.iter().any(|c| cx.computed_context.matches_function_container(cx.stylist, c)) {
+                    collect_statements(nested, cx, locals, result);
+                }
+            }
+            FunctionStatement::Navigation(condition, nested) => {
+                if condition
+                    .evaluate(cx.stylist.device(), Some(cx.stylist.cascade_data()))
+                    .to_bool(false)
+                {
                     collect_statements(nested, cx, locals, result);
                 }
             }
@@ -311,7 +521,11 @@ impl FunctionCall {
         let mut ancestors = parent.clone();
         let mut depth = 0;
         while let Some(f) = ancestors {
-            if Arc::ptr_eq(&f.rule, &rule) || depth >= 64 {
+            if f.rule.as_ref().is_some_and(|r| Arc::ptr_eq(r, &rule)) {
+                f.cycle_detected.set(true);
+                return Err(());
+            }
+            if depth >= 64 {
                 return Err(());
             }
             ancestors = f.parent.clone();
@@ -330,13 +544,17 @@ impl FunctionCall {
             parameters: RefCell::new(vec![None; rule.parameters.len()]),
             locals: Default::default(),
             resolving: Default::default(),
+            cycle_detected: Cell::new(false),
             seed: hasher.finish(),
-            rule,
+            rule: Some(rule.clone()),
+            mixin_rule: None,
+            is_mixin: false,
             result: result.clone(),
             scope_skip,
             parent,
         });
-        for (index, param) in frame.rule.parameters.iter().enumerate() {
+        let mut supplied_args = Vec::with_capacity(rule.parameters.len());
+        for (index, param) in rule.parameters.iter().enumerate() {
             let previous_units = std::mem::take(&mut cx.function_units);
             let arg = self.arguments.get(index);
             if arg.is_none() && param.default.is_none() {
@@ -351,26 +569,45 @@ impl FunctionCall {
                     frame.typed(Some(&param.name), (value, taint), Some(&param.syntax), cx)
                 });
             cx.function_units = previous_units;
-            let binding = match (supplied, &param.default) {
-                (Some(v), _) => Binding::Ready(Some(v)),
-                (None, Some(default)) => Binding::Pending(default.clone()),
-                (None, None) => Binding::Ready(None),
-            };
-            frame.locals.borrow_mut().push((param.name.clone(), binding));
+            supplied_args.push(supplied);
+            // Every parameter shadows the calling element's custom property of the same name
+            // immediately, before any default is resolved, so earlier defaults referencing later
+            // parameters become guaranteed-invalid instead of seeing outer/element bindings.
+            frame.locals.borrow_mut().push((param.name.clone(), Binding::Ready(None)));
         }
-        // The argument rule is cascaded as a set. Every parameter shadows its
-        // outer namesake, and defaults can depend on either earlier or later parameters.
-        for (index, param) in frame.rule.parameters.iter().enumerate() {
-            let value = frame.local(index, &param.name, cx);
+        for (index, (param, supplied)) in rule.parameters.iter().zip(supplied_args).enumerate() {
+            let value = if let Some(v) = supplied {
+                frame.locals.borrow_mut()[index].1 = Binding::Ready(Some(v.clone()));
+                Some(v)
+            } else if let Some(default) = &param.default {
+                frame.locals.borrow_mut()[index].1 = Binding::Pending(default.clone());
+                frame.local(index, &param.name, cx)
+            } else {
+                None
+            };
             frame.parameters.borrow_mut()[index] = value;
         }
+        if frame.cycle_detected.get() {
+            return Err(());
+        }
         frame.locals.borrow_mut().clear();
+        let local_names: Vec<Name> = resolved_locals.iter().map(|(n, _)| n.clone()).collect();
         frame
             .locals
             .borrow_mut()
             .extend(resolved_locals.into_iter().map(|(n, v)| (n, Binding::Pending(v))));
+        // Evaluate all active locals to detect cycles through unreferenced locals.
+        for (index, name) in local_names.iter().enumerate() {
+            let _ = frame.local(index, name, cx);
+            if frame.cycle_detected.get() {
+                return Err(());
+            }
+        }
         let v = frame.substitute(&result, cx).ok_or(())?;
-        let (v, tainted) = frame.typed(None, v, Some(&frame.rule.returns), cx).ok_or(())?;
+        if frame.cycle_detected.get() {
+            return Err(());
+        }
+        let (v, tainted) = frame.typed(None, v, Some(&rule.returns), cx).ok_or(())?;
         cx.function_units |= v.references.flags & ReferenceFlags::NON_CUSTOM;
         Ok(Substitution::from_value(v, tainted))
     }

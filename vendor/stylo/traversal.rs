@@ -235,8 +235,10 @@ pub fn resolve_style<E>(
 where
     E: TElement,
 {
+    let ignore_existing = crate::properties::unforced_colors_active();
     debug_assert!(
-        rule_inclusion == RuleInclusion::DefaultOnly
+        ignore_existing
+            || rule_inclusion == RuleInclusion::DefaultOnly
             || pseudo.is_some_and(|p| p.is_before_or_after())
             || element.borrow_data().is_none_or(|d| !d.has_styles()),
         "Why are we here?"
@@ -254,7 +256,8 @@ where
     let mut style = None;
     let mut ancestor = element.traversal_parent();
     while let Some(current) = ancestor {
-        if rule_inclusion == RuleInclusion::All
+        if !ignore_existing
+            && rule_inclusion == RuleInclusion::All
             && let Some(data) = current.borrow_data()
             && let Some(ancestor_style) = data.styles.get_primary()
         {
@@ -361,7 +364,13 @@ where
 fn custom_properties_only_recascade_possible<E: TElement>(context: &StyleContext<E>, data: &ElementData) -> bool {
     use crate::properties::PropertyDeclaration;
     let Some(old) = data.styles.get_primary() else { return false };
-    if !data.styles.pseudos.is_empty() || old.has_visited_or_attr_references() || old.is_display_contents() {
+    if !data.styles.pseudos.is_empty()
+        || old.has_visited_or_attr_references()
+        || old.is_display_contents()
+        || old
+            .flags
+            .contains(crate::computed_value_flags::ComputedValueFlags::INHERITS_RESET_STYLE)
+    {
         return false;
     }
     let Some(rules) = old.rules.as_ref() else { return false };

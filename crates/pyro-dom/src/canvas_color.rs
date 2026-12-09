@@ -130,6 +130,24 @@ pub fn convert_pixels(pixels: &mut [u8], from: Space, to: Space) {
     }
 }
 
+/// Converts straight RGBA `f32` pixels in-place between color spaces.
+pub fn convert_float_pixels(pixels: &mut [f32], from: Space, to: Space) {
+    if from == to {
+        return;
+    }
+    for p in pixels.chunks_exact_mut(4) {
+        let mut rgb = [p[0], p[1], p[2]].map(|v| if from.encoded() { to_linear(v) } else { v });
+        if from.p3() != to.p3() {
+            let m = if from.p3() { &P3_TO_SRGB } else { &SRGB_TO_P3 };
+            rgb = [0usize, 1, 2].map(|i| m[i][0] * rgb[0] + m[i][1] * rgb[1] + m[i][2] * rgb[2]);
+        }
+        for (out, v) in p[..3].iter_mut().zip(rgb) {
+            let v = v.clamp(0.0, 1.0);
+            *out = if to.encoded() { from_linear(v) } else { v };
+        }
+    }
+}
+
 /// Linear-light sRGB to linear-light Display P3 (CSS Color 4 matrices, D65).
 const SRGB_TO_P3: [[f32; 3]; 3] =
     [[0.822_462_1, 0.177_538, 0.0], [0.033_194_2, 0.966_805_8, 0.0], [0.017_082_7, 0.072_397_4, 0.910_519_9]];
@@ -148,7 +166,7 @@ fn to_linear(v: f32) -> f32 {
     }
 }
 
-fn from_linear(v: f32) -> f32 {
+pub fn from_linear(v: f32) -> f32 {
     if v <= 0.003_130_8 {
         v * 12.92
     } else {

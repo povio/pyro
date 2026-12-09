@@ -423,6 +423,38 @@ where
             self.data.hint.insert(RestyleHint::RESTYLE_SELF);
         }
 
+        let mut container_dep_kind =
+            crate::stylesheets::container_rule::ContainerAttributeDependencyKind::None;
+        snapshot.each_attr_changed(|attr| {
+            container_dep_kind = container_dep_kind.max(
+                crate::stylesheets::container_rule::ContainerAttributeDependencyKind::element_container_dependency_kind(
+                    element,
+                    attr,
+                    self.shared_context.stylist,
+                ),
+            );
+        });
+        if container_dep_kind
+            != crate::stylesheets::container_rule::ContainerAttributeDependencyKind::None
+        {
+            for node in element.as_node().dom_descendants() {
+                let Some(desc) = node.as_element() else {
+                    continue;
+                };
+                if let Some(mut d) = desc.mutate_data() {
+                    let depends = d.styles.get_primary().is_some_and(|s| {
+                        s.flags.intersects(
+                            crate::computed_value_flags::ComputedValueFlags::DEPENDS_ON_CONTAINER_STYLE_QUERY,
+                        )
+                    });
+                    if depends {
+                        d.hint.insert(RestyleHint::RESTYLE_SELF);
+                        propagate_dirty_bit_up_to(element, desc);
+                    }
+                }
+            }
+        }
+
         invalidated_self
     }
 

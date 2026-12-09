@@ -84,6 +84,9 @@ pub struct NodeTree {
     /// Scroll offset of the viewport (the root element scrolls the viewport,
     /// so its offset lives here rather than on the node).
     viewport_scroll: crate::Point<f64>,
+    /// pyro: live scroll offsets from `BaseDocument::set_timeline_scroll`, read by
+    /// `Node::anchor_scroll_offset` between captures.
+    pub(crate) timeline_scroll: Option<(HashMap<NodeId, (f64, f64)>, (f64, f64))>,
     /// pyro: [`crate::DocumentConfig::xml_document`].
     pub(crate) xml_document: bool,
     /// pyro: [`crate::DocumentConfig::quirks_mode`].
@@ -135,6 +138,7 @@ impl NodeTree {
             anchor_visibility: Default::default(),
             anchor_offsets: Default::default(),
             viewport_scroll: crate::Point::ZERO,
+            timeline_scroll: None,
             xml_document: false,
             quirks_mode: false,
             line_height_quirk: false,

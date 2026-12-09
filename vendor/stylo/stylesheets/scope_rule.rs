@@ -200,6 +200,9 @@ impl ImplicitScopeRoot {
                 {
                     return ImplicitScopeTarget::Element(host);
                 }
+                if matches!(self, Self::Constructed) {
+                    return ImplicitScopeTarget::Document;
+                }
                 ImplicitScopeTarget::DocumentElement
             },
         }
@@ -210,6 +213,8 @@ impl ImplicitScopeRoot {
 pub enum ImplicitScopeTarget {
     /// Target matches only the specified element.
     Element(OpaqueElement),
+    /// Implicit scope whose target is the `#document` node (above the root element).
+    Document,
     /// Implicit scope whose target is the document element.
     DocumentElement,
 }
@@ -219,6 +224,8 @@ impl ImplicitScopeTarget {
     fn check<E: TElement>(&self, element: E) -> bool {
         match self {
             Self::Element(e) => element.opaque() == *e,
+            // `#document` is not an element, so `:scope` never matches any element.
+            Self::Document => false,
             Self::DocumentElement => element.is_root(),
         }
     }
@@ -330,6 +337,19 @@ where
         }
         parent = p.parent_element();
         proximity += 1;
+        // For constructed stylesheets adopted by a document, `#document` sits 1 hop above the
+        // document root element (`<html>`), outside any shadow tree.
+        if matches!(target, ScopeTarget::Implicit(ImplicitScopeTarget::Document))
+            && parent.is_none()
+            && !p.parent_node_is_shadow_root()
+            && p.is_root()
+        {
+            result.push(ScopeRootCandidate {
+                root: selectors::context::document_scope_sentinel(),
+                proximity: ScopeProximity::new(proximity),
+            });
+            break;
+        }
         // We we got to the top of the shadow tree - keep going
         // if we may match the shadow host.
         if parent.is_none() && matches_shadow_host {

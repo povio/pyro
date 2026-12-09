@@ -406,7 +406,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     };
     let mut left_ws = Vec::new();
     let mut prev = dom.prev_sibling(first).ok()?;
-    while list(dom, parent) && prev.is_some_and(&is_ws) {
+    while prev.is_some_and(&is_ws) {
         let n = prev?;
         left_ws.push(n);
         prev = dom.prev_sibling(n).ok()?;
@@ -415,7 +415,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     let left = prev.filter(|&n| simple(n));
     let mut right_ws = Vec::new();
     let mut next = dom.next_sibling(last).ok()?;
-    while list(dom, parent) && next.is_some_and(&is_ws) {
+    while next.is_some_and(&is_ws) {
         let n = next?;
         right_ws.push(n);
         next = dom.next_sibling(n).ok()?;
@@ -453,7 +453,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     let sep_left = left.is_some()
         && tag == "blockquote"
         && dom.last_child(wrapper).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
-        && move_nodes.first().is_some_and(|&n| inline_leaf(dom, n));
+        && nodes.first().is_some_and(|&n| inline_leaf(dom, n));
     if sep_left {
         if let Ok(br) = dom.create_element(dom.node_document(wrapper).ok()?, "br") {
             let _ = dom.append_child(wrapper, br);
@@ -463,7 +463,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     let sep_right = right == Some(wrapper)
         && tag == "blockquote"
         && before.is_some_and(|n| inline_leaf(dom, n))
-        && move_nodes.last().is_some_and(|&n| inline_leaf(dom, n));
+        && nodes.last().is_some_and(|&n| inline_leaf(dom, n));
     for &n in &move_nodes {
         dom.insert_before(wrapper, n, before).ok()?;
     }
@@ -493,7 +493,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
     if left.is_some() {
         if let Some(next) = right {
             if tag == "blockquote"
-                && dom.last_child(wrapper).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
+                && nodes.last().is_some_and(|&n| inline_leaf(dom, n))
                 && dom.first_child(next).ok().flatten().is_some_and(|n| inline_leaf(dom, n))
             {
                 let doc = dom.node_document(wrapper).ok()?;
@@ -609,7 +609,7 @@ fn outdent_from_indent(
     }
 }
 
-fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]) -> Option<()> {
+fn outdent(page: &PageDom, dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]) -> Option<()> {
     let first = *nodes.first()?;
     let last = *nodes.last()?;
     let outer = wrapper_for(dom, first, host)?;
@@ -694,6 +694,28 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
     }
     if list(dom, middle) {
         let items: Vec<_> = dom.children(middle).ok()?.collect();
+        let item_kids: Vec<_> = items
+            .iter()
+            .flat_map(|&li| dom.children(li).into_iter().flatten())
+            .collect();
+        let parent = if parent != host
+            && editing::local(dom, parent) == "div"
+            && dom.attributes(parent).ok()?.is_empty()
+            && dom.child_count(parent).ok() == Some(1)
+            && dom.parent_element(parent).ok()?.is_some_and(|li| {
+                editing::local(dom, li) == "li"
+                    && dom
+                        .parent_element(li)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|ol| list(dom, ol) && editing::editing_host(dom, ol) == Some(host))
+            }) {
+            let li = dom.parent_element(parent).ok()??;
+            unwrap(dom, parent, points)?;
+            li
+        } else {
+            parent
+        };
         if parent != host
             && editing::local(dom, parent) == "li"
             && dom
@@ -701,6 +723,7 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
                 .ok()?
                 .is_some_and(|n| list(dom, n) && editing::editing_host(dom, n) == Some(host))
         {
+            let saved = editing::paragraph_join::snapshot_styles(page, dom, &item_kids);
             let outer_list = dom.parent_element(parent).ok()??;
             let before = dom.next_sibling(parent).ok()?;
             let at = dom.index_in_parent(parent).ok()? + 1;
@@ -745,7 +768,9 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
                     dom.insert_before(outer_list, tail_li, before).ok()?;
                 }
             }
-            return unwrap(dom, middle, points);
+            let res = unwrap(dom, middle, points);
+            editing::paragraph_join::apply_preserved_styles(page, dom, saved);
+            return res;
         }
         if !list(dom, parent) {
             for attr in ["reversed", "start", "type"] {
@@ -761,8 +786,12 @@ fn outdent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2
                 rename(dom, middle, "div", points)?;
                 return Some(());
             }
+            return unwrap(dom, middle, points);
         }
-        unwrap(dom, middle, points)
+        let saved = editing::paragraph_join::snapshot_styles(page, dom, &item_kids);
+        let res = unwrap(dom, middle, points);
+        editing::paragraph_join::apply_preserved_styles(page, dom, saved);
+        res
     } else {
         None
     }
@@ -850,12 +879,39 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
                     line
                 }
                 Paragraph::Line { host, block, first, last, trailing_break } => {
-                    let Some(line) =
-                        alignment::align_line(&mut dom, host, block, first, last, trailing_break, &mut points)
-                    else {
-                        continue;
-                    };
-                    vec![line]
+                    if is_indent(&dom, block) && !list(&dom, block) {
+                        if let Ok(Some(prev_br)) = dom.prev_sibling(first) {
+                            if editing::local(&dom, prev_br) == "br" {
+                                if let Ok(Some(br_parent)) = dom.parent(prev_br) {
+                                    let _ = dom.remove_child(br_parent, prev_br);
+                                }
+                            }
+                        }
+                        let Some(middle) = alignment::split_edge(&mut dom, block, first, false, &mut points) else {
+                            continue;
+                        };
+                        let _ = alignment::split_edge(&mut dom, block, last, true, &mut points);
+                        if let Ok(Some(prev)) = dom.prev_sibling(middle) {
+                            if editing::local(&dom, prev) == "span"
+                                && dom.attributes(prev).is_ok_and(|a| a.is_empty())
+                            {
+                                let _ = unwrap(&mut dom, prev, &mut points);
+                            }
+                        }
+                        if let Some(br) = trailing_break {
+                            if let Ok(Some(br_parent)) = dom.parent(br) {
+                                let _ = dom.remove_child(br_parent, br);
+                            }
+                        }
+                        vec![middle]
+                    } else {
+                        let Some(line) =
+                            alignment::align_line(&mut dom, host, block, first, last, trailing_break, &mut points)
+                        else {
+                            continue;
+                        };
+                        vec![line]
+                    }
                 }
             }
         };
@@ -896,7 +952,7 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
         changed |= if increase {
             indent(&mut dom, &target_nodes, owner, &mut points)
         } else {
-            outdent(&mut dom, &target_nodes, owner, &mut points)
+            outdent(page, &mut dom, &target_nodes, owner, &mut points)
         }
         .is_some();
     }

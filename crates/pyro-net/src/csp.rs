@@ -348,6 +348,8 @@ pub struct CspRequest {
     pub is_imageset: bool,
     /// Whether a `Media` request comes from `<track>` (not autoupgraded, unlike `<audio>`/`<video>`).
     pub is_track: bool,
+    /// Whether a WebTransport connection supplies non-empty `serverCertificateHashes`.
+    pub webtransport_hashes: bool,
 }
 
 impl CspRequest {
@@ -363,6 +365,7 @@ impl CspRequest {
             raw_url: None,
             is_imageset: false,
             is_track: false,
+            webtransport_hashes: false,
         }
     }
 }
@@ -397,6 +400,10 @@ pub struct Violation {
     /// The policy's `report-uri` endpoints and `report-to` group, for the reporting step.
     pub report_uris: Vec<String>,
     pub report_to: Option<String>,
+    /// `eval-sha256-...` for blocked `eval` violations; empty otherwise.
+    pub eval_hash: String,
+    /// `url-sha256-...` for blocked script URL violations; empty otherwise.
+    pub url_hash: String,
 }
 
 /// The result of a check: whether an enforced policy blocks, and every violation (enforced and
@@ -595,8 +602,12 @@ impl PolicyList {
                 continue;
             }
             // Chrome reports a redirected subresource/form request by the URL it started with,
-            // and a redirected frame-src navigation by the redirect target URL.
-            let blocked = if request.redirected && request.dest != RequestDest::Frame { &request.original_url } else { url };
+            // and a redirected frame-src navigation or WebSocket handshake by the redirect target URL.
+            let blocked = if request.redirected && !matches!(request.dest, RequestDest::Frame | RequestDest::WebSocket) {
+                &request.original_url
+            } else {
+                url
+            };
             // Chrome reports a blocked WebSocket by its HTTP URL (`ws:` as `http:`, `wss:` as
             // `https:`), as Fetch's "request URL" of the handshake is (WPT securitypolicyviolation/
             // blockeduri-ws-wss-scheme, inside-worker/*-connect-src).
@@ -608,7 +619,12 @@ impl PolicyList {
             } else {
                 blocked
             };
-            outcome.violations.push(self.violation(policy, directive, effective, blocked.as_str(), url.as_str(), ""));
+            let mut v = self.violation(policy, directive, effective, blocked.as_str(), url.as_str(), "");
+            if request.dest.is_script_like() {
+                let b64 = HashAlgorithm::Sha256.digest(blocked.as_str().as_bytes()).replace('+', "-").replace('/', "_");
+                v.url_hash = format!("url-sha256-{b64}");
+            }
+            outcome.violations.push(v);
             if policy.disposition == Disposition::Enforce {
                 outcome.blocked = true;
             }
@@ -645,6 +661,9 @@ impl PolicyList {
                 return false;
             }
         }
+        if request.webtransport_hashes {
+            return has_keyword(list, "'unsafe-webtransport-hashes'");
+        }
         url_matches_source_list(list, url, self.self_origin.as_ref(), request.redirected)
     }
 
@@ -672,6 +691,12 @@ impl PolicyList {
     /// non-parser-inserted scripts (Chrome; WPT script-src-strict_dynamic_non_parser_inserted).
     pub fn inserted_script_inline_check(&self, nonce: &str, source: &str) -> CheckOutcome {
         self.inline_check_with(InlineKind::Script, nonce, source, true)
+    }
+
+    /// [`PolicyList::inline_check`] for `<script type="speculationrules">` (Speculation Rules,
+    /// CSP integration): script-inserted rule sets are trusted by `'strict-dynamic'`.
+    pub fn speculation_rules_inline_check(&self, nonce: &str, source: &str, script_inserted: bool) -> CheckOutcome {
+        self.inline_check_with(InlineKind::SpeculationRules, nonce, source, script_inserted)
     }
 
     fn inline_check_with(&self, kind: InlineKind, nonce: &str, source: &str, script_inserted: bool) -> CheckOutcome {
@@ -726,7 +751,11 @@ impl PolicyList {
                 continue;
             }
             let sample = sample_of(directive, source);
-            outcome.violations.push(self.violation(policy, directive, "script-src", blocked, "", &sample));
+            let mut v = self.violation(policy, directive, "script-src", blocked, "", &sample);
+            if blocked == "eval" {
+                v.eval_hash = format!("eval-sha256-{}", HashAlgorithm::Sha256.digest(source.as_bytes()));
+            }
+            outcome.violations.push(v);
             if policy.disposition == Disposition::Enforce {
                 outcome.blocked = true;
             }
@@ -825,6 +854,8 @@ impl PolicyList {
             status_code: 0,
             report_uris: policy.report_uris(),
             report_to: policy.report_to(),
+            eval_hash: String::new(),
+            url_hash: String::new(),
         }
     }
 }

@@ -1579,10 +1579,15 @@ export class Page extends Scope {
     });
     on('Network.webSocketFrameSent', (p) => this._sockets.get(p.requestId)?._frame('framesent', p.response));
     on('Network.webSocketFrameReceived', (p) => this._sockets.get(p.requestId)?._frame('framereceived', p.response));
-    on('Network.webSocketFrameError', (p) => this._sockets.get(p.requestId)?._error(p.errorMessage));
+    on('Network.webSocketFrameError', (p) => {
+      const ws = this._sockets.get(p.requestId);
+      if (ws && ws._markNotified()) this._events.emit('websocket', ws);
+      ws?._error(p.errorMessage);
+    });
     on('Network.webSocketClosed', (p) => {
       const ws = this._sockets.get(p.requestId);
       this._sockets.delete(p.requestId);
+      if (ws && ws._markNotified()) this._events.emit('websocket', ws);
       ws?._closed();
     });
     on('Runtime.consoleAPICalled', (p) => {

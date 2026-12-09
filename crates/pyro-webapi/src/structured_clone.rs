@@ -4,6 +4,22 @@ use pyro_js::{JsError, JsResult, Persistent, Scope};
 
 /// `factory` is structured_clone.js (install.js `structuredClone`).
 pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_js::Value<'_>) -> JsResult<()> {
+    install_with_global(s, page, factory, true)
+}
+
+/// Installs only the internal clone function (used by `MessagePort` / `clone_into`) in realms
+/// like `AudioWorkletGlobalScope` that do not expose `globalThis.structuredClone`.
+pub(crate) fn install_internal(s: &Scope<'_>, page: &crate::page::PageDom) -> JsResult<()> {
+    let factory = s.eval(include_str!("structured_clone.js"), Some("pyro://internal/structured_clone.js"), 1)?;
+    install_with_global(s, page, factory, false)
+}
+
+fn install_with_global(
+    s: &Scope<'_>,
+    page: &crate::page::PageDom,
+    factory: pyro_js::Value<'_>,
+    expose_global: bool,
+) -> JsResult<()> {
     // One native function serves the JS clone: `guard(value)` says whether
     // `value` is an ordinary object (no proxy, no host wrapper); with a mode
     // it is structured_clone.js's `host` (serializable/transferable hosts).
@@ -147,6 +163,8 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // A DOMException of the poster's realm during clone_into's second pass: `[name, message]` read by
                 // that realm's own accessors (the receiver's do not know its slots), else undefined.
                 23 => dom_exception_parts(s, value),
+                // A QuotaExceededError of the poster's realm during clone_into's second pass.
+                31 => quota_exceeded_parts(s, value),
                 // The recorded bytes of a WebAssembly.Module of another realm of this VM.
                 24 => module_bytes_of_other_realm(s, value),
                 // `structuredClone` called on another realm's window: HTML "structured clone" deserializes in
@@ -225,7 +243,26 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
     // Native users (MessagePort, postMessage) keep the original, unaffected
     // by page reassignment of `structuredClone`; released with the realm/page.
     page.structured_clones.borrow_mut().insert(s.realm_id(), Persistent::new(s, internal));
+    if !expose_global {
+        return Ok(());
+    }
+    if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
+        || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
+        || s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_some()
+    {
+        s.keep_value("structured clone public", public);
+        return Ok(());
+    }
     s.global().set_atom("structuredClone", public)
+}
+
+pub(crate) fn invoke_public<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::Value<'s>> {
+    let f = s
+        .kept_value("structured clone public")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| JsError::dom("NotSupportedError", "structuredClone is unavailable in this realm"))?;
+    let argv: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
+    f.call(None, &argv)
 }
 
 pub(crate) fn realm_clone<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
@@ -446,7 +483,10 @@ fn prepare_stream_transfer<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsRe
 /// cross-realm clone. That realm's structured_clone.js reads it with its own accessors, which throw for
 /// an object that is not a real DOMException.
 fn dom_exception_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
-    let source = CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
+    let source = value
+        .as_object()
+        .and_then(|object| s.object_realm(object))
+        .or_else(|| CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())));
     let Some(source) = source.filter(|r| r.id() != s.realm_id()) else { return Ok(s.undefined()) };
     let ss = source.scope()?;
     let Some(read) = realm_clone(&ss)?.get_atom("domParts")?.as_object() else { return Ok(s.undefined()) };
@@ -454,6 +494,26 @@ fn dom_exception_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult
     let Some(parts) = parts.as_object() else { return Ok(s.undefined()) };
     let (name, message) = (parts.get_index(0)?.to_string()?, parts.get_index(1)?.to_string()?);
     Ok(s.array(&[s.string(&name), s.string(&message)])?.value())
+}
+
+/// Clone mode 31: `[message, quota, requested]` of `value` if it is a QuotaExceededError of the
+/// poster's realm; undefined otherwise.
+fn quota_exceeded_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
+    let source = value
+        .as_object()
+        .and_then(|object| s.object_realm(object))
+        .or_else(|| CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())));
+    let Some(source) = source.filter(|r| r.id() != s.realm_id()) else { return Ok(s.undefined()) };
+    let ss = source.scope()?;
+    let Some(read) = realm_clone(&ss)?.get_atom("qeeParts")?.as_object() else { return Ok(s.undefined()) };
+    let parts = read.call(None, &[ss.rehome(value)])?;
+    let Some(parts) = parts.as_object() else { return Ok(s.undefined()) };
+    let message = parts.get_index(0)?.to_string()?;
+    let quota = parts.get_index(1)?;
+    let requested = parts.get_index(2)?;
+    let q_val = if quota.is_null() { s.null() } else { s.number(quota.to_number()?) };
+    let r_val = if requested.is_null() { s.null() } else { s.number(requested.to_number()?) };
+    Ok(s.array(&[s.string(&message), q_val, r_val])?.value())
 }
 
 /// Clone mode 6: pipes `value` through new channels in its realm, whose
@@ -478,6 +538,12 @@ fn complete_stream_transfer<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>, info: 
 pub(crate) enum MessagePayload {
     Local(Persistent, Option<Persistent>),
     Serialized(WireMessage),
+    ClusterDeferred {
+        sender: pyro_js::WeakRealm,
+        sender_cluster: crate::page::AgentCluster,
+        value: Persistent,
+        ports: Option<Persistent>,
+    },
 }
 
 impl MessagePayload {
@@ -487,6 +553,26 @@ impl MessagePayload {
             Self::Serialized(message) => {
                 let (value, ports) = decode_with_ports(receiver, &message)?;
                 Ok((Persistent::new(receiver, value), ports.map(|p| Persistent::new(receiver, p.value()))))
+            }
+            Self::ClusterDeferred { sender, sender_cluster, value, ports } => {
+                let rp = crate::target::page_of(receiver)?;
+                if sender_cluster != rp.agent_cluster() || !rp.is_cross_origin_isolated() {
+                    return Err(JsError::dom(
+                        "DataCloneError",
+                        "Shared memory cannot be delivered across agent clusters.",
+                    ));
+                }
+                let realm = sender.upgrade().ok_or(JsError::ContextDestroyed)?;
+                let ss = realm.scope()?;
+                let options = match ports {
+                    Some(ports) => {
+                        let o = ss.object();
+                        o.set_atom("transfer", ports.get(&ss))?;
+                        o.value()
+                    }
+                    None => ss.undefined(),
+                };
+                clone_into(&ss, receiver, value.get(&ss), options)?.read(receiver)
             }
         }
     }
@@ -532,12 +618,13 @@ pub(crate) fn clone_into<'s, 'r>(
         return local(copy, ports);
     };
     let (ports, streams, resources) = (s.array(&[])?, s.array(&[])?, s.array(&[])?);
-    let cluster_bound = s.array(&[s.boolean(false)])?;
+    let cluster_bound = s.array(&[s.boolean(false), s.boolean(false)])?;
     let copy = clone.call(None, &[
         value, options, ports.value(), s.undefined(), streams.value(), resources.value(), s.boolean(false), cluster_bound.value(),
     ])?;
     let must_serialize = cluster_bound.get_index(0)?.to_bool();
-    if !must_serialize && s.realm_id() == rs.realm_id() {
+    let has_shared_memory = cluster_bound.get_index(1)?.to_bool();
+    if !must_serialize && !has_shared_memory && s.realm_id() == rs.realm_id() {
         return local(rs.rehome(copy), rs.rehome_object(ports));
     }
     // The second pass transfers what the first one made: ports, streams,
@@ -560,6 +647,22 @@ pub(crate) fn clone_into<'s, 'r>(
     };
     if must_serialize {
         return encode_message(s, copy, options).map(MessagePayload::Serialized);
+    }
+    if has_shared_memory {
+        let same_cluster = matches!(
+            (crate::target::page_of(s), crate::target::page_of(rs)),
+            (Ok(sp), Ok(rp)) if sp.agent_cluster() == rp.agent_cluster() && rp.is_cross_origin_isolated()
+        );
+        if !same_cluster {
+            let sender_cluster = crate::target::page_of(s)?.agent_cluster();
+            let has_ports = port_count + stream_count + resource_count > 0;
+            return Ok(MessagePayload::ClusterDeferred {
+                sender: s.realm().downgrade(),
+                sender_cluster,
+                value: Persistent::new(s, copy),
+                ports: has_ports.then(|| Persistent::new(s, ports.value())),
+            });
+        }
     }
     let (copy, ports) = from_source(rs.rehome(copy), rs.rehome(options))?;
     local(copy, ports)
@@ -598,6 +701,9 @@ enum CodecResource {
     },
     /// A transferred `MediaStreamTrack` (Window <-> DedicatedWorker).
     MediaStreamTrack(crate::media_stream::TransferredTrack),
+    /// A `SharedArrayBuffer` serialized for `postMessage` / `BroadcastChannel` where
+    /// cross-VM shared backing memory is not supported (always fails on delivery with `DataCloneError` -> `messageerror`).
+    SharedMemoryDenied,
 }
 
 /// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
@@ -674,6 +780,7 @@ impl CodecResource {
             Self::Module { bytes, .. } => crate::encoding::uint8_array(s, bytes),
             Self::MediaSourceHandle { bridge, .. } => crate::media_source::make_handle(s, bridge.clone()),
             Self::MediaStreamTrack(track) => track.wrap(s),
+            Self::SharedMemoryDenied => Err(JsError::dom("DataCloneError", "Shared memory cannot cross agent clusters.")),
         }
     }
 
@@ -685,6 +792,7 @@ impl CodecResource {
             Self::Module { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaSourceHandle { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaStreamTrack(track) => track.readable_in(page),
+            Self::SharedMemoryDenied => false,
         }
     }
 
@@ -696,12 +804,16 @@ impl CodecResource {
             Self::Module { bytes, .. } => bytes.len(),
             Self::MediaSourceHandle { .. } => 0,
             Self::MediaStreamTrack(_) => 0,
+            Self::SharedMemoryDenied => 0,
         }
     }
 
     /// Whether deserializing it needs WebCodecs exposed in the receiving realm.
     fn needs_webcodecs(&self) -> bool {
-        !matches!(self, Self::Module { .. } | Self::MediaSourceHandle { .. } | Self::MediaStreamTrack(_))
+        !matches!(
+            self,
+            Self::Module { .. } | Self::MediaSourceHandle { .. } | Self::MediaStreamTrack(_) | Self::SharedMemoryDenied
+        )
     }
 }
 
@@ -990,6 +1102,14 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             });
             Ok(s.number(index as f64))
         }
+        // A SharedArrayBuffer marker for cross-VM postMessage/BroadcastChannel delivery (`messageerror`).
+        32 => {
+            let index = WIRE_CODECS.with_borrow_mut(|codecs| {
+                codecs.push(CodecResource::SharedMemoryDenied);
+                codecs.len() - 1
+            });
+            Ok(s.number(index as f64))
+        }
         15 => geometry_parts(s, value),
         16 => geometry_from_parts(s, value, args.get(2)),
         13 => crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "imageInfo", &[value]),
@@ -1140,6 +1260,32 @@ pub fn decode_message<'s>(s: &Scope<'s>, message: &WireMessage) -> JsResult<pyro
     decode_with_ports(s, message).map(|(value, _)| value)
 }
 
+/// Whether `message` encoded a `SharedArrayBuffer` marker that requires an
+/// in-process agent-cluster transfer rather than wire serialization.
+pub(crate) fn has_shared_memory_denied(message: &WireMessage) -> bool {
+    message.codecs.iter().any(|r| matches!(r, CodecResource::SharedMemoryDenied))
+}
+
+/// Captures a structured clone in `s`'s realm (preserving `SharedArrayBuffer`
+/// references while snapshotting non-shared data) for same-thread
+/// `BroadcastChannel` delivery inside the same agent cluster.
+pub(crate) fn snapshot_for_cluster_channel<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<Persistent> {
+    let copy = clone_value(s, value, s.undefined())?;
+    Ok(Persistent::new(s, copy))
+}
+
+/// Completes a same-thread `BroadcastChannel` clone carrying a `SharedArrayBuffer`
+/// from `sender` into `receiver`.
+pub(crate) fn deliver_cluster_message<'s>(
+    sender: &pyro_js::Realm,
+    receiver: &Scope<'s>,
+    snapshot: &Persistent,
+) -> JsResult<Persistent> {
+    let ss = sender.scope()?;
+    let options = ss.undefined();
+    clone_into(&ss, receiver, snapshot.get(&ss), options)?.read(receiver).map(|(v, _)| v)
+}
+
 /// [`decode_message`] that also returns the new ports of the MessagePorts
 /// the message transfers, in transfer-list order (a `MessageEvent`'s
 /// `ports`), or `None` when it transfers none. A message's ports are
@@ -1154,6 +1300,12 @@ pub(crate) fn decode_with_ports<'s>(
         let exposed = crate::encoded_chunks::exposed_in(s);
         if message.codecs.iter().any(|resource| (resource.needs_webcodecs() && !exposed) || !resource.readable_in(&page)) {
             return Err(JsError::dom("DataCloneError", "Serialized resources are not available to the receiving agent cluster"));
+        }
+        if message.codecs.iter().any(|r| matches!(r, CodecResource::Module { .. })) && !crate::csp::wasm_allowed(&page) {
+            return Err(JsError::dom(
+                "DataCloneError",
+                "Refused to deserialize WebAssembly.Module because neither 'wasm-unsafe-eval' nor 'unsafe-eval' is an allowed source of script in the Content Security Policy",
+            ));
         }
     }
     let (_, decode) = wire_functions(s)?;

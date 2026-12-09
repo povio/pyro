@@ -374,12 +374,10 @@ impl BaseDocument {
         if let Size::LengthPercentage(lp) = size {
             if endpoint != size {
                 let parent = self.non_anonymous_layout_parent(node)?;
-                let parent_style = parent.primary_styles()?;
-                let parent_position = parent_style.get_position();
                 let layout = self.physical_unrounded_layout(parent.id);
                 let available = if width {
                     layout.content_box_width()
-                } else if matches!(&parent_position.height, Size::LengthPercentage(l) if l.0.to_length().is_some()) {
+                } else if self.has_definite_height(parent) {
                     layout.content_box_height()
                 } else {
                     return None;
@@ -462,6 +460,23 @@ impl BaseDocument {
             parent = self.get_node(parent.layout_parent.get()?)?;
         }
         Some(parent)
+    }
+
+    fn has_definite_height<'a>(&'a self, mut node: &'a crate::Node) -> bool {
+        use style::values::computed::Size;
+        while let Some(styles) = node.primary_styles() {
+            match styles.get_position().height.prepared_size() {
+                Size::LengthPercentage(l) if l.0.to_length().is_some() => return true,
+                Size::LengthPercentage(_) => {
+                    let Some(parent) = self.non_anonymous_layout_parent(node) else {
+                        return false;
+                    };
+                    node = parent;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn sampled_basis_in_block_flow(&self, id: NodeId, width: bool, percent: Option<f32>, size: &style::values::computed::Size) -> Option<f32> {
@@ -561,6 +576,18 @@ impl BaseDocument {
         { return None; }
         let inset = layout.padding.top + layout.padding.bottom + layout.border.top + layout.border.bottom;
         Some(self.physical_unrounded_layout(*child_id).size.height + if border_box { inset } else { 0.0 })
+    }
+
+    pub fn rendered_try_style(&self, node_id: NodeId) -> Option<ServoArc<ComputedValues>> {
+        let node = self.get_node(node_id)?;
+        if !node.flags.is_in_document() || !node.is_out_of_flow() {
+            return None;
+        }
+        let styles = node.primary_styles()?;
+        if styles.get_position().position_try_fallbacks.value.0.is_empty() {
+            return None;
+        }
+        self.rendered_position_try_style(node_id, node, &styles)
     }
 
     /// The style of the `position-try-fallbacks` option the latest layout chose for `node` (`None`: the
@@ -963,9 +990,51 @@ impl BaseDocument {
                     // used distance between the box's margin edge and the
                     // corresponding edge of the containing block's padding box.
                     Position::Absolute | Position::Fixed => {
-                        if let Some(pl) = parent_layout {
-                            let cb_width = pl.size.width - pl.border.left - pl.border.right;
-                            let cb_height = pl.size.height - pl.border.top - pl.border.bottom;
+                        let cb_node = node.containing_block().and_then(|id| self.get_node(id));
+                        if let Some((cb_node, pl)) = cb_node.zip(parent_layout) {
+                            let mut area_left = 0.0;
+                            let mut area_top = 0.0;
+                            let mut area_right = pl.size.width - pl.border.left - pl.border.right;
+                            let mut area_bottom = pl.size.height - pl.border.top - pl.border.bottom;
+                            if node.layout_parent.get() == Some(cb_node.id)
+                                && let Some(el_data) = cb_node.element_data()
+                                && let taffy::DetailedLayoutInfo::Grid(grid_info) = el_data.detailed_layout_info()
+                            {
+                                use stylo_taffy::WritingModeExt as _;
+                                use taffy::GridItemStyle as _;
+                                let child_style = node.layout_style();
+                                let wm = cb_node.writing_mode();
+                                let logical_border = wm.logical_rect(pl.border);
+                                let logical_size = wm.logical_size(pl.size);
+                                let area_rect = taffy::Rect {
+                                    left: logical_border.left,
+                                    right: logical_size.width - logical_border.right,
+                                    top: logical_border.top,
+                                    bottom: logical_size.height - logical_border.bottom,
+                                };
+                                let grid_area = grid_info.resolve_absolute_grid_area(
+                                    child_style.grid_row(),
+                                    child_style.grid_column(),
+                                    wm.direction(),
+                                    area_rect,
+                                );
+                                let (phys_left, phys_right, phys_top, phys_bottom) = if wm.swaps_axes() {
+                                    let (x0, x1) = if wm.block_left_is_end() {
+                                        (pl.size.width - grid_area.bottom, pl.size.width - grid_area.top)
+                                    } else {
+                                        (grid_area.top, grid_area.bottom)
+                                    };
+                                    (x0, x1, grid_area.left, grid_area.right)
+                                } else {
+                                    (grid_area.left, grid_area.right, grid_area.top, grid_area.bottom)
+                                };
+                                area_left = phys_left - pl.border.left;
+                                area_top = phys_top - pl.border.top;
+                                area_right = phys_right - pl.border.left;
+                                area_bottom = phys_bottom - pl.border.top;
+                            }
+                            let cb_width = area_right - area_left;
+                            let cb_height = area_bottom - area_top;
 
                             // The rendered `position-try-fallbacks` option replaces the box's own
                             // declarations (css-anchor-position-1 § 5: getComputedStyle reports the
@@ -1003,7 +1072,7 @@ impl BaseDocument {
                             let [area_left, area_top, area_right, area_bottom] = self
                                 .anchor_area_rect(node)
                                 .filter(|_| !matches!(inset, GenericInset::Auto))
-                                .unwrap_or([0.0, 0.0, cb_width, cb_height]);
+                                .unwrap_or([area_left, area_top, area_right, area_bottom]);
                             let used = match property_name {
                                 "top" => margin_box_top - area_top,
                                 "bottom" => area_bottom - margin_box_top - margin_box_height,
@@ -1040,7 +1109,8 @@ impl BaseDocument {
             // value of `line-height` on a text-entry `<input>` is no smaller than
             // `normal`.
             "line-height"
-                if node.element_data().is_some_and(|e| {
+                if *styles.get_box().get_appearance() != style::values::computed::Appearance::Base
+                    && node.element_data().is_some_and(|e| {
                     *e.name.local == local_name!("input")
                         && !e.attr(local_name!("type")).is_some_and(|ty| {
                             matches!(

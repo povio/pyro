@@ -195,6 +195,10 @@
     }
   }
 
+  function unload() {
+    leave();
+  }
+
   // The `disablepictureinpicture` attribute of the video in Picture-in-Picture was set: it leaves.
   function attributeChanged(video) {
     const entry = current;
@@ -317,6 +321,6 @@
 
   return {
     PictureInPictureWindow, PictureInPictureEvent, DocumentPictureInPicture, DocumentPictureInPictureEvent,
-    documentPictureInPicture, request, exit, attributeChanged,
+    documentPictureInPicture, request, exit, attributeChanged, unload,
   };
 });

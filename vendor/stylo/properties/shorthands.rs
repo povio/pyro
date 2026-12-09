@@ -144,7 +144,12 @@ pub mod border_block {
         where
             W: fmt::Write,
         {
-            // FIXME: Should serialize empty if start != end, right?
+            if self.border_block_start_width != self.border_block_end_width
+                || self.border_block_start_style != self.border_block_end_style
+                || self.border_block_start_color != self.border_block_end_color
+            {
+                return Ok(());
+            }
             super::serialize_directional_border(
                 dest,
                 self.border_block_start_width,
@@ -179,7 +184,12 @@ pub mod border_inline {
         where
             W: fmt::Write,
         {
-            // FIXME: Should serialize empty if start != end, right?
+            if self.border_inline_start_width != self.border_inline_end_width
+                || self.border_inline_start_style != self.border_inline_end_style
+                || self.border_inline_start_color != self.border_inline_end_color
+            {
+                return Ok(());
+            }
             super::serialize_directional_border(
                 dest,
                 self.border_inline_start_width,
@@ -3433,6 +3443,8 @@ pub mod background {
             }
             if let Some(bg_origin) = origin {
                 background_origin.push(bg_origin);
+            } else if matches!(clip, Some(Clip::BorderArea | Clip::BorderAreaText)) {
+                background_origin.push(Origin::BorderBox);
             } else {
                 background_origin
                     .push(background_origin::single_value::get_initial_specified_value());
@@ -3536,7 +3548,12 @@ pub mod background {
                     writer.item(attachment)?;
                 }
 
-                if *origin != Origin::PaddingBox || *clip != Clip::BorderBox {
+                if matches!(*clip, Clip::BorderArea | Clip::BorderAreaText) {
+                    if *origin != Origin::BorderBox {
+                        writer.item(origin)?;
+                    }
+                    writer.item(clip)?;
+                } else if *origin != Origin::PaddingBox || *clip != Clip::BorderBox {
                     writer.item(origin)?;
                     if *clip != From::from(*origin) {
                         writer.item(clip)?;
@@ -3545,6 +3562,7 @@ pub mod background {
 
                 if i == len - 1
                     && *self.background_color != background_color::get_initial_specified_value()
+                    && *self.background_color != Color::transparent()
                 {
                     writer.item(self.background_color)?;
                 }
@@ -3591,6 +3609,9 @@ pub mod font {
                 font_style: font_style::SpecifiedValue::system_font(sys),
                 font_width: font_width::SpecifiedValue::system_font(sys),
                 font_weight: font_weight::SpecifiedValue::system_font(sys),
+                #[cfg(feature = "servo")]
+                line_height: LineHeight::system_font(sys),
+                #[cfg(not(feature = "servo"))]
                 line_height: LineHeight::normal(),
                 font_kerning: font_kerning::get_initial_specified_value(),
                 font_language_override: font_language_override::get_initial_specified_value(),
@@ -3848,6 +3869,9 @@ pub mod font {
                 self.font_weight
             );
 
+            #[cfg(feature = "servo")]
+            check!(self.line_height);
+            #[cfg(not(feature = "servo"))]
             if self.line_height != &LineHeight::normal() {
                 all = false
             }
@@ -4805,7 +4829,8 @@ pub mod mask {
                 let has_clip = *clip != Clip::BorderBox;
 
                 if !has_other && !has_position && !has_origin && !has_clip {
-                    return image.to_css(dest);
+                    image.to_css(dest)?;
+                    continue;
                 }
 
                 let mut writer = SequenceWriter::new(dest, " ");
@@ -5307,6 +5332,147 @@ pub mod grid {
 
             dest.write_str(" / ")?;
             self.grid_template_columns.to_css(dest)?;
+            Ok(())
+        }
+    }
+}
+
+pub mod grid_lanes {
+    pub use crate::properties::generated::shorthands::grid_lanes::*;
+
+    use super::*;
+    use crate::parser::Parse;
+    use crate::values::specified::position::{
+        GridLanesDirection, GridTemplateAreas, TemplateAreas, TemplateAreasArc,
+    };
+    use crate::values::specified::{GenericGridTemplateComponent, GridTemplateComponent};
+    use servo_arc::Arc;
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        if input
+            .try_parse(|i| {
+                i.expect_ident_matching("none")?;
+                if i.is_exhausted() {
+                    Ok(())
+                } else {
+                    Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+                }
+            })
+            .is_ok()
+        {
+            return Ok(expanded! {
+                grid_template_rows: GenericGridTemplateComponent::None,
+                grid_template_columns: GenericGridTemplateComponent::None,
+                grid_template_areas: GridTemplateAreas::None,
+                grid_lanes_direction: GridLanesDirection::COLUMN,
+            });
+        }
+
+        let (mut area_str, mut tracks, mut direction) = (None, None, None);
+        loop {
+            if area_str.is_none()
+                && let Ok(s) = input.try_parse(|i| i.expect_string().map(|s| s.to_string()))
+            {
+                area_str = Some(s);
+                continue;
+            }
+            if direction.is_none()
+                && let Ok(d) = input.try_parse(|i| GridLanesDirection::parse(context, i))
+            {
+                direction = Some(d);
+                continue;
+            }
+            if tracks.is_none()
+                && let Ok(t) = input.try_parse(|i| {
+                    let t = GridTemplateComponent::parse(context, i)?;
+                    if matches!(t, GenericGridTemplateComponent::None) {
+                        Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+                    } else {
+                        Ok(t)
+                    }
+                })
+            {
+                tracks = Some(t);
+                continue;
+            }
+            break;
+        }
+
+        if area_str.is_none() && tracks.is_none() && direction.is_none() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+
+        let direction = direction.unwrap_or(GridLanesDirection::COLUMN);
+        let is_row = direction.contains(GridLanesDirection::ROW);
+        let grid_template_areas = match area_str {
+            None => GridTemplateAreas::None,
+            Some(s) => {
+                let parsed = if is_row {
+                    TemplateAreas::parse_single_row_as_rows(&s)
+                } else {
+                    TemplateAreas::parse_single_string(&s)
+                };
+                let areas = parsed.map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?;
+                GridTemplateAreas::Areas(TemplateAreasArc(Arc::new(areas)))
+            },
+        };
+        let (grid_template_rows, grid_template_columns) = if is_row {
+            (
+                tracks.unwrap_or(GenericGridTemplateComponent::None),
+                GenericGridTemplateComponent::None,
+            )
+        } else {
+            (
+                GenericGridTemplateComponent::None,
+                tracks.unwrap_or(GenericGridTemplateComponent::None),
+            )
+        };
+
+        Ok(expanded! {
+            grid_template_rows: grid_template_rows,
+            grid_template_columns: grid_template_columns,
+            grid_template_areas: grid_template_areas,
+            grid_lanes_direction: direction,
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            let is_row = self.grid_lanes_direction.contains(GridLanesDirection::ROW);
+            if let GridTemplateAreas::Areas(areas) = self.grid_template_areas {
+                if is_row {
+                    if areas.0.width != 1 {
+                        return Ok(());
+                    }
+                } else if areas.0.strings.len() != 1 {
+                    return Ok(());
+                }
+            }
+
+            let mut writer = SequenceWriter::new(dest, " ");
+            if let GridTemplateAreas::Areas(areas) = self.grid_template_areas {
+                if is_row {
+                    let joined = areas.0.strings.iter().map(|s| &**s).collect::<Vec<_>>().join(" ");
+                    writer.raw_item(&format!("\"{joined}\""))?;
+                } else {
+                    writer.item(self.grid_template_areas)?;
+                }
+            }
+            let tracks = if is_row {
+                self.grid_template_rows
+            } else {
+                self.grid_template_columns
+            };
+            if *tracks != GenericGridTemplateComponent::None {
+                writer.item(tracks)?;
+            }
+            writer.item(self.grid_lanes_direction)?;
             Ok(())
         }
     }

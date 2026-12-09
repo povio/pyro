@@ -333,6 +333,15 @@ pub fn focus_element(page: &Rc<PageDom>, el: NodeId) {
     focus_element_with_options(page, el, false);
 }
 
+/// HTML focusing steps for a JS `Element` without script `allow_focus_steps` checks (used by
+/// Navigation API `potentially reset the focus` when the navigation was user-initiated).
+pub fn focus_js_element(s: &pyro_js::Scope<'_>, val: pyro_js::Value<'_>) {
+    let Ok(page) = crate::target::page_of(s) else { return };
+    if let Some(n) = s.unwrap::<crate::node::Node>(val) {
+        focus_element(&page, n.id);
+    }
+}
+
 /// Focus with the already-converted preventScroll option.
 pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll: bool) {
     if let Some(owner) = sibling_page_of(page, el) {
@@ -441,6 +450,8 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
         }
     }
     let text_ctrl = is_text_control(&page.dom.borrow(), el);
+    page.text_drag.set(None);
+    page.control_drag.set(None);
     if text_ctrl {
         page.editing_target.set(Some(el));
     }
@@ -480,13 +491,20 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
     if live_document(page, doc, token) {
         // Interest invokers: focus moved into (or out of) an invoker or its target.
         crate::interest::focus_changed(page, prev, Some(el));
-        for target in scrolled {
-            let node = match target {
-                pyro_dom::layout::ScrollTarget::Viewport => None,
-                pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
-            };
-            crate::layout_api::fire_scroll(page, node);
+        if live_document(page, doc, token) && live_element(page, doc, el) {
+            crate::combobox::on_focus(page, el);
         }
+        queue_scroll_targets(page, scrolled);
+    }
+}
+
+fn queue_scroll_targets(page: &Rc<PageDom>, scrolled: Vec<pyro_dom::layout::ScrollTarget>) {
+    for target in scrolled {
+        let node = match target {
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
+        };
+        crate::layout_api::fire_scroll(page, node);
     }
 }
 
@@ -519,6 +537,7 @@ fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>
     // The element focus leaves for nothing is the sequential focus navigation starting point.
     if related.is_none() {
         page.sequential_start.set(Some(el));
+        page.sequential_start_tabindex.set(None);
         page.sequential_start_column.set(None);
     }
     let held = page.space_target.take().is_some();
@@ -586,7 +605,7 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
 /// Firefox and the spec's focus fixup rule fire nothing; Chromium-based
 /// browsers do (MDN, "Element: blur event").
 pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool) {
-    let (focused, prev_anchor) = {
+    let (focused, prev_anchor, focused_tabindex) = {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let inside = dom.is_connected(node).unwrap_or(false)
@@ -595,6 +614,7 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
         if !inside {
             return;
         }
+        let focused_tabindex = dom.tab_index(f).ok().filter(|&t| t > 0);
         // HTML "sequential focus navigation starting point": remember a connected element immediately
         // before the removed subtree so pressing Tab continues from where the focused element was.
         let prev = if children_only {
@@ -630,7 +650,7 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
             }
             found.or_else(|| dom.parent_element(node).ok().flatten())
         };
-        (f, prev)
+        (f, prev, focused_tabindex)
     };
     blur_element(page, focused);
     // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
@@ -642,6 +662,7 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
             dom.queue_focus_reset(doc);
             if prev_anchor.is_some() {
                 page.sequential_start.set(prev_anchor);
+                page.sequential_start_tabindex.set(focused_tabindex);
                 page.sequential_start_column.set(None);
             }
         }
@@ -705,7 +726,7 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
     }
     if dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
-        && crate::edit_context::has_edit_context(el)
+        && crate::edit_context::has_edit_context(dom, el)
     {
         return true;
     }
@@ -841,7 +862,12 @@ pub fn blur_element(page: &Rc<PageDom>, el: NodeId) {
     if !is_adjusted_focused_element(page, el) {
         return;
     }
-    if let Some(token) = request_focus(page, FocusTarget::Blur(el), false) {
+    let target = if is_frame_owner(&page.dom.borrow(), el) {
+        FocusTarget::Window
+    } else {
+        FocusTarget::Blur(el)
+    };
+    if let Some(token) = request_focus(page, target, false) {
         // Owner callbacks may already have changed the active element.
         if is_adjusted_focused_element(page, el) {
             blur_document_with_transition(page, &token);
@@ -1030,7 +1056,7 @@ pub fn clear_document_focus(page: &PageDom) {
     if let Some(token) = page.focus_transition.take() {
         token.cancel();
     }
-    let _ = page.dom.borrow_mut().set_focused(page.document(), None);
+    let _ = page.dom.borrow_mut().clear_focused_on_teardown(page.document());
     page.focus_values.borrow_mut().clear();
     page.editing_target.set(None);
     page.space_target.set(None);
@@ -1151,7 +1177,7 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
         // has is decided when its activation behavior runs, after the click's listeners, and
         // without one the click activates what is around it, such as a button or link it is in
         // (`run_activation_behavior`).
-        Some("button" | "label" | "menuitem") => true,
+        Some("button" | "label" | "menuitem" | "menuitemcheckbox" | "menuitemradio") => true,
         // A permission element asks for its capability when the user clicks it.
         Some("geolocation" | "install" | "usermedia" | "camera" | "microphone") => true,
         Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
@@ -1522,7 +1548,13 @@ fn run_activation_behavior(
                 _ => handled = false,
             }
             if !disabled && matches!(ty, InputType::Submit | InputType::Image | InputType::Reset | InputType::Button) {
-                crate::popover::popover_target_activation(page, el, target);
+                crate::popover::popover_target_activation(
+                    page,
+                    el,
+                    target,
+                    ev.state.borrow().is_trusted,
+                    ev.fields.borrow().pointer_id == -1,
+                );
             }
             handled
         }
@@ -1556,10 +1588,17 @@ fn run_activation_behavior(
                 }
             }
             // `commandfor`, else `popovertarget`; a link around the button is followed too.
-            crate::popover::button_activation(page, el, target);
+            let trusted = ev.state.borrow().is_trusted;
+            let from_keyboard = ev.fields.borrow().pointer_id == -1;
+            crate::popover::button_activation(page, el, target, trusted, from_keyboard);
             false
         }
         "menuitem" => {
+            if page.dom.borrow().is_disabled(el).unwrap_or(false) {
+                return true;
+            }
+            let trusted = ev.state.borrow().is_trusted;
+            let from_keyboard = ev.fields.borrow().pointer_id == -1;
             let submenu_menulist = {
                 let dom = page.dom.borrow();
                 dom.parent(el)
@@ -1573,16 +1612,58 @@ fn run_activation_behavior(
                     })
             };
             if let Some(menulist) = submenu_menulist {
-                let showing = page.dom.borrow().is_popover_showing(menulist);
-                if showing {
-                    let _ = crate::popover::hide_popover(page, menulist, true, true, false, Some(el));
+                let (showing, focused_on_invoker) = {
+                    let dom = page.dom.borrow();
+                    (
+                        dom.is_popover_showing(menulist),
+                        dom.focused(page.document()).ok().flatten() == Some(el),
+                    )
+                };
+                if showing && from_keyboard && trusted && focused_on_invoker {
+                    crate::popover::focus_menulist_edge_item(page, menulist, trusted, true, false);
+                } else if showing {
+                    if take_menu_opened_on_down(el) {
+                        // Opened on mousedown of this same press; keep open on mouseup click.
+                    } else {
+                        let _ = crate::popover::hide_popover(page, menulist, true, true, false, Some(el));
+                    }
                 } else if crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false) {
                     let _ = crate::popover::show_popover(page, menulist, false, Some(el));
+                    crate::popover::focus_menulist_edge_item(page, menulist, trusted, from_keyboard, false);
                 }
                 true
+            } else if page.dom.borrow().has_attribute(el, "commandfor").unwrap_or(false) {
+                let target_is_menulist = {
+                    let dom = page.dom.borrow();
+                    dom.invoker_target(el, pyro_dom::dom::InvokerTarget::CommandFor)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| dom.resolve_reference_target(t).ok().flatten())
+                        .is_some_and(|t| local(&dom, t).as_deref() == Some("menulist"))
+                };
+                if !target_is_menulist {
+                    crate::popover::dismiss_ancestor_menulists(page, el);
+                }
+                crate::popover::button_activation(page, el, target, trusted, from_keyboard);
+                true
             } else {
-                false
+                crate::popover::dismiss_ancestor_menulists(page, el);
+                true
             }
+        }
+        "menuitemcheckbox" | "menuitemradio" => {
+            let (disabled, was_checked) = {
+                let dom = page.dom.borrow();
+                (dom.is_disabled(el).unwrap_or(false), dom.checked(el).unwrap_or(false))
+            };
+            if disabled {
+                return true;
+            }
+            let next_checked = !was_checked;
+            let _ = page.dom.borrow_mut().set_checked(el, next_checked);
+            queue_simple(page, el, "checked", false, false);
+            crate::popover::dismiss_ancestor_menulists(page, el);
+            true
         }
         "geolocation" | "install" | "usermedia" | "camera" | "microphone" => {
             crate::permission_element::activate(page, el, ev, target);
@@ -1780,7 +1861,7 @@ fn space_clickable(dom: &Dom, el: NodeId) -> bool {
         return false;
     }
     match local(dom, el).as_deref() {
-        Some("button") => true,
+        Some("button" | "menuitem" | "menuitemcheckbox" | "menuitemradio") => true,
         Some("summary") => dom.is_details_summary(el),
         // The default summary of a details with none (`default_summary_stop`).
         Some("details") => dom.is_summaryless_details(el),
@@ -1837,6 +1918,9 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
             return;
         };
         let url = crate::html::resolve_url(&dom, el, href);
+        if ::url::Url::parse(&url).is_ok_and(|p| pyro_net::is_potentially_dangling_markup(href, &p)) {
+            return;
+        }
         let pings = hyperlink_pings(&dom, el);
         // HTML "download the hyperlink": a `download` link to a blob:, data:
         // or same-origin URL downloads instead of navigating (browsers ignore
@@ -1922,12 +2006,13 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
     });
 }
 
-/// An HTML `<a>` or `<area>`'s `ping` URLs (http(s) only, resolved against
+/// An HTML `<a>`/`<area>`, SVG `<a>`, or MathML `<a>`'s `ping` URLs (http(s) only, resolved against
 /// its base URL) and its document's URL; `None` without any.
 fn hyperlink_pings(dom: &Dom, el: NodeId) -> Option<(Vec<pyro_net::Url>, Option<pyro_net::Url>)> {
     let e = dom.element(el).ok()?;
     let is_link = (e.is_html() && matches!(&*e.name.local, "a" | "area"))
-        || (e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "a");
+        || ((e.name.ns == markup5ever::ns!(svg) || e.name.ns == markup5ever::ns!(mathml))
+            && &*e.name.local == "a");
     if !is_link {
         return None;
     }
@@ -2227,10 +2312,19 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             }
             let down_target = target;
             let ok = crate::target::unheard_input(page, "keydown", tkey, true, Some(k.code.as_str())) || fire(page, tkey, &key_event(page, "keydown", k, 0));
-            if !ok || page.document() != doc || !accepts_keyboard(page) {
+            if !ok {
+                if k.key == "Escape" {
+                    crate::fullscreen::escape_key(page, true, true);
+                }
+                return;
+            }
+            if page.document() != doc || !accepts_keyboard(page) {
                 return;
             }
             let Some(target) = key_target(page) else { return };
+            if is_text_control(&page.dom.borrow(), target) && !live_rendered_element(page, doc, target) {
+                return;
+            }
             if accesskey_action(page, doc, k) {
                 return;
             }
@@ -2238,7 +2332,9 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 return;
             }
             if !(k.modifiers.ctrl || k.modifiers.meta || k.modifiers.alt)
-                && (select_picker_key(page, target, &k.key) || base_listbox_key(page, target, &k.key))
+                && (crate::combobox::key_action(page, target, &k.key, k.modifiers)
+                    || select_picker_key(page, target, &k.key)
+                    || base_listbox_key(page, target, &k.key))
             {
                 return;
             }
@@ -2259,7 +2355,14 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             // key carries (`moveRight`, ...) are run: those only act in editable content, which
             // keeps its keys (`is_directional_input_handler`).
             if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
-                && focusgroup_key_action(page, target, &k.key)
+                && (focusgroup_key_action(page, target, &k.key) || menu_key_action(page, target, &k.key))
+            {
+                return;
+            }
+            // A tabs-mode `::scroll-marker` group also takes arrow keys before Playwright's macOS
+            // editing commands (`moveRight`, ...) turn them into viewport/container scrolls.
+            if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
+                && scroll_marker_key_action(page, target, &k.key)
             {
                 return;
             }
@@ -2277,18 +2380,10 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             if k.text.is_empty() && !k.commands.is_empty() && !extends && space_scrolls(page, target) && keyboard_scroll(page, k) {
                 return;
             }
-            if crate::edit_context::has_edit_context(target)
-                && !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta)
-            {
+            if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
                 match k.key.as_str() {
-                    "Backspace" => {
-                        crate::edit_context::handle_delete(page, target, true);
-                        return;
-                    }
-                    "Delete" => {
-                        crate::edit_context::handle_delete(page, target, false);
-                        return;
-                    }
+                    "Backspace" if crate::edit_context::handle_delete(page, target, true) => return,
+                    "Delete" if crate::edit_context::handle_delete(page, target, false) => return,
                     _ => {}
                 }
             }
@@ -2296,6 +2391,9 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 && !k.commands.is_empty()
                 && crate::edit_commands::run_commands(page, target, &k.commands)
             {
+                if k.key == "Backspace" {
+                    crate::combobox::on_focus(page, target);
+                }
                 return;
             }
             if kind == KeyKind::KeyDown && !k.text.is_empty() && !shortcut(k) {
@@ -2306,6 +2404,9 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
         }
         KeyKind::Char => press_char(page, target, k),
         KeyKind::KeyUp => {
+            if k.key == "Escape" {
+                crate::fullscreen::escape_key(page, false, false);
+            }
             let ok = crate::target::unheard_input(page, "keyup", tkey, true, Some(k.code.as_str())) || fire(page, tkey, &key_event(page, "keyup", k, 0));
             if k.key == " " && page.space_target.get().is_some() {
                 set_active(page, doc, None);
@@ -2341,6 +2442,9 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         return;
     }
     let Some(target) = key_target(page) else { return };
+    if is_text_control(&page.dom.borrow(), target) && !live_rendered_element(page, doc, target) {
+        return;
+    }
     if k.modifiers.ctrl || k.modifiers.meta {
         return;
     }
@@ -2348,6 +2452,9 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         return;
     }
     if let Some(host) = editing_host_of(page, target) {
+        if k.key == " " && space_clickable(&page.dom.borrow(), target) {
+            return;
+        }
         if (k.text == "\r" || k.text == "\n") && k.modifiers.shift {
             crate::editing::insert_line_break(page, host);
         } else if k.text == "\r" || k.text == "\n" {
@@ -2361,7 +2468,10 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         enter_key(page, target);
     } else if is_multifield_input(&page.dom.borrow(), target) {
         return;
-    } else if !select_typeahead(page, target, &k.text) && !(k.key == " " && space_scrolls(page, target) && keyboard_scroll(page, k)) {
+    } else if !select_typeahead(page, target, &k.text)
+        && !menu_typeahead(page, target, &k.text)
+        && !(k.key == " " && space_scrolls(page, target) && keyboard_scroll(page, k))
+    {
         // (Space that activates nothing and is no text scrolls by a page: Chrome's
         // `DefaultSpaceEventHandler`, a keypress default action.)
         insert_text_at(page, target, &k.text);
@@ -2465,21 +2575,16 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     if k.key == "Escape" && crate::popover::close_request(page) {
         return;
     }
+    if k.key == "Escape" && crate::fullscreen::escape_key(page, true, false) {
+        return;
+    }
     // Word/line movement and deletion, clipboard and undo shortcuts,
     // Shift+Enter and line keys in editable content.
-    if crate::edit_context::has_edit_context(target) {
-        if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
-            match k.key.as_str() {
-                "Backspace" => {
-                    crate::edit_context::handle_delete(page, target, true);
-                    return;
-                }
-                "Delete" => {
-                    crate::edit_context::handle_delete(page, target, false);
-                    return;
-                }
-                _ => {}
-            }
+    if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
+        match k.key.as_str() {
+            "Backspace" if crate::edit_context::handle_delete(page, target, true) => return,
+            "Delete" if crate::edit_context::handle_delete(page, target, false) => return,
+            _ => {}
         }
     }
     if crate::edit_commands::key_action(page, target, k) {
@@ -2493,12 +2598,7 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
         return;
     }
     if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
-        && focusgroup_key_action(page, target, &k.key)
-    {
-        return;
-    }
-    if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta || k.modifiers.shift)
-        && scroll_marker_key_action(page, target, &k.key)
+        && (focusgroup_key_action(page, target, &k.key) || menu_key_action(page, target, &k.key))
     {
         return;
     }
@@ -2667,9 +2767,20 @@ fn keyboard_scroll(page: &Rc<PageDom>, k: &KeyInput) -> bool {
         (start, root)
     };
     // (No borrow is held here: a smooth scroll starts its animation and queues the events.)
+    let mut attempted = Vec::new();
+    let mut moved_boxes = Vec::new();
     let _ = crate::layout_api::perform_scroll(page, crate::layout_api::ScrollBehavior::Auto, &[], |dom, layout| {
-        keyboard_scroll_write(dom, layout, start, root, step, physical, block)
+        let moved = keyboard_scroll_write(dom, layout, start, root, step, physical, block, &mut attempted);
+        moved_boxes = moved.clone();
+        moved
     });
+    // Pressing a scroll key stops an in-progress smooth scroll on the container/viewport it tried
+    // to scroll even if that box is already at its scroll limit and did not move.
+    for target in attempted {
+        if !moved_boxes.contains(&target) {
+            crate::smooth_scroll::cancel(page, target);
+        }
+    }
     true
 }
 
@@ -2684,6 +2795,7 @@ fn keyboard_scroll_write(
     step: KeyScrollStep,
     physical: (i32, i32),
     block: i32,
+    attempted: &mut Vec<Option<NodeId>>,
 ) -> Vec<Option<NodeId>> {
     // The direction (dx, dy) of the scroll, each -1, 0 or 1, for a box of writing mode `wm`: a
     // block-axis key follows the box's block axis (horizontal in a vertical writing mode, toward
@@ -2700,7 +2812,7 @@ fn keyboard_scroll_write(
     };
     // Scrolls a box by `dir`, `size` being its scrollport on each axis: whether it moved.
     let scroll = |layout: &mut pyro_dom::layout::Layout, el: Option<NodeId>, dir: (i32, i32), size: (f64, f64)| -> bool {
-        let amount = |d: i32, extent: f64| -> Option<i32> {
+        let amount = |d: i32, extent: f64, axis: pyro_dom::layout::Axis| -> Option<i32> {
             if d == 0 {
                 return None;
             }
@@ -2714,11 +2826,17 @@ fn keyboard_scroll_write(
                     }
                 }
                 KeyScrollStep::Line => 40 * d,
-                // Chromium pages by 87.5% of the scrollport along the axis (at least 1px).
-                KeyScrollStep::Page => d * (extent * 0.875).round().max(1.0).min(i32::MAX as f64) as i32,
+                // Chromium pages by 87.5% of the scrollport along the axis less `scroll-padding` (at least 1px).
+                KeyScrollStep::Page => {
+                    let pad = layout.scroll_padding_sum(dom, el, axis, extent);
+                    d * ((extent * 0.875).round() - pad).max(1.0).min(i32::MAX as f64) as i32
+                }
             })
         };
-        let (l, t) = (amount(dir.0, size.0), amount(dir.1, size.1));
+        let (l, t) = (
+            amount(dir.0, size.0, pyro_dom::layout::Axis::Width),
+            amount(dir.1, size.1, pyro_dom::layout::Axis::Height),
+        );
         let edge = step == KeyScrollStep::Edge;
         match el {
             Some(el) if edge => layout.element_scroll_to(dom, el, l, t),
@@ -2737,6 +2855,7 @@ fn keyboard_scroll_write(
         let axes = pyro_dom::style::ScrollAxes { x: dir.0 != 0, y: dir.1 != 0 };
         let scrolls = layout.style().overflow_axes(dom, e);
         if (axes.x && scrolls.x) || (axes.y && scrolls.y) {
+            attempted.push(Some(e));
             let size = (layout.client_width(dom, e), layout.client_height(dom, e));
             if scroll(&mut *layout, Some(e), dir, size) {
                 return vec![Some(e)];
@@ -2747,6 +2866,7 @@ fn keyboard_scroll_write(
         }
         cur = flat_parent_element(dom, e);
     }
+    attempted.push(None);
     let wm = root.and_then(|r| layout.style().computed_value(dom, r, "writing-mode")).unwrap_or_default();
     let dir = direction(wm.as_str());
     let (w, h) = layout.window_size();
@@ -2844,6 +2964,400 @@ fn focusgroup_key_action(page: &Rc<PageDom>, target: NodeId, key: &str) -> bool 
     }
 }
 
+fn is_menu_item(dom: &Dom, id: NodeId) -> bool {
+    matches!(local(dom, id).as_deref(), Some("menuitem" | "menuitemcheckbox" | "menuitemradio"))
+}
+
+fn owning_menu_container(dom: &Dom, item: NodeId) -> Option<(NodeId, bool)> {
+    let mut cur = dom.parent_element(item).ok().flatten();
+    while let Some(n) = cur {
+        match local(dom, n).as_deref() {
+            Some("menubar") => return Some((n, true)),
+            Some("menulist") => return Some((n, false)),
+            Some("submenu" | "fieldset") => cur = dom.parent_element(n).ok().flatten(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn submenu_menulist_of(dom: &Dom, item: NodeId) -> Option<NodeId> {
+    if local(dom, item).as_deref() != Some("menuitem") {
+        return None;
+    }
+    let submenu = dom.parent_element(item).ok().flatten().filter(|&p| local(dom, p).as_deref() == Some("submenu"))?;
+    dom.children(submenu).ok()?.find(|&c| local(dom, c).as_deref() == Some("menulist"))
+}
+
+fn menu_items_in(dom: &Dom, layout: &pyro_dom::layout::Layout, container: NodeId) -> Vec<NodeId> {
+    let mut items = Vec::new();
+    let mut stack = dom
+        .children(container)
+        .map(|c| {
+            let mut v: Vec<_> = c.collect();
+            v.reverse();
+            v
+        })
+        .unwrap_or_default();
+    while let Some(n) = stack.pop() {
+        if is_menu_item(dom, n) {
+            if !dom.is_disabled(n).unwrap_or(true)
+                && dom.is_focusable(n).unwrap_or(false)
+                && layout.computed_style_value(dom, n, "display") != "none"
+            {
+                items.push(n);
+            }
+            continue;
+        }
+        if matches!(local(dom, n).as_deref(), Some("menulist" | "menubar")) {
+            continue;
+        }
+        if let Ok(ch) = dom.children(n) {
+            let v: Vec<_> = ch.collect();
+            for c in v.into_iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+    items
+}
+
+fn ancestor_menubar_chain(dom: &Dom, mut menulist: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
+    // Returns (menubar, top_menubar_item, outermost_menulist)
+    let mut outermost = menulist;
+    for _ in 0..32 {
+        let Some(invoker) = dom.popover_invoker(menulist).or_else(|| {
+            dom.parent_element(menulist)
+                .ok()
+                .flatten()
+                .filter(|&p| local(dom, p).as_deref() == Some("submenu"))
+                .and_then(|s| dom.children(s).ok().and_then(|mut ch| ch.find(|&c| local(dom, c).as_deref() == Some("menuitem"))))
+        }) else {
+            return None;
+        };
+        let Some((container, is_menubar)) = owning_menu_container(dom, invoker) else {
+            return None;
+        };
+        if is_menubar {
+            return Some((container, invoker, outermost));
+        }
+        menulist = container;
+        outermost = container;
+    }
+    None
+}
+
+fn menu_key_action(page: &Rc<PageDom>, target: NodeId, key: &str) -> bool {
+    if !matches!(key, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End" | "PageUp" | "PageDown") {
+        return false;
+    }
+    enum MenuAction {
+        Focus(NodeId),
+        OpenSubmenu { menulist: NodeId, invoker: NodeId, focus_last: bool },
+        CloseSubmenu { menulist: NodeId, return_to: NodeId },
+        StepMenubar { close_menulist: Option<NodeId>, next_item: NodeId, open_submenu: Option<NodeId> },
+    }
+    let action = {
+        let layout = page.layout();
+        let dom = page.dom.borrow();
+        if !is_menu_item(&dom, target) {
+            return false;
+        }
+        let Some((container, is_menubar)) = owning_menu_container(&dom, target) else {
+            return false;
+        };
+        if dom.is_menu_tree_violating(container) {
+            return false;
+        }
+        let items = menu_items_in(&dom, &layout, container);
+        let pos = items.iter().position(|&n| n == target);
+        if is_menubar {
+            match key {
+                "ArrowRight" | "ArrowLeft" => {
+                    let Some(at) = pos else { return false };
+                    if items.len() <= 1 {
+                        return true;
+                    }
+                    let next_idx = if key == "ArrowRight" { (at + 1) % items.len() } else { (at + items.len() - 1) % items.len() };
+                    let next_item = items[next_idx];
+                    let current_open = submenu_menulist_of(&dom, target).filter(|&m| dom.is_popover_showing(m));
+                    let open_submenu = current_open.and_then(|_| submenu_menulist_of(&dom, next_item));
+                    Some(MenuAction::StepMenubar { close_menulist: current_open, next_item, open_submenu })
+                }
+                "ArrowDown" | "ArrowUp" => {
+                    submenu_menulist_of(&dom, target).map(|menulist| MenuAction::OpenSubmenu {
+                        menulist,
+                        invoker: target,
+                        focus_last: key == "ArrowUp",
+                    })
+                }
+                "Home" | "End" => {
+                    let edge = if key == "Home" { items.first() } else { items.last() }.copied();
+                    edge.filter(|&n| n != target).map(MenuAction::Focus)
+                }
+                _ => None,
+            }
+        } else {
+            match key {
+                "ArrowDown" | "ArrowUp" => {
+                    let Some(at) = pos else { return false };
+                    if items.is_empty() {
+                        return true;
+                    }
+                    let next_idx = if key == "ArrowDown" { (at + 1) % items.len() } else { (at + items.len() - 1) % items.len() };
+                    Some(MenuAction::Focus(items[next_idx]))
+                }
+                "Home" | "End" => {
+                    let edge = if key == "Home" { items.first() } else { items.last() }.copied();
+                    edge.filter(|&n| n != target).map(MenuAction::Focus)
+                }
+                "PageDown" | "PageUp" => {
+                    let Some(at) = pos else { return false };
+                    let last = items.len().saturating_sub(1);
+                    let list_rect = layout.bounding_client_rect(&dom, container);
+                    let visible: Vec<usize> = items
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &o)| {
+                            let r = layout.bounding_client_rect(&dom, o);
+                            let mid = r.y + r.height / 2.0;
+                            r.height > 0.0 && mid >= list_rect.y && mid <= list_rect.y + list_rect.height
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    let (first_visible, last_visible) = match (visible.first(), visible.last()) {
+                        (Some(&f), Some(&l)) => (f, l),
+                        _ => (0, last),
+                    };
+                    let page_len = (last_visible - first_visible).max(1);
+                    let next_idx = if key == "PageDown" {
+                        if at < last_visible { last_visible } else { (at + page_len).min(last) }
+                    } else if at > first_visible {
+                        first_visible
+                    } else {
+                        at.saturating_sub(page_len)
+                    };
+                    (next_idx != at).then_some(MenuAction::Focus(items[next_idx]))
+                }
+                "ArrowRight" => {
+                    if let Some(sub) = submenu_menulist_of(&dom, target) {
+                        Some(MenuAction::OpenSubmenu { menulist: sub, invoker: target, focus_last: false })
+                    } else if let Some((menubar, mb_item, outermost)) = ancestor_menubar_chain(&dom, container) {
+                        let mb_items = menu_items_in(&dom, &layout, menubar);
+                        let Some(at) = mb_items.iter().position(|&n| n == mb_item) else { return true };
+                        if mb_items.len() <= 1 {
+                            return true;
+                        }
+                        let next_item = mb_items[(at + 1) % mb_items.len()];
+                        let open_submenu = submenu_menulist_of(&dom, next_item);
+                        Some(MenuAction::StepMenubar { close_menulist: Some(outermost), next_item, open_submenu })
+                    } else {
+                        return true;
+                    }
+                }
+                "ArrowLeft" => {
+                    let invoker_in_menulist = dom.popover_invoker(container).and_then(|inv| {
+                        owning_menu_container(&dom, inv).filter(|&(_, is_mb)| !is_mb).map(|_| inv)
+                    });
+                    if let Some(inv) = invoker_in_menulist {
+                        Some(MenuAction::CloseSubmenu { menulist: container, return_to: inv })
+                    } else if let Some((menubar, mb_item, outermost)) = ancestor_menubar_chain(&dom, container) {
+                        let mb_items = menu_items_in(&dom, &layout, menubar);
+                        let Some(at) = mb_items.iter().position(|&n| n == mb_item) else { return true };
+                        if mb_items.len() <= 1 {
+                            return true;
+                        }
+                        let prev_item = mb_items[(at + mb_items.len() - 1) % mb_items.len()];
+                        let open_submenu = submenu_menulist_of(&dom, prev_item);
+                        Some(MenuAction::StepMenubar { close_menulist: Some(outermost), next_item: prev_item, open_submenu })
+                    } else {
+                        return true;
+                    }
+                }
+                _ => None,
+            }
+        }
+    };
+    let Some(action) = action else { return false };
+    match action {
+        MenuAction::Focus(n) => focus_element(page, n),
+        MenuAction::OpenSubmenu { menulist, invoker, focus_last } => {
+            if !page.dom.borrow().is_popover_showing(menulist)
+                && crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false)
+            {
+                let _ = crate::popover::show_popover(page, menulist, false, Some(invoker));
+            }
+            crate::popover::focus_menulist_edge_item(page, menulist, true, true, focus_last);
+        }
+        MenuAction::CloseSubmenu { menulist, return_to } => {
+            let _ = crate::popover::hide_popover(page, menulist, true, true, false, None);
+            focus_element(page, return_to);
+        }
+        MenuAction::StepMenubar { close_menulist, next_item, open_submenu } => {
+            if let Some(m) = close_menulist {
+                let _ = crate::popover::hide_popover(page, m, false, true, false, None);
+            }
+            focus_element(page, next_item);
+            if let Some(sub) = open_submenu {
+                if !page.dom.borrow().is_popover_showing(sub)
+                    && crate::popover::check_popover_validity(page, sub, false, false).unwrap_or(false)
+                {
+                    let _ = crate::popover::show_popover(page, sub, false, Some(next_item));
+                }
+            }
+        }
+    }
+    true
+}
+
+fn ancestor_menu_item(dom: &Dom, id: NodeId) -> Option<NodeId> {
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if is_menu_item(dom, n) {
+            return Some(n);
+        }
+        cur = dom.parent_element(n).ok().flatten();
+    }
+    None
+}
+
+thread_local! {
+    static MENU_OPENED_ON_DOWN: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
+}
+
+fn take_menu_opened_on_down(el: NodeId) -> bool {
+    MENU_OPENED_ON_DOWN.with(|c| {
+        if c.get() == Some(el) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn clear_menu_opened_on_down() {
+    MENU_OPENED_ON_DOWN.with(|c| c.set(None));
+}
+
+fn menu_open_on_press(page: &Rc<PageDom>, target: NodeId) {
+    clear_menu_opened_on_down();
+    let open = {
+        let dom = page.dom.borrow();
+        let Some(item) = ancestor_menu_item(&dom, target) else { return };
+        if dom.is_disabled(item).unwrap_or(false) {
+            return;
+        }
+        submenu_menulist_of(&dom, item).map(|m| (item, m, dom.is_popover_showing(m)))
+    };
+    if let Some((item, menulist, false)) = open {
+        if crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false) {
+            let _ = crate::popover::show_popover(page, menulist, false, Some(item));
+            if page.dom.borrow().is_popover_showing(menulist) {
+                MENU_OPENED_ON_DOWN.with(|c| c.set(Some(item)));
+            }
+        }
+    }
+}
+
+fn menu_drag_move(page: &Rc<PageDom>, target: NodeId) {
+    let pressed = page.button_press_target(MouseButton::Left);
+    let action = {
+        let dom = page.dom.borrow();
+        let Some(p) = pressed.and_then(|n| ancestor_menu_item(&dom, n)) else { return };
+        let Some(cur_item) = ancestor_menu_item(&dom, target) else { return };
+        if p == cur_item || dom.is_disabled(cur_item).unwrap_or(true) {
+            return;
+        }
+        let sub = submenu_menulist_of(&dom, cur_item);
+        let close_menubar_sub = owning_menu_container(&dom, cur_item)
+            .filter(|&(_, is_mb)| is_mb)
+            .and_then(|(mb, _)| {
+                dom.children(mb).ok()?.find_map(|c| {
+                    if local(&dom, c).as_deref() == Some("submenu") {
+                        dom.children(c).ok()?.find(|&m| {
+                            local(&dom, m).as_deref() == Some("menulist")
+                                && dom.is_popover_showing(m)
+                                && Some(m) != sub
+                        })
+                    } else {
+                        None
+                    }
+                })
+            });
+        Some((cur_item, sub, close_menubar_sub))
+    };
+    let Some((cur_item, sub, close_menubar_sub)) = action else { return };
+    if let Some(m) = close_menubar_sub {
+        let _ = crate::popover::hide_popover(page, m, false, true, false, None);
+    }
+    if let Some(menulist) = sub {
+        if !page.dom.borrow().is_popover_showing(menulist)
+            && crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false)
+        {
+            let _ = crate::popover::show_popover(page, menulist, false, Some(cur_item));
+            if page.dom.borrow().is_popover_showing(menulist) {
+                MENU_OPENED_ON_DOWN.with(|c| c.set(Some(cur_item)));
+            }
+        }
+    }
+}
+
+fn menu_drag_pick_target(dom: &Dom, pressed: Option<NodeId>, target: NodeId) -> Option<NodeId> {
+    let p_item = ancestor_menu_item(dom, pressed?)?;
+    let r_item = ancestor_menu_item(dom, target)?;
+    (p_item != r_item && !dom.is_disabled(r_item).unwrap_or(true)).then_some(r_item)
+}
+
+fn menu_typeahead(page: &Rc<PageDom>, item: NodeId, text: &str) -> bool {
+    let container = {
+        let dom = page.dom.borrow();
+        if !is_menu_item(&dom, item) {
+            return false;
+        }
+        let Some((c, _)) = owning_menu_container(&dom, item) else { return false };
+        if dom.is_menu_tree_violating(c) {
+            return false;
+        }
+        c
+    };
+    let typed = text.to_lowercase();
+    if typed.trim().is_empty() {
+        return true;
+    }
+    let now = crate::event::page_now_ms(page);
+    let search = {
+        let mut state = page.option_typeahead.borrow_mut();
+        if state.0 != Some(container) || now - state.2 > 1000.0 {
+            state.0 = Some(container);
+            state.1.clear();
+        }
+        state.1.push_str(&typed);
+        state.2 = now;
+        state.1.clone()
+    };
+    let first = search.chars().next().unwrap_or(' ');
+    let needle = if search.chars().all(|c| c == first) { first.to_string() } else { search };
+    let found = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        let items = menu_items_in(&dom, &layout, container);
+        let start = items.iter().position(|&o| o == item).map_or(0, |p| p + 1);
+        (0..items.len())
+            .map(|k| items[(start + k) % items.len()])
+            .find(|&o| {
+                dom.text_content(o)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.trim().to_lowercase().starts_with(&needle))
+            })
+    };
+    if let Some(next) = found {
+        focus_element(page, next);
+    }
+    true
+}
+
 /// The value-changing keys of form controls (Chrome's default handlers):
 /// ArrowUp/ArrowDown step a number input; arrows, PageUp/PageDown, Home and
 /// End move a range slider; arrows move the checked radio button (and
@@ -2932,7 +3446,7 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
 /// open picker, or inside one: as Chromium, the option is picked (the only selected option, by the
 /// user) unless it is disabled, `input` and `change` fire when the selection changed, and the
 /// picker closes with the select focused.
-fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
+fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId, skip_select: Option<NodeId>) {
     let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         if !dom.has_select_elements() {
@@ -2953,7 +3467,7 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
         }
         let Some(option) = option else { return };
         let Some(select) = dom.option_nearest_select(option).ok().flatten() else { return };
-        if !dom.is_select_picker_open(select) || dom.is_disabled(option).unwrap_or(true) {
+        if Some(select) == skip_select || !dom.is_select_picker_open(select) || dom.is_disabled(option).unwrap_or(true) {
             return;
         }
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
@@ -3025,7 +3539,7 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId, is_touch: bool) 
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        if is_touch && multiple {
+        if (is_touch || is_base_listbox(&page.layout(), &dom, select)) && multiple {
             let selected = dom.option_selected(option).unwrap_or(false);
             let _ = dom.set_option_selected(option, !selected);
             true
@@ -3155,9 +3669,16 @@ fn move_option_focus(page: &Rc<PageDom>, select: NodeId, option: NodeId, key: &s
                     || (!dom.is_disabled(o).unwrap_or(true) && layout.computed_style_value(&dom, o, "display") != "none")
             })
             .collect();
-        // The options in view of a listbox: those whose middle is inside the select's box.
+        // The options in view of a listbox or open picker: those whose middle is inside the
+        // container's box (`::picker(select)` when open, else the `<select>` box).
         let visible = if step.abs() == 3 {
-            let sel = layout.bounding_client_rect(&dom, select);
+            let sel = if dom.is_select_picker_open(select) {
+                layout
+                    .pseudo_client_rect(&dom, select, 3)
+                    .unwrap_or_else(|| layout.bounding_client_rect(&dom, select))
+            } else {
+                layout.bounding_client_rect(&dom, select)
+            };
             candidates
                 .iter()
                 .enumerate()
@@ -3289,7 +3810,7 @@ fn option_typeahead(page: &Rc<PageDom>, option: NodeId, text: &str) -> bool {
 
 /// `input` and `change` for a value the user committed at once (a key
 /// stepped or picked it): blurring later fires no second `change`.
-fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
+pub(crate) fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
     fire_input_event(page, el, "input", "", None, false);
     fire_user_change(page, el);
     if page.focus_values.borrow().contains_key(&el) {
@@ -3303,7 +3824,11 @@ fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
 /// it or removed the document or element; else whether the value changed.
 fn number_step(page: &Rc<PageDom>, el: NodeId, up: bool) -> Option<bool> {
     let doc = page.document();
-    if !fire_input_event(page, el, "beforeinput", "", None, true) || page.document() != doc || !live_rendered_element(page, doc, el) {
+    if !fire_input_event(page, el, "beforeinput", "", None, true)
+        || !focus_document_is_live(page)
+        || page.document() != doc
+        || !live_rendered_element(page, doc, el)
+    {
         return None;
     }
     Some(step_by_key(page, el, |dom| dom.step_value(el, 1.0, up)))
@@ -3557,12 +4082,18 @@ fn resize_drag_move(page: &Rc<PageDom>, m: &MouseInput) -> bool {
     let dw = if drag.rtl { -dlx } else { dlx };
     let dh = dly;
     if drag.can_h {
+        let cur_w = (drag.start_w - drag.inset_w).max(0.0);
         let new_w = (drag.start_w + dw - drag.inset_w).max(0.0);
-        set_inline_style_prop(page, drag.el, "width", &format!("{new_w}px"));
+        if (new_w - cur_w).abs() > f64::EPSILON {
+            set_inline_style_prop(page, drag.el, "width", &format!("{new_w}px"));
+        }
     }
     if drag.can_v {
+        let cur_h = (drag.start_h - drag.inset_h).max(0.0);
         let new_h = (drag.start_h + dh - drag.inset_h).max(0.0);
-        set_inline_style_prop(page, drag.el, "height", &format!("{new_h}px"));
+        if (new_h - cur_h).abs() > f64::EPSILON {
+            set_inline_style_prop(page, drag.el, "height", &format!("{new_h}px"));
+        }
     }
     true
 }
@@ -3757,7 +4288,11 @@ fn move_caret_vertically(page: &Rc<PageDom>, el: NodeId, up: bool, extend: bool)
         (true, false) => (s, caret),
     };
     let _ = dom.set_selection_range(el, ns as u32, ne as u32);
+    let scrolled = page.layout.borrow_mut().scroll_control_caret_into_view(&dom, el, caret as u32);
     drop(dom);
+    if scrolled {
+        crate::layout_api::fire_scroll(page, Some(el));
+    }
     crate::editing::queue_control_selectionchange(page, el);
 }
 
@@ -3792,7 +4327,11 @@ fn move_caret(page: &Rc<PageDom>, el: NodeId, key: &str, extend: bool) {
         (caret, caret)
     };
     let _ = dom.set_selection_range(el, ns, ne);
+    let scrolled = page.layout.borrow_mut().scroll_control_caret_into_view(&dom, el, caret);
     drop(dom);
+    if scrolled {
+        crate::layout_api::fire_scroll(page, Some(el));
+    }
     crate::editing::queue_control_selectionchange(page, el);
 }
 
@@ -3817,6 +4356,9 @@ fn delete(page: &Rc<PageDom>, el: NodeId, input_type: &str, backward: bool) {
     crate::edit_commands::note_control_edited(page, el);
     if changed {
         fire_input_event(page, el, "input", input_type, None, false);
+        crate::combobox::on_text_input(page, el);
+    } else if backward {
+        crate::combobox::on_focus(page, el);
     }
 }
 
@@ -3841,7 +4383,9 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
         // Enter on a link or a button: the user agent's simulated click is trusted, as `keyboard_click` makes it (HTML
         // "activation behavior"; Chrome `DispatchSimulatedClick(kFromUserAgent)`). Event Timing sees it only so, and it
         // takes the keydown's interaction id.
-        Some("a") | Some("button") => click_with_trust(page, target, true),
+        Some("a" | "button" | "menuitem" | "menuitemcheckbox" | "menuitemradio") => {
+            click_with_trust(page, target, true);
+        }
         Some("summary" | "details") => keyboard_click(page, target),
         _ if svg_link_href(&page.dom.borrow(), target).is_some() => click_with_trust(page, target, true),
         _ => {}
@@ -3923,8 +4467,11 @@ fn insert_text_at(page: &Rc<PageDom>, el: NodeId, text: &str) {
     let changed = page.dom.borrow_mut().insert_text(el, text).unwrap_or(false);
     crate::edit_commands::note_control_edited(page, el);
     if changed {
+        let scrolled = page.layout.borrow_mut().reveal_for_focus(&page.dom.borrow(), el);
+        queue_scroll_targets(page, scrolled);
         crate::editing::queue_control_selectionchange(page, el);
         fire_input_event(page, el, "input", input_type, data, false);
+        crate::combobox::on_text_input(page, el);
     }
 }
 
@@ -3984,6 +4531,26 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
     if let Some(select) = open_picker.filter(|&s| page.dom.borrow().is_select_picker_open(s)) {
         crate::popover::hide_select_picker(page, select, false);
     }
+    // Tab or Shift+Tab inside an open non-violating `<menulist>` closes it and steps from its invoker.
+    let menu_tab_invoker = {
+        let dom = page.dom.borrow();
+        let focused = dom.focused(page.document()).ok().flatten();
+        focused.and_then(|f| {
+            let mut outermost = None;
+            let mut cur = Some(f);
+            while let Some(n) = cur {
+                if local(&dom, n).as_deref() == Some("menulist") && dom.is_popover_showing(n) {
+                    outermost = Some(n);
+                }
+                cur = dom.parent_element(n).ok().flatten();
+            }
+            let outer = outermost.filter(|&m| !dom.is_menu_tree_violating(m))?;
+            Some((outer, dom.popover_invoker(outer)))
+        })
+    };
+    if let Some((outer, _)) = menu_tab_invoker {
+        crate::popover::dismiss_ancestor_menulists_with_focus(page, outer, false);
+    }
     // Moving focus with Tab ends the `:active` state of a button or checkable input, or of the
     // label pressed for one, whose pointer is still down.
     {
@@ -4003,15 +4570,18 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
             set_active(page, doc, None);
         }
     }
-    let current = {
+    let (current, start_tabindex) = {
         let dom = page.dom.borrow();
         let doc = page.document();
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
         // text directive scrolled to (still in the document) is where the Tab starts from.
         let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
-        dom.focused(doc).ok().flatten().or(start)
+        let start_tabindex = page.sequential_start_tabindex.take().filter(|_| start.is_some());
+        let focused = dom.focused(doc).ok().flatten();
+        let effective = menu_tab_invoker.and_then(|(_, inv)| inv).or(focused);
+        (effective.or(start), if focused.is_some() { None } else { start_tabindex })
     };
-    if !focus_next_from(page, current, backward) {
+    if !focus_next_from_with(page, current, start_tabindex, backward) {
         // Past the last (or first) focusable area focus moves to the
         // browser's UI (the page keeps its focused element): a Space held
         // on the control no longer activates it, as when it blurs.
@@ -4028,14 +4598,37 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
 /// Advances sequential focus navigation in `page` from `current`, descending into non-inert
 /// child frames and exiting child frames back to their container when reaching the scope's end.
 pub fn focus_next_from(page: &Rc<PageDom>, current: Option<NodeId>, backward: bool) -> bool {
+    focus_next_from_with(page, current, None, backward)
+}
+
+fn focus_next_from_with(page: &Rc<PageDom>, current: Option<NodeId>, start_tabindex: Option<i32>, backward: bool) -> bool {
     let next = {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let doc = page.document();
         let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_scroller_tab_stop(&layout, &dom, n);
-        let step = |cur: Option<NodeId>| dom.sequential_focus_target_with_layout(doc, cur, backward, &area, &layout);
+        let step = |cur: Option<NodeId>| {
+            dom.sequential_focus_target_with_tabindex(
+                doc,
+                cur,
+                start_tabindex.filter(|_| cur == current),
+                backward,
+                &area,
+                &layout,
+            )
+        };
         let start_col = page.sequential_start_column.take().filter(|&(n, _)| dom.is_connected(n).unwrap_or(false));
-        let owner_of = |n: NodeId| dom.focusgroup_owner_of(n).map(|(o, _)| o);
+        let owner_of = |n: NodeId| {
+            dom.focusgroup_owner_of(n).map(|(o, _)| o).or_else(|| {
+                is_menu_item(&dom, n)
+                    .then(|| {
+                        owning_menu_container(&dom, n)
+                            .filter(|&(c, is_mb)| is_mb && !dom.is_menu_tree_violating(c))
+                            .map(|(c, _)| c)
+                    })
+                    .flatten()
+            })
+        };
         let leaving = current.and_then(owner_of);
         // Tab out of the end of a popover its invoker opened continues after the invoker, whose
         // focusgroup is one tab stop: the rest of that group's items are passed over too
@@ -4483,7 +5076,7 @@ fn fire_pointer_move(
             if let Some(b) = button {
                 f.button = b;
             }
-            f.pseudo_hit = hit.map(|hit| (target, hit));
+            f.pseudo_hit = hit.clone().map(|hit| (target, hit));
         }
         fire(page, target, &ev);
         if page.is_disposed() {
@@ -4617,17 +5210,20 @@ fn hover_chain(page: &PageDom, node: NodeId) -> Vec<NodeId> {
 #[derive(Default)]
 pub(crate) struct HoverTrail {
     /// The hovered node's ancestors (inclusive, innermost first, ending at the document) as they
-    /// were when it became hovered; after a removal, only those that survived it.
+    /// were when it became hovered; after a removal or unslotting, only those that survived it.
     chain: Vec<NodeId>,
     /// `Dom::removal_count` when the trail was last brought up to date.
     mark: u64,
-    /// The hovered node was removed from the document since it became hovered (also when it was
-    /// inserted again, e.g. moved): its pointer is no longer over it until a boundary update.
+    /// The hovered node's flat-tree ancestry broke since it became hovered (either `prev` itself
+    /// was removed, or an ancestor/slot assignment changed).
     removed: bool,
+    /// The hovered node itself was removed from the document (or re-inserted): it hears no out or
+    /// leave, unlike a still-connected node whose slot assignment was lost.
+    prev_removed: bool,
 }
 
 /// Brings the hover trail up to date with the removals since it was last looked at. Whether the
-/// hovered node was removed since it became hovered.
+/// hovered node's flat-tree ancestry broke since it became hovered.
 fn refresh_hover_trail(page: &PageDom) -> bool {
     let Some(prev) = page.hovered_raw() else { return false };
     let (now, prev_connected) = {
@@ -4643,17 +5239,27 @@ fn refresh_hover_trail(page: &PageDom) -> bool {
     }
     trail.mark = now;
     let connected = |n: NodeId| dom.is_connected(n).unwrap_or(false);
+    let slot_active_for_prev = |n: NodeId| {
+        if dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "slot") {
+            dom.assigned_slot_any(prev) == Some(n)
+        } else {
+            true
+        }
+    };
     if trail.removed {
-        trail.chain.retain(|&n| connected(n));
+        let prev_removed = trail.prev_removed;
+        trail.chain.retain(|&n| connected(n) && (prev_removed || n == prev || slot_active_for_prev(n)));
         return true;
     }
     let removed = (now != since).then(|| dom.nodes_removed_since(since)).flatten();
-    let gone = !prev_flat_live || removed.as_ref().is_some_and(|r| r.contains(&prev));
+    let prev_actually_removed = !prev_connected || removed.as_ref().is_some_and(|r| r.contains(&prev));
+    let gone = !prev_flat_live || prev_actually_removed;
     if gone {
         trail.removed = true;
+        trail.prev_removed = prev_actually_removed;
         match removed {
-            Some(r) => trail.chain.retain(|n| connected(*n) && !r.contains(n)),
-            None => trail.chain.retain(|&n| connected(n) && n != prev),
+            Some(r) => trail.chain.retain(|&n| connected(n) && !r.contains(&n) && (prev_actually_removed || n == prev || slot_active_for_prev(n))),
+            None => trail.chain.retain(|&n| connected(n) && (!prev_actually_removed || n != prev) && (prev_actually_removed || n == prev || slot_active_for_prev(n))),
         }
     }
     gone
@@ -4734,7 +5340,8 @@ fn dispatch_boundary_events_phase(
     // A `prev` removed from the document since it was hovered (also one inserted again) gets no
     // out or leave, and the ancestors that survived the removal count as already entered.
     let prev_removed = refresh_hover_trail(page);
-    let prev_connected = !prev_removed && prev.is_some_and(|p| page.dom.borrow().is_connected(p).unwrap_or(false));
+    let prev_gone = prev_removed && page.hover_trail.borrow().prev_removed;
+    let prev_connected = !prev_gone && prev.is_some_and(|p| page.dom.borrow().is_connected(p).unwrap_or(false));
     let prev_chain = match prev {
         Some(_) if prev_removed => page.hover_trail.borrow().chain.clone(),
         Some(p) => hover_chain(page, p),
@@ -4745,6 +5352,7 @@ fn dispatch_boundary_events_phase(
         chain: target_chain.clone(),
         mark: page.dom.borrow().removal_count(),
         removed: false,
+        prev_removed: false,
     };
     let (left, entered) = boundary_chains(prev_chain, target_chain);
     let connected = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
@@ -4784,6 +5392,7 @@ fn dispatch_boundary_events_phase(
             }
         }
     }
+    let skip_mouse = touch.is_none() && page.compat_mouse_hovered.take() == Some(target);
     let pending_mouse = PendingMouseBoundary {
         prev_key,
         prev_connected,
@@ -4791,7 +5400,7 @@ fn dispatch_boundary_events_phase(
         tkey,
         entered: entered.clone(),
     };
-    if fire_mouse_now {
+    if fire_mouse_now && !skip_mouse {
         dispatch_mouse_boundary(page, m, &pending_mouse);
     }
     // Interest invokers (`interestfor`) gain interest from what the pointer entered and lose it
@@ -4799,7 +5408,37 @@ fn dispatch_boundary_events_phase(
     if touch.is_none() {
         crate::interest::hover_changed(page, &entered, Some(target));
     }
-    (!fire_mouse_now).then_some(pending_mouse)
+    (!fire_mouse_now && !skip_mouse).then_some(pending_mouse)
+}
+
+/// Compatibility mouse boundary events when `pointerdown` or `pointerup` removed `prev_target` and
+/// retargeted the compatibility mouse event to `target`.
+fn compat_mouse_retarget_boundary(
+    page: &Rc<PageDom>,
+    prev_target: NodeId,
+    prev_tkey: TargetKey,
+    target: NodeId,
+    tkey: TargetKey,
+    m: &MouseInput,
+) {
+    let prev_removed = refresh_hover_trail(page);
+    let prev_connected = !prev_removed && page.dom.borrow().is_connected(prev_target).unwrap_or(false);
+    let prev_chain = if prev_removed {
+        page.hover_trail.borrow().chain.clone()
+    } else {
+        hover_chain(page, prev_target)
+    };
+    let target_chain = hover_chain(page, target);
+    let (left, entered) = boundary_chains(prev_chain, target_chain);
+    let pm = PendingMouseBoundary {
+        prev_key: Some(prev_tkey),
+        prev_connected,
+        left,
+        tkey,
+        entered,
+    };
+    dispatch_mouse_boundary(page, m, &pm);
+    page.compat_mouse_hovered.set(Some(target));
 }
 
 /// The pointer left this document for another frame's content (CDP routes a mouse event to the innermost frame
@@ -4817,7 +5456,8 @@ pub fn pointer_left_document(page: &Rc<PageDom>, fallback: &MouseInput) {
     let Some(prev) = page.hovered_raw() else { return };
     let m = MouseInput { x: last.as_ref().map_or(fallback.x, |p| p.x), y: last.as_ref().map_or(fallback.y, |p| p.y), movement: (0.0, 0.0), ..fallback.clone() };
     let prev_removed = refresh_hover_trail(page);
-    let prev_connected = !prev_removed && page.dom.borrow().is_connected(prev).unwrap_or(false);
+    let prev_gone = prev_removed && page.hover_trail.borrow().prev_removed;
+    let prev_connected = !prev_gone && page.dom.borrow().is_connected(prev).unwrap_or(false);
     let chain = if prev_removed { page.hover_trail.borrow().chain.clone() } else { hover_chain(page, prev) };
     let doc = page.document();
     let _ = page.dom.borrow_mut().set_hovered(doc, None);
@@ -5104,11 +5744,63 @@ pub(crate) struct TextDrag {
 /// node `selectstart` targets: the text when the point is on it, else the
 /// element. An element without visible text under it is its own caret
 /// position (offset 0), as in Chromium.
+fn rect_gap(p: f64, lo: f64, len: f64) -> f64 {
+    if p < lo { lo - p } else if p > lo + len { p - lo - len } else { 0.0 }
+}
+
+fn img_caret_in(page: &PageDom, dom: &pyro_dom::Dom, target: NodeId, m: &MouseInput, selectable: bool) -> Option<((NodeId, u32), NodeId)> {
+    let layout = page.layout();
+    let is_img = |n: NodeId| {
+        dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
+            && (!selectable || !layout.user_select_none(dom, n))
+    };
+    let mut best: Option<((f64, f64), (NodeId, u32), NodeId)> = None;
+    for node in dom.descendants(target).into_iter().flatten() {
+        if !is_img(node) {
+            continue;
+        }
+        let rect = layout.bounding_client_rect(dom, node);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            continue;
+        }
+        let (Ok(Some(parent)), Ok(index)) = (dom.parent(node), dom.index_in_parent(node)) else {
+            continue;
+        };
+        let key = (rect_gap(m.y, rect.y, rect.height), rect_gap(m.x, rect.x, rect.width));
+        if best.as_ref().is_none_or(|b| key < b.0) {
+            let off = if m.x >= rect.x + rect.width / 2.0 { index + 1 } else { index };
+            best = Some((key, (parent, off), node));
+        }
+    }
+    best.map(|(_, pt, node)| (pt, node))
+}
+
 fn caret_in(page: &Rc<PageDom>, target: NodeId, m: &MouseInput, selectable: bool) -> ((NodeId, u32), NodeId) {
     let dom = page.dom.borrow();
     let layout = page.layout();
     let filter = |n: NodeId| !selectable || !layout.user_select_none(&dom, n);
-    match layout.caret_from_point(&dom, target, m.x, m.y, &filter) {
+    let text_hit = layout.caret_from_point(&dom, target, m.x, m.y, &filter);
+    if let Some((node, offset, true)) = text_hit {
+        return ((node, offset), node);
+    }
+    if let Some((pt, img)) = img_caret_in(page, &dom, target, m, selectable) {
+        let use_img = match text_hit {
+            None => true,
+            Some((text_node, _, false)) => {
+                let img_rect = layout.bounding_client_rect(&dom, img);
+                let text_rect = layout.text_rect(&dom, text_node);
+                text_rect.is_none_or(|tr| {
+                    (rect_gap(m.y, img_rect.y, img_rect.height), rect_gap(m.x, img_rect.x, img_rect.width))
+                        <= (rect_gap(m.y, tr.y, tr.height), rect_gap(m.x, tr.x, tr.width))
+                })
+            }
+            Some((_, _, true)) => false,
+        };
+        if use_img {
+            return (pt, img);
+        }
+    }
+    match text_hit {
         Some((node, offset, on_text)) => ((node, offset), if on_text { node } else { target }),
         None => ((target, 0), target),
     }
@@ -5131,6 +5823,7 @@ fn text_select_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     if event_target != caret.0 && caret.0 != target && page.dom.borrow().is_focusable(target).unwrap_or(false) {
         return;
     }
+    let before_focus = page.dom.borrow().focused(page.document()).ok().flatten();
     let started = fire_simple(page, event_target, "selectstart", true, true);
     let (parent, index) = {
         let dom = page.dom.borrow();
@@ -5146,7 +5839,14 @@ fn text_select_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     if started {
         crate::editing::set_selection(page, caret, caret);
     }
-    page.text_drag.set(Some(TextDrag { anchor: caret, parent, index, started }));
+    let focus_moved_to_control = {
+        let dom = page.dom.borrow();
+        let after = dom.focused(page.document()).ok().flatten();
+        after != before_focus && after.is_some_and(|f| is_text_control(&dom, f))
+    };
+    if !focus_moved_to_control {
+        page.text_drag.set(Some(TextDrag { anchor: caret, parent, index, started }));
+    }
 }
 
 /// The drag's anchor now: the press caret, or where its removed node was
@@ -5178,17 +5878,14 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
         page.text_drag.set(Some(drag));
     }
     let anchor_editable = crate::editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
-    if !anchor_editable && page.layout().user_select_none(&page.dom.borrow(), target) {
-        return;
-    }
     let (hit, _) = caret_in(page, target, m, false);
     let focus = {
         let dom = page.dom.borrow();
         let layout = page.layout();
         if !layout.user_select_none(&dom, hit.0) {
             Some(hit)
-        } else if anchor_editable {
-            let host = crate::editing::editing_host(&dom, anchor.0);
+        } else {
+            let host = anchor_editable.then(|| crate::editing::editing_host(&dom, anchor.0)).flatten();
             let after = crate::editing::compare(page, (hit.0, 0), anchor) > 0;
             let result = layout.text_result(&dom);
             let runs = result.text_runs.iter().filter(|r| {
@@ -5205,13 +5902,73 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
                     .map(|r| (r.node, r.start))
                     .min_by(|a, b| crate::editing::compare(page, *a, *b).cmp(&0))
             }
-        } else {
-            None
         }
     };
     let live = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
     if let Some(f) = focus.filter(|f| live(f.0) && live(anchor.0)) {
         crate::editing::set_selection(page, anchor, f);
+    }
+}
+
+fn control_caret_offset(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64) -> Option<u32> {
+    let dom = page.dom.borrow();
+    if !crate::editing::is_text_entry_control(&dom, target) {
+        return None;
+    }
+    let value = dom.value(target).unwrap_or_default();
+    let utf16_len = pyro_dom::dom::utf16_len(&value);
+    let layout = page.layout();
+    let mut best: Option<((f64, f64), u32)> = None;
+    for i in 0..=utf16_len {
+        for r in layout.value_range_rects(&dom, target, i, i) {
+            let dy = if y < r.y { r.y - y } else if y > r.y + r.height { y - (r.y + r.height) } else { 0.0 };
+            let dx = (x - r.x).abs();
+            let key = (dy, dx);
+            if best.is_none_or(|(b, _)| key < b) {
+                best = Some((key, i));
+            }
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+fn collapse_control_caret_at_point(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64) -> Option<u32> {
+    let off = control_caret_offset(page, target, x, y)?;
+    let mut dom = page.dom.borrow_mut();
+    let prev = dom.selection(target).ok();
+    if dom.set_selection_range(target, off, off).is_ok() && prev != Some((off, off)) {
+        drop(dom);
+        crate::editing::queue_selectionchange(page);
+    }
+    Some(off)
+}
+
+fn control_select_move(page: &Rc<PageDom>, m: &MouseInput) {
+    let Some((ctrl, anchor)) = page.control_drag.get() else { return };
+    let valid = {
+        let dom = page.dom.borrow();
+        dom.is_connected(ctrl).unwrap_or(false)
+            && crate::editing::is_text_entry_control(&dom, ctrl)
+            && dom.focused(page.document()).ok().flatten() == Some(ctrl)
+    };
+    if !valid {
+        page.control_drag.set(None);
+        return;
+    }
+    let Some(off) = control_caret_offset(page, ctrl, m.x, m.y) else { return };
+    let (s, e, backward) = if off < anchor { (off, anchor, true) } else { (anchor, off, false) };
+    let mut dom = page.dom.borrow_mut();
+    let prev = dom.selection(ctrl).ok();
+    let prev_dir = dom.selection_direction(ctrl).ok().flatten();
+    if dom.set_selection_range(ctrl, s, e).is_ok() {
+        let _ = dom.set_selection_direction(ctrl, Some(backward));
+        if prev != Some((s, e)) || prev_dir != Some(backward) {
+            drop(dom);
+            crate::editing::queue_control_selectionchange(page, ctrl);
+            if s != e {
+                queue_simple(page, ctrl, "select", true, false);
+            }
+        }
     }
 }
 
@@ -5227,11 +5984,61 @@ pub fn dispatch_mouse_intercepting_drags(
     if kind == MouseKind::Pressed {
         page.notify_input_activation();
     }
-    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None, false)
+    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None, false, None)
+}
+
+pub fn dispatch_wheel_with_remainder(
+    page: &Rc<PageDom>,
+    m: &MouseInput,
+) -> Result<(f64, f64), String> {
+    let mut rem = (0.0, 0.0);
+    let _ = dispatch_mouse_inner(page, MouseKind::Wheel, m, false, None, None, false, Some(&mut rem))?;
+    Ok(rem)
+}
+
+/// Continues scrolling along an ancestor document's scroll chain starting from a child frame's
+/// `<iframe>` owner element when the child frame left unconsumed wheel deltas.
+pub fn chain_wheel_from_element(
+    page: &Rc<PageDom>,
+    owner: NodeId,
+    delta_x: f64,
+    delta_y: f64,
+) -> (f64, f64) {
+    let (moved, rem_x, rem_y) =
+        page.layout.borrow_mut().wheel_scroll_status(&page.dom.borrow(), owner, delta_x, delta_y);
+    fire_wheel_scrolls(page, moved);
+    (rem_x, rem_y)
+}
+
+fn fire_wheel_scrolls(page: &Rc<PageDom>, moved: Vec<pyro_dom::layout::ScrollTarget>) {
+    let snap_backs = page.layout.borrow_mut().take_wheel_snap_backs();
+    for (target, from, to) in &snap_backs {
+        let node = match target {
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(*node),
+        };
+        {
+            let dom = page.dom.borrow();
+            let mut layout = page.layout.borrow_mut();
+            layout.set_scroll_position(&dom, node, *from);
+        }
+        crate::layout_api::queue_scroll(page, node, false);
+        crate::smooth_scroll::start(page, node, *from, *to, &crate::smooth_scroll::Waiter::new());
+    }
+    for scrolled in moved {
+        if snap_backs.iter().any(|(t, _, _)| *t == scrolled) {
+            continue;
+        }
+        let node = match scrolled {
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
+        };
+        crate::layout_api::fire_scroll(page, node);
+    }
 }
 
 pub fn dispatch_mouse_skip_raw(page: &Rc<PageDom>, m: &MouseInput) -> Result<(), String> {
-    dispatch_mouse_inner(page, MouseKind::Moved, m, false, None, None, true).map(|_| ())
+    dispatch_mouse_inner(page, MouseKind::Moved, m, false, None, None, true, None).map(|_| ())
 }
 
 pub fn mouse_has_capture(page: &PageDom) -> bool {
@@ -5246,6 +6053,49 @@ pub fn flush_mouse_capture_lost(page: &Rc<PageDom>, m: &MouseInput) {
     crate::pointer_capture::process_pending_capture(page, m);
 }
 
+/// How long a wheel transaction survives without wheel input (Chromium's wheel latching timeout).
+const WHEEL_TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How far (CSS px) the pointer may stray from where a wheel transaction began before it ends.
+const WHEEL_TRANSACTION_SLOP: f64 = 5.0;
+
+/// A wheel transaction: the element the latest wheel input targeted, which later wheel input keeps targeting
+/// while the pointer stays put, the element stays where it was and rendered, and the input keeps coming.
+#[derive(Clone, Copy)]
+pub(crate) struct WheelLatch {
+    node: NodeId,
+    at: std::time::Instant,
+    point: (f64, f64),
+    parent: Option<NodeId>,
+    prev: Option<NodeId>,
+}
+
+impl WheelLatch {
+    fn new(page: &PageDom, node: NodeId, m: &MouseInput, at: std::time::Instant) -> Self {
+        let dom = page.dom.borrow();
+        WheelLatch {
+            node,
+            at,
+            point: (m.x, m.y),
+            parent: dom.parent(node).ok().flatten(),
+            prev: dom.prev_sibling(node).ok().flatten(),
+        }
+    }
+
+    /// Whether the transaction goes on with the wheel input `m` at `now`.
+    fn holds(&self, page: &PageDom, m: &MouseInput, now: std::time::Instant) -> bool {
+        if now.duration_since(self.at) >= WHEEL_TRANSACTION_TIMEOUT
+            || (m.x - self.point.0).hypot(m.y - self.point.1) > WHEEL_TRANSACTION_SLOP
+        {
+            return false;
+        }
+        let dom = page.dom.borrow();
+        dom.is_connected(self.node).unwrap_or(false)
+            && dom.parent(self.node).ok().flatten() == self.parent
+            && dom.prev_sibling(self.node).ok().flatten() == self.prev
+            && !matches!(page.layout().computed_style_value(&dom, self.node, "display").as_str(), "none" | "contents")
+    }
+}
+
 /// Mouse input; `touch` (the touch's pointer id) makes it the compatibility
 /// mouse events of a tap: no mouse-type pointer events, and a `click` whose
 /// pointerType is "touch", as Chrome's gesture tap.
@@ -5257,13 +6107,34 @@ fn dispatch_mouse_inner(
     touch: Option<i32>,
     touch_capture: Option<NodeId>,
     skip_raw: bool,
+    wheel_remainder: Option<&mut (f64, f64)>,
 ) -> Result<Option<DragData>, String> {
     // Pointer Lock: while an element holds the lock, it is the target of every mouse event, the position they report
     // is the frozen one, and no hover or capture applies (`crate::pointer_lock`).
     let locked = if touch.is_none() { crate::pointer_lock::target(page) } else { None };
     // Empty viewport space targets the root element, as Chromium hit-tests it.
+    // A wheel transaction (Chromium's wheel latching): wheel input that follows the previous one closely goes to
+    // the element the transaction began on, even when the scroll or the pointer has left it.
+    let latched = if kind == MouseKind::Wheel && touch.is_none() && locked.is_none() {
+        let now = std::time::Instant::now();
+        let latch = page.wheel_latch.get().filter(|l| l.holds(page, m, now));
+        let node = latch.map(|l| l.node).or_else(|| pointer_target(page, m.x, m.y, true));
+        page.wheel_latch.set(node.map(|n| WheelLatch::new(page, n, m, now)));
+        latch.map(|l| l.node)
+    } else {
+        None
+    };
+    let object_latched = if touch.is_none() && locked.is_none() && latched.is_none() && kind != MouseKind::Pressed && kind != MouseKind::Wheel {
+        page.mouse_object_target.get().filter(|&n| {
+            (m.buttons != 0 || kind == MouseKind::Released) && page.dom.borrow().is_connected(n).unwrap_or(false)
+        })
+    } else {
+        None
+    };
     let hit = match locked {
         Some((el, _, _)) => el,
+        None if latched.is_some() => latched.unwrap(),
+        None if object_latched.is_some() => object_latched.unwrap(),
         None => pointer_target(page, m.x, m.y, true)
             .or_else(|| {
                 (touch.is_none()
@@ -5345,6 +6216,15 @@ fn dispatch_mouse_inner(
         if locked.is_none() {
             page.layout().set_pointer(Some((m.x, m.y)));
             let prev = page.hovered();
+            let pseudo_tag = match pseudo.as_ref() {
+                Some(pyro_dom::geometry::GeneratedHit::Before) => Some(1),
+                Some(pyro_dom::geometry::GeneratedHit::After) => Some(2),
+                Some(pyro_dom::geometry::GeneratedHit::PickerSelect) => Some(3),
+                Some(pyro_dom::geometry::GeneratedHit::Marker) => Some(8),
+                Some(pyro_dom::geometry::GeneratedHit::BeforeMarker) => Some(9),
+                Some(pyro_dom::geometry::GeneratedHit::AfterMarker) => Some(10),
+                _ => None,
+            };
             // (A hovered node that was removed, even if inserted again, is entered anew.)
             if prev != Some(target) || refresh_hover_trail(page) {
                 let raw_active = kind == MouseKind::Moved
@@ -5353,6 +6233,10 @@ fn dispatch_mouse_inner(
                     && !crate::target::unheard(page, "pointerrawupdate")
                     && crate::secure_context::secure_page(page);
                 pending_mouse = dispatch_boundary_events_phase(page, prev, target, tkey, m, touch, !raw_active);
+            }
+            if page.hovered() == Some(target) {
+                let doc = page.document();
+                let _ = page.dom.borrow_mut().set_hovered_with_pseudo(doc, Some(target), pseudo_tag);
             }
         }
     }
@@ -5374,7 +6258,7 @@ fn dispatch_mouse_inner(
             // not fired (Chrome 134; WPT pointerevents/pointermove_after_pointerover_target_removed);
             // its compatibility `mousemove` goes to the nearest connected ancestor.
             if touch.is_none() && !target_removed {
-                fire_pointer_move(page, tkey, m, None, pseudo, locked.is_some(), pending_mouse.take(), skip_raw);
+                fire_pointer_move(page, tkey, m, None, pseudo.clone(), locked.is_some(), pending_mouse.take(), skip_raw);
             } else if let Some(pm) = pending_mouse.take() {
                 dispatch_mouse_boundary(page, m, &pm);
             }
@@ -5385,10 +6269,17 @@ fn dispatch_mouse_inner(
             // nearest ancestor still in the document, as in Chrome.
             let (target, tkey) = live_target(page, target, tkey);
             if !(page.compat_mouse_suppressed.get() && m.buttons != 0) {
-                fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo);
+                fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo.clone());
+            }
+            if let Some((_, x0, y0)) = page.opened_select_on_down.get() {
+                if (m.x - x0).abs() > 0.5 || (m.y - y0).abs() > 0.5 {
+                    page.opened_select_on_down.set(None);
+                }
             }
             if m.buttons & 1 != 0 && locked.is_none() {
+                menu_drag_move(page, target);
                 if !resize_drag_move(page, m) {
+                    control_select_move(page, m);
                     text_select_move(page, target, m);
                     range_drag_move(page, m);
                 }
@@ -5411,6 +6302,8 @@ fn dispatch_mouse_inner(
                 let mut c = page.mouse_capture.get();
                 c.buttons_down = true;
                 page.mouse_capture.set(c);
+                let is_object = page.dom.borrow().element(target).is_ok_and(|e| e.is_html() && &*e.name.local == "object");
+                page.mouse_object_target.set(is_object.then_some(target));
             }
             // Any button's press activates `:active`, as in Chrome (WPT css/selectors
             // `active-observable`: right and middle presses too).
@@ -5418,14 +6311,14 @@ fn dispatch_mouse_inner(
             note_link_pointer_down(page, target);
             let mut press_js_ran = chorded;
             let pd = if chorded {
-                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo, locked.is_some(), None, false);
+                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo.clone(), locked.is_some(), None, false);
                 // A pointermove cannot suppress the compatibility mouse events; a canceled
                 // pointerdown of the first button keeps suppressing them for the whole chord.
                 !page.compat_mouse_suppressed.get()
             } else if touch.is_some() {
                 true
             } else {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo.clone());
                 press_js_ran |= out != InputEventOutcome::Unheard;
                 out != InputEventOutcome::Canceled
             };
@@ -5434,11 +6327,15 @@ fn dispatch_mouse_inner(
             if touch.is_none() && !chorded && press_js_ran && !page.dom.borrow().is_connected(target).unwrap_or(false) {
                 crate::popover::light_dismiss_void(page);
             }
+            let (prev_target, prev_tkey) = (target, tkey);
             let (target, tkey) = if press_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
+            if touch.is_none() && pd && target != prev_target {
+                compat_mouse_retarget_boundary(page, prev_target, prev_tkey, target, tkey, m);
+            }
             let md = if !pd {
                 false
             } else {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo.clone());
                 press_js_ran |= out != InputEventOutcome::Unheard;
                 out != InputEventOutcome::Canceled
             };
@@ -5472,8 +6369,11 @@ fn dispatch_mouse_inner(
             }
             page.set_button_press_target(m.button, Some(target));
             remember_press(page, target);
-            page.pressed_pseudo.set(pseudo);
+            page.pressed_pseudo.set(pseudo.clone());
             note_buttons(page, m);
+            if m.button == MouseButton::Left && pd && md {
+                menu_open_on_press(page, target);
+            }
             // pyro: a press on a `::scroll-marker` or `::scroll-button()` (the mousedown went to its
             // originating element) takes the focus by its own rules and selects no text; a marker
             // clears the selection.
@@ -5509,8 +6409,13 @@ fn dispatch_mouse_inner(
             // A press on the selected text of a text control drags that selection (Blink checks the
             // selection before any `draggable` element), whatever its own `draggable` says.
             // (A double or triple press and a shift press select, they do not drag.)
-            let source = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
+            let ctl_drag = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
                 control_selection_drag(page, drag_hit, m)
+            } else {
+                None
+            };
+            let source = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
+                ctl_drag
                     .or_else(|| doc_selection_drag(page, drag_hit, m.x, m.y).map(|_| drag_hit))
                     .or(source)
             } else {
@@ -5518,6 +6423,7 @@ fn dispatch_mouse_inner(
             };
             page.drag_candidate.set(source.map(|s| (s, m.x, m.y)));
             // Default action of mousedown: focus the nearest focusable ancestor.
+            let focus_sel_gen = page.dom.borrow().control_selection_generation(target);
             if pd && md && !pseudo_focused {
                 let focus_target = {
                     let layout = page.layout();
@@ -5593,7 +6499,8 @@ fn dispatch_mouse_inner(
             // A press on a customizable select's button opens or closes its picker; one on an
             // option of a list box picks it.
             if pd && md && m.button == MouseButton::Left && !page.is_disposed() {
-                crate::popover::select_picker_mousedown(page, target);
+                let opened = crate::popover::select_picker_mousedown(page, target, pseudo.clone());
+                page.opened_select_on_down.set(opened.map(|s| (s, m.x, m.y)));
                 listbox_option_mousedown(page, target, touch.is_some());
             }
             // Chromium on Linux and macOS opens the context menu on the
@@ -5606,6 +6513,7 @@ fn dispatch_mouse_inner(
                     fire(page, k, &ev);
                 }
             }
+            page.control_drag.set(None);
             if place_caret || caret_only {
                 let extended = m.modifiers.shift && closest_link(page, target).is_none() && crate::editing::extend_on_press(page, target);
                 if !extended {
@@ -5613,34 +6521,13 @@ fn dispatch_mouse_inner(
                         crate::editing::set_selection(page, p, p);
                     }
                     // A press inside a text entry control places its caret at the clicked offset
-                    // regardless of `user-select` (used `user-select` is always `contain` on controls).
-                    let control_offset = {
-                        let dom = page.dom.borrow();
-                        if crate::editing::is_text_entry_control(&dom, target) {
-                            let value = dom.value(target).unwrap_or_default();
-                            let utf16_len = pyro_dom::dom::utf16_len(&value);
-                            let layout = page.layout();
-                            let mut best: Option<((f64, f64), u32)> = None;
-                            for i in 0..=utf16_len {
-                                let Some(r) = layout.value_range_rects(&dom, target, i, i).into_iter().next() else { continue };
-                                let dy = if m.y < r.y { r.y - m.y } else if m.y > r.y + r.height { m.y - (r.y + r.height) } else { 0.0 };
-                                let dx = (m.x - r.x).abs();
-                                let key = (dy, dx);
-                                if best.is_none_or(|(b, _)| key < b) {
-                                    best = Some((key, i));
-                                }
+                    // regardless of `user-select` (used `user-select` is always `contain` on controls),
+                    // unless it is waiting to drag an existing selection inside the control.
+                    if ctl_drag.is_none() && page.dom.borrow().control_selection_generation(target) == focus_sel_gen {
+                        if let Some(off) = collapse_control_caret_at_point(page, target, m.x, m.y) {
+                            if place_caret && source.is_none() && m.button == MouseButton::Left && m.click_count <= 1 {
+                                page.control_drag.set(Some((target, off)));
                             }
-                            best.map(|(_, i)| i)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(off) = control_offset {
-                        let mut dom = page.dom.borrow_mut();
-                        let prev = dom.selection(target).ok();
-                        if dom.set_selection_range(target, off, off).is_ok() && prev != Some((off, off)) {
-                            drop(dom);
-                            crate::editing::queue_selectionchange(page);
                         }
                     }
                 }
@@ -5680,13 +6567,18 @@ fn dispatch_mouse_inner(
             if m.button == MouseButton::Left {
                 range_release(page);
                 page.resize_drag.borrow_mut().take();
+                page.control_drag.set(None);
             }
-            // A press on selected document text that did not become a drag is a click in it: the
-            // selection collapses to the caret there (it waited, for the drag, at the press).
+            // A press on selected document or text-control text that did not become a drag is a
+            // click in it: the selection collapses to the caret there (it waited at the press).
             if let Some((src, x0, y0)) = page.drag_candidate.take() {
                 let plain = drag_source(&page.dom.borrow(), src).is_none();
-                if plain && !page.is_disposed() && doc_selection_drag(page, src, x0, y0).is_some() {
-                    text_select_press(page, src, &MouseInput { x: x0, y: y0, ..m.clone() });
+                if !page.is_disposed() {
+                    if control_selection_drag(page, src, &MouseInput { x: x0, y: y0, ..m.clone() }).is_some() {
+                        collapse_control_caret_at_point(page, src, x0, y0);
+                    } else if plain && doc_selection_drag(page, src, x0, y0).is_some() {
+                        text_select_press(page, src, &MouseInput { x: x0, y: y0, ..m.clone() });
+                    }
                 }
             }
             page.text_drag.set(None);
@@ -5696,12 +6588,15 @@ fn dispatch_mouse_inner(
             let chorded = touch.is_none() && m.buttons & !m.button.mask() != 0;
             if !chorded {
                 set_active(page, page.document(), None);
+                if touch.is_none() {
+                    page.mouse_object_target.set(None);
+                }
             }
             let mut release_js_ran = chorded;
             if chorded {
-                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo, locked.is_some(), None, false);
+                fire_pointer_move(page, tkey, m, Some(m.button.dom_button()), pseudo.clone(), locked.is_some(), None, false);
             } else if touch.is_none() {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerup", m, true, pseudo);
+                let out = fire_mouse_outcome(page, tkey, EventInterface::PointerEvent, "pointerup", m, true, pseudo.clone());
                 release_js_ran |= out != InputEventOutcome::Unheard;
                 // Implicit release right after pointerup: lostpointercapture
                 // before the compatibility mouseup and the click.
@@ -5711,18 +6606,35 @@ fn dispatch_mouse_inner(
                 page.mouse_capture.set(c);
                 crate::pointer_capture::process_pending_capture(page, m);
             }
+            let (prev_target, prev_tkey) = (target, tkey);
             let (target, tkey) = if release_js_ran { live_target(page, target, tkey) } else { (target, tkey) };
+            if touch.is_none() && !chorded && !page.compat_mouse_suppressed.get() && target != prev_target {
+                compat_mouse_retarget_boundary(page, prev_target, prev_tkey, target, tkey, m);
+            }
+            let refresh_pseudo = |cur_target: NodeId, cur_pseudo: Option<pyro_dom::geometry::GeneratedHit>| {
+                if cur_pseudo.is_some() && captured.is_none() && locked.is_none() {
+                    let dom = page.dom.borrow();
+                    let key = pyro_dom::snapshot::render_key(cur_target);
+                    page.layout().synced_geometry_source(&dom).and_then(|g| g.generated_hit(key, m.x, m.y))
+                } else {
+                    cur_pseudo
+                }
+            };
+            let pseudo = if release_js_ran { refresh_pseudo(target, pseudo) } else { pseudo };
             // Only a canceled pointerdown holds back the mouseup (an app's
             // pointerup handler that calls preventDefault does not).
             // (No mouseup, no mouseup default handling: nor a pick.)
             let suppressed = if chorded { page.compat_mouse_suppressed.get() } else { page.compat_mouse_suppressed.replace(false) };
+            let mut mouseup_js_ran = false;
             let mouseup_ok = if suppressed {
                 false
             } else {
-                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo);
-                release_js_ran |= out != InputEventOutcome::Unheard;
+                let out = fire_mouse_outcome(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo.clone());
+                mouseup_js_ran = out != InputEventOutcome::Unheard;
+                release_js_ran |= mouseup_js_ran;
                 out != InputEventOutcome::Canceled
             };
+            let pseudo = if mouseup_js_ran { refresh_pseudo(target, pseudo) } else { pseudo };
             // Light dismiss runs once `mouseup` was dispatched, before the click (Chromium; WPT
             // popovers light-dismiss-event-ordering), whatever the listeners did to the event.
             if m.button != MouseButton::Right && locked.is_none() {
@@ -5730,20 +6642,35 @@ fn dispatch_mouse_inner(
                 let dismiss_target = touch_capture.unwrap_or(target);
                 crate::popover::light_dismiss(page, dismiss_target, m.x, m.y, false);
             }
-            // A release on an option of a customizable select's open picker picks it.
+            let opened_on_down = page.opened_select_on_down.take();
+            // A release on an option of a customizable select's open picker picks it (unless this
+            // press just opened the picker and the pointer never moved onto an option).
             if mouseup_ok && m.button == MouseButton::Left && !page.is_disposed() {
-                select_picker_option_release(page, target);
+                select_picker_option_release(page, target, opened_on_down.map(|(s, _, _)| s));
+                crate::combobox::option_release(page, target);
             }
             let pressed = page.take_button_press_target(m.button);
             let pressed_pseudo = if chorded { None } else { page.pressed_pseudo.take() };
             // click targets the common ancestor of press and release targets;
             // under capture, the capture target (as in Chrome).
             let click_cap = captured.or(touch_capture);
-            let click_target = match pressed {
-                Some(_) if click_cap.is_some() => click_cap,
-                Some(p) if p == target => Some(target),
-                Some(p) => common_ancestor(&page.dom.borrow(), p, target),
-                None => None,
+            let menu_drag_target = if click_cap.is_none() && mouseup_ok && m.button == MouseButton::Left {
+                menu_drag_pick_target(&page.dom.borrow(), pressed, target)
+            } else {
+                None
+            };
+            if menu_drag_target.is_none() && pressed.is_some_and(|p| p != target) {
+                clear_menu_opened_on_down();
+            }
+            let click_target = if let Some(mt) = menu_drag_target {
+                Some(mt)
+            } else {
+                match pressed {
+                    Some(_) if click_cap.is_some() => click_cap,
+                    Some(p) if p == target => Some(target),
+                    Some(p) => common_ancestor(&page.dom.borrow(), p, target),
+                    None => None,
+                }
             };
             // No click (nor dblclick) at a disabled form control; one inside it stops below the
             // control (`dispatch_click`, `fire_mouse`). An auxclick (another button) goes to it.
@@ -5756,9 +6683,9 @@ fn dispatch_mouse_inner(
                 };
                 let ev = mouse_event(page, EventInterface::PointerEvent, name, m, true);
                 let click_pseudo = if pressed == Some(ct) && ct == target {
-                    pressed_pseudo.and_then(|p| p.common(pseudo?))
+                    pressed_pseudo.and_then(|p| p.common(pseudo.clone()?))
                 } else { None };
-                ev.fields.borrow_mut().pseudo_hit = click_pseudo.map(|p| (tkey, p));
+                ev.fields.borrow_mut().pseudo_hit = click_pseudo.clone().map(|p| (tkey, p));
                 ev.state.borrow_mut().composed = true;
                 if let Some(id) = touch {
                     let mut f = ev.fields.borrow_mut();
@@ -5830,20 +6757,18 @@ fn dispatch_mouse_inner(
                 f.related_target = Some(tkey);
                 f.pseudo_hit = pseudo.map(|hit| (tkey, hit));
             }
+            ev.state.borrow_mut().composed = true;
             if !crate::target::fire(page, tkey, &ev)
                 || page.is_disposed()
                 || page.document() != doc
             {
                 return Ok(None);
             }
-            let moved =
-                page.layout.borrow_mut().wheel_scroll_at(&page.dom.borrow(), target, (m.x, m.y), m.delta_x, m.delta_y);
-            for scrolled in moved {
-                let node = match scrolled {
-                    pyro_dom::layout::ScrollTarget::Viewport => None,
-                    pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
-                };
-                crate::layout_api::fire_scroll(page, node);
+            let (moved, rem_x, rem_y) =
+                page.layout.borrow_mut().wheel_scroll_at_status(&page.dom.borrow(), target, (m.x, m.y), m.delta_x, m.delta_y);
+            fire_wheel_scrolls(page, moved);
+            if let Some(rem) = wheel_remainder {
+                *rem = (rem_x, rem_y);
             }
         }
     }
@@ -5861,7 +6786,7 @@ fn dispatch_mouse_inner(
 /// Chrome's touch slop (`max_touch_move_in_pixels_for_click`), CSS px: a
 /// single touch that stays within it is a tap and gets no touchmove; one that
 /// leaves it starts a scroll unless the touchmove is canceled.
-const TOUCH_SLOP: f64 = 15.0;
+const TOUCH_SLOP: f64 = 8.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TouchKind {
@@ -5895,6 +6820,8 @@ struct ActiveTouch {
     over: std::cell::Cell<NodeId>,
     over_removals: std::cell::Cell<u64>,
     over_chain: std::cell::RefCell<Vec<NodeId>>,
+    /// Per-touch `touch-action` chain for multi-finger gesture checks (`pinch-zoom`).
+    pan_chain: Vec<(NodeId, u8)>,
     /// A scroll took the touch over: no more pointer events for it.
     pointer_cancelled: bool,
 }
@@ -5916,6 +6843,8 @@ pub struct TouchSequence {
     /// pointerdown was canceled: the tap fires no compatibility mouse events.
     mouse_suppressed: bool,
     next_pointer_id: i32,
+    /// Previous completed tap `(time, x, y, click_count)` for touch double-tap (`dblclick`).
+    last_tap: Option<(std::time::Instant, f64, f64, u32)>,
     /// The first touch's target and its flat-tree ancestors with the scroll directions each one's
     /// own `touch-action` denies, read when it came down: later changes of the style do not
     /// matter (WPT pointerevents `pointerevent_touch-action-modified_touch`). Empty when none
@@ -5963,7 +6892,8 @@ impl TouchSequence {
 
     fn reset(&mut self) {
         let next = self.next_pointer_id;
-        *self = TouchSequence { next_pointer_id: next, ..Default::default() };
+        let last_tap = self.last_tap;
+        *self = TouchSequence { next_pointer_id: next, last_tap, ..Default::default() };
     }
 }
 
@@ -6358,7 +7288,11 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
             let cur = layout.scroll_position(node);
             let want = if axis == 0 { (cur.0.saturating_add(amount), cur.1) } else { (cur.0, cur.1.saturating_add(amount)) };
             let to = layout.clamp_scroll_position(&dom, node, want);
-            layout.set_scroll_position(&dom, node, to)
+            let moved = layout.set_scroll_position(&dom, node, to);
+            if moved {
+                layout.update_pan_snap(&dom, node, to);
+            }
+            moved
         };
         let order = if finger.1.abs() > finger.0.abs() { [(1usize, finger.1), (0usize, finger.0)] } else { [(0usize, finger.0), (1usize, finger.1)] };
         for (axis, d) in order {
@@ -6464,7 +7398,7 @@ fn touch_fling_velocity(pan: &TouchPan, now: std::time::Instant) -> Option<(f64,
 /// The end of a touch pan (touchend, touchcancel): a release with velocity flings (the content
 /// goes on by `FLING_SECONDS` of it, snapped ahead like a relative scroll), any other release
 /// snaps where it stopped; each box the gesture moved (or the end moved) then gets `scrollend`.
-fn finish_touch_pan(page: &Rc<PageDom>, pan: TouchPan, fling: bool) {
+fn finish_touch_pan(page: &Rc<PageDom>, pan: TouchPan, chain: &[(NodeId, u8)], fling: bool) {
     use pyro_dom::layout::ScrollTarget;
     let velocity = if fling { touch_fling_velocity(&pan, std::time::Instant::now()) } else { None };
     let mut ended: Vec<ScrollTarget> = Vec::new();
@@ -6476,11 +7410,15 @@ fn finish_touch_pan(page: &Rc<PageDom>, pan: TouchPan, fling: bool) {
         {
             let dom = page.dom.borrow();
             let mut layout = page.layout.borrow_mut();
+            layout.clear_pan_snap(node);
             let _moved = match velocity {
                 Some((vx, vy)) => {
-                    // Only the axes that latched to this box continue.
+                    // Only the axes that latched to this box and are permitted by `touch-action` continue.
                     let by = |axis: usize, v: f64| {
-                        (pan.latch[axis] == Some(Some(t))).then(|| (-v * FLING_SECONDS).round().clamp(i32::MIN as f64 + 1.0, i32::MAX as f64) as i32)
+                        let allowed = chain.is_empty()
+                            || (touch_pan_denied(chain, node) & touch_pan_direction(axis, v)) == 0;
+                        (pan.latch[axis] == Some(Some(t)) && allowed)
+                            .then(|| (-v * FLING_SECONDS).round().clamp(i32::MIN as f64 + 1.0, i32::MAX as f64) as i32)
                     };
                     let (l, tp) = (by(0, vx), by(1, vy));
                     match node {
@@ -6584,8 +7522,9 @@ pub fn dispatch_touch(
         // touchmove (Chrome's touchmove slop suppression).
         let first = &seq.active[0].input;
         let (dx, dy) = (first.x - seq.start.0, first.y - seq.start.1);
-        if !seq.multi && !seq.left_slop && dx.hypot(dy) > TOUCH_SLOP {
+        if !seq.left_slop && dx.hypot(dy) > TOUCH_SLOP {
             seq.left_slop = true;
+            page.touch_long_press.set(page.touch_long_press.get().wrapping_add(1));
         }
         if seq.multi || seq.left_slop {
             let mut targets: Vec<NodeId> = Vec::new();
@@ -6603,7 +7542,22 @@ pub fn dispatch_touch(
             // An uncanceled touchmove out of the slop region starts a scroll
             // (unless touch-action forbids it), which cancels the pointer.
             let mut starts = false;
-            if !seq.multi && !seq.scrolling && !seq.no_pan && !canceled {
+            if seq.multi && seq.left_slop && !seq.scrolling && !seq.no_pan && !canceled {
+                let pinch_allowed = seq.active.iter().all(|t| {
+                    (touch_pan_denied(&t.pan_chain, None) & pyro_dom::style::TOUCH_PINCH_ZOOM_DENIED) == 0
+                });
+                if pinch_allowed {
+                    seq.scrolling = true;
+                    for t in &mut seq.active {
+                        if !t.pointer_cancelled {
+                            t.pointer_cancelled = true;
+                            touch_leave(page, "pointercancel", t, &PointerState::scrolled(), modifiers);
+                        }
+                    }
+                } else {
+                    seq.no_pan = true;
+                }
+            } else if !seq.multi && !seq.scrolling && !seq.no_pan && !canceled {
                 starts = touch_pan_starts(page, &seq.pan_chain, seq.active[0].target, dx, dy);
                 seq.no_pan = !starts;
             }
@@ -6637,15 +7591,18 @@ pub fn dispatch_touch(
         }
     }
     for (input, target) in pressed {
+        let touch_chain = touch_pan_chain(page, target);
         if seq.active.is_empty() {
             seq.reset();
             seq.doc = Some(page.document());
             seq.start = (input.x, input.y);
             // touch-action is what it is as the touch comes down (before pointerdown's
             // listeners run).
-            seq.pan_chain = touch_pan_chain(page, target);
+            seq.pan_chain = touch_chain.clone();
+            page.touch_long_press_fired.set(false);
         } else {
             seq.multi = true;
+            page.touch_long_press.set(page.touch_long_press.get().wrapping_add(1));
         }
         if seq.next_pointer_id < 2 {
             seq.next_pointer_id = 2;
@@ -6661,6 +7618,7 @@ pub fn dispatch_touch(
             over: std::cell::Cell::new(target),
             over_removals: std::cell::Cell::new(page.dom.borrow().removal_count()),
             over_chain: std::cell::RefCell::new(hover_chain(page, target)),
+            pan_chain: touch_chain,
             pointer_cancelled: false,
         };
         seq.next_pointer_id += 1;
@@ -6673,6 +7631,62 @@ pub fn dispatch_touch(
         if !fire_touch_pointer(page, "pointerdown", &t, &state, modifiers) {
             seq.mouse_suppressed = true;
         }
+        if !seq.multi {
+            let lp_token = page.touch_long_press.get().wrapping_add(1);
+            page.touch_long_press.set(lp_token);
+            if let Some(hooks) = page.hooks() {
+                let weak = Rc::downgrade(page);
+                let (lp_id, lp_primary, lp_x, lp_y, lp_target) =
+                    (t.pointer_id, t.primary, t.input.x, t.input.y, t.target);
+                hooks.post_delayed_task(
+                    std::time::Duration::from_millis(500),
+                    Box::new(move || {
+                        let Some(page) = weak.upgrade() else { return };
+                        if page.is_disposed()
+                            || page.touch_long_press.get() != lp_token
+                            || !page.dom.borrow().is_connected(lp_target).unwrap_or(false)
+                        {
+                            return;
+                        }
+                        page.touch_long_press_fired.set(true);
+                        let is_interest_btn = {
+                            let dom = page.dom.borrow();
+                            let key = pyro_dom::snapshot::render_key(lp_target);
+                            page.layout()
+                                .synced_geometry_source(&dom)
+                                .and_then(|g| g.generated_hit(key, lp_x, lp_y))
+                                == Some(pyro_dom::geometry::GeneratedHit::InterestButton)
+                        };
+                        if is_interest_btn {
+                            crate::interest::touch_tap_interest_button(&page, lp_target);
+                        }
+                        if let Some(k) = key_of(&page, lp_target) {
+                            let ev = EventCore::trusted(&page, EventInterface::PointerEvent, "contextmenu", true, true);
+                            {
+                                let mut f = ev.fields.borrow_mut();
+                                f.client_x = lp_x.round();
+                                f.client_y = lp_y.round();
+                                f.screen_x = f.client_x;
+                                f.screen_y = f.client_y;
+                                f.button = 0;
+                                f.buttons = 0;
+                                f.ctrl_key = modifiers.ctrl;
+                                f.shift_key = modifiers.shift;
+                                f.alt_key = modifiers.alt;
+                                f.meta_key = modifiers.meta;
+                                f.pointer_id = lp_id;
+                                f.pointer_type = "touch".into();
+                                f.is_primary = lp_primary;
+                                f.width = 1.0;
+                                f.height = 1.0;
+                            }
+                            ev.state.borrow_mut().composed = true;
+                            fire(&page, k, &ev);
+                        }
+                    }),
+                );
+            }
+        }
         seq.active.push(t);
         let t = seq.active.last().expect("pushed");
         if !fire_touch_event(page, "touchstart", target, &seq.active, &[t], !seq.scrolling, modifiers) {
@@ -6681,6 +7695,9 @@ pub fn dispatch_touch(
     }
     let mut tap = None;
     let mut released_touches = Vec::new();
+    if !released.is_empty() || kind == TouchKind::Cancel {
+        page.touch_long_press.set(page.touch_long_press.get().wrapping_add(1));
+    }
     for id in released {
         let Some(i) = seq.active.iter().position(|t| t.input.id == id) else { continue };
         let mut t = seq.active.remove(i);
@@ -6710,9 +7727,30 @@ pub fn dispatch_touch(
                 seq.no_tap = true;
             }
         }
-        if seq.active.is_empty() && released_touches.len() == 1 && !seq.multi && !seq.left_slop && !seq.scrolling && !seq.no_tap {
+        let long_pressed = page.touch_long_press_fired.take();
+        if seq.active.is_empty()
+            && released_touches.len() == 1
+            && !seq.multi
+            && !seq.left_slop
+            && !seq.scrolling
+            && !seq.no_tap
+            && !long_pressed
+        {
             let (t, captured_up) = &released_touches[0];
-            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed, *captured_up));
+            let now = std::time::Instant::now();
+            let click_count = match seq.last_tap {
+                Some((prev_t, px, py, count))
+                    if now.duration_since(prev_t) <= std::time::Duration::from_millis(500)
+                        && (t.input.x - px).hypot(t.input.y - py) <= TOUCH_SLOP =>
+                {
+                    count + 1
+                }
+                _ => 1,
+            };
+            seq.last_tap = Some((now, t.input.x, t.input.y, click_count));
+            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed, *captured_up, click_count));
+        } else if seq.active.is_empty() {
+            seq.last_tap = None;
         }
     }
     if kind == TouchKind::Cancel {
@@ -6729,7 +7767,7 @@ pub fn dispatch_touch(
         // (a cancel stops where it is).
         if let Some(pan) = seq.pan.take() {
             if !page.is_disposed() && seq.doc == Some(page.document()) {
-                finish_touch_pan(page, pan, kind == TouchKind::End);
+                finish_touch_pan(page, pan, &seq.pan_chain, kind == TouchKind::End);
             }
         }
         seq.reset();
@@ -6737,10 +7775,10 @@ pub fn dispatch_touch(
     // A tap: Chrome's gesture tap at the release point (mousemove,
     // mousedown, mouseup, click; the mouse events not when pointerdown was
     // canceled).
-    if let Some((x, y, pointer_id, suppressed, captured_up)) = tap {
+    if let Some((x, y, pointer_id, suppressed, captured_up, click_count)) = tap {
         if !page.is_disposed() {
             let m = MouseInput { x, y, modifiers, ..Default::default() };
-            let down = MouseInput { button: MouseButton::Left, buttons: 1, click_count: 1, ..m.clone() };
+            let down = MouseInput { button: MouseButton::Left, buttons: 1, click_count, ..m.clone() };
             let up = MouseInput { buttons: 0, ..down.clone() };
             if suppressed {
                 // Only the click: the release sees the press target and a
@@ -6748,10 +7786,10 @@ pub fn dispatch_touch(
                 page.set_press_target(pointer_target(page, x, y, true));
                 page.compat_mouse_suppressed.set(true);
             } else {
-                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None, false);
-                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None, false);
+                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None, false, None);
+                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None, false, None);
             }
-            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up, false);
+            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up, false, None);
         }
     }
     Ok(())
@@ -6962,26 +8000,18 @@ use crate::data_transfer::{Mode, NativeTransfer};
 /// found before the link around it.
 fn drag_source(dom: &Dom, target: NodeId) -> Option<NodeId> {
     let mut cur = Some(target);
-    let mut in_option = false;
     while let Some(c) = cur {
         if let Ok(e) = dom.element(c) {
-            if e.is_html() {
-                match &*e.name.local {
-                    "option" | "optgroup" => in_option = true,
-                    // Chrome never starts an element drag from a press in a drop-down select (its
-                    // press opens the picker), nor from an option of a list box (the press picks
-                    // it); only the border of a list box still drags an element (WPT
-                    // html/editing/dnd/interactiveelements/*select*, measured in Chrome).
-                    "select" => {
-                        let multiple = dom.has_attribute(c, "multiple").unwrap_or(false);
-                        let size = dom.get_attribute(c, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
-                        let listbox = multiple || size.is_some_and(|s| s > 1);
-                        if !listbox || in_option {
-                            return None;
-                        }
-                    }
-                    _ => {}
-                }
+            // Interactive controls (text inputs, textarea, select) and editing hosts are not
+            // dragged by an author `draggable=true` (nor by an ancestor's), so dragging from
+            // their border or body interacts with or selects inside the control instead (WPT
+            // html/editing/dnd/interactiveelements/*). A `draggable` descendant strictly inside
+            // an editing host is found before reaching the host and still drags normally.
+            if (e.is_html() && matches!(&*e.name.local, "select" | "textarea"))
+                || is_text_control(dom, c)
+                || crate::editing::editing_host(dom, c) == Some(c)
+            {
+                return None;
             }
             let draggable = e.attr("draggable");
             if draggable.is_some_and(|d| d.eq_ignore_ascii_case("true")) {
@@ -7192,10 +8222,27 @@ fn start_drag(page: &Rc<PageDom>, pointer_target: NodeId, m: &MouseInput) -> Opt
     {
         return None;
     }
-    // The pointer stream ends: pointercancel, and no click on release.
+    // The pointer stream ends: pointercancel, lostpointercapture (if captured), and no click on release.
     if let Some(key) = key_of(page, pointer_target) {
         let released = MouseInput { buttons: 0, ..m.clone() };
         fire(page, key, &mouse_event(page, EventInterface::PointerEvent, "pointercancel", &released, false));
+        let mut cap = page.mouse_capture.get();
+        cap.pending = None;
+        if let Some(cur) = cap.current.take() {
+            page.mouse_capture.set(cap);
+            if !page.is_disposed() {
+                let connected = {
+                    let dom = page.dom.borrow();
+                    dom.is_connected(cur).unwrap_or(false) && dom.node_document(cur).ok() == Some(page.document())
+                };
+                let at = if connected { cur } else { page.document() };
+                if let Some(k) = key_of(page, at) {
+                    fire(page, k, &mouse_event(page, EventInterface::PointerEvent, "lostpointercapture", &released, false));
+                }
+            }
+        } else {
+            page.mouse_capture.set(cap);
+        }
         // Pointer Events "suppressing a pointer event stream": the cancel is followed by
         // `pointerout` and `pointerleave` (relatedTarget null) as for any pointer that ceases to
         // exist over its target, `pointerleave` along the target's whole ancestor chain.
@@ -7560,7 +8607,29 @@ fn accesskey_action(page: &Rc<PageDom>, doc: NodeId, k: &KeyInput) -> bool {
         f.pointer_type = String::new();
     }
     ev.state.borrow_mut().composed = true;
-    dispatch_with_activation(page, el, &ev);
+    if dispatch_with_activation(page, el, &ev) {
+        let option_select = {
+            let dom = page.dom.borrow();
+            (local(&dom, el).as_deref() == Some("option"))
+                .then(|| dom.option_nearest_select(el).ok().flatten())
+                .flatten()
+                .filter(|&s| !dom.is_disabled(el).unwrap_or(true) && !dom.is_disabled(s).unwrap_or(true))
+        };
+        if let Some(select) = option_select {
+            let (multiple, was_selected) = {
+                let dom = page.dom.borrow();
+                (
+                    dom.has_attribute(select, "multiple").unwrap_or(false),
+                    dom.option_selected(el).unwrap_or(false),
+                )
+            };
+            let next = if multiple { !was_selected } else { true };
+            let _ = page.dom.borrow_mut().set_option_selected(el, next);
+            if next != was_selected {
+                fire_control_change(page, select);
+            }
+        }
+    }
     true
 }
 

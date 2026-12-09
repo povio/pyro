@@ -714,9 +714,18 @@ impl Node {
         let generation = tree.geometry_generation();
         let mut offsets = tree.anchor_offsets.lock().unwrap();
         if offsets.0 != generation { offsets.1.clear(); offsets.0 = generation; }
-        *offsets.1.entry(self.id).or_insert_with(|| self.anchor_scroll_offset_with(|id| match id {
-            Some(id) => *tree[id].scroll_offset(),
-            None => tree.viewport_scroll(),
+        *offsets.1.entry(self.id).or_insert_with(|| self.anchor_scroll_offset_with(|id| {
+            if let Some((elements, viewport)) = &tree.timeline_scroll {
+                match id {
+                    Some(id) => elements.get(&id).copied().map_or(crate::Point::ZERO, |(x, y)| crate::Point { x, y }),
+                    None => crate::Point { x: viewport.0, y: viewport.1 },
+                }
+            } else {
+                match id {
+                    Some(id) => *tree[id].scroll_offset(),
+                    None => tree.viewport_scroll(),
+                }
+            }
         }))
     }
 
@@ -860,6 +869,17 @@ impl Node {
     #[inline]
     pub fn scrollable_overflow_mut(&mut self) -> &mut KurboRect {
         &mut self.layout_data_mut().scrollable_overflow
+    }
+
+    #[inline]
+    pub fn scroll_area_overflow(&self) -> KurboRect {
+        let data = self.layout_data();
+        data.self_scroll_overflow.unwrap_or(data.scrollable_overflow)
+    }
+
+    #[inline]
+    pub fn set_self_scroll_overflow(&mut self, rect: Option<KurboRect>) {
+        self.layout_data_mut().self_scroll_overflow = rect;
     }
 
     /// pyro: see `LayoutData::hit_overflow`.
@@ -1594,6 +1614,16 @@ impl Node {
                 } else {
                     StyloDisplay::inline()
                 }
+            } else if self.element_data().is_some_and(|el| {
+                el.name.ns == markup5ever::ns!(html)
+                    && el.name.local == local_name!("button")
+                    && !matches!(self.data, NodeData::AnonymousBlock(_))
+            }) && (display.is_pyro_ruby_text()
+                || display.is_pyro_ruby_base()
+                || display.is_pyro_ruby_base_container()
+                || display.is_pyro_ruby_text_container())
+            {
+                StyloDisplay::Block
             } else if self.is_fieldset() || crate::layout::multicol::uses_anonymous_content_box(self) {
                 stylo_taffy::convert::fieldset_display(display)
             } else if self.is_rendered_legend_candidate() {
@@ -1731,6 +1761,12 @@ impl Node {
     /// fragments, so it paints no box of its own.
     pub fn is_split_inline(&self) -> bool {
         self.flags.contains(NodeFlags::IS_SPLIT_INLINE)
+    }
+
+    /// Whether this anonymous block holds the inline head or tail of a split inline box.
+    pub fn is_split_edge(&self) -> bool {
+        self.flags
+            .intersects(NodeFlags::ENDS_WITH_SPLIT_HEAD | NodeFlags::STARTS_WITH_SPLIT_TAIL)
     }
 
     /// pyro: whether the child at `index` of this anonymous block (of `len` children) stands for a
@@ -2681,7 +2717,9 @@ impl Node {
             }
             // pyro: not the box of a `::scroll-button()` (an anonymous `button` node), laid out as
             // any box is (WPT css-overflow `scroll-markers/scroll-buttons-disabled-snapping`).
-            if el.name.local == local_name!("button") && !matches!(self.data, NodeData::AnonymousBlock(_)) {
+            if (el.name.local == local_name!("button") && !matches!(self.data, NodeData::AnonymousBlock(_)))
+                || styles.pseudo() == Some(style::selector_parser::PseudoElement::FileSelectorButton)
+            {
                 flags |= stylo_taffy::StyleFlags::IS_BUTTON;
             }
             if el.is_button_input() {
@@ -2756,7 +2794,7 @@ impl Node {
     /// traversal, and when a cell's collapsed borders change.
     pub(crate) fn update_layout_styles(&mut self) {
         let collapsed_border = self.collapsed_border();
-        let fieldset = self.is_fieldset() || self.is_rendered_legend_candidate();
+        let fieldset = self.skips_table_layout_styles();
         let Some(stylo) = self.try_stylo_element_data_mut() else {
             return;
         };
@@ -2841,7 +2879,17 @@ impl Node {
         };
         stylo
             .layout_styles()
-            .assert_current(&primary, self.collapsed_border(), self.is_fieldset(), self.id);
+            .assert_current(&primary, self.collapsed_border(), self.skips_table_layout_styles(), self.id);
+    }
+
+    /// pyro: whether `self` is laid out by block/control rules instead of as a table part
+    /// (`LayoutStyles::derive` returns `Default`, keeping its authored `height` / `max-height`).
+    #[inline]
+    pub(crate) fn skips_table_layout_styles(&self) -> bool {
+        self.is_fieldset()
+            || self.is_rendered_legend_candidate()
+            || crate::layout::multicol::uses_anonymous_content_box(self)
+            || self.element_data().is_some_and(|el| el.is_button_input())
     }
 
     /// pyro: whether this is a `<fieldset>` element (laid out by its own rules whatever its

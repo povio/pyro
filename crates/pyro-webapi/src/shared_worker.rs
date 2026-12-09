@@ -28,7 +28,7 @@
 //!
 //! Gaps: uncaught errors inside the worker are reported to its console only,
 //! as in browsers; no inspector target is announced for it.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,13 +75,17 @@ struct SharedInner {
     id: u64,
     key: WorkerKey,
     /// What the worker was started with: a later construction with the same
-    /// key and another type, credentials mode or extendedLifetime does not connect to it.
+    /// key and another type, credentials mode, extendedLifetime or policy does not connect to it.
     module: bool,
     credentials: Credentials,
     extended_lifetime: bool,
+    disabled_features: Vec<&'static str>,
     shared: Arc<Shared>,
     state: RefCell<State>,
+    needs_prefetch: Cell<bool>,
+    can_start: Cell<bool>,
     clients: RefCell<Vec<Client>>,
+    bfcache_clients: Arc<Mutex<Vec<std::sync::Weak<crate::page::BfCacheGate>>>>,
     /// The worker as a service worker client.
     /// Held for its strong `Rc` so `service_worker`'s `Weak<WorkerClient>` stays live.
     #[allow(dead_code)]
@@ -95,6 +99,12 @@ thread_local! {
 }
 
 impl SharedInner {
+    fn try_start(self: &Rc<Self>) {
+        if !self.needs_prefetch.get() && self.can_start.get() {
+            self.start();
+        }
+    }
+
     fn start(self: &Rc<Self>) {
         let state = std::mem::replace(&mut *self.state.borrow_mut(), State::Closed);
         let start = match state {
@@ -229,6 +239,13 @@ pub(crate) fn dispose(page: &PageDom) {
         let empty = {
             let mut clients = worker.clients.borrow_mut();
             clients.retain(|c| c.page.upgrade().is_some_and(|p| !std::ptr::eq(Rc::as_ptr(&p), page) && !p.is_disposed()));
+            let mut gates = worker.bfcache_clients.lock().unwrap();
+            gates.clear();
+            for c in clients.iter() {
+                if let Some(p) = c.page.upgrade() {
+                    gates.push(Arc::downgrade(p.bfcache_gate()));
+                }
+            }
             clients.is_empty()
         };
         if empty && !worker.extended_lifetime {
@@ -309,14 +326,22 @@ pub(crate) fn construct<'s>(
     let mut module = false;
     let mut credentials = Credentials::SameOrigin;
     let mut extended_lifetime = false;
+    let mut same_site_cookies_none = false;
+    let mut allow: Option<String> = None;
     let options = a.get(1);
     if let Some(options) = options.as_object().filter(|_| !options.is_null()) {
+        let value = options.get_atom("allow")?;
+        if !value.is_undefined() {
+            allow = Some(dom_string(value)?);
+        }
         // `SharedWorkerOptions.sameSiteCookies`: a worker of a third-party (cross-site)
         // document gets no SameSite cookies, so "all" is refused.
         let value = options.get_atom("sameSiteCookies")?;
         if !value.is_undefined() {
             match dom_string(value)?.as_str() {
-                "none" => {}
+                "none" => {
+                    same_site_cookies_none = true;
+                }
                 "all" => {
                     if unpartitioned || page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
                         return Err(JsError::dom(
@@ -433,9 +458,12 @@ pub(crate) fn construct<'s>(
     };
     s.set_hidden(object, PORT, port1)?;
     pin_target(s, &page, client_key, object);
-    let Ok(csp) = csp else {
-        // Blocked: `error` at this object in a later task; no worker is started or
-        // connected to.
+    let Ok((csp, worker_policy)) = (match (csp, crate::permissions_policy::shared_worker_policy(&page, &url, allow.as_deref())) {
+        (Ok(csp), Ok(policy)) => Ok((csp, policy)),
+        _ => Err(()),
+    }) else {
+        // Blocked or disallowed by permissions policy: `error` at this object in a later task;
+        // no worker is started or connected to.
         reject_client_later(Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() });
         return Ok(object);
     };
@@ -449,7 +477,8 @@ pub(crate) fn construct<'s>(
     let resolved_url = resolved.clone();
     let key = WorkerKey {
         network_context,
-        cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
+        cross_site_ancestor: same_site_cookies_none
+            || (!unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite),
         top_level_site: (if unpartitioned {
             crate::storage_access::first_party_partition(&page)
         } else {
@@ -462,16 +491,17 @@ pub(crate) fn construct<'s>(
     };
     let existing = WORKERS.with(|w| w.borrow().get(&key).cloned());
     let client = Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() };
-    let worker = match existing {
+    let (worker, created_now) = match existing {
         Some(worker)
             if worker.module != module
                 || worker.credentials != credentials
-                || worker.extended_lifetime != extended_lifetime =>
+                || worker.extended_lifetime != extended_lifetime
+                || worker.disabled_features != worker_policy.disabled_features() =>
         {
             reject_client_later(client);
             return Ok(object);
         }
-        Some(worker) => worker,
+        Some(worker) => (worker, false),
         None => {
             let id = crate::worker::NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
             let shared = Arc::new(Shared {
@@ -490,9 +520,13 @@ pub(crate) fn construct<'s>(
                 Box::new(move || !alive.closing.load(Ordering::Acquire)),
             );
             let control = sw_client.as_ref().map(|c| c.link());
+            let bfcache_clients = Arc::new(Mutex::new(Vec::new()));
+            let disabled_features = worker_policy.disabled_features().to_vec();
             let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).map(|mut start| {
+                start.bfcache_owner = crate::page::BfCacheOwner::Shared(bfcache_clients.clone());
                 start.control = control;
                 start.shared_worker = true;
+                start.policy = worker_policy;
                 // A shared worker is every connected document's: none's storage access is its own, but a
                 // handle's worker (of the first-party key) has its creator's.
                 start.storage_access = false;
@@ -507,20 +541,12 @@ pub(crate) fn construct<'s>(
                     start.cookie_site_context = pyro_net::cookies::SiteContext::CrossSite;
                     start.storage_top = None;
                     start.storage_top_id = 0;
+                } else if same_site_cookies_none {
+                    start.cookie_site_context = pyro_net::cookies::SiteContext::CrossSite;
                 }
                 // A Document-Isolation-Policy does not apply to a shared worker: it does not start with
                 // its creator's (a `blob:` one inherits the creator's COEP, which a DIP is not).
-                let reporting = &mut start.embedder_reporting;
-                if reporting.dip {
-                    start.embedder_policy = pyro_net::EmbedderPolicy::UnsafeNone;
-                    reporting.report_to = None;
-                    reporting.dip = false;
-                }
-                if reporting.report_only_dip {
-                    reporting.report_only = pyro_net::EmbedderPolicy::UnsafeNone;
-                    reporting.report_only_report_to = None;
-                    reporting.report_only_dip = false;
-                }
+                strip_dip(&mut start.embedder_policy, &mut start.embedder_reporting);
                 start.owner_embedder = worker_scope::OwnerEmbedder::of(&page, true);
                 start.module = module;
                 start.credentials = credentials;
@@ -541,23 +567,72 @@ pub(crate) fn construct<'s>(
                 module,
                 credentials,
                 extended_lifetime,
+                disabled_features,
                 shared,
                 state: RefCell::new(state),
+                needs_prefetch: Cell::new(false),
+                can_start: Cell::new(!page.is_prerendering()),
                 clients: RefCell::new(Vec::new()),
+                bfcache_clients,
                 sw_client,
             });
             WORKERS.with(|w| w.borrow_mut().insert(key, worker.clone()));
             BY_ID.with(|b| b.borrow_mut().insert(id, Rc::downgrade(&worker)));
-            worker
+            if page.is_prerendering() {
+                if let State::Held(start) = &*worker.state.borrow() {
+                    if start.script.is_none() && matches!(start.url.scheme(), "http" | "https") {
+                        worker.needs_prefetch.set(true);
+                        let weak_fetch = Rc::downgrade(&worker);
+                        let page_fetch = page.clone();
+                        worker_scope::prefetch_worker_script(
+                            &page,
+                            start,
+                            false,
+                            Box::new(move |res| {
+                                let Some(worker) = weak_fetch.upgrade() else { return };
+                                if let State::Held(held) = &mut *worker.state.borrow_mut() {
+                                    if let Some(guard) = &held.csp.guard {
+                                        let violations = guard.take_violations();
+                                        if !violations.is_empty() {
+                                            crate::csp::report(&page_fetch, violations, None);
+                                        }
+                                    }
+                                    held.prefetched = Some(res);
+                                }
+                                worker.needs_prefetch.set(false);
+                                worker.try_start();
+                            }),
+                        );
+                    }
+                }
+                let weak = Rc::downgrade(&worker);
+                if let Some(work) = page.when_activated(Box::new(move || {
+                    if let Some(worker) = weak.upgrade() {
+                        worker.can_start.set(true);
+                        worker.try_start();
+                    }
+                })) {
+                    work();
+                }
+            }
+            (worker, true)
         }
     };
     worker.clients.borrow_mut().push(client);
+    worker.bfcache_clients.lock().unwrap().push(Arc::downgrade(page.bfcache_gate()));
     if matches!(*worker.state.borrow(), State::Failed) {
         worker.fail_later();
         return Ok(object);
     }
+    let owner_coep_for_local = (resolved_url.starts_with("blob:") || resolved_url.starts_with("data:")).then(|| {
+        let mut policy = page.embedder_policy();
+        let mut reporting = page.embedder_reporting();
+        strip_dip(&mut policy, &mut reporting);
+        (policy, reporting)
+    });
     let check = worker_scope::ConnectCheck {
         owner: worker_scope::OwnerEmbedder::of(&page, true),
+        owner_coep_for_local,
         client: match client_key {
             TargetKey::Other(k) => k,
             _ => unreachable!(),
@@ -565,8 +640,28 @@ pub(crate) fn construct<'s>(
         url: resolved_url,
     };
     worker.connect(message, check);
-    worker.start();
+    if !created_now || !page.is_prerendering() {
+        worker.can_start.set(true);
+        worker.try_start();
+    }
     Ok(object)
+}
+
+fn strip_dip(policy: &mut pyro_net::EmbedderPolicy, reporting: &mut pyro_net::EmbedderReporting) {
+    if reporting.dip {
+        *policy = pyro_net::EmbedderPolicy::UnsafeNone;
+        reporting.report_to = None;
+        reporting.dip = false;
+    }
+    if reporting.report_only_dip {
+        reporting.report_only = pyro_net::EmbedderPolicy::UnsafeNone;
+        reporting.report_only_report_to = None;
+        reporting.report_only_dip = false;
+    }
+    reporting.extra_dip = pyro_net::EmbedderPolicy::UnsafeNone;
+    reporting.extra_dip_report_to = None;
+    reporting.extra_dip_report_only = pyro_net::EmbedderPolicy::UnsafeNone;
+    reporting.extra_dip_report_only_report_to = None;
 }
 
 /// This module's part of [`crate::thread_state::reset_thread`]: every page

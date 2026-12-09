@@ -235,3 +235,157 @@ impl Parse for Resolution {
         }
     }
 }
+
+/// Specified value for `image-resolution`: `[ from-image || <resolution> ] && snap?`.
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem)]
+pub struct ImageResolution {
+    /// Whether `from-image` is specified.
+    pub from_image: bool,
+    /// Explicit `<resolution>`, if any.
+    pub resolution: Option<Resolution>,
+    /// Whether `snap` is specified.
+    pub snap: bool,
+    /// Whether `snap` appeared before `[from-image || <resolution>]`.
+    pub snap_before: bool,
+    /// Whether `<resolution>` appeared before `from-image`.
+    pub res_before_from_image: bool,
+}
+
+impl ImageResolution {
+    fn parse_resolution(context: &ParserContext, input: &mut Parser) -> Result<Resolution, ParseError> {
+        let state = input.state();
+        match input.next()? {
+            Token::Dimension { value, unit, .. } => {
+                let value = *value;
+                let unit = unit.clone();
+                Resolution::parse_dimension(value, &unit)
+                    .map_err(|()| ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+            }
+            _ => {
+                input.reset(&state);
+                Resolution::parse(context, input)
+            }
+        }
+    }
+}
+
+impl Parse for ImageResolution {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        let snap_before = input.try_parse(|i| i.expect_ident_matching("snap")).is_ok();
+        let mut from_image = false;
+        let mut resolution = None;
+        let mut res_before_from_image = false;
+        for _ in 0..2 {
+            if !from_image
+                && input
+                    .try_parse(|i| i.expect_ident_matching("from-image"))
+                    .is_ok()
+            {
+                from_image = true;
+                continue;
+            }
+            if resolution.is_none()
+                && let Ok(res) = input.try_parse(|i| Self::parse_resolution(context, i))
+            {
+                res_before_from_image = !from_image;
+                resolution = Some(res);
+                continue;
+            }
+            break;
+        }
+        if !from_image && resolution.is_none() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        let snap_after = if !snap_before {
+            input.try_parse(|i| i.expect_ident_matching("snap")).is_ok()
+        } else {
+            false
+        };
+        Ok(Self {
+            from_image,
+            resolution,
+            snap: snap_before || snap_after,
+            snap_before,
+            res_before_from_image,
+        })
+    }
+}
+
+impl ToCss for ImageResolution {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: fmt::Write,
+    {
+        let mut wrote = false;
+        if self.snap && self.snap_before {
+            dest.write_str("snap")?;
+            wrote = true;
+        }
+        let write_from_image = |dest: &mut CssWriter<W>, wrote: &mut bool| -> fmt::Result {
+            if self.from_image {
+                if *wrote {
+                    dest.write_char(' ')?;
+                }
+                dest.write_str("from-image")?;
+                *wrote = true;
+            }
+            Ok(())
+        };
+        let write_res = |dest: &mut CssWriter<W>, wrote: &mut bool| -> fmt::Result {
+            if let Some(ref res) = self.resolution {
+                if *wrote {
+                    dest.write_char(' ')?;
+                }
+                res.to_css(dest)?;
+                *wrote = true;
+            }
+            Ok(())
+        };
+        if self.res_before_from_image {
+            write_res(dest, &mut wrote)?;
+            write_from_image(dest, &mut wrote)?;
+        } else {
+            write_from_image(dest, &mut wrote)?;
+            write_res(dest, &mut wrote)?;
+        }
+        if self.snap && !self.snap_before {
+            if wrote {
+                dest.write_char(' ')?;
+            }
+            dest.write_str("snap")?;
+        }
+        Ok(())
+    }
+}
+
+impl ToComputedValue for ImageResolution {
+    type ComputedValue = crate::values::computed::resolution::ImageResolution;
+
+    #[inline]
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        Self::ComputedValue {
+            from_image: self.from_image,
+            resolution: self
+                .resolution
+                .as_ref()
+                .map(|r| r.to_computed_value(context)),
+            snap: self.snap,
+        }
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        Self {
+            from_image: computed.from_image,
+            resolution: computed
+                .resolution
+                .as_ref()
+                .map(Resolution::from_computed_value),
+            snap: computed.snap,
+            snap_before: false,
+            res_before_from_image: false,
+        }
+    }
+}
+
+impl crate::typed_om::ToTyped for ImageResolution {}

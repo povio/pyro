@@ -14,8 +14,37 @@
   if (!internal || typeof window.__pyroTestdriver !== 'function') return;
   internal.in_automation = true;
 
+  const topOpener = (() => { try { return window.top !== window && window.top.opener ? window.top.opener : null; } catch { return null; } })();
+  const inPopupIframe = topOpener !== null && (() => { try { return window.top.location.href === 'about:blank'; } catch { return true; } })();
+  const popupToken = inPopupIframe ? (window.__pyroTdPopupToken ??= `${Math.random()}-${Date.now()}`) : null;
+  if (!inPopupIframe) {
+    window.addEventListener('message', async (e) => {
+      if (!e.data || e.data.__pyroTdRelay !== true || !e.ports || !e.ports[0]) return;
+      try {
+        const json = await window.__pyroTestdriver(JSON.stringify({
+          ...e.data.cmd,
+          popupFrameHref: e.data.href,
+          popupFrameToken: e.data.token,
+        }));
+        e.ports[0].postMessage({ json });
+      } catch (err) {
+        e.ports[0].postMessage({ error: String(err?.message ?? err) });
+      }
+    });
+  }
+  const sendCmd = async (cmd) => {
+    if (!inPopupIframe) return await window.__pyroTestdriver(JSON.stringify(cmd));
+    const mc = new MessageChannel();
+    return await new Promise((resolve, reject) => {
+      mc.port1.onmessage = (e) => {
+        if (e.data?.error) reject(new Error(e.data.error));
+        else resolve(e.data.json);
+      };
+      topOpener.postMessage({ __pyroTdRelay: true, cmd, href: location.href, token: popupToken }, '*', [mc.port2]);
+    });
+  };
   const call = async (cmd) => {
-    const r = JSON.parse(await window.__pyroTestdriver(JSON.stringify(cmd)));
+    const r = JSON.parse(await sendCmd(cmd));
     if (r && r.error) throw new Error(r.error);
     return r.result;
   };
@@ -77,8 +106,26 @@
   function point(el) {
     if (!(el instanceof Element) && !(el && el.nodeType === 1)) throw new Error('testdriver: not an element');
     if (!el.isConnected) throw new Error('testdriver: element is not attached');
-    el.scrollIntoView({ block: 'end', inline: 'nearest' });
     const w = el.ownerDocument.defaultView ?? window;
+    const de = el.ownerDocument.documentElement;
+    const vw = (de && de.clientWidth) || w.innerWidth;
+    const vh = (de && de.clientHeight) || w.innerHeight;
+    const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+    const axisInView = (start, end, limit) => (start >= 0 && end <= limit) || (start <= 0 && end >= limit);
+    let needsScroll = !((r0.width > 0 || r0.height > 0) && axisInView(r0.left, r0.right, vw) && axisInView(r0.top, r0.bottom, vh));
+    if (!needsScroll) {
+      for (let p = el.parentElement; p && p !== de; p = p.parentElement) {
+        const ov = w.getComputedStyle(p);
+        if (/(auto|scroll|hidden)/.test(ov.overflowX + ' ' + ov.overflowY)) {
+          const pr = p.getBoundingClientRect();
+          if (r0.bottom <= pr.top || r0.top >= pr.bottom || r0.right <= pr.left || r0.left >= pr.right) {
+            needsScroll = true;
+            break;
+          }
+        }
+      }
+    }
+    if (needsScroll) el.scrollIntoView({ block: 'end', inline: 'nearest' });
     const rect = el.getClientRects()[0] ?? el.getBoundingClientRect();
     const left = Math.max(0, rect.left), right = Math.min(w.innerWidth, rect.right);
     const top = Math.max(0, rect.top), bottom = Math.min(w.innerHeight, rect.bottom);
@@ -88,13 +135,13 @@
     const { w, at } = point(el);
     if (w !== window) {
       try {
-        if (w === w.top && w.top !== window.top) {
-          // The top window of another page (a popup this page opened): the click goes to that page, in its own viewport.
+        if (w.top !== window.top) {
+          // A popup this page opened: the click goes to that page, in its own viewport (and any nested iframe in it).
           const id = String(++marks);
-          w.__pyroTdWindow = id;
-          undo.push(() => { try { delete w.__pyroTdWindow; } catch {} });
+          w.top.__pyroTdWindow = id;
+          undo.push(() => { try { delete w.top.__pyroTdWindow; } catch {} });
           at.window = id;
-          return at;
+          if (w === w.top) return at;
         }
         if (w === w.top) at.frame = 'main';
         else {
@@ -128,12 +175,19 @@
     try { return await call({ cmd: 'click', at: center(el, undo) }); } finally { undo.forEach((f) => f()); }
   };
 
-  internal.send_keys = (el, keys) => {
+  internal.send_keys = async (el, keys) => {
     // WebDriver's Element Send Keys focuses the element (it does not click it), then types. It scrolls nothing
     // itself: scrolling `<body>` into view (as `center` does) moved the viewport to the end of a tall page before
     // the key was sent, so a keyboard scroll test saw the document scroll first (css-overflow/keyboard-scroll.html).
+    // For `<input type="file">`, WebDriver sets the file list directly instead of focusing/typing.
     // (An element of another realm or without a box is fine: only its focus matters.)
     if (!(el && el.nodeType === 1)) throw new Error('testdriver: not an element');
+    if (el.localName === 'input' && el.type === 'file') {
+      const id = 'file' + ++marks + Math.random().toString(36).slice(2, 8);
+      el.setAttribute('data-pyro-td-file', id);
+      try { return await call({ cmd: 'set_files', id, files: String(keys).split('\n') }); }
+      finally { try { el.removeAttribute('data-pyro-td-file'); } catch {} }
+    }
     if (document.activeElement !== el) el.focus();
     return call({ cmd: 'send_keys', keys: String(keys) });
   };
@@ -218,8 +272,62 @@
   } });
   def('bidi.emulation.set_locale_override', { check: (p = {}) => { if (p.locale != null && typeof p.locale !== 'string') throw bidiError('locale must be a string'); } });
   def('bidi.emulation.set_screen_orientation_override', { check: (p = {}) => { if (p.screenOrientation != null && (typeof p.screenOrientation !== 'object' || !['portrait', 'landscape'].includes(p.screenOrientation.natural) || typeof p.screenOrientation.type !== 'string')) throw bidiError('screenOrientation must have a natural orientation and a type'); } });
+  def('bidi.emulation.set_scrollbar_type_override', { check: (p = {}) => { if (p.scrollbarType != null && !['classic', 'overlay'].includes(p.scrollbarType)) throw bidiError('scrollbarType must be "classic", "overlay", or null'); } });
   def('bidi.emulation.set_touch_override', { check: (p = {}) => { if (p.maxTouchPoints != null && !(Number.isInteger(p.maxTouchPoints) && p.maxTouchPoints >= 1)) throw bidiError('maxTouchPoints must be an integer of at least 1'); } });
+  def('bidi.emulation.set_viewport_meta_override', { check: (p = {}) => { if (p.viewportMeta != null && typeof p.viewportMeta !== 'boolean') throw bidiError('viewportMeta must be a boolean or null'); } });
   def('bidi.emulation.set_media_features_override', { check: (p = {}) => { if (p.features != null && (typeof p.features !== 'object' || Array.isArray(p.features))) throw bidiError('features must be an object'); } });
+  def('bidi.user_agent_client_hints.set_client_hints_override', { check: (p = {}) => { if (p.clientHints != null && (typeof p.clientHints !== 'object' || Array.isArray(p.clientHints))) throw bidiError('clientHints must be an object or null'); } });
+
+  // WebDriver BiDi Bluetooth (td/bidi.mjs -> CDP BluetoothEmulation.*).
+  for (const cmd of [
+    'handle_request_device_prompt', 'simulate_adapter', 'disable_simulation',
+    'simulate_preconnected_peripheral', 'simulate_gatt_connection_response',
+    'simulate_gatt_disconnection', 'simulate_service', 'simulate_characteristic',
+    'simulate_characteristic_response', 'simulate_descriptor', 'simulate_descriptor_response',
+  ]) def(`bidi.bluetooth.${cmd}`);
+  internal.bidi.bluetooth ??= {};
+  for (const ev of [
+    'request_device_prompt_updated',
+    'gatt_connection_attempted',
+    'characteristic_event_generated',
+    'descriptor_event_generated',
+  ]) {
+    const evListeners = new Set();
+    const evSeen = new Set();
+    onEvent(`bidi.bluetooth.${ev}`, (e) => {
+      if (evSeen.has(e.id)) return;
+      evSeen.add(e.id);
+      if (evSeen.size > 4096) evSeen.delete(evSeen.values().next().value);
+      for (const fn of [...evListeners]) { try { fn(e.payload); } catch (err) { setTimeout(() => { throw err; }); } }
+    });
+    internal.bidi.bluetooth[ev] = {
+      async subscribe(params = {}) {
+        const { id } = await rpc(`bidi.bluetooth.${ev}.subscribe`, [params ?? {}]);
+        return () => rpc(`bidi.bluetooth.${ev}.unsubscribe`, [id]);
+      },
+      on(callback) { return evListeners.add(callback), () => evListeners.delete(callback); },
+    };
+  }
+
+  // WebDriver BiDi Speculation (td/bidi.mjs -> CDP Preload.prefetchStatusUpdated).
+  internal.bidi.speculation ??= {};
+  {
+    const evListeners = new Set();
+    const evSeen = new Set();
+    onEvent('bidi.speculation.prefetch_status_updated', (e) => {
+      if (evSeen.has(e.id)) return;
+      evSeen.add(e.id);
+      if (evSeen.size > 4096) evSeen.delete(evSeen.values().next().value);
+      for (const fn of [...evListeners]) { try { fn(e.payload); } catch (err) { setTimeout(() => { throw err; }); } }
+    });
+    internal.bidi.speculation.prefetch_status_updated = {
+      async subscribe(params = {}) {
+        const { id } = await rpc('bidi.speculation.prefetch_status_updated.subscribe', [params ?? {}]);
+        return () => rpc('bidi.speculation.prefetch_status_updated.unsubscribe', [id]);
+      },
+      on(callback) { return evListeners.add(callback), () => evListeners.delete(callback); },
+    };
+  }
 
   internal.action_sequence = async (sources, context = null) => {
     // Element origins become the viewport coordinates of the element's center (in its own frame: `at.frame`).

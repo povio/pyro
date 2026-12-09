@@ -616,7 +616,7 @@ impl Prescan {
         let Some(href) = attr(attrs, "href").filter(|v| !v.trim().is_empty()) else { return };
         let crossorigin = attr(attrs, "crossorigin").map(str::to_owned);
         let referrer_policy = attr(attrs, "referrerpolicy").map(str::to_owned);
-        if has("stylesheet") {
+        if has("stylesheet") && !has("alternate") {
             let enabled = attr(attrs, "disabled").is_none()
                 && attr(attrs, "type").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css"))
                 && attr(attrs, "media").is_none_or(|m| {

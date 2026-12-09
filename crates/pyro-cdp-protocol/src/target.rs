@@ -157,6 +157,11 @@ pub trait Host {
     fn announce_initial_document(&mut self, _page: PageKey, _url: &str) -> bool {
         false
     }
+    /// Whether `page` already started or committed a script-initiated navigation before its paused
+    /// initial navigation was released.
+    fn popup_already_navigated(&self, _page: PageKey) -> bool {
+        false
+    }
     fn close_page(&mut self, page: PageKey);
     fn page_url(&self, page: PageKey) -> String;
     fn page_title(&self, page: PageKey) -> String;
@@ -2313,6 +2318,9 @@ impl<H: Host> Browser<H> {
         // the document the script asked for, and the navigation would be lost.
         if keep_initial {
             self.host.announce_initial_document(page, &url);
+            return;
+        }
+        if self.host.popup_already_navigated(page) {
             return;
         }
         // about:blank too: clients wait for the commit that replaces the ":" initial document.

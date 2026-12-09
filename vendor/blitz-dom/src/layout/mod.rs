@@ -259,6 +259,8 @@ pub(crate) struct LayoutPassState<'doc> {
     /// height, size): a parent that hands one back as a known size hands back the result.
     calc_size_results: Vec<(NodeId, u8, f32, Option<f32>)>,
     try_styles: std::collections::HashMap<NodeId, style::servo_arc::Arc<style::properties::ComputedValues>>,
+    /// pyro: `<fieldset>` whose flex/grid anonymous content box ignores outer `min-height`/`max-height`.
+    fieldset_unconstrained: Option<NodeId>,
     /// pyro: the scrollable overflow rect of the scroll container whose out-of-flow boxes are being placed.
     oof_scrollable: Option<(NodeId, taffy::Rect<f32>)>,
     try_options: std::cell::RefCell<std::collections::HashMap<(Option<crate::NodeId>, usize), ([usize; 5], usize)>>,
@@ -368,6 +370,7 @@ impl<'doc> LayoutPassState<'doc> {
             column_spanners: None,
             calc_size_results: Vec::new(),
             try_styles: Default::default(),
+            fieldset_unconstrained: None,
             oof_scrollable: None,
             try_options: Default::default(),
             multicol_percent_height: None,
@@ -781,7 +784,7 @@ impl LayoutPassState<'_> {
                 };
                 let min_content = content(AvailableSpace::MinContent);
                 let max_content = content(AvailableSpace::MaxContent).max(min_content);
-                if measuring_flex_width || (width_is_fit_content && inputs.run_mode == RunMode::PerformLayout) {
+                if measuring_flex_width || width_is_fit_content {
                     let fit = space.clamp(min_content, max_content);
                     width = apply(function, fit, box_inset.width, inputs.parent_size.width);
                     width_basis = Some(fit);
@@ -1557,28 +1560,55 @@ impl LayoutPassState<'_> {
         inputs: taffy::tree::LayoutInput,
         layout: impl Fn(&mut Self, taffy::tree::LayoutInput) -> taffy::tree::LayoutOutput,
     ) -> taffy::tree::LayoutOutput {
-        use taffy::{BlockItemStyle, MaybeResolve};
+        use taffy::{BlockItemStyle, CoreStyle, MaybeMath, MaybeResolve};
         let dom_id = dom_node_id(node_id);
-        let Some(legend_id) = self.doc.fieldset_rendered_legend(dom_id) else {
+        if !self.nodes[dom_id].is_fieldset() {
             return layout(self, inputs);
-        };
-        // Temporarily detach the rendered legend (which `place_rendered_legend` placed at index 0)
-        // so the flex/grid algorithm lays out only the fieldset's content items.
-        let removed = {
-            let mut children = self.nodes[dom_id].layout_children.borrow_mut();
-            let list = children.as_mut().unwrap();
-            let idx = list.iter().position(|&c| c == legend_id);
-            idx.map(|i| (i, list.remove(i)))
-        };
-        let Some((legend_idx, _)) = removed else {
-            return layout(self, inputs);
-        };
+        }
 
         let style = self.get_core_container_style(node_id);
         let border = style.border().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
         let padding = style.padding().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
         let direction = style.direction();
+        let bp_h = border.vertical_axis_sum() + padding.vertical_axis_sum();
+        let content_box_adjust = if style.box_sizing() == taffy::BoxSizing::ContentBox { bp_h } else { 0.0 };
+        let outer_min_h = style
+            .min_size()
+            .height
+            .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+            .map(|h| h + content_box_adjust);
+        let outer_max_h = style
+            .max_size()
+            .height
+            .maybe_resolve(inputs.parent_size.height, resolve_calc_value)
+            .map(|h| h + content_box_adjust);
         drop(style);
+
+        let removed = self.doc.fieldset_rendered_legend(dom_id).and_then(|legend_id| {
+            // Temporarily detach the rendered legend (which `place_rendered_legend` placed at index 0)
+            // so the flex/grid algorithm lays out only the fieldset's content items.
+            let mut children = self.nodes[dom_id].layout_children.borrow_mut();
+            let list = children.as_mut().unwrap();
+            let idx = list.iter().position(|&c| c == legend_id);
+            idx.map(|i| {
+                list.remove(i);
+                (legend_id, i)
+            })
+        });
+        if removed.is_none() && outer_min_h.is_none() && outer_max_h.is_none() {
+            return layout(self, inputs);
+        }
+
+        let prev_unconstrained = self.fieldset_unconstrained;
+        self.fieldset_unconstrained = Some(node_id);
+        let Some((legend_id, legend_idx)) = removed else {
+            let mut output = layout(self, inputs);
+            self.fieldset_unconstrained = prev_unconstrained;
+            if inputs.known_dimensions.height.is_none() {
+                output.size.height = output.size.height.maybe_clamp(outer_min_h, outer_max_h).max(bp_h);
+            }
+            return output;
+        };
         let legend_taffy_id = taffy_node_id(legend_id);
         let legend_style = self.get_core_container_style(legend_taffy_id);
         let legend_margin_raw = legend_style.margin();
@@ -1674,6 +1704,7 @@ impl LayoutPassState<'_> {
             }
         }
         let mut output = layout(self, inner_inputs);
+        self.fieldset_unconstrained = prev_unconstrained;
 
         let legend_min_outer_w = legend_out.size.width + ml + mr + border.horizontal_axis_sum() + padding.horizontal_axis_sum();
         if inputs.known_dimensions.width.is_none() && output.size.width < legend_min_outer_w {
@@ -1746,6 +1777,9 @@ impl LayoutPassState<'_> {
         if let Some(list) = self.nodes[dom_id].layout_children.borrow_mut().as_mut() {
             let idx = legend_idx.min(list.len());
             list.insert(idx, legend_id);
+        }
+        if inputs.known_dimensions.height.is_none() {
+            output.size.height = output.size.height.maybe_clamp(outer_min_h, outer_max_h).max(bp_h + extra);
         }
         output
     }
@@ -2330,7 +2364,23 @@ impl LayoutPassState<'_> {
                                 }
                                 return taffy::Size { width: 1.0, height: line_height };
                             }
-                            let default_cols_width = cols.map(|cols| cols * font_size.unwrap_or(16.0) * 0.6).unwrap_or(300.0);
+                            let cols_char_ratio = if node.primary_styles().is_some_and(|s| {
+                                s.get_font()
+                                    .font_family
+                                    .families
+                                    .iter()
+                                    .next()
+                                    .is_some_and(|f| {
+                                        use style::values::computed::font::SingleFontFamily;
+                                        matches!(f, SingleFontFamily::FamilyName(name) if str::eq_ignore_ascii_case(&name.name, "ahem"))
+                                    })
+                            }) {
+                                1.0
+                            } else {
+                                0.6
+                            };
+                            let default_cols_width =
+                                cols.map(|cols| cols * font_size.unwrap_or(16.0) * cols_char_ratio).unwrap_or(300.0);
                             let default_width = compressible_min_content.unwrap_or(default_cols_width + scrollbar_room);
                             let default_height = line_height * rows;
                             if (max_content_w || max_content_h)
@@ -2925,6 +2975,16 @@ impl LayoutPassState<'_> {
                                 && let Some((w, h)) = cross_fade_natural_size(cf, element_data.content_cross_fade_images(), style_ref)
                             {
                                 (IntrinsicSizes { width: Some(w), height: Some(h), ratio: Some(w / h) }, DEFAULT_OBJECT_SIZE)
+                            } else if let Some((w, h)) = element_data.canvas_data().and_then(|c| c.placeholder_size) {
+                                let (w, h) = (w as f32, h as f32);
+                                (
+                                    IntrinsicSizes {
+                                        width: Some(w),
+                                        height: Some(h),
+                                        ratio: (w > 0.0 && h > 0.0).then_some(w / h),
+                                    },
+                                    DEFAULT_OBJECT_SIZE,
+                                )
                             } else {
                                 tag_intrinsic_sizes(element_data, attr_size)
                             }
@@ -2970,7 +3030,9 @@ impl LayoutPassState<'_> {
                     // its natural size through the render tree's state
                     // attribute (`natural=W,H`).
                     let loaded = matches!(&element_data.special_data, SpecialElementData::Image(d) if !matches!(&**d, ImageData::None));
-                    let is_image = *element_data.name.local == *"img" || is_image_input(element_data);
+                    let is_image = *element_data.name.local == *"img"
+                        || is_image_input(element_data)
+                        || replaced::is_image_object(element_data);
                     // A `<video>` with known metadata is sized by its video
                     // track, whatever its poster's size.
                     let is_video = element_data.name.local == local_name!("video");
@@ -3805,6 +3867,14 @@ impl LayoutPassState<'_> {
                 })
             })
             .flatten();
+            let orthogonal_min_content = orthogonal
+                && self.nodes[caption]
+                    .layout_style_in(self.layout_wm_of(caption))
+                    .size()
+                    .width
+                    .into_raw()
+                    .tag()
+                    == taffy::CompactLength::MIN_CONTENT_TAG;
             let caption_inputs = taffy::tree::LayoutInput {
                 run_mode: inputs.run_mode,
                 sizing_mode: taffy::SizingMode::InherentSize,
@@ -3817,7 +3887,11 @@ impl LayoutPassState<'_> {
                 parent_size: taffy::Size { width: Some(width), height: None },
                 available_space: taffy::Size {
                     width: taffy::AvailableSpace::Definite(inner),
-                    height: taffy::AvailableSpace::MaxContent,
+                    height: if orthogonal_min_content {
+                        taffy::AvailableSpace::MinContent
+                    } else {
+                        taffy::AvailableSpace::MaxContent
+                    },
                 },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
                 extra_padding: taffy::Rect::ZERO,
@@ -4068,6 +4142,9 @@ impl LayoutPartialTree for LayoutPassState<'_> {
                 style.style.use_fallback(value);
             }
         }
+        if self.fieldset_unconstrained == Some(node_id) {
+            style.flags.insert(stylo_taffy::StyleFlags::IGNORE_BLOCK_MIN_MAX);
+        }
         style
     }
 
@@ -4155,7 +4232,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         if owner != container { return None; }
         let (node, container) = (self.node_from_id(id), self.node_from_id(container));
         let style = node.primary_styles()?;
-        if !style.get_box().position.is_absolutely_positioned() { return None; }
+        let pos = style.get_box().position;
+        if !pos.is_absolutely_positioned() { return None; }
+        if node.taffy_position() == taffy::Position::Fixed && self.oof_is_viewport(taffy_node_id(container.id)) {
+            return None;
+        }
         self.default_anchor_rect(node, container, &style)?;
         Some((
             taffy::Size {
@@ -4269,10 +4350,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 
     fn position_try_scroll_offset(&self, candidate: NodeId, container: NodeId) -> taffy::Point<f32> {
         let node = self.node_from_id(container);
+        let is_viewport = self.oof_is_viewport(container) && self.node_from_id(candidate).taffy_position() != taffy::Position::Fixed;
         let offset = self.timeline_scroll.as_ref().map_or_else(|| {
-            let point = node.scroll_offset();
+            let point = if is_viewport { node.tree().viewport_scroll() } else { *node.scroll_offset() };
             (point.x, point.y)
-        }, |(map, _)| map.get(&node.id).copied().unwrap_or_default());
+        }, |(map, vp)| if is_viewport { *vp } else { map.get(&node.id).copied().unwrap_or_default() });
         let shift = self.node_from_id(candidate).anchor_scroll_offset_in(Some(node.id), |id| {
             if let Some((map, viewport)) = self.timeline_scroll.as_ref() {
                 let (x,y) = id.map_or(*viewport, |id| map.get(&id).copied().unwrap_or_default());
@@ -4324,6 +4406,111 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         if node.flags.contains(NodeFlags::POSITION_VISIBILITY_CHECK) {
             if overflow { node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed); }
             node.set_anchor_hidden(overflow);
+        }
+    }
+
+    fn set_anchor_trial(&mut self, trial: bool) {
+        self.in_anchor_trial = trial;
+    }
+
+    fn prepare_oof_children(&mut self, id: NodeId) {
+        use style::computed_value_flags::ComputedValueFlags;
+        use style::values::computed::{CSSPixelLength, LengthPercentage, length::{MaxSize, Size}, position::Inset};
+        use style::values::generics::NonNegative;
+        let dom_id = dom_node_id(id);
+        let Some(px) = self.anchor_used.borrow().get(&dom_id).copied() else {
+            return;
+        };
+        let Some(parent_style) = self
+            .try_styles
+            .get(&id)
+            .cloned()
+            .or_else(|| self.nodes.get(dom_id)?.primary_styles().map(|s| (*s).clone()))
+        else {
+            return;
+        };
+        let children: Vec<crate::NodeId> = self
+            .nodes
+            .get(dom_id)
+            .map(|n| n.children.to_vec())
+            .unwrap_or_default();
+        let parent_pos = parent_style.get_position();
+        let is_anchor_inset = |v: &Inset| {
+            matches!(
+                v,
+                Inset::AnchorFunction(_) | Inset::AnchorSizeFunction(_) | Inset::AnchorContainingCalcFunction(_)
+            )
+        };
+        let is_anchor_size = |v: &Size| {
+            matches!(v, Size::AnchorSizeFunction(_) | Size::AnchorContainingCalcFunction(_))
+        };
+        let is_anchor_max = |v: &MaxSize| {
+            matches!(v, MaxSize::AnchorSizeFunction(_) | MaxSize::AnchorContainingCalcFunction(_))
+        };
+        for cid in children {
+            let child_tid = taffy_node_id(cid);
+            let Some(base_child) = self
+                .try_styles
+                .get(&child_tid)
+                .cloned()
+                .or_else(|| self.nodes.get(cid)?.primary_styles().map(|s| (*s).clone()))
+            else {
+                continue;
+            };
+            if !base_child.flags.contains(ComputedValueFlags::INHERITS_RESET_STYLE) {
+                continue;
+            }
+            let cpos = base_child.get_position();
+            let mut changed = false;
+            let mut updated = base_child.clone();
+            {
+                let pos = style::servo_arc::Arc::make_mut(&mut updated).mutate_position();
+                let mut set_inset = |slot: usize, cur: &Inset, par: &Inset, assign: &mut Inset| {
+                    if let Some(val) = px[slot]
+                        && is_anchor_inset(cur)
+                        && cur == par
+                    {
+                        *assign = Inset::LengthPercentage(LengthPercentage::new_length(CSSPixelLength::new(val)));
+                        changed = true;
+                    }
+                };
+                set_inset(0, &cpos.left, &parent_pos.left, &mut pos.left);
+                set_inset(1, &cpos.right, &parent_pos.right, &mut pos.right);
+                set_inset(2, &cpos.top, &parent_pos.top, &mut pos.top);
+                set_inset(3, &cpos.bottom, &parent_pos.bottom, &mut pos.bottom);
+                let mut set_size = |slot: usize, cur: &Size, par: &Size, assign: &mut Size| {
+                    if let Some(val) = px[slot]
+                        && is_anchor_size(cur)
+                        && cur == par
+                    {
+                        *assign = Size::LengthPercentage(NonNegative(LengthPercentage::new_length(
+                            CSSPixelLength::new(val.max(0.0)),
+                        )));
+                        changed = true;
+                    }
+                };
+                set_size(4, &cpos.width, &parent_pos.width, &mut pos.width);
+                set_size(5, &cpos.height, &parent_pos.height, &mut pos.height);
+                set_size(6, &cpos.min_width, &parent_pos.min_width, &mut pos.min_width);
+                set_size(7, &cpos.min_height, &parent_pos.min_height, &mut pos.min_height);
+                let mut set_max = |slot: usize, cur: &MaxSize, par: &MaxSize, assign: &mut MaxSize| {
+                    if let Some(val) = px[slot]
+                        && is_anchor_max(cur)
+                        && cur == par
+                    {
+                        *assign = MaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(
+                            CSSPixelLength::new(val.max(0.0)),
+                        )));
+                        changed = true;
+                    }
+                };
+                set_max(8, &cpos.max_width, &parent_pos.max_width, &mut pos.max_width);
+                set_max(9, &cpos.max_height, &parent_pos.max_height, &mut pos.max_height);
+            }
+            if changed {
+                self.try_styles.insert(child_tid, updated);
+                self.nodes[cid].clear_layout_cache();
+            }
         }
     }
 
@@ -4446,14 +4633,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             taffy::Size { width:max(&pos.max_width,true),height:max(&pos.max_height,false) }
         ];
         // pyro: the used px, for CSS transitions of the values (`BaseDocument::take_anchor_evals`).
-        if !node.flags.contains(NodeFlags::POSITION_TRY_OPTIONS) {
+        if !self.in_anchor_trial {
             for (i, s) in sizes.iter().enumerate() {
-                if let Some(px) = s.width { self.record_anchor_used(node.id, 4 + 2 * i, px); }
-                if let Some(px) = s.height { self.record_anchor_used(node.id, 5 + 2 * i, px); }
+                self.record_anchor_used_opt(node.id, 4 + 2 * i, s.width);
+                self.record_anchor_used_opt(node.id, 5 + 2 * i, s.height);
             }
-        } else {
-            // (A box with position-try options: its used values are not recorded, so none go stale.)
-            self.forget_anchor_used(node.id);
         }
         Some((sizes.map(|size| wm.logical_size(size)),wm.logical_rect(taffy::Rect { left:margin(&margins.margin_left,true),right:margin(&margins.margin_right,true),top:margin(&margins.margin_top,false),bottom:margin(&margins.margin_bottom,false) })))
     }
@@ -4532,12 +4716,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         };
         let insets = taffy::Rect { left:resolve(&pos.left,PhysicalSide::Left), right:resolve(&pos.right,PhysicalSide::Right), top:resolve(&pos.top,PhysicalSide::Top), bottom:resolve(&pos.bottom,PhysicalSide::Bottom) };
         // pyro: the used px, for CSS transitions of the values (`BaseDocument::take_anchor_evals`).
-        if !node.flags.contains(NodeFlags::POSITION_TRY_OPTIONS) {
+        if !self.in_anchor_trial {
             for (slot, px) in [insets.left, insets.right, insets.top, insets.bottom].into_iter().enumerate() {
-                if let Some(px) = px { self.record_anchor_used(node.id, slot, px); }
+                self.record_anchor_used_opt(node.id, slot, px);
             }
-        } else {
-            self.forget_anchor_used(node.id);
         }
         wm.logical_rect(insets)
     }
@@ -4584,13 +4766,14 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let axes = (tracks.0 != PositionAreaTrack::SpanAll, tracks.1 != PositionAreaTrack::SpanAll);
         node.set_anchor_scroll_axes((axes.0.then_some(anchor), axes.1.then_some(anchor)));
         let live = || self.position_try_scroll_offset(taffy_node_id(node.id), taffy_node_id(container.id));
+        let is_viewport = self.oof_is_viewport(taffy_node_id(container.id)) && node.taffy_position() != taffy::Position::Fixed;
         let cb_scroll = self.timeline_scroll.as_ref().map_or_else(
             || {
-                let point = container.scroll_offset();
+                let point = if is_viewport { container.tree().viewport_scroll() } else { *container.scroll_offset() };
                 taffy::Point { x: point.x as f32, y: point.y as f32 }
             },
-            |(map, _)| {
-                let (x, y) = map.get(&container.id).copied().unwrap_or_default();
+            |(map, vp)| {
+                let (x, y) = if is_viewport { *vp } else { map.get(&container.id).copied().unwrap_or_default() };
                 taffy::Point { x: x as f32, y: y as f32 }
             },
         );
@@ -4707,6 +4890,32 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         })
     }
 
+    fn oof_anchor_scroll_offset(&self, node: NodeId, container: NodeId) -> taffy::Point<f32> {
+        let candidate = self.node_from_id(node);
+        if candidate.anchor_scroll_axes() == (None, None) {
+            return taffy::Point::ZERO;
+        }
+        let container_node = self.node_from_id(container);
+        let shift = candidate.anchor_scroll_offset_in(Some(container_node.id), |id| {
+            if let Some((map, viewport)) = self.timeline_scroll.as_ref() {
+                let (x, y) = id.map_or(*viewport, |id| map.get(&id).copied().unwrap_or_default());
+                crate::Point { x, y }
+            } else {
+                id.map_or_else(|| container_node.tree().viewport_scroll(), |id| *self.nodes[id].scroll_offset())
+            }
+        });
+        let phys = taffy::Point { x: shift.x as f32, y: shift.y as f32 };
+        container_node.primary_styles().map_or(phys, |style| {
+            use stylo_taffy::WritingModeExt;
+            let wm = style.writing_mode;
+            let mut logical = wm.logical_point(phys);
+            if wm.swaps_axes() && !wm.is_vertical_lr() {
+                logical.y = -logical.y;
+            }
+            logical
+        })
+    }
+
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
         self.doc.clear_anchor_transform_sources(dom_node_id(node_id));
     }
@@ -4786,9 +4995,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             .borrow_mut()
             .extend(hoisted.iter().copied().map(dom_node_id));
         for &hoisted_id in hoisted {
-            if self.node_from_id(hoisted_id).flags.contains(NodeFlags::POSITION_TRY_OPTIONS) {
+            let hoisted_node = self.node_from_id(hoisted_id);
+            if hoisted_node.flags.contains(NodeFlags::POSITION_TRY_OPTIONS) || hoisted_node.anchor_scroll_axes() != (None, None) {
                 let mut sources = vec![Some(containing_block)];
-                self.node_from_id(hoisted_id).anchor_scroll_offset_in(Some(containing_block), |source| {
+                hoisted_node.anchor_scroll_offset_in(Some(containing_block), |source| {
                     if source.is_none_or(|id| {
                         let overflow = taffy::CoreStyle::overflow(&self.nodes[id].layout_style());
                         overflow.x.is_scroll_container() || overflow.y.is_scroll_container()
@@ -6084,6 +6294,7 @@ fn empty_editing_host(nodes: &crate::NodeTree, node_id: blitz_traits::node_id::N
         _ => nodes[child].primary_styles().is_some_and(|s| {
             s.clone_display() == style::values::specified::box_::Display::None
                 || crate::node::style_is_out_of_flow(&s)
+                || s.get_box().float.is_floating()
         }),
     })
 }

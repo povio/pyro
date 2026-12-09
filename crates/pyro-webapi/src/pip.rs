@@ -125,6 +125,18 @@ pub(crate) fn attribute_changed(page: &Rc<PageDom>, node: NodeId) {
     }
 }
 
+/// Exits Picture-in-Picture when the document is unloaded (Picture-in-Picture § 5.1).
+pub(crate) fn unload_document(page: &Rc<PageDom>) {
+    if page.dom.borrow().picture_in_picture_element(page.document()).is_none() {
+        return;
+    }
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(s) = realm.scope() else { return };
+    if let Err(error) = MODULE.helper(&s, page, "unload", &[]) {
+        s.report_exception(&error);
+    }
+}
+
 fn node_of<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<impl std::ops::Deref<Target = NodeData> + 's> {
     s.unwrap::<crate::node::Node>(value).ok_or_else(|| JsError::Type("The provided value is not of type 'HTMLVideoElement'.".into()))
 }

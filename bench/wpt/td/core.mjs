@@ -172,7 +172,7 @@ async function actions(env, sources) {
   for (const s of sources) {
     if (s.type !== 'pointer') continue;
     if (s.parameters?.pointerType === 'touch') {
-      if (!touchState.has(s.id)) touchState.set(s.id, { id: touchState.size, x: 0, y: 0, down: false });
+      if (!touchState.has(s.id)) touchState.set(s.id, { id: touchState.size, x: 0, y: 0, down: false, radiusX: 1, radiusY: 1, force: 0.5 });
       touches.set(s, touchState.get(s.id));
     } else {
       // Click count, as Chrome's WebDriver counts it: a press of the same button at the same spot within 500 ms of the
@@ -187,7 +187,9 @@ async function actions(env, sources) {
       pointers.set(s, devices.get(s.id));
     }
   }
-  const points = () => [...touchState.values()].filter((t) => t.down).map((t) => ({ x: t.x, y: t.y, id: t.id }));
+  const points = () => [...touchState.values()].filter((t) => t.down).map((t) => ({
+    x: t.x, y: t.y, id: t.id, radiusX: t.radiusX, radiusY: t.radiusY, force: t.force,
+  }));
   // A pointer event over CDP (a pen, or a mouse button Playwright's mouse has not).
   const cdp = async (dev, pen, type, a, x, y, button, extra = {}) => {
     const buttons = [...dev.buttons].reduce((m, b) => m | (BUTTON_BITS[b] ?? 0), 0);
@@ -207,6 +209,8 @@ async function actions(env, sources) {
   for (let i = 0; i < ticks; i++) {
     let wait = 0;
     const moves = [];
+    let hasDown = false;
+    const ups = [];
     for (const s of sources) {
       const a = s.actions[i];
       if (!a) continue;
@@ -229,18 +233,19 @@ async function actions(env, sources) {
         return { x: at.x, y: at.y };
       };
       if (tp && (a.type === 'pointerMove' || a.type === 'pointerDown' || a.type === 'pointerUp' || a.type === 'pointerCancel')) {
+        if (a.width !== undefined) tp.radiusX = a.width / 2;
+        if (a.height !== undefined) tp.radiusY = a.height / 2;
+        if (a.pressure !== undefined) tp.force = a.pressure;
         if (a.type === 'pointerMove') {
           const t = await target(), d = a.duration ?? 0;
           if (tp.down) moves.push({ tp, from: { x: tp.x, y: tp.y }, to: t, d });
           else { tp.x = t.x; tp.y = t.y; }
           wait = Math.max(wait, d);
         } else if (a.type === 'pointerDown') {
-          if (!tp.down) { tp.down = true; await touch('touchStart', points()); }
+          if (!tp.down) { tp.down = true; hasDown = true; }
         } else if (a.type === 'pointerUp') {
           if (tp.down) {
-            // The released touch alone; none at all when it was the last one.
-            const rest = points().filter((p) => p.id !== tp.id);
-            await touch('touchEnd', rest.length ? [{ x: tp.x, y: tp.y, id: tp.id }] : []);
+            ups.push({ x: tp.x, y: tp.y, id: tp.id, radiusX: tp.radiusX, radiusY: tp.radiusY, force: tp.force });
             tp.down = false;
           }
         } else if (points().length) {
@@ -306,6 +311,7 @@ async function actions(env, sources) {
           throw new Error(`testdriver: action ${a.type} is not supported`);
       }
     }
+    if (hasDown) await touch('touchStart', points());
     if (moves.length) {
       const d = Math.max(...moves.map((m) => m.d));
       const steps = Math.max(1, Math.round(d / 16));
@@ -319,6 +325,10 @@ async function actions(env, sources) {
         if (k < steps) await sleep(d / steps);
       }
       wait = Math.max(0, wait - (d - d / steps));
+    }
+    if (ups.length) {
+      const rest = points();
+      await touch('touchEnd', rest.length ? ups : []);
     }
     if (wait) await sleep(wait);
   }
@@ -339,20 +349,109 @@ function serial(ctx, run, page = ctx.page) {
   return mine;
 }
 
+async function findPopupFrame(ctx, href, token) {
+  const flatFrames = (node, out = []) => {
+    out.push(node.frame);
+    for (const c of node.childFrames ?? []) flatFrames(c, out);
+    return out;
+  };
+  for (const p of ctx.context.pages()) {
+    if (p === ctx.page) continue;
+    const session = await ctx.sessionOf(p).catch(() => null);
+    if (!session) continue;
+    const ft = await session.send('Page.getFrameTree').catch(() => null);
+    if (!ft?.frameTree) continue;
+    const frames = flatFrames(ft.frameTree);
+    const matches = frames.filter((f) => f.parentId && f.url === href);
+    if (!matches.length) continue;
+    let target = matches[0];
+    if (matches.length > 1 && token) {
+      const ctxs = [];
+      const onCtx = (e) => ctxs.push(e.context);
+      session.on('Runtime.executionContextCreated', onCtx);
+      await session.send('Runtime.disable').catch(() => {});
+      await session.send('Runtime.enable').catch(() => {});
+      await sleep(10);
+      session.off('Runtime.executionContextCreated', onCtx);
+      for (const m of matches) {
+        const dc = ctxs.find((c) => c.auxData?.isDefault && c.auxData?.frameId === m.id);
+        if (!dc) continue;
+        const r = await session.send('Runtime.evaluate', { contextId: dc.id, expression: 'window.__pyroTdPopupToken ?? null', returnByValue: true }).catch(() => null);
+        if (r?.result?.value === token) { target = m; break; }
+      }
+    }
+    const byId = new Map(frames.map((f) => [f.id, f]));
+    let map = IDENTITY;
+    for (let cur = target; cur?.parentId; cur = byId.get(cur.parentId)) {
+      const owner = await session.send('DOM.getFrameOwner', { frameId: cur.id }).catch(() => null);
+      if (!owner?.backendNodeId) break;
+      const resolved = await session.send('DOM.resolveNode', { backendNodeId: owner.backendNodeId }).catch(() => null);
+      if (!resolved?.object?.objectId) break;
+      const res = await session.send('Runtime.callFunctionOn', {
+        objectId: resolved.object.objectId,
+        functionDeclaration: `function () { return (${measureFrameElement.toString()})(this); }`,
+        returnByValue: true,
+      }).catch(() => null);
+      if (res?.result?.value) map = compose(res.result.value, map);
+    }
+    return { session, map };
+  }
+  return null;
+}
+
 const keyboardOf = (ctx) => keyboard(ctx.page, ctx.session, ctx.shared('kbd-held', () => new Set()));
 
 export const commands = {
   click: (ctx, c) => serial(ctx, async () => {
-    if (c.at.window) {
-      // An element of a popup this page opened (testdriver-vendor.js `center`): click in that page's viewport.
-      const page = await ctx.windowPage({ window: c.at.window });
-      if (!page) throw new Error('no such window');
-      await page.mouse.click(c.at.x, c.at.y);
+    if (c.popupFrameHref) {
+      const target = await findPopupFrame(ctx, c.popupFrameHref, c.popupFrameToken);
+      if (!target) throw new Error('no such popup frame');
+      const at = apply(target.map, c.at.x, c.at.y);
+      await target.session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+      await target.session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
       return;
     }
-    const m = c.at.frame === undefined ? await ctx.off() : await frameMap(await markedFrame(ctx.page, c.at.frame));
+    const page = c.at.window ? await ctx.windowPage({ window: c.at.window }) : ctx.page;
+    if (!page) throw new Error('no such window');
+    if (c.at.frame === undefined) {
+      let at = { x: c.at.x, y: c.at.y };
+      if (!c.at.window && ctx.frame && ctx.frame !== page.mainFrame()) {
+        at = apply(await ctx.off(), at.x, at.y);
+      }
+      await page.mouse.click(at.x, at.y);
+      return;
+    }
+    const m = await frameMap(await markedFrame(page, c.at.frame));
     const at = apply(m, c.at.x, c.at.y);
-    await ctx.page.mouse.click(at.x, at.y);
+    await page.mouse.click(at.x, at.y);
+  }),
+  set_files: (ctx, c) => serial(ctx, async () => {
+    const id = String(c.id).replace(/[^\w-]/g, '');
+    const session = await ctx.session();
+    const found = await session.send('Runtime.evaluate', {
+      expression: `(() => {
+        const sel = '[data-pyro-td-file="${id}"]';
+        const search = (doc) => {
+          const el = doc.querySelector(sel);
+          if (el) return el;
+          for (const f of doc.querySelectorAll('iframe, frame')) {
+            let d = null;
+            try { d = f.contentDocument; } catch {}
+            const found = d && search(d);
+            if (found) return found;
+          }
+          return null;
+        };
+        return search(document);
+      })()`,
+    });
+    const objectId = found.result?.objectId;
+    if (!objectId) throw new Error('testdriver: no such file input');
+    try {
+      await session.send('DOM.setFileInputFiles', { objectId, files: c.files });
+    } finally {
+      await session.send('Runtime.releaseObject', { objectId }).catch(() => {});
+    }
   }),
   send_keys: (ctx, c) => serial(ctx, async () => {
     await ctx.off();

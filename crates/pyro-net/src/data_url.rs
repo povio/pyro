@@ -25,6 +25,20 @@ pub fn parse_str(s: &str) -> Option<(String, Bytes)> {
     Some((url.mime_type().to_string(), Bytes::from(body)))
 }
 
+/// [`parse_str`] from an unparsed `data:` URL string preserving ASCII tabs and newlines in a
+/// non-base64 payload (`body` after `,`, before any `#` fragment).
+pub fn parse_raw_str(s: &str) -> Option<(String, Bytes)> {
+    let url = DataUrl::process(s).ok()?;
+    let (header, rest) = s.split_once(',')?;
+    if header.trim_end().to_ascii_lowercase().ends_with(";base64") {
+        let (body, _fragment) = url.decode_to_vec().ok()?;
+        return Some((url.mime_type().to_string(), Bytes::from(body)));
+    }
+    let payload = rest.split_once('#').map_or(rest, |(b, _)| b);
+    let body = percent_encoding::percent_decode_str(payload).collect::<Vec<u8>>();
+    Some((url.mime_type().to_string(), Bytes::from(body)))
+}
+
 /// The body of a `data:` URL whose header ends in `;base64` and whose body is base64 as an
 /// encoder writes it (whole quads of the alphabet, `=` padding only at the end): decoded in one
 /// pass, several times the speed of the forgiving decoder, which takes every other URL (white
@@ -71,6 +85,9 @@ mod tests {
         let (mime, bytes) = parse_str("data:not-a-type,one?two#three").unwrap();
         assert_eq!(mime, "text/plain;charset=US-ASCII");
         assert_eq!(bytes.as_ref(), b"one?two");
+        let (mime, bytes) = parse_raw_str("data:text/html,\n<img src='http://h.test/gr\neen.png?<'>#frag").unwrap();
+        assert_eq!(mime, "text/html");
+        assert_eq!(bytes.as_ref(), b"\n<img src='http://h.test/gr\neen.png?<'>");
     }
 
     /// The one-pass decoder gives what the forgiving one does wherever it answers, and leaves

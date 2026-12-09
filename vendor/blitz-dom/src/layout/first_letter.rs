@@ -244,7 +244,23 @@ pub(super) fn origin(
         // pyro: an inline split around block-level boxes (`NodeFlags::IS_SPLIT_INLINE`) holds the
         // anonymous blocks of its pieces in the block it is in: its first line is that block's.
         let split = node.is_split_inline();
-        if let Some(style) = eager_pseudo(node, pseudo).filter(|_| !split) {
+        let sampled = node.element_data().and_then(|e| match pseudo {
+            PseudoElement::FirstLetter => e.sampled_first_letter(),
+            PseudoElement::FirstLine => e.sampled_first_line(),
+            _ => None,
+        });
+        let eager = eager_pseudo(node, pseudo);
+        let style = match (eager, sampled) {
+            (Some(base), Some(block)) => node
+                .primary_styles()
+                .and_then(|primary| doc.animated_pseudo_style(node, pseudo, &primary, Some(&base), block))
+                .or(Some(base)),
+            (None, Some(block)) => node
+                .primary_styles()
+                .and_then(|primary| doc.animated_pseudo_style(node, pseudo, &primary, None, block)),
+            (base, None) => base,
+        };
+        if let Some(style) = style.filter(|_| !split) {
             // A floated first letter is not supported. pyro: an initial letter is (its
             // `float` does not apply).
             let applies = is_block_container(display);

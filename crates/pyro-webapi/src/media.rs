@@ -86,6 +86,8 @@ const NOT_ALLOWED: &str =
     "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD";
 /// Chrome's periodic `timeupdate` interval.
 const TIMEUPDATE_MS: f64 = 250.0;
+/// Delay without network progress before firing HTML `stalled` and setting `:stalled`.
+const STALL_MS: u64 = 2500;
 
 /// Where a load's media data comes from.
 enum Resource {
@@ -152,6 +154,9 @@ struct MediaState {
     /// The fetch in flight; dropping it cancels the request.
     fetch: Option<MediaFetchHandle>,
     fetching: bool,
+    stalled: bool,
+    stall_timer: Option<u64>,
+    stall_serial: u32,
     timer: Option<u64>,
     timer_serial: u32,
     /// HTML "delaying-the-load-event flag".
@@ -199,6 +204,10 @@ struct MediaState {
     audio_bytes: Option<Bytes>,
     /// Official playback position timestamp frozen within a single JS entry turn for MediaStream elements.
     stream_turn_now: Option<(u64, f64)>,
+    /// Prefix bytes accumulated across sequential 206 Partial Content range responses for this load.
+    range_buf: Vec<u8>,
+    /// `(opaque, clean)` of the first response of this load: mixed opaque/non-opaque range responses fail.
+    range_mode: Option<(bool, bool)>,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -254,6 +263,9 @@ impl Default for MediaState {
             suspended: None,
             fetch: None,
             fetching: false,
+            stalled: false,
+            stall_timer: None,
+            stall_serial: 0,
             timer: None,
             timer_serial: 0,
             delaying_load: false,
@@ -277,11 +289,27 @@ impl Default for MediaState {
             response_clean: true,
             audio_bytes: None,
             stream_turn_now: None,
+            range_buf: Vec::new(),
+            range_mode: None,
         }
     }
 }
 
+fn is_extreme_rate(rate: f64) -> bool {
+    rate != 0.0 && (rate <= 0.0625 || rate >= 16.0)
+}
+
 impl MediaState {
+    fn css_state(&self) -> pyro_dom::dom::MediaCssState {
+        pyro_dom::dom::MediaCssState {
+            paused: self.paused,
+            seeking: self.seeking,
+            buffering: !self.paused && self.network == NETWORK_LOADING && self.ready <= HAVE_CURRENT_DATA,
+            stalled: !self.paused && self.stalled && self.ready <= HAVE_CURRENT_DATA,
+            muted: if is_extreme_rate(self.rate) { Some(true) } else { self.muted },
+        }
+    }
+
     /// The current playback position at document time `now`.
     fn position_at(&self, now: f64) -> f64 {
         match self.clock {
@@ -398,8 +426,16 @@ fn with<R>(page: &PageDom, node: NodeId, f: impl FnOnce(&mut MediaState) -> R) -
     } else {
         Vec::new()
     };
-    let result = f(elements.entry(node).or_default());
+    let entry = elements.entry(node).or_default();
+    let before = entry.css_state();
+    let result = f(entry);
+    let after = entry.css_state();
     drop(elements);
+    if before != after {
+        if let Ok(mut dom) = page.dom.try_borrow_mut() {
+            dom.set_media_css_state(node, after);
+        }
+    }
     for attachment in detached {
         attachment.detach();
     }
@@ -452,9 +488,10 @@ fn is_video(page: &PageDom, node: NodeId) -> bool {
 }
 
 fn muted(page: &PageDom, node: NodeId) -> bool {
-    match peek(page, node, |st| st.muted) {
-        Some(m) => m,
-        None => attr(page, node, "muted"),
+    match peek(page, node, |st| (st.muted, is_extreme_rate(st.rate))) {
+        (_, true) => true,
+        (Some(m), false) => m,
+        (None, false) => attr(page, node, "muted"),
     }
 }
 
@@ -545,9 +582,10 @@ pub fn refresh_frame_rendered(page: &Rc<PageDom>) {
 /// autoplay check, which Chrome gates by the same flag).
 pub(crate) fn autoplay_allowed(page: &PageDom) -> bool {
     static NO_GESTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    page.has_sticky_activation()
-        || *NO_GESTURE
-            .get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required"))
+    page.autoplay_policy_allowed()
+        && (page.has_sticky_activation()
+            || *NO_GESTURE
+                .get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required")))
 }
 
 /// Sets the element's delaying-the-load-event flag.
@@ -1038,15 +1076,18 @@ fn notify_playing(page: &Rc<PageDom>, node: NodeId, generation: u32) {
 /// HTML "media element load algorithm".
 fn load(page: &Rc<PageDom>, node: NodeId) {
     let t = now(page);
-    let (network, generation, old_timer, old_fetch) = with(page, node, |st| {
+    let (network, generation, old_timer, old_stall, old_fetch) = with(page, node, |st| {
         st.generation = st.generation.wrapping_add(1);
         st.fold(t);
         st.timer_serial = st.timer_serial.wrapping_add(1);
+        st.stall_serial = st.stall_serial.wrapping_add(1);
+        st.stalled = false;
         st.fetching = false;
         st.suspended = None;
-        (st.network, st.generation, st.timer.take(), st.fetch.take())
+        (st.network, st.generation, st.timer.take(), st.stall_timer.take(), st.fetch.take())
     });
     drop(old_fetch);
+    clear_stall_timer(page, old_stall);
     if let Some(attachment) = with(page, node, |st| st.mse.take()) {
         attachment.detach();
     }
@@ -1139,17 +1180,25 @@ fn resource_selection(page: &Rc<PageDom>, node: NodeId) {
         st.generation
     });
     set_delaying(page, node, true);
-    queue(page, node, generation, move |page| {
+    // "Await a stable state" is the microtask checkpoint after the running script, not a task: the
+    // synchronous section of the algorithm (the empty check, the `<source>` candidate loop and its
+    // pointer) runs there, so a later script already sees its result (WPT resource-selection-*).
+    let weak = Rc::downgrade(page);
+    removed_at_stable_state(page, move || {
+        let Some(page) = weak.upgrade() else { return };
+        if page.is_disposed() || peek(&page, node, |st| st.generation) != generation {
+            return;
+        }
         // After "await a stable state" the element's `loading` is what script left it as: a
         // `src` set before `loading=lazy` in one task is a lazy element too (WPT
         // video-loading-lazy-below-viewport-load-event). An element the lazy load check let go
         // is not deferred again.
-        if !approved && defer_lazy(page, node) {
-            with(page, node, |st| st.network = NETWORK_EMPTY);
-            set_delaying(page, node, false);
+        if !approved && defer_lazy(&page, node) {
+            with(&page, node, |st| st.network = NETWORK_EMPTY);
+            set_delaying(&page, node, false);
             return;
         }
-        select(page, node, generation)
+        select(&page, node, generation)
     });
 }
 
@@ -1454,6 +1503,8 @@ fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: R
 struct Seek {
     start: u64,
     count: u8,
+    appending: bool,
+    hops: u8,
 }
 
 fn start_fetch(
@@ -1464,7 +1515,13 @@ fn start_fetch(
     source: Option<NodeId>,
     seek: Seek,
 ) {
-    with(page, node, |st| st.fetching = true);
+    with(page, node, |st| {
+        st.fetching = true;
+        if seek.start == 0 && !seek.appending {
+            st.range_buf.clear();
+            st.range_mode = None;
+        }
+    });
     update_pin(page, node);
     let weak = Rc::downgrade(page);
     let done = move |result: Result<MediaResponse, String>| {
@@ -1477,7 +1534,7 @@ fn start_fetch(
     match resource {
         Resource::Bytes(body) => {
             let response =
-                MediaResponse { status: 200, mime: String::new(), body: body.to_vec(), partial: None, clean: true };
+                MediaResponse { status: 200, mime: String::new(), body: body.to_vec(), partial: None, clean: true, opaque: false };
             page.post_task(Box::new(move || done(Ok(response))));
         }
         Resource::Unreadable | Resource::MediaSourceHandle(_) => {
@@ -1504,6 +1561,7 @@ fn start_fetch(
                     body: bytes.to_vec(),
                     partial: None,
                     clean: true,
+                    opaque: false,
                 })
                 .ok_or_else(|| "revoked or unknown blob URL".to_owned());
             page.post_task(Box::new(move || done(result)));
@@ -1517,16 +1575,93 @@ fn start_fetch(
                 limit: media_format::PREFIX_LIMIT,
                 enough: media_format::prefix_enough,
             };
-            let request = MediaRequest { url, video: is_video(page, node), crossorigin, part };
+            let weak_prog = Rc::downgrade(page);
+            let on_progress: Rc<dyn Fn()> = Rc::new(move || {
+                let Some(page) = weak_prog.upgrade() else { return };
+                if page.is_disposed() {
+                    return;
+                }
+                let active = with(&page, node, |st| {
+                    if st.generation != generation || !st.fetching || st.network != NETWORK_LOADING {
+                        return false;
+                    }
+                    st.stalled = false;
+                    true
+                });
+                if active {
+                    arm_stall_timer(&page, node, generation);
+                }
+            });
+            let request = MediaRequest {
+                url,
+                video: is_video(page, node),
+                crossorigin,
+                part,
+                on_progress: Some(on_progress),
+            };
             match page.hooks() {
                 Some(hooks) => {
                     let handle = hooks.fetch_media(request, Box::new(done));
                     with(page, node, |st| st.fetch = handle);
+                    arm_stall_timer(page, node, generation);
                 }
                 None => page.post_task(Box::new(move || done(Err("no resource loader".into())))),
             }
         }
     }
+}
+
+fn clear_stall_timer(page: &PageDom, timer: Option<u64>) {
+    if let (Some(id), Some(hooks)) = (timer, page.hooks()) {
+        hooks.clear_media_timer(id);
+    }
+}
+
+fn arm_stall_timer(page: &Rc<PageDom>, node: NodeId, generation: u32) {
+    let (old_timer, serial) = with(page, node, |st| {
+        st.stall_serial = st.stall_serial.wrapping_add(1);
+        (st.stall_timer.take(), st.stall_serial)
+    });
+    clear_stall_timer(page, old_timer);
+    let Some(hooks) = page.hooks() else { return };
+    let weak = Rc::downgrade(page);
+    let timer_id = hooks.set_media_timer(
+        std::time::Duration::from_millis(STALL_MS),
+        Box::new(move || {
+            let Some(page) = weak.upgrade() else { return };
+            if page.is_disposed() {
+                return;
+            }
+            let fire_stalled = with(&page, node, |st| {
+                if st.generation != generation
+                    || st.stall_serial != serial
+                    || !st.fetching
+                    || st.network != NETWORK_LOADING
+                {
+                    return false;
+                }
+                st.stall_timer = None;
+                st.stalled = true;
+                true
+            });
+            if fire_stalled {
+                queue(&page, node, generation, move |page| {
+                    if peek(&page, node, |st| st.stalled && st.network == NETWORK_LOADING) {
+                        fire(&page, node, generation, "stalled");
+                    }
+                });
+            }
+        }),
+    );
+    let unused = with(page, node, |st| {
+        if st.generation == generation && st.stall_serial == serial && st.fetching {
+            st.stall_timer = timer_id;
+            None
+        } else {
+            timer_id
+        }
+    });
+    clear_stall_timer(page, unused);
 }
 
 /// The fetch of the current load finished.
@@ -1539,10 +1674,14 @@ fn fetched(
     result: Result<MediaResponse, String>,
 ) {
     // Dropping the fetch stops a transfer cut short.
-    with(page, node, |st| {
+    let old_stall = with(page, node, |st| {
         st.fetching = false;
         st.fetch = None;
+        st.stalled = false;
+        st.stall_serial = st.stall_serial.wrapping_add(1);
+        st.stall_timer.take()
     });
+    clear_stall_timer(page, old_stall);
     update_pin(page, node);
     if result.as_ref().is_ok_and(|r| !r.clean) {
         with(page, node, |st| st.response_clean = false);
@@ -1552,22 +1691,98 @@ fn fetched(
         // A server that ignored the `Range` answers 200 from the start.
         Ok(r) if seek.start > 0 && r.status != 206 => Err(FORMAT_ERROR),
         Ok(r) if (200..300).contains(&r.status) && !r.body.is_empty() => {
-            match media_format::probe_part(&r.body, r.partial.map(|p| p.total), seek.start) {
-                PartProbe::Done(probe) => {
-                    // From the start of the resource: what frames decode from.
-                    if seek.start == 0 {
-                        body = Some((r.body, r.clean));
+            let mode = (r.opaque, r.clean);
+            let mode_ok = with(page, node, |st| *st.range_mode.get_or_insert(mode) == mode);
+            if !mode_ok {
+                with(page, node, |st| st.range_buf.clear());
+                Err(FORMAT_ERROR)
+            } else if seek.appending || (seek.start == 0 && r.status == 206) {
+                let (buf, buf_len) = with(page, node, |st| {
+                    let take = media_format::PREFIX_LIMIT.saturating_sub(st.range_buf.len()).min(r.body.len());
+                    st.range_buf.extend_from_slice(&r.body[..take]);
+                    (st.range_buf.clone(), st.range_buf.len())
+                });
+                match media_format::probe_part(&buf, r.partial.map(|p| p.total), 0) {
+                    PartProbe::Done(Ok(info)) => {
+                        with(page, node, |st| st.range_buf.clear());
+                        body = Some((buf, r.clean));
+                        Ok(info)
                     }
-                    probe.map_err(|e| e.message())
+                    PartProbe::Done(Err(e)) => {
+                        if r.status == 206
+                            && r.partial.and_then(|p| p.total).is_none_or(|t| (buf_len as u64) < t)
+                            && buf_len < media_format::PREFIX_LIMIT
+                            && seek.hops < 16
+                        {
+                            let url = peek(page, node, |st| st.current_src.clone());
+                            let next = Seek {
+                                start: buf_len as u64,
+                                count: seek.count,
+                                appending: true,
+                                hops: seek.hops + 1,
+                            };
+                            start_fetch(page, node, generation, Resource::Url(url), source, next);
+                            return;
+                        }
+                        with(page, node, |st| st.range_buf.clear());
+                        Err(e.message())
+                    }
+                    PartProbe::Seek(offset) if seek.count < media_format::MAX_SEEKS => {
+                        with(page, node, |st| st.range_buf.clear());
+                        let url = peek(page, node, |st| st.current_src.clone());
+                        let next = Seek {
+                            start: offset,
+                            count: seek.count + 1,
+                            appending: false,
+                            hops: seek.hops + 1,
+                        };
+                        start_fetch(page, node, generation, Resource::Url(url), source, next);
+                        return;
+                    }
+                    PartProbe::Seek(_) => {
+                        with(page, node, |st| st.range_buf.clear());
+                        Err(media_format::ProbeError::Unrecognized.message())
+                    }
                 }
-                // An MP4 with its `moov` after the media data.
-                PartProbe::Seek(offset) if seek.count < media_format::MAX_SEEKS => {
-                    let url = peek(page, node, |st| st.current_src.clone());
-                    let next = Seek { start: seek.start.saturating_add(offset), count: seek.count + 1 };
-                    start_fetch(page, node, generation, Resource::Url(url), source, next);
-                    return;
+            } else {
+                let received = r.body.len() as u64;
+                match media_format::probe_part(&r.body, r.partial.map(|p| p.total), seek.start) {
+                    PartProbe::Done(probe) => {
+                        if probe.is_err()
+                            && r.status == 206
+                            && seek.count < media_format::MAX_SEEKS
+                            && r.partial.and_then(|p| p.total).is_some_and(|t| seek.start.saturating_add(received) < t)
+                        {
+                            let url = peek(page, node, |st| st.current_src.clone());
+                            let next = Seek {
+                                start: seek.start.saturating_add(received),
+                                count: seek.count + 1,
+                                appending: false,
+                                hops: seek.hops + 1,
+                            };
+                            start_fetch(page, node, generation, Resource::Url(url), source, next);
+                            return;
+                        }
+                        // From the start of the resource: what frames decode from.
+                        if seek.start == 0 {
+                            body = Some((r.body, r.clean));
+                        }
+                        probe.map_err(|e| e.message())
+                    }
+                    // An MP4 with its `moov` after the media data.
+                    PartProbe::Seek(offset) if seek.count < media_format::MAX_SEEKS => {
+                        let url = peek(page, node, |st| st.current_src.clone());
+                        let next = Seek {
+                            start: seek.start.saturating_add(offset),
+                            count: seek.count + 1,
+                            appending: false,
+                            hops: seek.hops + 1,
+                        };
+                        start_fetch(page, node, generation, Resource::Url(url), source, next);
+                        return;
+                    }
+                    PartProbe::Seek(_) => Err(media_format::ProbeError::Unrecognized.message()),
                 }
-                PartProbe::Seek(_) => Err(media_format::ProbeError::Unrecognized.message()),
             }
         }
         _ => Err(FORMAT_ERROR),
@@ -1822,8 +2037,10 @@ fn past_current_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
             return;
         }
         // HTML: autoplay once enough data is there (deferred while prerendering).
-        let autoplay =
-            peek(page, node, |st| st.can_autoplay && st.paused) && attr(page, node, "autoplay") && may_play(page, node);
+        let autoplay = peek(page, node, |st| st.can_autoplay && st.paused)
+            && attr(page, node, "autoplay")
+            && may_play(page, node)
+            && !page.automatic_features_sandboxed();
         if autoplay {
             let start_autoplay = move |page: &Rc<PageDom>| {
                 if !peek(page, node, |st| st.can_autoplay && st.paused) || !attr(page, node, "autoplay") {
@@ -2072,12 +2289,34 @@ impl PageDom {
 
 /// Asks the embedder for an animation frame when `node` has frame
 /// callbacks waiting and may present a new frame.
-fn want_frame(page: &PageDom, node: NodeId) {
+pub(crate) fn want_frame(page: &PageDom, node: NodeId) {
     if peek(page, node, |st| !st.frame_callbacks.is_empty()) {
         if let Some(hooks) = page.hooks() {
             hooks.request_animation_frame();
         }
     }
+}
+
+/// Returns all playing video elements on `page` with their current presented frame key.
+pub(crate) fn active_video_nodes(page: &PageDom) -> Vec<(NodeId, f64)> {
+    let nodes: Vec<NodeId> = {
+        let Ok(elements) = page.media.elements.try_borrow() else {
+            return Vec::new();
+        };
+        elements
+            .iter()
+            .filter(|(_, st)| !st.paused && st.ready >= HAVE_CURRENT_DATA && st.video != (0, 0))
+            .map(|(&n, _)| n)
+            .collect()
+    };
+    let now = page.document_now_ms();
+    nodes
+        .into_iter()
+        .map(|n| {
+            let key = presented_frame(page, n, now).map(|(k, _, _)| k).unwrap_or(0.0);
+            (n, key)
+        })
+        .collect()
 }
 
 /// What a video presents now: a key that changes with the frame (its index,
@@ -2236,6 +2475,15 @@ pub(crate) fn mse_time_ranges<'s>(s: &Scope<'s>, flat: Value<'s>) -> JsResult<Va
 
 pub(crate) fn mse_update_time_ranges<'s>(s: &Scope<'s>, tr: Value<'s>, flat: Value<'s>) -> JsResult<Value<'s>> {
     MODULE.helper(s, &crate::target::page_of(s)?, "updateTimeRanges", &[tr, flat])
+}
+
+pub(crate) fn non_mse_has_track(page: &PageDom, node: NodeId, is_video: bool) -> Option<bool> {
+    peek(page, node, |st| {
+        if st.mse.is_some() {
+            return None;
+        }
+        Some(st.ready >= HAVE_METADATA && if is_video { st.video != (0, 0) } else { st.audio })
+    })
 }
 
 /// What `captureStream()` (media_stream.js) can capture from a media element now: bit 0 an audio

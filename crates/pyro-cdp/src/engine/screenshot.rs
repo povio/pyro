@@ -872,6 +872,7 @@ impl EngineHost {
             active: s.active,
             visited_urls: self.thread.browser.visited_urls(pid),
             vertical_scroll_disabled: s.vertical_scroll_disabled,
+            navigation_urls: s.navigation_urls,
             background: self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override),
             canvases: s
                 .canvases

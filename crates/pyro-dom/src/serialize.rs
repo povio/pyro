@@ -5,7 +5,7 @@
 use markup5ever::{local_name, ns};
 
 use crate::dom::Dom;
-use crate::error::DomResult;
+use crate::error::{DomError, DomErrorKind, DomResult};
 use crate::node::{shadow_flags, ElementData, NodeId, NodeKind, ShadowRootMode, NIL};
 
 /// Which shadow trees `getHTML` includes.
@@ -192,6 +192,8 @@ impl XmlNamespaces {
             self.declare(out, "", uri);
         } else if let Some(local) = local_default.filter(|_| !skip_default) {
             self.bind("", local);
+        } else if prefix.is_empty() && inherited_default.is_none() && uri.is_empty() {
+            self.bind("", "");
         }
         if declare_prefix {
             self.declare(out, &prefix, uri);
@@ -266,7 +268,7 @@ impl Dom {
     /// `XMLSerializer.serializeToString` with scoped namespace fixup.
     pub fn xml_serialize(&self, id: NodeId) -> DomResult<String> {
         let root = self.check(id)?;
-        Ok(self.xml_serialize_idx(root))
+        self.xml_serialize_idx(root, false)
     }
 
     /// `innerHTML` of an element of an XML document (DOM Parsing "fragment serializing" with the
@@ -283,13 +285,16 @@ impl Dom {
         };
         let mut out = String::new();
         for k in self.child_idx_iter(src).collect::<Vec<_>>() {
-            out.push_str(&self.xml_serialize_idx(k));
+            out.push_str(&self.xml_serialize_idx(k, true)?);
         }
         Ok(out)
     }
 
     /// [`Dom::xml_serialize`] of node index `root`.
-    fn xml_serialize_idx(&self, root: u32) -> String {
+    fn xml_serialize_idx(&self, root: u32, require_well_formed: bool) -> DomResult<String> {
+        let is_xml_char = |c: char| -> bool {
+            matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+        };
         enum Step {
             Enter(u32),
             Close(String),
@@ -309,6 +314,12 @@ impl Dom {
                 Step::PopScope(len) => namespaces.bindings.truncate(len),
                 Step::Enter(n) => match &self.n(n).kind {
                     NodeKind::Element(e) => {
+                        if require_well_formed && e.name.local.contains(':') {
+                            return Err(DomError::new(
+                                DomErrorKind::InvalidState,
+                                "Element local name cannot contain ':' in well-formed XML.",
+                            ));
+                        }
                         let scope_len = namespaces.bindings.len();
                         let tag = namespaces.start_tag(&mut out, e);
                         let src = if e.template_contents() != NIL { e.template_contents() } else { n };
@@ -336,7 +347,15 @@ impl Dom {
                             stack.push(Step::Enter(k));
                         }
                     }
-                    NodeKind::Text(s) => xml_escape(&mut out, s, false),
+                    NodeKind::Text(s) => {
+                        if require_well_formed && !s.chars().all(is_xml_char) {
+                            return Err(DomError::new(
+                                DomErrorKind::InvalidState,
+                                "Text node contains characters that are not valid in XML.",
+                            ));
+                        }
+                        xml_escape(&mut out, s, false);
+                    }
                     NodeKind::CData(s) => {
                         out.push_str("<![CDATA[");
                         out.push_str(s);
@@ -383,7 +402,7 @@ impl Dom {
                 },
             }
         }
-        out
+        Ok(out)
     }
 
     /// `getHTML({serializableShadowRoots, shadowRoots})` on an element or

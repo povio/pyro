@@ -59,6 +59,8 @@ pub enum EventInterface {
     ContentVisibilityAutoStateChangeEvent,
     /// HTML-in-Canvas `paint` (`crate::html_in_canvas`).
     CanvasPaintEvent,
+    /// HTML-in-Canvas `elementgeometryupdate` (`crate::html_in_canvas`).
+    ElementGeometryUpdateEvent,
     /// CSS Scroll Snap 2 `scrollsnapchange` / `scrollsnapchanging`.
     SnapEvent,
     /// Made in JS on first use (`crate::editing_globals`): natively an
@@ -117,6 +119,8 @@ pub struct EventFields {
     pub(crate) activation: Option<Persistent>,
     /// `UIEvent.view` given to a constructor or init method (a Window).
     pub view: Option<Persistent>,
+    /// `UIEvent.sourceCapabilities` given to a constructor (an InputDeviceCapabilities).
+    pub source_capabilities: Option<Persistent>,
     pub screen_x: f64,
     pub screen_y: f64,
     pub client_x: f64,
@@ -533,6 +537,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         EventInterface::CommandEvent => s.wrap::<CommandEvent>(d, Some(key)),
         EventInterface::InterestEvent => s.wrap::<InterestEvent>(d, Some(key)),
         EventInterface::CanvasPaintEvent => s.wrap::<CanvasPaintEvent>(d, Some(key)),
+        EventInterface::ElementGeometryUpdateEvent => s.wrap::<ElementGeometryUpdateEvent>(d, Some(key)),
         EventInterface::SnapEvent => s.wrap::<SnapEvent>(d, Some(key)),
         EventInterface::ContentVisibilityAutoStateChangeEvent => {
             s.wrap::<ContentVisibilityAutoStateChangeEvent>(d, Some(key))
@@ -724,8 +729,19 @@ fn fill_none<'s>(_: &Scope<'s>, _: &mut EventFields, _: Option<Object<'s>>) -> J
     Ok(())
 }
 
-fn fill_ui<'s>(_: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_ui<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
     f.detail = get_num(init, "detail", 0.0)?;
+    if let Some(o) = init {
+        let sc = o.get_atom("sourceCapabilities")?;
+        if !sc.is_nullish() {
+            if s.unwrap::<InputDeviceCapabilities>(sc).is_none() {
+                return Err(JsError::Type(
+                    "Failed to construct event: member sourceCapabilities is not of type InputDeviceCapabilities.".into(),
+                ));
+            }
+            f.source_capabilities = Some(Persistent::new(s, sc));
+        }
+    }
     Ok(())
 }
 
@@ -1336,6 +1352,41 @@ impl JsClass for CustomEvent {
     }
 }
 
+/// `InputDeviceCapabilities` (WICG Input Device Capabilities).
+#[derive(Clone, Copy, Default)]
+pub struct InputDeviceCapabilitiesData {
+    pub fires_touch_events: bool,
+    pub pointer_movement_scrolls: bool,
+}
+
+pub struct InputDeviceCapabilities;
+impl JsClass for InputDeviceCapabilities {
+    const NAME: &'static str = "InputDeviceCapabilities";
+    type Data = InputDeviceCapabilitiesData;
+    type Parent = pyro_js::NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |s, nt, a| {
+            let init = if a.is_empty() || a.get(0).is_undefined() || a.get(0).is_null() {
+                None
+            } else if let Some(o) = a.get(0).as_object() {
+                Some(o)
+            } else {
+                return Err(JsError::Type(
+                    "Failed to construct 'InputDeviceCapabilities': parameter 1 ('deviceInitDict') is not an object."
+                        .into(),
+                ));
+            };
+            let data = InputDeviceCapabilitiesData {
+                fires_touch_events: get_bool(init, "firesTouchEvents")?,
+                pointer_movement_scrolls: get_bool(init, "pointerMovementScrolls")?,
+            };
+            s.wrap_new::<Self>(data, nt, None)
+        });
+        def.getter("firesTouchEvents", |s, d| Ok(s.boolean(d.fires_touch_events)));
+        def.getter("pointerMovementScrolls", |s, d| Ok(s.boolean(d.pointer_movement_scrolls)));
+    }
+}
+
 pub struct UiEvent;
 impl JsClass for UiEvent {
     const NAME: &'static str = "UIEvent";
@@ -1351,6 +1402,9 @@ impl JsClass for UiEvent {
             // Trusted UI events carry the window; synthetic ones default to null.
             Ok(if e.state.borrow().is_trusted { s.global().value() } else { s.null() })
         });
+        def.getter("sourceCapabilities", |s, e| {
+            Ok(e.fields.borrow().source_capabilities.as_ref().map_or_else(|| s.null(), |p| p.get(s)))
+        });
         def.method("initUIEvent", 1, |s, e, a| {
             let ty = arg_string(&a, 0, "UIEvent.initUIEvent")?;
             if e.state.borrow().dispatching {
@@ -1361,7 +1415,7 @@ impl JsClass for UiEvent {
             Ok(s.undefined())
         });
         def.getter("pseudoTarget", |s, e| {
-            let Some((owner, hit)) = e.fields.borrow().pseudo_hit else { return Ok(s.null()) };
+            let Some((owner, hit)) = e.fields.borrow().pseudo_hit.clone() else { return Ok(s.null()) };
             let state = e.state.borrow();
             if !state.is_trusted || !state.dispatching || state.current_target.is_none() || state.target != Some(owner) {
                 return Ok(s.null());
@@ -1726,12 +1780,13 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
     }
     let target = e.state.borrow().target;
     let layout = e.page.layout();
+    let (scroll_x, scroll_y) = (f64::from(layout.scroll_x()), f64::from(layout.scroll_y()));
     let dom = e.page.dom.borrow();
     let Some(el) = target.and_then(|key| dom.key_node(key)).filter(|&node| dom.element(node).is_ok()) else {
-        return (x, y);
+        return (x + scroll_x, y + scroll_y);
     };
     if !layout.is_visible(&dom, el) {
-        return (x, y);
+        return (x + scroll_x, y + scroll_y);
     }
     // CSSOM View: inside an `<svg>`, the position is relative to the outermost `<svg>` (a shape or
     // text has no CSS box of its own; a `<foreignObject>`'s HTML content begins again; WPT cssom-view
@@ -1745,9 +1800,40 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
             }
             el = parent;
         }
+    } else {
+        // Non-replaced inline elements have no block padding box of their own; offsetX/Y are
+        // relative to the nearest non-inline containing ancestor's padding edge.
+        let is_replaced = |node| {
+            dom.element(node).is_ok_and(|e| {
+                e.name.ns != markup5ever::ns!(html)
+                    || matches!(
+                        &*e.name.local,
+                        "img" | "input" | "textarea" | "select" | "button" | "canvas" | "video" | "audio" | "iframe" | "embed" | "object"
+                    )
+            })
+        };
+        while !is_replaced(el)
+            && layout.style().computed(&dom, el).is_some_and(|s| s.box_kind == pyro_dom::style::BoxKind::Inline)
+        {
+            let parent = dom
+                .parent_element(el)
+                .ok()
+                .flatten()
+                .or_else(|| dom.parent(el).ok().flatten().and_then(|p| dom.fragment_host(p).ok().flatten()));
+            let Some(p) = parent else { break };
+            el = p;
+        }
     }
     let rect = layout.bounding_client_rect(&dom, el);
     (x - rect.left() - layout.client_left(&dom, el), y - rect.top() - layout.client_top(&dom, el))
+}
+
+/// `pageX`/`pageY` (CSSOM View §10.1): `clientX`/`clientY` plus the initial containing block
+/// scroll offset (`scrollX`/`scrollY`).
+fn mouse_page(e: &EventData) -> (f64, f64) {
+    let f = e.fields.borrow();
+    let layout = e.page.layout();
+    (f.client_x + f64::from(layout.scroll_x()), f.client_y + f64::from(layout.scroll_y()))
 }
 
 /// Legacy `layerX`/`layerY` (Chrome, Firefox and Safari; UI Events issue 398): the event's position
@@ -1793,9 +1879,8 @@ impl JsClass for MouseEvent {
         def.getter("clientY", |s, e| Ok(s.number(e.fields.borrow().client_y)));
         def.getter("x", |s, e| Ok(s.number(e.fields.borrow().client_x)));
         def.getter("y", |s, e| Ok(s.number(e.fields.borrow().client_y)));
-        // No scrolling offset model beyond the viewport origin: page == client.
-        def.getter("pageX", |s, e| Ok(s.number(e.fields.borrow().client_x)));
-        def.getter("pageY", |s, e| Ok(s.number(e.fields.borrow().client_y)));
+        def.getter("pageX", |s, e| Ok(s.number(mouse_page(e).0)));
+        def.getter("pageY", |s, e| Ok(s.number(mouse_page(e).1)));
         def.getter("layerX", |s, e| Ok(s.number(mouse_layer(e).0)));
         def.getter("layerY", |s, e| Ok(s.number(mouse_layer(e).1)));
         def.getter("offsetX", |s, e| Ok(s.number(mouse_offset(e).0)));
@@ -2127,7 +2212,7 @@ impl JsClass for InputEvent {
                 // Later DOM mutations must not hide the snapshot from a listener
                 // on the original path or expose it to a retargeted ancestor.
                 let state = e.state.borrow();
-                if state.current_target.is_some() && state.target == Some(*host) {
+                if state.target == Some(*host) {
                     let (start, end) = range.points();
                     let data = crate::range::StaticRangeData::from_points(&e.page, start, end)?;
                     let range = s.wrap::<crate::range::StaticRange>(data, None)?;
@@ -2245,7 +2330,7 @@ impl JsClass for ErrorEvent {
         def.getter("filename", |s, e| Ok(s.string(&e.fields.borrow().filename)));
         def.getter("lineno", |s, e| Ok(s.number(e.fields.borrow().lineno as f64)));
         def.getter("colno", |s, e| Ok(s.number(e.fields.borrow().colno as f64)));
-        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.undefined(), |p| p.get(s))));
+        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.null(), |p| p.get(s))));
     }
 }
 
@@ -2556,6 +2641,23 @@ impl JsClass for InterestEvent {
     }
 }
 
+fn frozen_elements_array<'s>(s: &Scope<'s>, e: &EventData) -> JsResult<Value<'s>> {
+    if let Some(array) = e.fields.borrow().changed_elements_array.as_ref() {
+        return Ok(array.get(s));
+    }
+    let nodes = e.fields.borrow().changed_elements.clone();
+    let mut values = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        // A changed element can be gone by the time the array is read.
+        if let Ok(o) = crate::node::wrap_node(s, &e.page, node) {
+            values.push(o.value());
+        }
+    }
+    let array = s.frozen_array(&values)?;
+    e.fields.borrow_mut().changed_elements_array = Some(Persistent::new(s, array));
+    Ok(array)
+}
+
 /// HTML-in-Canvas `CanvasPaintEvent`: the `paint` event of a
 /// `<canvas content=drawable>`, with the drawable elements that changed.
 pub struct CanvasPaintEvent;
@@ -2568,22 +2670,30 @@ impl JsClass for CanvasPaintEvent {
             construct::<CanvasPaintEvent>(s, nt, a, EventInterface::CanvasPaintEvent, fill_canvas_paint)
         });
         // [SameObject] FrozenArray<Element>.
-        def.getter("changedElements", |s, e| {
-            if let Some(array) = e.fields.borrow().changed_elements_array.as_ref() {
-                return Ok(array.get(s));
-            }
-            let nodes = e.fields.borrow().changed_elements.clone();
-            let mut values = Vec::with_capacity(nodes.len());
-            for node in nodes {
-                // A changed element can be gone by the time the array is read.
-                if let Ok(o) = crate::node::wrap_node(s, &e.page, node) {
-                    values.push(o.value());
-                }
-            }
-            let array = s.frozen_array(&values)?;
-            e.fields.borrow_mut().changed_elements_array = Some(Persistent::new(s, array));
-            Ok(array)
+        def.getter("changedElements", |s, e| frozen_elements_array(s, e));
+    }
+}
+
+/// HTML-in-Canvas `ElementGeometryUpdateEvent`: the `elementgeometryupdate`
+/// event of a placeholder `<canvas>` when its `OffscreenCanvas` updates or clears
+/// element geometry.
+pub struct ElementGeometryUpdateEvent;
+impl JsClass for ElementGeometryUpdateEvent {
+    const NAME: &'static str = "ElementGeometryUpdateEvent";
+    type Data = EventData;
+    type Parent = Event;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(1, |s, nt, a| {
+            construct::<ElementGeometryUpdateEvent>(
+                s,
+                nt,
+                a,
+                EventInterface::ElementGeometryUpdateEvent,
+                fill_element_geometry_update,
+            )
         });
+        // [SameObject] FrozenArray<Element>.
+        def.getter("elements", |s, e| frozen_elements_array(s, e));
     }
 }
 
@@ -2642,15 +2752,20 @@ fn fill_snap<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -
     Ok(())
 }
 
-/// `changedElements` of a CanvasPaintEventInit: a sequence of Elements.
-fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_elements_list<'s>(
+    s: &Scope<'s>,
+    f: &mut EventFields,
+    init: Option<Object<'s>>,
+    event_name: &str,
+    prop_name: &'static str,
+) -> JsResult<()> {
     let Some(o) = init else { return Ok(()) };
-    let v = o.get_atom("changedElements")?;
+    let v = o.get_atom(prop_name)?;
     if v.is_undefined() {
         return Ok(());
     }
-    let what = "Failed to construct 'CanvasPaintEvent': The provided value cannot be converted to a sequence.";
-    let seq = s.sequence(v, what)?;
+    let what = format!("Failed to construct '{event_name}': The provided value cannot be converted to a sequence.");
+    let seq = s.sequence(v, &what)?;
     let len = seq.get_atom("length")?.to_number()? as u32;
     let page = page_of(s)?;
     for i in 0..len {
@@ -2662,13 +2777,25 @@ fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object
             Some(n) => f.changed_elements.push(n.id),
             None => {
                 return Err(JsError::Type(
-                    "Failed to construct 'CanvasPaintEvent': Failed to read the 'changedElements' property from 'CanvasPaintEventInit': Failed to convert value to 'Element'."
-                        .into(),
+                    format!(
+                        "Failed to construct '{event_name}': Failed to read the '{prop_name}' property from '{event_name}Init': Failed to convert value to 'Element'."
+                    )
+                    .into(),
                 ))
             }
         }
     }
     Ok(())
+}
+
+/// `changedElements` of a CanvasPaintEventInit: a sequence of Elements.
+fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+    fill_elements_list(s, f, init, "CanvasPaintEvent", "changedElements")
+}
+
+/// `elements` of an ElementGeometryUpdateEventInit: a sequence of Elements.
+fn fill_element_geometry_update<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+    fill_elements_list(s, f, init, "ElementGeometryUpdateEvent", "elements")
 }
 
 pub struct PopStateEvent;
@@ -2968,6 +3095,7 @@ impl JsClass for MessageEvent {
 /// The events a worker's realm exposes.
 pub(crate) fn register_for_worker(engine: &pyro_js::Engine) {
     engine.register::<Event>();
+    engine.register::<InputDeviceCapabilities>();
     engine.register::<CustomEvent>();
     engine.register::<ProgressEvent>();
     engine.register::<ErrorEvent>();
@@ -2977,6 +3105,7 @@ pub(crate) fn register_for_worker(engine: &pyro_js::Engine) {
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Event>();
+    engine.register::<InputDeviceCapabilities>();
     engine.register::<CustomEvent>();
     engine.register::<UiEvent>();
     engine.register::<FocusEvent>();
@@ -3016,6 +3145,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<TransitionEvent>();
     engine.register::<ToggleEvent>();
     engine.register::<CanvasPaintEvent>();
+    engine.register::<ElementGeometryUpdateEvent>();
     engine.register::<SnapEvent>();
     engine.register::<ContentVisibilityAutoStateChangeEvent>();
     engine.register::<CommandEvent>();

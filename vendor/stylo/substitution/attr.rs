@@ -259,11 +259,13 @@ impl AttrFunction {
                         // TODO: This means chained attr() references will not work reliably in
                         // container style queries:
                         // https://bugzilla.mozilla.org/show_bug.cgi?id=2028861
-                        if context.computed_context.in_container_query {
+                        if context.computed_context.in_container_query
+                            || context.attribute_tracker.part_shadow_hops > 0
+                        {
                             attr
                         } else if let Some(v) = context.substitution_functions.get_attr(&arg.name.name) {
                             v.to_variable_value().css
-                        } else if context.function_frame.is_some() {
+                        } else if context.function_frame.is_some() || context.mixin_frame.is_some() {
                             // Inside @function, attr() isn't collected in the outer element map;
                             // substitute local var()/arg references in the attribute value with
                             // attribute-cycle detection.

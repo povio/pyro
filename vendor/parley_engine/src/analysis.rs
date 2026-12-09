@@ -937,6 +937,28 @@ pub(crate) fn analyze_text(
                 {
                     opportunity = true;
                 }
+                // CSS Text 3 § 5.3: in Chinese or Japanese under `line-break: normal` or `strict`,
+                // breaks before prefix numeric (`PR`) characters with East Asian Width A, F, or W
+                // are forbidden unless following a breakable space or ZWSP.
+                if opportunity
+                    && is_grapheme_start
+                    && !ch.is_ascii()
+                    && matches!(lb_config.line_break, LineBreak::Normal | LineBreak::Strict)
+                    && is_ja_zh_language(lb_config)
+                    && prev_char.is_some_and(|p| {
+                        !after_break_space && !matches!(p, ' ' | '\t' | '\r' | '\n' | '\u{200B}' | '\u{3000}')
+                    })
+                    && CodePointMapData::<icu_properties::props::LineBreak>::new().get(ch)
+                        == icu_properties::props::LineBreak::PrefixNumeric
+                    && matches!(
+                        CodePointMapData::<icu_properties::props::EastAsianWidth>::new().get(ch),
+                        icu_properties::props::EastAsianWidth::Ambiguous
+                            | icu_properties::props::EastAsianWidth::Fullwidth
+                            | icu_properties::props::EastAsianWidth::Wide
+                    )
+                {
+                    opportunity = false;
+                }
             }
             if let (Some(prev), Some(lb_override)) = (prev_char, options.line_break_override) {
                 let forced = lb_override(LineBreakContext {

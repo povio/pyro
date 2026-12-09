@@ -168,14 +168,31 @@ pub enum ParsedRule {
     Features(FeatureRule),
     ViewTransition { navigation: String, types: Vec<String>, text: String },
     Palette(PaletteRule),
+    CustomMedia { name: String, query: String },
     Declarations(String),
     FunctionDeclarations(String),
+    PrivateDeclarations(String),
     Function {
         name: String,
         params: Vec<FunctionParam>,
         return_type: String,
         rules: Vec<ParsedRule>,
     },
+    Mixin {
+        name: String,
+        params: Vec<FunctionParam>,
+        has_parens: bool,
+        rules: Vec<ParsedRule>,
+    },
+    Result { rules: Vec<ParsedRule> },
+    Apply {
+        name: String,
+        args: Vec<String>,
+        has_parens: bool,
+        contents: Option<Vec<ParsedRule>>,
+    },
+    Contents { fallback: Option<Vec<ParsedRule>> },
+    Private { block: String, rules: Vec<ParsedRule> },
     Scope { start: Option<String>, end: Option<String>, rules: Vec<ParsedRule> },
     Property(PropertyRule),
     /// A style rule: serialized selector and the block's raw text.
@@ -186,10 +203,19 @@ pub enum ParsedRule {
     Other { rule_type: u16, text: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestingKind {
+    Normal,
+    Mixin,
+    MixinResult,
+    Private,
+}
+
 /// The rules of a stylesheet. Rules a browser would drop are dropped: invalid
 /// selectors, unknown at-rules and a rule cut off before its block.
 pub fn parse_rules(text: &str, namespaces: &mut Namespaces) -> Vec<ParsedRule> {
     let mut parser = Parser::new(text);
+    parser.set_nested_block_limit(255);
     parse_list(&mut parser, namespaces, true, ParseRelative::No)
 }
 
@@ -200,7 +226,27 @@ pub fn parse_one_rule(text: &str, namespaces: &mut Namespaces) -> Result<ParsedR
 }
 
 pub fn parse_one_rule_in_scope(text: &str, namespaces: &mut Namespaces, relative: ParseRelative) -> Result<ParsedRule, ()> {
+    parse_one_rule_in_context(text, namespaces, relative, NestingKind::Normal)
+}
+
+pub fn parse_one_rule_in_context(
+    text: &str,
+    namespaces: &mut Namespaces,
+    relative: ParseRelative,
+    kind: NestingKind,
+) -> Result<ParsedRule, ()> {
+    parse_one_rule_in(text, namespaces, relative, kind, relative == ParseRelative::ForNesting)
+}
+
+pub fn parse_one_rule_in(
+    text: &str,
+    namespaces: &mut Namespaces,
+    relative: ParseRelative,
+    kind: NestingKind,
+    in_style: bool,
+) -> Result<ParsedRule, ()> {
     let mut p = Parser::new(text);
+    p.set_nested_block_limit(255);
     let mut rule = None;
     loop {
         let start = p.position();
@@ -208,8 +254,13 @@ pub fn parse_one_rule_in_scope(text: &str, namespaces: &mut Namespaces, relative
         match token {
             Token::WhiteSpace(_) | Token::Comment(_) => continue,
             _ if rule.is_some() => return Err(()),
-            Token::AtKeyword(name) => rule = Some(parse_at_rule(&mut p, &name, namespaces, relative).ok_or(())?),
-            token => rule = Some(parse_style_rule(&mut p, start, &token, namespaces, relative).ok_or(())?),
+            Token::AtKeyword(name) => rule = Some(parse_at_rule_with(&mut p, &name, namespaces, relative, kind, in_style).ok_or(())?),
+            token => {
+                if matches!(kind, NestingKind::Mixin | NestingKind::Private) {
+                    return Err(());
+                }
+                rule = Some(parse_style_rule_with(&mut p, start, &token, namespaces, relative, kind).ok_or(())?);
+            }
         }
     }
     rule.ok_or(())
@@ -234,7 +285,33 @@ pub fn normalize_relative_selector(text: &str, namespaces: &Namespaces, relative
     Some(Parser::new(text).parse_entirely(|input| selectors::SelectorList::parse(&selector_parser, input, relative)).ok()?.to_css_string())
 }
 
+fn parse_custom_no_bang(declaration: &str) -> bool {
+    use style::stylesheets::{CssRuleType, Origin};
+    let url = crate::stylo::url_data();
+    let context = style::parser::ParserContext::new(
+        Origin::Author, &url, Some(CssRuleType::Mixin), style_traits::ParsingMode::DEFAULT,
+        style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+    );
+    let mut input = Parser::new(declaration);
+    let Ok(ident) = input.expect_ident().cloned() else { return false };
+    if style::custom_properties::parse_name(&ident).is_err() { return false; }
+    if input.expect_colon().is_err() { return false; }
+    let Ok(v) = style::stylesheets::mixin_rule::parse_value_no_bang(&context, &mut input) else { return false };
+    !v.css.is_empty() || v.preserve_whitespace
+}
+
 fn parse_list(p: &mut Parser<'_>, namespaces: &mut Namespaces, top: bool, relative: ParseRelative) -> Vec<ParsedRule> {
+    parse_list_with(p, namespaces, top, relative, NestingKind::Normal, relative == ParseRelative::ForNesting)
+}
+
+fn parse_list_with(
+    p: &mut Parser<'_>,
+    namespaces: &mut Namespaces,
+    top: bool,
+    relative: ParseRelative,
+    kind: NestingKind,
+    in_style: bool,
+) -> Vec<ParsedRule> {
     let mut rules: Vec<ParsedRule> = Vec::new();
     // `@import` and `@namespace` only count before every other rule (`@layer`
     // statements aside); later ones are dropped, as browsers drop them.
@@ -246,8 +323,11 @@ fn parse_list(p: &mut Parser<'_>, namespaces: &mut Namespaces, top: bool, relati
         if relative != ParseRelative::No && matches!(token, Token::Semicolon) { continue; }
         if relative != ParseRelative::No && matches!(token, Token::Ident(_)) {
             let after_name = p.state();
-            if p.expect_colon().is_ok() {
-                if !matches!(&token, Token::Ident(name) if name.starts_with("--")) {
+            let is_custom = matches!(&token, Token::Ident(name) if name.starts_with("--"));
+            let has_colon = p.expect_colon().is_ok();
+            let private_decl = kind == NestingKind::Private && is_custom && !has_colon;
+            if has_colon || private_decl {
+                if !is_custom {
                     let value_start = p.state();
                     if p.expect_curly_bracket_block().is_ok() {
                         skip_block(p);
@@ -259,21 +339,51 @@ fn parse_list(p: &mut Parser<'_>, namespaces: &mut Namespaces, top: bool, relati
                     let before = p.position();
                     match p.next_including_whitespace_and_comments() {
                         Err(_) | Ok(Token::Semicolon) => break Some(before),
-                        Ok(Token::CurlyBracketBlock) if !matches!(&token, Token::Ident(name) if name.starts_with("--")) => break None,
+                        Ok(Token::CurlyBracketBlock) if !is_custom => break None,
                         Ok(Token::CurlyBracketBlock | Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock) => skip_block(p),
                         _ => {},
                     }
                 };
                 if let Some(end) = end {
                     let declaration = p.slice(start..end);
-                    if crate::stylo::declarations::DeclarationBlock::parse(declaration).is_empty() { continue; }
-                    if let Some(ParsedRule::Declarations(text)) = rules.last_mut() {
-                        text.push_str(declaration);
-                        text.push(';');
-                    } else {
-                        rules.push(ParsedRule::Declarations(format!("{declaration};")));
+                    match kind {
+                        NestingKind::Private => {
+                            if is_custom {
+                                let pb = PrivateBlock::parse(declaration);
+                                if !pb.is_empty() {
+                                    let text = pb.css_text();
+                                    if let Some(ParsedRule::PrivateDeclarations(prev)) = rules.last_mut() {
+                                        if !prev.is_empty() { prev.push(' '); }
+                                        prev.push_str(&text);
+                                    } else {
+                                        rules.push(ParsedRule::PrivateDeclarations(text));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        NestingKind::Mixin => {
+                            if is_custom && parse_custom_no_bang(declaration) {
+                                if let Some(ParsedRule::Declarations(text)) = rules.last_mut() {
+                                    text.push_str(declaration);
+                                    text.push(';');
+                                } else {
+                                    rules.push(ParsedRule::Declarations(format!("{declaration};")));
+                                }
+                            }
+                            continue;
+                        }
+                        NestingKind::Normal | NestingKind::MixinResult => {
+                            if crate::stylo::declarations::DeclarationBlock::parse(declaration).is_empty() { continue; }
+                            if let Some(ParsedRule::Declarations(text)) = rules.last_mut() {
+                                text.push_str(declaration);
+                                text.push(';');
+                            } else {
+                                rules.push(ParsedRule::Declarations(format!("{declaration};")));
+                            }
+                            continue;
+                        }
                     }
-                    continue;
                 }
             }
             p.reset(&after_name);
@@ -286,8 +396,14 @@ fn parse_list(p: &mut Parser<'_>, namespaces: &mut Namespaces, top: bool, relati
                 parse_prelude_and_block(p, p.position(), |body| while body.next().is_ok() {});
                 continue;
             }
-            Token::AtKeyword(name) => parse_at_rule(p, &name, namespaces, relative),
-            token => parse_style_rule(p, start, &token, namespaces, relative),
+            Token::AtKeyword(name) => parse_at_rule_with(p, &name, namespaces, relative, kind, in_style),
+            token => {
+                if matches!(kind, NestingKind::Mixin | NestingKind::Private) {
+                    parse_prelude_and_block(p, start, |body| while body.next().is_ok() {});
+                    continue;
+                }
+                parse_style_rule_with(p, start, &token, namespaces, relative, kind)
+            }
         };
         let Some(rule) = rule else { continue };
         if top {
@@ -386,12 +502,13 @@ pub fn serialize_keyframes_name(name: &str) -> String {
     style::values::KeyframesName::from_ident(name).to_css_string()
 }
 
-fn parse_style_rule(
+fn parse_style_rule_with(
     p: &mut Parser<'_>,
     start: cssparser::SourcePosition,
     first: &Token<'_>,
     namespaces: &Namespaces,
     relative: ParseRelative,
+    kind: NestingKind,
 ) -> Option<ParsedRule> {
     match first {
         // The prelude's first token is the block: `{}` has no selector.
@@ -418,8 +535,12 @@ fn parse_style_rule(
     let selector = normalize_relative_selector(&prelude, namespaces, relative)?;
     let mut block = block?;
     let mut rules = Vec::new();
-    if block.contains('{') {
-        rules = parse_list(&mut Parser::new(&block), &mut namespaces.clone(), false, ParseRelative::ForNesting);
+    if block.contains('{') || block.contains('@') {
+        rules = {
+            let mut inner_parser = Parser::new(&block);
+            inner_parser.set_nested_block_limit(255);
+            parse_list_with(&mut inner_parser, &mut namespaces.clone(), false, ParseRelative::ForNesting, kind, true)
+        };
         block.clear();
         if let Some(ParsedRule::Declarations(text)) = rules.first_mut() {
             block = std::mem::take(text);
@@ -585,20 +706,150 @@ fn serialize_at_rule_conditions(text: &str) -> String {
     out
 }
 
-fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, relative: ParseRelative) -> Option<ParsedRule> {
+fn parse_at_rule_with(
+    p: &mut Parser<'_>,
+    name: &str,
+    namespaces: &mut Namespaces,
+    relative: ParseRelative,
+    kind: NestingKind,
+    in_style: bool,
+) -> Option<ParsedRule> {
     let lower = name.to_ascii_lowercase();
     let start = p.position();
-    if relative == ParseRelative::ForNesting && !matches!(lower.as_str(), "media" | "supports" | "container" | "layer" | "scope" | "starting-style") {
+    let allowed = match kind {
+        NestingKind::Normal if !in_style => {
+            !matches!(lower.as_str(), "result" | "apply" | "contents" | "private")
+        }
+        NestingKind::Normal => matches!(
+            lower.as_str(),
+            "media" | "supports" | "container" | "navigation" | "layer" | "scope" | "starting-style" | "apply" | "private"
+        ),
+        NestingKind::Mixin => matches!(
+            lower.as_str(),
+            "media" | "supports" | "container" | "navigation" | "result" | "apply" | "scope" | "starting-style"
+        ),
+        NestingKind::MixinResult => matches!(
+            lower.as_str(),
+            "media" | "supports" | "container" | "navigation" | "scope" | "starting-style" | "apply" | "contents"
+        ),
+        NestingKind::Private => matches!(lower.as_str(), "media" | "supports" | "container"),
+    };
+    if !allowed {
         parse_prelude_and_block(p, start, raw_block);
         return None;
     }
     if matches!(lower.as_str(), "media" | "supports") {
         let mut inner = namespaces.clone();
-        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list(n, &mut inner, false, relative));
+        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind, in_style));
         let condition = if lower == "media" { serialize_media_list(&condition) } else { serialize_at_rule_conditions(&collapse(&condition)) };
         return Some(ParsedRule::Group { name: lower, condition, rules: rules? });
     }
+    if lower == "navigation" {
+        let mut inner = namespaces.clone();
+        let (condition, rules) = parse_prelude_and_block(p, start, |n| parse_list_with(n, &mut inner, false, relative, kind, in_style));
+        let condition = crate::stylo::navigation_condition(&condition)?;
+        return Some(ParsedRule::Group { name: lower, condition, rules: rules? });
+    }
     let (prelude, block) = parse_prelude_and_block(p, start, raw_block);
+    if lower == "mixin" {
+        use style::stylesheets::{CssRuleType, MixinRule, Origin};
+        use style_traits::ToCss as StyleToCss;
+        let block = block?;
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Mixin), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        let mut pre_parser = Parser::new(&prelude);
+        let has_parens = prelude.contains('(');
+        let pre_loc = pre_parser.current_source_location();
+        let parsed = MixinRule::parse_prelude(&context, &mut pre_parser, pre_loc).ok()?;
+        let params = parsed.parameters.iter().map(|param| FunctionParam {
+            name: format!("--{}", param.name),
+            kind: if param.syntax.is_universal() { "*".into() } else { param.syntax.to_css_string() },
+            default_value: param.default.as_ref().map(|d| d.css.clone()),
+        }).collect();
+        let rules = parse_list_with(
+            &mut Parser::new(&block),
+            &mut namespaces.clone(),
+            false,
+            ParseRelative::ForNesting,
+            NestingKind::Mixin,
+            true,
+        );
+        return Some(ParsedRule::Mixin {
+            name: parsed.name.to_string(),
+            params,
+            has_parens,
+            rules,
+        });
+    }
+    if lower == "result" {
+        if !Parser::new(&prelude).is_exhausted() {
+            return None;
+        }
+        let block = block?;
+        let rules = parse_list_with(
+            &mut Parser::new(&block),
+            &mut namespaces.clone(),
+            false,
+            ParseRelative::ForNesting,
+            NestingKind::MixinResult,
+            true,
+        );
+        return Some(ParsedRule::Result { rules });
+    }
+    if lower == "apply" {
+        use style::stylesheets::{ApplyRule, CssRuleType, Origin};
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Apply), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        let mut pre_parser = Parser::new(&prelude);
+        let loc = pre_parser.current_source_location();
+        let parsed = ApplyRule::parse_prelude(&context, &mut pre_parser, loc).ok()?;
+        let inner_kind = if kind == NestingKind::Mixin { NestingKind::MixinResult } else { kind };
+        let contents = block.map(|b| {
+            parse_list_with(&mut Parser::new(&b), &mut namespaces.clone(), false, ParseRelative::ForNesting, inner_kind, true)
+        });
+        let args = parsed.arguments.iter().map(|a| a.css.clone()).collect();
+        return Some(ParsedRule::Apply {
+            name: parsed.name.to_string(),
+            args,
+            has_parens: parsed.has_parens,
+            contents,
+        });
+    }
+    if lower == "contents" {
+        if !Parser::new(&prelude).is_exhausted() {
+            return None;
+        }
+        let fallback = block.map(|b| {
+            parse_list_with(&mut Parser::new(&b), &mut namespaces.clone(), false, ParseRelative::ForNesting, kind, in_style)
+        });
+        return Some(ParsedRule::Contents { fallback });
+    }
+    if lower == "private" {
+        if !Parser::new(&prelude).is_exhausted() {
+            return None;
+        }
+        let block_src = block?;
+        let mut rules = parse_list_with(
+            &mut Parser::new(&block_src),
+            &mut namespaces.clone(),
+            false,
+            ParseRelative::ForNesting,
+            NestingKind::Private,
+            true,
+        );
+        let mut decl_text = String::new();
+        if let Some(ParsedRule::PrivateDeclarations(text)) = rules.first_mut() {
+            decl_text = std::mem::take(text);
+            rules.remove(0);
+        }
+        return Some(ParsedRule::Private { block: decl_text, rules });
+    }
     if block.is_some() && matches!(lower.as_str(), "namespace" | "import") { return None; }
     if lower == "counter-style" {
         let name = Parser::new(&prelude).parse_entirely(style::counter_style::parse_counter_style_name_definition).ok()?;
@@ -675,6 +926,47 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
             text: rule.to_css_string(&SharedRwLock::new().read()),
         }));
     }
+    if lower == "custom-media" {
+        if block.is_some() {
+            return None;
+        }
+        use style::stylesheets::{CssRuleType, Origin};
+        use style_traits::ToCss as StyleToCss;
+
+        let url = crate::stylo::url_data();
+        let mut context = style::parser::ParserContext::new(
+            Origin::Author,
+            &url,
+            Some(CssRuleType::CustomMedia),
+            style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks,
+            Default::default(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut input = Parser::new(&prelude);
+        let name = <style::values::DashedIdent as style::parser::Parse>::parse(&context, &mut input).ok()?;
+        let query = if let Ok(kw) = input.try_parse(|i| -> Result<String, cssparser::ParseError<()>> {
+            let ident = i.expect_ident()?.clone();
+            if ident.eq_ignore_ascii_case("true") {
+                Ok("true".to_owned())
+            } else if ident.eq_ignore_ascii_case("false") {
+                Ok("false".to_owned())
+            } else {
+                Err(i.new_error_for_next_token())
+            }
+        }) {
+            input.expect_exhausted().ok()?;
+            kw
+        } else {
+            style::media_queries::MediaList::parse(&mut context, &mut input).to_css_string()
+        };
+        return Some(ParsedRule::CustomMedia {
+            name: name.to_css_string(),
+            query,
+        });
+    }
     if lower == "property" {
         return parse_property_rule(&prelude, &block?);
     }
@@ -687,7 +979,10 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
             style::context::QuirksMode::NoQuirks, std::borrow::Cow::Owned(stylo_namespaces(namespaces)), None, None, Default::default(),
         );
         let bounds = Parser::new(&prelude).parse_entirely(|input| ScopeBounds::parse(&context, input, relative)).ok()?;
-        let rules = parse_list(&mut Parser::new(&block?), &mut namespaces.clone(), false, ParseRelative::ForScope);
+        let block = block?;
+        let mut block_parser = Parser::new(&block);
+        block_parser.set_nested_block_limit(255);
+        let rules = parse_list_with(&mut block_parser, &mut namespaces.clone(), false, ParseRelative::ForScope, kind, in_style);
         return Some(ParsedRule::Scope { start: bounds.start.map(|s| s.to_css_string()), end: bounds.end.map(|s| s.to_css_string()), rules });
     }
     if lower == "container" {
@@ -696,7 +991,7 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
         let condition = conditions.into_iter().map(|(name, query)| {
             if name.is_empty() { query } else if query.is_empty() { name } else { format!("{name} {query}") }
         }).collect::<Vec<_>>().join(", ");
-        let rules = parse_list(&mut Parser::new(&block), &mut namespaces.clone(), false, relative);
+        let rules = parse_list_with(&mut Parser::new(&block), &mut namespaces.clone(), false, relative, kind, in_style);
         return Some(ParsedRule::Group { name: lower, condition, rules });
     }
     if lower == "font-feature-values" {
@@ -720,6 +1015,7 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
             maps[4].set(entry.name.to_string(), std::iter::once(entry.value.0).chain(entry.value.1).collect());
         }
         for entry in rule.styleset { maps[5].set(entry.name.to_string(), entry.value.0); }
+        for entry in rule.historical_forms { maps[6].set(entry.name.to_string(), vec![entry.value.0]); }
         return Some(ParsedRule::Features(FeatureRule {
             family: rule.family_names.to_css_string(), display: rule.font_display.map(|v| v.to_css_string()), maps,
         }));
@@ -741,7 +1037,7 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
             } else {
                 parser.parse_entirely(|p| LayerName::parse(&context, p)).ok()?.to_css_string()
             };
-            let rules = parse_list(&mut Parser::new(&block), &mut namespaces.clone(), false, relative);
+            let rules = parse_list_with(&mut Parser::new(&block), &mut namespaces.clone(), false, relative, kind, in_style);
             return Some(ParsedRule::Group { name: lower, condition, rules });
         }
         let names = parser.parse_comma_separated(|p| LayerName::parse(&context, p)).ok()?;
@@ -834,14 +1130,14 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
     }
     // pyro: an `@page` with an invalid page selector list (`:visited`) is dropped, and so is every
     // at-rule in its block but a margin rule (css-page-3 §4: only margin at-rules nest in `@page`).
-    let block = if lower == "page" {
-        page_selector(&prelude)?;
-        block.map(|b| strip_foreign_page_rules(&b))
+    let (prelude, block) = if lower == "page" {
+        let sel = page_selector(&prelude)?;
+        (sel, block.map(|b| strip_foreign_page_rules(&b)))
     } else {
-        block
+        let prelude = if lower == "import" { import_url_form(prelude.trim())? } else { collapse(&prelude) };
+        (prelude, block)
     };
     // `@name prelude {block}`, without a second space when the prelude is empty.
-    let prelude = if lower == "import" { import_url_form(prelude.trim())? } else { collapse(&prelude) };
     let head = if prelude.is_empty() { format!("@{name}") } else { format!("@{name} {prelude}") };
     let text = match block {
         // An empty descriptor block serializes as `{ }`.
@@ -1044,6 +1340,8 @@ pub struct ImportRequest {
     pub integrity: Option<String>,
     /// `referrer-policy()`: the policy keyword.
     pub referrer_policy: Option<String>,
+    /// Trailing `@import` media query list, if any.
+    pub media: String,
 }
 
 impl ImportRequest {
@@ -1148,18 +1446,45 @@ fn import_prelude(p: &mut Parser<'_>) -> Option<ImportRequest> {
         _ => None,
     };
     let mut supported = true;
+    let mut media_start = p.position();
+    let mut saw_media = false;
     loop {
+        let before = p.state();
         match p.next().cloned() {
             Err(_) | Ok(Token::Semicolon) => break,
             Ok(Token::CurlyBracketBlock) => return None,
-            Ok(Token::Function(name)) if name.eq_ignore_ascii_case("supports") => {
+            Ok(Token::Ident(name)) if !saw_media && name.eq_ignore_ascii_case("layer") => {
+                media_start = p.position();
+            }
+            Ok(Token::Function(name)) if !saw_media && name.eq_ignore_ascii_case("layer") => {
+                let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
+                    while n.next().is_ok() {}
+                    Ok(())
+                });
+                media_start = p.position();
+            }
+            Ok(Token::Function(name)) if !saw_media && name.eq_ignore_ascii_case("supports") => {
                 let condition: Result<String, ParseError<()>> = p.parse_nested_block(|n| Ok(raw_block(n)));
                 supported &= condition.is_ok_and(|c| crate::stylo::supports_condition(&c));
+                media_start = p.position();
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if !saw_media {
+                    saw_media = true;
+                    media_start = before.position();
+                }
+            }
         }
     }
-    url.filter(|_| supported)
+    let media = if saw_media {
+        p.slice_from(media_start).trim_end_matches(';').trim().to_owned()
+    } else {
+        String::new()
+    };
+    url.filter(|_| supported).map(|mut u| {
+        u.media = media;
+        u
+    })
 }
 
 /// Skips a statement at-rule's prelude: true at its `;` (or the end), false
@@ -1305,6 +1630,14 @@ fn parse_function_statements(stmts: &[style::stylesheets::function_rule::Functio
                     rules: parse_function_statements(body),
                 });
             }
+            FunctionStatement::Navigation(cond, body) => {
+                flush(&mut decls, &mut rules);
+                rules.push(ParsedRule::Group {
+                    name: "navigation".into(),
+                    condition: cond.to_css_string(),
+                    rules: parse_function_statements(body),
+                });
+            }
         }
     }
     flush(&mut decls, &mut rules);
@@ -1376,6 +1709,161 @@ pub fn format_function_head(name: &str, params: &[FunctionParam], return_type: &
     if return_type != "*" {
         out.push_str(" returns ");
         out.push_str(&format_function_type(return_type));
+    }
+    out
+}
+
+/// Declaration block for `CSSPrivateRule` (`--name [<type>]: <val>`, no `!important`).
+#[derive(Debug, Default, Clone)]
+pub struct PrivateBlock {
+    block: style::stylesheets::mixin_rule::PrivateDeclarationBlock,
+}
+
+impl PrivateBlock {
+    pub fn parse(text: &str) -> Self {
+        use style::stylesheets::mixin_rule::PrivateDeclarationBlock;
+        use style::stylesheets::{CssRuleType, Origin};
+
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Private), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        let mut block = PrivateDeclarationBlock::default();
+        let mut input = Parser::new(text);
+        while !input.is_exhausted() {
+            let parsed = input.parse_until_before(cssparser::Delimiter::Semicolon, |i| {
+                i.skip_whitespace();
+                PrivateDeclarationBlock::parse_one(&context, i)
+            });
+            if let Ok(decl) = parsed {
+                block.set(decl);
+            }
+            let _ = input.expect_semicolon();
+        }
+        Self { block }
+    }
+
+    pub fn is_valid_name(name: &str) -> bool {
+        style::custom_properties::parse_name(name).is_ok()
+    }
+
+    pub fn is_empty(&self) -> bool { self.block.declarations.is_empty() }
+
+    pub fn names(&self) -> Vec<String> {
+        self.block.declarations.iter().map(|d| format!("--{}", d.name)).collect()
+    }
+
+    pub fn get(&self, name: &str) -> String {
+        let Ok(parsed_name) = style::custom_properties::parse_name(name) else { return String::new() };
+        self.block.declarations.iter()
+            .find(|d| &*d.name == parsed_name)
+            .map(|d| d.value.css.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set(&mut self, name: &str, value: &str) -> bool {
+        use style::properties_and_values::syntax::Descriptor;
+        use style::stylesheets::mixin_rule::{parse_value_no_bang, validate_typed_value, PrivateDeclaration};
+        use style::stylesheets::{CssRuleType, Origin};
+
+        let Ok(parsed_name) = style::custom_properties::parse_name(name) else { return false };
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Private), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        let mut input = Parser::new(value);
+        input.skip_whitespace();
+        let Ok(val) = parse_value_no_bang(&context, &mut input) else { return false };
+        if val.css.is_empty() && !val.preserve_whitespace {
+            return false;
+        }
+        let atom = style::Atom::from(parsed_name);
+        let syntax = self.block.declarations
+            .iter()
+            .find(|d| d.name == atom)
+            .map(|d| d.syntax.clone())
+            .unwrap_or_else(Descriptor::universal);
+        if !validate_typed_value(&context, &val, &syntax) {
+            return false;
+        }
+        self.block.set(PrivateDeclaration {
+            name: atom,
+            syntax,
+            value: style::servo_arc::Arc::new(val),
+        });
+        true
+    }
+
+    pub fn remove(&mut self, name: &str) -> String {
+        let Ok(parsed_name) = style::custom_properties::parse_name(name) else { return String::new() };
+        let Some(pos) = self.block.declarations.iter().position(|d| &*d.name == parsed_name) else {
+            return String::new();
+        };
+        self.block.declarations.remove(pos).value.css.clone()
+    }
+
+    pub fn css_text(&self) -> String {
+        self.block.declarations
+            .iter()
+            .filter_map(|d| {
+                let mut s = String::new();
+                d.to_css_decl(&mut s).ok()?;
+                s.push(';');
+                Some(s)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Serializes `@mixin <name>[(...)]`.
+pub fn format_mixin_head(name: &str, params: &[FunctionParam], _has_parens: bool) -> String {
+    let mut out = String::from("@mixin ");
+    let _ = cssparser::serialize_identifier(name, &mut out);
+    if !params.is_empty() {
+        out.push('(');
+        for (i, p) in params.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            let _ = cssparser::serialize_identifier(&p.name, &mut out);
+            if p.kind != "*" {
+                out.push(' ');
+                out.push_str(&format_function_type(&p.kind));
+            }
+            if let Some(def) = &p.default_value {
+                out.push_str(": ");
+                if needs_curly_default(def) {
+                    out.push('{');
+                    out.push_str(def);
+                    out.push('}');
+                } else {
+                    out.push_str(def);
+                }
+            }
+        }
+        out.push(')');
+    }
+    out
+}
+
+/// Serializes `@apply <name>[(args...)]`.
+pub fn format_apply_head(name: &str, args: &[String], has_parens: bool) -> String {
+    let mut out = String::from("@apply ");
+    let _ = cssparser::serialize_identifier(name, &mut out);
+    if has_parens || !args.is_empty() {
+        out.push('(');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            if needs_curly_default(arg) {
+                out.push('{');
+                out.push_str(arg);
+                out.push('}');
+            } else {
+                out.push_str(arg);
+            }
+        }
+        out.push(')');
     }
     out
 }
@@ -1463,6 +1951,7 @@ mod tests {
                     cross_origin: Some("anonymous".into()),
                     integrity: Some("sha256-x".into()),
                     referrer_policy: Some("no-referrer".into()),
+                    ..Default::default()
                 },
                 ImportRequest { url: "d.css".into(), ..Default::default() },
             ]

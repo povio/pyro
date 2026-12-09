@@ -59,6 +59,10 @@ pub enum ParserConstruct {
     NotDefined,
     /// The constructor ran on the element, which got the token's attributes.
     Constructed,
+    /// An autonomous element's constructor produced a different element
+    /// (`NodeId` to insert in place of the placeholder, already given the
+    /// token's attributes).
+    Replaced(NodeId),
     /// The constructor threw or returned another object (reported): the
     /// element is "failed", never upgraded; the parser gives it its
     /// attributes.
@@ -167,7 +171,7 @@ impl Dom {
         self.enqueue_custom_reactions(root, CustomReaction::Adopted { old, new });
     }
 
-    pub(crate) fn contains_css_url_icase(s: &str) -> bool {
+    pub fn contains_css_url_icase(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 4 {
         return false;
@@ -262,8 +266,19 @@ impl Dom {
         if name.local == markup5ever::local_name!("selected") && name.ns == markup5ever::ns!() {
             self.option_selected_attr_changed(i);
         }
-        if self.select_seen && name.ns == markup5ever::ns!() && name.local == markup5ever::local_name!("multiple") {
-            self.select_multiple_changed(i, new.is_some());
+        if self.select_seen && name.ns == markup5ever::ns!() {
+            if name.local == markup5ever::local_name!("multiple") {
+                self.select_multiple_changed(i, new.is_some());
+            }
+            if matches!(name.local, markup5ever::local_name!("multiple") | markup5ever::local_name!("size"))
+                && self.is_select_picker_open_idx(i)
+                && !self.is_select_dropdown_box_idx(i)
+            {
+                let _ = self.set_select_picker_open(self.id_of(i), false);
+            }
+        }
+        if name.ns == markup5ever::ns!() && &*name.local == "selectedcontentelement" {
+            self.selectedcontent_attr_seen = true;
         }
         if self.selectedcontent_seen && name.ns == markup5ever::ns!() {
             self.selectedcontent_after_attr(i, &name.local);
@@ -525,5 +540,25 @@ impl Dom {
     /// An element may have been collected since: check it before use.
     pub fn take_custom_reactions(&mut self, document: NodeId) -> Vec<(NodeId, CustomReaction)> {
         self.reactions.queued.remove(&document).unwrap_or_default()
+    }
+
+    /// Drains and returns only the reactions queued for `node` in `document`, keeping order.
+    pub fn take_custom_reactions_for(&mut self, document: NodeId, node: NodeId) -> Vec<CustomReaction> {
+        let Some(list) = self.reactions.queued.get_mut(&document) else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut rest = Vec::with_capacity(list.len());
+        for (el, reaction) in list.drain(..) {
+            if el == node {
+                out.push(reaction);
+            } else {
+                rest.push((el, reaction));
+            }
+        }
+        if rest.is_empty() {
+            self.reactions.queued.remove(&document);
+        } else {
+            *list = rest;
+        }
+        out
     }
 }

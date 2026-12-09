@@ -534,6 +534,9 @@ impl Xhr {
         // leaves what the URL had).
         let username = if args.get(3).is_null() || args.get(3).is_undefined() { None } else { Some(dom_string(args.get(3))?) };
         let password = if args.get(4).is_null() || args.get(4).is_undefined() { None } else { Some(dom_string(args.get(4))?) };
+        if !self.worker && (self.disposed.get() || self.page.upgrade().is_none_or(|p| !p.is_fully_active())) {
+            return Err(invalid("Document is not fully active"));
+        }
         let page = self.page()?;
         let upper = method.to_ascii_uppercase();
         let method =
@@ -597,6 +600,9 @@ impl Xhr {
         self.generation.get() == generation && self.active.get() == Some(id) && !self.disposed.get()
     }
     fn send(self: &Rc<Self>, s: &Scope<'_>, body: Value<'_>) -> JsResult<()> {
+        if !self.worker && (self.disposed.get() || self.page.upgrade().is_none_or(|p| !p.is_fully_active())) {
+            return Err(invalid("Document is not fully active"));
+        }
         self.can_send()?;
         let initial_method = self.request.borrow().as_ref().unwrap().method.clone();
         let converted = if !matches!(initial_method, Method::GET | Method::HEAD) && !body.is_null() && !body.is_undefined() {
@@ -622,7 +628,7 @@ impl Xhr {
                 // URLSearchParams, whose bytes are always UTF-8 (WPT
                 // xhr/send-usp, xhr/setrequestheader-content-type).
                 (Bytes::from(params.serialize()), "application/x-www-form-urlencoded;charset=UTF-8".into(), true)
-            } else if let Some(bytes) = crate::encoding::buffer_source_bytes(s, body)? {
+            } else if let Some(bytes) = crate::encoding::fixed_buffer_source_bytes(s, body)? {
                 (Bytes::from(bytes), String::new(), false)
             } else {
                 (Bytes::from(dom_string(body)?), "text/plain;charset=UTF-8".into(), true)
@@ -651,10 +657,18 @@ impl Xhr {
                 request.body = Some(bytes);
             }
         }
+        if !self.worker && (self.disposed.get() || self.page.upgrade().is_none_or(|p| !p.is_fully_active())) {
+            return Err(invalid("Document is not fully active"));
+        }
         let page = self.page()?;
-        // Permissions Policy `sync-xhr`: a document's synchronous send fails as a network error.
-        if self.synchronous.get() && !self.worker && !crate::permissions_policy::check_feature(s, &page, "sync-xhr") {
-            return Err(JsError::dom("NetworkError", "Synchronous XMLHttpRequest is disabled by permissions policy"));
+        // Document Policy `sync-xhr` (`?0` or report-only) & Permissions Policy `sync-xhr`:
+        if self.synchronous.get() && !self.worker {
+            if !crate::document_policy::check_sync_xhr(s, &page) {
+                return Err(JsError::dom("NetworkError", "Synchronous XMLHttpRequest is disabled by document policy"));
+            }
+            if !crate::permissions_policy::check_feature(s, &page, "sync-xhr") {
+                return Err(JsError::dom("NetworkError", "Synchronous XMLHttpRequest is disabled by permissions policy"));
+            }
         }
         // Referrer "client": the document, under its referrer policy.
         request.referrer = page.client_referrer();
@@ -689,8 +703,9 @@ impl Xhr {
         self.active.set(Some(id));
         self.sent.set(true);
         self.started.set(Some(Instant::now()));
+        let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
         if self.synchronous.get() {
-            return self.send_sync(&page, &net, request, id, wire, limits);
+            return self.send_sync(&page, &net, request, id, wire, limits, initiator_url);
         }
         page.xhr_state
             .jobs
@@ -723,14 +738,16 @@ impl Xhr {
             request: Request,
             wire: Arc<Mutex<Delivery>>,
             poster: RemotePoster,
+            initiator_url: Option<String>,
         ) {
             let page_id = page.id();
             let sink: pyro_net::ResponseSink =
                 Box::new(move |event| delivery::receive(&wire, page_id, id, &poster, limits, event));
-            let sink = crate::resource_timing::timed_sink(
+            let sink = crate::resource_timing::timed_sink_initiated(
                 &page,
                 crate::resource_timing::Initiator::XmlHttpRequest,
                 &request.url,
+                initiator_url,
                 false,
                 sink,
             );
@@ -747,7 +764,11 @@ impl Xhr {
             let claim_req = crate::page::PreloadClaimRequest {
                 url: request.url.to_string(),
                 destination: pyro_net::csp::RequestDest::Empty,
-                crossorigin: (request.credentials == Credentials::Include).then(|| "use-credentials".to_owned()),
+                crossorigin: Some(if request.credentials == Credentials::Include {
+                    "use-credentials".to_owned()
+                } else {
+                    "anonymous".to_owned()
+                }),
                 credentials: request.credentials,
                 referrer: request.referrer.as_ref().map(|u| u.to_string()),
                 referrer_policy: request.referrer_policy,
@@ -756,6 +777,7 @@ impl Xhr {
             };
             let state = Rc::new(RefCell::new(Some((page.clone(), net, request, wire, poster))));
             let state_cb = state.clone();
+            let claimed_initiator = initiator_url.clone();
             if page.claim_preload_resource(
                 claim_req,
                 Box::new(move |claimed| {
@@ -766,7 +788,7 @@ impl Xhr {
                         return;
                     }
                     match claimed {
-                        None => start_fetch(page, net, id, limits, request, wire, poster),
+                        None => start_fetch(page, net, id, limits, request, wire, poster, claimed_initiator),
                         Some(Ok(resp)) => {
                             let page_id = page.id();
                             if resp.opaque || (!same_origin && !resp.cors_same_origin) {
@@ -794,6 +816,7 @@ impl Xhr {
                             }
                             let status =
                                 pyro_net::http::StatusCode::from_u16(resp.status).unwrap_or(pyro_net::http::StatusCode::OK);
+                            let multipart_boundary = pyro_net::extract_mime_boundary(&headers);
                             let head = pyro_net::ResponseHead {
                                 url: pyro_net::Url::parse(&resp.url).unwrap_or_else(|_| request.url.clone()),
                                 status,
@@ -801,6 +824,7 @@ impl Xhr {
                                 headers,
                                 mime: resp.mime,
                                 charset: resp.charset,
+                                multipart_boundary,
                                 redirected: resp.url != request.url.as_str(),
                                 from_cache: true,
                                 from_prefetch_cache: false,
@@ -845,11 +869,11 @@ impl Xhr {
                 return Ok(());
             }
             if let Some((page, net, request, wire, poster)) = state.borrow_mut().take() {
-                start_fetch(page, net, id, limits, request, wire, poster);
+                start_fetch(page, net, id, limits, request, wire, poster, initiator_url);
             }
             return Ok(());
         }
-        start_fetch(page, net, id, limits, request, wire, poster);
+        start_fetch(page, net, id, limits, request, wire, poster, initiator_url);
         Ok(())
     }
     /// The synchronous flag of `send()`: parks this thread until the I/O thread
@@ -866,6 +890,7 @@ impl Xhr {
         id: RequestId,
         wire: Arc<Mutex<Delivery>>,
         limits: XhrLimits,
+        initiator_url: Option<String>,
     ) -> JsResult<()> {
         request.skip_interception = true;
         let generation = self.generation.get();
@@ -877,10 +902,11 @@ impl Xhr {
         let page_id = page.id();
         let sink: pyro_net::ResponseSink =
             Box::new(move |event| delivery::receive(&sink, page_id, id, &poster, limits, event));
-        let sink = crate::resource_timing::timed_sink(
+        let sink = crate::resource_timing::timed_sink_initiated(
             page,
             crate::resource_timing::Initiator::XmlHttpRequest,
             &request.url,
+            initiator_url,
             false,
             sink,
         );
@@ -1035,15 +1061,11 @@ impl Xhr {
         if let Some(page) = self.page.upgrade() {
             crate::csp::report_guard(&page, self.csp.take().as_ref(), None);
         }
-        let generation = self.generation.get();
         let _keep = self.stop();
         self.head.take();
         self.text.take();
         self.ready.set(4);
         self.fire("readystatechange", false, 0);
-        if self.generation.get() != generation {
-            return;
-        }
         // XHR "request error steps": the upload object hears the same error
         // first, with 0 and 0. Calling `open()` inside an error/abort handler
         // does not suppress the remaining progress/loadend events.
@@ -1104,6 +1126,18 @@ impl Xhr {
         let callback = s.function("xhrTimeout", move |s, _, _| {
             if let Some(xhr) = weak.upgrade() {
                 if xhr.generation.get() == generation && xhr.active.get() == id && xhr.sent.get() {
+                    let completed_in_time = xhr
+                        .wire
+                        .borrow()
+                        .as_ref()
+                        .and_then(|w| w.lock().unwrap().terminal_at)
+                        .zip(xhr.started.get())
+                        .is_some_and(|(at, start)| {
+                            at.saturating_duration_since(start) < Duration::from_millis(u64::from(xhr.timeout.get()))
+                        });
+                    if completed_in_time {
+                        return Ok(s.undefined());
+                    }
                     xhr.fail("timeout");
                 }
             }
@@ -1152,13 +1186,35 @@ pub(crate) fn adopt_realm(old: &PageDom, new: &PageDom, realm: RealmId) {
 pub(crate) fn set_sync_watch(page: &PageDom, closing: Box<dyn Fn() -> bool>) {
     *page.xhr_state.sync_watch.borrow_mut() = Some(closing);
 }
-pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
+/// Ends active XHR requests of a lingering realm whose document detached (iframe removed
+/// or navigated away) by failing them with an error so active listeners observe DONE + error + loadend.
+pub(crate) fn detach_realm(page: &PageDom, realm: RealmId) {
     let instances: Vec<_> =
         page.xhr_state.instances.borrow().values().filter_map(Weak::upgrade).filter(|x| x.realm_id == realm).collect();
     for xhr in instances {
-        xhr.dispose();
+        if page.is_disposed() {
+            xhr.dispose();
+        } else if xhr.active.get().is_some() {
+            xhr.fail("error");
+        } else {
+            xhr.stop();
+        }
     }
     page.xhr_state.timers.borrow_mut().remove(&realm);
+}
+/// Ends active XHR requests of a page whose frame detached (`PageDom::detach`) without disposing
+/// lingering wrappers so active cross-realm listeners observe DONE + error + loadend.
+pub(crate) fn detach_page(page: &PageDom) {
+    PAGES.with(|p| p.borrow_mut().remove(&page.id()));
+    let instances: Vec<_> = page.xhr_state.instances.borrow().values().filter_map(Weak::upgrade).collect();
+    for xhr in instances {
+        if xhr.active.get().is_some() {
+            xhr.fail("error");
+        } else {
+            xhr.stop();
+        }
+    }
+    page.xhr_state.timers.borrow_mut().clear();
 }
 pub(crate) fn stop_document(page: &Rc<PageDom>) {
     let jobs: Vec<Rc<Pending>> = page.xhr_state.jobs.borrow().values().cloned().collect();

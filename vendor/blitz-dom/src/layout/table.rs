@@ -2109,6 +2109,8 @@ pub struct TableRow {
     pub height: Option<f32>,
     /// The row's specified `height`, if it is a percentage (0.0..=1.0+)
     pub percent_height: Option<f32>,
+    /// Extra border/padding from a content-box cell whose percentage height set `percent_height`.
+    pub percent_height_extra: f32,
     /// Whether the row or any cell originating in it (and spanning only this row) has a
     /// specified length `height`. Such rows do not receive excess table height when there
     /// are unconstrained rows to receive it instead.
@@ -4274,6 +4276,7 @@ fn collect_table_cells(
                 group: None,
                 height,
                 percent_height,
+                percent_height_extra: 0.0,
                 is_constrained: height.is_some(),
                 cell_count: 0,
                 columns: 0,
@@ -4530,6 +4533,23 @@ fn collect_table_cells(
                 let gutter = top.max(bottom);
                 (height - gutter).max(0.0)
             });
+            let raw_cell_height = style.size.height.into_raw();
+            if raw_cell_height.tag() == taffy::CompactLength::PERCENT_TAG {
+                let pct = raw_cell_height.value();
+                if rowspan == 1 {
+                    if let Some(tr) = rows.get_mut(row.saturating_sub(1) as usize) {
+                        if tr.height.is_none() {
+                            if tr.percent_height.is_none_or(|cur| pct > cur) {
+                                tr.percent_height = Some(pct);
+                                tr.percent_height_extra = content_box_extra;
+                            } else if tr.percent_height == Some(pct) {
+                                tr.percent_height_extra = tr.percent_height_extra.max(content_box_extra);
+                            }
+                        }
+                    }
+                }
+                style.size.height = style_helpers::auto();
+            }
             if min_height.is_some() {
                 style.size.height = style_helpers::auto();
             }
@@ -4940,7 +4960,7 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
                             continue;
                         }
                         if let Some(p) = self.ctx.rows[i].percent_height {
-                            let want = (p * ih - grid_rows[2 * i + 1]).max(0.0);
+                            let want = (p * ih + self.ctx.rows[i].percent_height_extra - grid_rows[2 * i + 1]).max(0.0);
                             let delta = want.min(percent_budget);
                             percent_budget = (percent_budget - delta).max(0.0);
                             grid_rows[2 * i + 1] += delta;
@@ -4957,7 +4977,7 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
                     continue;
                 }
                 if let Some(p) = self.ctx.rows[i].percent_height {
-                    let h = (p * target).min(rem_percent).max(0.0);
+                    let h = (p * target + self.ctx.rows[i].percent_height_extra).min(rem_percent).max(0.0);
                     rem_percent = (rem_percent - h).max(0.0);
                     if h > grid_rows[2 * i + 1] {
                         grid_rows[2 * i + 1] = h;

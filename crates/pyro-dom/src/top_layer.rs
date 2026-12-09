@@ -74,6 +74,8 @@ pub(crate) struct TopLayer {
     popovers: FxHashSet<NodeId>,
     /// Showing elements whose popover attribute changed state during a DOM write.
     changed_popovers: Vec<NodeId>,
+    /// `<dialog>` elements whose `open` attribute was removed during a DOM write.
+    closed_dialogs: Vec<NodeId>,
     /// The document's top layer, bottom first: modal dialogs and showing
     /// popovers in the order they entered it.
     order: Vec<NodeId>,
@@ -101,6 +103,10 @@ pub(crate) struct TopLayer {
     interest: FxHashMap<NodeId, NodeId>,
     /// Permission elements whose permission is granted (`:granted`; [`Dom::set_granted`]).
     granted: FxHashSet<NodeId>,
+    /// `<option>` elements currently matching `:filtered` (combobox / filterable select).
+    filtered_options: FxHashSet<NodeId>,
+    /// Owner (`<datalist>` / `<select>`) -> active `<option>` matching `:active-option`.
+    active_options: FxHashMap<NodeId, NodeId>,
     /// Elements no longer modal or showing that stay in `order` while an `overlay` transition
     /// runs (css-position-4 "remove from the top layer later"; [`Dom::keep_in_top_layer`]).
     pending: FxHashSet<NodeId>,
@@ -528,6 +534,11 @@ impl Dom {
         }
     }
 
+    /// Returns all currently registered animated image elements.
+    pub fn animated_images(&self) -> Vec<NodeId> {
+        self.top_layer.animated_images.iter().copied().collect()
+    }
+
     pub(crate) fn is_animated_image_idx(&self, idx: u32) -> bool {
         !self.top_layer.animated_images.is_empty() && self.top_layer.animated_images.contains(&self.id_of(idx))
     }
@@ -572,6 +583,53 @@ impl Dom {
         !self.top_layer.tool_submits.is_empty() && self.top_layer.tool_submits.contains(&self.id_of(idx))
     }
 
+    /// Sets the active `@navigation` transition URLs `(at, from, to)`; returns true if changed.
+    pub fn set_navigation_urls(
+        &mut self,
+        urls: (Option<String>, Option<String>, Option<String>),
+    ) -> bool {
+        if self.navigation_urls == urls {
+            return false;
+        }
+        self.navigation_urls = urls;
+        self.bump();
+        true
+    }
+
+    /// Active `@navigation` transition URLs `(at, from, to)`.
+    pub fn navigation_urls(&self) -> &(Option<String>, Option<String>, Option<String>) {
+        &self.navigation_urls
+    }
+
+    /// Sets the active `:navigation-source` element (link, submitter, or form).
+    pub fn set_navigation_source(&mut self, el: Option<NodeId>) {
+        if self.navigation_source == el {
+            return;
+        }
+        let old = self.navigation_source.take();
+        self.navigation_source = el;
+        self.bump();
+        if let Some(id) = old {
+            if let Ok(idx) = self.check(id) {
+                self.note(crate::dom::Change::State(idx));
+            }
+        }
+        if let Some(id) = el {
+            if let Ok(idx) = self.check(id) {
+                self.note(crate::dom::Change::State(idx));
+            }
+        }
+    }
+
+    /// Active `:navigation-source` element (link, submitter, or form).
+    pub fn navigation_source(&self) -> Option<NodeId> {
+        self.navigation_source
+    }
+
+    pub(crate) fn is_navigation_source_idx(&self, idx: u32) -> bool {
+        self.navigation_source == Some(self.id_of(idx))
+    }
+
     /// The target `invoker` has interest in.
     pub fn interest_target_of(&self, invoker: NodeId) -> Option<NodeId> {
         self.top_layer.interest.get(&invoker).copied()
@@ -599,8 +657,129 @@ impl Dom {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&el)
     }
 
+    /// Sets or clears `:filtered` on an `<option>` element.
+    pub fn set_option_filtered(&mut self, option: NodeId, filtered: bool) -> DomResult<()> {
+        let idx = self.check(option)?;
+        let changed = if filtered {
+            self.top_layer.filtered_options.insert(option)
+        } else {
+            self.top_layer.filtered_options.remove(&option)
+        };
+        if changed {
+            self.bump();
+            self.note(crate::dom::Change::State(idx));
+        }
+        Ok(())
+    }
+
+    pub fn is_option_filtered(&self, option: NodeId) -> bool {
+        !self.top_layer.filtered_options.is_empty() && self.top_layer.filtered_options.contains(&option)
+    }
+
+    pub(crate) fn is_option_filtered_idx(&self, idx: u32) -> bool {
+        !self.top_layer.filtered_options.is_empty() && self.top_layer.filtered_options.contains(&self.id_of(idx))
+    }
+
+    /// Sets or clears `:active-option` for `owner` (`<datalist>` or `<select>`).
+    pub fn set_active_option(&mut self, owner: NodeId, option: Option<NodeId>) -> DomResult<()> {
+        self.check(owner)?;
+        let old = match option {
+            Some(opt) => {
+                self.check(opt)?;
+                let prev = self.top_layer.active_options.insert(owner, opt);
+                if prev == Some(opt) {
+                    return Ok(());
+                }
+                if let Ok(oi) = self.check(opt) {
+                    self.note(crate::dom::Change::State(oi));
+                }
+                prev
+            }
+            None => self.top_layer.active_options.remove(&owner),
+        };
+        if let Some(prev) = old.filter(|&o| Some(o) != option) {
+            if let Ok(pi) = self.check(prev) {
+                self.note(crate::dom::Change::State(pi));
+            }
+        }
+        if old.is_some() || option.is_some() {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn active_option_for(&self, owner: NodeId) -> Option<NodeId> {
+        self.top_layer.active_options.get(&owner).copied()
+    }
+
+    pub(crate) fn is_active_option_idx(&self, idx: u32) -> bool {
+        !self.top_layer.active_options.is_empty() && {
+            let id = self.id_of(idx);
+            self.top_layer.active_options.values().any(|&o| o == id)
+        }
+    }
+
     pub(crate) fn is_select_picker_open_idx(&self, idx: u32) -> bool {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&self.id_of(idx))
+    }
+
+    pub fn open_select_pickers_empty(&self) -> bool {
+        self.top_layer.pickers.is_empty()
+    }
+
+    /// Open customizable-select pickers in bottom-to-top auto-stack order.
+    pub fn open_select_pickers(&self) -> Vec<NodeId> {
+        if self.top_layer.pickers.is_empty() {
+            return Vec::new();
+        }
+        self.top_layer
+            .auto_stack
+            .iter()
+            .copied()
+            .filter(|e| self.top_layer.pickers.contains(e))
+            .collect()
+    }
+
+    pub fn is_select_invoker_descendant(&self, select: NodeId, node: NodeId) -> bool {
+        if node == select {
+            return true;
+        }
+        let Ok(sel) = self.check(select) else { return false };
+        let Ok(mut cur) = self.check(node) else { return false };
+        let nil = crate::node::NIL;
+        let first_el = {
+            let mut c = self.n(sel).first_child;
+            while c != nil && !self.n(c).is_element() {
+                c = self.n(c).next;
+            }
+            c
+        };
+        if first_el == nil || self.html_local(first_el).map(|l| &**l) != Some("button") {
+            return false;
+        }
+        while cur != nil && cur != sel {
+            if cur == first_el {
+                return true;
+            }
+            cur = self.n(cur).parent;
+        }
+        false
+    }
+
+    /// Top-layer rank for an element inside an open `<select>`'s `::picker(select)` (its
+    /// non-invoker descendants paint and hit-test above document flow).
+    pub(crate) fn open_select_picker_rank(&self, node: NodeId) -> Option<usize> {
+        if self.top_layer.pickers.is_empty() {
+            return None;
+        }
+        let mut cur = self.parent_element(node).ok().flatten();
+        while let Some(el) = cur {
+            if self.is_select_picker_open(el) && !self.is_select_invoker_descendant(el, node) {
+                return Some(self.top_layer.order.len());
+            }
+            cur = self.parent_element(el).ok().flatten();
+        }
+        None
     }
 
     /// Whether the popover's visibility state is "showing".
@@ -644,6 +823,27 @@ impl Dom {
         !self.top_layer.changed_popovers.is_empty()
     }
 
+    pub fn has_closed_dialogs(&self) -> bool {
+        !self.top_layer.closed_dialogs.is_empty()
+    }
+
+    pub fn clear_closed_dialog(&mut self, el: NodeId) {
+        self.top_layer.closed_dialogs.retain(|&e| e != el);
+    }
+
+    /// Return `<dialog>` elements whose `open` attribute was removed in `document`.
+    pub fn take_closed_dialogs(&mut self, document: NodeId) -> Vec<NodeId> {
+        let mut closed = Vec::new();
+        for el in std::mem::take(&mut self.top_layer.closed_dialogs) {
+            if self.node_document(el).ok() == Some(document) {
+                closed.push(el);
+            } else {
+                self.top_layer.closed_dialogs.push(el);
+            }
+        }
+        closed
+    }
+
     /// Return showing elements belonging to this document. Nodes disconnected or
     /// collected since the mutation have already left the top layer.
     pub fn take_changed_popovers(&mut self, document: NodeId) -> Vec<NodeId> {
@@ -680,12 +880,23 @@ impl Dom {
     /// Records the element that showed a showing popover (its invoker).
     pub fn set_popover_invoker(&mut self, el: NodeId, invoker: Option<NodeId>) {
         self.top_layer.interest_button_invokers.remove(&el);
-        match invoker {
+        let prev = self.top_layer.invokers.get(&el).copied();
+        let next = match invoker {
             Some(i) if self.top_layer.popovers.contains(&el) => {
                 self.top_layer.invokers.insert(el, i);
+                Some(i)
             }
             _ => {
                 self.top_layer.invokers.remove(&el);
+                None
+            }
+        };
+        if prev != next {
+            self.bump();
+            for inv in [prev, next].into_iter().flatten() {
+                if let Ok(idx) = self.check(inv) {
+                    self.note(crate::dom::Change::State(idx));
+                }
             }
         }
     }
@@ -775,6 +986,10 @@ impl Dom {
         self.top_layer.rank_of(el)
     }
 
+    pub fn in_top_layer(&self, el: NodeId) -> bool {
+        self.top_layer_rank(el).is_some()
+    }
+
     /// Whether `el` is inert: it or a shadow-including ancestor has the
     /// `inert` attribute, or a modal dialog / fullscreen element blocks its
     /// document and `el` is outside the topmost one.
@@ -823,14 +1038,22 @@ impl Dom {
     }
 
     /// Element `i` lost its `open` attribute: a modal dialog is no longer
-    /// modal (it would otherwise keep its document inert while hidden).
+    /// modal (it would otherwise keep its document inert while hidden), and
+    /// any `<dialog>` closing via attribute removal queues close steps.
     pub(crate) fn top_layer_open_removed(&mut self, i: u32) {
-        if self.top_layer.modal.is_empty() {
+        let is_dialog = self
+            .n(i)
+            .element()
+            .is_some_and(|e| e.is_html() && e.name.local == markup5ever::local_name!("dialog"));
+        if !is_dialog {
             return;
         }
         let id = self.id_of(i);
         if self.top_layer.modal.contains(&id) {
             let _ = self.set_modal(id, false);
+        }
+        if !self.top_layer.closed_dialogs.contains(&id) {
+            self.top_layer.closed_dialogs.push(id);
         }
     }
 
@@ -854,6 +1077,16 @@ impl Dom {
             // A removed element is no longer `:granted` (the bindings set it again on connecting).
             if !self.top_layer.granted.is_empty() && self.top_layer.granted.remove(&id) {
                 self.bump();
+            }
+            if !self.top_layer.filtered_options.is_empty() && self.top_layer.filtered_options.remove(&id) {
+                self.bump();
+            }
+            if !self.top_layer.active_options.is_empty() {
+                let before = self.top_layer.active_options.len();
+                self.top_layer.active_options.retain(|&owner, &mut opt| owner != id && opt != id);
+                if self.top_layer.active_options.len() != before {
+                    self.bump();
+                }
             }
             // A removed invoker or target no longer has interest (no event; a handful of
             // invokers have interest at a time, so this is a scan of those only).

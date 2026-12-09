@@ -312,7 +312,7 @@ impl TrackBuffer {
         // 5999, ... ticks of 1/90000 s: the frames end one tick before the next begins) is not a
         // gap that splits `buffered` into 90 ranges and stalls playback. `remove()` takes whole
         // frames, so the gap it leaves is at least one frame and stays a gap.
-        let fudge = sorted.iter().map(|&(start, end)| end - start).fold(0., f64::max) / 2.;
+        let fudge = sorted.iter().map(|&(start, end)| end - start).fold(0., f64::max) * 0.75;
         let mut ranges: Vec<(f64, f64)> = Vec::new();
         for (start, end) in sorted {
             if let Some(last) = ranges.last_mut().filter(|r| start <= r.1 + TIME_EPSILON + fudge) {

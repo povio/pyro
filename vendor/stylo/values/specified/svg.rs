@@ -186,9 +186,9 @@ impl Parse for SVGStrokeDashArray {
 /// <opacity-value> | context-fill-opacity | context-stroke-opacity
 pub type SVGOpacity = generic::SVGOpacity<Opacity>;
 
-/// `none | <length [0,∞]> | <number [0,∞]>`
+/// `none | <length [0,∞]>`
 pub type SVGPathLength =
-    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLengthOrNumber>;
+    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLength>;
 
 /// The specified value for a single CSS paint-order property.
 #[repr(u8)]
@@ -644,8 +644,10 @@ pub enum StrokeLinecap {
 #[repr(u8)]
 pub enum StrokeLinejoin {
     Miter,
+    MiterClip,
     Round,
     Bevel,
+    Arcs,
 }
 
 /// https://drafts.fxtf.org/css-masking-1/#propdef-mask-type

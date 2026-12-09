@@ -398,6 +398,8 @@ pub struct Snapshot {
     pub visited_urls: Vec<String>,
     /// Permissions-Policy `vertical-scroll` is disabled for this document.
     pub vertical_scroll_disabled: bool,
+    /// Active navigation transition URLs `(at, from, to)` for `@navigation` / `if(navigation(...))`.
+    pub navigation_urls: (Option<String>, Option<String>, Option<String>),
     /// The page as a keyed tree, rendered with the page's persistent
     /// document instead of `html` (see [`Live`]).
     pub live: Option<Live>,
@@ -1065,7 +1067,7 @@ static HTML_ONLY: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::syn
 /// zero-sized and never visible or clickable.
 static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sync::LazyLock::new(|| {
     blitz_dom::UserAgentStylesheet::parse(
-        r#"input[type="file" i] { box-sizing: border-box; width: 253px; height: 21px; }"#,
+        r#"input[type="file" i] { box-sizing: border-box; width: 253px; min-height: 21px; }"#,
     )
 });
 /// HTML § 15.3.5 bidi UA rules for documents whose encoding is visual `ISO-8859-8`:
@@ -1076,11 +1078,11 @@ pub(crate) static ISO_8859_8_BIDI: std::sync::LazyLock<blitz_dom::UserAgentStyle
         blitz_dom::UserAgentStylesheet::parse(concat!(
             "@namespace url(http://www.w3.org/1999/xhtml);\n",
             ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
-            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "legend, listing, main, p, plaintext, pre, search, summary, xmp, article, aside, h1, h2, h3, ",
             "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
             "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li), ",
             ":is(address, blockquote, center, div, figure, figcaption, footer, form, header, hr, ",
-            "legend, listing, main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, ",
+            "legend, listing, main, p, plaintext, pre, search, summary, xmp, article, aside, h1, h2, h3, ",
             "h4, h5, h6, hgroup, nav, section, table, caption, colgroup, col, thead, tbody, ",
             "tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li)[dir] { unicode-bidi: bidi-override; }\n",
             "textarea, textarea[dir], ",
@@ -1126,6 +1128,11 @@ pub fn set_classic_scrollbars(classic: bool) {
     } else {
         blitz_dom::ScrollbarMode::Overlay
     });
+}
+
+/// Whether classic scrollbars are the process default.
+pub fn default_classic_scrollbars() -> bool {
+    blitz_dom::current_scrollbar_mode() == blitz_dom::ScrollbarMode::Classic
 }
 
 /// Adds the font file at `path` (TTF/OTF/TTC) to the fonts of every page and
@@ -1273,6 +1280,8 @@ pub struct Renderer {
     resources: net::ResourceCache,
     /// Persistent documents of [`Live`] snapshots, by page.
     mirrors: PageMap<mirror::Mirror>,
+    /// Per-page scrollbar gutter overrides (`None` follows process default).
+    classic_scrollbars: PageMap<Option<bool>>,
     /// Animated values to sample into a page's persistent document at its
     /// next sync ([`Renderer::set_animations`]).
     animations: PageMap<Arc<AnimationFrame>>,
@@ -1287,6 +1296,8 @@ pub struct Renderer {
     /// pyro: each page's focused scroll marker group (its scroll container's key, and whether the
     /// focus ring shows) as last told ([`Renderer::set_focused_scroll_group`]).
     focused_scroll_group: PageMap<(u64, bool)>,
+    /// OffscreenCanvas placeholder intrinsic sizes (`(render_key, (w, h))`), by page.
+    canvas_placeholders: PageMap<Vec<(u64, (u32, u32))>>,
     /// pyro: the pages whose selection changed what `content-visibility: auto` holds relevant
     /// since the last [`Renderer::set_interaction_states`].
     cv_selection_changed: std::collections::HashSet<u64>,
@@ -1378,6 +1389,7 @@ struct CachedFramebuffer {
     visited_urls: Vec<String>,
     focus_visible: bool,
     vertical_scroll_disabled: bool,
+    navigation_urls: (Option<String>, Option<String>, Option<String>),
     element_scroll: Option<Vec<(u64, (f64, f64))>>,
     sticky_offsets: Option<Vec<(u64, (f64, f64))>>,
     scroll_targets: Option<Vec<(u64, u64)>>,
@@ -1418,12 +1430,70 @@ fn svg_shape_alpha(tree: &anyrender_svg::usvg::Tree, width: u32, height: u32, pa
     Some(rgba.chunks_exact(4).map(|px| px[3]).collect())
 }
 
+fn memchr_foreign_object(bytes: &[u8]) -> bool {
+    bytes.windows(14).any(|w| {
+        w == b"foreignObject "
+            || w == b"foreignObject>"
+            || w == b"foreignObject\n"
+            || w == b"foreignObject\r"
+            || w == b"foreignObject\t"
+    })
+}
+
+fn render_svg_document_scene(
+    scene: &mut Scene,
+    svg: &str,
+    width: f32,
+    height: f32,
+    page: &pyro_raster::PageRasters,
+    fragment: Option<&str>,
+) -> bool {
+    use blitz_dom::HtmlParserProvider as _;
+    let vp_w = width.ceil().max(1.0) as u32;
+    let vp_h = height.ceil().max(1.0) as u32;
+    let mut config = DocumentConfig {
+        viewport: Some(blitz_traits::shell::Viewport::new(
+            vp_w,
+            vp_h,
+            1.0,
+            blitz_traits::shell::ColorScheme::Light,
+        )),
+        base_url: None,
+        document_url: None,
+        font_ctx: Some(process_fonts()),
+        xml_document: true,
+        raster_budget: page.clone(),
+        html_parser_provider: Some(Arc::new(SvgImageParser)),
+        frames: std::sync::Arc::new(blitz_dom::FrameTableData {
+            nonce: blitz_dom::REJECT_ALL_NONCE.to_owned(),
+            entries: Default::default(),
+        }),
+        ..DocumentConfig::default()
+    };
+    config.ua_stylesheets.push(NO_TRANSITIONS.clone());
+    config.ua_stylesheets.push(FILE_INPUT.clone());
+    let Some(mut document) = SvgImageParser.parse_svg_document(svg, config) else {
+        return false;
+    };
+    let mut base = document.inner_mut();
+    if let Some(frag) = fragment.filter(|f| !f.is_empty()) {
+        let target = base.get_element_by_id(frag);
+        base.set_url_target(target);
+    }
+    base.resolve(0.0);
+    // SVG images drawn onto a canvas must never paint `:visited` link styles.
+    let _unvisited = blitz_dom::node::UnvisitedPaint::enter();
+    blitz_paint::paint_scene_recording_text(scene, &mut base, 1.0, vp_w, vp_h, 0, 0, true);
+    true
+}
+
 /// pyro-canvas's SVG images (`drawImage` of an `<img>` showing an SVG): the image at its natural
 /// size (a dimension it lacks from its `viewBox` ratio, else 300 by 150), or at `target` size
 /// when `createImageBitmap` requests resizing.
 fn render_svg_canvas_image(
     bytes: &[u8],
     target: Option<(u32, u32)>,
+    fragment: Option<&str>,
     page: &pyro_raster::PageRasters,
 ) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
     let _scope = anyrender_svg::PageRasterScope::enter(page);
@@ -1476,12 +1546,20 @@ fn render_svg_canvas_image(
     let viewport = kurbo::Affine::new([viewport.sx, viewport.ky, viewport.kx, viewport.sy, viewport.tx, viewport.ty].map(f64::from));
     // Recorded, then replayed as a page is (the replay applies filter graphs and backdrops).
     let mut scene = Scene::new();
-    if let Some(c) = svg.intrinsic_dimensions.root_background {
-        let color = peniko::Color::from_rgba8(c.red, c.green, c.blue, c.alpha);
-        let rect = kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
-        anyrender::PaintScene::fill(&mut scene, peniko::Fill::NonZero, kurbo::Affine::IDENTITY, color, None, &rect);
+    let use_document = memchr_foreign_object(bytes) || fragment.is_some_and(|f| !f.is_empty());
+    let rendered_doc = bytes.len() <= (256 << 10)
+        && use_document
+        && std::str::from_utf8(bytes)
+            .ok()
+            .is_some_and(|text| render_svg_document_scene(&mut scene, text, width, height, page, fragment));
+    if !rendered_doc {
+        if let Some(c) = svg.intrinsic_dimensions.root_background {
+            let color = peniko::Color::from_rgba8(c.red, c.green, c.blue, c.alpha);
+            let rect = kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+            anyrender::PaintScene::fill(&mut scene, peniko::Fill::NonZero, kurbo::Affine::IDENTITY, color, None, &rect);
+        }
+        anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
     }
-    anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
     let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     let fit = kurbo::Affine::scale_non_uniform(f64::from(w) / f64::from(width), f64::from(h) / f64::from(height));
@@ -1489,17 +1567,22 @@ fn render_svg_canvas_image(
     Some((rgba, w, h, charge))
 }
 
-fn svg_canvas_image(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
-    render_svg_canvas_image(bytes, None, page)
+fn svg_canvas_image(
+    bytes: &[u8],
+    fragment: Option<&str>,
+    page: &pyro_raster::PageRasters,
+) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
+    render_svg_canvas_image(bytes, None, fragment, page)
 }
 
 fn svg_canvas_image_at_size(
     bytes: &[u8],
     width: u32,
     height: u32,
+    fragment: Option<&str>,
     page: &pyro_raster::PageRasters,
 ) -> Option<(Vec<u8>, pyro_raster::Reservation)> {
-    let (rgba, _, _, charge) = render_svg_canvas_image(bytes, Some((width, height)), page)?;
+    let (rgba, _, _, charge) = render_svg_canvas_image(bytes, Some((width, height)), fragment, page)?;
     Some((rgba, charge))
 }
 
@@ -1732,10 +1815,12 @@ impl Renderer {
             gpu: None,
             resources: net::ResourceCache::default(),
             mirrors: PageMap::default(),
+            classic_scrollbars: PageMap::default(),
             animations: PageMap::default(),
             timeline_scroll: PageMap::default(),
             pointer: PageMap::default(),
             focused_scroll_group: PageMap::default(),
+            canvas_placeholders: PageMap::default(),
             cv_selection_changed: Default::default(),
             scroll_directions: PageMap::default(),
             snapped: PageMap::default(),
@@ -1827,6 +1912,7 @@ impl Renderer {
     /// Drops the persistent document of `page` (closed, or gone) and what was told for it.
     pub fn forget(&mut self, page: u64) {
         self.forget_document(page);
+        self.classic_scrollbars.remove(&page);
         self.timeline_scroll.remove(&page);
         self.pointer.remove(&page);
         self.focused_scroll_group.remove(&page);
@@ -1904,13 +1990,22 @@ impl Renderer {
         let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
         let Some(id) = m.node(key) else { return Vec::new() };
         m.doc
-            .column_fragments(id)
-            .map(|columns| {
+            .get_node(id)
+            .and_then(|node| node.columns_with_axes())
+            .map(|(columns, axes)| {
                 columns
                     .fragments
                     .iter()
                     .filter(|f| !f.spanner)
-                    .map(|f| [f.x as f64, f.top as f64, f.width as f64, f.height as f64])
+                    .map(|f| {
+                        let r = axes.transform_rect_bbox(kurbo::Rect::new(
+                            f.x as f64,
+                            f.top as f64,
+                            (f.x + f.width) as f64,
+                            (f.top + f.height) as f64,
+                        ));
+                        [r.x0, r.y0, r.width(), r.height()]
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -2378,6 +2473,15 @@ impl Renderer {
         }
     }
 
+    /// Overrides whether `page` lays out with classic scrollbar gutters (`None` uses the process default).
+    pub fn set_page_classic_scrollbars(&mut self, page: u64, classic: Option<bool>) {
+        self.classic_scrollbars.insert(page, classic);
+    }
+
+    fn effective_classic_scrollbars(&self, page: u64) -> bool {
+        self.classic_scrollbars.get(&page).copied().flatten().unwrap_or_else(default_classic_scrollbars)
+    }
+
     fn mirror_with_visit(
         &mut self,
         snap: &Snapshot,
@@ -2386,7 +2490,9 @@ impl Renderer {
         style_only: bool,
         visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
     ) -> MirrorStats {
-        let key = viewport_key(snap);
+        let classic = self.effective_classic_scrollbars(live.page);
+        let mut key = viewport_key(snap);
+        key.7 = classic;
         let reason = match self.mirrors.get_mut(&live.page) {
             None => Some(Rebuild::First),
             Some(m)
@@ -2411,15 +2517,24 @@ impl Renderer {
                     m.doc.set_viewport(viewport_of(snap));
                     m.doc.set_media_environment(snap.media_environment);
                     m.doc.set_media_type(media_type(snap.print));
+                    m.doc.set_classic_scrollbars(classic);
                     m.viewport = key;
                 }
+                m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 m.doc.set_frame_table(snap.frames.clone());
                 let res = match &snap.delta {
                     Some(ops) => m.apply_delta(ops),
                     None => m.apply(&live.tree, &snap.sheets),
                 };
                 match res {
-                    Ok(mutations) => return MirrorStats { rebuilt: None, mutations, pages: self.mirrors.len() as u32 },
+                    Ok(mutations) => {
+                        if let (Some(m), Some(placeholders)) =
+                            (self.mirrors.get_mut(&live.page), self.canvas_placeholders.get(&live.page))
+                        {
+                            m.apply_canvas_placeholders(placeholders);
+                        }
+                        return MirrorStats { rebuilt: None, mutations, pages: self.mirrors.len() as u32 };
+                    }
                     Err(reason) => Some(reason),
                 }
             }
@@ -2454,7 +2569,12 @@ impl Renderer {
         };
         match built {
             Ok(mut m) => {
+                m.doc.set_classic_scrollbars(classic);
+                m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 m.has_system_fonts = !style_only;
+                if let Some(placeholders) = self.canvas_placeholders.get(&live.page) {
+                    m.apply_canvas_placeholders(placeholders);
+                }
                 let count = m.doc.tree().len() as u32;
                 self.mirrors.insert(live.page, m);
                 MirrorStats { rebuilt: reason, mutations: if mutations > 0 { mutations } else { count }, pages: self.mirrors.len() as u32 }
@@ -2592,6 +2712,7 @@ impl Renderer {
                 match self.mirrors.get_mut(&live.page) {
                     Some(m) => {
                         m.doc.set_vertical_scroll_disabled(snap.vertical_scroll_disabled);
+                        m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                         if let Some(offsets) = &snap.element_scroll {
                             m.set_element_scroll(offsets);
                             // pyro: a `::before` / `::after` box may be made anew by the settle
@@ -2731,6 +2852,7 @@ impl Renderer {
                 let mut doc = doc.into_inner();
                 doc.set_url_query_encoder(snap.charset.as_deref().and_then(pyro_dom::Dom::url_query_encoder));
                 doc.set_visited_urls(&snap.visited_urls);
+                doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 // pyro: the scrolled elements and stuck sticky boxes, by their engine attributes
                 // (with this snapshot's nonce: `engine_nodes`; selectors never see the reserved
                 // family). Sticky shifts too: this markup path has no other source of them (the
@@ -3355,6 +3477,11 @@ impl Renderer {
         self.mirrors.get(&page).is_some_and(|m| m.doc.has_content_visibility_auto())
     }
 
+    /// pyro: whether `page`'s document has anchor positioning in use (`BaseDocument::has_anchor_sources`).
+    pub fn has_anchor_sources(&self, page: u64) -> bool {
+        self.mirrors.get(&page).is_some_and(|m| m.doc.has_anchor_sources())
+    }
+
     /// pyro: the nodes (by key) the selection of `page` spans, first and last in tree order: the
     /// `content-visibility: auto` elements holding any of them are relevant to the user
     /// (`BaseDocument::set_cv_selection`); applied by the next [`Self::set_interaction_states`].
@@ -3373,7 +3500,8 @@ impl Renderer {
         focused: Option<u64>,
         active: Option<u64>,
         focus_visible: bool,
-    vertical_scroll_disabled: bool,
+        vertical_scroll_disabled: bool,
+        navigation_urls: (Option<String>, Option<String>, Option<String>),
         style_only: bool,
     ) {
         // The ring first, so a newly focused node gets it as it is focused.
@@ -3382,7 +3510,8 @@ impl Renderer {
                 let active = active.and_then(|k| m.node(k));
                 let ring = m.doc.set_focus_ring(focus_visible);
                 let vscroll = m.doc.set_vertical_scroll_disabled(vertical_scroll_disabled);
-                m.doc.set_active_to(active) || ring || vscroll
+                let nav = m.doc.set_navigation_urls(navigation_urls_of(&navigation_urls));
+                m.doc.set_active_to(active) || ring || vscroll || nav
             }
             None => false,
         };
@@ -3570,6 +3699,7 @@ impl Renderer {
                         new: None,
                         containing_group: None,
                         children_border: String::new(),
+                        old_children_border: String::new(),
                         children_border_insets: [0.0, 0.0],
                     });
                     index
@@ -3583,6 +3713,7 @@ impl Renderer {
                     }
                     if group.children_border.is_empty() && !item.children_border.is_empty() {
                         group.children_border = item.children_border.clone();
+                        group.old_children_border = item.children_border.clone();
                         group.children_border_insets = item.children_border_insets;
                     }
                 } else {
@@ -4473,6 +4604,18 @@ impl Renderer {
         self.element_style_resolved(page, key).map(|(style, _)| style)
     }
 
+    /// Resolve the element's unforced computed style (with `forced-colors` suppressed)
+    /// for CSS Typed OM `computedStyleMap()`.
+    pub fn element_unforced_style(
+        &self,
+        page: u64,
+        key: u64,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        m.doc.resolve_unforced_style(id)
+    }
+
     /// [`Renderer::element_style`], and whether it was resolved on demand
     /// (the element is in a `display: none` subtree, so Stylo kept none):
     /// such a style holds until the document changes.
@@ -4506,37 +4649,99 @@ impl Renderer {
     pub fn generated_hit(&mut self, page: u64, owner: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::GeneratedHit> {
         use pyro_dom::geometry::GeneratedHit::*;
         self.unforce_hidden_contents(page);
+        let owner_key = owner;
+        let scroll = {
+            let mirror = self.mirrors.get_mut(&page)?;
+            let scroll = mirror.doc.viewport_scroll();
+            let owner_id = mirror.node(owner_key)?;
+            if let Some(sel) = mirror.doc.transition_pseudo_hit_selector(owner_id, (x + scroll.x) as f32, (y + scroll.y) as f32) {
+                return Some(ViewTransition(sel));
+            }
+            scroll
+        };
         let mirror = self.mirrors.get_mut(&page)?;
-        let owner = mirror.node(owner)?;
+        let owner = mirror.node(owner_key)?;
         let origin = mirror.doc.get_node(owner)?;
-        let (before, after, interest_button) = (origin.before(), origin.after(), origin.interest_button());
+        let (before, after, picker, interest_button) =
+            (origin.before(), origin.after(), origin.picker(), origin.interest_button());
+        let buttons = origin.scroll_buttons().unwrap_or([None; 4]);
+        let has_scroll_button = buttons.iter().any(Option::is_some);
+        let has_scroll_marker = origin.scroll_marker().is_some();
+        let has_outside_marker = origin.element_data().is_some_and(|e| {
+            e.list_item_data().is_some_and(|item| matches!(item.position, blitz_dom::node::ListItemLayoutPosition::Outside(_)))
+        });
+        let in_top_layer = mirror.doc.is_in_top_layer(owner);
         if before.is_none()
             && after.is_none()
+            && picker.is_none()
             && interest_button.is_none()
+            && !has_scroll_button
+            && !has_scroll_marker
+            && !has_outside_marker
+            && !in_top_layer
             && !origin.element_data().is_some_and(|e| e.marker_style.is_some() || e.marker_combined_box.is_some())
         {
             return None;
         }
-        let scroll = mirror.doc.viewport_scroll();
-        let hit = mirror.doc.hit((x + scroll.x) as f32, (y + scroll.y) as f32)?;
-        let mut id = hit.node_id;
-        let mut marker = false;
-        while id != owner {
-            // Never attribute a hit from another DOM element to this owner.
-            if mirror.key_of(id).is_some() { return None; }
-            let node = mirror.doc.get_node(id)?;
-            let parent = node.parent?;
-            let ancestor = mirror.doc.get_node(parent)?;
-            if ancestor.element_data().is_some_and(|e| e.marker_style == Some(id) || e.marker_combined_box == Some(id)) {
-                marker = true;
+        let hit = mirror.doc.hit((x + scroll.x) as f32, (y + scroll.y) as f32);
+        let mut hit_owner_or_descendant = false;
+        if let Some(hit) = hit {
+            let mut id = hit.node_id;
+            if id == owner {
+                hit_owner_or_descendant = true;
             }
-            if parent == owner {
-                if before == Some(id) { return Some(if marker { BeforeMarker } else { Before }); }
-                if after == Some(id) { return Some(if marker { AfterMarker } else { After }); }
-                if interest_button == Some(id) { return Some(InterestButton); }
-                return marker.then_some(Marker);
+            let mut marker = false;
+            while id != owner {
+                if let Some(node) = mirror.doc.get_node(id) {
+                    if let Some((pseudo, pseudo_owner)) = node.scroll_pseudo() {
+                        if pseudo_owner == owner && pseudo.is_scroll_marker() {
+                            return Some(ScrollMarker);
+                        }
+                    }
+                }
+                // Never attribute a hit from another DOM element to this owner.
+                if mirror.key_of(id).is_some() {
+                    break;
+                }
+                let Some(node) = mirror.doc.get_node(id) else { break };
+                let Some(parent) = node.parent else { break };
+                let Some(ancestor) = mirror.doc.get_node(parent) else { break };
+                if ancestor.element_data().is_some_and(|e| e.marker_style == Some(id) || e.marker_combined_box == Some(id)) {
+                    marker = true;
+                }
+                if parent == owner {
+                    hit_owner_or_descendant = true;
+                    if before == Some(id) { return Some(if marker { BeforeMarker } else { Before }); }
+                    if after == Some(id) { return Some(if marker { AfterMarker } else { After }); }
+                    if picker == Some(id) { return Some(PickerSelect); }
+                    if interest_button == Some(id) { return Some(InterestButton); }
+                    if let Some(dir) = buttons.iter().position(|&b| b == Some(id)) {
+                        return Some(ScrollButton(dir as u8));
+                    }
+                    if marker {
+                        return Some(Marker);
+                    }
+                    break;
+                }
+                id = parent;
             }
-            id = parent;
+        }
+        if has_outside_marker && self.list_marker_owner_at(page, x + scroll.x, y + scroll.y) == Some(owner_key) {
+            return Some(Marker);
+        }
+        let mirror = self.mirrors.get_mut(&page)?;
+        if in_top_layer && !hit_owner_or_descendant {
+            let inside_owner = mirror.geometry.element_box(&mirror.doc, owner).is_some_and(|b| {
+                let (px, py) = if b.fixed { (x, y) } else { (x + scroll.x, y + scroll.y) };
+                px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height
+            });
+            if !inside_owner {
+                if let Some((bx, by, bw, bh)) = mirror.doc.backdrop_css_rect(owner) {
+                    if x >= bx && x < bx + bw && y >= by && y < by + bh {
+                        return Some(Backdrop);
+                    }
+                }
+            }
         }
         None
     }
@@ -4559,6 +4764,33 @@ impl Renderer {
         }).collect()
     }
 
+    /// Placed in-flow `grid-lanes` items with track starts and unfragmented local coordinates.
+    pub fn grid_lanes_items(&self, page: u64, owner: u64) -> Vec<pyro_dom::geometry::GridLanesItem> {
+        let Some(mirror) = self.mirrors.get(&page) else { return Vec::new() };
+        let items = mirror.node(owner).and_then(|id| mirror.doc.get_node(id)).and_then(|node| node.placed_grid_items());
+        items.into_iter().flatten().filter_map(|item| {
+            let child_id = blitz_dom::NodeId::from_u64(item.node.into());
+            let key = mirror.key_of(child_id)?;
+            let layout = mirror.doc.get_node(child_id)?.final_layout();
+            Some(pyro_dom::geometry::GridLanesItem {
+                key,
+                row_start: item.row_start,
+                column_start: item.column_start,
+                x: layout.location.x,
+                y: layout.location.y,
+                width: layout.size.width,
+                height: layout.size.height,
+            })
+        }).collect()
+    }
+
+    /// Vertical inset (CSS px) past a scrolling `<fieldset>`'s top border occupied by its rendered `<legend>`.
+    pub fn fieldset_legend_extra(&self, page: u64, owner: u64) -> f64 {
+        let Some(mirror) = self.mirrors.get(&page) else { return 0.0 };
+        let Some(id) = mirror.node(owner) else { return 0.0 };
+        crate::geometry::fieldset_legend_extra(&mirror.doc, id)
+    }
+
     pub fn css_animation_frames(&self, page: u64, key: u64, name: &str) -> Option<Vec<pyro_dom::animation::CssKeyframeStep>> {
         let mirror = self.mirrors.get(&page)?;
         mirror.doc.css_animation_frames(mirror.node(key)?, name)
@@ -4576,6 +4808,38 @@ impl Renderer {
     ) -> Option<pyro_dom::timing::StyleSnapshot> {
         let mirror = self.mirrors.get(&page)?;
         mirror.doc.sampled_font_style(mirror.node(key)?, pseudo, size, line_height, root_size)
+    }
+
+    pub fn sampled_transition_style(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String, bool)>)],
+        size: Option<&style::properties::ComputedValues>,
+        line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        let mirror = self.mirrors.get(&page)?;
+        let node = mirror.node(key)?;
+        let mut resolved_chain = Vec::with_capacity(custom_chain.len());
+        for (step_key, step_pseudo, vars) in custom_chain {
+            resolved_chain.push((mirror.node(*step_key)?, step_pseudo.clone(), vars.clone()));
+        }
+        mirror.doc.sampled_transition_style(node, pseudo, &resolved_chain, size, line_height, root_size)
+    }
+
+    pub fn cascade_transition_effects(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: Option<&style::selector_parser::PseudoElement>,
+        base: &style::properties::ComputedValues,
+        effects: &[animation::Effect],
+    ) -> Option<pyro_dom::timing::StyleSnapshot> {
+        let mirror = self.mirrors.get(&page)?;
+        let node = mirror.node(key)?;
+        mirror.doc.cascade_transition_effects(node, pseudo, base, effects)
     }
 
     /// The element or pseudo's timing properties with the renderer's suppression rule omitted.
@@ -4693,6 +4957,20 @@ impl Renderer {
         evals.into_iter().filter_map(|e| Some((m.key_of(e.node)?, e.before, e.after))).collect()
     }
 
+    pub fn rendered_try_style(
+        &self,
+        page: u64,
+        key: u64,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let m = self.mirrors.get(&page)?;
+        m.doc.rendered_try_style(m.node(key)?)
+    }
+
+    pub fn position_try_keys(&self, page: u64) -> Vec<u64> {
+        let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
+        m.doc.position_try_nodes().into_iter().filter_map(|id| m.key_of(id)).collect()
+    }
+
     pub fn take_style_changes(
         &mut self,
         page: u64,
@@ -4724,7 +5002,7 @@ impl Renderer {
         pseudo: u8,
         axis: u8,
         inset: [(u8, f64); 2],
-    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64)> {
+    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64, f64)> {
         use blitz_dom::scroll_timeline::InsetValue;
         use style::values::specified::animation::ScrollAxis;
         let m = self.mirrors.get(&page)?;
@@ -4770,7 +5048,27 @@ impl Renderer {
             Some(id) => Some(m.key_of(id)?),
             None => None,
         };
-        Some((r.offset, r.start, r.end, src, r.contain, r.subject_size))
+        Some((r.offset, r.start, r.end, src, r.contain, r.subject_size, r.scroll_max))
+    }
+
+    pub fn named_timeline(
+        &self,
+        page: u64,
+        target: u64,
+        pseudo: u8,
+        name: &str,
+    ) -> Option<(u64, u8, bool, String, String)> {
+        let m = self.mirrors.get(&page)?;
+        let mut id = m.node(target)?;
+        id = match pseudo {
+            2 => m.doc.get_node(id)?.before()?,
+            3 => m.doc.get_node(id)?.after()?,
+            _ => id,
+        };
+        let n = m.doc.get_node(id)?;
+        let (decl_id, decl_pseudo, is_scroll, axis, inset) =
+            blitz_dom::scroll_timeline::named_declaration(&m.doc, n, name)?;
+        Some((m.key_of(decl_id)?, decl_pseudo, is_scroll, axis, inset))
     }
 
     /// pyro: the steps `page`'s `content-visibility: auto` relevance passes took so far
@@ -4924,11 +5222,26 @@ impl Renderer {
         m.doc.pseudo_element_style(origin, pseudo, generated_only)
     }
 
+    /// Byte length of `key`'s first laid-out inline line, if it has inline layout.
+    pub fn first_line_text_len(&self, page: u64, key: u64) -> Option<usize> {
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        let node = m.doc.get_node(id)?;
+        let inline = node.element_data()?.inline_layout_data.as_ref()?;
+        inline.layout.lines().next().map(|l| l.text_range().end)
+    }
+
     /// The alternative text of `key`'s `::before` (`before`) or `::after` when it reads a
     /// counter (`content: "" / counter(x)`), as of the last sync.
     pub fn generated_alt_text(&self, page: u64, key: u64, before: bool) -> Option<String> {
         let m = self.mirrors.get(&page)?;
         m.doc.generated_alt_text(m.node(key)?, before)
+    }
+
+    /// The resolved text of `key`'s `::marker`, as of the last sync.
+    pub fn generated_marker_text(&self, page: u64, key: u64) -> Option<String> {
+        let m = self.mirrors.get(&page)?;
+        m.doc.marker_text(m.node(key)?)
     }
 
     /// The key of the element a hit at document point (`x`, `y`) of `page` lands on through a
@@ -5028,6 +5341,39 @@ impl Renderer {
         px.is_finite()
             .then(|| format!("{}px", pyro_dom::computed::fmt_num(f64::from(px))))
     }
+}
+
+fn outside_marker_quads(m: &mirror::Mirror, id: blitz_dom::NodeId) -> Option<BoxQuads> {
+    use blitz_dom::node::{ListItemLayoutPosition, Marker};
+    let node = m.doc.get_node(id)?;
+    let list_item_data = node.element_data()?.list_item_data();
+    let item = list_item_data.as_deref()?;
+    let ListItemLayoutPosition::Outside(ref layout) = item.position else { return None };
+    let style = node.primary_styles()?;
+    let b = m.geometry.element_box(&m.doc, id)?;
+    let scale = layout.scale().max(1e-6);
+    let (w, h, gap) = match item.marker {
+        Marker::Image { width, height } => (f64::from(width), f64::from(height), f64::from(item.image_gap)),
+        Marker::Char(_) => (f64::from(layout.full_width() / scale), f64::from(layout.height() / scale), 8.0),
+        Marker::String(_) => (f64::from(layout.full_width() / scale), f64::from(layout.height() / scale), 0.0),
+    };
+    let rtl = !style.writing_mode.is_bidi_ltr();
+    let x = if rtl { b.x + b.width + gap } else { b.x - (w + gap) };
+    let y = b.y + b.border[0] + b.padding[0];
+    Some(BoxQuads {
+        border: [x, y, x + w, y, x + w, y + h, x, y + h],
+        transformed: false,
+        border_widths: [0.0; 4],
+        padding: [0.0; 4],
+        margin: [0.0; 4],
+        width: w,
+        height: h,
+        fragments: Vec::new(),
+        fixed: b.fixed,
+    })
+}
+
+impl Renderer {
 
     /// `false` while no element of `page`'s persistent document has been
     /// styled with a generated `::before` / `::after`: then
@@ -5044,12 +5390,71 @@ impl Renderer {
         m.geometry.element_box(&m.doc, m.node(key)?)
     }
 
+    /// Whether a `@container` condition prelude matches for the element keyed `key`.
+    pub fn container_matches(&self, page: u64, key: u64, condition: &str) -> Option<bool> {
+        let m = self.mirrors.get(&page)?;
+        Some(m.doc.container_matches(m.node(key)?, condition))
+    }
+
     /// The CSS boxes of the element keyed `key` in `page`'s persistent
     /// document as quads, as of the last [`Renderer::sync_layout`] (see
     /// [`BoxQuads`]).
     pub fn element_quads(&self, page: u64, key: u64) -> Option<BoxQuads> {
         let m = self.mirrors.get(&page)?;
-        m.geometry.element_quads(&m.doc, m.node(key)?)
+        if let Some(id) = m.node(key) {
+            if let Some(q) = m.geometry.element_quads(&m.doc, id) {
+                return Some(q);
+            }
+        }
+        let ext_tag = (key >> 54) & 0x1f;
+        if matches!(ext_tag, 8..=10) {
+            let base_id = m.node(key & !(0x1f << 54))?;
+            let target_id = match ext_tag {
+                8 => base_id,
+                9 => m.doc.get_node(base_id)?.before()?,
+                _ => m.doc.get_node(base_id)?.after()?,
+            };
+            return outside_marker_quads(m, target_id);
+        }
+        None
+    }
+
+    pub fn transition_pseudo_quads(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> Option<BoxQuads> {
+        let m = self.mirrors.get(&page)?;
+        let origin = m.node(key)?;
+        let (node_id, is_root) = m.doc.transition_pseudo_node(origin, pseudo)?;
+        let node = m.doc.get_node(node_id)?;
+        let l = node.final_layout();
+        let pos = node.absolute_position(0.0, 0.0);
+        let (ox, oy) = if is_root {
+            (0.0_f64, 0.0_f64)
+        } else {
+            let b = m.geometry.element_box(&m.doc, origin)?;
+            (b.x, b.y)
+        };
+        let x = ox + pos.x as f64;
+        let y = oy + pos.y as f64;
+        let w = l.size.width as f64;
+        let h = l.size.height as f64;
+        let border = [l.border.top as f64, l.border.right as f64, l.border.bottom as f64, l.border.left as f64];
+        let padding = [l.padding.top as f64, l.padding.right as f64, l.padding.bottom as f64, l.padding.left as f64];
+        let margin = [l.margin.top as f64, l.margin.right as f64, l.margin.bottom as f64, l.margin.left as f64];
+        Some(BoxQuads {
+            border: [x, y, x + w, y, x + w, y + h, x, y + h],
+            transformed: false,
+            border_widths: border,
+            padding,
+            margin,
+            width: w,
+            height: h,
+            fragments: Vec::new(),
+            fixed: is_root,
+        })
     }
 
     /// pyro: how the box `key` under a transform answers a hit test at `(x, y)` (document CSS px):
@@ -6096,9 +6501,30 @@ impl Renderer {
 
     /// pyro: HTML-in-Canvas: pushes updated `<canvas>` bitmaps into `page`'s live mirror so a
     /// synchronous `drawElementImage` of a nested canvas sees what was just drawn into it.
+    /// Updates OffscreenCanvas placeholder intrinsic sizes for `page`.
+    pub fn set_canvas_placeholders(&mut self, page: u64, placeholders: &[(u64, (u32, u32))]) {
+        if placeholders.is_empty() && self.canvas_placeholders.get(&page).is_none() {
+            return;
+        }
+        if placeholders.is_empty() {
+            self.canvas_placeholders.remove(&page);
+        } else {
+            self.canvas_placeholders.insert(page, placeholders.to_vec());
+        }
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.apply_canvas_placeholders(placeholders);
+        }
+    }
+
     pub fn set_page_canvases(&mut self, page: u64, canvases: &[CanvasImage]) {
         if let Some(m) = self.mirrors.get_mut(&page) {
             m.set_canvases(canvases);
+        }
+    }
+
+    pub fn set_page_image_time_ms(&mut self, page: u64, ms: f64) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.doc.set_image_time_ms(ms);
         }
     }
 
@@ -6379,6 +6805,7 @@ impl Renderer {
                 || fb.visited_urls != snap.visited_urls
                 || fb.focus_visible != snap.focus_visible
                 || fb.vertical_scroll_disabled != snap.vertical_scroll_disabled
+                || fb.navigation_urls != snap.navigation_urls
                 || fb.element_scroll != snap.element_scroll
                 || fb.sticky_offsets != snap.sticky_offsets
                 || fb.scroll_targets != snap.scroll_targets
@@ -6710,6 +7137,7 @@ impl Renderer {
             visited_urls: snap.visited_urls.clone(),
             focus_visible: snap.focus_visible,
             vertical_scroll_disabled: snap.vertical_scroll_disabled,
+            navigation_urls: snap.navigation_urls.clone(),
             element_scroll: snap.element_scroll.clone(),
             sticky_offsets: snap.sticky_offsets.clone(),
             scroll_targets: snap.scroll_targets.clone(),
@@ -8274,6 +8702,17 @@ fn node_ink_screen_bbox(
     screen.x0.is_finite().then_some(screen).filter(|r| r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite())
 }
 
+fn navigation_urls_of(
+    urls: &(Option<String>, Option<String>, Option<String>),
+) -> style::device::servo::NavigationUrls {
+    let parse = |u: Option<&str>| u.and_then(|s| url::Url::parse(s).ok()).map(style::servo_arc::Arc::new);
+    style::device::servo::NavigationUrls {
+        at: parse(urls.0.as_deref()),
+        from: parse(urls.1.as_deref()),
+        to: parse(urls.2.as_deref()),
+    }
+}
+
 fn viewport_of(snap: &Snapshot) -> BlitzViewport {
     let dpr = snap.device_scale_factor.clamp(0.1, 16.0);
     let physical = |css: u32| (css as f64 * dpr).round() as u32;
@@ -8315,10 +8754,10 @@ fn update_mirror_viewport(m: &mut mirror::Mirror, viewport: (u32, u32, f64, bool
     true
 }
 
-pub type ViewportKey = (u32, u32, u64, bool, bool, InputCapabilities, MediaEnvironment);
+pub type ViewportKey = (u32, u32, u64, bool, bool, InputCapabilities, MediaEnvironment, bool);
 
 fn viewport_key(snap: &Snapshot) -> ViewportKey {
-    (snap.width, snap.height, snap.device_scale_factor.to_bits(), snap.dark, snap.print, snap.input, snap.media_environment)
+    (snap.width, snap.height, snap.device_scale_factor.to_bits(), snap.dark, snap.print, snap.input, snap.media_environment, default_classic_scrollbars())
 }
 
 fn media_type(print: bool) -> style::media_queries::MediaType {
@@ -9541,6 +9980,28 @@ mod svg_shape_alpha_tests {
         assert!(super::parse_css_canvas_filter("url(#my-filter)").is_none());
         assert!(super::parse_css_canvas_filter("none").is_none());
         assert!(super::parse_css_canvas_filter("drop-shadow(2px 2px 4px rgb(0, 0, 0))").is_none());
+    }
+
+    #[test]
+    fn svg_canvas_image_draws_mathml_link_in_foreign_object_unvisited() {
+        super::register_hooks();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50">
+          <foreignObject width="100%" height="100%">
+            <div xmlns="http://www.w3.org/1999/xhtml">
+              <style>
+                a:any-link > mspace { background: rgb(0, 255, 0); }
+                a:visited > mspace { background: rgb(255, 0, 0); }
+              </style>
+              <math xmlns="http://www.w3.org/1998/Math/MathML">
+                <a href=""><mspace width="200px" height="50px"/></a>
+              </math>
+            </div>
+          </foreignObject>
+        </svg>"#;
+        let (rgba, w, h, _charge) = super::svg_canvas_image(svg.as_bytes(), None, &Default::default()).expect("svg");
+        assert_eq!((w, h), (200, 50));
+        let idx = (25 * w as usize + 100) * 4;
+        assert_eq!(&rgba[idx..idx + 4], &[0, 255, 0, 255]);
     }
 
     #[test]

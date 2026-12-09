@@ -21,13 +21,33 @@
 //! not noticed until some element is given `content=drawable`.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use pyro_dom::html_in_canvas::Touch;
 use pyro_js::{JsError, Scope, Value};
 use pyro_dom::{Dom, NodeId};
 
 use crate::page::PageDom;
+
+thread_local! {
+    static OWNER_PAGES: RefCell<Vec<Weak<PageDom>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn register_owner_page(page: &Rc<PageDom>) {
+    OWNER_PAGES.with_borrow_mut(|pages| {
+        pages.retain(|w| w.strong_count() > 0);
+        if !pages.iter().any(|w| w.as_ptr() == Rc::as_ptr(page)) {
+            pages.push(Rc::downgrade(page));
+        }
+    });
+}
+
+pub(crate) fn find_owner_page(id: usize) -> Option<Rc<PageDom>> {
+    OWNER_PAGES.with_borrow_mut(|pages| {
+        pages.retain(|w| w.strong_count() > 0);
+        pages.iter().filter_map(Weak::upgrade).find(|p| Rc::as_ptr(&p.dom) as *const () as usize == id && !p.is_disposed())
+    })
+}
 
 /// Per-document state.
 #[derive(Default)]
@@ -43,6 +63,10 @@ pub(crate) struct State {
     /// Canvases a `paint` event was fired at since they became drawable:
     /// `drawElementImage` draws only into those.
     ready: Vec<NodeId>,
+    /// Incremented each time this document fires one or more `paint` events.
+    paint_seq: u64,
+    /// Last observed `(page_id, dom_version, paint_seq)` of descendant iframe documents.
+    frame_versions: Vec<(u64, u64, u64)>,
     /// The border box size (CSS px) of each drawable element of a canvas as of
     /// the canvas's last `paint` event: (canvas, element, width, height).
     painted_sizes: Vec<(NodeId, NodeId, f64, f64)>,
@@ -55,6 +79,26 @@ pub(crate) struct State {
     /// The elements hit testing finds in their canvas, oldest first: drawn
     /// (or given a transform) since; a later draw puts one last (on top).
     hittable: Vec<(NodeId, NodeId)>,
+    /// Non-zero scroll positions observed on the last paint step, so scrolling a
+    /// drawn element or its descendant invalidates its canvas.
+    scroll_positions: Vec<(NodeId, (i32, i32))>,
+    /// Last sampled pixel hashes for animated `<img>` nodes inside drawable canvases.
+    anim_frame_hashes: Vec<(NodeId, u64)>,
+    /// Last presented frame keys for playing `<video>` nodes inside drawable canvases.
+    video_frame_keys: Vec<(NodeId, f64)>,
+    /// Last seen inline `style` attribute of direct `drawable` children, to ignore `z-index`-only edits.
+    drawable_styles: Vec<(NodeId, String)>,
+    /// Canvas currently dispatching its `paint` event, so drawing into itself does not re-invalidate.
+    painting_canvas: Option<NodeId>,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 pub(crate) type Shared = RefCell<State>;
@@ -82,8 +126,42 @@ fn parent(dom: &Dom, n: NodeId) -> Option<NodeId> {
     Some(p)
 }
 
+/// Whether `node` is a direct `drawable` element inside a `<canvas content=drawable>`
+/// (not a drawable canvas itself, and not nested under another `drawable` element).
+fn is_direct_drawable_child(dom: &Dom, node: NodeId) -> bool {
+    if !is_drawable(dom, node) || is_drawable_canvas(dom, node) {
+        return false;
+    }
+    let mut cur = parent(dom, node);
+    while let Some(a) = cur {
+        if is_drawable_canvas(dom, a) {
+            return true;
+        }
+        if is_drawable(dom, a) {
+            return false;
+        }
+        cur = parent(dom, a);
+    }
+    false
+}
+
+/// Normalizes an inline `style` attribute with `z-index` declarations removed.
+fn style_without_z_index(style: &str) -> Vec<String> {
+    style
+        .split(';')
+        .map(str::trim)
+        .filter(|decl| {
+            !decl.is_empty()
+                && decl
+                    .split_once(':')
+                    .is_none_or(|(prop, _)| !prop.trim().eq_ignore_ascii_case("z-index"))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The nearest drawable canvas above `el`.
-fn owner_canvas(dom: &Dom, el: NodeId) -> Option<NodeId> {
+pub(crate) fn owner_canvas(dom: &Dom, el: NodeId) -> Option<NodeId> {
     let mut cur = parent(dom, el);
     while let Some(a) = cur {
         if is_drawable_canvas(dom, a) {
@@ -118,7 +196,24 @@ impl State {
             for n in dom.descendants(node).into_iter().flatten() {
                 if is_drawable_canvas(dom, n) && !self.canvases.contains(&n) {
                     self.canvases.push(n);
-                    self.owe(n, None);
+                    let mut had_drawable = false;
+                    for el in dom.descendants(n).into_iter().flatten() {
+                        if el != n && is_drawable(dom, el) && owner_canvas(dom, el) == Some(n) {
+                            self.owe(n, Some(el));
+                            had_drawable = true;
+                            if !is_drawable_canvas(dom, el) {
+                                let style = dom.element(el).ok().and_then(|e| e.attr("style")).unwrap_or_default().to_owned();
+                                if let Some(entry) = self.drawable_styles.iter_mut().find(|(id, _)| *id == el) {
+                                    entry.1 = style;
+                                } else {
+                                    self.drawable_styles.push((el, style));
+                                }
+                            }
+                        }
+                    }
+                    if !had_drawable {
+                        self.owe(n, None);
+                    }
                 }
                 if let Ok(Some(sr)) = dom.shadow_root(n) {
                     stack.push(sr);
@@ -161,14 +256,70 @@ fn cancelled_insertions(dom: &Dom, list: &[(NodeId, Touch)]) -> bool {
     gone > 0 && children == 2 * gone
 }
 
+/// Whether `n` and all its flat-tree ancestors are connected and not `display: none`.
+fn is_rendered(layout: &pyro_dom::layout::Layout, dom: &Dom, n: NodeId) -> bool {
+    let mut cur = Some(n);
+    while let Some(a) = cur {
+        if dom.element(a).is_ok() && layout.style().computed_value(dom, a, "display").as_deref() == Some("none") {
+            return false;
+        }
+        cur = parent(dom, a);
+    }
+    dom.is_connected(n).unwrap_or(false)
+}
+
 /// `canvas.requestPaint()`: the canvas owes a `paint` event in the next
 /// frame, which is requested.
 pub(crate) fn request_paint(page: &Rc<PageDom>, canvas: NodeId) {
-    let mut state = page.html_in_canvas.borrow_mut();
-    if !state.requested.contains(&canvas) {
-        state.requested.push(canvas);
+    let has_owner = {
+        let dom = page.dom.borrow();
+        dom.is_connected(canvas).unwrap_or(false) && owner_canvas(&dom, canvas).is_some()
+    };
+    if has_owner {
+        let layout = page.layout();
+        let dom = page.dom.borrow();
+        let mut state = page.html_in_canvas.borrow_mut();
+        if !state.requested.contains(&canvas) {
+            state.requested.push(canvas);
+        }
+        state.owe(canvas, None);
+        let rendered = |n: NodeId| is_rendered(&layout, &dom, n);
+        state.attribute(&dom, &rendered, canvas, false);
+    } else {
+        let mut state = page.html_in_canvas.borrow_mut();
+        if !state.requested.contains(&canvas) {
+            state.requested.push(canvas);
+        }
+        state.owe(canvas, None);
     }
-    state.owe(canvas, None);
+    if let Some(hooks) = page.hooks() {
+        hooks.request_animation_frame();
+    }
+}
+
+/// A `<canvas>` element `el` was drawn into (e.g. 2D or WebGL): if it is inside a
+/// `<canvas content=drawable>`, sync its bitmap and mark ancestor drawable
+/// canvases as owing a `paint` event.
+pub(crate) fn invalidate_drawn_canvas(page: &Rc<PageDom>, el: NodeId) {
+    if !page.dom.borrow().drawable_canvas_seen() {
+        return;
+    }
+    if page.html_in_canvas.borrow().painting_canvas == Some(el) {
+        return;
+    }
+    let has_owner = {
+        let dom = page.dom.borrow();
+        dom.is_connected(el).unwrap_or(false) && owner_canvas(&dom, el).is_some()
+    };
+    if !has_owner {
+        return;
+    }
+    page.sync_frame_resources();
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let mut state = page.html_in_canvas.borrow_mut();
+    let rendered = |n: NodeId| is_rendered(&layout, &dom, n);
+    state.attribute(&dom, &rendered, el, false);
     drop(state);
     if let Some(hooks) = page.hooks() {
         hooks.request_animation_frame();
@@ -191,24 +342,13 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
     // (WPT html-in-canvas `onpaint-fires-post-resize-observer`). (An IntersectionObserver's
     // observations are made at a task's end here, and delivered from a task of their own.)
     crate::resize_observer::rendering_step(page);
-    let events = {
+    let (events, keep_animating) = {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let mut state = page.html_in_canvas.borrow_mut();
         let doc = page.document();
         // Rendered: neither it nor an ancestor is `display: none`.
-        let rendered = |el: NodeId| {
-            let mut cur = Some(el);
-            while let Some(a) = cur {
-                if dom.element(a).is_ok()
-                    && layout.style().computed_value(&dom, a, "display").as_deref() == Some("none")
-                {
-                    return false;
-                }
-                cur = parent(&dom, a);
-            }
-            dom.is_connected(el).unwrap_or(false)
-        };
+        let rendered = |el: NodeId| is_rendered(&layout, &dom, el);
         let version = dom.version();
         let touched = match state.seen {
             Some(seen) if seen == version => Some(Vec::new()),
@@ -217,49 +357,6 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         };
         let first = state.seen.is_none();
         state.seen = Some(version);
-        // Changes inside the document of a frame (an `<iframe>` in a canvas's subtree) are no node of
-        // the canvas's subtree: the frame element stands for them.
-        let mut in_frames: Vec<NodeId> = Vec::new();
-        if let Some(list) = touched.as_ref().filter(|list| !list.is_empty() && !state.canvases.is_empty()) {
-            let touched_docs: Vec<NodeId> = list
-                .iter()
-                .filter_map(|(node, _)| dom.owner_document(*node).ok().flatten())
-                .collect();
-            for canvas in state.canvases.clone() {
-                let frames: Vec<NodeId> = dom
-                    .descendants(canvas)
-                    .into_iter()
-                    .flatten()
-                    .filter(|&n| dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe"))
-                    .collect();
-                for iframe in frames {
-                    // Walk this iframe's document and any nested descendant iframes (grandchild iframes).
-                    let mut stack = Vec::new();
-                    if let Some(frame_doc) = page.frame_document(iframe) {
-                        stack.push(frame_doc);
-                    }
-                    let mut changed = false;
-                    while let Some(fdoc) = stack.pop() {
-                        if touched_docs.contains(&fdoc) {
-                            changed = true;
-                            break;
-                        }
-                        if let Ok(desc) = dom.descendants(fdoc) {
-                            for n in desc {
-                                if dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
-                                    if let Some(child_doc) = page.frame_document(n) {
-                                        stack.push(child_doc);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if changed {
-                        in_frames.push(iframe);
-                    }
-                }
-            }
-        }
         // An insertion undone within the frame (an element added and removed again) changed nothing.
         let touched = touched.map(|list| if cancelled_insertions(&dom, &list) { Vec::new() } else { list });
         match touched {
@@ -284,6 +381,25 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                                 state.attribute(&dom, &rendered, node, false);
                             }
                         }
+                        Touch::Style => {
+                            let new_style = dom.element(node).ok().and_then(|e| e.attr("style")).unwrap_or_default().to_owned();
+                            let prev_style = state
+                                .drawable_styles
+                                .iter()
+                                .find(|(id, _)| *id == node)
+                                .map(|(_, s)| s.clone())
+                                .unwrap_or_default();
+                            if let Some(entry) = state.drawable_styles.iter_mut().find(|(id, _)| *id == node) {
+                                entry.1 = new_style.clone();
+                            } else {
+                                state.drawable_styles.push((node, new_style.clone()));
+                            }
+                            if !is_direct_drawable_child(&dom, node)
+                                || style_without_z_index(&prev_style) != style_without_z_index(&new_style)
+                            {
+                                state.attribute(&dom, &rendered, node, false);
+                            }
+                        }
                         Touch::Node if dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas") => {
                             if is_drawable_canvas(&dom, node) {
                                 state.discover(&dom, node);
@@ -299,11 +415,78 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         // Forget canvases that left the document or stopped being drawable
         // (one reconnected later counts as new).
         state.canvases.retain(|&c| dom.is_connected(c).unwrap_or(false) && is_drawable_canvas(&dom, c));
-        for iframe in in_frames {
-            state.attribute(&dom, &rendered, iframe, false);
+        // Changes inside the document of a frame (an `<iframe>` in a canvas's subtree) are no node of
+        // the canvas's subtree: the frame element stands for them.
+        if !state.canvases.is_empty() {
+            let mut in_frames: Vec<NodeId> = Vec::new();
+            for canvas in state.canvases.clone() {
+                let frames: Vec<NodeId> = dom
+                    .descendants(canvas)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&n| dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe"))
+                    .collect();
+                for iframe in frames {
+                    // Walk this iframe's PageDom and any nested descendant iframes (grandchild iframes).
+                    let mut stack: Vec<Rc<PageDom>> = Vec::new();
+                    if let Some(fpage) = page.frame_page_dom(iframe) {
+                        stack.push(fpage);
+                    }
+                    let mut changed = false;
+                    while let Some(fpage) = stack.pop() {
+                        let pid = fpage.id();
+                        let ver = fpage.dom.borrow().version();
+                        let pseq = fpage.html_in_canvas.borrow().paint_seq;
+                        if let Some(entry) = state.frame_versions.iter_mut().find(|(id, _, _)| *id == pid) {
+                            if entry.1 != ver || entry.2 != pseq {
+                                entry.1 = ver;
+                                entry.2 = pseq;
+                                changed = true;
+                            }
+                        } else {
+                            state.frame_versions.push((pid, ver, pseq));
+                        }
+                        if let Ok(fdom) = fpage.dom.try_borrow() {
+                            if let Ok(desc) = fdom.descendants(fpage.document()) {
+                                for n in desc {
+                                    if fdom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
+                                        if let Some(child_page) = fpage.frame_page_dom(n) {
+                                            stack.push(child_page);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        in_frames.push(iframe);
+                    }
+                }
+            }
+            for iframe in in_frames {
+                state.attribute(&dom, &rendered, iframe, false);
+            }
         }
-        // A running CSS animation or transition repaints its element each frame, with no write to
-        // the DOM for the journal to show (a paused or finished one does not).
+        if !state.canvases.is_empty() {
+            let current_scrolls: Vec<(NodeId, (i32, i32))> = layout
+                .scroll_positions()
+                .into_iter()
+                .filter_map(|(id, pos)| id.map(|n| (n, pos)))
+                .collect();
+            let prev_scrolls = std::mem::replace(&mut state.scroll_positions, current_scrolls.clone());
+            for &(node, pos) in &current_scrolls {
+                if prev_scrolls.iter().find(|&&(n, _)| n == node).map_or((0, 0), |&(_, p)| p) != pos {
+                    state.attribute(&dom, &rendered, node, false);
+                }
+            }
+            for &(node, pos) in &prev_scrolls {
+                if pos != (0, 0) && !current_scrolls.iter().any(|&(n, _)| n == node) {
+                    state.attribute(&dom, &rendered, node, false);
+                }
+            }
+        }
+        // A running CSS animation, animated image, or playing video repaints its element each frame.
+        let mut keep_animating = false;
         if !state.canvases.is_empty() {
             let moving: Vec<NodeId> = page
                 .animation_events
@@ -322,6 +505,46 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                     state.attribute(&dom, &rendered, el, false);
                 }
             }
+            let anim_imgs: Vec<NodeId> = dom
+                .animated_images()
+                .into_iter()
+                .filter(|&el| dom.is_connected(el).unwrap_or(false) && owner_canvas(&dom, el).is_some())
+                .collect();
+            let mut next_anim_hashes = Vec::with_capacity(anim_imgs.len());
+            if !anim_imgs.is_empty() {
+                keep_animating = true;
+                let now_ms = page.document_now_ms();
+                if let Some(source) = layout.synced_geometry_source(&dom) {
+                    source.set_image_time_ms(now_ms);
+                    for el in anim_imgs {
+                        let hash = source
+                            .element_image_with_backdrop(pyro_dom::snapshot::render_key(el), 1.0, None)
+                            .map(|img| hash_bytes(&img.rgba))
+                            .unwrap_or(0);
+                        let prev = state.anim_frame_hashes.iter().find(|&&(n, _)| n == el).map(|&(_, h)| h);
+                        if prev.is_some_and(|p| p != hash) {
+                            state.attribute(&dom, &rendered, el, false);
+                        }
+                        next_anim_hashes.push((el, hash));
+                    }
+                }
+            }
+            state.anim_frame_hashes = next_anim_hashes;
+
+            let videos: Vec<(NodeId, f64)> = crate::media::active_video_nodes(page)
+                .into_iter()
+                .filter(|&(el, _)| dom.is_connected(el).unwrap_or(false) && owner_canvas(&dom, el).is_some())
+                .collect();
+            let mut next_video_keys = Vec::with_capacity(videos.len());
+            for (el, frame_key) in videos {
+                keep_animating = true;
+                let prev = state.video_frame_keys.iter().find(|&&(n, _)| n == el).map(|&(_, k)| k);
+                if prev.is_some_and(|p| p != frame_key) {
+                    state.attribute(&dom, &rendered, el, false);
+                }
+                next_video_keys.push((el, frame_key));
+            }
+            state.video_frame_keys = next_video_keys;
         }
         let known = state.canvases.clone();
         state.ready.retain(|c| known.contains(c));
@@ -368,7 +591,10 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                 state.painted_sizes.push((canvas, el, rect.width, rect.height));
             }
         }
-        events
+        if !events.is_empty() {
+            state.paint_seq = state.paint_seq.wrapping_add(1);
+        }
+        (events, keep_animating)
     };
     for (canvas, changed) in events {
         {
@@ -376,10 +602,17 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
             if !state.ready.contains(&canvas) {
                 state.ready.push(canvas);
             }
+            state.painting_canvas = Some(canvas);
         }
         let ev = crate::event::EventCore::trusted(page, crate::event::EventInterface::CanvasPaintEvent, "paint", false, false);
         ev.fields.borrow_mut().changed_elements = changed;
         crate::target::fire_at_node(page, canvas, &ev);
+        page.html_in_canvas.borrow_mut().painting_canvas = None;
+    }
+    if keep_animating {
+        if let Some(hooks) = page.hooks() {
+            hooks.request_animation_frame();
+        }
     }
 }
 
@@ -454,21 +687,38 @@ pub(crate) fn element_image_with_backdrop(
         || dom
             .descendants(element)
             .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas")));
+    let has_nested_video = dom.element(element).is_ok_and(|e| e.is_html() && &*e.name.local == "video")
+        || dom
+            .descendants(element)
+            .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "video")));
     let key = pyro_dom::snapshot::render_key(element);
+    let mut video_taints = false;
     let painted = layout.synced_geometry_source(&dom).and_then(|source| {
-        if has_nested_canvas {
+        source.set_image_time_ms(page.document_now_ms());
+        if has_nested_canvas || has_nested_video {
             let empty = std::sync::Arc::new(vec![0u8; 4]);
-            let canvases: Vec<_> = page
-                .clean_canvas_bitmaps()
-                .into_iter()
-                .map(|(node, w, h, rgba)| {
-                    if page.is_canvas_tainted(node) {
-                        (pyro_dom::snapshot::render_key(node), 1, 1, empty.clone())
-                    } else {
-                        (pyro_dom::snapshot::render_key(node), w, h, rgba)
+            let mut canvases: Vec<_> = if has_nested_canvas {
+                page.clean_canvas_bitmaps()
+                    .into_iter()
+                    .map(|(node, w, h, rgba)| {
+                        if page.is_canvas_tainted(node) {
+                            (pyro_dom::snapshot::render_key(node), 1, 1, empty.clone())
+                        } else {
+                            (pyro_dom::snapshot::render_key(node), w, h, rgba)
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if has_nested_video {
+                for (bitmap, clean) in page.video_frames() {
+                    if !clean {
+                        video_taints = true;
                     }
-                })
-                .collect();
+                    canvases.push((pyro_dom::snapshot::render_key(bitmap.0), bitmap.1, bitmap.2, bitmap.3));
+                }
+            }
             source.set_canvases(&canvases);
         }
         let has_sel_or_hl = selection.is_some() || !highlights.is_empty();
@@ -498,7 +748,7 @@ pub(crate) fn element_image_with_backdrop(
             offset_x: image.offset_x,
             offset_y: image.offset_y,
             pixels: Some((image.pixel_width, image.pixel_height, image.rgba)),
-            taints: image.taints,
+            taints: image.taints || video_taints,
             blend_mode,
             scene: image.scene,
         },
@@ -616,18 +866,32 @@ fn painted_size(page: &PageDom, layout: &pyro_dom::layout::Layout, dom: &Dom, ca
     })
 }
 
-/// The canvas grid's units per CSS px: its bitmap size over the painted size of the bitmap
-/// inside its content box (accounting for `object-fit`).
-fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64) {
+/// Parses one axis of CSS `object-position` (`50%` or `10px`) against the leftover space
+/// `free = container_dim - painted_dim`. Defaults to centered (`0.5 * free`).
+fn parse_object_position_axis(token: &str, free: f64, zoom: f64) -> f64 {
+    let t = token.trim();
+    if let Some(pct) = t.strip_suffix('%').and_then(|n| n.trim().parse::<f64>().ok()) {
+        return free * (pct / 100.0);
+    }
+    if let Some(px) = t.strip_suffix("px").and_then(|n| n.trim().parse::<f64>().ok()) {
+        return px * zoom;
+    }
+    free * 0.5
+}
+
+/// The canvas grid's units per CSS px (`sx, sy`), the painted bitmap's offset `(ox, oy)` inside
+/// the canvas content box in client px (accounting for `object-fit` and `object-position`), and
+/// the content box size `(cw, ch)`.
+fn bitmap_box(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64, f64, f64, f64, f64) {
     let bitmap = |name: &str, default: u32| {
         f64::from(crate::html::canvas_dimension(dom.get_attribute(canvas, name).ok().flatten().as_deref(), default))
     };
     let bw = bitmap("width", 300);
     let bh = bitmap("height", 150);
     let rect = layout.bounding_client_rect(dom, canvas);
+    let zoom = effective_zoom(layout, dom, canvas);
     let (cw, ch) = match layout.geometry_boxes(dom, canvas) {
         Some(b) => {
-            let zoom = effective_zoom(layout, dom, canvas);
             let inset_x = (b.border[1] + b.border[3] + b.padding[1] + b.padding[3]) * zoom;
             let inset_y = (b.border[0] + b.border[2] + b.padding[0] + b.padding[2]) * zoom;
             ((rect.width - inset_x).max(0.0), (rect.height - inset_y).max(0.0))
@@ -644,10 +908,11 @@ fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (
             let s = (cw / bw).max(ch / bh);
             (bw * s, bh * s)
         }
-        Some("none") => (bw, bh),
+        Some("none") => (bw * zoom, bh * zoom),
         Some("scale-down") if bw > 0.0 && bh > 0.0 && cw > 0.0 && ch > 0.0 => {
-            if bw <= cw && bh <= ch {
-                (bw, bh)
+            let (zw, zh) = (bw * zoom, bh * zoom);
+            if zw <= cw && zh <= ch {
+                (zw, zh)
             } else {
                 let s = (cw / bw).min(ch / bh);
                 (bw * s, bh * s)
@@ -655,12 +920,28 @@ fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (
         }
         _ => (cw, ch),
     };
+    let (ox, oy) = if matches!(object_fit.as_deref(), Some("contain" | "cover" | "none" | "scale-down")) {
+        let pos = layout.style().computed_value(dom, canvas, "object-position").unwrap_or_default();
+        let mut parts = pos.split_whitespace();
+        let px = parts.next().map_or((cw - pw) * 0.5, |t| parse_object_position_axis(t, cw - pw, zoom));
+        let py = parts.next().map_or((ch - ph) * 0.5, |t| parse_object_position_axis(t, ch - ph, zoom));
+        (px, py)
+    } else {
+        (0.0, 0.0)
+    };
     let scale = |bitmap: f64, css: f64| if css > 0.0 { bitmap / css } else { 1.0 };
-    (scale(bw, pw), scale(bh, ph))
+    (scale(bw, pw), scale(bh, ph), ox, oy, cw, ch)
+}
+
+/// The canvas grid's units per CSS px: its bitmap size over the painted size of the bitmap
+/// inside its content box (accounting for `object-fit`).
+fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64) {
+    let (sx, sy, _, _, _, _) = bitmap_box(layout, dom, canvas);
+    (sx, sy)
 }
 
 /// Public wrapper of [`grid_scale`] for `drawElementImage` default destination sizing.
-pub(crate) fn canvas_grid_scale(page: &Rc<PageDom>, canvas: NodeId) -> (f64, f64) {
+pub(crate) fn canvas_grid_scale(page: &PageDom, canvas: NodeId) -> (f64, f64) {
     let layout = page.layout();
     let dom = page.dom.borrow();
     grid_scale(&layout, &dom, canvas)
@@ -726,26 +1007,44 @@ pub(crate) fn default_size<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId
 /// `OffscreenCanvas.getElementImageDefaultSize(elementImage)`: an ElementImage of the canvas whose
 /// control this OffscreenCanvas took (`canvas`), in that canvas grid's units. An Element is the
 /// canvas element's to measure, and a standalone OffscreenCanvas has no canvas: InvalidStateError.
-pub(crate) fn offscreen_default_size<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: Option<NodeId>, target: Value<'s>) -> pyro_js::JsResult<Value<'s>> {
+pub(crate) fn offscreen_default_size<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    canvas: Option<NodeId>,
+    owner: Option<(usize, NodeId)>,
+    target: Value<'s>,
+) -> pyro_js::JsResult<Value<'s>> {
     let Some(image) = s.unwrap::<ElementImageClass>(target) else {
         return Err(match element_of(s, page, target) {
             Ok(_) => invalid_state("An Element can only be measured by its <canvas>."),
             Err(error) => error,
         });
     };
-    let Some(canvas) = canvas else { return Err(invalid_state("The OffscreenCanvas has no canvas to take the ElementImage from.")) };
-    let layout = page.layout();
-    let dom = page.dom.borrow();
-    if !is_drawable_canvas(&dom, canvas) {
-        return Err(invalid_state("The canvas's content is not drawable."));
-    }
+    let owner = match (canvas, owner) {
+        (Some(canvas), _) => {
+            let dom = page.dom.borrow();
+            if !is_drawable_canvas(&dom, canvas) {
+                return Err(invalid_state("The canvas's content is not drawable."));
+            }
+            owner_key(page, canvas)
+        }
+        (None, Some(owner)) => owner,
+        (None, None) => return Err(invalid_state("The OffscreenCanvas has no canvas to take the ElementImage from.")),
+    };
     if image.closed.get() {
         return Err(invalid_state("The ElementImage is closed."));
     }
-    if image.owner != owner_key(page, canvas) {
+    if image.owner != owner {
         return Err(invalid_state("The ElementImage was captured from a different canvas."));
     }
-    let (sx, sy) = grid_scale(&layout, &dom, canvas);
+    let (sx, sy) = match canvas {
+        Some(canvas) => {
+            let layout = page.layout();
+            let dom = page.dom.borrow();
+            grid_scale(&layout, &dom, canvas)
+        }
+        None => (1.0, 1.0),
+    };
     let out = s.object();
     out.set_atom("width", s.number(image.width * sx))?;
     out.set_atom("height", s.number(image.height * sy))?;
@@ -798,6 +1097,26 @@ pub(crate) fn geometry_target(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
     element_of(s, page, value)
 }
 
+/// Resolves an `Element` or `ElementImage` target for an `OffscreenCanvas` whose
+/// placeholder `<canvas>` is identified by `owner_key` (works on both main thread and workers).
+pub(crate) fn geometry_target_for_owner(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    owner: (usize, NodeId),
+    value: Value<'_>,
+) -> pyro_js::JsResult<NodeId> {
+    if let Some(image) = s.unwrap::<ElementImageClass>(value) {
+        if image.owner != owner {
+            return Err(JsError::dom("InvalidStateError", "The ElementImage was captured from a different canvas."));
+        }
+        return Ok(image.element);
+    }
+    if Rc::as_ptr(&page.dom) as *const () as usize == owner.0 {
+        return element_of(s, page, value);
+    }
+    Err(JsError::Type("Failed to convert value to 'Element' or 'ElementImage'.".into()))
+}
+
 /// A member of a DOMRectInit: its number, 0 when absent or not finite.
 fn rect_member(init: &pyro_js::Object<'_>, name: &'static str) -> pyro_js::JsResult<f64> {
     let value = init.get_atom(name)?;
@@ -808,12 +1127,10 @@ fn rect_member(init: &pyro_js::Object<'_>, name: &'static str) -> pyro_js::JsRes
     Ok(if number.is_finite() { number } else { 0.0 })
 }
 
-/// `canvas.updateElementGeometry(element, {canvasTransform, canvasClip, preserveHitTestOrder})`: keeps
-/// the transform (a DOMMatrixInit, validated as `DOMMatrix.fromMatrix` does; kept as it was when
-/// omitted) and the clip (a DOMRectInit in the coordinate space of the transform, its negative size
-/// normalised; kept when omitted), and puts the element on top of the hit testing order unless
-/// `preserveHitTestOrder` and it is in it already.
-pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId, element: NodeId, options: Value<'_>) -> pyro_js::JsResult<()> {
+pub(crate) fn parse_geometry_options(
+    s: &Scope<'_>,
+    options: Value<'_>,
+) -> pyro_js::JsResult<(Option<Vec<f64>>, Option<[f64; 4]>, bool)> {
     let object = options.as_object();
     let (init, clip_init, preserve_order) = match &object {
         Some(o) => (o.get_atom("canvasTransform")?, o.get_atom("canvasClip")?, o.get_atom("preserveHitTestOrder")?.to_bool()),
@@ -841,7 +1158,6 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
         }
         None => None,
     };
-    check_owned(&page.dom.borrow(), canvas, element)?;
     let values = match matrix {
         Some(matrix) => {
             let matrix = matrix.as_object().ok_or_else(|| JsError::Type("DOMMatrix.fromMatrix returned no matrix.".into()))?;
@@ -849,13 +1165,22 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
             let array = matrix.get_atom("toFloat64Array")?.as_object().ok_or_else(|| JsError::Type("toFloat64Array is not available.".into()))?.call(Some(matrix), &[])?;
             let array = array.as_object().ok_or_else(|| JsError::Type("toFloat64Array returned no array.".into()))?;
             let all: Vec<f64> = (0..16).map(|i| array.get_index(i).and_then(|v| v.to_number())).collect::<pyro_js::JsResult<_>>()?;
-            // A 2D matrix as its six values (a, b, c, d, e, f): read back as 2D.
             Some(if is_2d { vec![all[0], all[1], all[4], all[5], all[12], all[13]] } else { all })
         }
         None => None,
     };
-    // Hittable only once the geometry is accepted (a throwing call above records nothing); an
-    // element already in the order keeps its place when asked to.
+    Ok((values, clip, preserve_order))
+}
+
+pub(crate) fn apply_geometry_update(
+    page: &Rc<PageDom>,
+    canvas: NodeId,
+    element: NodeId,
+    values: Option<Vec<f64>>,
+    clip: Option<[f64; 4]>,
+    preserve_order: bool,
+) -> pyro_js::JsResult<()> {
+    check_owned(&page.dom.borrow(), canvas, element)?;
     let in_order = page.html_in_canvas.borrow().hittable.iter().any(|&(c, e)| c == canvas && e == element);
     if !(preserve_order && in_order) {
         note_drawn(page, canvas, element);
@@ -867,7 +1192,6 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
             state.transforms.retain(|(c, e, _)| !(*c == canvas && *e == element));
             state.transforms.push((canvas, element, values));
         }
-        // (Omitted: the transform it has stays; an element without one gets the identity.)
         None if !has_transform => state.transforms.push((canvas, element, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
         None => {}
     }
@@ -876,6 +1200,43 @@ pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId,
         state.clips.push((canvas, element, clip));
     }
     Ok(())
+}
+
+pub(crate) fn apply_draw_geometry(
+    page: &Rc<PageDom>,
+    canvas: NodeId,
+    element: NodeId,
+    transform: Vec<f64>,
+    clip: Option<[f64; 4]>,
+) {
+    set_drawn_transform(page, canvas, element, transform);
+    set_drawn_clip(page, canvas, element, clip);
+    note_drawn(page, canvas, element);
+}
+
+pub(crate) fn dispatch_geometry_update(page: &Rc<PageDom>, canvas: NodeId, elements: Vec<NodeId>) {
+    if elements.is_empty() || page.is_disposed() {
+        return;
+    }
+    let ev = crate::event::EventCore::trusted(
+        page,
+        crate::event::EventInterface::ElementGeometryUpdateEvent,
+        "elementgeometryupdate",
+        false,
+        false,
+    );
+    ev.fields.borrow_mut().changed_elements = elements;
+    crate::target::fire_at_node(page, canvas, &ev);
+}
+
+/// `canvas.updateElementGeometry(element, {canvasTransform, canvasClip, preserveHitTestOrder})`: keeps
+/// the transform (a DOMMatrixInit, validated as `DOMMatrix.fromMatrix` does; kept as it was when
+/// omitted) and the clip (a DOMRectInit in the coordinate space of the transform, its negative size
+/// normalised; kept when omitted), and puts the element on top of the hit testing order unless
+/// `preserveHitTestOrder` and it is in it already.
+pub(crate) fn update_geometry(s: &Scope<'_>, page: &Rc<PageDom>, canvas: NodeId, element: NodeId, options: Value<'_>) -> pyro_js::JsResult<()> {
+    let (values, clip, preserve_order) = parse_geometry_options(s, options)?;
+    apply_geometry_update(page, canvas, element, values, clip, preserve_order)
 }
 
 /// `canvas.clearElementGeometry(element)`: its transform and clip, and its place in the hit testing
@@ -987,8 +1348,9 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
         let state = page.html_in_canvas.borrow();
         state.transforms.iter().find(|(_, e, _)| *e == el).map(|(c, _, v)| (*c, v.clone()))
     };
-    let (canvas, values, anchor) = if let Some((c, v)) = direct {
-        (c, v, el)
+    let has_drawn = direct.is_some();
+    let (canvas, values, anchor, drawn_origin) = if let Some((c, v)) = direct {
+        (c, v, el, true)
     } else if is_drawable {
         // Every `[drawable]` element inside a `<canvas content=drawable>` has a default
         // identity canvas transform relative to the canvas's content box (does not inherit
@@ -1003,7 +1365,7 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
             cur = dom.parent(p).ok().flatten();
         }
         let Some(c) = enclosing else { return rect };
-        (c, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0], el)
+        (c, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0], el, has_drawn)
     } else {
         // Non-drawable descendant: inherit the nearest ancestor's canvas transform.
         let state = page.html_in_canvas.borrow();
@@ -1014,7 +1376,7 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
         let mut inherited = None;
         while let Some(p) = cur {
             if let Some((c, _, v)) = state.transforms.iter().find(|(_, e, _)| *e == p) {
-                inherited = Some((*c, v.clone(), p));
+                inherited = Some((*c, v.clone(), p, true));
                 break;
             }
             if is_drawable_canvas(&dom, p) {
@@ -1031,11 +1393,19 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
     use pyro_dom::geometry::{LEFT, TOP};
     let source = layout.synced_geometry_source(&dom);
     let element_box = |id: NodeId| source.and_then(|source| source.element_box(pyro_dom::snapshot::render_key(id)));
-    // The canvas's content box origin in client coordinates.
+    // The canvas's content box origin in client coordinates, shifted by the painted bitmap offset
+    // when placed via `drawElementImage`.
     let canvas_rect = layout.bounding_client_rect(&dom, canvas);
-    let (inset_x, inset_y) =
-        element_box(canvas).map_or((0.0, 0.0), |b| (b.border[LEFT] + b.padding[LEFT], b.border[TOP] + b.padding[TOP]));
-    let origin = (canvas_rect.x + inset_x, canvas_rect.y + inset_y);
+    let canvas_zoom = effective_zoom(&layout, &dom, canvas);
+    let (inset_x, inset_y) = element_box(canvas)
+        .map_or((0.0, 0.0), |b| ((b.border[LEFT] + b.padding[LEFT]) * canvas_zoom, (b.border[TOP] + b.padding[TOP]) * canvas_zoom));
+    let (ox, oy) = if drawn_origin {
+        let (_, _, ox, oy, _, _) = bitmap_box(&layout, &dom, canvas);
+        (ox, oy)
+    } else {
+        (0.0, 0.0)
+    };
+    let origin = (canvas_rect.x + inset_x + ox, canvas_rect.y + inset_y + oy);
     // Where the element's box starts relative to the anchored drawable's untransformed origin.
     let local = if anchor == el {
         element_box(el).map_or((0.0, 0.0), |b| match b.layout_origin {
@@ -1086,10 +1456,12 @@ fn inside_clip(page: &PageDom, canvas: NodeId, element: NodeId, laid_out: &pyro_
             use pyro_dom::geometry::{LEFT, TOP};
             let source = layout.synced_geometry_source(&dom);
             let canvas_rect = layout.bounding_client_rect(&dom, canvas);
+            let canvas_zoom = effective_zoom(&layout, &dom, canvas);
             let (inset_x, inset_y) = source
                 .and_then(|source| source.element_box(pyro_dom::snapshot::render_key(canvas)))
-                .map_or((0.0, 0.0), |b| (b.border[LEFT] + b.padding[LEFT], b.border[TOP] + b.padding[TOP]));
-            let (px, py) = (x - (canvas_rect.x + inset_x) - e * zoom, y - (canvas_rect.y + inset_y) - f * zoom);
+                .map_or((0.0, 0.0), |b| ((b.border[LEFT] + b.padding[LEFT]) * canvas_zoom, (b.border[TOP] + b.padding[TOP]) * canvas_zoom));
+            let (_, _, ox, oy, _, _) = bitmap_box(&layout, &dom, canvas);
+            let (px, py) = (x - (canvas_rect.x + inset_x + ox) - e * zoom, y - (canvas_rect.y + inset_y + oy) - f * zoom);
             let det = a * d - b * c;
             if det.abs() < 1e-12 {
                 return false;
@@ -1112,9 +1484,9 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
         return hits;
     }
     let candidates: Vec<(NodeId, NodeId)> = page.html_in_canvas.borrow().hittable.iter().rev().copied().collect();
-    let mut placed: Vec<(NodeId, NodeId)> = Vec::new();
+    let mut placed: Vec<(NodeId, NodeId, Vec<NodeId>)> = Vec::new();
     for (canvas, element) in candidates {
-        let rect = {
+        let (rect, in_canvas_content) = {
             let layout = page.layout();
             let dom = page.dom.borrow();
             if !dom.is_connected(element).unwrap_or(false)
@@ -1124,12 +1496,51 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
             {
                 continue;
             }
-            layout.bounding_client_rect(&dom, element)
+            use pyro_dom::geometry::{LEFT, TOP};
+            let canvas_rect = layout.bounding_client_rect(&dom, canvas);
+            let canvas_zoom = effective_zoom(&layout, &dom, canvas);
+            let (inset_x, inset_y) = layout
+                .geometry_boxes(&dom, canvas)
+                .map_or((0.0, 0.0), |b| ((b.border[LEFT] + b.padding[LEFT]) * canvas_zoom, (b.border[TOP] + b.padding[TOP]) * canvas_zoom));
+            let (_, _, _, _, cw, ch) = bitmap_box(&layout, &dom, canvas);
+            let in_box = x >= canvas_rect.x + inset_x
+                && x < canvas_rect.x + inset_x + cw
+                && y >= canvas_rect.y + inset_y
+                && y < canvas_rect.y + inset_y + ch;
+            (layout.bounding_client_rect(&dom, element), in_box)
         };
+        if !in_canvas_content {
+            continue;
+        }
         let laid_out = rect;
         let rect = transformed_rect(page, element, rect);
         if x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height && inside_clip(page, canvas, element, &laid_out, x, y) {
-            placed.push((canvas, element));
+            let lx = if rect.width > 0.0 { laid_out.x + (x - rect.x) * (laid_out.width / rect.width) } else { x };
+            let ly = if rect.height > 0.0 { laid_out.y + (y - rect.y) * (laid_out.height / rect.height) } else { y };
+            let sub_hits = {
+                let layout = page.layout();
+                let dom = page.dom.borrow();
+                let mut sub = Vec::new();
+                for h in layout.elements_from_point(&dom, lx, ly) {
+                    if h == element {
+                        break;
+                    }
+                    let mut cur = parent(&dom, h);
+                    let mut is_desc = false;
+                    while let Some(p) = cur {
+                        if p == element {
+                            is_desc = true;
+                            break;
+                        }
+                        cur = parent(&dom, p);
+                    }
+                    if is_desc {
+                        sub.push(h);
+                    }
+                }
+                sub
+            };
+            placed.push((canvas, element, sub_hits));
         }
     }
     let dom = page.dom.borrow();
@@ -1140,7 +1551,12 @@ pub(crate) fn adjust_hits(page: &PageDom, x: f64, y: f64, hits: Vec<NodeId>) -> 
             continue;
         }
         if is_drawable_canvas(&dom, hit) {
-            out.extend(placed.iter().filter(|(c, _)| *c == hit).map(|(_, e)| *e));
+            for (c, e, sub) in &placed {
+                if *c == hit {
+                    out.extend(sub.iter().copied());
+                    out.push(*e);
+                }
+            }
         }
         out.push(hit);
     }

@@ -247,6 +247,29 @@ impl LocalFiles {
 
 impl Fetcher for LocalFiles {
     fn manages_image_bodies(&self) -> bool { self.loader.is_some() }
+    fn defers(&self, url: &str, options: &pyro_render::FetchOptions) -> bool {
+        if options.destination != pyro_render::Destination::Image {
+            return false;
+        }
+        let Some(loader) = self.loader.as_ref() else { return false };
+        let Ok(u) = pyro_net::Url::parse(url) else { return false };
+        if !matches!(u.scheme(), "http" | "https") {
+            return false;
+        }
+        if self.statics.lookup(&u, false).is_some() || self.statics.resolve(&u, false).is_some() {
+            return false;
+        }
+        let document = options.client.as_deref().map_or_else(|| loader.document(), str::to_owned);
+        let layout = layout_options(options);
+        let bodies = loader.bodies();
+        let key = bodies.effective_key(LayoutBodyKey::new(
+            &document,
+            u.as_str(),
+            &layout,
+            subresource_kind(&layout, options.destination),
+        ));
+        !bodies.has_failed(&key) && !bodies.has_blocked(&key) && bodies.get(&key).is_none()
+    }
     /// pyro: by the document's timeline in its bodies.
     fn late(&self, url: &str, options: &pyro_render::FetchOptions, period: std::time::Duration) -> Option<bool> {
         let loader = self.loader.as_ref()?;

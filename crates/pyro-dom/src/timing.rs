@@ -224,6 +224,8 @@ struct Rule {
     pseudo: Option<PseudoElement>,
     /// Which elements of the shadow tree `scope` the selectors stand for ([`Shadow`]).
     shadow: Shadow,
+    /// Enclosing `@container` condition preludes, outermost first.
+    containers: Vec<String>,
 }
 
 impl Rule {
@@ -332,13 +334,19 @@ fn shadow_selector(selector: &str) -> Option<(Shadow, String)> {
 
 /// Pushes the rules `selectors` (one rule's selector list, split) stand for: the `:host` and
 /// `::slotted()` ones each as a rule of their own ([`Shadow`]), the others together.
-fn push_selector_rules(out: &mut TimingRules, selectors: &[&str], declarations: &[Declared], pseudo: Option<PseudoElement>) {
+fn push_selector_rules(
+    out: &mut TimingRules,
+    selectors: &[&str],
+    declarations: &[Declared],
+    pseudo: Option<PseudoElement>,
+    containers: &[String],
+) {
     let mut own: Vec<&str> = Vec::new();
     for &selector in selectors {
         match shadow_selector(selector) {
             Some((shadow, text)) => {
                 if let Some(list) = crate::stylo::select::parse(&text) {
-                    out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow });
+                    out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow, containers: containers.to_vec() });
                 }
             }
             None => own.push(selector),
@@ -346,7 +354,7 @@ fn push_selector_rules(out: &mut TimingRules, selectors: &[&str], declarations: 
     }
     if !own.is_empty() {
         if let Some(list) = crate::stylo::select::parse(&own.join(",")) {
-            out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow: Shadow::Own });
+            out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow: Shadow::Own, containers: containers.to_vec() });
         }
     }
 }
@@ -372,6 +380,7 @@ fn pseudo_selector(selector: &str) -> Option<(String, PseudoElement)> {
         ("::before", PseudoElement::Before),
         ("::after", PseudoElement::After),
         ("::marker", PseudoElement::Marker),
+        ("::backdrop", PseudoElement::Backdrop),
         (":before", PseudoElement::Before),
         (":after", PseudoElement::After),
     ] {
@@ -579,7 +588,7 @@ impl TimingRules {
         let mut out = TimingRules::default();
         for text in sheets {
             if mentions(text) || contains_ignore_case(text, "keyframes") {
-                rule_list(&mut Parser::new(text), text, viewport, &mut out);
+                rule_list(&mut Parser::new(text), text, viewport, &[], &mut out);
             }
         }
         out
@@ -594,7 +603,7 @@ impl TimingRules {
             if mentions(text) || contains_ignore_case(text, "keyframes") {
                 let first = out.rules.len();
                 out.sheet_keyframes.clear();
-                rule_list(&mut Parser::new(text), text, viewport, &mut out);
+                rule_list(&mut Parser::new(text), text, viewport, &[], &mut out);
                 for rule in &mut out.rules[first..] {
                     rule.scope = Some(scope);
                 }
@@ -620,6 +629,10 @@ impl TimingRules {
 
     pub fn has_picker_rules(&self) -> bool {
         self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::PickerSelect))
+    }
+
+    pub fn has_backdrop_rules(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::Backdrop))
     }
 
     pub fn marker_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
@@ -664,6 +677,10 @@ impl TimingRules {
 
     pub fn has_keyframes(&self, name: &str) -> bool {
         Self::is_ua_keyframes(name) || self.keyframes.contains(name)
+    }
+
+    pub fn has_containers(&self) -> bool {
+        self.rules.iter().any(|r| !r.containers.is_empty())
     }
 
     /// Whether `@keyframes` `name` is visible to `el`: defined in the tree `el` is in or in a tree
@@ -974,6 +991,17 @@ impl TimingRules {
     /// [`Self::lists`] of `el`'s `pseudo` (`None`: of `el`): the rules for that pseudo-element
     /// apply, its inline style is none, and it inherits from `el`.
     pub fn lists_for(&self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> TimingLists {
+        self.lists_for_in(dom, el, pseudo, style_of, None)
+    }
+
+    pub fn lists_for_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> TimingLists {
         let mut out = TimingLists::default();
         let Ok(idx) = dom.check(el) else { return out };
         if !dom.n(idx).is_element() {
@@ -1019,6 +1047,9 @@ impl TimingRules {
                     (host, dom.id_of(dom.root_idx(host)))
                 };
                 if !rule.scope.is_none_or(|scope| scope == target_tree) {
+                    return None;
+                }
+                if !rule.containers.is_empty() && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c))) {
                     return None;
                 }
                 let specificity = rule
@@ -1188,10 +1219,31 @@ impl TimingRules {
         self.element_for(dom, el, None, style_of)
     }
 
+    pub fn element_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> ElementTiming {
+        self.element_for_in(dom, el, None, style_of, container_check)
+    }
+
     /// [`Self::element`] for `el`'s `pseudo` (`None`: `el`).
     pub fn element_for(&self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> ElementTiming {
+        self.element_for_in(dom, el, pseudo, style_of, None)
+    }
+
+    pub fn element_for_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> ElementTiming {
         let mut out = ElementTiming::default();
-        let lists = self.lists_for(dom, el, pseudo, style_of);
+        let lists = self.lists_for_in(dom, el, pseudo, style_of, container_check);
         if lists.is_empty() {
             return out;
         }
@@ -1277,6 +1329,18 @@ impl TimingRules {
         name: &str,
         style_of: StyleOf<'_>,
     ) -> Option<String> {
+        self.computed_value_for_in(dom, el, pseudo, name, style_of, None)
+    }
+
+    pub fn computed_value_for_in(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        name: &str,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> Option<String> {
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
         if name != "transition" && name != "animation" && Longhand::by_name(name).is_none() {
             return None;
@@ -1285,7 +1349,7 @@ impl TimingRules {
         if Longhand::by_name(name).is_some_and(Longhand::is_trigger) {
             return None;
         }
-        let lists = self.lists_for(dom, el, pseudo, style_of);
+        let lists = self.lists_for_in(dom, el, pseudo, style_of, container_check);
         Some(match name {
             "transition" => transition_shorthand(&lists),
             // (A timeline or range the shorthand resets but cannot write: no shorthand value.)
@@ -1357,6 +1421,9 @@ fn stylo_pseudo(pseudo: PseudoElement) -> style::selector_parser::PseudoElement 
         PseudoElement::After => style::selector_parser::PseudoElement::After,
         PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
         PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
+        PseudoElement::Backdrop | PseudoElement::FirstLetter | PseudoElement::FirstLine => {
+            style::selector_parser::PseudoElement::Backdrop
+        }
     }
 }
 
@@ -1497,6 +1564,7 @@ pub fn generates_pseudo_box_for(pseudo: crate::style::PseudoElement, style: &Sty
         crate::style::PseudoElement::PickerSelect => {
             matches!(*style.get_box().get_appearance(), style::computed_values::appearance::T::BaseSelect)
         }
+        crate::style::PseudoElement::Backdrop => true,
         _ => !matches!(style.get_counters().content, Content::Normal | Content::None),
     }
 }
@@ -1545,7 +1613,14 @@ pub fn changed_longhands<'a>(before: &StyleSnapshot, after: &StyleSnapshot, prop
 pub fn changed_custom_properties(before: &StyleSnapshot, after: &StyleSnapshot, allow_discrete: bool) -> Vec<String> {
     let old = before.custom_properties();
     let new = after.custom_properties();
-    if old == new { return Vec::new(); }
+    let has_tainted = |props: &style::custom_properties::ComputedCustomProperties| {
+        props
+            .inherited
+            .iter()
+            .chain(props.non_inherited.iter())
+            .any(|(_, v)| v.as_ref().is_some_and(|v| v.attr_tainted))
+    };
+    if old == new && !has_tainted(&old) && !has_tainted(&new) { return Vec::new(); }
     let mut names = FxHashSet::default();
     for (name, _) in old.inherited.iter().chain(old.non_inherited.iter()).chain(new.inherited.iter()).chain(new.non_inherited.iter()) {
         names.insert(name);
@@ -1632,8 +1707,10 @@ pub fn changed_longhands_with<'a>(
                 Err(PropertyDeclarationId::Longhand(longhand)) => {
                     return if differs(longhand) { vec![longhand.name()] } else { Vec::new() };
                 }
-                Err(id @ PropertyDeclarationId::Custom(_)) => {
-                    if AnimationValue::is_different_for(id, before, after)
+                Err(id @ PropertyDeclarationId::Custom(custom_name)) => {
+                    let taint_differs = before.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted)
+                        != after.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted);
+                    if (taint_differs || AnimationValue::is_different_for(id, before, after))
                         && (allow_discrete || AnimationValue::from_computed_values(id, before)
                             .zip(AnimationValue::from_computed_values(id, after))
                             .is_some_and(|(from, to)| from.animate_with_size_policy(&to, Procedure::Interpolate { progress: 0.5 }, false).is_ok()))
@@ -1666,6 +1743,18 @@ pub fn end_value_differs(end: &StyleSnapshot, now: &StyleSnapshot, longhand: &st
         Err(custom) => custom,
         Ok(_) => return false,
     };
+    if let PropertyDeclarationId::Custom(custom_name) = physical {
+        if end.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted)
+            != now.custom_properties().get_for_cssom(custom_name).map(|v| v.attr_tainted)
+        {
+            return true;
+        }
+        if style::properties::animated_properties::AnimationValue::from_computed_values(physical, end)
+            != style::properties::animated_properties::AnimationValue::from_computed_values(physical, now)
+        {
+            return true;
+        }
+    }
     crate::animation::transition_endpoint_css(physical, end) != crate::animation::transition_endpoint_css(physical, now)
 }
 
@@ -1686,13 +1775,21 @@ pub fn transition_keyframes(
     let value = |style: &StyleSnapshot| crate::animation::transition_endpoint_css(physical, style);
     let mut name = String::new();
     cssparser::serialize_identifier(match physical { PropertyDeclarationId::Longhand(id) => id.name(), _ => longhand }, &mut name).ok()?;
-    let frame = |offset: f64, value: String| crate::animation::TextKeyframe {
-        offset,
-        easing: None,
-        composite: None,
-        declarations: format!("{name}: {value}"),
+    let frame = |offset: f64, style: &StyleSnapshot| {
+        let attr_tainted = matches!(
+            physical,
+            PropertyDeclarationId::Custom(custom_name)
+                if style.custom_properties().get_for_cssom(custom_name).is_some_and(|v| v.attr_tainted)
+        );
+        crate::animation::TextKeyframe {
+            offset,
+            easing: None,
+            composite: None,
+            declarations: format!("{name}: {}", value(style)),
+            attr_tainted,
+        }
     };
-    Some(crate::animation::TextKeyframes { frames: vec![frame(0.0, value(before)), frame(1.0, value(after))] })
+    Some(crate::animation::TextKeyframes { frames: vec![frame(0.0, before), frame(1.0, after)] })
 }
 
 /// Whether `text` can declare one of the properties.
@@ -1730,7 +1827,7 @@ fn skip_block(p: &mut Parser<'_>, t: &Token<'_>) {
 }
 
 /// The rules of a rule list (`src` is the whole sheet: positions index it).
-fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut TimingRules) {
+fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, containers: &[String], out: &mut TimingRules) {
     loop {
         let start = p.position().byte_index();
         let Some(first) = next_tok(p) else { return };
@@ -1767,17 +1864,22 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
         let prelude = src.get(prelude_start..prelude_end).unwrap_or("").trim();
         let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
             match at.as_deref() {
-                Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, out),
+                Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, containers, out),
                 // (`@supports` only when its condition holds: a `not (animation-timeline: --x)` block
                 // is not a rule of the page; the other conditional rules still count as applying.)
-                Some("supports") if crate::stylo::supports_condition(prelude) => rule_list(n, src, viewport, out),
-                Some("layer" | "container" | "scope") => rule_list(n, src, viewport, out),
+                Some("supports") if crate::stylo::supports_condition(prelude) => rule_list(n, src, viewport, containers, out),
+                Some("container") => {
+                    let mut next_containers = containers.to_vec();
+                    next_containers.push(prelude.to_owned());
+                    rule_list(n, src, viewport, &next_containers, out);
+                }
+                Some("layer" | "scope") => rule_list(n, src, viewport, containers, out),
                 // pyro: only the names `@starting-style` defines count here (`@keyframes` inside it are
                 // the document's, css-transitions-2 § 3.2); its style rules are the starting style's
                 // alone, not the element's own rules.
                 Some("starting-style") => {
                     let mut inner = TimingRules::default();
-                    rule_list(n, src, viewport, &mut inner);
+                    rule_list(n, src, viewport, containers, &mut inner);
                     out.keyframes.extend(inner.keyframes);
                     out.sheet_keyframes.extend(inner.sheet_keyframes);
                     for (name, longhands) in inner.keyframe_longhands {
@@ -1800,7 +1902,7 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                     let body_end = n.position().byte_index();
                     let body = src.get(body_start..body_end).unwrap_or("");
                     if mentions(body) {
-                        push_style_rule(prelude, body, viewport, out);
+                        push_style_rule(prelude, body, viewport, containers, out);
                     }
                 }
             }
@@ -1810,13 +1912,13 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
     }
 }
 
-fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut TimingRules) {
+fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, containers: &[String], out: &mut TimingRules) {
     let declarations = declarations(body);
     if !declarations.is_empty() {
         // `::part()` selectors become rules of their own on the host.
         let mut plain = Vec::new();
         // `::before`/`::after` selectors too, by pseudo-element.
-        let mut pseudos: [Vec<String>; 4] = Default::default();
+        let mut pseudos: [Vec<String>; 5] = Default::default();
         for selector in split_selectors(prelude) {
             if let Some((host, pseudo)) = pseudo_selector(selector) {
                 pseudos[pseudo as usize].push(host);
@@ -1832,6 +1934,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
                             part,
                             pseudo: None,
                             shadow: Shadow::Own,
+                            containers: containers.to_vec(),
                         });
                     }
                 }
@@ -1843,14 +1946,15 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
             PseudoElement::After,
             PseudoElement::Marker,
             PseudoElement::PickerSelect,
+            PseudoElement::Backdrop,
         ]
         .into_iter()
         .zip(&pseudos)
         {
             let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-            push_selector_rules(out, &hosts, &declarations, Some(pseudo));
+            push_selector_rules(out, &hosts, &declarations, Some(pseudo), containers);
         }
-        push_selector_rules(out, &plain, &declarations, None);
+        push_selector_rules(out, &plain, &declarations, None, containers);
     }
     if !body.contains('{') {
         return;
@@ -1901,13 +2005,18 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
             if mentions(inner_body) {
                 match at.as_deref() {
                     Some("media") if crate::media::matches(sub_prelude, viewport) => {
-                        push_style_rule(prelude, inner_body, viewport, out);
+                        push_style_rule(prelude, inner_body, viewport, containers, out);
                     }
                     Some("supports") if crate::stylo::supports_condition(sub_prelude) => {
-                        push_style_rule(prelude, inner_body, viewport, out);
+                        push_style_rule(prelude, inner_body, viewport, containers, out);
                     }
-                    Some("layer" | "container" | "scope") => {
-                        push_style_rule(prelude, inner_body, viewport, out);
+                    Some("container") => {
+                        let mut next_containers = containers.to_vec();
+                        next_containers.push(sub_prelude.to_owned());
+                        push_style_rule(prelude, inner_body, viewport, &next_containers, out);
+                    }
+                    Some("layer" | "scope") => {
+                        push_style_rule(prelude, inner_body, viewport, containers, out);
                     }
                     Some(_) => {}
                     None => {
@@ -1927,7 +2036,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
                                 }
                             })
                             .collect();
-                        push_style_rule(&combined.join(", "), inner_body, viewport, out);
+                        push_style_rule(&combined.join(", "), inner_body, viewport, containers, out);
                     }
                 }
             }
@@ -2050,6 +2159,16 @@ fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>>
             PropertyDeclaration::TransitionDelay(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::TransitionDuration(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::AnimationName(list) => Value::List(list.0.iter().map(style_traits::ToCss::to_css_string).collect()),
+            PropertyDeclaration::AnimationIterationCount(list) => time_list(list.0.iter().map(|count| {
+                use style::values::specified::AnimationIterationCount;
+                use style_traits::ToCss;
+                match count {
+                    AnimationIterationCount::Infinite => Some("infinite".to_owned()),
+                    AnimationIterationCount::Number(n) => {
+                        n.0.resolve().map(|v| style::values::computed::AnimationIterationCount(v).to_css_string())
+                    }
+                }
+            })),
             PropertyDeclaration::AnimationTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
             PropertyDeclaration::TransitionTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
             other => {

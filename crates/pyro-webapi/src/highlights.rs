@@ -460,9 +460,10 @@ impl Haystack {
 
 /// Finds the text of a fragment's directives (`directives`: what follows `:~:`) and makes them
 /// the document's target text, painted as `::target-text`. Directives that match nothing are
-/// ignored. Returns the text node the first matching directive (in URL order, as the spec's
-/// "invoke text directives" scrolls to it) starts in, which the caller scrolls into view.
-pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<NodeId> {
+/// ignored. Returns the start and end nodes of the first matching directive (in URL order, as the
+/// spec's "invoke text directives" scrolls to its start and sets `:target` on the range's common
+/// ancestor element).
+pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<(NodeId, NodeId)> {
     let parsed = parse_directives(directives);
     crate::animation_events::layout_flush(page, page.document());
     let found: Vec<_> = {
@@ -490,7 +491,7 @@ pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<
         crate::layout_api::reveal_ancestors(page, start);
         crate::layout_api::reveal_ancestors(page, end);
     }
-    let first = found.first().map(|&((start, _), _)| start);
+    let first = found.first().map(|&((start, _), (end, _))| (start, end));
     let mut ranges = Vec::new();
     for (start, end) in found {
         if let Ok(owner) = RangeOwner::new(page, start, end) {
@@ -507,22 +508,23 @@ pub fn apply_fragment_directive(page: &Rc<PageDom>, directives: &str) -> Option<
 /// makes it the sequential focus navigation starting point (a Tab moves on from the text). False
 /// when no directive matched: the caller falls back to the element the fragment names.
 pub fn invoke_text_directives(page: &Rc<PageDom>, directives: &str) -> bool {
-    let Some(node) = apply_fragment_directive(page, directives) else {
+    let Some((start, end)) = apply_fragment_directive(page, directives) else {
         let _ = page.dom.borrow_mut().set_text_target(page.document(), None);
         return false;
     };
     let target_el = {
         let dom = page.dom.borrow();
-        if dom.node_type(node).ok() == Some(pyro_dom::NodeType::Element) {
-            Some(node)
+        let common = crate::range::common_ancestor(&dom, start, end).unwrap_or(start);
+        if dom.node_type(common).ok() == Some(pyro_dom::NodeType::Element) {
+            Some(common)
         } else {
-            dom.parent_element(node).ok().flatten()
+            dom.parent_element(common).ok().flatten()
         }
     };
     let _ = page.dom.borrow_mut().set_text_target(page.document(), target_el);
-    crate::layout_api::scroll_to_text_match(page, node);
+    crate::layout_api::scroll_to_text_match(page, start);
     // (The element holding the text: the starting point is an element.)
-    page.sequential_start.set(target_el.or(Some(node)));
+    page.sequential_start.set(target_el.or(Some(start)));
     true
 }
 
@@ -533,6 +535,8 @@ pub(crate) struct PendingFragment {
     fragment: String,
     /// The text directives (what follows `:~:`), when the navigation may invoke them.
     directives: Option<String>,
+    /// Persisted scroll position to restore on reload/traversal when `scrollRestoration === "auto"`.
+    restore_scroll: Option<(i32, i32)>,
     /// DOMContentLoaded has fired: the document's content is there to search (Chrome waits for
     /// it too; the spec's "search timing" lets the UA).
     armed: bool,
@@ -550,7 +554,24 @@ pub fn begin_fragment_scroll(page: &Rc<PageDom>, fragment: Option<&str>, directi
     let fragment = fragment.unwrap_or("");
     let nothing = fragment.is_empty() && directives.is_none();
     *page.pending_fragment.borrow_mut() =
-        (!force_load_at_top && !nothing).then(|| PendingFragment { fragment: fragment.to_owned(), directives, armed: false, failed_at: None });
+        (!force_load_at_top && !nothing).then(|| PendingFragment {
+            fragment: fragment.to_owned(),
+            directives,
+            restore_scroll: None,
+            armed: false,
+            failed_at: None,
+        });
+}
+
+/// Schedules viewport scroll restoration to `position` after the document parses (on reload/traversal).
+pub fn begin_scroll_restoration(page: &Rc<PageDom>, position: (i32, i32)) {
+    *page.pending_fragment.borrow_mut() = Some(PendingFragment {
+        fragment: String::new(),
+        directives: None,
+        restore_scroll: Some(position),
+        armed: false,
+        failed_at: None,
+    });
 }
 
 /// Queues a same-document fragment scroll while the document is still loading (e.g. a script in
@@ -562,7 +583,13 @@ pub fn begin_same_doc_fragment_scroll(page: &Rc<PageDom>, fragment: Option<&str>
     }
     let armed = page.ready_state(page.document()) != "loading";
     *page.pending_fragment.borrow_mut() =
-        Some(PendingFragment { fragment: fragment.to_owned(), directives, armed, failed_at: None });
+        Some(PendingFragment {
+            fragment: fragment.to_owned(),
+            directives,
+            restore_scroll: None,
+            armed,
+            failed_at: None,
+        });
 }
 
 /// One attempt of the pending fragment scroll, at DOMContentLoaded (`arm`), at each rendering
@@ -574,17 +601,25 @@ pub fn try_fragment_scroll(page: &Rc<PageDom>, arm: bool) {
     if page.is_disposed() {
         return;
     }
-    let (fragment, directives, failed_at) = match page.pending_fragment.borrow_mut().as_mut() {
+    let (fragment, directives, restore_scroll, failed_at) = match page.pending_fragment.borrow_mut().as_mut() {
         Some(p) => {
             p.armed |= arm;
             if !p.armed {
                 return;
             }
-            (p.fragment.clone(), p.directives.clone(), p.failed_at)
+            (p.fragment.clone(), p.directives.clone(), p.restore_scroll, p.failed_at)
         }
         None => return,
     };
     let last = page.is_completely_loaded();
+    if let Some(pos) = restore_scroll {
+        crate::layout_api::restore_viewport_scroll(page, pos);
+        let reached = crate::layout_api::viewport_scroll(page) == pos;
+        if last || reached {
+            page.pending_fragment.borrow_mut().take();
+        }
+        return;
+    }
     // The last attempt (the document has loaded) always runs: it falls back and drops the fragment.
     if !last && failed_at.is_some() && failed_at == page.dom.try_borrow().ok().map(|dom| dom.version()) {
         return;

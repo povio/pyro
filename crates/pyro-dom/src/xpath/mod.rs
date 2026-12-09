@@ -157,7 +157,7 @@ impl XPathExpression {
                         let uri = match seen.iter().find(|(k, _)| k == p) {
                             Some((_, v)) => v.clone(),
                             None => {
-                                let v = lookup(p).filter(|u| !u.is_empty());
+                                let v = lookup(p);
                                 seen.push((p.clone(), v.clone()));
                                 v
                             }

@@ -1588,12 +1588,14 @@ impl JsClass for ShadowRoot {
                 };
                 let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "ShadowRoot innerHTML", true, false, is_xml)?;
                 crate::handlers::drain_inline_before_fragment(n.page());
+                let event_start = n.page().dom.borrow().resource_event_len();
                 {
                     let mut dom = n.page().dom.borrow_mut();
                     let host = dom.fragment_host(n.id).js()?.ok_or(JsError::Type("detached shadow root".into()))?;
                     let frag = pyro_dom::parse::parse_setter_fragment_in_with(&mut dom, host, n.id, &html, options.run_scripts, options.filter).js()?;
                     dom.replace_all(n.id, Some(frag)).js()?;
                 }
+                n.page().note_fragment_image_source_locations(s, event_start);
                 crate::handlers::drain_inline_after_fragment(s, n.page());
                 Ok(())
             },
@@ -1632,8 +1634,8 @@ impl JsClass for Element {
         // Fullscreen API (`crate::fullscreen`): granted with transient activation, denied otherwise.
         crate::handlers::define_fullscreen(def);
         def.promise_method("requestFullscreen", 0, |s, n, a| {
-            crate::fullscreen::check_options(a.get(0))?;
-            crate::fullscreen::request(s, n.page(), n.id)
+            let kb_lock = crate::fullscreen::check_options(a.get(0))?;
+            crate::fullscreen::request(s, n.page(), n.id, kb_lock)
         });
         // Pointer Lock API (`crate::pointer_lock`).
         def.promise_method("requestPointerLock", 0, |s, n, a| {
@@ -1816,6 +1818,9 @@ impl JsClass for Element {
             let name = a.get(0);
             let name = n.page().names.arg(s, &name)?;
             let dom = n.page().dom.borrow();
+            if let Some(u) = dom.get_attribute_wtf16(n.id, name.text()).js()? {
+                return Ok(s.string_utf16(u));
+            }
             let found = match &name {
                 NameArg::Name(name) => dom.get_attribute_named_atom(n.id, name),
                 NameArg::Text(name) => dom.get_attribute_qualified_atom(n.id, name),
@@ -1836,15 +1841,35 @@ impl JsClass for Element {
             a.require(2, "Element.setAttribute")?;
             let (name, value_arg) = (a.get(0), a.get(1));
             let name = n.page().names.arg(s, &name)?;
-            let value = match crate::trusted_types::attribute_value(s, n.page(), n.id, &setattribute_local(n, name.text()), None, value_arg)? {
-                Some(trusted) => std::borrow::Cow::Owned(trusted),
-                None => str_of(&value_arg)?,
+            let trusted = crate::trusted_types::attribute_value(s, n.page(), n.id, &setattribute_local(n, name.text()), None, value_arg)?;
+            let value_cow;
+            let value: &str = if let Some(t) = trusted {
+                value_cow = std::borrow::Cow::Owned(t);
+                n.page().dom.borrow_mut().set_attribute(n.id, name.text(), &value_cow).js()?;
+                &value_cow
+            } else {
+                match DomText::from_value(value_arg)? {
+                    DomText::Wtf16(u) => {
+                        n.page().dom.borrow_mut().set_attribute_wtf16(n.id, name.text(), &u).js()?;
+                        value_cow = std::borrow::Cow::Owned(String::from_utf16_lossy(&u));
+                        &value_cow
+                    }
+                    DomText::Utf8(str_val) => {
+                        match &name {
+                            NameArg::Name(name) => n.page().dom.borrow_mut().set_attribute_named(n.id, name, &str_val),
+                            NameArg::Text(name) => n.page().dom.borrow_mut().set_attribute(n.id, name, &str_val),
+                        }
+                        .js()?;
+                        value_cow = std::borrow::Cow::Owned(str_val);
+                        &value_cow
+                    }
+                }
             };
-            match &name {
-                NameArg::Name(name) => n.page().dom.borrow_mut().set_attribute_named(n.id, name, &value),
-                NameArg::Text(name) => n.page().dom.borrow_mut().set_attribute(n.id, name, &value),
+            if (name.text().eq_ignore_ascii_case("src") || name.text().eq_ignore_ascii_case("srcset"))
+                && n.page().dom.borrow().element(n.id).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
+            {
+                n.page().note_image_source_location(s, n.id);
             }
-            .js()?;
             handler_attribute_changed(s, n, name.text(), Some(&value))?;
             crate::input::blur_if_focus_disabled(n.page(), n.id, name.text());
             Ok(s.undefined())
@@ -1985,7 +2010,9 @@ impl JsClass for Element {
                 let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element innerHTML", true, false, is_xml)?;
                 crate::input::blur_before_removal(n.page(), n.id, true);
                 crate::handlers::drain_inline_before_fragment(n.page());
+                let event_start = n.page().dom.borrow().resource_event_len();
                 pyro_dom::parse::set_inner_html_with(&mut n.page().dom.borrow_mut(), n.id, &html, options.run_scripts, options.filter).js()?;
+                n.page().note_fragment_image_source_locations(s, event_start);
                 crate::handlers::drain_inline_after_fragment(s, n.page());
                 Ok(())
             },
@@ -2008,22 +2035,26 @@ impl JsClass for Element {
                 if has_parent {
                     crate::input::blur_before_removal(n.page(), n.id, false);
                 }
-                let mut dom = n.page().dom.borrow_mut();
-                let Some(parent) = dom.parent(n.id).js()? else { return Ok(()) };
-                if dom.node_type(parent).js()? == NodeType::Document {
-                    return Err(JsError::dom(
-                        "NoModificationAllowedError",
-                        "Cannot set outerHTML on the document element.",
-                    ));
+                let event_start = n.page().dom.borrow().resource_event_len();
+                {
+                    let mut dom = n.page().dom.borrow_mut();
+                    let Some(parent) = dom.parent(n.id).js()? else { return Ok(()) };
+                    if dom.node_type(parent).js()? == NodeType::Document {
+                        return Err(JsError::dom(
+                            "NoModificationAllowedError",
+                            "Cannot set outerHTML on the document element.",
+                        ));
+                    }
+                    let ctx = if dom.node_type(parent).js()? == NodeType::Element {
+                        parent
+                    } else {
+                        let doc = dom.node_document(n.id).js()?;
+                        dom.create_element(doc, "body").js()?
+                    };
+                    let frag = pyro_dom::parse::parse_setter_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
+                    dom.replace_child(parent, frag, n.id).js()?;
                 }
-                let ctx = if dom.node_type(parent).js()? == NodeType::Element {
-                    parent
-                } else {
-                    let doc = dom.node_document(n.id).js()?;
-                    dom.create_element(doc, "body").js()?
-                };
-                let frag = pyro_dom::parse::parse_setter_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
-                dom.replace_child(parent, frag, n.id).js()?;
+                n.page().note_fragment_image_source_locations(s, event_start);
                 Ok(())
             },
         );
@@ -2035,23 +2066,27 @@ impl JsClass for Element {
                 dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
             };
             let (html, options) = crate::trusted_types::legacy_html(s, n.page(), a.get(1), "Element insertAdjacentHTML", false, false, is_xml)?;
-            let mut dom = n.page().dom.borrow_mut();
-            let parent = dom.parent(n.id).js()?;
-            let ctx = match pos.as_str() {
-                "beforebegin" | "afterend" => match parent {
-                    Some(p) if dom.node_type(p).js()? != NodeType::Document => p,
-                    _ => return Err(JsError::dom("NoModificationAllowedError", "An insertion parent other than Document is required.")),
-                },
-                "afterbegin" | "beforeend" => n.id,
-                _ => {
-                    return Err(JsError::dom(
-                        "SyntaxError",
-                        "The value provided is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.",
-                    ));
-                }
-            };
-            let frag = pyro_dom::parse::parse_insertion_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
-            insert_adjacent(&mut dom, n.id, &pos, frag)?;
+            let event_start = n.page().dom.borrow().resource_event_len();
+            {
+                let mut dom = n.page().dom.borrow_mut();
+                let parent = dom.parent(n.id).js()?;
+                let ctx = match pos.as_str() {
+                    "beforebegin" | "afterend" => match parent {
+                        Some(p) if dom.node_type(p).js()? != NodeType::Document => p,
+                        _ => return Err(JsError::dom("NoModificationAllowedError", "An insertion parent other than Document is required.")),
+                    },
+                    "afterbegin" | "beforeend" => n.id,
+                    _ => {
+                        return Err(JsError::dom(
+                            "SyntaxError",
+                            "The value provided is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.",
+                        ));
+                    }
+                };
+                let frag = pyro_dom::parse::parse_insertion_fragment_with(&mut dom, ctx, &html, options.run_scripts, options.filter).js()?;
+                insert_adjacent(&mut dom, n.id, &pos, frag)?;
+            }
+            n.page().note_fragment_image_source_locations(s, event_start);
             Ok(s.undefined())
         });
         def.method("insertAdjacentElement", 2, |s, n, a| {
@@ -2526,6 +2561,7 @@ impl JsClass for Document {
         });
         def.getter("anchors", |s, n| Ok(collections::collection(s, n.page(), n.id, CollectionKind::Anchors)?.value()));
         def.getter("applets", |s, n| Ok(collections::collection(s, n.page(), n.id, CollectionKind::Empty)?.value()));
+        def.getter("all", |s, n| Ok(collections::collection(s, n.page(), n.id, CollectionKind::All)?.value()));
         def.property_names(|_s, n| {
             let dom = n.page().dom.borrow();
             let mut names: Vec<String> = Vec::new();
@@ -2626,7 +2662,11 @@ impl JsClass for Document {
         // user's local time zone (the realm's `Date` does the zone conversion).
         def.getter("lastModified", |s, n| {
             let page = n.page();
-            let ms = (page.document() == n.id).then(|| page.last_modified()).flatten().unwrap_or_else(|| {
+            let ms = (page.document() == n.id)
+                .then(|| page.last_modified())
+                .flatten()
+                .or_else(|| page.doc_last_modified(n.id))
+                .unwrap_or_else(|| {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
             });
             let date = s.date(ms)?;
@@ -2794,7 +2834,7 @@ impl JsClass for Document {
         def.method("createRange", 0, |s, n, _a| crate::html::create_range(s, n));
         def.method("createTreeWalker", 1, crate::traversal::create_tree_walker);
         def.method("createNodeIterator", 1, crate::traversal::create_node_iterator);
-        def.method("evaluate", 2, crate::xpath::document_evaluate);
+        def.current_realm_method("evaluate", 2, crate::xpath::document_evaluate);
         def.method("createExpression", 1, crate::xpath::document_create_expression);
         def.method("createNSResolver", 1, crate::xpath::document_create_ns_resolver);
         def.method("importNode", 1, |s, n, a| {

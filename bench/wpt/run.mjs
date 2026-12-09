@@ -275,23 +275,33 @@ async function runOne(slot, t, gen) {
   const page = await openPage(slot, t);
   if (KIND === 'reftest') return runReftest(page, t, baseFor(t.url), t.limit);
   if (KIND === 'crashtest') return runCrashtest(page, t, baseFor(t.url), t.limit);
+  const forcedColors = t.url.startsWith('forced-colors-mode/');
+  const fcCdp = forcedColors ? await page.context().newCDPSession(page) : null;
+  if (fcCdp) await fcCdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
   const t0 = Date.now();
-  await page.goto(`${baseFor(t.url)}/${t.url}`, { waitUntil: 'commit', timeout: t.limit });
-  // The wait also fails when the browser is gone, replaced because another slot's page hung it. It would fail until
-  // the timeout and record a page that was about to complete as timed out with no result: the worker runs it again.
-  const replaced = () => { if (gen !== generation) throw new Error('the browser was replaced under this page'); };
-  for (;;) {
-    const left = t.limit - (Date.now() - t0);
-    // A navigation inside the test destroys the context the wait runs in: wait again in the new one.
-    const r = left > 0 ? await page.evaluate(waitForReport, left).catch(() => null) : null;
-    if (r?.complete) return { status: 'complete', log: r.log, harnessStatus: r.harnessStatus, ms: Date.now() - t0 };
-    if (!r) replaced();
-    if (Date.now() - t0 >= t.limit) {
-      const partial = r?.log ?? (await page.evaluate(() => (typeof __pyroWptReport === 'object' && __pyroWptReport ? __pyroWptReport.log : null)).catch(() => null));
-      if (partial == null) replaced();
-      return { status: 'timeout', log: partial, ms: Date.now() - t0 };
+  try {
+    await page.goto(`${baseFor(t.url)}/${t.url}`, { waitUntil: 'commit', timeout: t.limit });
+    // The wait also fails when the browser is gone, replaced because another slot's page hung it. It would fail until
+    // the timeout and record a page that was about to complete as timed out with no result: the worker runs it again.
+    const replaced = () => { if (gen !== generation) throw new Error('the browser was replaced under this page'); };
+    for (;;) {
+      const left = t.limit - (Date.now() - t0);
+      // A navigation inside the test destroys the context the wait runs in: wait again in the new one.
+      const r = left > 0 ? await page.evaluate(waitForReport, left).catch(() => null) : null;
+      if (r?.complete) return { status: 'complete', log: r.log, harnessStatus: r.harnessStatus, ms: Date.now() - t0 };
+      if (!r) replaced();
+      if (Date.now() - t0 >= t.limit) {
+        const partial = r?.log ?? (await page.evaluate(() => (typeof __pyroWptReport === 'object' && __pyroWptReport ? __pyroWptReport.log : null)).catch(() => null));
+        if (partial == null) replaced();
+        return { status: 'timeout', log: partial, ms: Date.now() - t0 };
+      }
+      await sleep(20);
     }
-    await sleep(20);
+  } finally {
+    if (fcCdp) {
+      await fcCdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+      await fcCdp.detach().catch(() => {});
+    }
   }
 }
 // A page that spins the browser's main thread never answers `evaluate`, and closing its connection

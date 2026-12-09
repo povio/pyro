@@ -636,6 +636,13 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.boolean(matches!(crate::target::page_of(s)?.container(), crate::page::FrameContainer::Top)))
     })?;
     native.set_atom("topLevel", top_level.value())?;
+    let set_kb_lock = s.function("setKeyboardLock", |s, _, a| {
+        if let Ok(page) = crate::target::page_of(s) {
+            page.set_keyboard_locked(a.get(0).to_bool());
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("setKeyboardLock", set_kb_lock.value())?;
     let has_tuple_origin = s.function("hasTupleOrigin", |s, _, _| {
         let page = crate::target::page_of(s)?;
         Ok(s.boolean(crate::storage::tuple_origin(s, &page).is_some()))

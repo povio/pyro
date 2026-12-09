@@ -289,10 +289,21 @@ impl JsClass for DataTransfer {
                 return Ok(s.string(""));
             }
             let entries = d.store.entries.borrow();
-            let data = entries.iter().find_map(|e| match &e.kind {
-                Kind::Text { data } if e.ty == format => Some(data.clone()),
-                _ => None,
-            });
+            let base = format.split(';').next().unwrap_or(&format).trim();
+            let data = entries
+                .iter()
+                .find_map(|e| match &e.kind {
+                    Kind::Text { data } if e.ty == format => Some(data.clone()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    (base != format).then(|| {
+                        entries.iter().find_map(|e| match &e.kind {
+                            Kind::Text { data } if e.ty == base => Some(data.clone()),
+                            _ => None,
+                        })
+                    }).flatten()
+                });
             let data = data.unwrap_or_default();
             if convert {
                 // "url" returns the first URL in the list.

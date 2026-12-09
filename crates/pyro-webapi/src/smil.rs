@@ -844,7 +844,10 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
         Some(href) => dom.get_element_by_id(doc, href.trim().strip_prefix('#')?).ok().flatten()?,
         None => dom.parent(id).ok().flatten().filter(|p| dom.element(*p).is_ok())?,
     };
-    let property = attr("attributeName")?.trim();
+    let property = match attr("attributeName")?.trim() {
+        "pathLength" => "path-length",
+        p => p,
+    };
     if property.is_empty() {
         return None;
     }
@@ -865,12 +868,15 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
     } else {
         (|| -> Option<Css> {
             let normalize_css_val = |v: String| -> String {
-                if property == "d"
-                    && !v.eq_ignore_ascii_case("none")
-                    && !v.eq_ignore_ascii_case("inherit")
-                    && !v.starts_with("path(")
-                {
-                    format!("path(\"{}\")", v.replace('\\', "\\\\").replace('"', "\\\""))
+                if property == "d" {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        "none".to_owned()
+                    } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.starts_with("path(") {
+                        trimmed.to_owned()
+                    } else {
+                        format!("path(\"{}\")", trimmed.replace('\\', "\\\\").replace('"', "\\\""))
+                    }
                 } else if is_smil_length_property(property)
                     && number_unit(&v).is_some_and(|(_, u)| u.is_empty())
                 {
@@ -912,6 +918,8 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                                     Some("0px".to_owned())
                                 } else if matches!(property, "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity") {
                                     Some("1".to_owned())
+                                } else if property == "d" {
+                                    Some("none".to_owned())
                                 } else {
                                     None
                                 }
@@ -922,6 +930,29 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                     (Some(from), None, Some(by)) if color_property => {
                         let (f, b) = (parse_rgba(from)?, parse_rgba(by)?);
                         vec![from.trim().to_owned(), rgba_text(&add_rgba(f, b))]
+                    }
+                    // `from` and `by` on `d`: from, and from + by (command-matched).
+                    (Some(from), None, Some(by)) if property == "d" => {
+                        let from_segs = pyro_dom::svg_geometry::parse_path_data(from);
+                        let by_segs = pyro_dom::svg_geometry::parse_path_data(by);
+                        if from_segs.is_empty()
+                            || from_segs.len() != by_segs.len()
+                            || from_segs.iter().zip(&by_segs).any(|(a, b)| a.cmd != b.cmd || a.values.len() != b.values.len())
+                        {
+                            return None;
+                        }
+                        let mut to = String::new();
+                        for (a, b) in from_segs.iter().zip(&by_segs) {
+                            if !to.is_empty() {
+                                to.push(' ');
+                            }
+                            to.push(a.cmd);
+                            for (fv, bv) in a.values.iter().zip(&b.values) {
+                                use std::fmt::Write as _;
+                                let _ = write!(to, " {}", fv + bv);
+                            }
+                        }
+                        vec![normalize_css_val(from.trim().to_owned()), normalize_css_val(to)]
                     }
                     // `from` and `by` of a number with a unit (`10px`): from, and from plus by.
                     (Some(from), None, Some(by)) => {
@@ -936,6 +967,34 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                         parse_rgba(by)?;
                         additive = true;
                         vec!["rgba(0, 0, 0, 0)".to_owned(), by.trim().to_owned()]
+                    }
+                    // `by` alone on `d`: add to the underlying path from an all-zero path with matching commands.
+                    (None, None, Some(by)) if property == "d" => {
+                        let base_attr = dom.get_attribute(target, "d").ok().flatten()?;
+                        let base_trimmed = base_attr.trim();
+                        if base_trimmed.is_empty() || base_trimmed.eq_ignore_ascii_case("none") {
+                            return None;
+                        }
+                        let base_segs = pyro_dom::svg_geometry::parse_path_data(base_trimmed);
+                        let segs = pyro_dom::svg_geometry::parse_path_data(by);
+                        if segs.is_empty()
+                            || base_segs.len() != segs.len()
+                            || base_segs.iter().zip(&segs).any(|(a, b)| a.cmd != b.cmd)
+                        {
+                            return None;
+                        }
+                        let mut zero = String::new();
+                        for seg in &segs {
+                            if !zero.is_empty() {
+                                zero.push(' ');
+                            }
+                            zero.push(seg.cmd);
+                            for _ in 0..seg.values.len() {
+                                zero.push_str(" 0");
+                            }
+                        }
+                        additive = true;
+                        vec![format!("path(\"{zero}\")"), normalize_css_val(by.trim().to_owned())]
                     }
                     // `by` alone adds to the underlying value, from zero.
                     (None, None, Some(by)) => {
@@ -1462,6 +1521,7 @@ fn is_smil_length_property(name: &str) -> bool {
             | "r"
             | "stroke-width"
             | "stroke-dashoffset"
+            | "path-length"
             | "font-size"
             | "letter-spacing"
             | "word-spacing"
@@ -1587,6 +1647,7 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
     let mut moving = false;
     // The color each target's property has reached so far, for additive color animations to sum onto.
     let mut stacked: HashMap<(NodeId, String), [f64; 4]> = HashMap::new();
+    let mut active_animates: Vec<(f64, f64, f64, &Animate, &Css)> = Vec::new();
     for a in animations.animates.iter() {
         let Some(css) = a.css.as_ref() else { continue };
         let svg = outermost_svg(&dom, a.target);
@@ -1603,11 +1664,14 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
         let paused = seek_of(page, svg).paused_ms.is_some();
         let ivs = &intervals[a.timed];
         // The simple time's fraction.
-        let progress = match time {
+        let (progress, iteration, begin) = match time {
             None => match ivs.last() {
-                Some(last) if last.end.is_finite() && a.freeze => a.end_state(last.end - last.begin).0,
+                Some(last) if last.end.is_finite() && a.freeze => {
+                    let (p, it) = a.end_state(last.end - last.begin);
+                    (p, it, last.begin)
+                }
                 // (A `set` without `dur` holds its value.)
-                Some(_) if a.kind == Kind::Set && !a.dur_ms.is_finite() => 0.0,
+                Some(last) if a.kind == Kind::Set && !a.dur_ms.is_finite() => (0.0, 0.0, last.begin),
                 _ => continue,
             },
             Some(time) => {
@@ -1620,11 +1684,23 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
                     moving |= !paused;
                 }
                 match a.simple_state(time, ivs) {
-                    Some((progress, _, _)) => progress,
+                    Some((progress, iteration, begin)) => (progress, iteration, begin),
                     None => continue,
                 }
             }
         };
+        active_animates.push((begin, progress, iteration, a, css));
+    }
+    // SMIL sandwich order: sort by begin time, preserving document order for equal begin times.
+    active_animates.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_begin, progress, iteration, a, css) in active_animates {
+        let to_only = a.values.is_none() && a.from.is_none() && a.by.is_none();
+        if a.property == "d"
+            && (css.additive || (a.additive_sum && a.kind != Kind::Set))
+            && css.values.iter().all(|v| v == "none")
+        {
+            continue;
+        }
         let declaration = |v: &str| format!("{}: {}", a.property, v);
         let effect = |frames: Vec<TextKeyframe>, progress: f64| Effect {
             keyframes: Keyframes::Text(Arc::new(TextKeyframes { frames })),
@@ -1634,11 +1710,15 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
             // `additive="sum"`: the values add to the value below (Web Animations' `add`).
             // (A color is summed here, by channel, over its attribute: see `colors`.)
             composite: if css.colors.is_none() && (css.additive || (a.additive_sum && a.kind != Kind::Set)) { Composite::Add } else { Composite::Replace },
-            iteration_accumulate: 0,
+            iteration_accumulate: if css.colors.is_none() && a.accumulate_sum && a.kind != Kind::Set && !to_only {
+                iteration as u64
+            } else {
+                0
+            },
             timeline: None,
         };
         let constant = |v: &str| {
-            let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: declaration(v) };
+            let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: declaration(v), attr_tainted: false };
             effect(vec![frame(0.0), frame(1.0)], 0.0)
         };
         let e = if let Some(colors) = css.colors.as_ref() {
@@ -1669,6 +1749,7 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
                     easing: css.key_splines.as_ref().and_then(|s| s.get(i).cloned()),
                     composite: None,
                     declarations: declaration(v),
+                    attr_tainted: false,
                 })
                 .collect();
             effect(frames, progress)
@@ -1739,7 +1820,7 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
     }
     for (target, [a, b, c, d, e, f]) in combined_motion {
         let decl = format!("transform: matrix({a}, {b}, {c}, {d}, {e}, {f})");
-        let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: decl.clone() };
+        let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: decl.clone(), attr_tainted: false };
         visit(
             target,
             Effect {
@@ -2222,15 +2303,20 @@ fn events_for(timed: &Timed, ivs: &[Interval], time: f64, seeking: bool, st: &mu
             }
         }
         if timed.dur_ms.is_finite() {
-            // The repeats before the end (none at it), up to now.
+            // The repeats before the end (none at it), up to now; skipped iterations coalesce into
+            // one repeatEvent for the latest iteration reached.
+            let mut last_repeat = None;
             for _ in 0..MAX_REPEAT_EVENTS {
                 let next = st.iteration.saturating_add(1);
                 let at = iv.begin + f64::from(next) * timed.dur_ms;
                 if at >= iv.end || at > time || next == u32::MAX {
                     break;
                 }
-                due.push(("repeatEvent", next));
+                last_repeat = Some(next);
                 st.iteration = next;
+            }
+            if let Some(n) = last_repeat {
+                due.push(("repeatEvent", n));
             }
         }
         if iv.end <= time && !st.ended {

@@ -147,6 +147,8 @@ pub(crate) fn init_stylo_prefs() {
         // Properties that were previously enabled by the `layout.unimplemented` pref
         style_config::set_pref!("layout.css.appearance.enabled", true);
         style_config::set_pref!("layout.css.appearance-base.enabled", true);
+        // pyro: `appearance: base-select` (customizable select), matching pyro-dom's `enable_features`.
+        style_config::set_pref!("dom.select.customizable_select.enabled", true);
         style_config::set_pref!("layout.css.backdrop-filter.enabled", true);
         style_config::set_pref!("layout.css.contain.enabled", true);
         style_config::set_pref!("layout.css.content.alt-text.enabled", true);
@@ -545,11 +547,16 @@ pub struct BaseDocument {
     /// font) and when it grows. The document's own, never shared: another document's font of the
     /// same name is another font.
     pub(crate) square_fonts: HashMap<(String, u32, u32), bool>,
+    /// pyro: synthetic `<style>` nodes created for `document.adoptedStyleSheets` (`ImplicitScopeRoot::Constructed`).
+    pub(crate) adopted_stylesheets: style::FxHashSet<NodeId>,
 
     /// The real (non-anonymous) node which is currently hovered (if any).
     /// This is never a layout-generated (anonymous) node, so it remains valid
     /// across box-tree reconstruction.
     pub(crate) hover_node_id: Option<NodeId>,
+    /// The anonymous pseudo-element node (`::before`/`::after`/`::marker`/etc.)
+    /// currently under the pointer (if any).
+    pub(crate) hover_pseudo_node_id: Option<NodeId>,
     /// The precise (may be anonymous) layout node under the pointer (if any).
     /// This can be invalidated by box-tree reconstruction, and is re-resolved against
     /// fresh layout at the end of every `resolve` pass.
@@ -617,7 +624,7 @@ pub struct BaseDocument {
     pub(crate) pending_fonts: Vec<crate::net::PendingFont>,
     /// pyro: [`BaseDocument::inherited_highlight_style`] results by (node, highlight pseudo), with the
     /// stylesheet generation they were computed under; cleared whenever styles are resolved.
-    pub(crate) highlight_style_cache: RefCell<HashMap<(NodeId, style::selector_parser::PseudoElement), (u64, Option<ServoArc<ComputedValues>>, bool)>>,
+    pub(crate) highlight_style_cache: RefCell<HashMap<(NodeId, style::selector_parser::PseudoElement), (u64, Option<ServoArc<ComputedValues>>, Option<style::properties::PropertyDeclaration>)>>,
     /// Map from form control node ID's to their associated forms node ID's
     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
     /// Nodes that contain sub documents
@@ -825,6 +832,7 @@ pub struct BaseDocument {
     pub(crate) anchor_rendered_options: HashMap<NodeId, usize>,
     pub(crate) anchor_area_snapshots: RefCell<HashMap<NodeId, ((NodeId, NodeId, style::values::specified::position::PositionArea, Option<usize>), taffy::Point<f32>)>>,
     pub(crate) anchor_pending_options: HashSet<NodeId>,
+    pub(crate) in_anchor_trial: bool,
     /// pyro: the used px of each anchored element's `anchor()`/`anchor-size()` insets and sizes
     /// as its last layout resolved them ([`ANCHOR_USED_SLOTS`]), and, for the ones whose values
     /// changed since the last [`Self::take_anchor_evals`], their values as of that call: a CSS
@@ -1152,6 +1160,7 @@ impl BaseDocument {
             font_face_families: HashMap::new(),
             color_profile_bytes: HashMap::new(),
             square_fonts: HashMap::new(),
+            adopted_stylesheets: style::FxHashSet::default(),
             thread_font_contexts: ThreadLocal::new(),
             thread_layout_contexts: ThreadLocal::new(),
             layout_ctx: {
@@ -1161,6 +1170,7 @@ impl BaseDocument {
             },
 
             hover_node_id: None,
+            hover_pseudo_node_id: None,
             hover_hit_node_id: None,
             hover_node_is_text: false,
             last_client_pointer_position: None,
@@ -1252,6 +1262,7 @@ impl BaseDocument {
             anchor_rendered_options: Default::default(),
             anchor_area_snapshots: Default::default(),
             anchor_pending_options: Default::default(),
+            in_anchor_trial: false,
             anchor_used: Default::default(),
             anchor_used_changed: Default::default(),
             scroll_marker_groups: false,
@@ -1896,15 +1907,26 @@ impl BaseDocument {
         for id in blocks { self.nodes[id].insert_damage(crate::layout::damage::ONLY_RELAYOUT); }
     }
     pub fn commit_anchor_frame(&mut self) {
-        if self.anchor_pending_options.is_empty() { return; }
+        self.anchor_area_snapshots.get_mut().clear();
         for id in self.anchor_pending_options.drain() {
             if let Some((index,_)) = self.anchor_last_option.get(&id) { self.anchor_rendered_options.insert(id,*index); }
             else { self.anchor_rendered_options.remove(&id); }
+        }
+        let sub_docs: Vec<NodeId> = self.sub_document_nodes.iter().copied().collect();
+        for node_id in sub_docs {
+            if let Some(sub) = self.nodes.get_mut(node_id).and_then(|node| node.subdoc_mut()) {
+                sub.inner_mut().commit_anchor_frame();
+            }
         }
     }
     pub fn anchor_index_work(&self) -> u64 { self.anchor_index.borrow().work.get() }
     pub fn anchor_boundary_entries(&self) -> usize { self.anchor_index.borrow().boundary_entries() }
     pub fn has_anchor_sources(&self) -> bool { !self.named_anchor_nodes.is_empty() || !self.popover_anchors.is_empty() }
+    pub fn anchor_scrolled_oof_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.oof_hoisted.iter().copied().filter(|&id| {
+            self.nodes.get(id).is_some_and(|n| n.anchor_scroll_axes() != (None, None))
+        })
+    }
 
     pub fn set_popover_anchors(&mut self, anchors: HashMap<NodeId, NodeId>) {
         if self.popover_anchors == anchors { return; }
@@ -2473,6 +2495,9 @@ impl BaseDocument {
         if node.parent_is_shadow_root() {
             return Some(ImplicitScopeRoot::ShadowHost(opaque(parent)));
         }
+        if self.adopted_stylesheets.contains(&owner) {
+            return Some(ImplicitScopeRoot::Constructed);
+        }
         // A node assigned to a slot is the slot's child here: its parent in its node tree is the
         // host of the slot's shadow tree.
         let parent = if self.nodes[parent].is_assigned_slot() {
@@ -2658,6 +2683,7 @@ impl BaseDocument {
             inline: Some(self.inline_urls.clone()),
             policies: self.sheet_policies.clone(),
             client: self.request_client(),
+            shadow_scope: 0,
         }
     }
 
@@ -2826,12 +2852,14 @@ impl BaseDocument {
         // pyro: the faces the sheet this one replaces left waiting are not this sheet's.
         self.pending_fonts.retain(|face| face.node_id != Some(node_id));
         if let Some(old) = self.nodes_to_stylesheet.remove(&node_id) {
+            self.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
             self.stylist.remove_stylesheet(old, &self.guard.read());
             self.stylesheet_generation += 1;
         }
         self.remove_shadow_stylesheet(node_id);
-        let font_origin = self.font_origin();
+        let mut font_origin = self.font_origin();
         if let Some(host) = host {
+            font_origin.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
             crate::net::fetch_font_face(
                 self.tx.clone(),
                 self.id,
@@ -2997,6 +3025,10 @@ impl BaseDocument {
         let scroll_state_changed = self.tracks_scroll_states()
             && self.timeline_scroll.as_ref().is_none_or(|(old, old_viewport)| *old != elements || *old_viewport != viewport);
         self.timeline_scroll = Some((elements, viewport));
+        self.nodes.timeline_scroll = self.timeline_scroll.clone();
+        if invalidated {
+            self.nodes.clear_anchor_caches();
+        }
         if scroll_state_changed {
             self.update_scroll_marker_states();
             invalidated = true;
@@ -3080,20 +3112,32 @@ impl BaseDocument {
         self.anchor_used.borrow().get(&node).copied()
     }
 
-    /// pyro: records the used px of an anchored element's `anchor()`/`anchor-size()` value in
-    /// slot `slot` ([`ANCHOR_USED_SLOTS`]), as its layout resolved it.
-    pub(crate) fn record_anchor_used(&self, node: NodeId, slot: usize, px: f32) {
+    pub(crate) fn record_anchor_used_opt(&self, node: NodeId, slot: usize, px: Option<f32>) {
         let mut used = self.anchor_used.borrow_mut();
-        let values = used.entry(node).or_insert([None; ANCHOR_USED_SLOTS]);
-        if values[slot] == Some(px) {
+        let Some(values) = (if px.is_some() {
+            Some(used.entry(node).or_insert([None; ANCHOR_USED_SLOTS]))
+        } else {
+            used.get_mut(&node)
+        }) else {
+            return;
+        };
+        if values[slot] == px {
             return;
         }
         self.anchor_used_changed.borrow_mut().entry(node).or_insert(*values);
-        values[slot] = Some(px);
+        values[slot] = px;
     }
 
-    /// pyro: drops the used `anchor()`/`anchor-size()` px recorded for `node`
-    /// ([`Self::record_anchor_used`]): the next ones it records start no transition from them.
+    pub fn position_try_nodes(&self) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = self.anchor_rendered_options.keys().copied().collect();
+        for &id in self.anchor_last_option.keys() {
+            if !self.anchor_rendered_options.contains_key(&id) {
+                nodes.push(id);
+            }
+        }
+        nodes
+    }
+
     /// pyro: upgrade a style-only document's empty `FontContext` to the
     /// renderer's full system `FontContext` before its first layout/paint.
     pub fn replace_font_ctx(&mut self, mut font_ctx: FontContext) {
@@ -3105,12 +3149,6 @@ impl BaseDocument {
         self.thread_layout_contexts.clear();
         if self.nodes.geometry_generation() > 0 {
             self.mark_all_damaged();
-        }
-    }
-
-    pub(crate) fn forget_anchor_used(&self, node: NodeId) {
-        if self.anchor_used.borrow_mut().remove(&node).is_some() {
-            self.anchor_used_changed.borrow_mut().remove(&node);
         }
     }
 
@@ -3410,7 +3448,7 @@ impl BaseDocument {
         };
 
         match resource {
-            Resource::Css(css, page_css) => {
+            Resource::Css(mut css, page_css) => {
                 let node_id = res.node_id.unwrap();
                 // pyro: a link that stopped being a stylesheet link while its sheet was fetched
                 // (its `rel` lost `stylesheet`, or its `href` went) takes no sheet.
@@ -3424,6 +3462,15 @@ impl BaseDocument {
                     // pyro: a `<link media>` is its sheet's media list (each fetch parses its own sheet).
                     if let Some(media) = self.node_media_list(node_id) {
                         *css.0.media.write_with(&mut self.guard.write()) = media;
+                    }
+                    let needs_scope = {
+                        let guard = self.guard.read();
+                        stylesheet_needs_implicit_scope(&css.0, &guard)
+                    };
+                    if let Some(root) = needs_scope.then(|| self.implicit_scope_root_of(node_id)).flatten() {
+                        if let Some(sheet) = ServoArc::get_mut(&mut css.0) {
+                            sheet.implicit_scope_root = Some(root);
+                        }
                     }
                     self.add_stylesheet_for_node(css, node_id);
                     match page_css {
@@ -3474,22 +3521,49 @@ impl BaseDocument {
                 };
                 self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
             }
-            Resource::Font(bytes, overrides) => {
+            Resource::Font(bytes, mut overrides) => {
+                if overrides.shadow_scope == 0
+                    && let Some(host) = res
+                        .node_id
+                        .and_then(|id| self.nodes.get(id))
+                        .and_then(|node| node.containing_shadow_host_id())
+                {
+                    overrides.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
+                }
                 // pyro: SVG text draws with it too (usvg's font database).
                 #[cfg(feature = "svg")]
-                if let Some(family) = &overrides.family_name {
+                if overrides.shadow_scope == 0
+                    && let Some(family) = &overrides.family_name
+                {
                     crate::util::add_web_svg_font(&bytes, family);
                 }
-                let font = crate::util::intern_font_blob(bytes, overrides.family_name.as_deref());
+                let scoped_family = overrides.family_name.as_deref().map(|family| {
+                    if overrides.shadow_scope != 0 {
+                        crate::stylo_to_parley::scoped_family_name(overrides.shadow_scope, family)
+                    } else {
+                        family.to_string()
+                    }
+                });
+                let font = crate::util::intern_font_blob(bytes, scoped_family.as_deref());
                 self.register_font_blob(font, overrides);
             }
-            Resource::LocalFont(candidates, overrides) => {
+            Resource::LocalFont(candidates, mut overrides) => {
+                if overrides.shadow_scope == 0
+                    && let Some(host) = res
+                        .node_id
+                        .and_then(|id| self.nodes.get(id))
+                        .and_then(|node| node.containing_shadow_host_id())
+                {
+                    overrides.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
+                }
                 for candidate in candidates {
                     match candidate {
                         crate::net::FontSourceCandidate::Local(name) => {
                             if let Some(blob) = self.resolve_local_font(&name, &overrides) {
                                 #[cfg(feature = "svg")]
-                                if let Some(family) = &overrides.family_name {
+                                if overrides.shadow_scope == 0
+                                    && let Some(family) = &overrides.family_name
+                                {
                                     crate::util::add_web_svg_font(blob.data(), family);
                                 }
                                 self.register_font_blob(blob, overrides);
@@ -3598,9 +3672,16 @@ impl BaseDocument {
         font: parley::fontique::Blob<u8>,
         overrides: crate::net::FontFaceOverrides,
     ) {
+        let scoped_family = overrides.family_name.as_deref().map(|family| {
+            if overrides.shadow_scope != 0 {
+                crate::stylo_to_parley::scoped_family_name(overrides.shadow_scope, family)
+            } else {
+                family.to_string()
+            }
+        });
         let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
         let info_override = parley::fontique::FontInfoOverride {
-            family_name: overrides.family_name.as_deref(),
+            family_name: scoped_family.as_deref(),
             weight: weight_override,
             width: overrides.width.map(parley::fontique::FontWidth::from_percentage),
             slant_range: overrides.slant_range,
@@ -3610,7 +3691,9 @@ impl BaseDocument {
             width_range: overrides.width_range,
             style: overrides.style,
             unicode_range: overrides.unicode_range.as_ref(),
-            precedence: Some(overrides.precedence),
+            precedence: Some(self.effective_font_precedence(&overrides)),
+            sheet_id: (overrides.sheet_id != 0).then_some(overrides.sheet_id),
+            rule_key: (overrides.rule_key != 0).then_some(overrides.rule_key),
             ..Default::default()
         };
 
@@ -3618,8 +3701,6 @@ impl BaseDocument {
         global_font_ctx
             .collection
             .register_fonts(font.clone(), Some(info_override));
-        // pyro: a family name may now mean this font: what was shaped before is forgotten.
-        self.square_fonts.clear();
         if let Some(family) = &overrides.family_name {
             let families = self.font_face_families.entry(font.id()).or_default();
             if !families.contains(family) {
@@ -3628,6 +3709,61 @@ impl BaseDocument {
         }
 
         drop(global_font_ctx);
+        self.invalidate_after_font_change();
+    }
+
+    /// Marks or unmarks `node_id` as a constructed stylesheet adopted by the document.
+    pub fn mark_adopted_stylesheet(&mut self, node_id: NodeId, adopted: bool) {
+        if adopted {
+            self.adopted_stylesheets.insert(node_id);
+        } else {
+            self.adopted_stylesheets.remove(&node_id);
+        }
+    }
+
+    fn effective_font_precedence(&self, overrides: &crate::net::FontFaceOverrides) -> u64 {
+        if overrides.shadow_scope != 0 || overrides.rule_key == 0 {
+            return overrides.precedence;
+        }
+        let active = self
+            .stylist
+            .cascade_data()
+            .borrow_for_origin(style::stylesheets::Origin::Author)
+            .font_faces();
+        active
+            .iter()
+            .position(|(rule, _)| rule.raw_ptr().as_ptr() as u64 == overrides.rule_key)
+            .map_or(overrides.precedence, |idx| (idx as u64) + 1)
+    }
+
+    /// Re-syncs registered `@font-face` precedences with Stylo's `@layer` + cascade order,
+    /// invalidating text shaping and layout caches if any precedence changed.
+    pub(crate) fn sync_font_face_precedences(&mut self) {
+        let mut active = std::collections::HashMap::new();
+        for (idx, (rule, _)) in self
+            .stylist
+            .cascade_data()
+            .borrow_for_origin(style::stylesheets::Origin::Author)
+            .font_faces()
+            .iter()
+            .enumerate()
+        {
+            active.insert(rule.raw_ptr().as_ptr() as u64, (idx as u64) + 1);
+        }
+        let changed = self
+            .font_ctx
+            .lock()
+            .unwrap()
+            .collection
+            .update_rule_precedences(&active);
+        if changed {
+            self.invalidate_after_font_change();
+        }
+    }
+
+    fn invalidate_after_font_change(&mut self) {
+        // pyro: a family name may now mean this font: what was shaped before is forgotten.
+        self.square_fonts.clear();
         // pyro: drop per-thread Parley font/layout clones so parallel inline construction
         // picks up the newly registered font without waking rayon threads here.
         self.thread_font_contexts.clear();
@@ -3958,13 +4094,13 @@ impl BaseDocument {
 
                         let value = if attr.name.local == local_name!("id") {
                             AttrValue::Atom(Atom::from(&*attr.value))
-                        } else if attr.name.local == local_name!("class") {
-                            let classes = attr
+                        } else if matches!(attr.name.local, local_name!("class") | local_name!("part")) {
+                            let tokens = attr
                                 .value
                                 .split_ascii_whitespace()
                                 .map(Atom::from)
                                 .collect();
-                            AttrValue::TokenList(OnceLock::from(attr.value.clone()), classes)
+                            AttrValue::TokenList(OnceLock::from(attr.value.clone()), tokens)
                         } else {
                             AttrValue::String(attr.value.clone())
                         };
@@ -4436,11 +4572,79 @@ impl BaseDocument {
             tracing::warn!("No DOM - not resolving hit test");
             return (None, None);
         }
+        let scale = self.viewport().scale_f64();
+        if self.has_top_layer()
+            && let Some((hit, tl_scrollbar)) = self.hit_top_layer(x, y, scale)
+        {
+            return (hit, tl_scrollbar);
+        }
         let mut scrollbar = None;
         let hit = self
             .root_element()
-            .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+            .hit_inner(x, y, scale, &mut scrollbar);
         (hit, scrollbar)
+    }
+
+    fn top_layer_ancestors_rendered(&self, id: NodeId) -> bool {
+        let mut cur = self.get_node(id);
+        while let Some(node) = cur {
+            if node.is_element() {
+                match node.primary_styles() {
+                    Some(s) if s.get_box().display.is_none() => return false,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+            cur = node.parent.and_then(|p| self.get_node(p));
+        }
+        true
+    }
+
+    fn hit_top_layer(
+        &self,
+        x: f32,
+        y: f32,
+        scale: f64,
+    ) -> Option<(Option<HitResult>, Option<crate::node::ScrollbarRef>)> {
+        let root = self.root_element();
+        let root_id = root.id;
+        let root_loc = root.final_layout().location;
+        let mut rx = x - root_loc.x;
+        let mut ry = y - root_loc.y;
+        if let Some(t) = root.transform().as_deref() {
+            let p = t.inverse() * kurbo::Point::new(rx as f64 * scale, ry as f64 * scale);
+            rx = (p.x / scale) as f32;
+            ry = (p.y / scale) as f32;
+        }
+        rx += root.scroll_offset().x as f32;
+        ry += root.scroll_offset().y as f32;
+
+        for id in self.top_layer_nodes().rev() {
+            let Some(node) = self.get_node(id) else {
+                continue;
+            };
+            if matches!(node.taffy_display(), taffy::Display::None)
+                || node.primary_styles().is_none()
+                || !self.top_layer_ancestors_rendered(id)
+                || (id != root_id
+                    && node.layout_parent.get().is_none()
+                    && node.oof_containing_block().is_none())
+            {
+                continue;
+            }
+            let (tx, ty) = if id == root_id {
+                (x, y)
+            } else {
+                let pos = self.top_layer_position(id);
+                (rx - pos.x, ry - pos.y)
+            };
+            let mut scrollbar = None;
+            let hit = node.hit_inner(tx, ty, scale, &mut scrollbar);
+            if hit.is_some() || scrollbar.is_some() {
+                return Some((hit, scrollbar));
+            }
+        }
+        None
     }
 
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
@@ -4586,9 +4790,35 @@ impl BaseDocument {
     }
 
         pub fn set_hover_node(&mut self, node: Option<NodeId>) -> bool {
+        let pseudo_node = node.filter(|&id| Some(id) != self.nearest_non_anonymous_ancestor(id));
+        let mut pseudo_changed = false;
+        if pseudo_node != self.hover_pseudo_node_id {
+            if let Some(old_p) = self.hover_pseudo_node_id.take() {
+                if let Some(data) = self.nodes.get_mut(old_p).and_then(|n| n.element_data_mut()) {
+                    data.element_state.remove(ElementState::HOVER);
+                }
+                if let Some(origin) = self.nearest_non_anonymous_ancestor(old_p) {
+                    if let Some(n) = self.nodes.get_mut(origin) {
+                        n.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+                    }
+                }
+            }
+            if let Some(new_p) = pseudo_node {
+                if let Some(data) = self.nodes.get_mut(new_p).and_then(|n| n.element_data_mut()) {
+                    data.element_state.insert(ElementState::HOVER);
+                }
+                if let Some(origin) = self.nearest_non_anonymous_ancestor(new_p) {
+                    if let Some(n) = self.nodes.get_mut(origin) {
+                        n.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+                    }
+                }
+                self.hover_pseudo_node_id = Some(new_p);
+            }
+            pseudo_changed = true;
+        }
         let node = node.and_then(|id| self.nearest_non_anonymous_ancestor(id));
         if node == self.hover_node_id {
-            return false;
+            return pseudo_changed;
         }
         let old_node_path = self.maybe_node_element_ancestors(self.hover_node_id);
         let new_node_path = self.maybe_node_element_ancestors(node);
@@ -4609,6 +4839,16 @@ impl BaseDocument {
         // hover state against it.
         self.last_client_pointer_position = None;
         self.hover_hit_node_id = None;
+        if let Some(old_p) = self.hover_pseudo_node_id.take() {
+            if let Some(data) = self.nodes.get_mut(old_p).and_then(|n| n.element_data_mut()) {
+                data.element_state.remove(ElementState::HOVER);
+            }
+            if let Some(origin) = self.nearest_non_anonymous_ancestor(old_p) {
+                if let Some(n) = self.nodes.get_mut(origin) {
+                    n.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+                }
+            }
+        }
 
         let Some(hover_node_id) = self.hover_node_id else {
             return false;
@@ -4785,7 +5025,7 @@ impl BaseDocument {
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
         let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
-        let mut source = self.with_root_svg_view(node_id, self.with_cross_svg_references(self.with_svg_sprites(source)));
+        let mut source = self.with_root_svg_view(node_id, self.with_cross_svg_references_in(self.with_svg_sprites(source), self.owner_drawable_canvas(node_id)));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
         // which makes the whole `filter` value invalid) — including filters referenced from
         // outside `node_id` (e.g. inside an external `<mask>`).
@@ -4947,9 +5187,30 @@ impl BaseDocument {
         source
     }
 
+    /// pyro: returns the nearest ancestor `<canvas content=drawable>` of `node_id` (or `None`
+    /// if `node_id` is outside any drawable canvas subtree).
+    pub fn owner_drawable_canvas(&self, mut node_id: NodeId) -> Option<NodeId> {
+        loop {
+            let node = self.get_node(node_id)?;
+            if let Some(el) = node.element_data()
+                && el.name.ns == markup5ever::ns!(html)
+                && &*el.name.local == "canvas"
+                && el.attrs().iter().any(|a| &*a.name.local == "content" && a.value.eq_ignore_ascii_case("drawable"))
+            {
+                return Some(node_id);
+            }
+            node_id = node.parent?;
+        }
+    }
+
     /// Searches the owning document when serializing a cross-SVG fragment (`with_cross_svg_references`).
     #[cfg(feature = "svg")]
-    pub(crate) fn with_cross_svg_references(&self, mut svg: String) -> String {
+    pub(crate) fn with_cross_svg_references(&self, svg: String) -> String {
+        self.with_cross_svg_references_in(svg, None)
+    }
+
+    #[cfg(feature = "svg")]
+    fn with_cross_svg_references_in(&self, mut svg: String, canvas_owner: Option<NodeId>) -> String {
         if !svg.contains("(#") && !svg.contains("href=\"#") {
             return svg;
         }
@@ -5036,6 +5297,13 @@ impl BaseDocument {
             if !resource || self.skipped_by_content_visibility(node.id) {
                 continue;
             }
+            if privacy
+                && canvas_owner.is_some()
+                && node.element_data().is_some_and(|d| &*d.name.local == "filter")
+                && self.owner_drawable_canvas(node.id) != canvas_owner
+            {
+                continue;
+            }
             // A `<use>` target that is no resource is written as a descendant of the `<defs>`.
             let target = node.element_data().is_some_and(|data| {
                 !matches!(
@@ -5080,6 +5348,21 @@ impl BaseDocument {
             self.media_environment = environment;
             self.queue_device_changes(changes);
         }
+    }
+
+    /// Updates active `@navigation` transition URLs (`None`s when no navigation is active)
+    /// and schedules subtree restyle when they changed. Returns `true` if changed.
+    pub fn set_navigation_urls(&mut self, urls: style::device::servo::NavigationUrls) -> bool {
+        if *self.stylist.device().navigation_urls() == urls {
+            return false;
+        }
+        self.stylist.device_mut().set_navigation_urls(urls);
+        if let Some(root) = self.try_root_element() {
+            let id = root.id;
+            self.nodes[id].set_restyle_hint(RestyleHint::restyle_subtree());
+        }
+        self.mark_all_damaged();
+        true
     }
 
     pub fn viewport(&self) -> &Viewport {
@@ -7112,9 +7395,47 @@ pub(crate) fn without_fragment(url: &str) -> &str {
     url.split_once('#').map_or(url, |(before, _)| before)
 }
 
-/// pyro: whether a sheet's text may hold `@scope` rules (at-rule names are ASCII case-insensitive).
+/// pyro: whether a sheet's text may hold `@scope` rules, `@import ... scope(...)`,
+/// or `@import` (which may import a sheet with prelude-less `@scope`).
 pub(crate) fn sheet_has_scope_rules(css: &str) -> bool {
-    css.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"@scope"))
+    css.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"@scope") || w.eq_ignore_ascii_case(b"scope("))
+        || css.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"@import"))
+}
+
+/// pyro: whether a parsed stylesheet contains prelude-less `@scope` rules or `@import` rules
+/// whose sheet could use an implicit scope root.
+fn stylesheet_needs_implicit_scope(
+    sheet: &style::stylesheets::Stylesheet,
+    guard: &style::shared_lock::SharedRwLockReadGuard,
+) -> bool {
+    use style::stylesheets::{CssRule, StylesheetInDocument};
+    fn any_rule(rules: &[CssRule], guard: &style::shared_lock::SharedRwLockReadGuard) -> bool {
+        rules.iter().any(|rule| match rule {
+            CssRule::Scope(s) => {
+                s.bounds.start.is_none() || any_rule(&s.rules.read_with(guard).0, guard)
+            }
+            CssRule::Import(lock) => {
+                lock.read_with(guard).scope.as_ref().is_none_or(|b| b.start.is_none())
+            }
+            CssRule::Media(m) => any_rule(&m.rules.read_with(guard).0, guard),
+            CssRule::Supports(s) => any_rule(&s.rules.read_with(guard).0, guard),
+            CssRule::LayerBlock(l) => any_rule(&l.rules.read_with(guard).0, guard),
+            CssRule::Container(c) => any_rule(&c.rules.read_with(guard).0, guard),
+            CssRule::Navigation(n) => any_rule(&n.rules.read_with(guard).0, guard),
+            CssRule::Document(d) => any_rule(&d.rules.read_with(guard).0, guard),
+            CssRule::StartingStyle(s) => any_rule(&s.rules.read_with(guard).0, guard),
+            CssRule::AppearanceBase(a) => any_rule(&a.rules.read_with(guard).0, guard),
+            CssRule::Style(s) => s
+                .read_with(guard)
+                .rules
+                .as_ref()
+                .is_some_and(|r| any_rule(&r.read_with(guard).0, guard)),
+            _ => false,
+        })
+    }
+    any_rule(&sheet.contents(guard).rules.read_with(guard).0, guard)
 }
 
 /// pyro: the viewport's classic scrollbars ([`BaseDocument::viewport_scrollbars`]).

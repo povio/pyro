@@ -132,6 +132,10 @@ input[type="checkbox"] {
     border: initial;
 }
 
+input[type="checkbox" i][switch] {
+    display: inline;
+}
+
 /* pyro: native controls (Chromium's html.css); `appearance: none` turns their native look off
    (blitz-paint form_controls.rs, layout/mod.rs). */
 input[type="checkbox" i] {
@@ -231,10 +235,18 @@ input {
 /* pyro: Chromium's html.css: hidden, file and image inputs have no native appearance (HTML
    "Widgets": they are not native-appearance controls), whatever `input` above gives. */
 input[type="hidden" i],
-input[type="file" i],
 input[type="image" i] {
     -moz-default-appearance: none;
     appearance: none;
+}
+
+input[type="file" i] {
+    -moz-default-appearance: auto;
+    appearance: none;
+}
+
+label {
+    cursor: default;
 }
 
 textarea {
@@ -286,6 +298,8 @@ select[size]:not([size="0"]):not([size="1"]) {
 /* Chromium: `select:-internal-list-box { vertical-align: text-bottom }`. */
 select:where([multiple]:not([size="1"]), [size]:not([size="0"], [size="1"], [size=""])) {
     vertical-align: text-bottom;
+    overflow-inline: auto;
+    overflow-block: auto;
 }
 
 /* (Base appearance of `select` follows the generic `select` reset rules below so it overrides them.) */
@@ -387,14 +401,15 @@ select {
         background-color: transparent;
         color: inherit;
         font: inherit;
-        text-align: inherit;
         line-height: inherit;
         letter-spacing: inherit;
         word-spacing: inherit;
+        text-shadow: inherit;
         padding-block: 0.25em;
         padding-inline: 0.5em;
         min-inline-size: calc-size(auto, max(size, 24px));
         min-block-size: calc-size(auto, max(size, 24px, 1lh));
+        user-select: none;
         cursor: default;
     }
 
@@ -408,7 +423,6 @@ select {
         background-color: transparent;
         color: inherit;
         font: inherit;
-        text-align: inherit;
         line-height: inherit;
         letter-spacing: inherit;
         word-spacing: inherit;
@@ -418,6 +432,7 @@ select {
 
     select:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
+        cursor: not-allowed;
     }
 
     select:hover:not(:disabled) {
@@ -463,12 +478,12 @@ select {
         min-block-size: 1lh;
         max-block-size: stretch;
         overflow: auto;
-        position-area: block-end span-inline-end;
+        position-area: self-end span-self-end;
         position-try-order: most-block-size;
         position-try-fallbacks:
-            block-start span-inline-end,
-            block-end span-inline-start,
-            block-start span-inline-start;
+            self-start span-self-end,
+            self-end span-self-start,
+            self-start span-self-start;
     }
 }
 
@@ -566,6 +581,10 @@ input[type="file" i]::file-selector-button {
         background-color: transparent;
         color: inherit;
         font: inherit;
+        line-height: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        text-shadow: inherit;
         border: 1px solid currentColor;
     }
 
@@ -710,6 +729,40 @@ input[type="file" i]::file-selector-button {
     meter:even-less-good::slider-fill {
         background-color: red;
     }
+
+    input[type="file" i]::file-selector-button {
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+        border-radius: 0.5em;
+        padding-block: 0.25em;
+        padding-inline: 0.5em;
+        display: inline-flex;
+    }
+
+    button,
+    input,
+    select,
+    input::file-selector-button,
+    ::picker(select) {
+        cursor: default;
+    }
+
+    textarea,
+    input:where([type="text" i], [type="search" i], [type="tel" i], [type="url" i], [type="email" i], [type="password" i], [type="number" i], :not([type])) {
+        cursor: text;
+    }
+
+    button:disabled,
+    input:disabled,
+    textarea:disabled,
+    select:disabled,
+    select:disabled::picker(select),
+    input:disabled::file-selector-button {
+        cursor: not-allowed;
+    }
 }
 
 /* pyro: an image button is replaced content laid out like <img>
@@ -799,6 +852,29 @@ option:where(select option) {
     select:not(:disabled) optgroup:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
     }
+}
+
+option:filtered {
+    display: none;
+}
+
+datalist:popover-open {
+    display: block;
+    position: fixed;
+    inset: auto;
+    width: fit-content;
+    height: fit-content;
+    overflow: auto;
+    color: CanvasText;
+    background-color: Canvas;
+    border: 1px solid currentColor;
+    padding: 0.25em;
+    max-block-size: stretch;
+}
+
+datalist option {
+    min-inline-size: 24px;
+    min-block-size: max(24px, 1lh);
 }
 
 optgroup {
@@ -1251,7 +1327,7 @@ table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th
 }
 
 /* collapse only if rules are really specified */
-table:is([rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
     border-collapse: collapse;
 }
 
@@ -1495,8 +1571,8 @@ nobr {
 }
 
 mark {
-    background: Mark;
-    color: MarkText;
+    background: rgb(255, 255, 0);
+    color: black;
 }
 
 /* titles */
@@ -1802,6 +1878,11 @@ iframe:fullscreen {
     overlay: auto;
 }
 
+::backdrop {
+    position: fixed;
+    inset: 0;
+}
+
 :fullscreen::backdrop {
     position: fixed;
     inset: 0;
@@ -2089,6 +2170,10 @@ dialog:popover-open {
 /* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete
    transition of it keeps an element there past its removal). Not `!important` as in the spec:
    the sampled transition values rank below important declarations here. */
+*|*:not(:modal):not(:popover-open):not(:fullscreen) {
+    overlay: none !important;
+}
+
 dialog:modal, :popover-open {
     overlay: auto;
 }

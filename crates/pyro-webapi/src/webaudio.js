@@ -494,25 +494,37 @@
   // The output of `node` (state) for quantum q at frame f0.
   function pull(n, q, f0, output = 0) {
     const bus = renderNode(n, q, f0);
+    if (n.zeroDelayCycle) return silentBus(n.blockSize);
     // A worklet node has a bus of its own per output port.
     if (n.outputPorts) return n.outputPorts[output] ?? silentBus(n.blockSize);
     // A splitter exposes each discrete input channel as its own mono output port.
     return n.splitChannels ? (bus[output] ? [bus[output]] : silentBus(n.blockSize)) : bus;
   }
+  const cycleStack = [];
   function renderNode(n, q, f0) {
     if (n.q === q) return n.out;
-    if (n.busy) return silentBus(n.blockSize);
+    if (n.busy) {
+      const idx = cycleStack.indexOf(n);
+      if (idx !== -1) {
+        for (let i = idx; i < cycleStack.length; i++) cycleStack[i].zeroDelayCycle = true;
+      }
+      return silentBus(n.blockSize);
+    }
     n.busy = true;
+    n.zeroDelayCycle = false;
+    cycleStack.push(n);
     try {
       const track = ctxOf(n.ctx).trackConvolverActivity;
       if (track) n.activeInput = false;
       n.out = n.process(f0, q);
+      if (n.zeroDelayCycle) n.out = silentBus(n.blockSize);
       if (track) {
         // A scheduled source can be active even when it outputs zero. A
         // processor may also be emitting its own tail after its inputs end.
         n.active = n.activeInput || n.processingFrame === f0 || n.out.some(ch => ch.some(v => v !== 0));
       }
     } finally {
+      cycleStack.pop();
       n.busy = false;
     }
     n.q = q;
@@ -692,7 +704,7 @@
       const [token, ctx, channels, offline] = args;
       if (token !== secret) throw illegal();
       super(secret, ctx, {
-        numberOfOutputs: 0, channelCount: channels, mode: 'explicit', maxChannelCount: offline ? channels : 2,
+        numberOfOutputs: offline ? 0 : 1, channelCount: channels, mode: 'explicit', maxChannelCount: offline ? channels : 2,
         checkCount(count) {
           if (offline) {
             if (count !== channels) {
@@ -1865,6 +1877,7 @@
   webidl(AudioBufferSourceNode, 'AudioBufferSourceNode');
   function acquire(buffer) {
     const b = buffers.get(buffer);
+    b.data = b.data.map((c) => c.slice());
     return { rate: b.rate, length: b.length, channels: b.data.map((c) => c.slice()) };
   }
   function processBufferSource(n, f0, q) {
@@ -2322,18 +2335,23 @@
         if (!n.pcm || !n.pcm.length || !n.pcm[0].length) return silentBus(n.blockSize);
         const len = n.pcm[0].length;
         if (!el.loop && n.pcmPos >= len) return silentBus(n.blockSize);
+        const step = el.preservesPitch === false && el.playbackRate > 0 ? el.playbackRate : 1;
         const out = [];
         for (let c = 0; c < n.pcm.length; c++) {
           const ch = n.pcm[c];
           const buf = new Float32Array(n.blockSize);
           for (let i = 0; i < n.blockSize; i++) {
-            const idx = n.pcmPos + i;
-            if (idx < len) buf[i] = ch[idx];
-            else if (el.loop) buf[i] = ch[idx % len];
+            const pos = n.pcmPos + i * step;
+            const j = Math.floor(pos);
+            const f = pos - j;
+            const s0 = j < len ? ch[j] : (el.loop ? ch[j % len] : 0);
+            const j1 = j + 1;
+            const s1 = j1 < len ? ch[j1] : (el.loop ? ch[j1 % len] : 0);
+            buf[i] = s0 + (s1 - s0) * f;
           }
           out.push(buf);
         }
-        n.pcmPos += n.blockSize;
+        n.pcmPos += n.blockSize * step;
         if (el.loop && len > 0) n.pcmPos %= len;
         return out;
       };
@@ -2411,6 +2429,14 @@
         if (typeof error.sourceURL === 'string') filename = error.sourceURL;
         if (typeof error.line === 'number') lineno = error.line;
         if (typeof error.column === 'number') colno = error.column;
+        if (lineno === 0 && typeof error.stack === 'string') {
+          const m = /(?:^|\n|@)([^\s@]+):(\d+):(\d+)/.exec(error.stack);
+          if (m) {
+            if (!filename) filename = m[1];
+            lineno = +m[2];
+            colno = +m[3];
+          }
+        }
       }
     } catch {}
     if (message === '') message = 'The AudioWorkletProcessor failed.';
@@ -2561,9 +2587,30 @@
       n.port = channel.port1;
       const far = channel.port2;
       const send = (message, transfer) => { apply(portPost, far, transfer === undefined ? [message] : [message, transfer]); };
-      const created = host.construct(nodeName, serialized, send, () => { far.close(); });
+      let badClone = null;
+      if (serialized && serialized.processorOptions !== undefined) {
+        const seen = new WeakSet();
+        const checkWorkletClone = (v) => {
+          if (v === null || typeof v !== 'object') return;
+          if (seen.has(v)) return;
+          seen.add(v);
+          const tag = Object.prototype.toString.call(v);
+          if (tag === '[object Blob]' || tag === '[object File]' || tag === '[object FileList]') {
+            badClone = new DE(`Failed to deserialize ${tag} in AudioWorkletGlobalScope.`, 'DataCloneError');
+            return;
+          }
+          for (const k of Object.keys(v)) {
+            checkWorkletClone(v[k]);
+            if (badClone) return;
+          }
+        };
+        checkWorkletClone(serialized.processorOptions);
+      }
+      const created = badClone
+        ? { ok: false, handle: undefined, deliver: () => {}, error: badClone }
+        : host.construct(nodeName, serialized, send, () => { far.close(); });
       n.deliver = created.deliver;
-      far.onmessage = (event) => { n.deliver(event.data); };
+      far.onmessage = (event) => { n.deliver(host.cloneToGlobal ? host.cloneToGlobal(event.data) : event.data); };
       n.worklet = { host, handle: created.handle, processing: true, dead: false };
       // Outputs and inputs follow what the processor reports; its tail is its own business.
       c.trackConvolverActivity = true;
@@ -2679,7 +2726,7 @@
     const method = "Failed to execute 'createScriptProcessor' on 'BaseAudioContext'";
     const inputs = ulong(inputChannels), outputs = ulong(outputChannels);
     let size = ulong(bufferSize);
-    if (size === 0) size = c.offline ? 16384 : 512;
+    if (size === 0) size = c.offline ? 16384 : 2048;
     else if (!SCRIPT_BUFFER_SIZES.includes(size)) {
       throw new DE(`${method}: buffer size (${size}) must be 0 or a power of two between 256 and 16384.`, 'IndexSizeError');
     }
@@ -2976,7 +3023,7 @@
         const floorFrame = floor((target - bound) / quantum) * quantum;
         if (c.rendered < floorFrame) c.rendered = floorFrame;
         c.graphEpoch = (c.graphEpoch ?? 0) + 1;
-        for (let done = 0; c.rendered <= target && done < limit; done++) {
+        for (let done = 0; c.rendered < target && done < limit; done++) {
           renderBlock(c, c.rendered);
           c.rendered += quantum;
         }
@@ -3387,12 +3434,12 @@
     c.chunks.shift();
     if (c.chunks.length) setTimer(() => render(c), 0);
     flushEnded(c);
+    chunk.resolve(rendered);
     if (final) {
       c.state = 'closed';
       setTimer(() => fire(c.self, 'statechange'), 0);
+      apply(dispatch, c.self, [new OfflineAudioCompletionEvent('complete', { renderedBuffer: rendered })]);
     }
-    chunk.resolve(rendered);
-    if (final) apply(dispatch, c.self, [new OfflineAudioCompletionEvent('complete', { renderedBuffer: rendered })]);
   }
 
   class OfflineAudioCompletionEvent extends Ev {

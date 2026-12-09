@@ -126,6 +126,23 @@ struct DeclarationIterator<'a> {
     // Per rule state.
     declarations: DeclarationImportanceIterator<'a>,
     priority: CascadePriority,
+    current_mixin: Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
+}
+
+struct DeclarationIteratorWithMixin<'a>(DeclarationIterator<'a>);
+
+impl<'a> Iterator for DeclarationIteratorWithMixin<'a> {
+    type Item = (
+        &'a PropertyDeclaration,
+        CascadePriority,
+        Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
+    );
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let decl_pair = self.0.next()?;
+        Some((decl_pair.0, decl_pair.1, self.0.current_mixin))
+    }
 }
 
 impl<'a> DeclarationIterator<'a> {
@@ -146,18 +163,31 @@ impl<'a> DeclarationIterator<'a> {
             ),
             declarations: DeclarationImportanceIterator::default(),
             restriction,
+            current_mixin: None,
         };
         iter.update_for_node(rule_node);
         iter
     }
 
+    #[inline]
+    fn with_mixins(self) -> DeclarationIteratorWithMixin<'a> {
+        DeclarationIteratorWithMixin(self)
+    }
+
     fn update_for_node(&mut self, node: &'a StrongRuleNode) {
         self.priority = node.cascade_priority();
         let guard = self.priority.cascade_level().origin().guard(self.guards);
-        self.declarations = match node.style_source() {
-            Some(source) => source.read(guard).declaration_importance_iter(),
-            None => DeclarationImportanceIterator::default(),
-        };
+        match node.style_source() {
+            Some(source) => {
+                let block = source.read(guard);
+                self.current_mixin = block.mixin_call.as_ref();
+                self.declarations = block.declaration_importance_iter();
+            },
+            None => {
+                self.current_mixin = None;
+                self.declarations = DeclarationImportanceIterator::default();
+            },
+        }
     }
 }
 
@@ -215,12 +245,12 @@ fn cascade_rules<E>(
 where
     E: TElement,
 {
-    apply_declarations(
+    apply_declarations_inner(
         stylist,
         pseudo,
         rule_node,
         guards,
-        DeclarationIterator::new(rule_node, guards, pseudo),
+        DeclarationIterator::new(rule_node, guards, pseudo).with_mixins(),
         parent_style,
         layout_parent_style,
         first_line_reparenting,
@@ -251,18 +281,24 @@ pub enum CascadeMode<'a, 'b> {
 }
 
 fn iter_declarations<'c, 'decls: 'c>(
-    iter: impl Iterator<Item = (&'decls PropertyDeclaration, CascadePriority)>,
+    iter: impl Iterator<
+        Item = (
+            &'decls PropertyDeclaration,
+            CascadePriority,
+            Option<&'decls Arc<crate::stylesheets::MixinCallSpec>>,
+        ),
+    >,
     declarations: &mut Declarations<'decls>,
     mut custom: Option<(&mut Cascade<'c>, &mut computed::Context)>,
 ) {
-    for (declaration, priority) in iter {
+    for (declaration, priority, mixin_call) in iter {
         if let PropertyDeclaration::Custom(ref declaration) = *declaration {
             if let Some((ref mut cascade, ref mut context)) = custom {
-                cascade.cascade_custom_property(context, declaration, priority);
+                cascade.cascade_custom_property(context, declaration, mixin_call, priority);
             }
         } else {
             let id = declaration.id().as_longhand().unwrap();
-            declarations.note_declaration(declaration, priority, id);
+            declarations.note_declaration(declaration, mixin_call, priority, id);
             if Cascade::might_have_non_custom_or_attr_dependency(id, declaration)
                 && let Some((ref mut cascade, ref mut context)) = custom
             {
@@ -295,6 +331,54 @@ pub fn apply_declarations<'decls, E, I>(
 where
     E: TElement,
     I: Iterator<Item = (&'decls PropertyDeclaration, CascadePriority)>,
+{
+    apply_declarations_inner(
+        stylist,
+        pseudo,
+        rules,
+        guards,
+        iter.map(|(decl, priority)| (decl, priority, None)),
+        parent_style,
+        layout_parent_style,
+        first_line_reparenting,
+        try_tactic,
+        cascade_mode,
+        cascade_input_flags,
+        included_cascade_flags,
+        rule_cache,
+        rule_cache_conditions,
+        element,
+        tree_counting_caches,
+    )
+}
+
+fn apply_declarations_inner<'decls, E, I>(
+    stylist: &Stylist,
+    pseudo: Option<&PseudoElement>,
+    rules: &StrongRuleNode,
+    guards: &StylesheetGuards,
+    iter: I,
+    parent_style: Option<&ComputedValues>,
+    layout_parent_style: Option<&ComputedValues>,
+    first_line_reparenting: FirstLineReparenting<'_>,
+    try_tactic: &PositionTryFallbacksTryTactic,
+    cascade_mode: CascadeMode,
+    cascade_input_flags: ComputedValueFlags,
+    included_cascade_flags: RuleCascadeFlags,
+    rule_cache: Option<&RuleCache>,
+    rule_cache_conditions: &mut RuleCacheConditions,
+    element: Option<E>,
+    tree_counting_caches: &mut TreeCountingCaches,
+) -> Arc<ComputedValues>
+where
+    E: TElement,
+    I: Iterator<
+        Item = (
+            &'decls PropertyDeclaration,
+            CascadePriority,
+            Option<&'decls Arc<crate::stylesheets::MixinCallSpec>>,
+        ),
+    >,
 {
     debug_assert!(layout_parent_style.is_none() || parent_style.is_some());
     let device = stylist.device();
@@ -339,8 +423,9 @@ where
         .add_flags(stylist.get_custom_property_initial_values_flags());
 
     let using_cached_reset_properties;
-    let ignore_colors = context.builder.device.forced_colors().is_active();
-    let mut cascade = Cascade::new(first_line_reparenting, stylist, ignore_colors);
+    let ignore_colors = !UNFORCED_COLORS.with(|c| c.get())
+        && context.builder.device.forced_colors().is_active();
+    let mut cascade = Cascade::new(first_line_reparenting, stylist, ignore_colors, Some(guards));
     let mut declarations = Default::default();
     let mut shorthand_cache = ShorthandsWithPropertyReferencesCache::default();
     let mut attribute_tracker = AttributeTracker::new(element_context);
@@ -467,6 +552,25 @@ where
     context.builder.build()
 }
 
+std::thread_local! {
+    static UNFORCED_COLORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with forced-colors property overrides suppressed, keeping `@media (forced-colors)`
+/// intact for `element.computedStyleMap()`.
+/// Returns true while forced colors are temporarily suppressed for unforced computed style resolution.
+pub fn unforced_colors_active() -> bool {
+    UNFORCED_COLORS.with(|c| c.get())
+}
+
+/// Runs `f` with forced colors temporarily suppressed for CSS Typed OM computed style resolution.
+pub fn with_unforced_colors<R>(f: impl FnOnce() -> R) -> R {
+    let prev = UNFORCED_COLORS.with(|c| c.replace(true));
+    let out = f();
+    UNFORCED_COLORS.with(|c| c.set(prev));
+    out
+}
+
 /// For ignored colors mode, we sometimes want to do something equivalent to
 /// "revert-or-initial", where we `revert` for a given origin, but then apply a
 /// given initial value if nothing in other origins did override it.
@@ -484,7 +588,11 @@ fn is_base_appearance(context: &computed::Context) -> bool {
                 Appearance::Listbox | Appearance::Menulist
             )
         },
-        Appearance::Base => *box_style.get__moz_default_appearance() != Appearance::None,
+        Appearance::Base => {
+            *box_style.get__moz_default_appearance() != Appearance::None
+                || (context.builder.pseudo.is_some_and(|p| *p == crate::selector_parser::PseudoElement::FileSelectorButton)
+                    && *context.builder.get_parent_box().get_appearance() == Appearance::Base)
+        }
         _ => false,
     }
 }
@@ -517,12 +625,16 @@ fn tweak_when_ignoring_colors(
         return;
     }
 
-    // Always honor colors if forced-color-adjust is set to none.
+    // Always honor colors if forced-color-adjust is set to none or preserve-parent-color
+    // (preserve-parent-color behaves like none for non-color properties and keeps explicit author colors).
     let forced = *context
         .builder
         .get_inherited_text()
         .get_forced_color_adjust();
-    if forced == computed::ForcedColorAdjust::None {
+    if matches!(
+        forced,
+        computed::ForcedColorAdjust::None | computed::ForcedColorAdjust::PreserveParentColor
+    ) {
         return;
     }
 
@@ -626,6 +738,17 @@ fn tweak_when_ignoring_colors(
                 },
             }
         },
+        PropertyDeclaration::AccentColor(ref accent) => {
+            match accent {
+                crate::values::generics::color::GenericColorOrAuto::Auto => return,
+                crate::values::generics::color::GenericColorOrAuto::Color(color)
+                    if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) =>
+                {
+                    return;
+                },
+                _ => {},
+            }
+        },
         PropertyDeclaration::ColumnRuleColor(ref rule_color)
         | PropertyDeclaration::RowRuleColor(ref rule_color) => {
             use crate::values::generics::column::RuleEntry;
@@ -693,6 +816,7 @@ impl Default for PrioritaryDeclarationPosition {
 #[derive(Copy, Clone)]
 struct Declaration<'a> {
     decl: &'a PropertyDeclaration,
+    mixin_call: Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
     priority: CascadePriority,
     next_index: DeclarationIndex,
 }
@@ -735,6 +859,7 @@ impl<'a> Declarations<'a> {
     fn note_declaration(
         &mut self,
         decl: &'a PropertyDeclaration,
+        mixin_call: Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
         priority: CascadePriority,
         id: LonghandId,
     ) {
@@ -746,6 +871,7 @@ impl<'a> Declarations<'a> {
         }
         self.longhand_declarations.push(Declaration {
             decl,
+            mixin_call,
             priority,
             next_index: 0,
         });
@@ -758,6 +884,21 @@ struct RevertedSet {
     longhands_set: LonghandIdSet,
     longhands: FxHashMap<LonghandId, (CascadePriority, RevertKind)>,
     custom: PrecomputedHashMap<Name, (CascadePriority, RevertKind)>,
+}
+
+#[inline]
+fn revert_cycle(
+    prev_priority: CascadePriority,
+    prev_kind: RevertKind,
+    priority: CascadePriority,
+    kind: RevertKind,
+) -> bool {
+    prev_kind == RevertKind::Rule
+        && kind == RevertKind::Layer
+        && prev_priority.cascade_level().is_important()
+        && !priority.cascade_level().is_important()
+        && priority.cascade_level().origin().origin() == prev_priority.cascade_level().origin().origin()
+        && priority.layer_order() > prev_priority.layer_order()
 }
 
 #[derive(Default)]
@@ -776,26 +917,57 @@ struct SeenSet<'a> {
 }
 
 /// Only registered (typed) properties emit a non-custom edge, from their own value.
-fn find_non_custom_references(
-    registration: &PropertyDescriptors,
-    value: &VariableValue,
+fn find_syntax_non_custom_references(
+    syntax: &crate::properties_and_values::syntax::Descriptor,
+    references: &References,
     is_root_element: bool,
 ) -> ReferenceFlags {
     use crate::properties_and_values::syntax::data_type::DependentDataTypes;
 
     let mut result = ReferenceFlags::empty();
-    let Some(syntax) = registration.syntax.as_ref() else {
-        return result;
-    };
     let dependent_types = syntax.dependent_types();
     let may_reference_length = dependent_types.intersects(DependentDataTypes::LENGTH | DependentDataTypes::NUMERIC_MATH);
     if may_reference_length {
-        result |= value.references.non_custom_references(is_root_element);
+        result |= references.non_custom_references(is_root_element);
+        if references.flags.intersects(ReferenceFlags::VAR | ReferenceFlags::ATTR) || !references.refs.is_empty() {
+            result |= ReferenceFlags::FONT_UNITS | ReferenceFlags::LH_UNITS;
+        }
+    }
+    if dependent_types.intersects(DependentDataTypes::LENGTH) {
+        result |= ReferenceFlags::ZOOM;
     }
     if dependent_types.intersects(DependentDataTypes::COLOR) {
         // The value depends on the used color-scheme / accent-color (e.g. a registered `<color>`
         // property referencing `light-dark()` or a system color).
         result |= ReferenceFlags::COLOR_SCHEME | ReferenceFlags::ACCENT_COLOR;
+    }
+    result
+}
+
+fn find_non_custom_references(
+    registration: &PropertyDescriptors,
+    value: &VariableValue,
+    is_root_element: bool,
+) -> ReferenceFlags {
+    let Some(syntax) = registration.syntax.as_ref() else {
+        return ReferenceFlags::empty();
+    };
+    find_syntax_non_custom_references(syntax, &value.references, is_root_element)
+}
+
+fn mixin_non_custom_references(
+    spec: &crate::stylesheets::MixinCallSpec,
+    is_root_element: bool,
+) -> ReferenceFlags {
+    let mut result = ReferenceFlags::empty();
+    for (index, param) in spec.mixin.parameters.iter().enumerate() {
+        if param.syntax.is_universal() {
+            continue;
+        }
+        let val = spec.args.get(index).or(param.default.as_ref());
+        if let Some(v) = val {
+            result |= find_syntax_non_custom_references(&param.syntax, &v.references, is_root_element);
+        }
     }
     result
 }
@@ -839,7 +1011,7 @@ impl<'a> KeyframeCustomPropertiesBuilder<'a> {
         priority: CascadePriority,
     ) {
         self.cascade
-            .cascade_custom_property(context, declaration, priority);
+            .cascade_custom_property(context, declaration, None, priority);
     }
 
     /// Resolves the cascaded custom properties into `context.builder.substitution_functions`.
@@ -860,6 +1032,7 @@ impl<'a> KeyframeCustomPropertiesBuilder<'a> {
 pub(crate) struct Cascade<'a> {
     first_line_reparenting: FirstLineReparenting<'a>,
     stylist: &'a Stylist,
+    guards: Option<&'a StylesheetGuards<'a>>,
     ignore_colors: bool,
     seen: SeenSet<'a>,
     reverted: RevertedSet,
@@ -872,12 +1045,37 @@ pub(crate) struct Cascade<'a> {
     /// Winning priority of each custom property declaration that had references,
     /// so we can roll back if substitution yields `revert`/`revert-layer`/`revert-rule`.
     custom_winning_priority: PrecomputedHashMap<&'a Name, CascadePriority>,
+    /// Winning mixin call spec for custom properties expanded from `@apply`.
+    custom_winning_mixin: PrecomputedHashMap<&'a Name, &'a Arc<crate::stylesheets::MixinCallSpec>>,
     /// Lower-priority custom declarations deferred in case the winning declaration
     /// substitutes to a revert keyword.
-    deferred_custom_fallbacks: PrecomputedHashMap<&'a Name, Vec<(&'a CustomDeclaration, CascadePriority)>>,
+    deferred_custom_fallbacks: PrecomputedHashMap<
+        &'a Name,
+        Vec<(
+            &'a CustomDeclaration,
+            Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
+            CascadePriority,
+        )>,
+    >,
     /// Winning custom declarations with variable/function references so any dependent custom
     /// property can be re-evaluated if another custom property resolves to a revert keyword.
-    custom_with_refs: PrecomputedHashMap<&'a Name, (&'a CustomDeclaration, CascadePriority)>,
+    custom_with_refs: PrecomputedHashMap<
+        &'a Name,
+        (
+            &'a CustomDeclaration,
+            Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
+            CascadePriority,
+        ),
+    >,
+    /// Winning parsed custom declarations (from animations) whose computed value depends on `zoom`.
+    deferred_parsed_custom: Vec<(&'a Name, &'a crate::properties_and_values::value::SpecifiedValue)>,
+    /// Per-cascade cache of evaluated mixin frames keyed by `MixinCallSpec` pointer.
+    mixin_frames: std::cell::RefCell<
+        Vec<(
+            *const crate::stylesheets::MixinCallSpec,
+            std::rc::Rc<crate::substitution::function::Frame>,
+        )>,
+    >,
 }
 
 impl<'a> Cascade<'a> {
@@ -885,10 +1083,12 @@ impl<'a> Cascade<'a> {
         first_line_reparenting: FirstLineReparenting<'a>,
         stylist: &'a Stylist,
         ignore_colors: bool,
+        guards: Option<&'a StylesheetGuards<'a>>,
     ) -> Self {
         Self {
             first_line_reparenting,
             stylist,
+            guards,
             ignore_colors,
             seen: Default::default(),
             author_or_user_specified: Default::default(),
@@ -898,8 +1098,11 @@ impl<'a> Cascade<'a> {
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
             custom_winning_priority: Default::default(),
+            custom_winning_mixin: Default::default(),
             deferred_custom_fallbacks: Default::default(),
             custom_with_refs: Default::default(),
+            deferred_parsed_custom: Vec::new(),
+            mixin_frames: Default::default(),
         }
     }
 
@@ -909,6 +1112,7 @@ impl<'a> Cascade<'a> {
         Self {
             first_line_reparenting: FirstLineReparenting::No,
             stylist,
+            guards: None,
             ignore_colors: false,
             seen: Default::default(),
             author_or_user_specified: Default::default(),
@@ -918,9 +1122,35 @@ impl<'a> Cascade<'a> {
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
             custom_winning_priority: Default::default(),
+            custom_winning_mixin: Default::default(),
             deferred_custom_fallbacks: Default::default(),
             custom_with_refs: Default::default(),
+            deferred_parsed_custom: Vec::new(),
+            mixin_frames: Default::default(),
         }
+    }
+
+    fn evaluate_mixin_frame(
+        &self,
+        spec: &Arc<crate::stylesheets::MixinCallSpec>,
+        context: &computed::Context,
+        attribute_tracker: &mut AttributeTracker,
+    ) -> Option<std::rc::Rc<crate::substitution::function::Frame>> {
+        let ptr: *const crate::stylesheets::MixinCallSpec = &**spec;
+        if let Some((_, frame)) = self.mixin_frames.borrow().iter().find(|(p, _)| *p == ptr) {
+            return Some(frame.clone());
+        }
+        let guards = self.guards?;
+        let frame = crate::substitution::function::evaluate_mixin_frame(
+            spec,
+            guards,
+            &context.builder.substitution_functions,
+            self.stylist,
+            context,
+            attribute_tracker,
+        )?;
+        self.mixin_frames.borrow_mut().push((ptr, frame.clone()));
+        Some(frame)
     }
 
     fn substitute_variables_if_needed<'cache, 'decl>(
@@ -957,14 +1187,20 @@ impl<'a> Cascade<'a> {
             context.builder.stylist.is_some(),
             "Need a Stylist to substitute variables!"
         );
-        declaration.value.substitute_variables(
+        let next_font_basis =
+            context.for_font_affecting_property || declaration.id.uses_parent_font_metrics();
+        let previous_font_basis =
+            std::mem::replace(&mut context.for_font_affecting_property, next_font_basis);
+        let substituted = declaration.value.substitute_variables(
             declaration.id,
             context.builder.substitution_functions(),
             context.builder.stylist.unwrap(),
             context,
             shorthand_cache,
             attribute_tracker,
-        )
+        );
+        context.for_font_affecting_property = previous_font_basis;
+        substituted
     }
 
     fn apply_one_prioritary_property(
@@ -991,6 +1227,7 @@ impl<'a> Cascade<'a> {
                 context,
                 longhand_id,
                 decl.decl,
+                decl.mixin_call,
                 decl.priority,
                 cache,
                 attr_provider,
@@ -1124,6 +1361,7 @@ impl<'a> Cascade<'a> {
                 context,
                 longhand_id,
                 declaration.decl,
+                declaration.mixin_call,
                 declaration.priority,
                 shorthand_cache,
                 attribute_tracker,
@@ -1144,6 +1382,22 @@ impl<'a> Cascade<'a> {
 
         if !context.builder.effective_zoom_for_inheritance.is_one() {
             self.recompute_zoom_dependent_inherited_lengths(context);
+        }
+
+        if self.ignore_colors
+            && *context.builder.get_inherited_text().get_forced_color_adjust()
+                != computed::ForcedColorAdjust::None
+        {
+            let emoji = context.builder.get_font().slow_clone_font_variant_emoji();
+            if matches!(
+                emoji,
+                computed::FontVariantEmoji::Normal | computed::FontVariantEmoji::Unicode
+            ) {
+                context
+                    .builder
+                    .mutate_font()
+                    .set_font_variant_emoji(computed::FontVariantEmoji::Text);
+            }
         }
     }
 
@@ -1166,6 +1420,7 @@ impl<'a> Cascade<'a> {
         context: &mut computed::Context,
         longhand_id: LonghandId,
         declaration: &PropertyDeclaration,
+        mixin_call: Option<&Arc<crate::stylesheets::MixinCallSpec>>,
         priority: CascadePriority,
         cache: &mut ShorthandsWithPropertyReferencesCache,
         attribute_tracker: &mut AttributeTracker,
@@ -1200,8 +1455,28 @@ impl<'a> Cascade<'a> {
             return;
         }
 
-        let mut declaration =
-            self.substitute_variables_if_needed(context, cache, declaration, attribute_tracker);
+        let mut mixin_shorthand_cache = ShorthandsWithPropertyReferencesCache::default();
+        let prev_hops = std::mem::replace(
+            &mut attribute_tracker.part_shadow_hops,
+            priority.cascade_level().shadow_order().part_shadow_hops(),
+        );
+        let mut declaration = if let Some(spec) = mixin_call
+            && matches!(declaration, PropertyDeclaration::WithVariables(_))
+        {
+            let frame = self.evaluate_mixin_frame(spec, context, attribute_tracker);
+            let prev_frame = std::mem::replace(&mut context.mixin_frame, frame);
+            let substituted = self.substitute_variables_if_needed(
+                context,
+                &mut mixin_shorthand_cache,
+                declaration,
+                attribute_tracker,
+            );
+            context.mixin_frame = prev_frame;
+            substituted
+        } else {
+            self.substitute_variables_if_needed(context, cache, declaration, attribute_tracker)
+        };
+        attribute_tracker.part_shadow_hops = prev_hops;
 
         // When document colors are disabled, do special handling of
         // properties that are marked as ignored in that mode.
@@ -1216,16 +1491,31 @@ impl<'a> Cascade<'a> {
             );
         }
         let can_skip_apply = match declaration.get_css_wide_keyword() {
-            Some(keyword) => {
+            Some(mut keyword) => {
                 if let Some(revert_kind) = keyword.revert_kind() {
-                    // We intentionally don't want to insert it into
-                    // `self.seen.longhands`, `reverted` takes care of rejecting
-                    // other declarations as needed.
-                    self.reverted.longhands_set.insert(longhand_id);
-                    self.reverted
-                        .longhands
-                        .insert(longhand_id, (priority, revert_kind));
-                    return;
+                    // Break `revert-rule !important` <-> `revert-layer` cycles per CSS Cascade 5.
+                    if let Some(&(prev_priority, prev_kind)) = self.reverted.longhands.get(&longhand_id)
+                        && revert_cycle(prev_priority, prev_kind, priority, revert_kind)
+                    {
+                        self.reverted.longhands_set.remove(longhand_id);
+                        self.reverted.longhands.remove(&longhand_id);
+                        keyword = CSSWideKeyword::Unset;
+                        declaration = std::borrow::Cow::Owned(PropertyDeclaration::CSSWideKeyword(
+                            super::WideKeywordDeclaration {
+                                id: longhand_id,
+                                keyword,
+                            },
+                        ));
+                    } else {
+                        // We intentionally don't want to insert it into
+                        // `self.seen.longhands`, `reverted` takes care of rejecting
+                        // other declarations as needed.
+                        self.reverted.longhands_set.insert(longhand_id);
+                        self.reverted
+                            .longhands
+                            .insert(longhand_id, (priority, revert_kind));
+                        return;
+                    }
                 }
 
                 let inherited = longhand_id.inherited();
@@ -1836,6 +2126,17 @@ impl<'a> Cascade<'a> {
     /// becomes resolvable, `substitute_all` applies the prioritary property it needs (via
     /// `ensure_prioritary_property`) so it computes against the right value. Any prioritary
     /// property not triggered that way is applied at the end.
+    fn apply_deferred_parsed_custom(&mut self, context: &mut computed::Context) {
+        for (name, parsed_value) in std::mem::take(&mut self.deferred_parsed_custom) {
+            let registration = self.stylist.get_custom_property_registration(name);
+            let value = parsed_value.to_computed_value(context);
+            context
+                .builder
+                .substitution_functions
+                .insert_var(registration, name, value);
+        }
+    }
+
     fn apply_custom_and_prioritary_properties(
         &mut self,
         context: &mut computed::Context,
@@ -1843,6 +2144,20 @@ impl<'a> Cascade<'a> {
         shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
         attribute_tracker: &mut AttributeTracker,
     ) {
+        if !self.deferred_parsed_custom.is_empty()
+            && self.references_from_non_custom_properties[SingleNonCustomReference::Zoom].is_none()
+        {
+            if decls.has_prioritary_properties {
+                self.ensure_prioritary_property(
+                    context,
+                    decls,
+                    shorthand_cache,
+                    attribute_tracker,
+                    PrioritaryPropertyId::Zoom,
+                );
+            }
+            self.apply_deferred_parsed_custom(context);
+        }
         let references = std::mem::take(&mut self.references_from_non_custom_properties);
         for _ in 0..16 {
             if !self.may_have_custom_property_cycles {
@@ -1866,20 +2181,24 @@ impl<'a> Cascade<'a> {
             self.may_have_custom_property_cycles = false;
             for (name, revert_kind) in reverted {
                 self.custom_with_refs.remove(&name);
+                self.custom_winning_mixin.remove(&name);
                 let Some(winning_priority) = self.custom_winning_priority.remove(&name) else {
                     continue;
                 };
                 self.reverted.custom.insert(name.clone(), (winning_priority, revert_kind));
                 if let Some(fallbacks) = self.deferred_custom_fallbacks.remove(&name) {
-                    for (decl, priority) in fallbacks {
-                        self.cascade_custom_property(context, decl, priority);
+                    for (decl, mixin_call, priority) in fallbacks {
+                        self.cascade_custom_property(context, decl, mixin_call, priority);
                     }
                 }
             }
-            for (_, (decl, priority)) in std::mem::take(&mut self.custom_with_refs) {
-                self.cascade_custom_property(context, decl, priority);
+            for (_, (decl, mixin_call, priority)) in std::mem::take(&mut self.custom_with_refs) {
+                self.cascade_custom_property(context, decl, mixin_call, priority);
             }
         }
+        // Clear any mixin frames evaluated before prioritary/custom properties finished so
+        // non-prioritary properties see final element custom properties & font metrics.
+        self.mixin_frames.borrow_mut().clear();
         // Apply any prioritary property that wasn't applied while resolving custom properties.
         if decls.has_prioritary_properties {
             for id in PrioritaryPropertyId::each() {
@@ -1891,6 +2210,20 @@ impl<'a> Cascade<'a> {
                     id,
                 );
             }
+        }
+        if self.ignore_colors
+            && *context.builder.get_inherited_text().get_forced_color_adjust()
+                != computed::ForcedColorAdjust::None
+        {
+            let light_dark = specified::color::ColorScheme::light_dark();
+            context.builder.color_scheme = light_dark.bits;
+            context
+                .builder
+                .mutate_inherited_ui()
+                .set_color_scheme(light_dark);
+        }
+        if !self.deferred_parsed_custom.is_empty() {
+            self.apply_deferred_parsed_custom(context);
         }
         self.finish_cascade_custom_properties(context);
     }
@@ -1915,6 +2248,18 @@ impl<'a> Cascade<'a> {
             }
         }
         self.apply_one_prioritary_property(context, decls, cache, id, attribute_tracker);
+        if matches!(id, PrioritaryPropertyId::ColorScheme)
+            && self.ignore_colors
+            && *context.builder.get_inherited_text().get_forced_color_adjust()
+                != computed::ForcedColorAdjust::None
+        {
+            let light_dark = specified::color::ColorScheme::light_dark();
+            context.builder.color_scheme = light_dark.bits;
+            context
+                .builder
+                .mutate_inherited_ui()
+                .set_color_scheme(light_dark);
+        }
     }
 
     /// Cascade a given custom property declaration.
@@ -1922,6 +2267,7 @@ impl<'a> Cascade<'a> {
         &mut self,
         context: &mut computed::Context,
         declaration: &'a CustomDeclaration,
+        mixin_call: Option<&'a Arc<crate::stylesheets::MixinCallSpec>>,
         priority: CascadePriority,
     ) {
         let CustomDeclaration {
@@ -1945,7 +2291,7 @@ impl<'a> Cascade<'a> {
                     self.deferred_custom_fallbacks
                         .entry(name)
                         .or_default()
-                        .push((declaration, priority));
+                        .push((declaration, mixin_call, priority));
                 }
                 return;
             }
@@ -1986,7 +2332,10 @@ impl<'a> Cascade<'a> {
         self.may_have_custom_property_cycles |= has_references;
         if has_references {
             self.custom_winning_priority.insert(name, priority);
-            self.custom_with_refs.insert(name, (declaration, priority));
+            if let Some(spec) = mixin_call {
+                self.custom_winning_mixin.insert(name, spec);
+            }
+            self.custom_with_refs.insert(name, (declaration, mixin_call, priority));
         }
         entry.insert(has_references);
 
@@ -1996,6 +2345,17 @@ impl<'a> Cascade<'a> {
                     // If the variable value has no references to other properties, perform
                     // substitution here instead of forcing a full traversal in `substitute_all`
                     // afterwards.
+                    let prev_mixin = if let Some(spec) = mixin_call {
+                        let mut dummy_tracker = AttributeTracker::new_dummy();
+                        let frame = self.evaluate_mixin_frame(
+                            spec,
+                            context,
+                            &mut dummy_tracker,
+                        );
+                        Some(std::mem::replace(&mut context.mixin_frame, frame))
+                    } else {
+                        None
+                    };
                     if let Some(revert_kind) = substitute_references_if_needed_and_apply(
                         name,
                         SubstitutionFunctionKind::Var,
@@ -2008,6 +2368,9 @@ impl<'a> Cascade<'a> {
                         self.seen.custom.var.remove(name);
                         self.reverted.custom.insert(name.clone(), (priority, revert_kind));
                     }
+                    if let Some(prev) = prev_mixin {
+                        context.mixin_frame = prev;
+                    }
                     return;
                 }
                 let value = ComputedRegisteredValue::universal(Arc::clone(unparsed_value));
@@ -2017,6 +2380,14 @@ impl<'a> Cascade<'a> {
                     .insert_var(registration, name, value);
             },
             CustomDeclarationValue::Parsed(parsed_value) => {
+                let needs_zoom = registration.syntax.as_ref().is_some_and(|s| {
+                    use crate::properties_and_values::syntax::data_type::DependentDataTypes as D;
+                    s.dependent_types().intersects(D::LENGTH)
+                });
+                if needs_zoom {
+                    self.deferred_parsed_custom.push((name, parsed_value));
+                    return;
+                }
                 let value = parsed_value.to_computed_value(context);
                 context
                     .builder
@@ -2025,10 +2396,17 @@ impl<'a> Cascade<'a> {
             },
             CustomDeclarationValue::CSSWideKeyword(keyword) => match keyword.revert_kind() {
                 Some(revert_kind) => {
-                    self.seen.custom.var.remove(name);
-                    self.reverted
-                        .custom
-                        .insert(name.clone(), (priority, revert_kind));
+                    if let Some(&(prev_priority, prev_kind)) = self.reverted.custom.get(name)
+                        && revert_cycle(prev_priority, prev_kind, priority, revert_kind)
+                    {
+                        self.reverted.custom.remove(name);
+                        self.seen.custom.var.insert(name, false);
+                    } else {
+                        self.seen.custom.var.remove(name);
+                        self.reverted
+                            .custom
+                            .insert(name.clone(), (priority, revert_kind));
+                    }
                 },
                 None => match keyword {
                     CSSWideKeyword::Initial => {
@@ -2076,7 +2454,7 @@ impl<'a> Cascade<'a> {
         decl: &PropertyDeclaration,
     ) -> bool {
         if let PropertyDeclaration::WithVariables(v) = decl {
-            return matches!(id, LonghandId::LineHeight | LonghandId::FontSize)
+            return matches!(id, LonghandId::LineHeight | LonghandId::FontSize | LonghandId::Zoom)
                 || v.value
                     .variable_value
                     .references
@@ -2130,6 +2508,7 @@ impl<'a> Cascade<'a> {
             LonghandId::LineHeight => ReferenceFlags::LH_UNITS | ReferenceFlags::FONT_UNITS,
             LonghandId::ColorScheme => ReferenceFlags::COLOR_SCHEME,
             LonghandId::AccentColor => ReferenceFlags::ACCENT_COLOR,
+            LonghandId::Zoom => ReferenceFlags::ZOOM,
             _ => return,
         };
 
@@ -2790,6 +3169,7 @@ fn substitute_all(
         // of the match so we can create the corresponding nodes once we've pushed this variable.
         let mut value_non_custom_refs = ReferenceFlags::empty();
         let mut registered = false;
+        let mut has_mixin_non_custom_deps = false;
         let mut inherited_font_basis = false;
         let value = match var {
             VarType::Custom(ref name) | VarType::Attr(ref name) => {
@@ -2811,6 +3191,15 @@ fn substitute_all(
                 };
                 let is_root = context.computed_context.is_root_element();
                 value_non_custom_refs = find_non_custom_references(registration, value, is_root);
+                if matches!(var, VarType::Custom(..))
+                    && let Some(spec) = context.cascade.custom_winning_mixin.get(name)
+                {
+                    let mixin_refs = mixin_non_custom_references(spec, is_root);
+                    if !mixin_refs.is_empty() {
+                        has_mixin_non_custom_deps = true;
+                        value_non_custom_refs |= mixin_refs;
+                    }
+                }
                 registered = !registration.is_universal();
                 if context.resolving_font_input && let Some(syntax) = &registration.syntax {
                     use crate::properties_and_values::syntax::data_type::DependentDataTypes as D;
@@ -2834,6 +3223,22 @@ fn substitute_all(
                         // turned out not to. Note that if this was already computed we would've
                         // bailed out in the as_universal() check.
                         let value = value.clone();
+                        let old_scope = context.computed_context.scope;
+                        let old_mixin = if kind == SubstitutionFunctionKind::Var {
+                            if let Some(priority) = context.cascade.custom_winning_priority.get(name) {
+                                context.computed_context.scope = priority.cascade_level();
+                            }
+                            context.cascade.custom_winning_mixin.get(name).copied().map(|spec| {
+                                let frame = context.cascade.evaluate_mixin_frame(
+                                    spec,
+                                    context.computed_context,
+                                    context.attribute_tracker,
+                                );
+                                std::mem::replace(&mut context.computed_context.mixin_frame, frame)
+                            })
+                        } else {
+                            None
+                        };
                         substitute_references_if_needed_and_apply(
                             name,
                             kind,
@@ -2842,6 +3247,10 @@ fn substitute_all(
                             context.computed_context,
                             context.attribute_tracker,
                         );
+                        if let Some(prev) = old_mixin {
+                            context.computed_context.mixin_frame = prev;
+                        }
+                        context.computed_context.scope = old_scope;
                     }
                     return None;
                 }
@@ -2908,7 +3317,7 @@ fn substitute_all(
             if inherited_font_basis {
                 value_non_custom_refs.remove(ReferenceFlags::FONT_UNITS | ReferenceFlags::LH_UNITS);
             }
-            if registered && !value_non_custom_refs.is_empty() {
+            if (registered || has_mixin_non_custom_deps) && !value_non_custom_refs.is_empty() {
                 value_non_custom_refs.for_each_non_custom(is_root, |r| {
                     visit_link(
                         VarType::NonCustom(r),
@@ -2933,6 +3342,15 @@ fn substitute_all(
             if non_custom == SingleNonCustomReference::LhUnits {
                 visit_link(
                     VarType::NonCustom(SingleNonCustomReference::FontUnits),
+                    index,
+                    references_from_non_custom_properties,
+                    context,
+                    &mut lowlink,
+                    &mut self_ref,
+                );
+            } else if non_custom == SingleNonCustomReference::FontUnits {
+                visit_link(
+                    VarType::NonCustom(SingleNonCustomReference::Zoom),
                     index,
                     references_from_non_custom_properties,
                     context,
@@ -3027,6 +3445,22 @@ fn substitute_all(
                     // TODO(emilio): Merge with the cycle detection loop instead?
                     let previous = context.computed_context.for_font_affecting_property;
                     context.computed_context.for_font_affecting_property |= inherited_font_basis;
+                    let old_scope = context.computed_context.scope;
+                    let old_mixin = if matches!(var, VarType::Custom(..)) {
+                        if let Some(priority) = context.cascade.custom_winning_priority.get(name) {
+                            context.computed_context.scope = priority.cascade_level();
+                        }
+                        context.cascade.custom_winning_mixin.get(name).copied().map(|spec| {
+                            let frame = context.cascade.evaluate_mixin_frame(
+                                spec,
+                                context.computed_context,
+                                context.attribute_tracker,
+                            );
+                            std::mem::replace(&mut context.computed_context.mixin_frame, frame)
+                        })
+                    } else {
+                        None
+                    };
                     if let Some(revert_kind) = substitute_references_if_needed_and_apply(
                         name,
                         kind,
@@ -3039,6 +3473,10 @@ fn substitute_all(
                             context.reverted_after_sub.push((name.clone(), revert_kind));
                         }
                     }
+                    if let Some(prev) = old_mixin {
+                        context.computed_context.mixin_frame = prev;
+                    }
+                    context.computed_context.scope = old_scope;
                     context.computed_context.for_font_affecting_property = previous;
                 }
             },
@@ -3094,7 +3532,13 @@ fn substitute_all(
                 continue;
             }
             if let Some(kind) = declaration.decl.get_css_wide_keyword().and_then(|k| k.revert_kind()) {
-                reverted.insert(id, (priority, kind));
+                if let Some(&(previous, prev_kind)) = reverted.get(&id)
+                    && revert_cycle(previous, prev_kind, priority, kind)
+                {
+                    visited.insert(id);
+                } else {
+                    reverted.insert(id, (priority, kind));
+                }
                 continue;
             }
             visited.insert(id);

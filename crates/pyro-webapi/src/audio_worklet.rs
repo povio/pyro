@@ -81,7 +81,9 @@ pub(crate) fn dispose(page: &PageDom) {
     for global in &globals {
         drop(global.host.take());
         drop(global.backend.take());
-        drop(global.realm.take());
+        if let Some(realm) = global.realm.take() {
+            page.structured_clones.borrow_mut().remove(&realm.id());
+        }
     }
 }
 
@@ -162,8 +164,10 @@ fn evaluate<'s>(
                 global_class: None,
                 origin: crate::storage::tuple_origin(s, &page),
             })?);
+            realm.set_embedder(page.clone());
             {
                 let ws = realm.scope()?;
+                crate::structured_clone::install_internal(&ws, &page)?;
                 if let Ok(sab) = s.global().get_atom("SharedArrayBuffer") {
                     if !sab.is_undefined() {
                         let _ = ws.global().set_atom("SharedArrayBuffer", ws.rehome(sab));
@@ -190,7 +194,12 @@ fn evaluate<'s>(
                     let Some(post) = backend_obj.get_atom("postFromGlobal")?.as_object() else {
                         return Ok(ws.undefined());
                     };
-                    let msg = win.rehome(a.get(0));
+                    let msg = match crate::structured_clone::clone_into(&ws, &win, a.get(0), ws.undefined())
+                        .and_then(|p| p.read(&win))
+                    {
+                        Ok((cloned, _)) => cloned.get(&win),
+                        Err(_) => win.rehome(a.get(0)),
+                    };
                     let transfer = if a.get(1).is_undefined() { win.undefined() } else { win.rehome(a.get(1)) };
                     post.call(None, &[msg, transfer])?;
                     Ok(ws.undefined())
@@ -223,6 +232,22 @@ fn evaluate<'s>(
                 )?;
                 *global.host.borrow_mut() = Some(Persistent::new(&ws, host));
                 if let Some(host_obj) = host.as_object() {
+                    let worklet_weak_clone = Rc::downgrade(&realm);
+                    let clone_to_global = s.function("cloneToGlobal", move |s, _, a| {
+                        let Some(worklet_realm) = worklet_weak_clone.upgrade() else { return Ok(s.undefined()) };
+                        if worklet_realm.is_disposed() {
+                            return Ok(s.undefined());
+                        }
+                        let ws = worklet_realm.scope()?;
+                        let data = match crate::structured_clone::clone_into(s, &ws, a.get(0), s.undefined())
+                            .and_then(|p| p.read(&ws))
+                        {
+                            Ok((cloned, _)) => s.rehome(cloned.get(&ws)),
+                            Err(_) => a.get(0),
+                        };
+                        Ok(data)
+                    })?;
+                    let _ = host_obj.set_atom("cloneToGlobal", ws.rehome(clone_to_global.value()));
                     if let Some(deliver_fn) = host_obj.get_atom("deliverGlobal")?.as_object() {
                         let deliver_p = Persistent::new(&ws, deliver_fn.value());
                         let worklet_weak = Rc::downgrade(&realm);
@@ -232,7 +257,12 @@ fn evaluate<'s>(
                                 return Ok(s.undefined());
                             }
                             let ws = worklet_realm.scope()?;
-                            let data = ws.rehome(a.get(0));
+                            let data = match crate::structured_clone::clone_into(&s, &ws, a.get(0), s.undefined())
+                                .and_then(|p| p.read(&ws))
+                            {
+                                Ok((cloned, _)) => cloned.get(&ws),
+                                Err(_) => ws.rehome(a.get(0)),
+                            };
                             if let Some(f) = deliver_p.get(&ws).as_object() {
                                 f.call(None, &[data])?;
                             }

@@ -15,6 +15,7 @@ const MAX_IDLE_MS: f64 = 50.0;
 
 pub(super) struct IdleCallback {
     callback: Persistent,
+    initiator_url: Option<String>,
     /// The idle timer that runs it and, with a `timeout`, the timer that
     /// runs it instead once that passed. Whichever fires first clears the
     /// other.
@@ -79,7 +80,8 @@ pub(super) fn request<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsResul
         })
     });
     let callback = Persistent::new(s, callback.value());
-    w.idle_callbacks.borrow_mut().insert(handle, IdleCallback { callback, idle, timeout });
+    let initiator_url = pyro_webapi::resource_timing::current_initiator_url(Some(s));
+    w.idle_callbacks.borrow_mut().insert(handle, IdleCallback { callback, initiator_url, idle, timeout });
     Ok(s.number(f64::from(handle)))
 }
 
@@ -148,39 +150,40 @@ fn run(realm: &WeakRealm, handle: u32, did_timeout: bool) {
     let now = w.now_ms();
     // A timed-out callback has no idle time; an idle one has until the
     // next timer is due, at most 50 ms.
-    let length = if did_timeout {
-        0.0
-    } else {
-        let until_timer = w
-            .sched
-            .next_timer_deadline()
-            .map_or(MAX_IDLE_MS, |at| at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0);
-        until_timer.min(MAX_IDLE_MS)
-    };
+    let length = if did_timeout { 0.0 } else { max_remaining_ms(w) };
     // Idle callbacks requested from here on wait for the next idle period.
     let outer = w
         .idle_period_end
         .replace((!did_timeout).then(|| Instant::now() + Duration::from_secs_f64(length.max(0.0) / 1000.0)));
-    let result = (|| {
-        let make = module(&scope, w)?.get("make")?;
-        let make = make.as_object().ok_or(JsError::ContextDestroyed)?;
-        let deadline = make.call(None, &[scope.number(now), scope.number(length), scope.boolean(did_timeout)])?;
-        let callback = entry.callback.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
-        // scheduler.yield() from an idle callback continues at background
-        // priority (the callback's call ends with its microtask checkpoint).
-        let _span = pyro_webapi::perf::script::ScriptSpan::begin(
-            &w.target.page,
-            &scope,
-            pyro_webapi::perf::script::ScriptKind::UserCallback,
-            pyro_webapi::perf::script::Invoker::Fixed("IdleRequestCallback"),
-            Some(callback),
-        );
-        pyro_webapi::with_idle_scheduling_state(&w.target.page, || callback.call(None, &[deadline]))
-    })();
+        let result = (|| {
+            let make = module(&scope, w)?.get("make")?;
+            let make = make.as_object().ok_or(JsError::ContextDestroyed)?;
+            let deadline = make.call(None, &[scope.number(now), scope.number(length), scope.boolean(did_timeout)])?;
+            let callback = entry.callback.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
+            // scheduler.yield() from an idle callback continues at background
+            // priority (the callback's call ends with its microtask checkpoint).
+            pyro_webapi::resource_timing::with_initiator_url(entry.initiator_url.clone(), || {
+                let _span = pyro_webapi::perf::script::ScriptSpan::begin(
+                    &w.target.page,
+                    &scope,
+                    pyro_webapi::perf::script::ScriptKind::UserCallback,
+                    pyro_webapi::perf::script::Invoker::Fixed("IdleRequestCallback"),
+                    Some(callback),
+                );
+                pyro_webapi::with_idle_scheduling_state(&w.target.page, || callback.call(None, &[deadline]))
+            })
+        })();
     w.idle_period_end.set(outer);
     if let Err(e) = result {
         scope.report_exception(&e);
     }
+}
+
+fn max_remaining_ms(w: &WindowData) -> f64 {
+    w.sched
+        .next_timer_deadline()
+        .map_or(MAX_IDLE_MS, |at| at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0)
+        .min(MAX_IDLE_MS)
 }
 
 /// This window's idle.js module, made on first use.
@@ -190,8 +193,11 @@ fn module<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
     }
     let make = s.eval(include_str!("idle.js"), Some("pyro://internal/idle.js"), 1)?;
     let now = s.function("now", |s, _this, _a| Ok(s.number(s.global_data::<Window>().map_or(0.0, |w| w.now_ms()))))?;
+    let cap = s.function("cap", |s, _this, _a| {
+        Ok(s.number(s.global_data::<Window>().map_or(MAX_IDLE_MS, max_remaining_ms)))
+    })?;
     let brands = s.agent_value("IdleDeadline.brands", "new WeakMap()")?;
-    let module = make.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[now.value(), brands])?;
+    let module = make.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[now.value(), cap.value(), brands])?;
     let module = module.as_object().ok_or(JsError::ContextDestroyed)?;
     *w.idle_module.borrow_mut() = Some(Persistent::new(s, module.value()));
     Ok(module)

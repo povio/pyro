@@ -235,7 +235,7 @@ pub fn fetch_mode(mode: RequestMode, destination: Destination) -> &'static str {
     match (mode, destination) {
         (_, Destination::WebSocket) => "websocket",
         // Chrome loads an `<object>`/`<embed>` resource as a navigation of a nested context.
-        (_, Destination::Object | Destination::Embed) => "navigate",
+        (_, Destination::Object) => "navigate",
         (RequestMode::Navigate, _) => "navigate",
         (RequestMode::SameOrigin, _) => "same-origin",
         (RequestMode::NoCors, _) => "no-cors",

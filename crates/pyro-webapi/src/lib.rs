@@ -29,6 +29,7 @@ pub mod canvas;
 mod canvas_path;
 mod clipboard;
 mod close_watcher;
+mod combobox;
 pub mod collections;
 mod compression;
 mod computed_properties;
@@ -41,9 +42,11 @@ pub fn dbsc_keys() -> std::sync::Arc<dyn pyro_net::KeyFactory> {
 }
 pub mod css;
 pub mod css_modules;
+mod wasm_esm;
 pub mod csp;
 pub mod custom;
 pub mod data_transfer;
+pub mod dbsc_observer;
 pub mod dom_rect;
 pub mod dom_parser;
 mod edit_commands;
@@ -79,8 +82,10 @@ pub mod formdata;
 pub mod fullscreen;
 pub(crate) mod pointer_lock;
 pub mod permissions_policy;
+pub mod document_policy;
 mod battery;
 mod bluetooth;
+mod bluetooth_emulation;
 mod gamepad;
 mod wake_lock;
 mod webmcp;
@@ -206,7 +211,9 @@ pub(crate) mod webaudio;
 pub(crate) mod webnn;
 pub mod websocket;
 pub mod webtransport;
+pub mod direct_sockets;
 pub mod window;
+pub(crate) mod preferences;
 pub mod window_features;
 pub mod window_message;
 pub mod worker;
@@ -249,6 +256,7 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     BodyPart, DialogAnswer, DocumentTiming, DownloadRequest, FocusTarget, FocusTransition, FrameViewportSource,
     ResponsiveFramesSource,
     IframeAttribute, MediaFetchHandle, MediaRequest, MediaResponse, NavigationRequest, PageDom, PageHooks, Partial,
+    ScriptWindowRelation,
     PreloadClaimRequest, PreloadClaimResponse, RemotePoster,
 };
 pub use popup::{
@@ -257,7 +265,7 @@ pub use popup::{
     PopupState, PopupTicket, ACCESS_NOTE,
 };
 pub use render_blocking::RenderBlocker;
-pub use service_worker::{drop_reserved, navigation_redirect_stop, navigation_route, next_focus_seq, prefetch_redirect_stop, subresource_route, LoadRoute};
+pub use service_worker::{client_id as service_worker_client_id, drop_reserved, fail_client_navigate, navigation_redirect_stop, navigation_route, next_focus_seq, prefetch_redirect_stop, subresource_route, LoadRoute};
 pub use storage::{StorageNamespace, StorageSeed};
 pub use structured_clone::{
     decode_message as deserialize_message, encode_for_storage as serialize_for_storage, encode_message as serialize_message,
@@ -311,6 +319,7 @@ pub fn register(engine: &pyro_js::Engine) {
     validity::register(engine);
     fetch_later::register(engine);
     window::register(engine);
+    preferences::register(engine);
     engine.register::<permissions_policy::PermissionsPolicyApi>();
     engine.register::<origin::Origin>();
     mutation_observer::register(engine);
@@ -320,6 +329,7 @@ pub fn register(engine: &pyro_js::Engine) {
     form_data::register(engine);
     dom_parser::register(engine);
     resize_observer::register(engine);
+    dbsc_observer::register(engine);
     html_in_canvas::register(engine);
     xpath::register(engine);
     engine.register::<storage::Storage>();
@@ -459,8 +469,10 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
     // Snapshot `old`'s origin before its realm is handed over to `new` (so non-active documents
     // like navigated-away about:blank iframes keep their true origin for `document.open()`).
     old.set_origin_key_override(Some(old.origin_key()));
-    // Preserve cached BarProp objects across initial about:blank Window reuse.
+    // Preserve cached BarProp objects and [SameObject] Window identities across initial about:blank Window reuse.
     *new.bar_props.borrow_mut() = old.bar_props.borrow().clone();
+    new.set_same_object_id(old.same_object_id());
+    old.set_adopted_into(new);
     old.window_keys.borrow_mut().retain(|(d, _)| *d != old_doc);
     for entry in new.window_keys.borrow_mut().iter_mut().filter(|(d, _)| *d == new_doc) {
         entry.1 = old_key;
@@ -475,6 +487,9 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
     // `realm_disposed` then clears whatever is left on `old` for this realm:
     // a helper missing here is gone for the reused Window (without
     // `blob_parts`, every Blob and File it made was empty).
+    if let Some(moved) = old.same_objects.borrow_mut().remove(&realm) {
+        new.same_objects.borrow_mut().insert(realm, moved);
+    }
     for (from, to) in [
         (&old.window_holders, &new.window_holders),
         (&old.blob_parts, &new.blob_parts),

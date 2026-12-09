@@ -13,13 +13,39 @@ use style_traits::{CssWriter, ParseError, ToCss};
 /// Text inflation control: a keyword or a non-negative percentage.
 #[allow(missing_docs)]
 #[derive(Animate, Clone, ComputeSquaredDistance, Copy, Debug, MallocSizeOf, Parse, PartialEq,
-         SpecifiedValueInfo, ToAnimatedValue, ToAnimatedZero, ToComputedValue, ToCss,
+         SpecifiedValueInfo, ToAnimatedValue, ToAnimatedZero, ToCss,
          ToResolvedValue, ToShmem, ToTyped)]
 #[repr(C, u8)]
 pub enum GenericTextAdjustment<Percentage> {
     Auto,
     None,
     Percentage(Percentage),
+}
+
+impl crate::values::computed::ToComputedValue for crate::values::specified::TextAdjustment {
+    type ComputedValue = crate::values::computed::TextAdjustment;
+
+    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self::ComputedValue {
+        match *self {
+            Self::Auto => GenericTextAdjustment::Auto,
+            Self::None => GenericTextAdjustment::Percentage(
+                crate::values::generics::NonNegative(
+                    crate::values::computed::Percentage(1.0),
+                ),
+            ),
+            Self::Percentage(ref p) => GenericTextAdjustment::Percentage(p.to_computed_value(context)),
+        }
+    }
+
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        match *computed {
+            GenericTextAdjustment::Auto => Self::Auto,
+            GenericTextAdjustment::None => Self::None,
+            GenericTextAdjustment::Percentage(ref p) => Self::Percentage(
+                crate::values::computed::ToComputedValue::from_computed_value(p),
+            ),
+        }
+    }
 }
 
 /// A generic value that is either a number or `auto`.

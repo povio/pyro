@@ -1205,6 +1205,7 @@ pub(crate) enum IfCondition {
     Style(StyleQuery),
     Media(QueryCondition),
     Supports(crate::stylesheets::supports_rule::SupportsCondition),
+    Navigation(crate::stylesheets::NavigationCondition),
     Unknown,
 }
 
@@ -1230,6 +1231,7 @@ impl IfCondition {
             Self::Style(q) => q.evaluate(&mut |feature| f(IfPredicate::Style(feature))),
             Self::Media(q) => f(IfPredicate::Media(q)),
             Self::Supports(q) => f(IfPredicate::Supports(q)),
+            Self::Navigation(q) => f(IfPredicate::Navigation(q)),
         }
     }
 }
@@ -1238,6 +1240,7 @@ pub(crate) enum IfPredicate<'a> {
     Style(&'a StyleFeature),
     Media(&'a QueryCondition),
     Supports(&'a crate::stylesheets::supports_rule::SupportsCondition),
+    Navigation(&'a crate::stylesheets::NavigationCondition),
 }
 
 impl IfPredicate<'_> {
@@ -1258,7 +1261,17 @@ impl IfPredicate<'_> {
     ) -> KleeneValue {
         match self {
             Self::Style(feature) => {
-                if let Some(frame) = cx.function_frame.clone() {
+                let active_frame = cx.function_frame.clone().or_else(|| {
+                    cx.mixin_frame.clone().filter(|f| match feature {
+                        StyleFeature::Plain(p) => f.has_binding(&p.name),
+                        StyleFeature::Range(r) => {
+                            let mut found = false;
+                            r.for_each_custom_property(&mut |n| found |= f.has_binding(&n));
+                            found
+                        },
+                    })
+                });
+                if let Some(frame) = active_frame {
                     return match feature {
                         StyleFeature::Plain(p) => {
                             if frame.guarded(&p.name) {
@@ -1363,6 +1376,9 @@ impl IfPredicate<'_> {
             },
             Self::Supports(q) => cx.parser_context(&source.url_data)
                 .nest_for_rule(CssRuleType::Style, |parser| q.eval(parser)).into(),
+            Self::Navigation(q) => {
+                q.evaluate(cx.stylist.device(), Some(cx.stylist.cascade_data()))
+            },
         }
     }
 }
@@ -1375,6 +1391,7 @@ impl OperationParser for IfCondition {
                 match_ignore_ascii_case! { &name,
                     "style" => StyleQuery::parse(cx, i, FeatureType::Container).map(Self::Style),
                     "supports" => crate::stylesheets::supports_rule::parse_condition_or_declaration(i).map(Self::Supports),
+                    "navigation" => crate::stylesheets::NavigationCondition::parse_in_if(cx, i).map(Self::Navigation),
                     "media" => {
                         if let Ok(f) = i.try_parse(|i| i.parse_entirely(|i| QueryFeatureExpression::parse_in_parenthesis_block(cx, i, FeatureType::Media))) {
                             Ok(Self::Media(QueryCondition::Feature(f)))

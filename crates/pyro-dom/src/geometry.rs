@@ -103,8 +103,8 @@ pub struct ExternalGeometry {
 }
 
 /// Generated box identified by the renderer for an already selected DOM owner.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton, ScrollButton(u8), ScrollMarker, ScrollMarkerGroup, Backdrop, PickerSelect, ViewTransition(String) }
 
 impl GeneratedHit {
     /// The common pseudo ancestor for a press and release on the same DOM owner.
@@ -114,16 +114,26 @@ impl GeneratedHit {
             (a, b) if a == b => Some(a),
             (Before, BeforeMarker) | (BeforeMarker, Before) => Some(Before),
             (After, AfterMarker) | (AfterMarker, After) => Some(After),
+            (ViewTransition(_), ViewTransition(_)) => Some(ViewTransition("::view-transition".into())),
             _ => None,
         }
     }
 
-    pub fn selectors(self) -> (&'static str, bool) {
+    pub fn selectors(&self) -> (&str, bool) {
         use GeneratedHit::*;
         match self {
             Before => ("::before", false), BeforeMarker => ("::before", true),
             After => ("::after", false), AfterMarker => ("::after", true), Marker => ("::marker", false),
             InterestButton => ("::interest-button", false),
+            ScrollButton(0) => ("::scroll-button(block-start)", false),
+            ScrollButton(1) => ("::scroll-button(inline-start)", false),
+            ScrollButton(2) => ("::scroll-button(inline-end)", false),
+            ScrollButton(_) => ("::scroll-button(block-end)", false),
+            ScrollMarker => ("::scroll-marker", false),
+            ScrollMarkerGroup => ("::scroll-marker-group", false),
+            Backdrop => ("::backdrop", false),
+            PickerSelect => ("::picker(select)", false),
+            ViewTransition(sel) => (sel.as_str(), false),
         }
     }
 }
@@ -628,9 +638,17 @@ impl SubresourceBodies {
     }
 
     fn fail_request_with(&self, key: &LayoutBodyKey, generation: Option<u64>, blocked: bool) {
-        let mut slots = locked(&self.slots);
-        if matches!(slots.get(key), Some(Slot::Pending(id)) if generation.is_none_or(|expected| expected == *id)) {
-            slots.insert(key.clone(), Slot::Failed { blocked });
+        let transitioned = {
+            let mut slots = locked(&self.slots);
+            if matches!(slots.get(key), Some(Slot::Pending(id)) if generation.is_none_or(|expected| expected == *id)) {
+                slots.insert(key.clone(), Slot::Failed { blocked });
+                true
+            } else {
+                false
+            }
+        };
+        if transitioned {
+            self.arrived();
         }
     }
 
@@ -855,6 +873,18 @@ pub struct PaintWorkletImage {
     pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
+/// Placed in-flow `grid-lanes` item with track starts and unfragmented local border-box geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct GridLanesItem {
+    pub key: u64,
+    pub row_start: u16,
+    pub column_start: u16,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// The engine laying the document out (Blitz in `render` builds).
 pub trait GeometrySource {
     fn set_transition_samples(&self, _root: u64, _values: &[(usize,usize,f64)]) -> bool { true }
@@ -949,6 +979,9 @@ pub trait GeometrySource {
     /// HTML-in-Canvas: syncs current `<canvas>` bitmaps into the renderer's live mirror before
     /// `element_image` paints a subtree containing a nested `<canvas>`.
     fn set_canvases(&self, _canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {}
+    /// HTML-in-Canvas: syncs the document's image animation clock (ms) into the renderer's live
+    /// mirror before `element_image` paints a subtree containing animated images.
+    fn set_image_time_ms(&self, _ms: f64) {}
     /// HTML-in-Canvas: syncs document selection and custom highlights into the renderer's live
     /// mirror before `element_image` paints a subtree.
     fn set_selection_and_highlights(
@@ -986,6 +1019,10 @@ pub trait GeometrySource {
     fn element_quads(&self, _key: u64) -> Option<ExternalQuads> {
         None
     }
+    /// One view-transition pseudo-element's boxes as quads as of the last sync.
+    fn transition_pseudo_quads(&self, _key: u64, _pseudo: &style::selector_parser::PseudoElement) -> Option<ExternalQuads> {
+        None
+    }
     /// pyro: how a box under a transform answers a hit test at the point `(x, y)` (document CSS
     /// px, where [`Self::element_box`] places the box): see [`HitPlane`]. `None` (the default): no
     /// transform other than a translation applies to the box (or the engine does not report it):
@@ -1008,6 +1045,10 @@ pub trait GeometrySource {
     /// Whether any box may be split into fragments (as of the last sync).
     fn has_fragmented_boxes(&self) -> bool {
         false
+    }
+    /// Whether a `@container` condition prelude matches for the element keyed `key`.
+    fn container_matches(&self, _key: u64, _condition: &str) -> Option<bool> {
+        None
     }
     /// The whole document's boxes as of the last sync.
     fn geometry(&self) -> Option<ExternalGeometry>;
@@ -1124,11 +1165,19 @@ pub trait GeometrySource {
     fn element_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// One element's computed style with forced colors suppressed (for CSS Typed OM).
+    fn element_unforced_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        None
+    }
     fn generated_hit(&self, _owner: u64, _x: f64, _y: f64) -> Option<GeneratedHit> { None }
 
     fn flex_reading_positions(&self, _owner: u64) -> Vec<(u64, usize, usize)> { Vec::new() }
 
     fn grid_item_starts(&self, _owner: u64) -> Vec<(u64, u16, u16)> { Vec::new() }
+
+    fn grid_lanes_items(&self, _owner: u64) -> Vec<GridLanesItem> { Vec::new() }
+
+    fn fieldset_legend_extra(&self, _owner: u64) -> f64 { 0.0 }
 
     fn css_animation_frames(&self, _key: u64, _name: &str) -> Option<Vec<crate::animation::CssKeyframeStep>> { None }
 
@@ -1140,6 +1189,24 @@ pub trait GeometrySource {
         &self, _key: u64, _pseudo: Option<&style::selector_parser::PseudoElement>,
         _size: Option<&style::properties::ComputedValues>, _line_height: Option<&style::properties::ComputedValues>,
         _root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<crate::timing::StyleSnapshot> { None }
+
+    /// Recompute `key` (or `pseudo`) with a top-down ancestor chain of transitioning custom properties
+    /// and font-relative values.
+    fn sampled_transition_style(
+        &self, _key: u64, _pseudo: Option<&style::selector_parser::PseudoElement>,
+        _custom_chain: &[(u64, Option<style::selector_parser::PseudoElement>, Vec<(String, String, bool)>)],
+        _size: Option<&style::properties::ComputedValues>, _line_height: Option<&style::properties::ComputedValues>,
+        _root_size: Option<&style::properties::ComputedValues>,
+    ) -> Option<crate::timing::StyleSnapshot> { None }
+
+    /// Cascade transition effects on top of `base` at the transitions origin.
+    fn cascade_transition_effects(
+        &self,
+        _key: u64,
+        _pseudo: Option<&style::selector_parser::PseudoElement>,
+        _base: &style::properties::ComputedValues,
+        _effects: &[crate::animation::Effect],
     ) -> Option<crate::timing::StyleSnapshot> { None }
 
     /// Authored timing values whose computation needs the element or its pseudo-element.
@@ -1246,6 +1313,14 @@ pub trait GeometrySource {
     fn anchor_used(&self, _key: u64) -> Option<[Option<f32>; 10]> {
         None
     }
+    /// pyro: the `position-try-fallbacks` style the latest layout chose for `key`, if any.
+    fn rendered_try_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        None
+    }
+    /// pyro: the keys of elements that currently have an active `position-try-fallbacks` option.
+    fn position_try_keys(&self) -> Vec<u64> {
+        Vec::new()
+    }
     /// The elements whose style was replaced since the last call, by key,
     /// with the style before and after (and 1 or 2 for a change of its `::before` or `::after`, 0
     /// of its own); recorded while the engine's
@@ -1305,6 +1380,11 @@ pub trait GeometrySource {
     fn has_content_visibility_auto(&self) -> bool {
         false
     }
+    /// pyro: whether the document has anchor positioning in use (a named anchor or a popover
+    /// anchor), as of the last sync: an anchor's moving transform then moves what is placed by it.
+    fn has_anchor_sources(&self) -> bool {
+        false
+    }
     /// pyro: whether the element keyed `key` skips its contents as of the last sync, because it
     /// is a `content-visibility: auto` element not relevant to the user (`ancestors`: or an
     /// ancestor skips them, `auto` or `hidden`). One lookup, not a scan of the document.
@@ -1327,7 +1407,15 @@ pub trait GeometrySource {
         _pseudo: u8,
         _axis: u8,
         _inset: [(u8, f64); 2],
-    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64)> {
+    ) -> Option<(f64, f64, f64, Option<u64>, (f64, f64), f64, f64)> {
+        None
+    }
+    fn named_timeline(
+        &self,
+        _target: u64,
+        _pseudo: u8,
+        _name: &str,
+    ) -> Option<(u64, u8, bool, String, String)> {
         None
     }
     fn element_pseudo_style(
@@ -1338,10 +1426,18 @@ pub trait GeometrySource {
     ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// Byte length of `key`'s first laid-out inline line, if it has inline layout.
+    fn first_line_text_len(&self, _key: u64) -> Option<usize> {
+        None
+    }
     /// The alternative text (after the `/` of `content`) of `key`'s `::before`
     /// (`before`) or `::after` when it reads a counter, which the style's
     /// strings cannot hold: `None` when there is none.
     fn generated_alt_text(&self, _key: u64, _before: bool) -> Option<String> {
+        None
+    }
+    /// The resolved text of `key`'s `::marker`, as of the last sync.
+    fn generated_marker_text(&self, _key: u64) -> Option<String> {
         None
     }
     /// `false` when [`Self::element_pseudo_style`] with `generated_only`
@@ -1533,6 +1629,8 @@ pub(crate) struct PaintChain {
     pub(crate) contexts: Rc<[PaintEntry]>,
     /// The z-auto positioned box whose layer the content belongs to.
     pub(crate) positioned_layer: Option<PaintEntry>,
+    /// The non-positioned float whose pseudo-stacking-context the content belongs to (CSS 2.1 §E.2 Step 5).
+    pub(crate) float_layer: Option<PaintEntry>,
     /// The last box of the chain makes its own layer.
     pub(crate) own_layer: bool,
     /// pyro: the normal-flow phase the chain's in-flow boxes paint in within their layer: 0 with
