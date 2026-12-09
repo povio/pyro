@@ -2690,6 +2690,9 @@ impl FrameHost {
         source: FrameKey,
         target: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
+        if source != target {
+            let _ = self.world_of(source, s.realm().id())?;
+        }
         if let Some((inc_host, inc_key)) = incumbent_window() {
             if Rc::ptr_eq(&inc_host, self) && inc_key != source {
                 if let Some(realm) = pyro_js::entry_realm().filter(|r| r.id() != s.realm().id() && !r.is_disposed()) {
