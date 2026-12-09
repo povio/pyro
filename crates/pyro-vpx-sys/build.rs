@@ -269,15 +269,30 @@ fn build_windows(src: &Path, dir: &Path, args: &[String], stamp: &str, arch: &st
         configure.current_dir(dir).arg(format!("{src_posix}/configure")).args(args);
         run(&mut configure, dir, "configure")?;
 
-        // Generate vpx.vcxproj and RTCD/config headers without running vpx.sln.mk's Debug/Release solution build.
+        // Generate vpx.vcxproj and RTCD/config headers via `make -n` + `sh -e`:
+        // Native Win32 GNU Make invokes recipes through cmd.exe (8,191-char limit), which silently
+        // truncates the ~35 KB `gen_msvs_vcxproj.sh` file list after vp8/*.c. Running the dry-run
+        // recipe script through MSYS2 `sh` avoids cmd.exe and Win32 CreateProcess length limits.
         let mut make = Command::new(env::var("MAKE").unwrap_or_else(|_| "make".into()));
-        make.current_dir(dir).arg("vpx.vcxproj");
+        make.current_dir(dir).args(["-n", "target=libs", "vpx.vcxproj"]);
         make.env_remove("MAKEFLAGS").env_remove("MFLAGS").env_remove("MAKELEVEL");
-        run(&mut make, dir, "make")?;
+        let output = make.output().map_err(|e| format!("make -n: {e}"))?;
+        if !output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+            eprintln!("pyro-vpx-sys: make -n failed in {}:\n{text}", dir.display());
+            return Err(format!("make -n exited with {}", output.status));
+        }
+        let gen_script = dir.join("gen_vcxproj.sh");
+        fs::write(&gen_script, &output.stdout).map_err(|e| e.to_string())?;
+        let mut gen = Command::new(&sh);
+        gen.current_dir(dir).args(["-e", "gen_vcxproj.sh"]);
+        run(&mut gen, dir, "gen_vcxproj.sh")?;
     }
     let vcxproj = dir.join("vpx.vcxproj");
-    if !vcxproj.is_file() {
-        return Err(format!("make produced no {}", vcxproj.display()));
+    let vcxproj_text = fs::read_to_string(&vcxproj)
+        .map_err(|_| format!("make produced no {}", vcxproj.display()))?;
+    if !vcxproj_text.contains("vpx_decoder.c") || !vcxproj_text.contains("vp9_dx_iface.c") {
+        return Err(format!("{} appears truncated (missing core/VP9 sources)", vcxproj.display()));
     }
     let mut msbuild = Command::new(env::var("MSBUILD").unwrap_or_else(|_| "msbuild".into()));
     msbuild
