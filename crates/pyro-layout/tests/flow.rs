@@ -5475,3 +5475,37 @@ fn table_tr_percent_height() {
     assert_eq!(p.layout.client_width(&p.dom, p.id("b_rbc")), p.layout.client_width(&p.dom, p.id("b_blk")));
     assert_eq!(p.layout.client_rect(&p.dom, p.id("after_rb")).unwrap().x, 8.0);
 }
+
+#[test]
+fn button_table_cell_height() {
+    let p = page(
+        r#"<!doctype html><style>
+        #container { width: 300px; }
+        button { appearance: none; width: 100px; height: 50px; margin: 0; padding: 0; border: none; }
+        .table-cell { display: table-cell; }
+        </style>
+        <div id="container"><button id="btn" class="table-cell">Button</button></div>"#,
+    );
+    let r = p.layout.client_rect(&p.dom, p.id("btn")).unwrap();
+    assert_eq!(r.width, 100.0);
+    assert_eq!(r.height, 50.0);
+}
+
+#[test]
+fn link_interest_button_rect_and_hit() {
+    let p = page(
+        r##"<!doctype html><style>
+        ::interest-button { content: "pseudo"; width: 50px; height: 50px; padding: 0; margin: 0; }
+        button, a { width: 100px; height: 50px; }
+        </style>
+        <div id="examples">
+          <button id="b" interestfor="target">Button</button>
+          <a id="a" href="#" interestfor="target">Link</a>
+        </div>
+        <div id="target" popover>Target</div>"##,
+    );
+    let ra = p.layout.client_rect(&p.dom, p.id("a")).unwrap();
+    assert!(ra.width < 50.0, "a rect should exclude ::interest-button: {ra:?}");
+    let hit_a = p.layout.element_from_point(&p.dom, (ra.x + ra.width + 25.0) as f64, (ra.y + 25.0) as f64);
+    assert_eq!(hit_a, Some(p.id("a")));
+}

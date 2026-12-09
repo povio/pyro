@@ -4577,7 +4577,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 let derived = match new_primary {
                     Some(style) => {
                         let collapsed = el.collapsed_border();
-                        let fieldset = el.is_fieldset() || el.is_rendered_legend_candidate();
+                        let fieldset = el.skips_table_layout_styles();
                         let key = (
                             (&**style) as *const ComputedValues as usize,
                             collapsed.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),
@@ -4601,7 +4601,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 if let (Some(style), Some(stylo)) = (new_primary, el.try_stylo_element_data()) {
                     stylo
                         .layout_styles()
-                        .assert_current(style, el.collapsed_border(), el.is_fieldset(), el.id);
+                        .assert_current(style, el.collapsed_border(), el.skips_table_layout_styles(), el.id);
                 }
             }
             if collapsed_edges_changed {

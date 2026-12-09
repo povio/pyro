@@ -2056,6 +2056,14 @@ impl Geometry {
             }
             !cache.asked.insert(root_id)
         });
+        let inline_parent = |n: NodeId| {
+            let p = doc.get_node(n)?.parent?;
+            if doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(n)) {
+                doc.get_node(p)?.parent
+            } else {
+                Some(p)
+            }
+        };
         if indexed {
             let key = (std::ptr::from_ref::<blitz_dom::node::TextLayout>(text) as usize, text.layout.len(), origin.as_coeffs().map(f64::to_bits));
             let cached = {
@@ -2094,7 +2102,7 @@ impl Geometry {
                         let mut cur = start;
                         while let Some(n) = cur.filter(|&n| n != root_id) {
                             by_element.push((n, slot));
-                            cur = doc.get_node(n).and_then(|n| n.parent);
+                            cur = inline_parent(n);
                         }
                         items.push(IndexedItem {
                             start,
@@ -2154,7 +2162,7 @@ impl Geometry {
                 if n == root_id {
                     return false;
                 }
-                cur = doc.get_node(n).and_then(|n| n.parent);
+                cur = inline_parent(n);
             }
             false
         };

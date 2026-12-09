@@ -2794,7 +2794,7 @@ impl Node {
     /// traversal, and when a cell's collapsed borders change.
     pub(crate) fn update_layout_styles(&mut self) {
         let collapsed_border = self.collapsed_border();
-        let fieldset = self.is_fieldset() || self.is_rendered_legend_candidate();
+        let fieldset = self.skips_table_layout_styles();
         let Some(stylo) = self.try_stylo_element_data_mut() else {
             return;
         };
@@ -2879,7 +2879,17 @@ impl Node {
         };
         stylo
             .layout_styles()
-            .assert_current(&primary, self.collapsed_border(), self.is_fieldset(), self.id);
+            .assert_current(&primary, self.collapsed_border(), self.skips_table_layout_styles(), self.id);
+    }
+
+    /// pyro: whether `self` is laid out by block/control rules instead of as a table part
+    /// (`LayoutStyles::derive` returns `Default`, keeping its authored `height` / `max-height`).
+    #[inline]
+    pub(crate) fn skips_table_layout_styles(&self) -> bool {
+        self.is_fieldset()
+            || self.is_rendered_legend_candidate()
+            || crate::layout::multicol::uses_anonymous_content_box(self)
+            || self.element_data().is_some_and(|el| el.is_button_input())
     }
 
     /// pyro: whether this is a `<fieldset>` element (laid out by its own rules whatever its
