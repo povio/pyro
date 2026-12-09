@@ -263,9 +263,9 @@ fn build_windows(src: &Path, dir: &Path, args: &[String], stamp: &str, arch: &st
         configure.current_dir(dir).arg(format!("{src_posix}/configure")).args(args);
         run(&mut configure, dir, "configure")?;
 
-        let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
+        // Generate vpx.vcxproj and RTCD/config headers without running vpx.sln.mk's Debug/Release solution build.
         let mut make = Command::new(env::var("MAKE").unwrap_or_else(|_| "make".into()));
-        make.current_dir(dir).arg(format!("-j{jobs}"));
+        make.current_dir(dir).arg("vpx.vcxproj");
         make.env_remove("MAKEFLAGS").env_remove("MFLAGS").env_remove("MAKELEVEL");
         run(&mut make, dir, "make")?;
     }
@@ -279,8 +279,11 @@ fn build_windows(src: &Path, dir: &Path, args: &[String], stamp: &str, arch: &st
         .arg(&vcxproj)
         .arg("/p:Configuration=Release")
         .arg(format!("/p:Platform={platform}"))
+        .arg("/p:TrackFileAccess=false")
         .arg("/m")
-        .arg("/nologo");
+        .arg("/nologo")
+        .env_remove("CFLAGS")
+        .env_remove("CXXFLAGS");
     run(&mut msbuild, dir, "msbuild")?;
     // libvpx names the /MD static library `vpxmd.lib` under `<Platform>/Release/`.
     let produced = [
