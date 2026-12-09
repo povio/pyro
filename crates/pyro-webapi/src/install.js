@@ -1359,7 +1359,8 @@
   })();
 
   // HTML agent formalism: Window's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
-  if (typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') {
+  // DedicatedWorker and SharedWorker have [[CanBlock]] = true; ServiceWorker overrides it in worker_scope.rs.
+  if (typeof Window === 'function' && typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') {
     const TE = TypeError;
     defineProperty(Atomics, 'wait', {
       value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); },

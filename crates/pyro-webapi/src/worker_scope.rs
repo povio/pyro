@@ -1764,6 +1764,15 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
             }
             return;
         }
+        // A worker has no CSSStyleSheet: a CSS module fails synchronously before microtasks drain.
+        if let Some(err) = crate::module_script::disallowed(request.module_type(), false) {
+            if let Ok(s) = realm.scope() {
+                if let Err(err) = request.reject(&s, &err) {
+                    s.report_exception(&err);
+                }
+            }
+            return;
+        }
         let key = (url.clone(), request.module_type());
         {
             let mut in_flight = self.in_flight.borrow_mut();
@@ -2867,6 +2876,7 @@ impl JsClass for WorkerNavigator {
         def.getter("globalPrivacyControl", |s, _ua| Ok(s.boolean(false)));
         def.promise_method("setAppBadge", 0, |s, _ua, a| crate::window::set_app_badge(s, a));
         def.promise_method("clearAppBadge", 0, |s, _ua, _a| crate::window::resolved_undefined(s));
+        def.getter("wakeLock", |s, _ua| crate::wake_lock::wake_lock(s, &crate::target::page_of(s)?));
     }
 }
 
@@ -3091,6 +3101,13 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         }
         crate::storage_buckets::install_worker(s)?;
         // `[Exposed=(DedicatedWorker,SharedWorker,Window)]`.
+        if s.global_data::<DedicatedWorkerGlobalScope>().is_none() {
+            if let Some(class) = s.global().get_atom("WorkerNavigator")?.as_object() {
+                if let Some(proto) = class.get_atom("prototype")?.as_object() {
+                    proto.delete("wakeLock")?;
+                }
+            }
+        }
         if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
             crate::pressure::install_worker(s)?;
             crate::service_worker::install_worker_globals(s, page)?;
@@ -3105,6 +3122,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             proto.delete("deviceMemory")?;
             proto.delete("userAgentData")?;
             proto.delete("serviceWorker")?;
+            proto.delete("wakeLock")?;
         }
     }
     if !page.is_cross_origin_isolated() {
