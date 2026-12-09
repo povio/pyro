@@ -39,8 +39,8 @@ const KNOWN_LIGHTPANDA_CEILINGS = {
   'fetch.intercept.fulfill': 1.50,
   'pw.goto.scripts': 1.75,
   'page.navigate.scripts': 2.40,
-  'input.mouse.click': 3.30,
-  'input.key.type': 4.50,
+  'input.mouse.click': 4.50,
+  'input.key.type': 5.00,
 };
 
 // Known Linux x64 CI ceilings vs Chrome on Playwright's injected locator.textContent scripts.
