@@ -7028,7 +7028,7 @@ impl<'a> Writer<'a> {
 
             let _ = write!(
                 self.out,
-                "<g style=\"marker-start:none;marker-mid:none;marker-end:none;paint-order:normal;\" transform=\"translate({} {}) rotate({}) scale({}) translate({} {})\">",
+                "<g style=\"marker-start:none;marker-mid:none;marker-end:none;paint-order:normal;\" transform=\"translate({} {})\"><g transform=\"rotate({}) scale({}) translate({} {})\">",
                 num(v.x),
                 num(v.y),
                 num(rot_deg),
@@ -7154,7 +7154,7 @@ impl<'a> Writer<'a> {
             if clip_attr.is_some() {
                 self.out.push_str("</g>");
             }
-            self.out.push_str("</g></g>");
+            self.out.push_str("</g></g></g>");
         }
 
         if has_outer {

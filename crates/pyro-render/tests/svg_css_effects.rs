@@ -590,3 +590,73 @@ fn svg_text_shadow_paint_order_stroke_suppresses_fill_shadow() {
         "paint-order: normal should include fill in its shadow"
     );
 }
+
+#[test]
+fn marker_path_use_translation_matches_expanded_path() {
+    let render_full = |body: &str| {
+        let s = Snapshot {
+            html: format!("<!doctype html><style>body{{margin:0;background:white}}svg{{display:block}}</style>{body}"),
+            base_url: "http://test/".into(),
+            width: 500,
+            height: 200,
+            device_scale_factor: 1.0,
+            ..Default::default()
+        };
+        let fetcher: Arc<dyn Fetcher> = Arc::new(Resources);
+        Renderer::new().render(&s, Area::Viewport, Backend::Cpu, &fetcher).unwrap().0
+    };
+    let with_use = render_full(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="500" height="200">
+          <defs>
+            <marker id="mk" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+              <circle cx="5" cy="5" r="4" fill="black"/>
+            </marker>
+            <g id="g"><path d="M50,50 L150,50" stroke="blue" stroke-width="2" marker-start="url(#mk)" marker-end="url(#mk)"/></g>
+          </defs>
+          <use href="#g" transform="translate(240, 0)"/>
+        </svg>"##,
+    );
+    let direct = render_full(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="500" height="200">
+          <defs>
+            <marker id="mk" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+              <circle cx="5" cy="5" r="4" fill="black"/>
+            </marker>
+          </defs>
+          <g transform="translate(240, 0)">
+            <path d="M50,50 L150,50" stroke="blue" stroke-width="2" marker-start="url(#mk)" marker-end="url(#mk)"/>
+          </g>
+        </svg>"##,
+    );
+    assert_eq!(max_difference(&with_use, &direct, (0, 0, 500, 200)), 0);
+}
+
+#[test]
+fn text_decoration_underline_in_nested_svg_use_preserves_transform() {
+    let render_full = |body: &str| {
+        let s = Snapshot {
+            html: body.to_string(),
+            base_url: "http://test/".into(),
+            width: 200,
+            height: 120,
+            device_scale_factor: 1.0,
+            ..Default::default()
+        };
+        let fetcher: Arc<dyn Fetcher> = Arc::new(Resources);
+        Renderer::new().render(&s, Area::Viewport, Backend::Cpu, &fetcher).unwrap().0
+    };
+    let via_style = render_full(
+        r##"<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg">
+          <style>text { text-decoration: underline; }</style>
+          <defs><svg id="p" viewBox="-10 -10 420 420"><text y="300" font-family="sans-serif" font-size="200" fill="blue">test</text></svg></defs>
+          <use href="#p" width="50" height="50" x="50"/>
+        </svg>"##,
+    );
+    let inline = render_full(
+        r##"<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg">
+          <defs><svg id="p" viewBox="-10 -10 420 420"><text y="300" font-family="sans-serif" font-size="200" fill="blue" style="text-decoration: underline">test</text></svg></defs>
+          <use href="#p" width="50" height="50" x="50"/>
+        </svg>"##,
+    );
+    assert_eq!(max_difference(&via_style, &inline, (0, 0, 200, 120)), 0);
+}
