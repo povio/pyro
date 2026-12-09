@@ -4276,7 +4276,11 @@ fn move_caret_vertically(page: &Rc<PageDom>, el: NodeId, up: bool, extend: bool)
         (true, false) => (s, caret),
     };
     let _ = dom.set_selection_range(el, ns as u32, ne as u32);
+    let scrolled = page.layout.borrow_mut().scroll_control_caret_into_view(&dom, el, caret as u32);
     drop(dom);
+    if scrolled {
+        crate::layout_api::fire_scroll(page, Some(el));
+    }
     crate::editing::queue_control_selectionchange(page, el);
 }
 
@@ -4311,7 +4315,11 @@ fn move_caret(page: &Rc<PageDom>, el: NodeId, key: &str, extend: bool) {
         (caret, caret)
     };
     let _ = dom.set_selection_range(el, ns, ne);
+    let scrolled = page.layout.borrow_mut().scroll_control_caret_into_view(&dom, el, caret);
     drop(dom);
+    if scrolled {
+        crate::layout_api::fire_scroll(page, Some(el));
+    }
     crate::editing::queue_control_selectionchange(page, el);
 }
 

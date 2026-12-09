@@ -622,6 +622,11 @@ pub(crate) fn control_move(page: &Rc<PageDom>, el: NodeId, forward: bool, gran: 
         } else {
             let _ = dom.set_selection_range(el, caret, caret);
         }
+        let scrolled = page.layout.borrow_mut().scroll_control_caret_into_view(&dom, el, caret);
+        drop(dom);
+        if scrolled {
+            crate::layout_api::fire_scroll(page, Some(el));
+        }
     }
     editing::queue_control_selectionchange(page, el);
 }

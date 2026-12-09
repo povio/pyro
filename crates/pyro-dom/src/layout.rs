@@ -2134,6 +2134,66 @@ impl Layout {
         rects
     }
 
+    /// Scrolls `el` (`<input>` or `<textarea>`) so the caret at UTF-16 offset `caret` is visible.
+    /// Returns `true` if the scroll offset changed.
+    pub fn scroll_control_caret_into_view(&mut self, dom: &Dom, el: NodeId, caret: u32) -> bool {
+        let Some(el_rect) = self.client_rect(dom, el) else { return false };
+        let (ox, oy) = self.content_offset(dom, el).unwrap_or((0.0, 0.0));
+        let Some((cw, ch)) = self.content_size(dom, el) else { return false };
+        let rects = self.value_range_rects(dom, el, caret, caret);
+        let Some(caret_rect) = rects.first() else { return false };
+        let mut cx = caret_rect.x - (el_rect.x + ox);
+        let cy = caret_rect.y - (el_rect.y + oy);
+        let is_textarea = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea");
+        if is_textarea && self.scroll_extent(dom, el, Axis::Width).is_some_and(|e| e > 0.0) {
+            if let Ok(value) = dom.value(el) {
+                let mut pos = 0u32;
+                for line in value.split('\n') {
+                    let line_u16: u32 = line.chars().map(|c| c.len_utf16() as u32).sum();
+                    if caret <= pos + line_u16 {
+                        let target = caret - pos;
+                        let mut seen = 0u32;
+                        let mut at = line.len();
+                        for (i, c) in line.char_indices() {
+                            if seen >= target {
+                                at = i;
+                                break;
+                            }
+                            seen += c.len_utf16() as u32;
+                        }
+                        let size = self.style.computed_font_size(dom, Some(el));
+                        let weight = self
+                            .style
+                            .stylo_style(dom, el)
+                            .map(|s| s.get_font().font_weight.value())
+                            .filter(|w| w.fract() == 0.0)
+                            .map_or(400, |w| w as u16);
+                        cx = crate::text_metrics::text_width(&line[..at], size, weight);
+                        break;
+                    }
+                    pos += line_u16 + 1;
+                }
+            }
+        }
+        let (sl, st) = self.scroll_position(Some(el));
+        let mut left = None;
+        if cx < sl as f64 {
+            left = Some(cx.floor() as i32);
+        } else if cx > sl as f64 + cw {
+            left = Some((cx - cw).ceil() as i32);
+        }
+        let mut top = None;
+        if cy < st as f64 {
+            top = Some(cy.floor() as i32);
+        } else if cy + caret_rect.height > st as f64 + ch {
+            top = Some((cy + caret_rect.height - ch).ceil() as i32);
+        }
+        if left.is_none() && top.is_none() {
+            return false;
+        }
+        self.element_scroll_to(dom, el, left, top)
+    }
+
     /// `scrollExtent` (Element.zig:1845-1858): how far `el` scrolls on
     /// `axis`; `None` for the root containers (the window scrolls).
     /// Whether `el` is a scroll container on `axis` (clips overflow without `overflow: clip`, or is a
