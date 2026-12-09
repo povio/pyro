@@ -1932,21 +1932,35 @@
               break;
             }
           }
+          const uSpan = uMax - uMin, vSpan = vMax - vMin;
+          const samples = (uSpan * tw > dw || vSpan * th > dh) ? 4 : 1;
           for (let y = 0; y < dh; y++) {
-            const fy = Math.max(0, Math.min(th - 1, (vMin + ((y + 0.5) / dh) * (vMax - vMin)) * th - 0.5));
-            const y0 = Math.floor(fy), y1 = Math.min(th - 1, y0 + 1), wy = fy - y0;
+            const v0 = vMin + (y / dh) * vSpan, v1 = vMin + ((y + 1) / dh) * vSpan;
             for (let x = 0; x < dw; x++) {
-              const fx = Math.max(0, Math.min(tw - 1, (uMin + ((x + 0.5) / dw) * (uMax - uMin)) * tw - 0.5));
-              const x0 = Math.floor(fx), x1 = Math.min(tw - 1, x0 + 1), wx = fx - x0;
-              const i00 = (y0 * tw + x0) * 4, i10 = (y0 * tw + x1) * 4;
-              const i01 = (y1 * tw + x0) * 4, i11 = (y1 * tw + x1) * 4;
+              const u0 = uMin + (x / dw) * uSpan, u1 = uMin + ((x + 1) / dw) * uSpan;
               const di = (y * dw + x) * 4;
-              for (let c = 0; c < 4; c++) {
-                if (!cm[c]) continue;
-                const top = src[i00 + c] * (1 - wx) + src[i10 + c] * wx;
-                const bot = src[i01 + c] * (1 - wx) + src[i11 + c] * wx;
-                dst[di + c] = Math.round(top * (1 - wy) + bot * wy);
+              let r = 0, g = 0, b = 0, a = 0;
+              for (let sy = 0; sy < samples; sy++) {
+                const v = v0 + ((sy + 0.5) / samples) * (v1 - v0);
+                const fy = Math.max(0, Math.min(th - 1, v * th - 0.5));
+                const y0 = Math.floor(fy), y1 = Math.min(th - 1, y0 + 1), wy = fy - y0;
+                for (let sx = 0; sx < samples; sx++) {
+                  const u = u0 + ((sx + 0.5) / samples) * (u1 - u0);
+                  const fx = Math.max(0, Math.min(tw - 1, u * tw - 0.5));
+                  const x0 = Math.floor(fx), x1 = Math.min(tw - 1, x0 + 1), wx = fx - x0;
+                  const i00 = (y0 * tw + x0) * 4, i10 = (y0 * tw + x1) * 4;
+                  const i01 = (y1 * tw + x0) * 4, i11 = (y1 * tw + x1) * 4;
+                  r += (src[i00] * (1 - wx) + src[i10] * wx) * (1 - wy) + (src[i01] * (1 - wx) + src[i11] * wx) * wy;
+                  g += (src[i00 + 1] * (1 - wx) + src[i10 + 1] * wx) * (1 - wy) + (src[i01 + 1] * (1 - wx) + src[i11 + 1] * wx) * wy;
+                  b += (src[i00 + 2] * (1 - wx) + src[i10 + 2] * wx) * (1 - wy) + (src[i01 + 2] * (1 - wx) + src[i11 + 2] * wx) * wy;
+                  a += (src[i00 + 3] * (1 - wx) + src[i10 + 3] * wx) * (1 - wy) + (src[i01 + 3] * (1 - wx) + src[i11 + 3] * wx) * wy;
+                }
               }
+              const n = samples * samples;
+              if (cm[0]) dst[di] = Math.round(r / n);
+              if (cm[1]) dst[di + 1] = Math.round(g / n);
+              if (cm[2]) dst[di + 2] = Math.round(b / n);
+              if (cm[3]) dst[di + 3] = Math.round(a / n);
             }
           }
         } else if (!usesTex && mode === GL_CONSTS.TRIANGLES) {

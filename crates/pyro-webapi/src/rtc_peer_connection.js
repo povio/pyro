@@ -1595,7 +1595,7 @@
       maxMbs > 0 ? maxMbs : (base ? base[1] : Infinity),
     ];
   };
-  const scaledDims = (w, h, enc, codec) => {
+  const scaledDims = (w, h, enc, codec, degradation = undefined) => {
     let tw = w || 640, th = h || 480;
     if (enc) {
       if (enc.scaleResolutionDownTo) {
@@ -1611,6 +1611,11 @@
       } else if (enc.scaleResolutionDownBy && enc.scaleResolutionDownBy > 1) {
         tw = MathC.max(1, MathC.floor(tw / enc.scaleResolutionDownBy));
         th = MathC.max(1, MathC.floor(th / enc.scaleResolutionDownBy));
+      }
+      if (degradation === 'maintain-framerate' && typeof enc.maxBitrate === 'number' && enc.maxBitrate > 0 && enc.maxBitrate < 576000) {
+        const r = MathC.sqrt(enc.maxBitrate / 576000);
+        tw = MathC.max(16, MathC.floor((tw * r) / 2) * 2);
+        th = MathC.max(16, MathC.floor((th * r) / 2) * 2);
       }
     }
     const cap = h264LevelCap(codec);
@@ -3310,7 +3315,10 @@
             if (enc.active === false) continue;
             const st = T.sender.encStats[i];
             const pkts = T.kind === 'video' ? 3 : 2;
-            const bytes = T.kind === 'video' ? 3600 : 320;
+            let bytes = T.kind === 'video' ? 3600 : 320;
+            if (typeof enc.maxBitrate === 'number') {
+              bytes = MathC.max(0, MathC.min(bytes, MathC.floor(enc.maxBitrate / 160)));
+            }
             let frames = T.kind === 'video' ? 2 : 0;
             if (T.kind === 'video' && typeof enc.maxFramerate === 'number') {
               if (enc.maxFramerate <= 0) {
@@ -3338,6 +3346,12 @@
               RT.receiver.inStats.packets += pkts;
               RT.receiver.inStats.bytes += bytes;
               RT.receiver.inStats.frames += frames;
+              if (T.kind === 'video') {
+                const tsSet = T.sender.track && T.sender.track.getSettings ? T.sender.track.getSettings() : {};
+                const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, enc, (T.currentCodecs && T.currentCodecs[0]) || null, T.sender.degradation);
+                RT.receiver.inStats.width = fw;
+                RT.receiver.inStats.height = fh;
+              }
               const jbTarget = (RT.receiver.jitterBufferTarget !== null && RT.receiver.jitterBufferTarget !== undefined ? RT.receiver.jitterBufferTarget : 20) / 1000;
               const emitted = T.kind === 'video' ? frames : 1920;
               RT.receiver.inStats.jbEmitted = (RT.receiver.inStats.jbEmitted || 0) + emitted;
@@ -4693,7 +4707,7 @@
               outObj.psnrSum = { y: 40.0 * fc, u: 42.0 * fc, v: 42.0 * fc };
             }
             const tsSet = tr.sender.track && tr.sender.track.getSettings ? tr.sender.track.getSettings() : {};
-            const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, encs[i], (tr.currentCodecs && tr.currentCodecs[0]) || null);
+            const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, encs[i], (tr.currentCodecs && tr.currentCodecs[0]) || null, tr.sender.degradation);
             outObj.frameWidth = fw;
             outObj.frameHeight = fh;
           }
@@ -4768,8 +4782,8 @@
             inObj.corruptionMeasurements = st.frames;
           }
           const rs = tr.receiver.source && tr.receiver.source.settings ? tr.receiver.source.settings() : {};
-          inObj.frameWidth = rs.width || 640;
-          inObj.frameHeight = rs.height || 480;
+          inObj.frameWidth = st.width || rs.width || 640;
+          inObj.frameHeight = st.height || rs.height || 480;
         } else {
           const sampleDur = st.samplesDuration || 0.04;
           const samples = MathC.max(960, MathC.floor(sampleDur * 48000));
