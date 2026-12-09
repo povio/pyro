@@ -5724,11 +5724,63 @@ pub(crate) struct TextDrag {
 /// node `selectstart` targets: the text when the point is on it, else the
 /// element. An element without visible text under it is its own caret
 /// position (offset 0), as in Chromium.
+fn rect_gap(p: f64, lo: f64, len: f64) -> f64 {
+    if p < lo { lo - p } else if p > lo + len { p - lo - len } else { 0.0 }
+}
+
+fn img_caret_in(page: &PageDom, dom: &pyro_dom::Dom, target: NodeId, m: &MouseInput, selectable: bool) -> Option<((NodeId, u32), NodeId)> {
+    let layout = page.layout();
+    let is_img = |n: NodeId| {
+        dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
+            && (!selectable || !layout.user_select_none(dom, n))
+    };
+    let mut best: Option<((f64, f64), (NodeId, u32), NodeId)> = None;
+    for node in dom.descendants(target).into_iter().flatten() {
+        if !is_img(node) {
+            continue;
+        }
+        let rect = layout.bounding_client_rect(dom, node);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            continue;
+        }
+        let (Ok(Some(parent)), Ok(index)) = (dom.parent(node), dom.index_in_parent(node)) else {
+            continue;
+        };
+        let key = (rect_gap(m.y, rect.y, rect.height), rect_gap(m.x, rect.x, rect.width));
+        if best.as_ref().is_none_or(|b| key < b.0) {
+            let off = if m.x >= rect.x + rect.width / 2.0 { index + 1 } else { index };
+            best = Some((key, (parent, off), node));
+        }
+    }
+    best.map(|(_, pt, node)| (pt, node))
+}
+
 fn caret_in(page: &Rc<PageDom>, target: NodeId, m: &MouseInput, selectable: bool) -> ((NodeId, u32), NodeId) {
     let dom = page.dom.borrow();
     let layout = page.layout();
     let filter = |n: NodeId| !selectable || !layout.user_select_none(&dom, n);
-    match layout.caret_from_point(&dom, target, m.x, m.y, &filter) {
+    let text_hit = layout.caret_from_point(&dom, target, m.x, m.y, &filter);
+    if let Some((node, offset, true)) = text_hit {
+        return ((node, offset), node);
+    }
+    if let Some((pt, img)) = img_caret_in(page, &dom, target, m, selectable) {
+        let use_img = match text_hit {
+            None => true,
+            Some((text_node, _, false)) => {
+                let img_rect = layout.bounding_client_rect(&dom, img);
+                let text_rect = layout.text_rect(&dom, text_node);
+                text_rect.is_none_or(|tr| {
+                    (rect_gap(m.y, img_rect.y, img_rect.height), rect_gap(m.x, img_rect.x, img_rect.width))
+                        <= (rect_gap(m.y, tr.y, tr.height), rect_gap(m.x, tr.x, tr.width))
+                })
+            }
+            Some((_, _, true)) => false,
+        };
+        if use_img {
+            return (pt, img);
+        }
+    }
+    match text_hit {
         Some((node, offset, on_text)) => ((node, offset), if on_text { node } else { target }),
         None => ((target, 0), target),
     }
