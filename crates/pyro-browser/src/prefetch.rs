@@ -1200,6 +1200,7 @@ mod tests {
                 action: Action::Prefetch,
                 url: Url::parse(&format!("https://a.test/{}#f", i % 70_000)).unwrap(),
                 eagerness: Eagerness::Immediate,
+                declared_eagerness: Eagerness::Immediate,
                 referrer_policy: None,
                 tag: Some("t".into()),
                 set_tag: None,

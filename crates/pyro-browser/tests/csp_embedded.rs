@@ -297,6 +297,7 @@ fn the_required_policy_is_snapshot_when_the_navigation_starts() {
             content_dpr: None,
             cors_same_origin: false,
             connection_allowlist: None,
+            multipart_boundary: None,
             link_fetches: Vec::new(),
             integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
