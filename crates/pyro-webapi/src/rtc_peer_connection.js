@@ -1316,7 +1316,7 @@
           if (S.kind === 'video' && merged.scaleResolutionDownBy === undefined) merged.scaleResolutionDownBy = keep.scaleResolutionDownBy === undefined ? 1 : keep.scaleResolutionDownBy;
           S.encodings[i] = merged;
         });
-        void T;
+        syncMediaTracks(S.P);
         return new PromiseC((resolve) => task(resolve));
       } catch (e) {
         return PromiseC.reject(e);

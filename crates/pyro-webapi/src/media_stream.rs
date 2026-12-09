@@ -84,6 +84,7 @@ struct SharedSourceInner {
     ended: bool,
     live_count: usize,
     watchers: Vec<WatcherEntry>,
+    latest_frame: Option<(u64, u32, u32, Arc<[u8]>)>,
 }
 
 pub(crate) struct SharedTrackSource {
@@ -125,6 +126,7 @@ impl SharedTrackSource {
                 ended,
                 live_count: 0,
                 watchers: Vec::new(),
+                latest_frame: None,
             }),
         });
         SHARED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).insert(id, src.clone());
@@ -505,6 +507,47 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("setSourceSize", set_source_size.value())?;
+    let set_source_frame = s.function("setSourceFrame", |s, _, a| {
+        let id = a.get(0).to_number()? as u64;
+        let w = a.get(1).to_number()? as u32;
+        let h = a.get(2).to_number()? as u32;
+        let data_val = a.get(3);
+        let bytes = crate::encoding::buffer_source_bytes(s, data_val)?.unwrap_or_default();
+        let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if w == 0 || h == 0 || bytes.len() != expected {
+            return Ok(s.undefined());
+        }
+        if let Some(src) = SharedTrackSource::get(id) {
+            src.width.store(w, Ordering::Relaxed);
+            src.height.store(h, Ordering::Relaxed);
+            let mut g = src.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = g.latest_frame.as_ref().map_or(1, |f| f.0 + 1);
+            g.latest_frame = Some((seq, w, h, Arc::from(bytes)));
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("setSourceFrame", set_source_frame.value())?;
+    let get_source_frame = s.function("getSourceFrame", |s, _, a| {
+        let id = a.get(0).to_number()? as u64;
+        let Some(src) = SharedTrackSource::get(id) else {
+            return Ok(s.null());
+        };
+        let frame = {
+            let g = src.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.latest_frame.clone()
+        };
+        let Some((seq, w, h, bytes)) = frame else {
+            return Ok(s.null());
+        };
+        let obj = s.object();
+        obj.set_atom("seq", s.number(seq as f64))?;
+        obj.set_atom("width", s.number(w as f64))?;
+        obj.set_atom("height", s.number(h as f64))?;
+        let arr = s.uint8_array(&bytes)?;
+        obj.set_atom("data", arr.value())?;
+        Ok(obj.value())
+    })?;
+    native.set_atom("getSourceFrame", get_source_frame.value())?;
     let source_live_delta = s.function("sourceLiveDelta", |s, _, a| {
         let id = a.get(0).to_number()? as u64;
         let delta = a.get(1).to_number()? as i32;

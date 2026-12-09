@@ -643,14 +643,55 @@
       native.unsubscribeSource(st.source.sharedId, subId, true);
     }
   };
+  const pushSharedFrame = (source, bitmap) => {
+    if (!source.sharedId || !bitmap || !bitmap.width || !bitmap.height) return;
+    try {
+      const data = toRGBA(bitmap);
+      if (data) native.setSourceFrame(source.sharedId, data.width, data.height, new Uint8Array(data.data.buffer, data.data.byteOffset, data.data.byteLength));
+    } catch (e) {
+      /* ignore */
+    }
+  };
   const ensureSharedSource = (source, st) => {
     if (source.sharedId) return source.sharedId;
-    const w = (st && st.settings && st.settings.width) || 640;
-    const h = (st && st.settings && st.settings.height) || 480;
+    const sSettings = (source.settings ? source.settings() : null) || (st && st.settings) || {};
+    const w = sSettings.width || 640;
+    const h = sSettings.height || 480;
     const muted = !!(source.muted || (st && st.muted));
     const ended = source.tracks.size === 0 && st && st.readyState === 'ended';
     source.sharedId = native.createSharedSource(w, h, muted, ended);
     for (const tr of source.tracks) subscribeTrack(tr);
+    if (source.log && source.log.length) {
+      pushSharedFrame(source, source.log[source.log.length - 1].bitmap);
+    } else if (source.kind === 'video' && !source.log && source.pullFrame && !source.sharedPump) {
+      const pullAndPush = () => {
+        if (!source.sharedId) return;
+        let p = null;
+        try {
+          p = source.pullFrame(source.settings ? source.settings() : sSettings, st);
+        } catch (e) {
+          p = null;
+        }
+        if (!p) return;
+        PromiseC.resolve(p).then((bmp) => {
+          if (!bmp) return;
+          try {
+            pushSharedFrame(source, bmp);
+          } finally {
+            if (bmp.close) bmp.close();
+          }
+        }, () => {});
+      };
+      pullAndPush();
+      source.sharedPump = setInterval(() => {
+        if (!source.sharedId || source.tracks.size === 0) {
+          clearInterval(source.sharedPump);
+          source.sharedPump = 0;
+          return;
+        }
+        pullAndPush();
+      }, 30);
+    }
     return source.sharedId;
   };
   const endTrack = (st, byUser) => {
@@ -2223,6 +2264,7 @@
   class VideoTrackGenerator {
     constructor() {
       const source = generatorSource('video');
+      source.isGenerator = true;
       source.muted = false;
       const track = createTrack(MediaStreamTrack, 'video', source, {});
       const st = tracks.get(track);
@@ -2246,7 +2288,10 @@
             log.push({ seq: ++source.seq, bitmap });
             while (log.length > FRAME_LOG) log.shift().bitmap.close();
             st.settings = { width: bitmap.width, height: bitmap.height, aspectRatio: bitmap.height ? bitmap.width / bitmap.height : 0 };
-            if (source.sharedId) native.setSourceSize(source.sharedId, bitmap.width, bitmap.height);
+            if (source.sharedId) {
+              native.setSourceSize(source.sharedId, bitmap.width, bitmap.height);
+              pushSharedFrame(source, bitmap);
+            }
           } finally {
             chunk.close();
           }
@@ -2533,11 +2578,11 @@
     return [audio, video, w, h];
   };
 
-  const sharedSourceOf = (kind, label, settingsObj, capsObj, sharedId, initW, initH, isDevice, isDisplay, muted) => {
+  const sharedSourceOf = (kind, label, settingsObj, capsObj, sharedId, initW, initH, isDevice, isDisplay, muted, isGenerator) => {
     let w = initW || settingsObj.width || 640;
     let h = initH || settingsObj.height || 480;
     const source = {
-      kind, label, tracks: new Set(), sharedId, muted: !!muted,
+      kind, label, tracks: new Set(), sharedId, muted: !!muted, isGenerator: !!isGenerator,
       device: isDevice ? { kind: kind === 'video' ? 'videoinput' : 'audioinput', label } : undefined,
       display: isDisplay,
       frameRate: settingsObj.frameRate || NATIVE_FPS,
@@ -2547,6 +2592,18 @@
     };
     if (kind === 'video') {
       source.pullFrame = (s) => {
+        const f = native.getSourceFrame(sharedId);
+        if (f && f.width && f.height && f.data) {
+          w = f.width;
+          h = f.height;
+          settingsObj.width = f.width;
+          settingsObj.height = f.height;
+          const c = new OffscreenCanvas(f.width, f.height);
+          const ctx = c.getContext('2d');
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(f.data), f.width, f.height), 0, 0);
+          return resolve(c.transferToImageBitmap());
+        }
+        if (isGenerator) return null;
         const fw = (s && s.width) || w;
         const fh = (s && s.height) || h;
         const c = new OffscreenCanvas(MathC.max(1, fw), MathC.max(1, fh));
@@ -2593,10 +2650,11 @@
       readyState: st.readyState,
       contentHint: st.contentHint,
       constraints: st.constraints,
-      settings: st.settings,
+      settings: st.source.settings ? O.assign({}, st.settings, st.source.settings()) : st.settings,
       capabilities: st.source.capabilities(),
       isDevice: !!st.source.device,
       isDisplay: !!st.source.display,
+      isGenerator: !!(st.source.isGenerator || st.source.senderTrack !== undefined),
     });
     return [meta, sharedId, st.readyState === 'live'];
   };
@@ -2604,7 +2662,7 @@
     const m = JSON.parse(metaJson);
     const ended = m.readyState === 'ended' || !!sourceEnded;
     const muted = ended ? m.muted : (m.muted || !!sourceMuted);
-    const source = sharedSourceOf(m.kind, m.label, m.settings, m.capabilities, sharedId, w, h, m.isDevice, m.isDisplay, sourceMuted);
+    const source = sharedSourceOf(m.kind, m.label, m.settings, m.capabilities, sharedId, w, h, m.isDevice, m.isDisplay, sourceMuted, m.isGenerator);
     return createTrack(MediaStreamTrack, m.kind, source, {
       id: m.id,
       label: m.label,
