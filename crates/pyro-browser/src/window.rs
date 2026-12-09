@@ -1478,6 +1478,10 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering" Step 10: evaluate media queries and report changes,
     // after Step 9 scroll steps and before Step 11 animations.
     pyro_webapi::PageDom::run_pending_media_queries();
+    w.target.page.flush_media_query_changes();
+    for frame in &frame_tree_extra {
+        frame.flush_media_query_changes();
+    }
     w.target.page.process_container_queries();
     for frame in &frame_tree_extra {
         frame.process_container_queries();

@@ -2276,7 +2276,12 @@ impl JsClass for MediaQueryList {
     fn define(def: &mut ClassDef<Self>) {
         def.upcast(|d: &MqlData| &d.target);
         def.getter("media", |s, m| Ok(s.string(&m.media)));
-        def.getter("matches", |s, m| Ok(s.boolean(m.target.page.layout().style().matches_media_list(&m.query))));
+        def.getter("matches", |s, m| {
+            let dom = m.target.page.dom.borrow();
+            let layout = m.target.page.layout();
+            layout.style().sync_page_color_scheme(&dom);
+            Ok(s.boolean(layout.style().matches_media_list(&m.query)))
+        });
         // Legacy aliases of addEventListener/removeEventListener('change').
         def.method("addListener", 1, |s, m, a| {
             a.require(1, "MediaQueryList.addListener")?;
@@ -2310,7 +2315,12 @@ pub fn match_media<'s>(s: &Scope<'s>, page: &Rc<PageDom>, query: String) -> JsRe
     let key = target.wrapper_identity();
     let query = Rc::new(pyro_dom::cssom::MediaQueryList::parse(&query));
     let media = query.media();
-    let last = page.layout().style().matches_media_list(&query);
+    let last = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        layout.style().sync_page_color_scheme(&dom);
+        layout.style().matches_media_list(&query)
+    };
     page.media_queries.borrow_mut().push(MediaQueryEntry {
         target: target.key,
         query: query.clone(),

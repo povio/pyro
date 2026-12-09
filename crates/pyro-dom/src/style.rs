@@ -919,7 +919,9 @@ struct Stamp {
 pub struct StyleEngine {
     doc: NodeId,
     viewport: Viewport,
-    media_device: std::cell::OnceCell<style::device::Device>,
+    media_device: std::cell::RefCell<Option<style::device::Device>>,
+    page_color_scheme: std::cell::Cell<style::values::specified::color::ColorSchemeFlags>,
+    color_scheme_dom_version: std::cell::Cell<Option<u64>>,
     sheets: Vec<Sheet>,
     /// pyro: the URL of the response each `<link>`'s sheet text came from (after redirects):
     /// its URLs resolve against it, in the renderer too ([`StyleEngine::sheet_url`]).
@@ -1030,6 +1032,8 @@ impl StyleEngine {
             doc,
             viewport,
             media_device: Default::default(),
+            page_color_scheme: std::cell::Cell::new(style::values::specified::color::ColorSchemeFlags::empty()),
+            color_scheme_dom_version: std::cell::Cell::new(None),
             sheets: Vec::new(),
             popover_open: FxHashSet::default(),
             sheet_urls: rustc_hash::FxHashMap::default(),
@@ -1913,24 +1917,44 @@ impl StyleEngine {
     /// next query (CDP `Emulation.setDeviceMetricsOverride`).
     pub fn set_viewport(&mut self, viewport: Viewport) {
         if viewport != self.viewport {
-            self.media_device.take();
+            self.media_device.borrow_mut().take();
             self.viewport = viewport;
             self.invalidate();
         }
     }
 
+    pub fn sync_page_color_scheme(&self, dom: &Dom) -> bool {
+        let ver = dom.version();
+        if self.color_scheme_dom_version.get() == Some(ver) {
+            return false;
+        }
+        self.color_scheme_dom_version.set(Some(ver));
+        let flags = dom.page_color_scheme(self.doc);
+        if flags != self.page_color_scheme.get() {
+            self.page_color_scheme.set(flags);
+            self.media_device.borrow_mut().take();
+            return true;
+        }
+        false
+    }
+
     /// The app units per device pixel of this viewport's Stylo device (the unit a border-like
     /// width snaps to, `snap_as_border_width`).
     pub fn app_units_per_device_pixel(&self) -> i32 {
-        self.media_device.get_or_init(|| crate::picture::sizes_device(&self.viewport)).app_units_per_device_pixel()
+        self.device().app_units_per_device_pixel()
     }
 
     pub fn matches_media_list(&self, list: &crate::cssom::MediaQueryList) -> bool {
-        list.matches(self.device())
+        list.matches(&*self.device())
     }
 
-    pub fn device(&self) -> &style::device::Device {
-        self.media_device.get_or_init(|| crate::picture::sizes_device(&self.viewport))
+    pub fn device(&self) -> std::cell::Ref<'_, style::device::Device> {
+        if self.media_device.borrow().is_none() {
+            let mut device = crate::picture::sizes_device(&self.viewport);
+            device.set_page_color_scheme(self.page_color_scheme.get());
+            *self.media_device.borrow_mut() = Some(device);
+        }
+        std::cell::Ref::map(self.media_device.borrow(), |opt| opt.as_ref().unwrap())
     }
 
     pub fn match_media(&self, query: &str) -> bool {
@@ -3007,9 +3031,9 @@ impl StyleEngine {
 
         let unit = LengthUnit::from_str(unit).expect("validated SVG relative length unit");
         let computed = el.and_then(|el| self.stylo_style(dom, el));
-        let device = self.media_device.get_or_init(|| crate::picture::sizes_device(&self.viewport));
+        let device = self.device();
         let style = computed.as_deref().unwrap_or_else(|| device.default_computed_values());
-        let builder = StyleBuilder::for_derived_style(device, None, style, None);
+        let builder = StyleBuilder::for_derived_style(&device, None, style, None);
         let mut conditions = RuleCacheConditions::default();
         let mut caches = TreeCountingCaches::default();
         let context = Context::new_for_animation(

@@ -4518,7 +4518,12 @@ impl PageDom {
     /// the targets whose `matches` flipped, with the query text and the new
     /// value, for the embedder to fire `change` at (`fire_media_query_change`).
     pub fn media_query_changes(&self) -> Vec<(TargetKey, String, bool)> {
+        if self.media_queries.borrow().is_empty() {
+            return Vec::new();
+        }
+        let dom = self.dom.borrow();
         let layout = self.layout();
+        layout.style().sync_page_color_scheme(&dom);
         let mut out = Vec::new();
         for entry in self.media_queries.borrow().iter() {
             let now = layout.style().matches_media_list(&entry.query);
@@ -4527,6 +4532,16 @@ impl PageDom {
             }
         }
         out
+    }
+
+    /// Evaluates live `MediaQueryList`s for this page and fires `change` events if any flipped.
+    pub fn flush_media_query_changes(self: &Rc<Self>) {
+        if self.is_disposed() || self.media_queries.borrow().is_empty() {
+            return;
+        }
+        for (target, query, matches) in self.media_query_changes() {
+            self.fire_media_query_change(target, &query, matches);
+        }
     }
 
     /// Fires a trusted `change` (MediaQueryListEvent) at a `MediaQueryList`
@@ -4932,6 +4947,14 @@ impl PageDom {
         // pyro: and the `on*` attributes the parser made, under a policy ([`crate::handlers::drain_inline_checked`]).
         crate::handlers::drain_inline_checked(self);
         self.flush_body_background();
+        if !self.media_queries.borrow().is_empty() {
+            let changed = self.dom.try_borrow().is_ok_and(|dom| {
+                self.layout.try_borrow().is_ok_and(|layout| layout.style().sync_page_color_scheme(&dom))
+            });
+            if changed {
+                crate::perf::timeline::request_rendering(self);
+            }
+        }
         // The DOM as this checkpoint saw it (the checkpoint's idle check
         // asks first, so asking does not consume a change).
         if let Ok(dom) = self.dom.try_borrow() {

@@ -10307,7 +10307,7 @@ impl Layout {
         let device = self.style.device();
         list.conditions()
             .iter()
-            .any(|c| c.matches_computed_ancestors(device, ancestors.iter().cloned()))
+            .any(|c| c.matches_computed_ancestors(&device, ancestors.iter().cloned()))
     }
 }
 
