@@ -79,7 +79,6 @@ impl BlockFormattingContext {
             #[cfg(feature = "float_layout")]
             top_adjoining_floats: None,
             trims_block_end: false,
-            incoming_margin: CollapsibleMarginSet::ZERO,
         }
     }
 }
@@ -139,26 +138,11 @@ pub struct BlockContext<'bfc> {
     /// edge (`margin-trim: block-end` on it or on an ancestor whose block-end margin trimming
     /// reaches this block; see [`Self::set_trims_block_end`]).
     trims_block_end: bool,
-    /// pyro: the collapsed margin already included in `y_offset` for this block's own top margin
-    /// collapsing with its ancestor chain (so children collapsing with it subtract it from their
-    /// own collapsed margin when estimating positions and float clearance thresholds).
-    incoming_margin: CollapsibleMarginSet,
 }
 
 impl BlockContext<'_> {
     /// Create a sub-`BlockContext` for a child block node
     pub fn sub_context(&mut self, additional_y_offset: f32, insets: FloatInsets) -> BlockContext<'_> {
-        self.sub_context_with_margin(additional_y_offset, insets, CollapsibleMarginSet::ZERO)
-    }
-
-    /// Create a sub-`BlockContext` for a child block node, tracking the collapsed margin already
-    /// folded into `additional_y_offset`.
-    pub fn sub_context_with_margin(
-        &mut self,
-        additional_y_offset: f32,
-        insets: FloatInsets,
-        incoming_margin: CollapsibleMarginSet,
-    ) -> BlockContext<'_> {
         let insets = self.insets + insets;
         BlockContext {
             bfc: self.bfc,
@@ -174,7 +158,6 @@ impl BlockContext<'_> {
             #[cfg(feature = "float_layout")]
             top_adjoining_floats: None,
             trims_block_end: false,
-            incoming_margin,
         }
     }
 
@@ -2600,11 +2583,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     }
 
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
-    let incoming_margin = if own_margins_collapse_with_children.start {
-        block_ctx.incoming_margin
-    } else {
-        CollapsibleMarginSet::ZERO
-    };
     let mut inflow_overflow_rect = Rect::ZERO;
     let mut committed_y_offset = resolved_content_box_inset.top;
     let mut y_offset_for_absolute = resolved_content_box_inset.top;
@@ -3126,16 +3104,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             #[cfg(feature = "float_layout")]
             let clear_threshold = {
                 let clear_y = committed_y_offset
-                    + if is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start {
-                        let resolved_incoming = incoming_margin.resolve();
-                        incoming_margin
-                            .collapse_with_set(active_collapsible_margin_set)
-                            .collapse_with_margin(item_non_auto_margin.top)
-                            .resolve()
-                            - resolved_incoming
-                    } else {
-                        active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve()
-                    };
+                    + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
                 block_ctx.cleared_threshold_before(item.clear, block_ctx.fragmentainer_end(clear_y))
             };
             // pyro: whether a float placed before the item adjoins the strut its top margin would
@@ -3166,28 +3135,14 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
 
                 // Compute child layout. The child's position is estimated from its top margin collapsed with
                 // the preceding margins (the child's own collapsed-through margins are not yet known).
-                let escapes_top = is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start;
-                let (estimated_y, child_incoming_margin) = if escapes_top {
-                    let collapsed = incoming_margin
-                        .collapse_with_set(active_collapsible_margin_set)
-                        .collapse_with_margin(item_non_auto_margin.top);
-                    (committed_y_offset + (collapsed.resolve() - incoming_margin.resolve()), collapsed)
-                } else {
-                    let collapsed = active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top);
-                    (committed_y_offset + collapsed.resolve(), collapsed)
-                };
+                let estimated_y = committed_y_offset
+                    + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
                 let child_y_offset = estimated_y.max(clear_pos);
-                let cleared_incoming_margin = CollapsibleMarginSet::from_margin(item_non_auto_margin.top);
                 #[cfg(feature = "float_layout")]
                 let float_mark = block_ctx.float_mark();
                 #[cfg(feature = "float_layout")]
                 let float_snapshot = block_ctx.float_snapshot();
-                let sub_incoming = if child_y_offset > estimated_y {
-                    cleared_incoming_margin
-                } else {
-                    child_incoming_margin
-                };
-                let mut child_block_ctx = block_ctx.sub_context_with_margin(child_y_offset, insets, sub_incoming);
+                let mut child_block_ctx = block_ctx.sub_context(child_y_offset, insets);
                 let output = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
                 item.trim_relayout = (margin_trim.end && inputs.run_mode == RunMode::PerformLayout)
                     .then_some((inputs, child_y_offset, insets));
@@ -3415,22 +3370,8 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     // when those margins collapse with the container's own top margin (and are thus applied
                     // outside the container): in that case they still move the container (and hence the item)
                     // relative to the floats.
-                    let (hypothetical_y, escaped_margin) =
-                        if is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start {
-                            let resolved_incoming = incoming_margin.resolve();
-                            let collapsed_with_item = incoming_margin
-                                .collapse_with_set(active_collapsible_margin_set)
-                                .collapse_with_set(top_margin_set)
-                                .resolve();
-                            let escaped =
-                                incoming_margin.collapse_with_set(active_collapsible_margin_set).resolve() - resolved_incoming;
-                            (committed_y_offset + (collapsed_with_item - resolved_incoming), escaped)
-                        } else {
-                            (
-                                committed_y_offset + active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve(),
-                                0.0,
-                            )
-                        };
+                    let hypothetical_y =
+                        committed_y_offset + active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve();
                     // Clearance is forced (regardless of the hypothetical position) if a relevant float is
                     // adjoining the margin-collapse strut that the item's top margin would collapse into:
                     // if the margins were allowed to collapse they would pull the float down with the item,
@@ -3441,6 +3382,12 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                         // preceding margins collapse with the container's own top margin they are applied
                         // outside the container (moving it down), so the item's cleared position within the
                         // container must be reduced by that amount to keep its absolute position correct.
+                        let escaped_margin =
+                            if is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start {
+                                active_collapsible_margin_set.resolve()
+                            } else {
+                                0.0
+                            };
                         y_margin_offset = threshold - committed_y_offset - escaped_margin;
                     }
                 }
@@ -3451,15 +3398,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 // from the snapshot at the resolved position so FloatContext matches the child's box.
                 if let Some((relayout_inputs, insets, child_ctx_y, float_mark_before, float_snapshot)) = same_bfc_float_relayout {
                     let actual_child_y = committed_y_offset + y_margin_offset;
-                    let still_escaping = is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start && !has_clearance;
-                    if !still_escaping && (actual_child_y - child_ctx_y).abs() > 1e-4 && block_ctx.float_mark() != float_mark_before {
+                    if (actual_child_y - child_ctx_y).abs() > 1e-4 && block_ctx.float_mark() != float_mark_before {
                         block_ctx.restore_floats(&float_snapshot);
-                        let relayout_incoming = if has_clearance {
-                            CollapsibleMarginSet::from_margin(item_non_auto_margin.top)
-                        } else {
-                            active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top)
-                        };
-                        let mut child_block_ctx = block_ctx.sub_context_with_margin(actual_child_y, insets, relayout_incoming);
+                        let mut child_block_ctx = block_ctx.sub_context(actual_child_y, insets);
                         item_layout = tree.compute_block_child_layout(item.node_id, relayout_inputs, Some(&mut child_block_ctx));
                         item.oof_candidates = item_layout.oof_candidates.take();
                         item.trim_relayout = (margin_trim.end && relayout_inputs.run_mode == RunMode::PerformLayout)

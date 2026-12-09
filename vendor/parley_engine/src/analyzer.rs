@@ -77,10 +77,6 @@ pub struct AnalysisOptions<'a> {
     /// Defaults to [`BaseDirection::Auto`], which infers the direction from the text.
     pub base_direction: BaseDirection,
 
-    /// Fallback base direction for `BaseDirection::Auto` when a paragraph has no strong
-    /// characters (CSS `unicode-bidi: plaintext`: previous paragraph's level or element `direction`).
-    pub plaintext_fallback_rtl: bool,
-
     /// Line breaking configuration for ranges of the source text.
     ///
     /// Ranges must be sorted and non-overlapping, and must start and end on character boundaries of

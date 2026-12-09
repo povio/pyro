@@ -1020,22 +1020,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .fragment_node_transform(node)
             .or_else(|| node.transform().as_deref().copied())
             .unwrap_or_default();
-        let col_dx = if inline_dx == 0.0
-            && !node.is_out_of_flow()
-            && self.column_inline_origin.get().is_some_and(|(c, _)| node.containing_block() != Some(c))
-            && let Some((origin, exact_x, _, _)) = self.column_inline_offsets(node, location.x, self.scale)
-        {
-            let parent_exact = exact_x - self.dom.physical_unrounded_layout(node.id).location.x;
-            let orig_px = f64::from(origin) * self.scale;
-            let parent_snap = (orig_px + f64::from(parent_exact) * self.scale + 1e-4).round();
-            let child_snap = (orig_px + f64::from(exact_x) * self.scale + 1e-4).round();
-            (child_snap - parent_snap) - f64::from(location.x) * self.scale
-        } else {
-            0.0
-        };
         parent
             * self.table_part_transform(node)
-            * Affine::translate(Vec2::new(location.x as f64 * self.scale + inline_dx + col_dx, location.y as f64 * self.scale) + sticky)
+            * Affine::translate(Vec2::new(location.x as f64 * self.scale + inline_dx, location.y as f64 * self.scale) + sticky)
             * css_transform
             * self.combined_text_compression(node)
     }
@@ -3925,13 +3912,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             let flush_right = (node.containing_block() == Some(container) && !node.is_out_of_flow())
                 || ((exact_x + exact.size.width) - col_w).abs() < 0.5;
             if flush_right {
-                let snapped_left = if !node.is_out_of_flow() && container != node.id && node.containing_block() != Some(container) {
-                    (f64::from(origin + exact_x) * scale + 1e-4).round()
-                } else {
-                    painted_left
-                };
                 let right = f64::from(origin + exact_x + exact.size.width) * scale;
-                layout.size.width = ((right.round() - snapped_left) / scale).max(0.0) as f32;
+                layout.size.width = ((right.round() - painted_left) / scale).max(0.0) as f32;
             }
         }
         if let blitz_dom::node::SpecialElementData::TableRoot(table) = &element.special_data

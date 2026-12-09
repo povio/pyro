@@ -54,15 +54,6 @@ impl BidiResolver {
         chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
         base_direction: BaseDirection,
     ) {
-        self.resolve_with_fallback(chars, base_direction, BidiLevel::new(0));
-    }
-
-    pub(crate) fn resolve_with_fallback(
-        &mut self,
-        chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
-        base_direction: BaseDirection,
-        fallback_level: BidiLevel,
-    ) {
         self.clear();
         let mut needs_bidi = false;
         let mut len = 0;
@@ -77,7 +68,7 @@ impl BidiResolver {
             len += 1;
         }
         self.base_level = match base_direction {
-            BaseDirection::Auto => Self::default_level(&self.initial_types, fallback_level),
+            BaseDirection::Auto => Self::default_level(&self.initial_types),
             BaseDirection::Ltr => BidiLevel::new(0),
             BaseDirection::Rtl => BidiLevel::new(1),
         };
@@ -158,7 +149,7 @@ impl BidiResolver {
         }
     }
 
-    fn default_level(types: &[BidiClass], fallback: BidiLevel) -> BidiLevel {
+    fn default_level(types: &[BidiClass]) -> BidiLevel {
         let mut isolates = 0;
         for ty in types {
             let ty = *ty;
@@ -179,7 +170,7 @@ impl BidiResolver {
                 _ => {}
             }
         }
-        fallback
+        BidiLevel::new(0)
     }
 
     fn default_level_until_pdi(types: &[BidiClass]) -> u8 {

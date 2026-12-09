@@ -6160,7 +6160,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1181 +657,11815 @@
+@@ -288,1181 +657,11797 @@
          }
      }
  
@@ -6915,52 +6915,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            .unwrap_or_else(|| {
 -                ComputedValues::initial_values_with_font_override(Font::initial_values()).to_arc()
 -            });
-+    pub(crate) fn node_transform(&self, node: &Node, parent: Affine) -> Affine {
-+        let location = node.final_layout().location;
-+        // pyro: a `position: sticky` box is painted where its scroll container holds it
-+        // (`Node::sticky_offset`), with its descendants.
-+        // The offset is snapped to device pixels: the box keeps the pixel alignment it was laid
-+        // out with (WPT `position-sticky-fractional-offset`).
-+        let sticky = node.sticky_offset();
-+        let sticky = if sticky == blitz_dom::Point::ZERO {
-+            Vec2::ZERO
-+        } else {
-+            // From the box's unrounded place, so that a box laid out at 10.5 (painted at 11) and
-+            // held 9.5 further is painted at 20. (Physical, as `location` and `sticky` are.)
-+            let unrounded = self.dom.physical_unrounded_layout(node.id).location;
-+            let snap = |offset: f64, unrounded: f32, rounded: f32| {
-+                ((unrounded as f64 + offset) * self.scale).round() - rounded as f64 * self.scale
-+            };
-+            Vec2::new(snap(sticky.x, unrounded.x, location.x), snap(sticky.y, unrounded.y, location.y))
-+        };
-+        let inline_dx = self
-+            .fragment_inline_rect(node.id)
-+            .filter(|_| !flex_items_shifted_for_parallel_floats(node))
-+            .map_or(0.0, |(dx, _)| f64::from(dx) * self.scale);
-+        let css_transform = self
-+            .fragment_node_transform(node)
-+            .or_else(|| node.transform().as_deref().copied())
-+            .unwrap_or_default();
-+        let col_dx = if inline_dx == 0.0
-+            && !node.is_out_of_flow()
-+            && self.column_inline_origin.get().is_some_and(|(c, _)| node.containing_block() != Some(c))
-+            && let Some((origin, exact_x, _, _)) = self.column_inline_offsets(node, location.x, self.scale)
-+        {
-+            let parent_exact = exact_x - self.dom.physical_unrounded_layout(node.id).location.x;
-+            let orig_px = f64::from(origin) * self.scale;
-+            let parent_snap = (orig_px + f64::from(parent_exact) * self.scale + 1e-4).round();
-+            let child_snap = (orig_px + f64::from(exact_x) * self.scale + 1e-4).round();
-+            (child_snap - parent_snap) - f64::from(location.x) * self.scale
-+        } else {
-+            0.0
-+        };
-+        parent
-+            * self.table_part_transform(node)
-+            * Affine::translate(Vec2::new(location.x as f64 * self.scale + inline_dx + col_dx, location.y as f64 * self.scale) + sticky)
-+            * css_transform
-+            * self.combined_text_compression(node)
-+    }
- 
+-
 -        let scale = self.scale;
 -
 -        // todo: maybe cache this so we don't need to constantly be figuring it out
@@ -6987,51 +6942,38 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            list_item: element.list_item_data.as_deref(),
 -            devtools: self.dom.devtools(),
 -            custom_widget_scene,
-+    /// pyro: per-fragment 2D CSS transform for a transformed element inside a multi-column
-+    /// container (CSS Break 3 §5.4: each fragment is transformed individually around its own
-+    /// fragment border box; a non-existing fragment in a later column that still paints
-+    /// overflowing/out-of-flow descendants has block-size 0 at the column start).
-+    fn fragment_node_transform(&self, node: &Node) -> Option<Affine> {
-+        let (container, start, end) = self.transform_column_range.get()?;
-+        if node.id == container || node.transform().is_none() {
-+            return None;
-         }
-+        let tree = self.dom.tree();
-+        let vertical = tree[container].vertical_column_fragments();
-+        let is_vertical = vertical.is_some();
-+        let sy = static_top_in_container(tree, container, node.id, is_vertical)?;
-+        let phys_size = node.final_layout().size;
-+        let h = if is_vertical { node.unrounded_layout().size.height } else { phys_size.height };
-+        let (frag_top, frag_bottom) = if sy + h <= start {
-+            (start, (sy + h).min(end))
-+        } else if sy >= end {
-+            // pyro: when an earlier column paints only out-of-flow descendants reaching
-+            // before the transformed element starts, its zero-height fragment sits at the
-+            // column's start or the OOF content's top within it (`transform-009`).
-+            let fallback = if start.is_finite() { start } else { end };
-+            let top = oof_subtree_strip_bounds(tree, container, node.id, is_vertical)
-+                .map_or(fallback, |(oof_min, _)| start.max(oof_min).min(end));
-+            (top, top)
+-        }
++    pub(crate) fn node_transform(&self, node: &Node, parent: Affine) -> Affine {
++        let location = node.final_layout().location;
++        // pyro: a `position: sticky` box is painted where its scroll container holds it
++        // (`Node::sticky_offset`), with its descendants.
++        // The offset is snapped to device pixels: the box keeps the pixel alignment it was laid
++        // out with (WPT `position-sticky-fractional-offset`).
++        let sticky = node.sticky_offset();
++        let sticky = if sticky == blitz_dom::Point::ZERO {
++            Vec2::ZERO
 +        } else {
-+            (sy.max(start), (sy + h).min(end))
++            // From the box's unrounded place, so that a box laid out at 10.5 (painted at 11) and
++            // held 9.5 further is painted at 20. (Physical, as `location` and `sticky` are.)
++            let unrounded = self.dom.physical_unrounded_layout(node.id).location;
++            let snap = |offset: f64, unrounded: f32, rounded: f32| {
++                ((unrounded as f64 + offset) * self.scale).round() - rounded as f64 * self.scale
++            };
++            Vec2::new(snap(sticky.x, unrounded.x, location.x), snap(sticky.y, unrounded.y, location.y))
 +        };
-+        let local_frag_top = frag_top - sy;
-+        let frag_h = (frag_bottom - frag_top).max(0.0);
-+        if local_frag_top.abs() < 1e-4 && (frag_h - h).abs() < 1e-4 {
-+            return None;
-+        }
-+        let styles = node.primary_styles()?;
-+        let (t_w, t_h, shift) = if let Some((_, rtl)) = vertical {
-+            let x_min = if rtl { phys_size.width - (local_frag_top + frag_h) } else { local_frag_top };
-+            (frag_h, phys_size.height, Vec2::new(x_min as f64, 0.0))
-+        } else {
-+            (phys_size.width, frag_h, Vec2::new(0.0, local_frag_top as f64))
-+        };
-+        let t = blitz_dom::resolve_2d_transform_for_size(styles.get_box(), t_w, t_h)
-+            .unwrap_or(Affine::IDENTITY);
-+        let shifted = Affine::translate(shift) * t * Affine::translate(-shift);
-+        let [a, b, c, d, e, f] = shifted.as_coeffs();
-+        Some(Affine::new([a, b, c, d, e * self.scale, f * self.scale]))
++        let inline_dx = self
++            .fragment_inline_rect(node.id)
++            .filter(|_| !flex_items_shifted_for_parallel_floats(node))
++            .map_or(0.0, |(dx, _)| f64::from(dx) * self.scale);
++        let css_transform = self
++            .fragment_node_transform(node)
++            .or_else(|| node.transform().as_deref().copied())
++            .unwrap_or_default();
++        parent
++            * self.table_part_transform(node)
++            * Affine::translate(Vec2::new(location.x as f64 * self.scale + inline_dx, location.y as f64 * self.scale) + sticky)
++            * css_transform
++            * self.combined_text_compression(node)
      }
 -}
  
@@ -7112,7 +7054,34 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            ScrollbarColor::Colors { thumb, track } => {
 -                (Some(thumb.as_srgb_color()), Some(track.as_srgb_color()))
 -            }
--        };
++    /// pyro: per-fragment 2D CSS transform for a transformed element inside a multi-column
++    /// container (CSS Break 3 §5.4: each fragment is transformed individually around its own
++    /// fragment border box; a non-existing fragment in a later column that still paints
++    /// overflowing/out-of-flow descendants has block-size 0 at the column start).
++    fn fragment_node_transform(&self, node: &Node) -> Option<Affine> {
++        let (container, start, end) = self.transform_column_range.get()?;
++        if node.id == container || node.transform().is_none() {
++            return None;
++        }
++        let tree = self.dom.tree();
++        let vertical = tree[container].vertical_column_fragments();
++        let is_vertical = vertical.is_some();
++        let sy = static_top_in_container(tree, container, node.id, is_vertical)?;
++        let phys_size = node.final_layout().size;
++        let h = if is_vertical { node.unrounded_layout().size.height } else { phys_size.height };
++        let (frag_top, frag_bottom) = if sy + h <= start {
++            (start, (sy + h).min(end))
++        } else if sy >= end {
++            // pyro: when an earlier column paints only out-of-flow descendants reaching
++            // before the transformed element starts, its zero-height fragment sits at the
++            // column's start or the OOF content's top within it (`transform-009`).
++            let fallback = if start.is_finite() { start } else { end };
++            let top = oof_subtree_strip_bounds(tree, container, node.id, is_vertical)
++                .map_or(fallback, |(oof_min, _)| start.max(oof_min).min(end));
++            (top, top)
++        } else {
++            (sy.max(start), (sy + h).min(end))
+         };
 -
 -        let drag_target = self.context.scrollbar_drag_target;
 -        let hovered_thumb = self.context.hovered_scrollbar;
@@ -7123,6 +7092,54 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -        let opacity = self.context.dom.scrollbar_opacity(node_id);
 -        if opacity == 0.0 {
 -            return;
++        let local_frag_top = frag_top - sy;
++        let frag_h = (frag_bottom - frag_top).max(0.0);
++        if local_frag_top.abs() < 1e-4 && (frag_h - h).abs() < 1e-4 {
++            return None;
+         }
+-
+-        // Default thumb palette for the used color scheme; thumbs paint as
+-        // fill plus a thin contrast stroke so they read over same-colored
+-        // content.
+-        let dark_scheme =
+-            self.context.dom.viewport().color_scheme == blitz_traits::shell::ColorScheme::Dark;
+-        let (thumb_rest, thumb_hover, thumb_active, stroke_color) = if dark_scheme {
+-            (
+-                Color::from_rgba8(214, 214, 214, 178),
+-                Color::from_rgba8(190, 190, 190, 222),
+-                Color::from_rgba8(172, 172, 172, 255),
+-                Color::from_rgba8(0, 0, 0, 102),
+-            )
++        let styles = node.primary_styles()?;
++        let (t_w, t_h, shift) = if let Some((_, rtl)) = vertical {
++            let x_min = if rtl { phys_size.width - (local_frag_top + frag_h) } else { local_frag_top };
++            (frag_h, phys_size.height, Vec2::new(x_min as f64, 0.0))
+         } else {
+-            (
+-                Color::from_rgba8(128, 128, 128, 178),
+-                Color::from_rgba8(152, 152, 152, 222),
+-                Color::from_rgba8(170, 170, 170, 255),
+-                Color::from_rgba8(255, 255, 255, 102),
+-            )
++            (phys_size.width, frag_h, Vec2::new(0.0, local_frag_top as f64))
+         };
++        let t = blitz_dom::resolve_2d_transform_for_size(styles.get_box(), t_w, t_h)
++            .unwrap_or(Affine::IDENTITY);
++        let shifted = Affine::translate(shift) * t * Affine::translate(-shift);
++        let [a, b, c, d, e, f] = shifted.as_coeffs();
++        Some(Affine::new([a, b, c, d, e * self.scale, f * self.scale]))
++    }
+ 
+-        // Chromium's hovered/pressed scrollbar contrast ratios.
+-        const HOVER_CONTRAST: f32 = 1.8;
+-        const ACTIVE_CONTRAST: f32 = 1.3;
+-
+-        for axis in [AbsoluteAxis::Vertical, AbsoluteAxis::Horizontal] {
+-            if !self.node.wants_scrollbar(axis) {
+-                continue;
+-            }
+-            let Some(thumb) = self.node.scrollbar_thumb(axis) else {
+-                continue;
 +    /// pyro: local device-px clip rect for `id` corresponding to column strip `[start, end]`
 +    /// of multi-column `container`, in `id`'s own coordinate space (after relative offset /
 +    /// transform).
@@ -7146,47 +7163,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                ((w - l1).max(-CLIP_EXTENT) * self.scale, (w - l0).min(CLIP_EXTENT) * self.scale)
 +            } else {
 +                (l0.max(-CLIP_EXTENT) * self.scale, l1.min(CLIP_EXTENT) * self.scale)
-+            };
-+            return Some(Rect::new(x0, -CLIP_EXTENT, x1, CLIP_EXTENT));
-         }
--
--        // Default thumb palette for the used color scheme; thumbs paint as
--        // fill plus a thin contrast stroke so they read over same-colored
--        // content.
--        let dark_scheme =
--            self.context.dom.viewport().color_scheme == blitz_traits::shell::ColorScheme::Dark;
--        let (thumb_rest, thumb_hover, thumb_active, stroke_color) = if dark_scheme {
--            (
--                Color::from_rgba8(214, 214, 214, 178),
--                Color::from_rgba8(190, 190, 190, 222),
--                Color::from_rgba8(172, 172, 172, 255),
--                Color::from_rgba8(0, 0, 0, 102),
--            )
-+        let sy = static_top_in_container(tree, container, id, false)?
-+            + (self.column_block_offset.get() - clip_block_offset) as f32;
-+        let y0 = if unclipped_top || !start.is_finite() {
-+            -CLIP_EXTENT
-         } else {
--            (
--                Color::from_rgba8(128, 128, 128, 178),
--                Color::from_rgba8(152, 152, 152, 222),
--                Color::from_rgba8(170, 170, 170, 255),
--                Color::from_rgba8(255, 255, 255, 102),
--            )
-+            (start - sy) as f64 * self.scale
-         };
--
--        // Chromium's hovered/pressed scrollbar contrast ratios.
--        const HOVER_CONTRAST: f32 = 1.8;
--        const ACTIVE_CONTRAST: f32 = 1.3;
--
--        for axis in [AbsoluteAxis::Vertical, AbsoluteAxis::Horizontal] {
--            if !self.node.wants_scrollbar(axis) {
--                continue;
--            }
--            let Some(thumb) = self.node.scrollbar_thumb(axis) else {
--                continue;
--            };
+             };
 -
 -            let rect = thumb.scale_from_origin(self.scale);
 -
@@ -7245,7 +7222,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                    &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
 -                );
 -            }
--        }
++            return Some(Rect::new(x0, -CLIP_EXTENT, x1, CLIP_EXTENT));
+         }
++        let sy = static_top_in_container(tree, container, id, false)?
++            + (self.column_block_offset.get() - clip_block_offset) as f32;
++        let y0 = if unclipped_top || !start.is_finite() {
++            -CLIP_EXTENT
++        } else {
++            (start - sy) as f64 * self.scale
++        };
 +        let y1 = if end.is_finite() {
 +            (end - sy) as f64 * self.scale
 +        } else {
@@ -7291,7 +7276,20 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                    sel_start,
 -                    sel_end,
 -                );
--            }
++    /// pyro: whether inline box `id` (inside inline root `stop_at`) is skipped because it is
++    /// outside `only_within` or inside a nested/suppressed view-transition participant.
++    pub(crate) fn is_inline_transition_excluded(&self, mut id: NodeId, stop_at: NodeId) -> bool {
++        let only = self.draw_text_context.borrow().only_within;
++        let top = self.top_layer_root.get();
++        let suppressed = self.dom.transition_paint.as_deref().map(|s| &s.suppressed).filter(|s| !s.is_empty());
++        if self.transition_children.is_none() && suppressed.is_none() && only.is_none() {
++            return false;
++        }
++        let mut within_only = only.is_none();
++        loop {
++            if only == Some(id) {
++                within_only = true;
+             }
 -
 -            // Render text
 -            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
@@ -7307,20 +7305,6 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                self.node.id,
 -                &mut draw_text_context,
 -            );
-+    /// pyro: whether inline box `id` (inside inline root `stop_at`) is skipped because it is
-+    /// outside `only_within` or inside a nested/suppressed view-transition participant.
-+    pub(crate) fn is_inline_transition_excluded(&self, mut id: NodeId, stop_at: NodeId) -> bool {
-+        let only = self.draw_text_context.borrow().only_within;
-+        let top = self.top_layer_root.get();
-+        let suppressed = self.dom.transition_paint.as_deref().map(|s| &s.suppressed).filter(|s| !s.is_empty());
-+        if self.transition_children.is_none() && suppressed.is_none() && only.is_none() {
-+            return false;
-         }
-+        let mut within_only = only.is_none();
-+        loop {
-+            if only == Some(id) {
-+                within_only = true;
-+            }
 +            if top == Some(id) {
 +                break;
 +            }
@@ -7336,7 +7320,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                Some(parent) => id = parent,
 +                None => break,
 +            }
-+        }
+         }
 +        !within_only
      }
  
@@ -7753,6 +7737,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
 -        let Some(svg) = self.svg else {
 -            return;
+-        };
 +    fn is_collapsed_table_cell_span(&self, node: &Node) -> bool {
 +        node.layout_parent
 +            .get()
@@ -7765,7 +7750,25 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                )
 +            })
 +    }
-+
+ 
+-        let width = self.frame.content_box.width() as f32;
+-        let height = self.frame.content_box.height() as f32;
+-        let svg_size = svg.tree.size();
+-
+-        let x = self.frame.content_box.origin().x;
+-        let y = self.frame.content_box.origin().y;
+-
+-        // An SVG with an aspect ratio but no natural size is sized by the default sizing
+-        // algorithm, which for `none` and `scale-down` contains it within the content box.
+-        let object_fit = match self.style.clone_object_fit() {
+-            ObjectFit::None | ObjectFit::ScaleDown
+-                if svg.intrinsic_width().is_none()
+-                    && svg.intrinsic_height().is_none()
+-                    && svg.viewbox_aspect_ratio().is_some() =>
+-            {
+-                ObjectFit::Contain
+-            }
+-            object_fit => object_fit,
 +    fn should_clip_node(&self, node: &Node, styles: &ComputedValues) -> bool {
 +        if self.is_vtt_overlay && *node.local_name() == local_name!("body") {
 +            return false;
@@ -7781,6 +7784,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            (!display.is_inline_flow() || node.element_data().is_some_and(|e| e.image_data().is_some()))
 +                && !is_internal_table_box_other_than_cell
          };
+-        let object_position = self.style.get_object_position();
 +        let element = node.element_data();
 +        // pyro: an SVG clips its content at its viewport itself, at its content box and only
 +        // where the content reaches past it (`ElementCx::draw_svg`).
@@ -7816,27 +7820,6 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                    && !self.dom.as_ref().body_overflow_goes_to_viewport(node.id)))
 +    }
  
--        let width = self.frame.content_box.width() as f32;
--        let height = self.frame.content_box.height() as f32;
--        let svg_size = svg.tree.size();
--
--        let x = self.frame.content_box.origin().x;
--        let y = self.frame.content_box.origin().y;
--
--        // An SVG with an aspect ratio but no natural size is sized by the default sizing
--        // algorithm, which for `none` and `scale-down` contains it within the content box.
--        let object_fit = match self.style.clone_object_fit() {
--            ObjectFit::None | ObjectFit::ScaleDown
--                if svg.intrinsic_width().is_none()
--                    && svg.intrinsic_height().is_none()
--                    && svg.viewbox_aspect_ratio().is_some() =>
--            {
--                ObjectFit::Contain
--            }
--            object_fit => object_fit,
--        };
--        let object_position = self.style.get_object_position();
--
 -        // Apply object-fit algorithm
 -        let container_size = taffy::Size { width, height };
 -        let object_size = taffy::Size {
@@ -10525,13 +10508,8 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            let flush_right = (node.containing_block() == Some(container) && !node.is_out_of_flow())
 +                || ((exact_x + exact.size.width) - col_w).abs() < 0.5;
 +            if flush_right {
-+                let snapped_left = if !node.is_out_of_flow() && container != node.id && node.containing_block() != Some(container) {
-+                    (f64::from(origin + exact_x) * scale + 1e-4).round()
-+                } else {
-+                    painted_left
-+                };
 +                let right = f64::from(origin + exact_x + exact.size.width) * scale;
-+                layout.size.width = ((right.round() - snapped_left) / scale).max(0.0) as f32;
++                layout.size.width = ((right.round() - painted_left) / scale).max(0.0) as f32;
 +            }
 +        }
 +        if let blitz_dom::node::SpecialElementData::TableRoot(table) = &element.special_data

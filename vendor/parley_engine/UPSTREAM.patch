@@ -2564,12 +2564,10 @@
  
      fn new(
          script: Script,
-@@ -279,6 +365,27 @@
-                 | (is_emoji_modifier as u16) << Self::EMOJI_MODIFIER_SHIFT
-                 | (is_emoji_modifier_base as u16) << Self::EMOJI_MODIFIER_BASE_SHIFT,
+@@ -281,6 +367,27 @@
          }
-+    }
-+
+     }
+ 
 +    /// pyro: sets whether there is a soft wrap opportunity before the character.
 +    #[inline(always)]
 +    fn set_soft_wrap_opportunity(&mut self, value: bool) {
@@ -2589,9 +2587,11 @@
 +    #[inline(always)]
 +    pub fn is_phrase_fallback(self) -> bool {
 +        self.flags & Self::PHRASE_FALLBACK_MASK != 0
-     }
- 
++    }
++
      /// Whether this character is a variation selector.
+     #[inline(always)]
+     pub fn is_variation_selector(self) -> bool {
 @@ -534,9 +641,7 @@
      }
  
@@ -2785,11 +2785,16 @@
          prev_prev_char = prev_char;
          prev_char = Some(ch);
          prev_is_mandatory_linebreak = is_mandatory_linebreak;
-@@ -808,21 +1038,329 @@
+@@ -808,21 +1038,320 @@
          ));
      }
  
--    if needs_bidi_resolution || options.base_direction == BaseDirection::Rtl {
++    quotation_mark_breaks(text, options, &mut analysis.info);
++    keep_all_hyphen_breaks(text, options, &mut analysis.info);
++    phrase_breaks(text, options, &data_sources, &mut analysis.info);
++    no_soft_hyphen_breaks(text, options, &mut analysis.info);
++
+     if needs_bidi_resolution || options.base_direction == BaseDirection::Rtl {
 -        analyzer.bidi.resolve(
 -            text.chars().map(|ch| {
 -                let bidi_class = data_sources.properties(ch).bidi_class();
@@ -2801,15 +2806,6 @@
 -        );
 -        core::mem::swap(&mut analysis.levels, &mut analyzer.bidi.levels);
 -        analysis.paragraph_level = analyzer.bidi.base_level();
-+    quotation_mark_breaks(text, options, &mut analysis.info);
-+    keep_all_hyphen_breaks(text, options, &mut analysis.info);
-+    phrase_breaks(text, options, &data_sources, &mut analysis.info);
-+    no_soft_hyphen_breaks(text, options, &mut analysis.info);
-+
-+    if needs_bidi_resolution
-+        || options.base_direction == BaseDirection::Rtl
-+        || options.plaintext_fallback_rtl
-+    {
 +        let class_of = |ch: char| {
 +            let bidi_class = data_sources.properties(ch).bidi_class();
 +            // TODO: maybe extend Properties to u64 to fit BidiMirroringGlyph
@@ -2849,19 +2845,13 @@
 +        analysis.levels.clear();
 +        analysis.object_levels.clear();
 +        analysis.paragraph_levels.clear();
-+        let mut fallback = BidiLevel::new(u8::from(options.plaintext_fallback_rtl));
 +        let mut start = 0;
 +        while start < stream.len() {
 +            let end = stream[start..]
 +                .iter()
 +                .position(|(_, (class, _))| *class == BidiClass::ParagraphSeparator)
 +                .map_or(stream.len(), |at| start + at + 1);
-+            analyzer.bidi.resolve_with_fallback(
-+                stream[start..end].iter().cloned(),
-+                options.base_direction,
-+                fallback,
-+            );
-+            fallback = analyzer.bidi.base_level();
++            analyzer.bidi.resolve(stream[start..end].iter().cloned(), options.base_direction);
 +            if start == 0 {
 +                analysis.paragraph_level = analyzer.bidi.base_level();
 +            } else {
@@ -3168,18 +3158,7 @@
  }
  
  /// Options controlling [`Analyzer::analyze`].
-@@ -61,6 +77,10 @@
-     /// Defaults to [`BaseDirection::Auto`], which infers the direction from the text.
-     pub base_direction: BaseDirection,
- 
-+    /// Fallback base direction for `BaseDirection::Auto` when a paragraph has no strong
-+    /// characters (CSS `unicode-bidi: plaintext`: previous paragraph's level or element `direction`).
-+    pub plaintext_fallback_rtl: bool,
-+
-     /// Line breaking configuration for ranges of the source text.
-     ///
-     /// Ranges must be sorted and non-overlapping, and must start and end on character boundaries of
-@@ -90,6 +110,12 @@
+@@ -90,6 +106,12 @@
      ///
      /// See [`LineBreakOverrideFn`] for more details.
      pub line_break_override: Option<&'a LineBreakOverrideFn>,
@@ -3951,48 +3930,3 @@
                  mapped = mapped.saturating_add(1);
              }
          }
---- a/src/bidi.rs
-+++ b/src/bidi.rs
-@@ -54,6 +54,15 @@
-         chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
-         base_direction: BaseDirection,
-     ) {
-+        self.resolve_with_fallback(chars, base_direction, BidiLevel::new(0));
-+    }
-+
-+    pub(crate) fn resolve_with_fallback(
-+        &mut self,
-+        chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
-+        base_direction: BaseDirection,
-+        fallback_level: BidiLevel,
-+    ) {
-         self.clear();
-         let mut needs_bidi = false;
-         let mut len = 0;
-@@ -68,7 +77,7 @@
-             len += 1;
-         }
-         self.base_level = match base_direction {
--            BaseDirection::Auto => Self::default_level(&self.initial_types),
-+            BaseDirection::Auto => Self::default_level(&self.initial_types, fallback_level),
-             BaseDirection::Ltr => BidiLevel::new(0),
-             BaseDirection::Rtl => BidiLevel::new(1),
-         };
-@@ -149,7 +158,7 @@
-         }
-     }
- 
--    fn default_level(types: &[BidiClass]) -> BidiLevel {
-+    fn default_level(types: &[BidiClass], fallback: BidiLevel) -> BidiLevel {
-         let mut isolates = 0;
-         for ty in types {
-             let ty = *ty;
-@@ -170,7 +179,7 @@
-                 _ => {}
-             }
-         }
--        BidiLevel::new(0)
-+        fallback
-     }
- 
-     fn default_level_until_pdi(types: &[BidiClass]) -> u8 {

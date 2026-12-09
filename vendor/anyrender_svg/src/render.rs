@@ -536,7 +536,8 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
         .map(|shapes| shapes[0].clone());
     let complex_clip = g.clip_path().filter(|_| simple_clip.is_none());
     let mask = g.mask();
-    if let Some((_, clip_ts, clip_path)) = &simple_clip
+    if filters.is_empty()
+        && let Some((_, clip_ts, clip_path)) = &simple_clip
         && let Some(clip_rect) = path_rect(clip_path)
         && clip_is_redundant(g, base, global_transform, *clip_ts, clip_rect)
     {

@@ -107,8 +107,8 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +area:any-link,
 +svg|a:any-link {
 +    cursor: pointer;
- }
- 
++}
++
 +/* pyro: CSS Overflow 5 scroll markers, as Chromium styles them: a group is a block box (its
 +   layout and size containment are forced, `StyleAdjuster`), a marker is styled as a link
 +   (`a[href]` above). A `::scroll-button()` takes the rules for `button`. */
@@ -121,8 +121,8 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +    color: LinkText;
 +    text-decoration: underline;
 +    cursor: pointer;
-+}
-+
+ }
+ 
 +/* https://html.spec.whatwg.org/#bidi-rendering */
  input {
      display: inline-block;
@@ -1561,6 +1561,15 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* media elements */
+@@ -935,7 +1932,7 @@
+ }
+ 
+ audio:not([controls]) {
+-    display: none !important;
++    display: none;
+ }
+ 
+ audio[controls] {
 @@ -992,12 +1989,23 @@
      height: -moz-fit-content;
  }
@@ -1759,7 +1768,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +   interestfor-user-select). */
 +button[interestfor] {
 +    user-select: none;
- }
++}
 +
 +[interestfor]::interest-button {
 +    display: inline-block;
@@ -1839,7 +1848,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +
 +menuitem a {
 +    display: none;
-+}
+ }
 +
 +menulist > submenu > menuitem::picker-icon {
 +    content: counter(fake-counter-name, disclosure-closed);
@@ -22085,7 +22094,7 @@ diff --git a/packages/blitz-dom/src/layout/first_letter.rs b/packages/blitz-dom/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/first_letter.rs
-@@ -0,0 +1,899 @@
+@@ -0,0 +1,837 @@
 +//! pyro: `::first-letter` (CSS 2.1 5.12.2, CSS Pseudo-Elements 4 2.2).
 +//!
 +//! The first letter of a block container's first formatted line takes the style of the
@@ -22207,37 +22216,20 @@ new file mode 100644
 +    Stop,
 +}
 +
-+fn scan_trailing_punctuation(text: &str) -> usize {
-+    let mut chars = text.char_indices().peekable();
-+    loop {
-+        if chars.next_if(|&(_, c)| is_trailing_punctuation(c)).is_some() {
-+            while chars.next_if(|&(_, c)| extends_letter(c)).is_some() {}
-+            continue;
-+        }
-+        let mut ahead = chars.clone();
-+        let mut spaces = 0;
-+        while ahead.next_if(|&(_, c)| is_typographic_space(c) && !is_word_separator(c)).is_some() {
-+            spaces += 1;
-+        }
-+        if spaces > 0 && ahead.peek().is_some_and(|&(_, c)| is_trailing_punctuation(c)) {
-+            chars = ahead;
-+            continue;
-+        }
-+        break;
-+    }
-+    chars.peek().map_or(text.len(), |&(index, _)| index)
-+}
-+
-+fn scan_text_in_detail(text: &str, dutch: bool) -> (TextScan, bool) {
++/// pyro: where the first letter is in `text` (Chromium's `FirstLetterPseudoElement::FirstLetterLength`
++/// for one text node; collapsible white space before it stays outside the letter), in Dutch text
++/// when `dutch`: the digraph "IJ" (or "ij") is one letter
++/// (CSS Pseudo-Elements 4 § 2.2.2; WPT css-pseudo `first-letter-digraph`).
++pub(crate) fn scan_text_in(text: &str, dutch: bool) -> TextScan {
 +    let mut chars = text.char_indices().peekable();
 +    while chars.next_if(|&(_, c)| c.is_ascii_whitespace()).is_some() {}
 +    let Some(&(start, first)) = chars.peek() else {
-+        return (TextScan::Empty, false);
++        return TextScan::Empty;
 +    };
 +    // (A control character such as U+000B, white space to Rust but not to CSS, is a letter: WPT
 +    // css-pseudo `first-letter-c0`.)
 +    if first.is_whitespace() && !first.is_control() {
-+        return (TextScan::Stop, false);
++        return TextScan::Stop;
 +    }
 +    // pyro: a punctuation mark keeps the combining marks after it (WPT css-pseudo
 +    // `first-letter-004`).
@@ -22248,8 +22240,8 @@ new file mode 100644
 +        while chars.next_if(|&(_, c)| is_typographic_space(c)).is_some() {}
 +    }
 +    let letter = match chars.next() {
-+        None => return (TextScan::Letter(start..text.len()), true),
-+        Some((_, c)) if c.is_whitespace() && !c.is_control() => return (TextScan::Skip, false),
++        None => return TextScan::Letter(start..text.len()),
++        Some((_, c)) if c.is_whitespace() && !c.is_control() => return TextScan::Skip,
 +        Some((_, c)) => c,
 +    };
 +    // pyro: the letter is one grapheme: a pair of regional indicators is one flag, and an emoji
@@ -22281,9 +22273,24 @@ new file mode 100644
 +    }
 +    // pyro: punctuation after the letter, except opening punctuation and dashes; a typographic
 +    // space that is not a word separator bridges to more of it, but is not taken alone.
-+    let letter_end = chars.peek().map_or(text.len(), |&(index, _)| index);
-+    let end = letter_end + scan_trailing_punctuation(&text[letter_end..]);
-+    (TextScan::Letter(start..end), false)
++    loop {
++        if chars.next_if(|&(_, c)| is_trailing_punctuation(c)).is_some() {
++            while chars.next_if(|&(_, c)| extends_letter(c)).is_some() {}
++            continue;
++        }
++        let mut ahead = chars.clone();
++        let mut spaces = 0;
++        while ahead.next_if(|&(_, c)| is_typographic_space(c) && !is_word_separator(c)).is_some() {
++            spaces += 1;
++        }
++        if spaces > 0 && ahead.peek().is_some_and(|&(_, c)| is_trailing_punctuation(c)) {
++            chars = ahead;
++            continue;
++        }
++        break;
++    }
++    let end = chars.peek().map_or(text.len(), |&(index, _)| index);
++    TextScan::Letter(start..end)
 +}
 +
 +/// The `::first-letter` style an element's cascade kept, if any.
@@ -22401,6 +22408,12 @@ new file mode 100644
 +    first == Some(child)
 +}
 +
++enum Found {
++    Letter(NodeId, std::ops::Range<usize>),
++    /// Something that ends the search with no first letter (an atomic inline, a line break).
++    Stop,
++}
++
 +pub(super) fn box_children(doc: &BaseDocument, id: NodeId) -> Vec<NodeId> {
 +    use style::dom::TElement;
 +    let node = &doc.nodes[id];
@@ -22424,19 +22437,10 @@ new file mode 100644
 +    Vec::new()
 +}
 +
-+struct LetterState {
-+    parts: Vec<(NodeId, std::ops::Range<usize>)>,
-+    letter_node: Option<NodeId>,
-+    done: bool,
-+}
-+
-+/// The text nodes and bytes of the first letter in the inline content of `root`, walked in the
++/// The text node and bytes of the first letter in the inline content of `root`, walked in the
 +/// order `inline::build` pushes it.
-+fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, Vec<(NodeId, std::ops::Range<usize>)>)> {
-+    fn walk(doc: &BaseDocument, node_id: NodeId, state: &mut LetterState) {
-+        if state.done {
-+            return;
-+        }
++fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, std::ops::Range<usize>)> {
++    fn walk(doc: &BaseDocument, node_id: NodeId) -> Option<Found> {
 +        let node = &doc.nodes[node_id];
 +        match &node.data {
 +            // pyro: a preserved line break before any letter ends the first line without one
@@ -22451,135 +22455,82 @@ new file mode 100644
 +                        )
 +                    }) =>
 +            {
-+                state.done = true;
++                Some(Found::Stop)
 +            }
-+            NodeData::Text(data) => {
-+                if state.letter_node.is_some() {
-+                    let end = scan_trailing_punctuation(&data.content);
-+                    if end > 0 {
-+                        state.parts.push((node_id, 0..end));
-+                    }
-+                    if end < data.content.len() || (!data.content.is_empty() && end == 0) {
-+                        state.done = true;
-+                    }
-+                    return;
-+                }
-+                let dutch = node.parent.and_then(|parent| crate::lang::language(&doc.nodes[parent])).is_some_and(|lang| {
++            NodeData::Text(data) => match scan_text_in(&data.content, {
++                // The text's language: its element's.
++                node.parent.and_then(|parent| crate::lang::language(&doc.nodes[parent])).is_some_and(|lang| {
 +                    let primary = lang.split(['-', '_']).next().unwrap_or("");
 +                    primary.eq_ignore_ascii_case("nl")
-+                });
-+                let (scan, punct_only) = scan_text_in_detail(&data.content, dutch);
-+                match scan {
-+                    // pyro: preserved white space before the letter is part of it (Blink's
-+                    // `FirstLetterLength`: "leading white-space is always included"; WPT css-inline
-+                    // `initial-letter-with-tab`).
-+                    TextScan::Letter(range)
-+                        if node.parent.and_then(|parent| doc.nodes[parent].primary_styles()).is_some_and(|style| {
-+                            use style::computed_values::white_space_collapse::T as Collapse;
-+                            matches!(
-+                                style.get_inherited_text().white_space_collapse,
-+                                Collapse::Preserve | Collapse::BreakSpaces
-+                            )
-+                        }) =>
-+                    {
-+                        if !state.parts.is_empty() && range.start > 0 {
-+                            state.parts.clear();
-+                            state.done = true;
-+                            return;
-+                        }
-+                        let r = if state.parts.is_empty() { 0..range.end } else { range.clone() };
-+                        state.parts.push((node_id, r));
-+                        if !punct_only {
-+                            state.letter_node = Some(node_id);
-+                            if range.end < data.content.len() {
-+                                state.done = true;
-+                            }
-+                        }
-+                    }
-+                    TextScan::Letter(range) => {
-+                        if !state.parts.is_empty() && range.start > 0 {
-+                            state.parts.clear();
-+                            state.done = true;
-+                            return;
-+                        }
-+                        let full = range.end == data.content.len();
-+                        state.parts.push((node_id, range));
-+                        if !punct_only {
-+                            state.letter_node = Some(node_id);
-+                            if !full {
-+                                state.done = true;
-+                            }
-+                        }
-+                    }
-+                    TextScan::Stop => {
-+                        state.done = true;
-+                    }
-+                    TextScan::Skip => {
-+                        state.parts.clear();
-+                    }
-+                    TextScan::Empty => {
-+                        if !state.parts.is_empty() && !data.content.is_empty() {
-+                            state.parts.clear();
-+                            state.done = true;
-+                        }
-+                    }
++                })
++            }) {
++                // pyro: preserved white space before the letter is part of it (Blink's
++                // `FirstLetterLength`: "leading white-space is always included"; WPT css-inline
++                // `initial-letter-with-tab`).
++                TextScan::Letter(range)
++                    if node.parent.and_then(|parent| doc.nodes[parent].primary_styles()).is_some_and(|style| {
++                        use style::computed_values::white_space_collapse::T as Collapse;
++                        matches!(
++                            style.get_inherited_text().white_space_collapse,
++                            Collapse::Preserve | Collapse::BreakSpaces
++                        )
++                    }) =>
++                {
++                    Some(Found::Letter(node_id, 0..range.end))
 +                }
-+            }
++                TextScan::Letter(range) => Some(Found::Letter(node_id, range)),
++                TextScan::Stop => Some(Found::Stop),
++                TextScan::Empty | TextScan::Skip => None,
++            },
 +            NodeData::Element(element) | NodeData::AnonymousBlock(element) => {
 +                if element.name.local == local_name!("input") && element.attr(local_name!("type")) == Some("hidden") {
-+                    return;
++                    return None;
 +                }
 +                if node.is_line_break() {
-+                    state.done = true;
-+                    return;
++                    return Some(Found::Stop);
 +                }
 +                let display = node.display_style().unwrap_or(Display::inline());
 +                match (display.outside(), display.inside()) {
-+                    (DisplayOutside::None, DisplayInside::None) => {}
++                    (DisplayOutside::None, DisplayInside::None) => None,
 +                    (DisplayOutside::None, DisplayInside::Contents) => {
-+                        for &child in &node.children {
-+                            if state.done {
-+                                break;
-+                            }
-+                            crate::util::ensure_stack(|| walk(doc, child, state));
-+                        }
++                        node.children.iter().find_map(|&child| crate::util::ensure_stack(|| walk(doc, child)))
 +                    }
 +                    (DisplayOutside::Inline, DisplayInside::Flow) if !is_inline_box(element) => {
-+                        for child in node.before().into_iter().chain(node.children.iter().copied()).chain(node.after()) {
-+                            if state.done {
-+                                break;
-+                            }
-+                            crate::util::ensure_stack(|| walk(doc, child, state));
-+                        }
++                        node.before()
++                            .into_iter()
++                            .chain(node.children.iter().copied())
++                            .chain(node.after())
++                            .find_map(|child| crate::util::ensure_stack(|| walk(doc, child)))
 +                    }
 +                    // Floats and positioned boxes are not on the line; any other box is an
 +                    // atomic inline, before which there is no first letter.
 +                    _ => match node.primary_styles() {
-+                        Some(style) if is_out_of_flow(&style) => {}
-+                        _ => state.done = true,
++                        Some(style) if is_out_of_flow(&style) => None,
++                        _ => Some(Found::Stop),
 +                    },
 +                }
 +            }
-+            _ => {}
++            _ => None,
 +        }
 +    }
 +    let root_node = &doc.nodes[root];
-+    let mut state = LetterState { parts: Vec::new(), letter_node: None, done: false };
-+    for child in root_node.before().into_iter().chain(box_children(doc, root)).chain(root_node.after()) {
-+        if state.done {
-+            break;
-+        }
-+        walk(doc, child, &mut state);
++    let found = root_node
++        .before()
++        .into_iter()
++        .chain(box_children(doc, root))
++        .chain(root_node.after())
++        .find_map(|child| walk(doc, child))?;
++    match found {
++        Found::Letter(text, range) => Some((text, range)),
++        Found::Stop => None,
 +    }
-+    let primary = state.letter_node.or_else(|| state.parts.first().map(|&(id, _)| id))?;
-+    Some((primary, state.parts))
 +}
 +
 +/// The first letter the inline root `root` styles when it builds its inline layout, creating or
 +/// updating the node with its style. `None` when its first line has no `::first-letter`.
 +pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<NodeId>) -> Option<FirstLetterSplit> {
 +    let (origin_id, eager) = origin(doc, root, &PseudoElement::FirstLetter)?;
-+    let (text, parts) = find_letter(doc, root)?;
++    let (text, range) = find_letter(doc, root)?;
 +    let text_parent = doc.nodes[text].parent?;
 +    // pyro: on a line that `::first-line` styles, the letter inherits from the first-line box
 +    // (CSS Pseudo 4 § 2.4; WPT css-inline `initial-letter-with-first-line`).
@@ -22609,14 +22560,10 @@ new file mode 100644
 +            Some(&doc.nodes[origin_id]),
 +        )
 +    };
-+    let mut letter_text = String::new();
-+    for (part_id, range) in &parts {
-+        if let NodeData::Text(data) = &doc.nodes[*part_id].data
-+            && let Some(slice) = data.content.get(range.clone())
-+        {
-+            letter_text.push_str(slice);
-+        }
-+    }
++    let letter_text = match &doc.nodes[text].data {
++        NodeData::Text(data) => data.content.get(range.clone()).unwrap_or_default().to_string(),
++        _ => String::new(),
++    };
 +    let initial = initial_letter(doc, root, &style).filter(|_| !letter_text.is_empty());
 +    let floated = initial.is_none() && !letter_text.is_empty() && CopyStyleGetters::clone_float(&*style) != Float::None;
 +    let style_node = match initial {
@@ -22649,7 +22596,7 @@ new file mode 100644
 +            style_node
 +        }
 +    };
-+    Some(FirstLetterSplit { parts, style_node, initial: initial.map(|(initial, _, _)| initial), floated })
++    Some(FirstLetterSplit { text, range, style_node, initial: initial.map(|(initial, _, _)| initial), floated })
 +}
 +
 +/// pyro: whether the `::first-letter` style `letter` of the inline root `root` makes an initial
@@ -24088,7 +24035,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
  pub(crate) fn build_inline_layout_into(
      nodes: &crate::NodeTree,
      layout_ctx: &mut LayoutContext<TextBrush>,
-@@ -29,6 +567,576 @@
+@@ -29,6 +567,582 @@
      scale: f32,
      inline_context_root_node_id: NodeId,
  ) {
@@ -24546,6 +24493,13 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +        // disclosure-closed (U+25B8) falls back to the element's own font and
 +        // renders as a missing glyph.
 +        Marker::Char(char) => {
++            // pyro: a symbol and its space are not spaced by `letter-spacing` or
++            // `word-spacing`, and share one zero-spacing LCA so spacing between them is 0 too
++            // (Blink; WPT css-pseudo `marker-word-spacing`, `marker-letter-spacing`).
++            builder.push_style_modification_span(&[
++                parley::StyleProperty::LetterSpacing(0.0),
++                parley::StyleProperty::WordSpacing(0.0),
++            ]);
 +            let mut marker_style = parley_style.clone();
 +            marker_style.font_family = BULLET_FONT_FAMILY.into();
 +            // pyro: without a `::marker` line-height override, keep the item's own font strut
@@ -24554,8 +24508,6 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +            if marker_style.line_height == root_line_height {
 +                marker_style.line_height = parley::LineHeight::Absolute(0.0);
 +            }
-+            // pyro: a symbol and its space are not spaced by `letter-spacing` or
-+            // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
 +            marker_style.letter_spacing = 0.0;
 +            marker_style.word_spacing = 0.0;
 +            builder.push_style_span(marker_style);
@@ -24570,6 +24522,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +            space_style.word_spacing = 0.0;
 +            builder.push_style_span(space_style);
 +            builder.push_text(space.encode_utf8(&mut buf));
++            builder.pop_style_span();
 +            builder.pop_style_span();
 +        }
 +        // pyro: with or without UA tabular digits (`ListItemLayout::tabular_nums`).
@@ -24665,7 +24618,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      // Get the inline context's root node's text styles
      let root_node = &nodes[inline_context_root_node_id];
      let root_node_style = root_node.primary_styles().or_else(|| {
-@@ -36,22 +1144,103 @@
+@@ -36,21 +1150,98 @@
              .parent
              .and_then(|parent_id| nodes[parent_id].primary_styles())
      });
@@ -24765,14 +24718,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +            direction,
 +            root_bidi,
          ));
-+        builder.set_plaintext_fallback_rtl(
-+            root_bidi == style::computed_values::unicode_bidi::T::Plaintext
-+                && direction == style::computed_values::direction::T::Rtl,
-+        );
      }
  
-     let text_transform = root_node_style
-@@ -59,71 +1248,895 @@
+@@ -59,71 +1250,895 @@
          .map(|s| CaseTransform::from_style(s))
          .unwrap_or(CaseTransform::NONE);
  
@@ -25701,7 +25649,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      ) {
          let node = &nodes[node_id];
  
-@@ -143,11 +2156,68 @@
+@@ -143,11 +2158,68 @@
                      }
                  }
  
@@ -25770,7 +25718,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                  let box_kind = if position.is_absolutely_positioned() {
                      InlineBoxKind::OutOfFlow
                  } else if float.is_floating() {
-@@ -161,41 +2231,44 @@
+@@ -161,41 +2233,44 @@
                          // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                      }
                      (DisplayOutside::None, DisplayInside::Contents) => {
@@ -25837,7 +25785,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                              }
                              builder.push_inline_box(InlineBox {
                                  id: node_id.as_u64(),
-@@ -210,66 +2283,595 @@
+@@ -210,66 +2285,595 @@
                                      .primary_styles()
                                      .map(|s| stylo_to_parley::vertical_align(&s))
                                      .unwrap_or_default(),
@@ -26454,7 +26402,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                          }
                          builder.push_inline_box(InlineBox {
                              id: node_id.as_u64(),
-@@ -284,22 +2886,1807 @@
+@@ -284,22 +2888,1797 @@
                                  .primary_styles()
                                  .map(|s| stylo_to_parley::vertical_align(&s))
                                  .unwrap_or_default(),
@@ -26577,16 +26525,8 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                };
 +                // pyro: the first letter in a span of the `::first-letter` style.
 +                let letter = first_letter
-+                    .and_then(|split| {
-+                        split
-+                            .parts
-+                            .iter()
-+                            .position(|(id, r)| *id == node_id && data.content.get(r.clone()).is_some())
-+                            .map(|idx| (split, idx, split.parts[idx].1.clone()))
-+                    })
-+                    .and_then(|(split, idx, range)| {
-+                        Some((split, idx, range, nodes.get(split.style_node)?.primary_styles()?.clone()))
-+                    });
++                    .filter(|split| split.text == node_id && data.content.get(split.range.clone()).is_some())
++                    .and_then(|split| Some((split, nodes.get(split.style_node)?.primary_styles()?.clone())));
 +                let is_ws_only = data.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace());
 +                if annotations.ruby_state.anon_ruby
 +                    && node.parent == annotations.ruby_state.ruby
@@ -26761,33 +26701,31 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                match letter {
 +                    // pyro: an initial letter is a box of its own (`layout::first_letter`): the
 +                    // root's text leaves the letter out and holds the box in its place.
-+                    Some((split, idx, range, _)) if split.initial.is_some() || split.floated => {
++                    Some((split, _)) if split.initial.is_some() || split.floated => {
 +                        let content = &data.content;
-+                        let head = &content[..range.start];
++                        let head = &content[..split.range.start];
 +                        let text = text_transformer.transform(head, parent_text_transform, builder);
 +                        { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
-+                        if idx == 0 {
-+                            builder.push_inline_box(InlineBox {
-+                                id: split.style_node.as_u64(),
-+                                kind: InlineBoxKind::CustomOutOfFlow,
-+                                // Overridden by push_inline_box method
-+                                index: 0,
-+                                // Placed by the first line
-+                                width: 0.0,
-+                                height: 0.0,
-+                                baseline: None,
-+                                vertical_align: Default::default(),
-+                                rtl: false,
-+                                central: false,
-+                                glue: false,
-+                                clone: false,
-+                            });
-+                        }
-+                        let tail = &content[range.end..];
++                        builder.push_inline_box(InlineBox {
++                            id: split.style_node.as_u64(),
++                            kind: InlineBoxKind::CustomOutOfFlow,
++                            // Overridden by push_inline_box method
++                            index: 0,
++                            // Placed by the first line
++                            width: 0.0,
++                            height: 0.0,
++                            baseline: None,
++                            vertical_align: Default::default(),
++                            rtl: false,
++                            central: false,
++                            glue: false,
++                            clone: false,
++                        });
++                        let tail = &content[split.range.end..];
 +                        let text = text_transformer.transform(tail, parent_text_transform, builder);
 +                        { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
 +                    }
-+                    Some((split, _, range, letter_style)) => {
++                    Some((split, letter_style)) => {
 +                        if annotations.is_direct_ruby_base_child(node.parent, nodes) {
 +                            if annotations.ruby_state.in_annotations {
 +                                annotations.flush_anon_base(builder);
@@ -26796,15 +26734,15 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                            annotations.open_anon_base_if_needed(builder, false);
 +                        }
 +                        let content = &data.content;
-+                        let head = &content[..range.start];
++                        let head = &content[..split.range.start];
 +                        let text = text_transformer.transform(head, parent_text_transform, builder);
 +                        { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
 +                        builder.push_style_span(stylo_to_parley::style(split.style_node, &letter_style));
-+                        let letter = &content[range.clone()];
++                        let letter = &content[split.range.clone()];
 +                        let text = text_transformer.transform(letter, &CaseTransform::from_style(&letter_style), builder);
 +                        push_text_with_post_tab(builder, &text, &annotations.post_tab_trail);
 +                        builder.pop_style_span();
-+                        let tail = &content[range.end..];
++                        let tail = &content[split.range.end..];
 +                        let text = text_transformer.transform(tail, parent_text_transform, builder);
 +                        let before = word_before(builder.text());
 +                        let tail_text = hyphenate(&before, text);
@@ -89173,7 +89111,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
  
  use crate::util::ACTION_MOD;
  
-@@ -21,22 +21,260 @@
+@@ -21,22 +21,259 @@
      }
  }
  
@@ -89344,9 +89282,8 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
 +/// span the build wraps them in).
 +#[derive(Clone, Debug, PartialEq)]
 +pub struct FirstLetterSplit {
-+    /// Text node slices belonging to `::first-letter` in document order (e.g., leading
-+    /// punctuation in a preceding text node plus the letter in the next).
-+    pub parts: Vec<(NodeId, std::ops::Range<usize>)>,
++    pub text: NodeId,
++    pub range: std::ops::Range<usize>,
 +    pub style_node: NodeId,
 +    /// pyro: the `::first-letter` has an `initial-letter` (CSS Inline 3 § 7): the style node is
 +    /// the initial letter box, a float-like box of the letter (its child text), laid out by the
@@ -89435,7 +89372,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
  }
  
  impl TextLayout {
-@@ -44,10 +282,73 @@
+@@ -44,10 +281,73 @@
          Default::default()
      }
  
@@ -89513,7 +89450,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
      }
  }
  
-@@ -80,6 +381,78 @@
+@@ -80,6 +380,78 @@
      /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
      /// position while box edges stay snapped. Set by the `writing-mode` layout pass; zero otherwise.
      pub content_box_subpixel_offset: taffy::Point<f32>,
@@ -89592,7 +89529,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
  }
  
  // FIXME: Implement Clone for PlainEditor
-@@ -97,9 +470,19 @@
+@@ -97,9 +469,19 @@
              is_multiline,
              scroll_offset: 0.0,
              content_box_subpixel_offset: taffy::Point::ZERO,
@@ -89612,7 +89549,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
      pub fn set_text(
          &mut self,
          font_ctx: &mut FontContext,
-@@ -157,10 +540,10 @@
+@@ -157,10 +539,10 @@
              offset = caret_start;
          }
  

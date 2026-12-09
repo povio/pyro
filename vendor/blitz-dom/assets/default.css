@@ -1932,7 +1932,7 @@ video>img:-moz-native-anonymous {
 }
 
 audio:not([controls]) {
-    display: none !important;
+    display: none;
 }
 
 audio[controls] {
