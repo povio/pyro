@@ -107093,7 +107093,7 @@ diff --git a/packages/blitz-dom/src/view_transition.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/view_transition.rs
-@@ -0,0 +1,1251 @@
+@@ -0,0 +1,1269 @@
 +use crate::{BaseDocument, ElementData, NodeData, NodeId};
 +use markup5ever::{QualName, local_name, ns};
 +use style::context::CascadeInputs;
@@ -107116,6 +107116,7 @@ new file mode 100644
 +    /// pyro: border declarations copied onto `::view-transition-group-children(...)` when this
 +    /// participant has nested child groups, and `[border_left, border_top]` in CSS px.
 +    pub children_border: String,
++    pub old_children_border: String,
 +    pub children_border_insets: [f64; 2],
 +}
 +
@@ -107508,11 +107509,18 @@ new file mode 100644
 +                css.push(';');
 +            }
 +            updates.push((format!("::view-transition-group({ident})"), css));
-+            let children_css = if !part.children_border.is_empty() {
++            let mut children_css = if !part.children_border.is_empty() {
 +                Some(part.children_border.clone())
 +            } else {
 +                part.target.map(|t| self.children_border_declarations(t).0)
 +            };
++            if let Some(ref mut children_css) = children_css {
++                if part.old.is_some() && part.new.is_some() && !part.old_children_border.is_empty() && part.old_children_border != *children_css {
++                    children_css.push_str("animation-name:-ua-view-transition-group-children-anim-");
++                    let _ = cssparser::serialize_identifier(&part.name, children_css);
++                    children_css.push(';');
++                }
++            }
 +            if let Some(children_css) = children_css {
 +                updates.push((format!("::view-transition-group-children({ident})"), children_css));
 +            }
@@ -107935,13 +107943,23 @@ new file mode 100644
 +            }
 +            if has_children[part_idx] {
 +                let children_idx = descriptors.len();
-+                let children_css = if !part.children_border.is_empty() {
++                let mut children_css = if !part.children_border.is_empty() {
 +                    part.children_border.clone()
 +                } else if let Some(target) = part.target {
 +                    self.children_border_declarations(target).0
 +                } else {
 +                    String::new()
 +                };
++                if both && !part.old_children_border.is_empty() && part.old_children_border != children_css {
++                    children_css.push_str("animation-name:-ua-view-transition-group-children-anim-");
++                    cssparser::serialize_identifier(&part.name, &mut children_css).ok()?;
++                    children_css.push(';');
++                    generated.push((
++                        children_idx,
++                        style::Atom::from(format!("-ua-view-transition-group-children-anim-{}", part.name)),
++                        part.old_children_border.clone(),
++                    ));
++                }
 +                descriptors.push((
 +                    ViewTransitionGroupChildren(arg.clone()),
 +                    group,

@@ -3698,6 +3698,7 @@ impl Renderer {
                         new: None,
                         containing_group: None,
                         children_border: String::new(),
+                        old_children_border: String::new(),
                         children_border_insets: [0.0, 0.0],
                     });
                     index
@@ -3711,6 +3712,7 @@ impl Renderer {
                     }
                     if group.children_border.is_empty() && !item.children_border.is_empty() {
                         group.children_border = item.children_border.clone();
+                        group.old_children_border = item.children_border.clone();
                         group.children_border_insets = item.children_border_insets;
                     }
                 } else {

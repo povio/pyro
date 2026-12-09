@@ -476,7 +476,7 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 parser.expect_exhausted().map_err(|_| invalid())?;
                 return Ok(PseudoElement("picker(select)".to_owned()));
             }
-            "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" => {
+            "view-transition-group" | "view-transition-group-children" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" => {
                 let pseudo = style::selector_parser::transition_selector(&lower, parser).map_err(|_| invalid())?;
                 return Ok(PseudoElement(pseudo.to_css_string()[2..].to_owned()));
             }
