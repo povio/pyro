@@ -78645,7 +78645,7 @@ diff --git a/packages/blitz-dom/src/node/svg_css.rs b/packages/blitz-dom/src/nod
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/node/svg_css.rs
-@@ -0,0 +1,7008 @@
+@@ -0,0 +1,7321 @@
 +//! pyro: an inline `<svg>` subtree as a standalone SVG document for usvg, with
 +//! the page's CSS applied.
 +//!
@@ -78871,6 +78871,9 @@ new file mode 100644
 +    pending_first_letter: Option<String>,
 +    /// Active SVG 2 `context-fill`/`context-stroke` paint while expanding a `<marker>`.
 +    context_paint: Option<ContextPaint>,
++    /// Rewrites a `<textPath>` child onto linear `<tspan>` while inside a straight-line
++    /// `<textPath>`-to-`<text>` fast path.
++    linear_text_path: bool,
 +    /// Stylo stylist for resolving CSS length attributes (font-relative, viewport, `calc()`).
 +    stylist: Option<&'a style::stylist::Stylist>,
 +}
@@ -79252,6 +79255,7 @@ new file mode 100644
 +        use_size_override: None,
 +        pending_first_letter: None,
 +        context_paint: None,
++        linear_text_path: false,
 +        stylist,
 +    };
 +    writer.write_node(root, nesting);
@@ -79268,6 +79272,7 @@ new file mode 100644
 +    writer.imported.clear();
 +    writer.typed_masks.clear();
 +    writer.next_id = 0;
++    writer.linear_text_path = false;
 +    writer.pass = Pass::Final;
 +    writer.write_node(root, nesting);
 +    writer.finish()
@@ -80617,6 +80622,246 @@ new file mode 100644
 +        Some(id)
 +    }
 +
++    /// Rewrites a `<text>` wrapping a single horizontal LTR `<textPath>` (without overflow
++    /// clipping) onto exact linear `(x, y)` positioning so `usvg` does not approximate the
++    /// straight line with `0.33/0.66` cubic Beziers and `inv_arclen`.
++    fn straight_line_text_path(
++        &mut self,
++        node: &Node,
++        data: &ElementData,
++        style: &ComputedValues,
++    ) -> Option<(f64, f64)> {
++        use style::computed_values::{direction, white_space_collapse, writing_mode};
++        use style::values::specified::svg::TextAnchor;
++
++        if style.get_inherited_box().writing_mode != writing_mode::T::HorizontalTb
++            || style.get_inherited_box().direction != direction::T::Ltr
++            || style.get_inherited_text().white_space_collapse != white_space_collapse::T::Collapse
++            || !style.get_text().text_decoration_line.is_empty()
++        {
++            return None;
++        }
++        if ["dx", "dy", "rotate", "textLength"]
++            .iter()
++            .any(|name| data.attr(markup5ever::LocalName::from(*name)).is_some())
++        {
++            return None;
++        }
++        let parse_single_coord = |attr: Option<&str>| -> Option<f64> {
++            let Some(raw) = attr else { return Some(0.0); };
++            let trimmed = raw.trim();
++            if trimmed.is_empty() {
++                return Some(0.0);
++            }
++            let mut parts = trimmed
++                .split(|c: char| c == ',' || c.is_ascii_whitespace())
++                .filter(|s| !s.is_empty());
++            let first = parts.next()?;
++            if parts.next().is_some() {
++                return None;
++            }
++            first
++                .strip_suffix("px")
++                .unwrap_or(first)
++                .trim()
++                .parse::<f64>()
++                .ok()
++                .filter(|v| v.is_finite())
++        };
++        let chunk_x = parse_single_coord(data.attr(local_name!("x")))?;
++        parse_single_coord(data.attr(local_name!("y")))?;
++
++        let mut tp_node: Option<&Node> = None;
++        for &child_id in &node.children {
++            let child = &node.tree()[child_id];
++            match &child.data {
++                NodeData::Text(t) if t.content.chars().all(|c| c.is_ascii_whitespace()) => {}
++                NodeData::Element(el)
++                    if el.name.ns == ns!(svg)
++                        && &*el.name.local == "textPath"
++                        && tp_node.is_none()
++                        && child.primary_styles().is_some_and(|s| !s.clone_display().is_none()) =>
++                {
++                    tp_node = Some(child);
++                }
++                _ => return None,
++            }
++        }
++        let tp_node = tp_node?;
++        let tp_data = tp_node.element_data()?;
++        let tp_style = tp_node.primary_styles()?;
++        if tp_style.get_inherited_box().writing_mode != writing_mode::T::HorizontalTb
++            || tp_style.get_inherited_box().direction != direction::T::Ltr
++            || tp_style.get_inherited_text().white_space_collapse != white_space_collapse::T::Collapse
++            || !tp_style.get_text().text_decoration_line.is_empty()
++            || tp_data
++                .attr(markup5ever::LocalName::from("side"))
++                .is_some_and(|v| v.trim().eq_ignore_ascii_case("right"))
++            || ["dx", "dy", "rotate", "textLength"]
++                .iter()
++                .any(|name| tp_data.attr(markup5ever::LocalName::from(*name)).is_some())
++        {
++            return None;
++        }
++
++        let mut tp_text = String::new();
++        for &child_id in &tp_node.children {
++            let NodeData::Text(t) = &tp_node.tree()[child_id].data else {
++                return None;
++            };
++            tp_text.push_str(&t.content);
++        }
++        if tp_text.is_empty()
++            || tp_text.starts_with(|c: char| c.is_ascii_whitespace())
++            || tp_text.ends_with(|c: char| c.is_ascii_whitespace())
++            || tp_text.contains(['\n', '\r', '\t'])
++            || tp_text.contains("  ")
++            || tp_text.chars().any(|c| {
++                matches!(
++                    c as u32,
++                    0x0590..=0x08FF | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
++                )
++            })
++        {
++            return None;
++        }
++
++        let inline_bez = tp_data
++            .attr(markup5ever::LocalName::from("path"))
++            .map(parse_path_prefix)
++            .filter(|p| !p.elements().is_empty());
++        let (bez, pl_scale) = if let Some(bez) = inline_bez {
++            (bez, None)
++        } else {
++            let href = tp_data.attr(local_name!("href")).or_else(|| {
++                tp_data
++                    .attrs()
++                    .iter()
++                    .find(|a| &*a.name.local == "href")
++                    .map(|a| a.value.as_str())
++            })?;
++            let id = href.trim().strip_prefix('#')?;
++            let target_node = self.element_node(id)?;
++            let target_data = target_node.element_data()?;
++            if target_data.name.ns != ns!(svg) || &*target_data.name.local != "path" {
++                return None;
++            }
++            let d = target_data.attr(local_name!("d"))?;
++            let mut bez = parse_path_prefix(d);
++            let transform = if let Some(target_style) = target_node.primary_styles() {
++                if !matches!(
++                    target_style.get_box().offset_path,
++                    style::values::generics::motion::GenericOffsetPath::None
++                ) {
++                    return None;
++                }
++                let target_author = match &self.guard {
++                    Some(guard) => author_longhands(&target_style, guard),
++                    None => Vec::new(),
++                };
++                if TRANSFORM_PROPERTIES.iter().any(|p| target_author.contains(p)) {
++                    let under_root = target_node.parent.is_some_and(|p| p == self.root.id);
++                    let mut unused_id = None;
++                    self.compute_transform_matrix(
++                        target_node,
++                        target_data,
++                        "path",
++                        "transform",
++                        &target_style,
++                        &target_author,
++                        &mut unused_id,
++                        under_root,
++                    )
++                    .unwrap_or(Affine::IDENTITY)
++                } else {
++                    target_data
++                        .attr(local_name!("transform"))
++                        .filter(|v| is_transform_list(v))
++                        .and_then(|v| v.parse::<svgtypes::Transform>().ok())
++                        .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]))
++                        .unwrap_or(Affine::IDENTITY)
++                }
++            } else {
++                if target_data
++                    .attr(local_name!("style"))
++                    .is_some_and(|s| s.to_ascii_lowercase().contains("transform"))
++                {
++                    return None;
++                }
++                target_data
++                    .attr(local_name!("transform"))
++                    .filter(|v| is_transform_list(v))
++                    .and_then(|v| v.parse::<svgtypes::Transform>().ok())
++                    .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]))
++                    .unwrap_or(Affine::IDENTITY)
++            };
++            if transform != Affine::IDENTITY {
++                bez.apply_affine(transform);
++            }
++            let pl = path_length_scale(
++                target_data,
++                target_node.primary_styles().as_deref().map(|s| &**s),
++            );
++            (bez, pl)
++        };
++
++        let [kurbo::PathEl::MoveTo(p0), kurbo::PathEl::LineTo(p1)] = bez.elements() else {
++            return None;
++        };
++        let dx = p1.x - p0.x;
++        let dy = p1.y - p0.y;
++        let len = dx.hypot(dy);
++        if !len.is_finite() || len <= 1e-6 || dy.abs() > 1e-6 || dx <= 0.0 {
++            return None;
++        }
++
++        let start_offset = match tp_data
++            .attr(markup5ever::LocalName::from("startOffset"))
++            .map(str::trim)
++            .filter(|s| !s.is_empty())
++        {
++            None => 0.0,
++            Some(raw) => {
++                if let Some(pct) = raw.strip_suffix('%') {
++                    let pct = pct.trim().parse::<f64>().ok()?;
++                    len * (pct / 100.0)
++                } else {
++                    let offset = raw.strip_suffix("px").unwrap_or(raw).trim().parse::<f64>().ok()?;
++                    if let Some(factor) = pl_scale {
++                        match (factor.is_finite(), offset == 0.0) {
++                            (true, _) => offset * factor,
++                            (false, true) => 0.0,
++                            (false, false) => return None,
++                        }
++                    } else {
++                        offset
++                    }
++                }
++            }
++        };
++        if !start_offset.is_finite() || start_offset < 0.0 || start_offset >= len {
++            return None;
++        }
++
++        let clusters = super::svg_text_layout::shape_cluster_advances(tp_node, &tp_text)?;
++        let total_adv: f64 = clusters.iter().map(|(_, a)| *a).sum();
++        if !total_adv.is_finite() || total_adv <= 0.0 {
++            return None;
++        }
++        let anchor_shift = match style.get_inherited_svg().text_anchor {
++            TextAnchor::Start => 0.0,
++            TextAnchor::Middle => -0.5 * total_adv,
++            TextAnchor::End => -total_adv,
++        };
++        let effective_start = chunk_x + start_offset + anchor_shift;
++        let effective_end = effective_start + total_adv;
++        if effective_start < 0.0 || effective_end > len {
++            return None;
++        }
++
++        Some((p0.x + chunk_x + start_offset, p0.y))
++    }
++
 +    fn new_id(&mut self, kind: &str) -> String {
 +        self.next_id += 1;
 +        format!("__pyro_{kind}_{}", self.next_id)
@@ -80904,7 +81149,10 @@ new file mode 100644
 +                !sized(local_name!("width"), LonghandId::Width) || !sized(local_name!("height"), LonghandId::Height);
 +        }
 +        let foreign_object = foreign_object && !unsized_foreign_object;
-+        let tag = if foreign_object {
++        let active_linear_tp_child = self.linear_text_path && is_svg && orig_tag == "textPath";
++        let tag = if active_linear_tp_child {
++            "tspan"
++        } else if foreign_object {
 +            "image"
 +        } else if unsized_foreign_object {
 +            "g"
@@ -81627,12 +81875,32 @@ new file mode 100644
 +            None
 +        };
 +        let inline_size_rotate = inline_size_rotate.or(preline_rotate);
++        let straight_text_path = if is_svg
++            && !is_root
++            && tag == "text"
++            && combining_clusters.is_none()
++            && text_length_list_markup.is_none()
++            && shape_inside_inner.is_none()
++            && inline_size_inner.is_none()
++            && preline_rotate.is_none()
++            && let Some(style) = styles.as_deref()
++        {
++            self.straight_line_text_path(node, data, style)
++        } else {
++            None
++        };
++        if let Some((lin_x, lin_y)) = straight_text_path {
++            rewrites.retain(|r| !matches!(r.name, "x" | "y"));
++            rewrites.push(Rewrite { name: "x", value: Some(num(lin_x)), in_style: false });
++            rewrites.push(Rewrite { name: "y", value: Some(num(lin_y)), in_style: false });
++        }
 +        let bidi_text_markup = if is_svg
 +            && tag == "text"
 +            && combining_clusters.is_none()
 +            && text_length_list_markup.is_none()
 +            && shape_inside_inner.is_none()
 +            && inline_size_inner.is_none()
++            && straight_text_path.is_none()
 +            && styles.as_ref().is_some_and(|s| {
 +                s.get_inherited_text().white_space_collapse
 +                    == style::computed_values::white_space_collapse::T::Collapse
@@ -81879,6 +82147,16 @@ new file mode 100644
 +        }
 +        for attr in data.attrs() {
 +            let local: &str = attr.name.local.as_ref();
++            if active_linear_tp_child
++                && (local == "href"
++                    || (attr.name.ns == ns!()
++                        && matches!(
++                            local,
++                            "path" | "startOffset" | "method" | "spacing" | "side" | "x" | "y"
++                        )))
++            {
++                continue;
++            }
 +            if text_path.is_some() && matches!(local, "path" | "href") {
 +                continue;
 +            }
@@ -82366,6 +82644,10 @@ new file mode 100644
 +                } else if let Some(markup) = bidi_text_markup {
 +                    self.out.push_str(&markup);
 +                } else {
++                    let prev_linear_tp = self.linear_text_path;
++                    if straight_text_path.is_some() {
++                        self.linear_text_path = true;
++                    }
 +                    let collapse_ws = is_svg
 +                        && tag == "text"
 +                        && styles.as_ref().is_some_and(|s| {
@@ -82373,6 +82655,11 @@ new file mode 100644
 +                                == style::computed_values::white_space_collapse::T::Collapse
 +                        });
 +                    for (idx, &child_id) in node.children.iter().enumerate() {
++                        if straight_text_path.is_some()
++                            && matches!(&node.tree()[child_id].data, NodeData::Text(t) if t.content.chars().all(|c| c.is_ascii_whitespace()))
++                        {
++                            continue;
++                        }
 +                        if collapse_ws
 +                            && let NodeData::Text(t) = &node.tree()[child_id].data
 +                            && t.content.chars().all(|c| c.is_ascii_whitespace())
@@ -82388,6 +82675,7 @@ new file mode 100644
 +                        }
 +                        self.write_node(&node.tree()[child_id], nesting + 1);
 +                    }
++                    self.linear_text_path = prev_linear_tp;
 +                }
 +                if empty_gradient {
 +                    self.out.push_str("<stop offset=\"0\" stop-opacity=\"0\"/>");
@@ -83079,22 +83367,18 @@ new file mode 100644
 +    /// `scale`, or its `transform` attribute) about its `transform-origin` in
 +    /// the `transform-box` reference box, as a matrix.
 +    #[allow(clippy::too_many_arguments)]
-+    fn transform_rewrite(
++    /// Resolves the element's combined CSS and attribute 2D transform matrix about its origin.
++    fn compute_transform_matrix(
 +        &mut self,
 +        node: &Node,
 +        data: &ElementData,
 +        tag: &str,
++        attribute_name: &'static str,
 +        style: &ComputedValues,
 +        author: &[LonghandId],
-+        rewrites: &mut Vec<Rewrite>,
 +        temp_id: &mut Option<String>,
 +        under_root: bool,
-+    ) {
-+        let attribute_name = match tag {
-+            "pattern" => "patternTransform",
-+            "linearGradient" | "radialGradient" => "gradientTransform",
-+            _ => "transform",
-+        };
++    ) -> Option<Affine> {
 +        let css_transform = author.iter().any(|id| {
 +            matches!(
 +                id,
@@ -83107,7 +83391,7 @@ new file mode 100644
 +            .and_then(|v| v.parse::<svgtypes::Transform>().ok())
 +            .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]));
 +        if !css_transform && attr_transform.is_none() {
-+            return;
++            return None;
 +        }
 +
 +        // The reference box.
@@ -83199,7 +83483,7 @@ new file mode 100644
 +                        let origin = Affine::translate((ox, oy));
 +                        let attr = attr_transform.filter(|_| include_attr_transform);
 +                        let transform = transform.unwrap_or(Affine::IDENTITY) * attr.map_or(Affine::IDENTITY, |attr| origin * attr * origin.inverse());
-+                        return self.push_matrix_rewrite(attribute_name, transform, rewrites);
++                        return Some(transform);
 +                    }
 +                    other => other,
 +                }
@@ -83247,8 +83531,37 @@ new file mode 100644
 +                }
 +            }
 +        };
++        Some(matrix)
++    }
 +
-+        self.push_matrix_rewrite(attribute_name, matrix, rewrites);
++    fn transform_rewrite(
++        &mut self,
++        node: &Node,
++        data: &ElementData,
++        tag: &str,
++        style: &ComputedValues,
++        author: &[LonghandId],
++        rewrites: &mut Vec<Rewrite>,
++        temp_id: &mut Option<String>,
++        under_root: bool,
++    ) {
++        let attribute_name = match tag {
++            "pattern" => "patternTransform",
++            "linearGradient" | "radialGradient" => "gradientTransform",
++            _ => "transform",
++        };
++        if let Some(matrix) = self.compute_transform_matrix(
++            node,
++            data,
++            tag,
++            attribute_name,
++            style,
++            author,
++            temp_id,
++            under_root,
++        ) {
++            self.push_matrix_rewrite(attribute_name, matrix, rewrites);
++        }
 +    }
 +
 +    /// The rewrite that gives the element `matrix` (its transform, origin folded in).

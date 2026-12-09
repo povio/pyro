@@ -189,6 +189,45 @@ fn svg_text_draws_its_text_shadow() {
 }
 
 #[test]
+fn straight_line_text_path_matches_linear_text() {
+    let transformed_tp = render(
+        r##"<svg width="450" height="140">
+            <defs><path id="g" d="M 0 50 H 200" transform="scale(2)"/></defs>
+            <text font-size="24"><textPath href="#g">hello</textPath></text>
+        </svg>"##,
+    );
+    let transformed_ref = render(
+        r##"<svg width="450" height="140">
+            <text x="0" y="100" font-size="24">hello</text>
+        </svg>"##,
+    );
+    assert_eq!(transformed_tp.data, transformed_ref.data, "transformed straight textPath must match linear text");
+
+    let spaced_tp = render(
+        r##"<svg width="450" height="100">
+            <defs><path id="p" d="M 10 50 L 400 50"/></defs>
+            <text x="5" font-size="20" letter-spacing="6"><textPath href="#p" startOffset="15">ABCDE</textPath></text>
+        </svg>"##,
+    );
+    let spaced_ref = render(
+        r##"<svg width="450" height="100">
+            <text x="30" y="50" font-size="20" letter-spacing="6">ABCDE</text>
+        </svg>"##,
+    );
+    assert_eq!(spaced_tp.data, spaced_ref.data, "letter-spaced straight textPath must match linear text");
+
+    // Glyphs overflowing the end of the path must still fall back to textPath clipping.
+    let overflow_tp = render(
+        r##"<svg width="200" height="80">
+            <defs><path id="short" d="M 10 50 H 45"/></defs>
+            <text font-size="20"><textPath href="#short">MMMMMM</textPath></text>
+        </svg>"##,
+    );
+    let has_past_path = (80..200).any(|x| (20..60).any(|y| px(&overflow_tp, x, y) != WHITE));
+    assert!(!has_past_path, "overflowing textPath must keep clipping glyphs past path end");
+}
+
+#[test]
 fn shadow_lengths_on_zoomed_svg_content_are_zoomed_once() {
     // Stylo's computed lengths carry `zoom`; user units are scaled by the `<svg>`'s box: a 20 px
     // offset under `zoom: 2` is 40 device px, not 80.
