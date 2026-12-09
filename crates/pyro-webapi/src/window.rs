@@ -393,6 +393,16 @@ where
     def.promise_method("showSaveFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
     def.promise_method("showDirectoryPicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), false));
     def.promise_method("getScreenDetails", 0, |s, w, _a| get_screen_details(s, w.page()));
+    def.promise_method("minimize", 0, |s, w, _a| window_control_unavailable(s, w.page()));
+    def.promise_method("maximize", 0, |s, w, _a| window_control_unavailable(s, w.page()));
+    def.promise_method("restore", 0, |s, w, _a| window_control_unavailable(s, w.page()));
+    def.promise_method("setResizable", 1, |s, w, a| {
+        if a.len() == 0 {
+            return Err(JsError::Type("Failed to execute 'setResizable' on 'Window': 1 argument required, but only 0 present.".into()));
+        }
+        let _ = a.get(0).to_bool();
+        window_control_unavailable(s, w.page())
+    });
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
@@ -1443,6 +1453,13 @@ fn get_screen_details<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'
         s.wrap::<ScreenDetails>(ViewportTargetData::new(page, ViewportTarget::ScreenDetails), Some(key))
     })?;
     resolved_value(s, details)
+}
+
+fn window_control_unavailable<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    if !crate::secure_context::secure(s, page) {
+        return Err(JsError::dom("SecurityError", "Additional windowing controls require a secure context."));
+    }
+    Err(JsError::dom("InvalidStateError", "Additional windowing controls are only available in installed web app scope."))
 }
 
 /// `window.orientation` (Compatibility Standard): `screen.orientation.angle` mapped onto `[-90, 0, 90, 180]`.
