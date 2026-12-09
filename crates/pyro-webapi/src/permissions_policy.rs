@@ -113,6 +113,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("screen-wake-lock", SelfOrigin),
         ("serial", SelfOrigin),
         ("storage-access", Star),
+        ("sub-apps", SelfOrigin),
         ("sync-xhr", Star),
         ("tools", SelfOrigin),
         ("unload", Star),

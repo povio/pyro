@@ -52,6 +52,8 @@ const GLOBALS: &[&str] = &[
     "maximize",
     "restore",
     "setResizable",
+    "subApps",
+    "SubApps",
     "ScreenDetails",
     "ScreenDetailed",
     "Serial",

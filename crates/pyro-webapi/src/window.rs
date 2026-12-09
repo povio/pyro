@@ -378,6 +378,11 @@ where
     speech_recognition_global!("SpeechRecognitionPhrase");
     def.global_getter("speechSynthesis", |s, w| crate::navigator_extras::member(s, w.page(), "speechSynthesis"));
     def.global_getter("pushManager", |s, w| crate::navigator_extras::member(s, w.page(), "windowPushManager"));
+    def.global_getter("subApps", |s, w| {
+        let p = w.page();
+        let key = pyro_js::IdentityKey(p.same_object_id() | (1 << 57), 8);
+        same_object(s, p, key, || s.wrap::<SubApps>(LivePage(p.clone()), Some(key)))
+    });
     def.global_getter("crashReport", |s, w| {
         if !w.page().is_fully_active() {
             return Ok(s.null());
@@ -1462,6 +1467,37 @@ fn window_control_unavailable<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult
     Err(JsError::dom("InvalidStateError", "Additional windowing controls are only available in installed web app scope."))
 }
 
+pub struct SubApps;
+impl JsClass for SubApps {
+    const NAME: &'static str = "SubApps";
+    type Data = LivePage;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.promise_method("add", 1, |s, p, a| {
+            a.require(1, "SubApps.add")?;
+            sub_apps_gate(s, &p.page())
+        });
+        def.promise_method("remove", 1, |s, p, a| {
+            a.require(1, "SubApps.remove")?;
+            sub_apps_gate(s, &p.page())
+        });
+        def.promise_method("list", 0, |s, p, _a| sub_apps_gate(s, &p.page()));
+    }
+}
+
+fn sub_apps_gate<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    if !page.is_fully_active() {
+        return Err(JsError::dom("OperationError", "The object is no longer associated to a document."));
+    }
+    if !matches!(page.container(), crate::page::FrameContainer::Top) {
+        return Err(JsError::dom("NotSupportedError", "SubApps API is only supported in top-level browsing contexts."));
+    }
+    if !crate::permissions_policy::check_feature(s, page, "sub-apps") {
+        return Err(JsError::dom("SecurityError", "SubApps API is disabled by permissions policy."));
+    }
+    Err(JsError::dom("NotSupportedError", "SubApps service is not available."))
+}
+
 /// `window.orientation` (Compatibility Standard): `screen.orientation.angle` mapped onto `[-90, 0, 90, 180]`.
 fn compat_orientation(p: &PageDom) -> f64 {
     let angle = screen_orientation(p).1;
@@ -2349,6 +2385,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Screen>();
     engine.register::<ScreenDetailed>();
     engine.register::<ScreenDetails>();
+    engine.register::<SubApps>();
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
     engine.register::<DevicePosture>();
