@@ -5237,6 +5237,12 @@ impl Renderer {
         m.doc.generated_alt_text(m.node(key)?, before)
     }
 
+    /// The resolved text of `key`'s `::marker`, as of the last sync.
+    pub fn generated_marker_text(&self, page: u64, key: u64) -> Option<String> {
+        let m = self.mirrors.get(&page)?;
+        m.doc.marker_text(m.node(key)?)
+    }
+
     /// The key of the element a hit at document point (`x`, `y`) of `page` lands on through a
     /// running view transition's pseudo-elements (`BaseDocument::transition_pseudo_hit`).
     pub fn transition_pseudo_owner_at(&mut self, page: u64, x: f64, y: f64) -> Option<u64> {

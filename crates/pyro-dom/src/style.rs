@@ -1798,7 +1798,18 @@ impl StyleEngine {
             Some(p) => self.pseudo_style(dom, el, p, false)?,
             None => self.stylo_style(dom, el)?,
         };
-        let Content::Items(items) = &style.get_counters().content else { return None };
+        let Content::Items(items) = &style.get_counters().content else {
+            if pseudo == Some(PseudoElement::Marker)
+                && matches!(style.get_counters().content, Content::Normal)
+                && style.get_box().display != D::None
+                && style.get_inherited_box().visibility == style::computed_values::visibility::T::Visible
+                && self.stylo_style(dom, el).is_some_and(|s| s.get_box().display.is_list_item())
+            {
+                let text = self.external.borrow().as_ref()?.0.generated_marker_text(crate::snapshot::render_key(el))?;
+                return Some(format!(" {text} "));
+            }
+            return None;
+        };
         let b = style.get_box();
         if b.display == D::None || style.get_inherited_box().visibility == style::computed_values::visibility::T::Hidden
         {

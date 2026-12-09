@@ -17323,7 +17323,7 @@ diff --git a/packages/blitz-dom/src/layout/counters.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/counters.rs
-@@ -0,0 +1,2395 @@
+@@ -0,0 +1,2403 @@
 +//! pyro: CSS counters and quotes in generated content (CSS Lists 3 4, CSS 2.1 12.3-12.4).
 +//!
 +//! Before construction, a walk over the document in tree order applies each box's
@@ -17763,6 +17763,14 @@ new file mode 100644
 +    /// counter, as of the last evaluation (`Walk::alt_content`).
 +    pub fn generated_alt_text(&self, node: NodeId, before: bool) -> Option<String> {
 +        self.generated_alt_text.get(&(node, before)).cloned()
++    }
++
++    /// pyro: the resolved text of `node`'s `::marker` as of the last evaluation.
++    pub fn marker_text(&self, node: NodeId) -> Option<String> {
++        self.marker_texts.get(&node).cloned().or_else(|| {
++            let styles = self.nodes.get(node)?.primary_styles()?;
++            super::list::default_marker_text(self, node, &styles)
++        })
 +    }
 +
 +    /// Brings generated content up to date after a style traversal, before damage propagates: a
@@ -34061,7 +34069,7 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
          CounterStyle::None => return None,
          CounterStyle::Name(name) => match &*name.0 {
              "lower-alpha" => {
-@@ -132,32 +645,42 @@
+@@ -132,36 +645,59 @@
                  build_alpha_marker(index, &mut marker);
                  Marker::String(format!("{}. ", marker.to_ascii_uppercase()))
              }
@@ -34123,7 +34131,24 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
          }
      })
  }
-@@ -171,6 +694,36 @@
+ 
++/// pyro: the default `::marker` text of a `list-item` (`content: normal`).
++pub(super) fn default_marker_text(doc: &BaseDocument, item: NodeId, styles: &style::properties::ComputedValues) -> Option<String> {
++    let number = doc.list_item_numbers.0.get(&item).copied().unwrap_or(1);
++    let list_style_type = styles.get_list_style_type();
++    let marker = custom_counter_marker(doc, item, list_style_type, number)
++        .or_else(|| marker_for_style(list_style_type, number))?;
++    Some(match marker {
++        Marker::Char(c) => c.to_string(),
++        Marker::String(s) => s,
++        Marker::Image { .. } => return None,
++    })
++}
++
+ // Override the font to our specific bullet font when rendering bullets
+ fn font_for_bullet_style(list_style_type: &ListStyleType) -> Option<FontFamily<'static>> {
+     if list_style_type.0.is_bullet() {
+@@ -171,6 +707,36 @@
      None
  }
  
@@ -34160,7 +34185,7 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
  const ALPHABET: [char; 26] = [
      'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
      't', 'u', 'v', 'w', 'x', 'y', 'z',
-@@ -204,24 +757,24 @@
+@@ -204,24 +770,24 @@
  
      #[test]
      fn test_marker_for_disc() {
@@ -34192,7 +34217,7 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
          assert_eq!(result_1, Some(Marker::String("a. ".to_string())));
          assert_eq!(result_2, Some(Marker::String("b. ".to_string())));
          assert_eq!(result_extended_1, Some(Marker::String("aa. ".to_string())));
-@@ -230,10 +783,10 @@
+@@ -230,10 +796,10 @@
  
      #[test]
      fn test_marker_for_upper_alpha() {

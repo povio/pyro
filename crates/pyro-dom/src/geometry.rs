@@ -1434,6 +1434,10 @@ pub trait GeometrySource {
     fn generated_alt_text(&self, _key: u64, _before: bool) -> Option<String> {
         None
     }
+    /// The resolved text of `key`'s `::marker`, as of the last sync.
+    fn generated_marker_text(&self, _key: u64) -> Option<String> {
+        None
+    }
     /// `false` when [`Self::element_pseudo_style`] with `generated_only`
     /// answers `None` for `::before` / `::after` of every element as of the
     /// last sync (no element is styled with a generated one).

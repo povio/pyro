@@ -8866,6 +8866,7 @@ impl Layout {
         let pseudo = match pseudo {
             style::selector_parser::PseudoElement::Before => crate::style::PseudoElement::Before,
             style::selector_parser::PseudoElement::After => crate::style::PseudoElement::After,
+            style::selector_parser::PseudoElement::Marker => crate::style::PseudoElement::Marker,
             _ => return String::new(),
         };
         self.style.css_content_in(dom, el, Some(pseudo), chrome).unwrap_or_default()

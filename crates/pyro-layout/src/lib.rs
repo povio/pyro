@@ -1923,6 +1923,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.generated_alt_text(self.page, key, before))
     }
 
+    fn generated_marker_text(&self, key: u64) -> Option<String> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.generated_marker_text(self.page, key))
+    }
+
     fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
     }

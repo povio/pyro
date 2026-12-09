@@ -3954,6 +3954,16 @@ impl Names<'_> {
         }
         // 2I: title.
         self.visited.borrow_mut().insert(id);
+        // AccName 1.3 #comp_name_from_heading: `alertdialog`, `article`, `dialog`
+        // fall back to the first visible `heading` descendant in DFS order.
+        if self.chrome
+            && opts.target == Target::Own
+            && matches!(role, "alertdialog" | "article" | "dialog")
+        {
+            if let Some(name) = self.name_from_heading(id, opts) {
+                return name;
+            }
+        }
         if !matches!(role, "presentation" | "none") || tag == "iframe" {
             if let Some(title) = attr(dom, id, "title").filter(|t| !self.blank(t)) {
                 return title.to_owned();
@@ -4235,10 +4245,18 @@ impl Names<'_> {
     /// around every child that is not `display:inline` (and `<br>`).
     fn inner_text(&self, id: NodeId, opts: NameOpts) -> String {
         let dom = self.dom;
-        // Generated `::before` / `::after` text counts (Playwright's
+        // Generated `::marker` / `::before` / `::after` text counts (Playwright's
         // `getPseudoContent`); the element's own `content` alternative text
         // replaces its children.
-        let mut out = self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::Before);
+        let mut out = if self.chrome
+            && role_of_str(dom, id) == Some("listitem")
+            && self.layout.computed_style_value(dom, id, "display").contains("list-item")
+        {
+            self.layout.pseudo_name_content(dom, id, &pyro_dom::stylo::PseudoElement::Marker, true)
+        } else {
+            String::new()
+        };
+        out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::Before));
         if let Some(content) = self.layout.style().css_content(dom, id, None) {
             out.push_str(&content);
             out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
@@ -4265,6 +4283,29 @@ impl Names<'_> {
         }
         out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
         out
+    }
+
+    /// AccName 1.3 `#comp_name_from_heading`: first non-hidden `heading`
+    /// descendant in DFS order.
+    fn name_from_heading(&self, root: NodeId, opts: NameOpts) -> Option<String> {
+        let dom = self.dom;
+        let mut stack: Vec<NodeId> = self.flat_children(root).into_iter().rev().collect();
+        while let Some(c) = stack.pop() {
+            if dom.node_type(c).ok() != Some(pyro_dom::NodeType::Element) {
+                continue;
+            }
+            if hidden_for_aria(dom, self.layout, c, false) {
+                continue;
+            }
+            if role_of_str(dom, c) == Some("heading") {
+                let name = self.alternative(c, NameOpts { target: Target::Own, ..opts });
+                if !self.blank(&name) {
+                    return Some(name);
+                }
+            }
+            stack.extend(self.flat_children(c).into_iter().rev());
+        }
+        None
     }
 }
 
