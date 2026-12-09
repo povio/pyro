@@ -5456,3 +5456,22 @@ fn css_exclusions_wrap_flow_both() {
     assert_eq!(r("right").unwrap().y, r("left").unwrap().y);
     assert_eq!(r("bot").unwrap().y, r("left").unwrap().y + 100.0);
 }
+
+#[test]
+fn table_tr_percent_height() {
+    let p = page(
+        r#"<!doctype html><style>table { width: 400px; height: 300px; border-spacing: 0px; } .float { width: 100px; height: 100px; float: left; margin: 10px; }</style>
+        <table id="t1"><tr id="table_tr" height="20%"><th id="table_th"></th></tr><tr id="r2"><td id="table_td"></td></tr></table>
+        <table id="t2"><tr><th></th></tr><tr><td id="td2" height="20%"></td></tr></table>
+        <button id="b_blk" style="display:block"><div class="float"></div></button>
+        <button id="b_tbl" style="display:table"><div class="float"></div></button>
+        <div><button id="b_rb" style="display:ruby-base"><div class="float"></div></button><span id="after_rb">after</span></div>
+        <button id="b_rbc" style="display:ruby-base-container"><div class="float"></div></button>"#,
+    );
+    assert_eq!(p.layout.computed_style_value(&p.dom, p.id("table_tr"), "height"), "60px");
+    assert_eq!(p.layout.computed_style_value(&p.dom, p.id("td2"), "height"), "60px");
+    assert_eq!(p.layout.client_width(&p.dom, p.id("b_tbl")), p.layout.client_width(&p.dom, p.id("b_blk")));
+    assert_eq!(p.layout.client_width(&p.dom, p.id("b_rb")), p.layout.client_width(&p.dom, p.id("b_blk")));
+    assert_eq!(p.layout.client_width(&p.dom, p.id("b_rbc")), p.layout.client_width(&p.dom, p.id("b_blk")));
+    assert_eq!(p.layout.client_rect(&p.dom, p.id("after_rb")).unwrap().x, 8.0);
+}

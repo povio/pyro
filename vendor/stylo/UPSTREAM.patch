@@ -14641,7 +14641,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-08 15:33:45
++++ b/style_adjuster.rs	2026-12-09 05:03:43
 @@ -184,8 +184,108 @@
          self.style
              .mutate_box()
@@ -14860,10 +14860,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -406,6 +567,51 @@
+@@ -404,6 +565,51 @@
+                 self.style.mutate_box().set_display(Display::InlineBlock);
+             }
          }
-     }
- 
++    }
++
 +    /// pyro: `text-combine-upright: all` on an inline box in a vertical (not sideways) line: its
 +    /// text is combined into one upright 1em square (CSS Writing Modes 4 § 9.1.1). Laid out as an
 +    /// inline-block of `horizontal-tb` writing (`adjust_for_writing_mode` below makes it one), 1em
@@ -14907,11 +14909,9 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        self.style
 +            .mutate_font()
 +            .set_line_height(crate::values::computed::LineHeight::Length(NonNegative(Length::new(em.px()))));
-+    }
-+
+     }
+ 
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
-     /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
-     /// "Computed value: as specified, except with `visible`/`clip` computing to
 @@ -419,9 +625,14 @@
          }
  
@@ -15021,14 +15021,21 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          let self_display = *self.style.get_box().get_display();
          // Check whether line break should be suppressed for this element.
          if self.should_suppress_linebreak(element) {
-@@ -681,14 +918,19 @@
+@@ -681,14 +918,26 @@
          // This is actually not part of the spec. It is currently unspecified
          // how border and padding should be handled for ruby level container,
          // and suppressing them here make it easier for layout to handle.
 -        if self_display.is_ruby_level_container() {
 +        // pyro: a rendered `<legend>` inside `<fieldset>` is blockified at layout time (HTML § 15.3.13)
 +        // and must preserve its border/padding (WPT `legend-display-rendering`).
-+        if self_display.is_ruby_level_container() && !element.is_some_and(|e| e.is_rendered_legend()) {
++        if self_display.is_ruby_level_container()
++            && !element.is_some_and(|e| {
++                e.is_rendered_legend()
++                    || (e.is_html_element()
++                        && &**e.local_name() == "button"
++                        && self.style.pseudo.is_none())
++            })
++        {
              self.style.reset_border_struct();
              self.style.reset_padding_struct();
          }
@@ -15042,7 +15049,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              let new_value = match *self.style.get_text().get_unicode_bidi() {
                  UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                  UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
-@@ -793,21 +1035,33 @@
+@@ -793,21 +1042,33 @@
              a => a,
          };
  
@@ -15089,7 +15096,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -821,6 +1075,271 @@
+@@ -821,6 +1082,271 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -15361,10 +15368,13 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1032,6 +1551,31 @@
-         }
-     }
- 
+@@ -1029,7 +1555,32 @@
+             pos.set_align_self(flipped);
+         } else {
+             pos.set_justify_self(flipped);
++        }
++    }
++
 +    /// pyro: `backface-visibility: hidden` on an element participating in a 3D rendering context
 +    /// (its layout parent `preserve-3d`) makes it the containing block of its absolutely and
 +    /// fixed positioned descendants, as in Chromium (WPT css-transforms
@@ -15386,14 +15396,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
-+        }
+         }
 +        self.style.mutate_box().will_change.bits |= WillChangeBits::FIXPOS_CB_NON_SVG;
-+    }
-+
+     }
+ 
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-     #[allow(unused_variables)]
-     pub fn adjust<E>(
-@@ -1064,7 +1608,20 @@
+@@ -1064,7 +1615,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -15414,7 +15422,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1629,15 @@
+@@ -1072,6 +1636,15 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -15430,7 +15438,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1648,25 @@
+@@ -1082,14 +1655,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }

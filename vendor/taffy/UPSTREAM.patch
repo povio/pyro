@@ -13970,7 +13970,7 @@ index 00000000..9f036648
 +        })
 +}
 diff --git a/src/compute/grid/track_sizing.rs b/src/compute/grid/track_sizing.rs
-index 18063621..5a4d0b75 100644
+index 18063621..2c7ad1a0 100644
 --- a/src/compute/grid/track_sizing.rs
 +++ b/src/compute/grid/track_sizing.rs
 @@ -1,12 +1,12 @@
@@ -14698,7 +14698,7 @@ index 18063621..5a4d0b75 100644
          }
      }
  }
-@@ -1502,3 +1673,206 @@ fn distribute_space_up_to_limits(
+@@ -1502,3 +1673,213 @@ fn distribute_space_up_to_limits(
  
      space_to_distribute
  }
@@ -14732,6 +14732,13 @@ index 18063621..5a4d0b75 100644
 +        AvailableSpace::Definite(size) => Some(f32_max(0.0, size - gutters_total)),
 +        _ => None,
 +    };
++    if pct_basis.is_some() {
++        for r in 0..dom_row_count {
++            if plan.row_percent_height.get(r).copied().flatten().is_some() {
++                local_constrained[r] = true;
++            }
++        }
++    }
 +    let mut remaining_pct_budget = pct_basis.unwrap_or(0.0);
 +
 +    let group_height = |tracks: &[GridTrack], start: usize, end: usize, empty_h: f32| -> f32 {

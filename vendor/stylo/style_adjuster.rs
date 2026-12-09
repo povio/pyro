@@ -920,7 +920,14 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         // and suppressing them here make it easier for layout to handle.
         // pyro: a rendered `<legend>` inside `<fieldset>` is blockified at layout time (HTML § 15.3.13)
         // and must preserve its border/padding (WPT `legend-display-rendering`).
-        if self_display.is_ruby_level_container() && !element.is_some_and(|e| e.is_rendered_legend()) {
+        if self_display.is_ruby_level_container()
+            && !element.is_some_and(|e| {
+                e.is_rendered_legend()
+                    || (e.is_html_element()
+                        && &**e.local_name() == "button"
+                        && self.style.pseudo.is_none())
+            })
+        {
             self.style.reset_border_struct();
             self.style.reset_padding_struct();
         }

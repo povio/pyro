@@ -1614,6 +1614,16 @@ impl Node {
                 } else {
                     StyloDisplay::inline()
                 }
+            } else if self.element_data().is_some_and(|el| {
+                el.name.ns == markup5ever::ns!(html)
+                    && el.name.local == local_name!("button")
+                    && !matches!(self.data, NodeData::AnonymousBlock(_))
+            }) && (display.is_pyro_ruby_text()
+                || display.is_pyro_ruby_base()
+                || display.is_pyro_ruby_base_container()
+                || display.is_pyro_ruby_text_container())
+            {
+                StyloDisplay::Block
             } else if self.is_fieldset() || crate::layout::multicol::uses_anonymous_content_box(self) {
                 stylo_taffy::convert::fieldset_display(display)
             } else if self.is_rendered_legend_candidate() {

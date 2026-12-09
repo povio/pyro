@@ -1760,7 +1760,8 @@ impl Layout {
         // border), as Chrome answers (WPT table-with-border-client-width-height).
         if self.style.stylo_style(dom, el).is_some_and(|style| {
             style.slow_clone_display().inside() == style::values::specified::box_::DisplayInside::Table
-        }) && self.layout_box(dom, el).is_some()
+        }) && !dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "button")
+            && self.layout_box(dom, el).is_some()
         {
             let (width, height) = self.untransformed_size(dom, el);
             return if axis == Axis::Width { width } else { height };
