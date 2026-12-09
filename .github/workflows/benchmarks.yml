@@ -87,7 +87,11 @@ jobs:
           (cd bench && bun install --frozen-lockfile)
           (cd bench/competitors && bun install --frozen-lockfile)
           npx --yes playwright-core@1.59.1 install chromium-headless-shell --with-deps
-          CHROME_BIN=$(node -e "const fs=require('fs'), p=require('playwright-core').chromium.executablePath(); const alt=p.replace(/chrome-linux(64)?\/chrome$/, 'chrome-headless-shell-linux64/chrome-headless-shell'); console.log(fs.existsSync(alt) ? alt : p);")
+          CHROME_BIN=$(cd bench && node -e "const fs=require('fs'), p=require('playwright-core').chromium.executablePath(); const alt=p.replace(/\/chromium-/, '/chromium_headless_shell-').replace(/\/chrome-linux(?:64)?\/chrome$/, '/chrome-headless-shell-linux64/chrome-headless-shell'); console.log(fs.existsSync(alt) ? alt : p);")
+          if [ ! -x "$CHROME_BIN" ]; then
+            CHROME_BIN=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f | head -n 1)
+          fi
+          test -x "$CHROME_BIN"
           echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL -L "https://github.com/lightpanda-io/browser/releases/download/nightly/lightpanda-x86_64-linux" \
