@@ -3801,7 +3801,8 @@ impl Browser {
             state.main_frame.base_url = base_url.clone();
         }
         self.sync_root(page.page);
-        let page_dom = self.create_document_bindings(page, &opts.url, &loader_id)?;
+        let allow_sticky_activation = !cross_redirect || is_blank || is_srcdoc;
+        let page_dom = self.create_document_bindings(page, &opts.url, &loader_id, allow_sticky_activation)?;
         if plugin_opaque {
             page_dom.set_opaque_origin(true);
         }

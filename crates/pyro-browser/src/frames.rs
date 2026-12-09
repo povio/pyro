@@ -661,7 +661,7 @@ impl FrameHost {
         self.dom_peers.borrow_mut().push(Rc::downgrade(&host));
         host.dom_peers.borrow_mut().push(Rc::downgrade(self));
         let key: FrameKey = id.into();
-        let dom = bindings::create(&host, key, "about:blank", &frame.loader_id)?;
+        let dom = bindings::create(&host, key, "about:blank", &frame.loader_id, true)?;
         // HTML Window reuse: the popup's first same-origin document keeps this Window (what the
         // opener put on it, `w.addEventListener("load", …)` included), as an iframe's does.
         dom.set_reusable_window(true);
@@ -1506,7 +1506,7 @@ impl FrameHost {
         self.refresh_indices(parent);
         self.emit(PageEvent::FrameChildFrameCreated { parent: ancestor.id, frame_id: fid.clone() });
         let result = (|| {
-            let dom = bindings::create(self, key, &initial_frame_url, &lid)?;
+            let dom = bindings::create(self, key, &initial_frame_url, &lid, true)?;
             if let Some(ref entry) = sync_blank_restore {
                 dom.set_base_url(&base_url);
                 if let Some(csp) = entry.local_csp() {
