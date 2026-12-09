@@ -59,6 +59,10 @@ pub enum ParserConstruct {
     NotDefined,
     /// The constructor ran on the element, which got the token's attributes.
     Constructed,
+    /// An autonomous element's constructor produced a different element
+    /// (`NodeId` to insert in place of the placeholder, already given the
+    /// token's attributes).
+    Replaced(NodeId),
     /// The constructor threw or returned another object (reported): the
     /// element is "failed", never upgraded; the parser gives it its
     /// attributes.

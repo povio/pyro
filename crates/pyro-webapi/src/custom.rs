@@ -1065,21 +1065,20 @@ impl ParserCustomElements for ParserHooks {
         if page.is_disposed() {
             return ParserConstruct::NotDefined;
         }
-        let name = {
+        let (expected, local_name, name_is) = {
             let dom = page.dom.borrow();
             if dom.node_document(el).ok() != Some(page.document()) {
                 return ParserConstruct::NotDefined;
             }
             let Ok(e) = dom.element(el) else { return ParserConstruct::NotDefined };
-            (e.local_name().clone(), e.is_value.clone())
+            (e.name.clone(), e.local_name().clone(), e.is_value.clone())
         };
-        let name_is = name.1.clone();
         let Some(main) = page.main_world_realm() else { return ParserConstruct::NotDefined };
         let Some((owner, key)) = registry_for_node_realm(&page, el, main.id()) else { return ParserConstruct::NotDefined };
         let realm = owner.realms.borrow().get(&key.realm).and_then(|w| w.upgrade());
         let Some(realm) = realm.filter(|r| !r.is_disposed() || (key.scoped.is_some() && r.is_lingering())) else { return ParserConstruct::NotDefined };
         let Ok(s) = realm.scope() else { return ParserConstruct::NotDefined };
-        let Some(name) = with_registry(&owner, |r| r.def_key(key, &name.0, name.1.as_ref())) else {
+        let Some(name) = with_registry(&owner, |r| r.def_key(key, &local_name, name_is.as_ref())) else {
             return ParserConstruct::NotDefined;
         };
         let Some(definition) = UpgradeDefinition::lookup(owner, key, name) else { return ParserConstruct::NotDefined };
@@ -1091,43 +1090,42 @@ impl ParserCustomElements for ParserHooks {
         let autonomous = name_is.is_none();
         let ctor = definition.definition.ctor.get(&s);
         Self::counted(&page, || {
-            let outcome = match construct_for_parser(&s, &page, el, definition) {
-                Ok(()) => {
-                    // DOM "create an element", synchronous custom elements flag: the result must be
-                    // a fresh element. The constructor has returned and the microtasks it queued
-                    // have run (the parser is the outermost script entry), so what either added
-                    // is checked here.
-                    let fresh = {
-                        let dom = page.dom.borrow();
-                        let no_attrs = dom.element(el).is_ok_and(|e| e.attrs.is_empty());
-                        let no_children = dom.first_child(el).ok().flatten().is_none();
-                        let no_parent = dom.parent(el).ok().flatten().is_none();
-                        no_attrs && no_children && no_parent
-                    };
-                    if autonomous && !fresh {
-                        report_exception_in_object_realm(
-                            &s,
-                            ctor,
-                            &JsError::dom(
-                                "NotSupportedError",
-                                "The result of constructing a custom element must not have attributes, children or a parent.",
-                            ),
-                        );
+            let outcome = if autonomous {
+                CONSTRUCTIONS.with(|frames| frames.borrow_mut().push(ConstructionFrame {
+                    constructor: Persistent::new(&s, ctor),
+                    selected: definition,
+                    upgrade: None,
+                }));
+                let _restore = ConstructionGuard;
+                match construct_fresh(&s, &page, page.document(), &expected, ctor, key.association()) {
+                    Ok(result) => {
+                        let constructed_id = s
+                            .unwrap::<crate::html::HtmlElement>(result)
+                            .expect("construct_fresh returns HtmlElement")
+                            .id;
+                        if let Err(e) = page.dom.borrow_mut().append_parser_attributes(constructed_id, attrs) {
+                            report_exception_in_object_realm(&s, ctor, &dom_err(e));
+                        }
+                        ParserConstruct::Replaced(constructed_id)
+                    }
+                    Err(e) => {
+                        report_exception_in_object_realm(&s, ctor, &e);
                         fail_parser_element(&s, &page, el);
                         ParserConstruct::Failed
-                    } else {
+                    }
+                }
+            } else {
+                match construct_for_parser(&s, &page, el, definition) {
+                    Ok(()) => {
                         if let Err(e) = page.dom.borrow_mut().append_parser_attributes(el, attrs) {
                             report_exception_in_object_realm(&s, ctor, &dom_err(e));
                         }
                         ParserConstruct::Constructed
                     }
-                }
-                Err(e) => {
-                    report_exception_in_object_realm(&s, ctor, &e);
-                    if autonomous {
-                        fail_parser_element(&s, &page, el);
+                    Err(e) => {
+                        report_exception_in_object_realm(&s, ctor, &e);
+                        ParserConstruct::Failed
                     }
-                    ParserConstruct::Failed
                 }
             };
             run_reactions(&page);
