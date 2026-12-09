@@ -681,15 +681,13 @@ impl<'a> FocusNavigation<'a> {
         if self.tabbable(i, area) {
             return Some(i);
         }
-        if self.enters(i) {
-            if let Some(r) = self.first_in(i, area) {
-                return Some(r);
-            }
-        }
         for p in self.invoked_popovers_of(i) {
             if let Some(r) = self.enter_forward(p, area) {
                 return Some(r);
             }
+        }
+        if self.enters(i) {
+            return self.first_in(i, area);
         }
         None
     }
@@ -709,7 +707,7 @@ impl<'a> FocusNavigation<'a> {
         let i = items[pos];
         if let Some(invoker) = self.invoked_popover(i) {
             let is_last = items.get(pos + 1).and_then(|&next| self.invoked_popover(next)) != Some(invoker);
-            if is_last && self.enters(invoker) && self.tabbable(invoker, area) {
+            if is_last && self.enters(invoker) && !self.is_slot(invoker) {
                 if let Some(r) = self.last_in(invoker, area) {
                     return Some(r);
                 }
@@ -765,7 +763,7 @@ impl<'a> FocusNavigation<'a> {
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {
                 if let Some(invoker) = self.invoked_popover(cur) {
-                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) && !self.tabbable(invoker, area) {
+                    if pos > 0 && items[pos - 1] == invoker && self.enters(invoker) && self.is_slot(invoker) {
                         if let Some(r) = self.last_in(invoker, area) {
                             return Some(self.id_of(r));
                         }
@@ -774,14 +772,14 @@ impl<'a> FocusNavigation<'a> {
                 (0..pos).rev().find_map(|idx| self.enter_backward_in_scope(&items, idx, area))
             } else {
                 let mut start = pos + 1;
-                if exited_owner == Some(cur) && self.tabbable(cur, area) {
+                if exited_owner == Some(cur) {
                     while start < items.len() && self.invoked_popover(items[start]) == Some(cur) {
                         start += 1;
                     }
                 }
                 if let Some(invoker) = self.invoked_popover(cur) {
                     let is_last = items.get(start).and_then(|&n| self.invoked_popover(n)) != Some(invoker);
-                    if is_last && self.enters(invoker) && self.tabbable(invoker, area) {
+                    if is_last && self.enters(invoker) {
                         if let Some(r) = self.first_in(invoker, area) {
                             return Some(self.id_of(r));
                         }
@@ -796,12 +794,14 @@ impl<'a> FocusNavigation<'a> {
                 return None;
             }
             if backward {
-                if self.tabbable(owner, area) {
+                if !self.is_slot(owner) {
                     for p in self.invoked_popovers_of(owner).into_iter().rev() {
                         if let Some(r) = self.enter_backward(p, area) {
                             return Some(self.id_of(r));
                         }
                     }
+                }
+                if self.tabbable(owner, area) {
                     return Some(self.id_of(owner));
                 }
             }
@@ -988,7 +988,7 @@ mod tests {
             d.set_popover_invoker(pop, Some(inv));
         }
         let d = dom.borrow();
-        assert_eq!(order(&d, doc, false), ["btn_inv", "inner"]);
+        assert_eq!(order(&d, doc, false), ["inner", "btn_inv"]);
         assert_eq!(order(&d, doc, true), ["inner", "btn_inv"]);
     }
 }
