@@ -261,13 +261,14 @@ pub fn task_accounted(depth: u32, duration: f64) -> f64 {
 
 /// Entry types every window has (User Timing, Resource Timing, Navigation
 /// Timing, Paint Timing's baseline, BFCache restoration).
-const BASE_TYPES: [&str; 7] = [
+const BASE_TYPES: [&str; 8] = [
     "back-forward-cache-restoration",
     "mark",
     "measure",
     "navigation",
     "paint",
     "resource",
+    "scroll",
     "visibility-state",
 ];
 

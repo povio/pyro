@@ -117,6 +117,8 @@ pub struct EventFields {
     pub(crate) activation: Option<Persistent>,
     /// `UIEvent.view` given to a constructor or init method (a Window).
     pub view: Option<Persistent>,
+    /// `UIEvent.sourceCapabilities` given to a constructor (an InputDeviceCapabilities).
+    pub source_capabilities: Option<Persistent>,
     pub screen_x: f64,
     pub screen_y: f64,
     pub client_x: f64,
@@ -724,8 +726,19 @@ fn fill_none<'s>(_: &Scope<'s>, _: &mut EventFields, _: Option<Object<'s>>) -> J
     Ok(())
 }
 
-fn fill_ui<'s>(_: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_ui<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
     f.detail = get_num(init, "detail", 0.0)?;
+    if let Some(o) = init {
+        let sc = o.get_atom("sourceCapabilities")?;
+        if !sc.is_nullish() {
+            if s.unwrap::<InputDeviceCapabilities>(sc).is_none() {
+                return Err(JsError::Type(
+                    "Failed to construct event: member sourceCapabilities is not of type InputDeviceCapabilities.".into(),
+                ));
+            }
+            f.source_capabilities = Some(Persistent::new(s, sc));
+        }
+    }
     Ok(())
 }
 
@@ -1336,6 +1349,41 @@ impl JsClass for CustomEvent {
     }
 }
 
+/// `InputDeviceCapabilities` (WICG Input Device Capabilities).
+#[derive(Clone, Copy, Default)]
+pub struct InputDeviceCapabilitiesData {
+    pub fires_touch_events: bool,
+    pub pointer_movement_scrolls: bool,
+}
+
+pub struct InputDeviceCapabilities;
+impl JsClass for InputDeviceCapabilities {
+    const NAME: &'static str = "InputDeviceCapabilities";
+    type Data = InputDeviceCapabilitiesData;
+    type Parent = pyro_js::NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |s, nt, a| {
+            let init = if a.is_empty() || a.get(0).is_undefined() || a.get(0).is_null() {
+                None
+            } else if let Some(o) = a.get(0).as_object() {
+                Some(o)
+            } else {
+                return Err(JsError::Type(
+                    "Failed to construct 'InputDeviceCapabilities': parameter 1 ('deviceInitDict') is not an object."
+                        .into(),
+                ));
+            };
+            let data = InputDeviceCapabilitiesData {
+                fires_touch_events: get_bool(init, "firesTouchEvents")?,
+                pointer_movement_scrolls: get_bool(init, "pointerMovementScrolls")?,
+            };
+            s.wrap_new::<Self>(data, nt, None)
+        });
+        def.getter("firesTouchEvents", |s, d| Ok(s.boolean(d.fires_touch_events)));
+        def.getter("pointerMovementScrolls", |s, d| Ok(s.boolean(d.pointer_movement_scrolls)));
+    }
+}
+
 pub struct UiEvent;
 impl JsClass for UiEvent {
     const NAME: &'static str = "UIEvent";
@@ -1350,6 +1398,9 @@ impl JsClass for UiEvent {
             }
             // Trusted UI events carry the window; synthetic ones default to null.
             Ok(if e.state.borrow().is_trusted { s.global().value() } else { s.null() })
+        });
+        def.getter("sourceCapabilities", |s, e| {
+            Ok(e.fields.borrow().source_capabilities.as_ref().map_or_else(|| s.null(), |p| p.get(s)))
         });
         def.method("initUIEvent", 1, |s, e, a| {
             let ty = arg_string(&a, 0, "UIEvent.initUIEvent")?;
@@ -2999,6 +3050,7 @@ impl JsClass for MessageEvent {
 /// The events a worker's realm exposes.
 pub(crate) fn register_for_worker(engine: &pyro_js::Engine) {
     engine.register::<Event>();
+    engine.register::<InputDeviceCapabilities>();
     engine.register::<CustomEvent>();
     engine.register::<ProgressEvent>();
     engine.register::<ErrorEvent>();
@@ -3008,6 +3060,7 @@ pub(crate) fn register_for_worker(engine: &pyro_js::Engine) {
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Event>();
+    engine.register::<InputDeviceCapabilities>();
     engine.register::<CustomEvent>();
     engine.register::<UiEvent>();
     engine.register::<FocusEvent>();

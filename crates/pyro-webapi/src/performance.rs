@@ -346,6 +346,19 @@ impl JsClass for PerformanceEntry {
 /// Paint Timing: `first-paint` / `first-contentful-paint`.
 pub struct PerformancePaintTiming;
 
+/// Scroll Performance Timing: `scroll`.
+pub struct PerformanceScrollTiming;
+
+impl JsClass for PerformanceScrollTiming {
+    const NAME: &'static str = "PerformanceScrollTiming";
+    type Data = PerformanceEntryData;
+    type Parent = PerformanceEntry;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
+    }
+}
+
 /// Page Visibility: `visibility-state` (`visible` / `hidden`).
 pub struct VisibilityStateEntry;
 

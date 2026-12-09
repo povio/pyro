@@ -1559,6 +1559,7 @@ impl BrowserThread {
         engine.register::<Performance>();
         engine.register::<pyro_webapi::performance::PerformanceEntry>();
         engine.register::<pyro_webapi::performance::PerformancePaintTiming>();
+        engine.register::<pyro_webapi::performance::PerformanceScrollTiming>();
         engine.register::<pyro_webapi::performance::VisibilityStateEntry>();
         engine.register::<pyro_webapi::performance::PerformanceBackForwardCacheRestoration>();
         engine.register::<pyro_webapi::performance::PerformanceMark>();
