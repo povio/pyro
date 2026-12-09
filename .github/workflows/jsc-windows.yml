@@ -44,7 +44,7 @@ jobs:
         with:
           path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
           key: patched-jsc-static-windows-x64-${{ steps.key.outputs.dir }}-${{ steps.key.outputs.script }}
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         if: steps.cache.outputs.cache-hit != 'true'
         id: icu-cache
         with:
@@ -72,6 +72,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "vcpkg install icu:x64-windows failed with exit code $LASTEXITCODE" }
           }
           "ICU_ROOT=$vcpkgRoot\installed\x64-windows" >> $env:GITHUB_ENV
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true' && steps.icu-cache.outputs.cache-hit != 'true'
+        with:
+          path: C:\vcpkg\installed\x64-windows
+          key: windows-2022-vcpkg-icu-x64-v1
       - name: Build patched JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
         shell: pwsh
