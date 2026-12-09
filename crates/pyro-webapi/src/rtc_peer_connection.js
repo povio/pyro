@@ -683,7 +683,7 @@
         cur = {
           media: t[0], port, proto: t[2], fmts: t.slice(3), mid: null, direction: null, ufrag: null, pwd: null, fingerprints: [], setup: null,
           iceOptions: null, msids: [], ssrcMsids: [], codecs: [], extmaps: [], candidates: [], rtcpMux: false, rtcpRsize: false, endOfCandidates: false, sctpPort: null,
-          maxMessageSize: null, rids: [], simulcast: null, ssrcs: [], attrs: [], fbBy: null, fmtps: null, fmtpCount: [], line: n, iceLite: false,
+          maxMessageSize: null, rids: [], simulcast: null, ssrcs: [], attrs: [], fbBy: null, fmtps: null, fmtpCount: [], line: n, iceLite: false, cryptex: false,
         };
         if (sections.length >= MAX_SECTIONS) throw sdpError('Failed to parse SessionDescription: too many media sections', n);
         sections.push(cur);
@@ -705,6 +705,7 @@
         case 'ice-pwd': target.pwd = val; break;
         case 'ice-options': target.iceOptions = val.split(' '); break;
         case 'ice-lite': target.iceLite = true; break;
+        case 'cryptex': target.cryptex = true; break;
         case 'fingerprint': {
           const m = /^(\S+) (\S+)$/.exec(val);
           if (!m) throw sdpError(`Failed to parse SessionDescription: invalid fingerprint line ${n}`, n);
@@ -1251,6 +1252,21 @@
         if (S.t.stopped || S.t.stopping) throw dom('The transceiver is stopped.', 'InvalidStateError');
         if (!S.lastReturned) throw dom('getParameters() needs to be called before setParameters().', 'InvalidStateError');
         const T = S.t;
+        let keyFrameIdxs = null;
+        if (arguments.length >= 2 && arguments[1] !== undefined) {
+          const opts = toDict(arguments[1], what);
+          if (S.kind === 'video' && opts.encodingOptions !== undefined) {
+            const eo = toSeq(opts.encodingOptions, what);
+            if (eo.length > 0 && eo.length !== S.encodings.length) {
+              throw dom(`${what}: encodingOptions length does not match encodings.`, 'InvalidModificationError');
+            }
+            keyFrameIdxs = [];
+            for (let i = 0; i < eo.length; i++) {
+              const item = toDict(eo[i], what);
+              if (item.keyFrame) keyFrameIdxs.push(i);
+            }
+          }
+        }
         if (String(p.transactionId) !== S.lastReturned.id) throw dom('The transaction id does not match the last getParameters() call.', 'InvalidModificationError');
         if (newEncs.length !== S.encodings.length) throw dom('The encodings length differs from the last getParameters() call.', 'InvalidModificationError');
         for (let i = 0; i < newEncs.length; i++) {
@@ -1288,6 +1304,10 @@
           }
         }
         S.degradation = degradation;
+        if (keyFrameIdxs && keyFrameIdxs.length) {
+          if (!S.pendingKeyFrames) S.pendingKeyFrames = new Set();
+          for (const idx of keyFrameIdxs) S.pendingKeyFrames.add(idx);
+        }
         newEncs.forEach((e, i) => {
           const keep = S.encodings[i];
           const merged = { active: e.active !== undefined ? e.active : true };
@@ -2082,6 +2102,10 @@
     if (sendOf(entry.direction) || (!answerOf && T.sender.track)) lines.push(...msidLines(T.sender));
     lines.push('a=rtcp-mux');
     if (kind === 'video' && (answerOf ? answerOf.rtcpRsize : true)) lines.push('a=rtcp-rsize');
+    const encPolicy = P.config.rtpHeaderEncryptionPolicy || 'negotiate';
+    if (encPolicy !== 'disable' && (!answerOf || answerOf.cryptex || P.pendingRemote?.parsed?.session?.cryptex)) {
+      lines.push('a=cryptex');
+    }
     writeCodecLines(lines, codecs);
     if (!answerOf) {
       const rids = T.sender.encodings.filter((e) => e.rid !== undefined);
@@ -2570,11 +2594,12 @@
     }
     return scheme;
   };
+  const HEADER_ENC_POLICIES = ['disable', 'negotiate', 'require'];
   const readConfiguration = (cfg, what, previous) => {
     cfg = toDict(cfg, what);
     const out = {
       iceServers: [], iceTransportPolicy: 'all', bundlePolicy: 'balanced', rtcpMuxPolicy: 'require', iceCandidatePoolSize: 0, certificates: [],
-      alwaysNegotiateDataChannels: false, targetLatency: 'lowest',
+      alwaysNegotiateDataChannels: false, targetLatency: 'lowest', rtpHeaderEncryptionPolicy: 'negotiate',
     };
     if (previous) O.assign(out, previous, { iceServers: previous.iceServers, certificates: previous.certificates });
     if (cfg.iceServers !== undefined) {
@@ -2626,6 +2651,7 @@
     if (cfg.bundlePolicy !== undefined) out.bundlePolicy = toEnum(cfg.bundlePolicy, BUNDLE_POLICIES, `${what}: Failed to read the 'bundlePolicy' property from 'RTCConfiguration'`);
     if (cfg.rtcpMuxPolicy !== undefined) out.rtcpMuxPolicy = toEnum(cfg.rtcpMuxPolicy, MUX_POLICIES, `${what}: Failed to read the 'rtcpMuxPolicy' property from 'RTCConfiguration'`);
     if (cfg.targetLatency !== undefined) out.targetLatency = toEnum(cfg.targetLatency, ['lowest', 'none'], `${what}: Failed to read the 'targetLatency' property from 'RTCConfiguration'`);
+    if (cfg.rtpHeaderEncryptionPolicy !== undefined) out.rtpHeaderEncryptionPolicy = toEnum(cfg.rtpHeaderEncryptionPolicy, HEADER_ENC_POLICIES, `${what}: Failed to read the 'rtpHeaderEncryptionPolicy' property from 'RTCConfiguration'`);
     if (cfg.iceCandidatePoolSize !== undefined) out.iceCandidatePoolSize = toUnsigned(cfg.iceCandidatePoolSize, 8, `${what}: Failed to read the 'iceCandidatePoolSize' property from 'RTCConfiguration'`, true);
     if (cfg.peerIdentity !== undefined) out.peerIdentity = '' + cfg.peerIdentity;
     if (cfg.alwaysNegotiateDataChannels !== undefined) out.alwaysNegotiateDataChannels = !!cfg.alwaysNegotiateDataChannels;
@@ -2650,6 +2676,7 @@
     iceServers: c.iceServers.map((s) => O.assign({}, s, { urls: s.urls.slice() })), iceTransportPolicy: c.iceTransportPolicy,
     bundlePolicy: c.bundlePolicy, rtcpMuxPolicy: c.rtcpMuxPolicy, iceCandidatePoolSize: c.iceCandidatePoolSize, certificates: c.certificates.slice(),
     alwaysNegotiateDataChannels: c.alwaysNegotiateDataChannels, targetLatency: c.targetLatency,
+    rtpHeaderEncryptionPolicy: c.rtpHeaderEncryptionPolicy,
   });
 
   // ---- RTCPeerConnection ----------------------------------------------------------------------
@@ -3285,8 +3312,17 @@
           const initPkts = T.kind === 'video' ? 1 : 1;
           const initBytes = T.kind === 'video' ? 1200 : 160;
           const initFrames = T.kind === 'video' ? 1 : 0;
+          const dropUnencrypted = Q.config.rtpHeaderEncryptionPolicy === 'require' && !T.sendingCryptex;
           if (!RT.receiver.inStats) {
-            RT.receiver.inStats = { packets: initPkts, bytes: initBytes, frames: initFrames, keyFrames: initFrames, ssrc, audioEnergy: T.kind === 'audio' ? 0.0005 : 0, samplesDuration: T.kind === 'audio' ? 0.04 : 0 };
+            RT.receiver.inStats = {
+              packets: dropUnencrypted ? 0 : initPkts,
+              bytes: dropUnencrypted ? 0 : initBytes,
+              frames: dropUnencrypted ? 0 : initFrames,
+              keyFrames: dropUnencrypted ? 0 : initFrames,
+              ssrc,
+              audioEnergy: T.kind === 'audio' && !dropUnencrypted ? 0.0005 : 0,
+              samplesDuration: T.kind === 'audio' && !dropUnencrypted ? 0.04 : 0,
+            };
             if (T.sender.encStats && T.sender.encStats[encIdx] && T.sender.encStats[encIdx].packets === 0) {
               T.sender.encStats[encIdx].packets = initPkts;
               T.sender.encStats[encIdx].bytes = initBytes;
@@ -3295,7 +3331,7 @@
             }
           } else {
             RT.receiver.inStats.ssrc = ssrc;
-            if (RT.receiver.inStats.packets === 0) {
+            if (RT.receiver.inStats.packets === 0 && !dropUnencrypted) {
               RT.receiver.inStats.packets = initPkts;
               RT.receiver.inStats.bytes = initBytes;
               RT.receiver.inStats.frames = initFrames;
@@ -3368,9 +3404,15 @@
             st.packets += pkts;
             st.bytes += bytes;
             st.frames += frames;
-            if (st.keyFrames === 0 && T.kind === 'video') st.keyFrames = 1;
+            let keyInc = 0;
+            if (T.kind === 'video') {
+              if (st.keyFrames === 0) keyInc++;
+              if (T.sender.pendingKeyFrames && T.sender.pendingKeyFrames.delete(i)) keyInc++;
+              st.keyFrames += keyInc;
+            }
             const pair = pairs.find((p) => p.encIdx === i) || (pairs.length === 1 ? pairs[0] : null);
-            if (pair) {
+            const dropUnencrypted = pair && P.peer && P.peer.config.rtpHeaderEncryptionPolicy === 'require' && !T.sendingCryptex;
+            if (pair && !dropUnencrypted) {
               const RT = pair.RT;
               const ssrc = T.sender.ssrcs[i];
               if (!RT.receiver.inStats) RT.receiver.inStats = { packets: 0, bytes: 0, frames: 0, keyFrames: 0, ssrc, audioEnergy: 0, samplesDuration: 0, jbDelay: 0, jbEmitted: 0, seq: 0 };
@@ -3378,6 +3420,8 @@
               RT.receiver.inStats.bytes += bytes;
               RT.receiver.inStats.frames += frames;
               if (T.kind === 'video') {
+                if (RT.receiver.inStats.keyFrames === 0) RT.receiver.inStats.keyFrames = 1;
+                else if (keyInc > 0) RT.receiver.inStats.keyFrames += keyInc;
                 const tsSet = T.sender.track && T.sender.track.getSettings ? T.sender.track.getSettings() : {};
                 const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, enc, (T.currentCodecs && T.currentCodecs[0]) || null, T.sender.degradation);
                 RT.receiver.inStats.width = fw;
@@ -4276,6 +4320,13 @@
   const applyRemoteDescription = (P, init, type, next) => {
     const parsed = parseSdp(init.sdp, type);
     validateRemote(parsed, type);
+    if (P.config.rtpHeaderEncryptionPolicy === 'require') {
+      for (const s of parsed.sections) {
+        if (s.media !== 'application' && s.port !== 0 && !parsed.session.cryptex && !s.cryptex) {
+          throw dom('Failed to set remote description: a=cryptex is required by rtpHeaderEncryptionPolicy.', 'InvalidAccessError');
+        }
+      }
+    }
     if (type === 'offer' && P.transceivers.length + parsed.sections.length > MAX_TRANSCEIVERS) throw dom('Too many transceivers on this peer connection.', 'NotSupportedError');
     if (type === 'answer' || type === 'pranswer') {
       const local = P.pendingLocal;
@@ -4338,6 +4389,7 @@
           T.sender.lastReturned = null;
         });
         reflectExts(T, s);
+        T.sendingCryptex = P.config.rtpHeaderEncryptionPolicy !== 'disable' && !!(parsed.session.cryptex || s.cryptex);
         trackChanges(P, T, s, events);
       });
       const prev = P.currentRemote;
@@ -4408,6 +4460,7 @@
           T.sender.lastReturned = null;
         });
         reflectExts(T, s);
+        T.sendingCryptex = P.config.rtpHeaderEncryptionPolicy !== 'disable' && !!(parsed.session.cryptex || s.cryptex);
         trackChanges(P, T, s, events);
       });
       if (type === 'answer') {
