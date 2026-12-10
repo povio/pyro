@@ -3525,9 +3525,7 @@ pub trait LazyGlobalInterface {
     fn value<'s>(s: &Scope<'s>) -> JsResult<Value<'s>>;
 }
 
-unsafe extern "C" fn read_global_interface<I: LazyGlobalInterface>(
-    ctx: sys::JSContextRef, _holder: sys::JSValueRef, _uid: *const c_void,
-) -> sys::JSValueRef {
+unsafe fn read_global_interface_impl<I: LazyGlobalInterface>(ctx: sys::JSContextRef) -> sys::JSValueRef {
     let mut exc = ptr::null();
     // SAFETY: JSC calls a CustomValue with its slot base's realm as ctx,
     // including when another realm reads the descriptor.
@@ -3539,6 +3537,20 @@ unsafe extern "C" fn read_global_interface<I: LazyGlobalInterface>(
         }
         if value.is_null() { sys::JSValueMakeUndefined(ctx) } else { value }
     }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "sysv64" fn read_global_interface<I: LazyGlobalInterface>(
+    ctx: sys::JSContextRef, _holder: sys::JSValueRef, _uid: *const c_void,
+) -> sys::JSValueRef {
+    unsafe { read_global_interface_impl::<I>(ctx) }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+unsafe extern "C" fn read_global_interface<I: LazyGlobalInterface>(
+    ctx: sys::JSContextRef, _holder: sys::JSValueRef, _uid: *const c_void,
+) -> sys::JSValueRef {
+    unsafe { read_global_interface_impl::<I>(ctx) }
 }
 
 /// What makes the value of a lazy global constant

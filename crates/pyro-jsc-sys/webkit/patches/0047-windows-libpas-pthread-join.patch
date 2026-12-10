@@ -1,0 +1,42 @@
+Pyro patch 0047: guard pthread_join in libpas for Windows.
+
+libpas's Windows pthread shim (pas_platform.h) provides pthread_create and
+pthread_detach, but not pthread_join. On Windows, detach instead of joining
+(fork() is Unix-only).
+
+diff --git a/Source/bmalloc/libpas/src/libpas/bmalloc_prefault_supply.c b/Source/bmalloc/libpas/src/libpas/bmalloc_prefault_supply.c
+--- a/Source/bmalloc/libpas/src/libpas/bmalloc_prefault_supply.c
++++ b/Source/bmalloc/libpas/src/libpas/bmalloc_prefault_supply.c
+@@ -324,8 +324,13 @@ void bmalloc_prefault_supply_suspend(void)
+     has_last_filling_thread = false;
+     pthread_mutex_unlock(&supply_lock);
+ 
+-    if (should_join)
++    if (should_join) {
++#if PAS_OS(WINDOWS)
++        pthread_detach(thread);
++#else
+         pthread_join(thread, NULL);
++#endif
++    }
+ }
+ 
+ void bmalloc_prefault_supply_resume(void)
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_scavenger.c b/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
+--- a/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_scavenger.c
+@@ -564,8 +564,13 @@ void pas_scavenger_suspend(void)
+         bool should_join = has_last_scavenger_thread;
+         has_last_scavenger_thread = false;
+         pthread_mutex_unlock(&data->lock);
+-        if (should_join)
++        if (should_join) {
++#if PAS_OS(WINDOWS)
++            pthread_detach(thread);
++#else
+             pthread_join(thread, NULL);
++#endif
++        }
+     }
+ }
+ 
