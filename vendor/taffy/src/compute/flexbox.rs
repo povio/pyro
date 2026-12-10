@@ -2415,7 +2415,11 @@ fn compute_row_min_content_main_size(
             .map(|child| {
                 let padding_border_sum = (child.padding + child.border).main_axis_sum(dir);
                 let measured = if child.is_scroll_container() {
-                    child.flex_basis
+                    if child.flex_shrink > 0.0 {
+                        child.size.main(dir).unwrap_or(0.0)
+                    } else {
+                        child.flex_basis
+                    }
                 } else if child.size.main(dir).is_some() && !child.flex_basis_overrides_main_size {
                     child.size.main(dir).unwrap()
                 } else {
@@ -2543,7 +2547,20 @@ fn compute_intrinsic_main_size(
 
                             // Else compute the min- or -max content size and apply the full formula for computing the
                             // min- or max- content contribution
-                            _ if item.is_scroll_container() => item.flex_basis + margin_sum,
+                            _ if item.is_scroll_container() => {
+                                if available_space.main(dir) == AvailableSpace::MinContent && item.flex_shrink > 0.0 {
+                                    let item_pb_main = item.padding.main_axis_sum(constants.dir)
+                                        + item.border.main_axis_sum(constants.dir);
+                                    style_preferred
+                                        .unwrap_or(0.0)
+                                        .min(max_main_size)
+                                        .max(min_main_size)
+                                        .max(item_pb_main)
+                                        + margin_sum
+                                } else {
+                                    item.flex_basis + margin_sum
+                                }
+                            }
 
                             // If the item has a definite preferred main size then that is its content
                             // contribution (an inherent-size measure of the item would return it), floored
@@ -2777,6 +2794,9 @@ fn measure_row_item_intrinsic_inner_size(
     let item_pb_main = (item.padding + item.border).main_axis_sum(dir);
     let style_preferred = item.size.main(dir);
     if item.is_scroll_container() {
+        if constraint == AvailableSpace::MinContent && item.flex_shrink > 0.0 {
+            return style_preferred.unwrap_or(0.0).max(item_pb_main);
+        }
         return style_preferred.map_or(item.flex_basis, |pref| pref.max(item_pb_main));
     }
     if constraint == AvailableSpace::MaxContent {

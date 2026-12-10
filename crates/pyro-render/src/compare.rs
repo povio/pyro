@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::RgbaImage;
 
@@ -20,30 +20,87 @@ struct PoolJob {
 struct SharedPool {
     queue: Mutex<VecDeque<PoolJob>>,
     wake: Condvar,
+    shutdown: AtomicBool,
 }
 
-fn worker_pool() -> &'static Arc<SharedPool> {
-    static POOL: OnceLock<Arc<SharedPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let pool = Arc::new(SharedPool { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() });
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(PNG_BANDS).saturating_sub(1);
-        for i in 0..workers {
-            let p = pool.clone();
-            let _ = std::thread::Builder::new().name(format!("pyro-pool-{i}")).spawn(move || loop {
-                let job = {
-                    let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if let Some(job) = q.pop_front() {
-                            break job;
-                        }
-                        q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                run_pool_job(job);
-            });
+struct PoolState {
+    pid: u32,
+    pool: Arc<SharedPool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+static POOL: Mutex<Option<PoolState>> = Mutex::new(None);
+
+fn worker_pool() -> Arc<SharedPool> {
+    let pid = std::process::id();
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.as_ref() {
+        if state.pid == pid {
+            return state.pool.clone();
         }
-        pool
-    })
+        // Forked child inherited a pre-fork pool whose threads no longer exist;
+        // detach the stale handles and start a fresh pool for this process.
+        if let Some(stale) = guard.take() {
+            std::mem::forget(stale.handles);
+        }
+    }
+    let pool = Arc::new(SharedPool {
+        queue: Mutex::new(VecDeque::new()),
+        wake: Condvar::new(),
+        shutdown: AtomicBool::new(false),
+    });
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(PNG_BANDS).saturating_sub(1);
+    let mut handles = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let p = pool.clone();
+        if let Ok(handle) = std::thread::Builder::new().name(format!("pyro-pool-{i}")).spawn(move || loop {
+            let job = {
+                let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = q.pop_front() {
+                        break Some(job);
+                    }
+                    if p.shutdown.load(Ordering::Acquire) {
+                        break None;
+                    }
+                    q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            match job {
+                Some(job) => run_pool_job(job),
+                None => break,
+            }
+        }) {
+            handles.push(handle);
+        }
+    }
+    *guard = Some(PoolState { pid, pool: pool.clone(), handles });
+    pool
+}
+
+/// Joins and tears down the persistent `pyro-pool-*` worker threads so the
+/// process is single-threaded before `fork()`. Safe to call repeatedly; the
+/// pool is lazily recreated on the next parallel encode/compare.
+pub fn shutdown_worker_pool() {
+    let state = {
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(state) = state else {
+        return;
+    };
+    if state.pid != std::process::id() {
+        std::mem::forget(state.handles);
+        return;
+    }
+    {
+        let _q = state.pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        state.pool.shutdown.store(true, Ordering::Release);
+        state.pool.wake.notify_all();
+    }
+    for handle in state.handles {
+        let _ = handle.join();
+    }
 }
 
 fn run_pool_job(job: PoolJob) {

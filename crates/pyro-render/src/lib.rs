@@ -22,6 +22,7 @@
 
 mod color_profile;
 mod compare;
+pub use compare::shutdown_worker_pool as shutdown_for_fork;
 mod geometry;
 mod hash;
 mod hit;
