@@ -3027,6 +3027,44 @@ fn sticky_offsets_lay_out_only_a_document_with_a_sticky_box() {
 }
 
 #[test]
+fn sticky_inside_scroll_container_inside_outer_sticky_ancestor_uses_shifted_scrollport() {
+    // A sticky table header (`top: 0`) inside an `overflow: auto` panel that itself lives inside an
+    // outer `position: sticky; bottom: 0` drawer pulled up by an overflowing `overflow: hidden`
+    // container (e.g. Shippy TS-490). The inner scroll container's scrollport moves with the outer
+    // sticky drawer, so at scrollTop = 0 the header stays flush with the panel top (delta = 0)
+    // instead of being pushed down by the outer drawer's shift.
+    let rows: String = (0..15).map(|i| format!("<tr><td id=r{i}>row {i}</td></tr>")).collect();
+    let html = format!(
+        "<!doctype html><style>*{{box-sizing:border-box;margin:0}}body{{margin:0}}\
+         table{{border-collapse:separate;border-spacing:0}}th,td{{padding:0;height:20px}}\
+         #outer{{height:400px;overflow:hidden}}\
+         #filler{{height:300px}}\
+         #drawer{{position:sticky;bottom:0;height:200px;overflow:hidden}}\
+         #panel{{height:160px;overflow:auto}}\
+         th{{position:sticky;top:0}}</style>\
+         <div id=outer><div id=filler></div>\
+         <div id=drawer><div id=panel><table><thead><tr><th id=th>H</th></tr></thead>\
+         <tbody>{rows}</tbody></table></div></div></div>"
+    );
+    let mut p = page(&html);
+    p.layout.set_viewport(Viewport::new(800, 600));
+    let rect = |p: &Page, id: &str| p.layout.bounding_client_rect(&p.dom, p.id(id));
+    let near = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 0.5, "{what}: {a} vs {b}");
+
+    // Outer container is 400px tall; filler (300) + drawer (200) = 500px, so drawer is pulled up
+    // by -100px from y=300 to y=200. Panel and th must both sit at y=200, and row 0 at y=220.
+    near(rect(&p, "drawer").y, 200.0, "drawer pulled up to bottom of outer container");
+    near(rect(&p, "panel").y, 200.0, "panel moves with drawer");
+    near(rect(&p, "th").y, 200.0, "sticky th stays flush with panel top at scrollTop=0");
+    near(rect(&p, "r0").y, 220.0, "first body row sits directly below sticky th");
+
+    // Scrolling the inner panel still holds th at the panel top (y=200).
+    let panel = p.id("panel");
+    p.layout.set_scroll_top(&p.dom, panel, 60);
+    near(rect(&p, "th").y, 200.0, "sticky th stays pinned to panel top when panel scrolls");
+}
+
+#[test]
 fn sticky_boxes_stay_in_their_scrollport_like_chromium() {
     // TOS finance tables (TP-4230 master charges header, TS-88 pinned Profit /
     // rightSticky columns, sticky totals footer): `position: sticky` was laid
