@@ -25,10 +25,10 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const BROWSER_HOST = 'web-platform.test';
 
-const freePort = () => new Promise((resolve, reject) => {
+const openServer = () => new Promise((resolve, reject) => {
   const s = net.createServer();
   s.once('error', reject);
-  s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  s.listen(0, '127.0.0.1', () => resolve(s));
 });
 
 // A free UDP port (WebTransport over HTTP/3 is QUIC).
@@ -90,6 +90,42 @@ function fetchLocal(port, host, pathname, { tls = false, timeout = 5000 } = {}) 
 
 const PORT_NAMES = ['http', 'http2', 'https', 'https2', 'httpLocal', 'httpPublic', 'httpsLocal', 'httpsPublic', 'ws', 'wss', 'h2'];
 
+// Allocates distinct free TCP ports for all PORT_NAMES (holding all temporary sockets open simultaneously so the OS
+// cannot reuse an ephemeral port across probes) plus a free UDP port for WebTransport. Preserves any ports in `first`.
+export async function allocatePorts(first = null) {
+  const ports = first ? { ...first } : {};
+  const used = new Set(PORT_NAMES.map((k) => ports[k]).filter((p) => p != null));
+  const servers = [];
+  try {
+    for (const k of PORT_NAMES) {
+      if (ports[k] != null) continue;
+      for (;;) {
+        const s = await openServer();
+        servers.push(s);
+        const { port } = s.address();
+        if (!used.has(port)) {
+          used.add(port);
+          ports[k] = port;
+          break;
+        }
+      }
+    }
+  } finally {
+    await Promise.all(servers.map((s) => new Promise((r) => s.close(() => r()))));
+  }
+  ports.wt ??= await freeUdpPort();
+  return ports;
+}
+
+export function readLogTail(logFile, maxLines = 60) {
+  try {
+    const lines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean);
+    return lines.slice(-maxLines).join('\n');
+  } catch {
+    return '';
+  }
+}
+
 // Starts wptserve on free ports. Resolves { ports, base, stop, alive, onExit, logFile } once it is serving: its
 // http and https servers answer this run's token (a file only this run's config aliases, so a listener of another
 // run, which may have taken a port between the probe and Python's bind, cannot pass), and every port is listened on
@@ -100,9 +136,7 @@ const PORT_NAMES = ['http', 'http2', 'https', 'https2', 'httpLocal', 'httpPublic
 export async function startWptserve(wpt, { log = process.stderr, ports: first = null } = {}) {
   let lastError;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const ports = attempt === 0 && first ? { ...first } : {};
-    for (const k of PORT_NAMES) ports[k] ??= await freePort();
-    ports.wt ??= await freeUdpPort();
+    const ports = await allocatePorts(attempt === 0 ? first : null);
     try { return await startOnce(wpt, ports, log); } catch (e) {
       lastError = e;
       log.write?.(`wptserve: ${e.message}; starting again on new ports\n`);
@@ -165,7 +199,10 @@ async function startOnce(wpt, ports, log) {
   const base = `http://${BROWSER_HOST}:${ports.http}`;
   const deadline = Date.now() + 60000;
   for (;;) {
-    if (exited !== null) throw new Error(`wptserve exited (${exited}); log: ${logFile}`);
+    if (exited !== null) {
+      const tail = readLogTail(logFile);
+      throw new Error(`wptserve exited (${exited}); log: ${logFile}${tail ? `\n${tail}` : ''}`);
+    }
     const ok = (await fetchLocal(ports.http, BROWSER_HOST, tokenPath, { timeout: 2000 })) === token
       && (await fetchLocal(ports.https, BROWSER_HOST, tokenPath, { tls: true, timeout: 2000 })) === token;
     if (ok) {

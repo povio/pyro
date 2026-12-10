@@ -30,7 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_DIRS, REFTEST_DIRS, allDirs, discover, discoverReftests, plan, shard, readBaselineAt, readJson } from './lib.mjs';
 import { REFTEST_CONTEXT, reftestEnv, runReftest, testharnessEnv } from './reftest.mjs';
 import { CRASHTEST_DIRS, discoverCrashtests, runCrashtest } from './crashtest.mjs';
-import { BROWSER_HOST, startProxy, startWptserve } from './wptserve.mjs';
+import { BROWSER_HOST, readLogTail, startProxy, startWptserve } from './wptserve.mjs';
 import { installTestdriver } from './testdriver.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(HERE, '..', 'package.json'));
@@ -107,8 +107,12 @@ let server, wptserve, proxy;
 // must not be judged, and the gate must not record a baseline from it. (Each page's own main document response is
 // checked as well: lib.mjs documentError.)
 const SERVER_LOST = 3;
-function serverLost(why) {
+function serverLost(why, logFile = null) {
   console.error(`${LABEL}: the WPT server ${why}; the run fails`);
+  if (logFile) {
+    const tail = readLogTail(logFile);
+    if (tail) console.error(`--- wptserve log tail (${logFile}) ---\n${tail}\n--- end wptserve log tail ---`);
+  }
   process.exit(SERVER_LOST);
 }
 // Ended by a signal or an uncaught error: the servers and the browser go with the runner (the 'exit' handlers).
@@ -119,7 +123,7 @@ if (!BASE && WPTSERVE) {
   wptserve = await startWptserve(WPT);
   proxy = await startProxy({ defaultHttps: wptserve.ports.https, https2: wptserve.ports.https2 });
   BASE = wptserve.base;
-  wptserve.onExit((code) => serverLost(`(wptserve) exited (${code}); log: ${wptserve.logFile}`));
+  wptserve.onExit((code) => serverLost(`(wptserve) exited (${code}); log: ${wptserve.logFile}`, wptserve.logFile));
   // Liveness: this run's token over http every 10 s; three misses in a row (about 30 s and more) end the run.
   let misses = 0, probing = false;
   setInterval(async () => {
@@ -127,7 +131,7 @@ if (!BASE && WPTSERVE) {
     probing = true;
     misses = (await wptserve.alive()) ? 0 : misses + 1;
     probing = false;
-    if (misses >= 3) serverLost(`(wptserve) stopped answering; log: ${wptserve.logFile}`);
+    if (misses >= 3) serverLost(`(wptserve) stopped answering; log: ${wptserve.logFile}`, wptserve.logFile);
   }, 10000).unref();
 } else if (!BASE) {
   server = spawn(process.execPath, [path.join(HERE, 'serve.mjs'), WPT, '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
