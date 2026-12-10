@@ -8398,3 +8398,54 @@ fn select_add_remove_and_rect_methods_allow_reentrant_collection_access() {
     assert_eq!(out, "3,number,10,0");
     e.page.dispose();
 }
+
+#[test]
+fn reconcile_pins_skips_deferred_realm_without_refcell_panic() {
+    let e = env("<!doctype html><body><div id=host><button id=btn type=button>ok</button></div></body>");
+    let window_class = e.engine.register::<TestWindow>();
+    let page_for_setup = e.page.clone();
+    let key = e.page.window_target().unwrap();
+    let doc = e.page.document();
+    let deferred = Engine::defer_realm_in_current_thread(
+        RealmOptions { name: "deferred".into(), global_class: Some(window_class), origin: None },
+        Box::new(move |realm| {
+            // Mirrors WindowData::new in FrameHost::setup_realm: acquires Dom::borrow_mut()
+            // via NodeHold::new when the deferred realm materializes.
+            let _hold = pyro_webapi::collections::NodeHold::new(&page_for_setup, doc)?;
+            realm.set_global_data::<TestWindow>(TestWindowData {
+                page: page_for_setup.clone(),
+                target: EventTargetData::window(&page_for_setup, key),
+            })?;
+            let s = realm.scope()?;
+            install(&s, page_for_setup)?;
+            Ok(())
+        }),
+    )
+    .expect("deferred realm");
+    e.page.register_realm(&deferred);
+    assert!(deferred.is_deferred());
+
+    e.page.set_max_touch_points(5);
+    assert!(deferred.is_deferred());
+
+    let out = eval(
+        &e.main,
+        "(() => {
+            const host = document.getElementById('host');
+            const btn = document.getElementById('btn');
+            globalThis.__hits = 0;
+            btn.addEventListener('click', () => { globalThis.__hits++; });
+            btn.remove();
+            host.appendChild(btn);
+            return 'ok';
+        })()",
+    );
+    assert_eq!(out, "ok");
+
+    // `after_task` holds `self.dom.borrow_mut()` while calling `reconcile_pins` with a non-empty `reconnected` list.
+    e.page.after_task();
+    assert!(deferred.is_deferred());
+
+    assert_eq!(eval(&e.main, "document.getElementById('btn').click(); globalThis.__hits"), "1");
+    e.page.dispose();
+}

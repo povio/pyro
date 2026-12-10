@@ -2251,6 +2251,9 @@ impl PageDom {
         if points > 0 {
             let realms: Vec<_> = self.realms.borrow().values().filter_map(|r| r.upgrade()).collect();
             for realm in realms {
+                if realm.is_deferred() {
+                    continue;
+                }
                 if let Ok(s) = realm.scope() {
                     if let Err(e) = crate::handlers::define_touch_handlers(&s) {
                         s.report_exception(&e);

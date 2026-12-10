@@ -609,6 +609,9 @@ pub(crate) fn reconcile_pins(page: &PageDom, dom: &mut Dom) {
     }
     let realms: Vec<Realm> = page.realms.borrow().values().filter_map(|w| w.upgrade()).collect();
     for realm in realms {
+        if realm.is_deferred() {
+            continue;
+        }
         let Ok(s) = realm.scope() else { continue };
         for &id in &reconnected {
             if !dom.is_in_active_document(id) {
