@@ -11,7 +11,8 @@ mod conn;
 pub mod engine;
 #[cfg(unix)]
 pub mod fork;
-pub(crate) mod fork_emulated;
+#[doc(hidden)]
+pub mod fork_emulated;
 #[cfg(not(unix))]
 pub use fork_emulated as fork;
 #[cfg(unix)]
