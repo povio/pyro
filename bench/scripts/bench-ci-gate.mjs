@@ -46,6 +46,9 @@ const KNOWN_LIGHTPANDA_CEILINGS = {
 // Known Linux x64 CI ceilings vs Chrome on Playwright's injected locator.textContent scripts.
 // In default CI mode these still enforce a hard ceiling; in --strict mode every scenario must beat TOLERANCE.
 const KNOWN_CHROME_CEILINGS = {
+  // ~23 us empty CDP RPC: GitHub ubuntu-24.04 AWS (Intel Xeon 6975P-C) vs Azure (AMD EPYC)
+  // runners shift Pyro/Chrome ratio from ~0.53x to ~1.50-1.57x (~12 us epoll/wake variance).
+  'rtt.Browser.getVersion': 1.80,
   'pw.locator.textContent.2k': 1.50,
   'pw.locator.textContent.mixed': 1.80,
   'locator.click': 1.35,

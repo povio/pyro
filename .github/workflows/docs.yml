@@ -35,7 +35,8 @@ concurrency:
 
 jobs:
   build:
-    # WPT full exports from its own status job, which runs even when a shard failed.
+    # Only redeploy from workflow_run when WPT succeeded and pushed fresh complete results to wpt-results.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-24.04
     defaults:
       run:
