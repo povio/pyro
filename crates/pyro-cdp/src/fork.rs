@@ -474,6 +474,17 @@ impl Template {
         self.wait_ready()?;
         Ok(&self.socket)
     }
+
+    /// Hands an upgraded connection to the template; the receiver resolves once
+    /// the process serving it has exited.
+    pub fn connect(
+        &self,
+        socket: std::net::TcpStream,
+        buffered: Vec<u8>,
+        profile: Option<usize>,
+    ) -> std::io::Result<tokio::sync::oneshot::Receiver<()>> {
+        self.socket().and_then(|template| connect(template, socket, buffered, profile))
+    }
 }
 
 impl Drop for Template {

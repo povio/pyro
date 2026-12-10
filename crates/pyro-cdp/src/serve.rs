@@ -862,7 +862,10 @@ pub fn serve_main(args: &[String]) -> ExitCode {
                 let template = template.expect("fork profile implies template");
                 let server = Server::bind(addr, options.server.clone(), ForkPerConnection { template }).await?;
                 if options.log_level <= LogLevel::Info {
+                    #[cfg(unix)]
                     eprintln!("pyro: CDP server listening on ws://{}/ (fork mode)", server.local_addr()?);
+                    #[cfg(not(unix))]
+                    eprintln!("pyro: CDP server listening on ws://{}/ (fork mode, thread-emulated)", server.local_addr()?);
                 }
                 return server.run().await;
             }
@@ -1592,7 +1595,7 @@ impl SessionFactory for ForkPerConnection {
             .split_once('?')
             .and_then(|(_, query)| query.split('&').find_map(|kv| kv.strip_prefix("profile=")))
             .and_then(|v| v.parse().ok());
-        Some(self.template.socket().and_then(|template| crate::fork::connect(template, socket, buffered, profile)))
+        Some(self.template.connect(socket, buffered, profile))
     }
 }
 
