@@ -1957,6 +1957,7 @@ struct ForkSession {
 impl ForkSession {
     fn begin(snapshot: &Snapshot) -> Option<Self> {
         let engine = &snapshot.browser.host().thread.browser.engine;
+        pyro_render::shutdown_for_fork();
         pyro_net::client::suspend_for_fork();
         if let Err(e) = engine.prepare_for_fork() {
             eprintln!("pyro: template: {e}");
@@ -1965,8 +1966,12 @@ impl ForkSession {
         }
         // JSC's VMTraps queue thread (it fires watchdog timers) is the one expected
         // survivor: JSPrepareForFork holds it where it has no lock (patch 0026),
-        // and JSDidFork starts a new one in the child.
-        let others: Vec<String> = other_threads().into_iter().filter(|n| n != "JSC VMTraps Signal Sender").collect();
+        // and JSDidFork starts a new one in the child. On Linux `/proc/.../comm`
+        // truncates thread names to 15 bytes ("JSC VMTraps Signal Sender" -> "s Signal Sender").
+        let others: Vec<String> = other_threads()
+            .into_iter()
+            .filter(|n| n != "JSC VMTraps Signal Sender" && n != "s Signal Sender")
+            .collect();
         if !others.is_empty() {
             eprintln!("pyro: template: threads alive at fork: {others:?}");
         }

@@ -3768,7 +3768,7 @@ impl Layout {
             }
             cur = dom.parent_element(n).ok().flatten();
         }
-        let delta = self.sticky_offset(dom, el, &sticky, box_of, box_shift, cb_shift);
+        let delta = self.sticky_offset(dom, el, &sticky, box_of, box_shift, cb_shift, memo);
         memo.insert(el, delta);
         delta
     }
@@ -3789,6 +3789,7 @@ impl Layout {
         box_of: &dyn Fn(NodeId) -> Option<LayoutBox>,
         box_shift: (f64, f64),
         cb_shift: (f64, f64),
+        memo: &FxHashMap<NodeId, (f64, f64)>,
     ) -> (f64, f64) {
         let Some(b) = box_of(el) else { return (0.0, 0.0) };
         // Scrollport in document coordinates of the scrolled content.
@@ -3829,9 +3830,23 @@ impl Layout {
                 let scrolls = |axis: &str| {
                     self.style.computed_value(dom, p, axis).is_some_and(|o| !matches!(o.as_str(), "visible" | "clip"))
                 };
+                // Shift the scroll container's scrollport by any sticky deltas on `p` itself or its
+                // ancestors (already populated in `memo` by `sticky_delta`). Without this, a sticky
+                // box inside a scroll container that lives inside an outer sticky ancestor (e.g. a
+                // sticky table header inside a `position: sticky; bottom: 0` drawer) compares its
+                // shifted position against the scroll container's unshifted layout position.
+                let mut port_shift = (0.0, 0.0);
+                let mut q = Some(p);
+                while let Some(anc) = q {
+                    if let Some(&(dx, dy)) = memo.get(&anc) {
+                        port_shift.0 += dx;
+                        port_shift.1 += dy;
+                    }
+                    q = dom.parent_element(anc).ok().flatten();
+                }
                 let port = Rect {
-                    x: pb.rect.x + pb.border[LEFT] + pb.padding[LEFT] + self.scroll_left(p) as f64,
-                    y: pb.rect.y + pb.border[TOP] + pb.padding[TOP] + self.scroll_top(p) as f64,
+                    x: pb.rect.x + port_shift.0 + pb.border[LEFT] + pb.padding[LEFT] + self.scroll_left(p) as f64,
+                    y: pb.rect.y + port_shift.1 + pb.border[TOP] + pb.padding[TOP] + self.scroll_top(p) as f64,
                     width: (pb.client_width - pb.padding[LEFT] - pb.padding[RIGHT]).max(0.0),
                     height: (pb.client_height - pb.padding[TOP] - pb.padding[BOTTOM]).max(0.0),
                 };
