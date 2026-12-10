@@ -792,6 +792,19 @@ pub(crate) fn options_add<'s>(
 ) -> JsResult<()> {
     let el = crate::node::node_arg(s, a.get(0), &format!("{iface}.add"))?;
     let before = a.get(1);
+    enum BeforeArg {
+        Node(NodeId),
+        Index(i32),
+        End,
+    }
+    // Convert WebIDL union argument before borrowing the DOM (`valueOf()` may re-enter).
+    let before_arg = if let Some(n) = s.unwrap::<crate::node::Node>(before) {
+        BeforeArg::Node(n.id)
+    } else if before.is_nullish() {
+        BeforeArg::End
+    } else {
+        BeforeArg::Index(to_i32(before)?)
+    };
     let mut dom = page.dom.borrow_mut();
     let is_html = |dom: &pyro_dom::Dom, n: NodeId, names: &[&str]| {
         dom.element(n).is_ok_and(|e| e.is_html() && names.contains(&&*e.name.local))
@@ -804,20 +817,21 @@ pub(crate) fn options_add<'s>(
     if dom.contains(el, select).js()? {
         return Err(JsError::dom("HierarchyRequestError", "The new child element contains the parent."));
     }
-    let reference = if let Some(n) = s.unwrap::<crate::node::Node>(before) {
-        if n.id == select || !dom.contains(select, n.id).js()? {
-            return Err(JsError::dom(
-                "NotFoundError",
-                "The node before which the new node is to be inserted is not a child of this node.",
-            ));
+    let reference = match before_arg {
+        BeforeArg::Node(before_id) => {
+            if before_id == select || !dom.contains(select, before_id).js()? {
+                return Err(JsError::dom(
+                    "NotFoundError",
+                    "The node before which the new node is to be inserted is not a child of this node.",
+                ));
+            }
+            Some(before_id)
         }
-        Some(n.id)
-    } else if before.is_nullish() {
-        None
-    } else {
-        let index = to_i32(before)?;
-        let opts = dom.select_options(select).js()?;
-        usize::try_from(index).ok().and_then(|i| opts.get(i).copied())
+        BeforeArg::End => None,
+        BeforeArg::Index(index) => {
+            let opts = dom.select_options(select).js()?;
+            usize::try_from(index).ok().and_then(|i| opts.get(i).copied())
+        }
     };
     if reference == Some(el) {
         return Ok(());

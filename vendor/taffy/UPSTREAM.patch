@@ -3169,7 +3169,7 @@ index 86f630aa..45e5cc51 100644
      let keyword_width = if known_dimensions.width.is_none() {
          resolve_sizing_keyword(size_style.width, Some(stretch_size.width), Some(area_size.width), |val, basis| {
 diff --git a/src/compute/flexbox.rs b/src/compute/flexbox.rs
-index a8dbbcf2..38169214 100644
+index a8dbbcf2..cb0d0f6f 100644
 --- a/src/compute/flexbox.rs
 +++ b/src/compute/flexbox.rs
 @@ -3,6 +3,7 @@ use crate::compute::common::alignment::{
@@ -3275,7 +3275,20 @@ index a8dbbcf2..38169214 100644
  
      /// A temporary value for the main offset
      ///
-@@ -152,6 +204,40 @@ impl FlexItem {
+@@ -134,6 +186,12 @@ impl FlexItem {
+         self.overflow.x.is_scroll_container() | self.overflow.y.is_scroll_container()
+     }
+ 
++    /// Returns true if either axis uses `overflow: scroll` or `overflow: auto`
++    /// (`Overflow::Scroll`), excluding non-scrolling `Overflow::Hidden`.
++    fn is_scrollable_container(&self) -> bool {
++        matches!(self.overflow.x, Overflow::Scroll) || matches!(self.overflow.y, Overflow::Scroll)
++    }
++
+     /// Whether the used cross size of the item is the cross size of its flex line: it has a cross size of
+     /// `stretch`, or of `auto` with `align-self: stretch`, and neither of its cross-axis margins is `auto`.
+     #[inline(always)]
+@@ -152,6 +210,40 @@ impl FlexItem {
              && !self.margin_is_auto.cross_start(dir)
              && !self.margin_is_auto.cross_end(dir)
      }
@@ -3316,7 +3329,7 @@ index a8dbbcf2..38169214 100644
  }
  
  /// A line of [`FlexItem`] used for intermediate computation
-@@ -165,7 +251,16 @@ struct FlexLine<'a> {
+@@ -165,7 +257,16 @@ struct FlexLine<'a> {
  }
  
  /// Values that can be cached during the flexbox algorithm
@@ -3333,7 +3346,7 @@ index a8dbbcf2..38169214 100644
      /// The direction of the current segment being laid out
      dir: FlexDirection,
      /// The layout direction of the current segment being laid out
-@@ -228,6 +323,9 @@ struct AlgoConstants {
+@@ -228,6 +329,9 @@ struct AlgoConstants {
      has_definite_main_size: bool,
      /// Whether the node has a known cross size which is definite
      has_definite_cross_size: bool,
@@ -3343,7 +3356,7 @@ index a8dbbcf2..38169214 100644
      /// Whether the cross-axis space that non-stretched items are fit-content sized into is
      /// definite (either the node's cross size is definite, or the cross-axis available space is).
      /// A size resolved by fit-content sizing against definite available space is itself definite
-@@ -238,6 +336,10 @@ struct AlgoConstants {
+@@ -238,6 +342,10 @@ struct AlgoConstants {
      container_size: Size<f32>,
      /// The size of the internal container
      inner_container_size: Size<f32>,
@@ -3354,7 +3367,7 @@ index a8dbbcf2..38169214 100644
  }
  
  impl AlgoConstants {
-@@ -304,9 +406,81 @@ pub fn compute_flexbox_layout(
+@@ -304,9 +412,81 @@ pub fn compute_flexbox_layout(
      });
  
      // The size of the container should be floored by the padding and border
@@ -3437,7 +3450,7 @@ index a8dbbcf2..38169214 100644
      // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
      // is ComputeSize (and thus the container's size is all that we're interested in)
      if run_mode == RunMode::ComputeSize {
-@@ -330,9 +504,6 @@ pub fn compute_flexbox_layout(
+@@ -330,9 +510,6 @@ pub fn compute_flexbox_layout(
          }
      }
  
@@ -3447,7 +3460,7 @@ index a8dbbcf2..38169214 100644
      // Normalize the definiteness flags: they only apply to dimensions which were passed in as known
      // by the parent. Dimensions resolved from the node's own style are always definite.
      let known_dimensions_are_definite = inputs
-@@ -379,7 +550,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -379,7 +556,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
  
      // 1. Generate anonymous flex items as described in §4 Flex Items.
      debug_log!("generate_anonymous_flex_items");
@@ -3456,7 +3469,7 @@ index a8dbbcf2..38169214 100644
  
      // 9.2. Line Length Determination
  
-@@ -400,6 +571,27 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -400,6 +577,27 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
          debug_log!("item.resolved_minimum_main_size", dbg:item.resolved_minimum_main_size);
      }
  
@@ -3484,7 +3497,7 @@ index a8dbbcf2..38169214 100644
      // 4. Determine the main size of the flex container
      // This has already been done as part of compute_constants. The inner size is exposed as constants.node_inner_size.
  
-@@ -407,41 +599,42 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -407,41 +605,42 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
  
      // 5. Collect flex items into flex lines.
      debug_log!("collect_flex_lines");
@@ -3556,7 +3569,7 @@ index a8dbbcf2..38169214 100644
  
      // If only the container's main size has been requested then we are done, as nothing below changes it. This
      // avoids measuring the cross size of every item.
-@@ -472,6 +665,10 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -472,6 +671,10 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
      // 8. Calculate the cross size of each flex line.
      debug_log!("calculate_cross_size");
      calculate_cross_size(&mut flex_lines, known_dimensions, &constants);
@@ -3567,7 +3580,7 @@ index a8dbbcf2..38169214 100644
  
      // 9. Handle 'align-content: stretch'.
      debug_log!("handle_align_content_stretch");
-@@ -490,7 +687,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -490,7 +693,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
      //
      //     Skip this step in the second layout round.
  
@@ -3576,7 +3589,7 @@ index a8dbbcf2..38169214 100644
  
      // 11. Determine the used cross size of each flex item.
      debug_log!("determine_used_cross_size");
-@@ -510,7 +707,8 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -510,7 +713,8 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
  
      // 15. Determine the flex container’s used cross size.
      debug_log!("determine_container_cross_size");
@@ -3586,7 +3599,7 @@ index a8dbbcf2..38169214 100644
  
      // We have the container size.
      // If our caller does not care about performing layout we are done now.
-@@ -522,56 +720,174 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -522,56 +726,174 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
      debug_log!("align_flex_lines_per_align_content");
      align_flex_lines_per_align_content(&mut flex_lines, &constants, total_line_cross_size);
  
@@ -3795,7 +3808,7 @@ index a8dbbcf2..38169214 100644
  
      let mut output = LayoutOutput::from_sizes_and_baselines(
          constants.container_size,
-@@ -593,7 +909,11 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -593,7 +915,11 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
                  crate::tree::ScrollableOverflow::ZERO
              }
          },
@@ -3808,7 +3821,7 @@ index a8dbbcf2..38169214 100644
      );
      output.oof_candidates = candidates;
      output.oof_positioning_area =
-@@ -601,6 +921,100 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
+@@ -601,6 +927,100 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
      output
  }
  
@@ -3909,7 +3922,7 @@ index a8dbbcf2..38169214 100644
  /// Compute the layout of a flex container with no children. Equivalent to running the remainder of
  /// [`compute_preliminary`] with zero flex items, without generating items or lines.
  fn compute_empty_container_layout(
-@@ -626,7 +1040,7 @@ fn compute_empty_container_layout(
+@@ -626,7 +1046,7 @@ fn compute_empty_container_layout(
          return LayoutOutput::from_outer_size(size);
      }
  
@@ -3918,7 +3931,7 @@ index a8dbbcf2..38169214 100644
  
      // With no children there are no out-of-flow candidates, so the positioning area's value is
      // never read. It still has to be `Some`: that is what makes `compute_oof_layout` clear a
-@@ -678,6 +1092,8 @@ fn compute_constants(
+@@ -678,6 +1098,8 @@ fn compute_constants(
      available_space: Size<AvailableSpace>,
  ) -> AlgoConstants {
      let dir = style.flex_direction();
@@ -3927,7 +3940,7 @@ index a8dbbcf2..38169214 100644
      let is_row = dir.is_row();
      let is_column = dir.is_column();
      let flex_wrap = style.flex_wrap();
-@@ -714,39 +1130,29 @@ fn compute_constants(
+@@ -714,39 +1136,29 @@ fn compute_constants(
      // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
      // However, the axis are switched (transposed) because a node that scrolls vertically needs
      // *horizontal* space to be reserved for a scrollbar
@@ -3983,7 +3996,7 @@ index a8dbbcf2..38169214 100644
  
      let node_outer_size = known_dimensions;
      let node_inner_size = node_outer_size.maybe_sub(content_box_inset.sum_axes());
-@@ -755,12 +1161,37 @@ fn compute_constants(
+@@ -755,12 +1167,37 @@ fn compute_constants(
      let has_definite_cross_size = known_dimensions_are_definite.cross(dir) && known_dimensions.cross(dir).is_some();
      let cross_axis_available_space_is_definite =
          has_definite_cross_size || matches!(available_space.cross(dir), AvailableSpace::Definite(_));
@@ -4022,7 +4035,7 @@ index a8dbbcf2..38169214 100644
          dir,
          layout_direction,
          is_row,
-@@ -771,16 +1202,8 @@ fn compute_constants(
+@@ -771,16 +1208,8 @@ fn compute_constants(
          is_balance,
          #[cfg(feature = "flexbox_balance")]
          line_count,
@@ -4041,7 +4054,7 @@ index a8dbbcf2..38169214 100644
          border,
          gap,
          content_box_inset,
-@@ -798,9 +1221,12 @@ fn compute_constants(
+@@ -798,9 +1227,12 @@ fn compute_constants(
          known_main_size_is_definite,
          has_definite_main_size,
          has_definite_cross_size,
@@ -4054,7 +4067,7 @@ index a8dbbcf2..38169214 100644
      }
  }
  
-@@ -836,7 +1262,7 @@ fn generate_anonymous_flex_items(
+@@ -836,7 +1268,7 @@ fn generate_anonymous_flex_items(
      tree: &impl LayoutFlexboxContainer,
      node: NodeId,
      constants: &AlgoConstants,
@@ -4063,7 +4076,7 @@ index a8dbbcf2..38169214 100644
      // Percentage sizes of items resolve against the container's inner size, but only if that size
      // is definite. A known main size which is derived from the container's own content is treated
      // as indefinite here.
-@@ -849,92 +1275,147 @@ fn generate_anonymous_flex_items(
+@@ -849,92 +1281,147 @@ fn generate_anonymous_flex_items(
      // Allocate once, for the child count, when the first item is generated (some children may not generate one)
      let child_count = tree.child_count(node);
      let mut flex_items = Vec::new();
@@ -4294,7 +4307,7 @@ index a8dbbcf2..38169214 100644
  }
  
  /// Determine the available main and cross space for the flex items.
-@@ -1011,17 +1492,67 @@ fn determine_flex_base_size(
+@@ -1011,17 +1498,67 @@ fn determine_flex_base_size(
      let dir = constants.dir;
  
      for child in flex_items.iter_mut() {
@@ -4366,7 +4379,7 @@ index a8dbbcf2..38169214 100644
          let child_min_cross = transferred_min_size.cross(dir);
          let child_max_cross = transferred_max_size.cross(dir);
  
-@@ -1054,16 +1585,27 @@ fn determine_flex_base_size(
+@@ -1054,16 +1591,27 @@ fn determine_flex_base_size(
                  dir,
                  ckd.cross(dir).maybe_clamp(transferred_min_size.cross(dir), transferred_max_size.cross(dir)),
              );
@@ -4396,7 +4409,7 @@ index a8dbbcf2..38169214 100644
              }
              ckd
          };
-@@ -1075,6 +1617,8 @@ fn determine_flex_base_size(
+@@ -1075,6 +1623,8 @@ fn determine_flex_base_size(
          let percent_resolution_main_size =
              if constants.known_main_size_is_definite { constants.node_inner_size.main(dir) } else { None };
          let flex_basis_style = child_style.flex_basis();
@@ -4405,7 +4418,7 @@ index a8dbbcf2..38169214 100644
          let flex_basis = flex_basis_style
              .maybe_resolve(percent_resolution_main_size, |val, basis| tree.calc(val, basis))
              .maybe_add(box_sizing_adjustment);
-@@ -1118,9 +1662,24 @@ fn determine_flex_base_size(
+@@ -1118,9 +1668,24 @@ fn determine_flex_base_size(
                      None => None,
                  }
              } else {
@@ -4432,7 +4445,7 @@ index a8dbbcf2..38169214 100644
                  };
  
                  // A main size that is a sizing keyword either resolves to an exact size or
-@@ -1139,6 +1698,11 @@ fn determine_flex_base_size(
+@@ -1139,6 +1704,11 @@ fn determine_flex_base_size(
                          Some(SizingKeywordResolution::Measure(available)) => Some(available),
                          None => None,
                      }
@@ -4444,7 +4457,7 @@ index a8dbbcf2..38169214 100644
                  } else {
                      None
                  }
-@@ -1167,7 +1731,17 @@ fn determine_flex_base_size(
+@@ -1167,7 +1737,17 @@ fn determine_flex_base_size(
              if child_cross_size_is_definite {
                  if let (Some(ratio), Some(cross)) = (child.aspect_ratio, child_known_dimensions.cross(dir)) {
                      child.flex_basis_is_definite = true;
@@ -4463,7 +4476,7 @@ index a8dbbcf2..38169214 100644
                  }
              }
  
-@@ -1178,11 +1752,23 @@ fn determine_flex_base_size(
+@@ -1178,11 +1758,23 @@ fn determine_flex_base_size(
              //    is auto and not definite, in this calculation use fit-content as the
              //    flex item’s cross size. The flex base size is the item’s resulting main size.
  
@@ -4489,7 +4502,7 @@ index a8dbbcf2..38169214 100644
                          if available_space.main(dir) == AvailableSpace::MinContent {
                              AvailableSpace::MinContent
                          } else {
-@@ -1212,6 +1798,9 @@ fn determine_flex_base_size(
+@@ -1212,6 +1804,9 @@ fn determine_flex_base_size(
          // Spec: https://www.w3.org/TR/css-flexbox-1/#intrinsic-item-contributions
          // Spec: https://www.w3.org/TR/css-flexbox-1/#change-2016-max-contribution
          let padding_border_sum = child.padding.main_axis_sum(constants.dir) + child.border.main_axis_sum(constants.dir);
@@ -4499,7 +4512,7 @@ index a8dbbcf2..38169214 100644
          child.flex_basis = child.flex_basis.max(padding_border_sum);
  
          // The hypothetical main size is the item’s flex base size clamped according to its
-@@ -1221,16 +1810,64 @@ fn determine_flex_base_size(
+@@ -1221,16 +1816,64 @@ fn determine_flex_base_size(
  
          let padding_border_axes_sums = (child.padding + child.border).sum_axes().map(Some);
  
@@ -4564,7 +4577,7 @@ index a8dbbcf2..38169214 100644
              let min_content_main_size = {
                  let child_available_space = Size::MIN_CONTENT.with_cross(dir, cross_axis_available_space);
  
-@@ -1244,14 +1881,71 @@ fn determine_flex_base_size(
+@@ -1244,14 +1887,71 @@ fn determine_flex_base_size(
                      dir.main_axis(),
                      Line::FALSE,
                  )
@@ -4638,7 +4651,7 @@ index a8dbbcf2..38169214 100644
  
          // Sizes transferred through the aspect ratio clamp the hypothetical main size,
          // but do not participate in resolving flexible lengths or clamping the final size.
-@@ -1269,6 +1963,59 @@ fn determine_flex_base_size(
+@@ -1269,6 +1969,59 @@ fn determine_flex_base_size(
      }
  }
  
@@ -4698,7 +4711,7 @@ index a8dbbcf2..38169214 100644
  /// Collect flex items into flex lines.
  ///
  /// # [9.3. Main Size Determination](https://www.w3.org/TR/css-flexbox-1/#main-sizing)
-@@ -1288,6 +2035,7 @@ fn determine_flex_base_size(
+@@ -1288,6 +2041,7 @@ fn determine_flex_base_size(
  ///       **Note that the "collect as many" line will collect zero-sized flex items onto the end of the previous line even if the last non-zero item exactly "filled up" the line**.
  #[inline]
  fn collect_flex_lines<'a>(
@@ -4706,7 +4719,7 @@ index a8dbbcf2..38169214 100644
      constants: &AlgoConstants,
      available_space: Size<AvailableSpace>,
      flex_items: &'a mut Vec<FlexItem>,
-@@ -1295,12 +2043,23 @@ fn collect_flex_lines<'a>(
+@@ -1295,12 +2049,23 @@ fn collect_flex_lines<'a>(
      // Wrapping into multiple lines requires a definite main size. If the container's known main size
      // is derived from its own content (and is thus indefinite) then all items are collected into a
      // single flex line, matching how the container was sized under a min/max-content constraint.
@@ -4732,7 +4745,7 @@ index a8dbbcf2..38169214 100644
              Some(max_size) => AvailableSpace::Definite({
                  let available = available_space.main(constants.dir).into_option().unwrap_or(max_size);
                  // If the container's main size is not definite then it is at most the max main size,
-@@ -1334,7 +2093,9 @@ fn collect_flex_lines<'a>(
+@@ -1334,7 +2099,9 @@ fn collect_flex_lines<'a>(
                  let mut lines = new_vec_with_capacity(flex_items.len());
                  let mut items = &mut flex_items[..];
                  while !items.is_empty() {
@@ -4743,7 +4756,7 @@ index a8dbbcf2..38169214 100644
                      lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0 });
                      items = rest;
                  }
-@@ -1349,13 +2110,27 @@ fn collect_flex_lines<'a>(
+@@ -1349,13 +2116,27 @@ fn collect_flex_lines<'a>(
                      // Find index of the first item in the next line
                      // (or the last item if all remaining items are in the current line)
                      let mut line_length = 0.0;
@@ -4772,7 +4785,7 @@ index a8dbbcf2..38169214 100644
                              line_length += child.hypothetical_outer_size.main(constants.dir) + gap_contribution;
                              line_length > main_axis_available_space && idx != 0
                          })
-@@ -1469,6 +2244,7 @@ fn item_known_dimension_definiteness(constants: &AlgoConstants, item: &FlexItem)
+@@ -1469,6 +2250,7 @@ fn item_known_dimension_definiteness(constants: &AlgoConstants, item: &FlexItem)
          && (cross_size.is_stretch() || (item.align_self == AlignSelf::STRETCH && cross_size.is_auto()));
      let cross_is_definite = is_stretched
          || item.size.cross(dir).is_some()
@@ -4780,7 +4793,7 @@ index a8dbbcf2..38169214 100644
          || (!dir.is_row() && constants.cross_axis_available_space_is_definite);
  
      Size { width: true, height: true }.with_main(dir, main_is_definite).with_cross(dir, cross_is_definite)
-@@ -1489,6 +2265,12 @@ fn determine_container_main_size(
+@@ -1489,6 +2271,12 @@ fn determine_container_main_size(
              AvailableSpace::Definite(main_axis_available_space) => {
                  let main_axis_gap = constants.gap.main(constants.dir);
                  let item_main_length = |child: &FlexItem| {
@@ -4793,7 +4806,7 @@ index a8dbbcf2..38169214 100644
                      let padding_border_sum = (child.padding + child.border).main_axis_sum(constants.dir);
                      (child.flex_basis.maybe_max(child.min_size.main(constants.dir))
                          + child.margin.main_axis_sum(constants.dir))
-@@ -1541,11 +2323,42 @@ fn determine_container_main_size(
+@@ -1541,11 +2329,42 @@ fn determine_container_main_size(
                  }
  
                  if lines.len() > 1 {
@@ -4838,7 +4851,7 @@ index a8dbbcf2..38169214 100644
              AvailableSpace::MinContent if constants.is_wrap => {
                  let longest_line_length: f32 = lines
                      .iter()
-@@ -1556,7 +2369,9 @@ fn determine_container_main_size(
+@@ -1556,7 +2375,9 @@ fn determine_container_main_size(
                              .iter()
                              .map(|child| {
                                  let padding_border_sum = (child.padding + child.border).main_axis_sum(constants.dir);
@@ -4849,7 +4862,7 @@ index a8dbbcf2..38169214 100644
                                      + child.margin.main_axis_sum(constants.dir))
                                  .max(padding_border_sum)
                              })
-@@ -1568,7 +2383,105 @@ fn determine_container_main_size(
+@@ -1568,7 +2389,105 @@ fn determine_container_main_size(
                  longest_line_length + main_content_box_inset
              }
              AvailableSpace::MinContent | AvailableSpace::MaxContent => {
@@ -4886,7 +4899,7 @@ index a8dbbcf2..38169214 100644
 +            .map(|child| {
 +                let padding_border_sum = (child.padding + child.border).main_axis_sum(dir);
 +                let measured = if child.is_scroll_container() {
-+                    if child.flex_shrink > 0.0 {
++                    if child.is_scrollable_container() && child.flex_shrink > 0.0 {
 +                        child.size.main(dir).unwrap_or(0.0)
 +                    } else {
 +                        child.flex_basis
@@ -4956,7 +4969,7 @@ index a8dbbcf2..38169214 100644
                  // loop over the flex lines as:
                  //   "The flex container’s max-content size is the largest sum of the afore-calculated sizes of all items within a single line."
                  let mut main_size = 0.0;
-@@ -1590,7 +2503,17 @@ fn determine_container_main_size(
+@@ -1590,7 +2509,17 @@ fn determine_container_main_size(
                          // Issue: https://github.com/w3c/csswg-drafts/issues/1435
                          // Gentest: padding_border_overrides_size_flex_basis_0.html
                          // Gentest: blockflex_min_content_ignores_own_height_as_percentage_basis.html
@@ -4975,7 +4988,7 @@ index a8dbbcf2..38169214 100644
                              Some(item.flex_basis).maybe_max(style_preferred)
                          } else {
                              Some(item.flex_basis)
-@@ -1607,6 +2530,16 @@ fn determine_container_main_size(
+@@ -1607,6 +2536,16 @@ fn determine_container_main_size(
                              style_max.maybe_min(flex_basis_max).or(flex_basis_max).unwrap_or(f32::INFINITY);
  
                          let content_contribution = match (min_main_size, style_preferred, max_main_size) {
@@ -4992,13 +5005,16 @@ index a8dbbcf2..38169214 100644
                              // If the clamping values are such that max <= min, then we can avoid the expensive step of computing the content size
                              // as we know that the clamping values will override it anyway
                              (min, Some(pref), max) if max <= min || max <= pref => pref.min(max).max(min) + margin_sum,
-@@ -1614,16 +2547,44 @@ fn determine_container_main_size(
+@@ -1614,16 +2553,47 @@ fn determine_container_main_size(
  
                              // Else compute the min- or -max content size and apply the full formula for computing the
                              // min- or max- content contribution
 -                            _ if item.is_scroll_container() => item.flex_basis + margin_sum,
 +                            _ if item.is_scroll_container() => {
-+                                if available_space.main(dir) == AvailableSpace::MinContent && item.flex_shrink > 0.0 {
++                                if available_space.main(dir) == AvailableSpace::MinContent
++                                    && item.is_scrollable_container()
++                                    && item.flex_shrink > 0.0
++                                {
 +                                    let item_pb_main = item.padding.main_axis_sum(constants.dir)
 +                                        + item.border.main_axis_sum(constants.dir);
 +                                    style_preferred
@@ -5041,7 +5057,7 @@ index a8dbbcf2..38169214 100644
                                  if constants.is_row {
                                      (inner_main_size + margin_sum).maybe_clamp(style_min, style_max)
                                  } else {
-@@ -1657,9 +2618,9 @@ fn determine_container_main_size(
+@@ -1657,9 +2627,9 @@ fn determine_container_main_size(
                                      // `determine_flex_base_size` does: an item measured wider than its
                                      // max-width wraps onto fewer lines and under-reports its height.
                                      let transferred_min_size =
@@ -5053,7 +5069,7 @@ index a8dbbcf2..38169214 100644
                                      ckd.set_cross(
                                          dir,
                                          ckd.cross(dir).maybe_clamp(
-@@ -1715,13 +2676,32 @@ fn determine_container_main_size(
+@@ -1715,13 +2685,32 @@ fn determine_container_main_size(
                                  }
                              }
                          };
@@ -5090,7 +5106,7 @@ index a8dbbcf2..38169214 100644
                              } else {
                                  // We are assuming that diff is 0.0 here and that we haven't accidentally introduced a NaN
                                  0.0
-@@ -1729,16 +2709,14 @@ fn determine_container_main_size(
+@@ -1729,16 +2718,14 @@ fn determine_container_main_size(
                          };
                      }
  
@@ -5115,7 +5131,7 @@ index a8dbbcf2..38169214 100644
  
                      // Add each item’s flex base size to the product of:
                      //   - its flex grow factor (or scaled flex shrink factor,if the chosen max-content flex fraction was negative)
-@@ -1754,22 +2732,41 @@ fn determine_container_main_size(
+@@ -1754,22 +2741,41 @@ fn determine_container_main_size(
                          .items
                          .iter_mut()
                          .map(|item| {
@@ -5169,7 +5185,7 @@ index a8dbbcf2..38169214 100644
                              if floor_by_largest_item {
                                  largest_item_size = f32_max(largest_item_size, size);
                              }
-@@ -1781,20 +2778,75 @@ fn determine_container_main_size(
+@@ -1781,20 +2787,75 @@ fn determine_container_main_size(
                      main_size = f32_max(main_size, f32_max(largest_item_size, item_main_size_sum + gap_sum))
                  }
  
@@ -5202,7 +5218,7 @@ index a8dbbcf2..38169214 100644
 +    let item_pb_main = (item.padding + item.border).main_axis_sum(dir);
 +    let style_preferred = item.size.main(dir);
 +    if item.is_scroll_container() {
-+        if constraint == AvailableSpace::MinContent && item.flex_shrink > 0.0 {
++        if constraint == AvailableSpace::MinContent && item.is_scrollable_container() && item.flex_shrink > 0.0 {
 +            return style_preferred.unwrap_or(0.0).max(item_pb_main);
 +        }
 +        return style_preferred.map_or(item.flex_basis, |pref| pref.max(item_pb_main));
@@ -5258,7 +5274,7 @@ index a8dbbcf2..38169214 100644
  }
  
  /// Resolve the flexible lengths of the items within a flex line.
-@@ -1982,6 +3034,9 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
+@@ -1982,6 +3043,9 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
          //        Freeze all the items with max violations.
  
          for child in line.items.iter_mut().filter(|child| !child.frozen) {
@@ -5268,7 +5284,7 @@ index a8dbbcf2..38169214 100644
              match total_violation {
                  v if v > 0.0 => child.frozen = child.violation > 0.0,
                  v if v < 0.0 => child.frozen = child.violation < 0.0,
-@@ -2030,14 +3085,36 @@ fn determine_hypothetical_cross_size(
+@@ -2030,14 +3094,36 @@ fn determine_hypothetical_cross_size(
  
          // Sizes transferred through the aspect ratio clamp the hypothetical cross size
          // https://github.com/w3c/csswg-drafts/issues/10997
@@ -5308,7 +5324,7 @@ index a8dbbcf2..38169214 100644
  
          let child_available_cross = available_space
              .cross(constants.dir)
-@@ -2049,14 +3126,6 @@ fn determine_hypothetical_cross_size(
+@@ -2049,14 +3135,6 @@ fn determine_hypothetical_cross_size(
  
          // A cross size that is a sizing keyword (min-content, max-content, fit-content,
          // fit-content(...)) determines the available space constraint the item is measured under.
@@ -5323,7 +5339,7 @@ index a8dbbcf2..38169214 100644
          let child_available_cross = match resolve_sizing_keyword(
              child.size_style.cross(constants.dir),
              cross_stretch_size,
-@@ -2067,6 +3136,17 @@ fn determine_hypothetical_cross_size(
+@@ -2067,6 +3145,17 @@ fn determine_hypothetical_cross_size(
              _ => child_available_cross,
          };
  
@@ -5341,7 +5357,7 @@ index a8dbbcf2..38169214 100644
          let child_inner_cross = child_cross.unwrap_or_else(|| {
              tree.compute_child_layout(
                  child.node,
-@@ -2076,7 +3156,13 @@ fn determine_hypothetical_cross_size(
+@@ -2076,7 +3165,13 @@ fn determine_hypothetical_cross_size(
                      axis: constants.dir.cross_axis().into(),
                      known_dimensions: Size {
                          width: if constants.is_row { child.target_size.width.into() } else { child_cross },
@@ -5356,7 +5372,7 @@ index a8dbbcf2..38169214 100644
                      },
                      known_dimensions_are_definite: item_known_dimension_definiteness(constants, child),
                      parent_size: constants.node_inner_size,
-@@ -2085,6 +3171,7 @@ fn determine_hypothetical_cross_size(
+@@ -2085,6 +3180,7 @@ fn determine_hypothetical_cross_size(
                          height: if constants.is_row { child_available_cross } else { child_available_main },
                      },
                      vertical_margins_are_collapsible: Line::FALSE,
@@ -5364,7 +5380,7 @@ index a8dbbcf2..38169214 100644
                  },
              )
              .size
-@@ -2100,6 +3187,13 @@ fn determine_hypothetical_cross_size(
+@@ -2100,6 +3196,13 @@ fn determine_hypothetical_cross_size(
  }
  
  /// Calculate the base lines of the children.
@@ -5378,7 +5394,7 @@ index a8dbbcf2..38169214 100644
  #[inline]
  fn calculate_children_base_lines(
      tree: &mut impl LayoutFlexboxContainer,
-@@ -2108,24 +3202,25 @@ fn calculate_children_base_lines(
+@@ -2108,24 +3211,25 @@ fn calculate_children_base_lines(
      flex_lines: &mut [FlexLine],
      constants: &AlgoConstants,
  ) {
@@ -5417,7 +5433,7 @@ index a8dbbcf2..38169214 100644
                  continue;
              }
  
-@@ -2165,18 +3260,103 @@ fn calculate_children_base_lines(
+@@ -2165,18 +3269,103 @@ fn calculate_children_base_lines(
                      .maybe_sub(child.margin.sum_axes())
                      .maybe_max(Size::ZERO),
                      vertical_margins_are_collapsible: Line::FALSE,
@@ -5526,7 +5542,7 @@ index a8dbbcf2..38169214 100644
  /// Calculate the cross size of each flex line.
  ///
  /// # [9.4. Cross Size Determination](https://www.w3.org/TR/css-flexbox-1/#cross-sizing)
-@@ -2211,13 +3391,16 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
+@@ -2211,13 +3400,16 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
          //    3. The used cross-size of the flex line is the largest of the numbers found in the
          //       previous two steps and zero.
          for line in flex_lines.iter_mut() {
@@ -5546,7 +5562,7 @@ index a8dbbcf2..38169214 100644
                      } else {
                          child.hypothetical_outer_size.cross(constants.dir)
                      }
-@@ -2284,7 +3467,7 @@ fn handle_align_content_stretch(flex_lines: &mut [FlexLine], node_size: Size<Opt
+@@ -2284,7 +3476,7 @@ fn handle_align_content_stretch(flex_lines: &mut [FlexLine], node_size: Size<Opt
  ///   **Note that this step does not affect the main size of the flex item, even if it has an intrinsic aspect ratio**.
  #[inline]
  fn determine_used_cross_size(
@@ -5555,7 +5571,7 @@ index a8dbbcf2..38169214 100644
      flex_lines: &mut [FlexLine],
      constants: &AlgoConstants,
  ) {
-@@ -2292,30 +3475,68 @@ fn determine_used_cross_size(
+@@ -2292,30 +3484,68 @@ fn determine_used_cross_size(
          let line_cross_size = line.cross_size;
  
          for child in line.items.iter_mut() {
@@ -5642,7 +5658,7 @@ index a8dbbcf2..38169214 100644
                  },
              );
  
-@@ -2382,7 +3603,16 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
+@@ -2382,7 +3612,16 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
          let num_items = line.items.len();
          let layout_reverse = constants.dir.is_reverse();
          let gap = constants.gap.main(constants.dir);
@@ -5660,7 +5676,7 @@ index a8dbbcf2..38169214 100644
  
          let justify_item = |(i, child): (usize, &mut FlexItem)| {
              child.offset_main =
-@@ -2413,13 +3643,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
+@@ -2413,13 +3652,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
  fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &AlgoConstants) {
      for line in flex_lines {
          let line_cross_size = line.cross_size;
@@ -5675,7 +5691,7 @@ index a8dbbcf2..38169214 100644
  
          for child in line.items.iter_mut() {
              let free_space = line_cross_size - child.outer_target_size.cross(constants.dir);
-@@ -2446,13 +3670,8 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
+@@ -2446,13 +3679,8 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
                  }
              } else {
                  // 14. Align all flex items along the cross-axis.
@@ -5691,7 +5707,7 @@ index a8dbbcf2..38169214 100644
              }
          }
      }
-@@ -2468,8 +3687,7 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
+@@ -2468,8 +3696,7 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
  fn align_flex_items_along_cross_axis(
      child: &FlexItem,
      free_space: f32,
@@ -5701,7 +5717,7 @@ index a8dbbcf2..38169214 100644
      constants: &AlgoConstants,
  ) -> f32 {
      let cross_axis_should_reverse = constants.is_column && matches!(constants.layout_direction, Direction::Rtl);
-@@ -2492,7 +3710,7 @@ fn align_flex_items_along_cross_axis(
+@@ -2492,7 +3719,7 @@ fn align_flex_items_along_cross_axis(
                  0.0
              }
          }
@@ -5710,7 +5726,7 @@ index a8dbbcf2..38169214 100644
              if constants.is_wrap_reverse ^ cross_axis_should_reverse {
                  free_space
              } else {
-@@ -2506,7 +3724,7 @@ fn align_flex_items_along_cross_axis(
+@@ -2506,7 +3733,7 @@ fn align_flex_items_along_cross_axis(
                  free_space
              }
          }
@@ -5719,7 +5735,7 @@ index a8dbbcf2..38169214 100644
              if constants.is_wrap_reverse ^ cross_axis_should_reverse {
                  0.0
              } else {
-@@ -2514,25 +3732,15 @@ fn align_flex_items_along_cross_axis(
+@@ -2514,25 +3741,15 @@ fn align_flex_items_along_cross_axis(
              }
          }
          AlignItemsKeyword::Center => free_space / 2.0,
@@ -5753,7 +5769,7 @@ index a8dbbcf2..38169214 100644
              }
          }
          AlignItemsKeyword::Stretch => {
-@@ -2562,6 +3770,7 @@ fn align_flex_items_along_cross_axis(
+@@ -2562,6 +3779,7 @@ fn align_flex_items_along_cross_axis(
  fn determine_container_cross_size(
      flex_lines: &[FlexLine],
      node_size: Size<Option<f32>>,
@@ -5761,7 +5777,7 @@ index a8dbbcf2..38169214 100644
      constants: &mut AlgoConstants,
  ) -> f32 {
      let total_cross_axis_gap = sum_axis_gaps(constants.gap.cross(constants.dir), flex_lines.len());
-@@ -2571,9 +3780,20 @@ fn determine_container_cross_size(
+@@ -2571,9 +3789,20 @@ fn determine_container_cross_size(
      let cross_scrollbar_gutter = constants.scrollbar_gutter.cross(constants.dir);
      let min_cross_size = constants.min_size.cross(constants.dir);
      let max_cross_size = constants.max_size.cross(constants.dir);
@@ -5783,7 +5799,7 @@ index a8dbbcf2..38169214 100644
          .maybe_clamp(min_cross_size, max_cross_size)
          .max(padding_border_sum - cross_scrollbar_gutter);
      let inner_container_size = f32_max(outer_container_size - padding_border_sum, 0.0);
-@@ -2618,6 +3838,10 @@ fn calculate_flex_item(
+@@ -2618,6 +3847,10 @@ fn calculate_flex_item(
      total_offset_main: &mut f32,
      total_offset_cross: f32,
      line_offset_cross: f32,
@@ -5794,7 +5810,7 @@ index a8dbbcf2..38169214 100644
      #[cfg(feature = "content_size")] total_overflow_rect: &mut Rect<f32>,
      #[cfg(feature = "content_size")] overflow_container: &ScrollableOverflowContainer,
      constants: &AlgoConstants,
-@@ -2627,18 +3851,71 @@ fn calculate_flex_item(
+@@ -2627,18 +3860,71 @@ fn calculate_flex_item(
      let direction = constants.dir;
      let layout_direction = constants.layout_direction;
      let item_known_dimension_definiteness = item_known_dimension_definiteness(constants, item);
@@ -5867,7 +5883,7 @@ index a8dbbcf2..38169214 100644
          },
      );
      let LayoutOutput {
-@@ -2650,6 +3927,14 @@ fn calculate_flex_item(
+@@ -2650,6 +3936,14 @@ fn calculate_flex_item(
  
      let is_rtl_row = direction.is_row() && layout_direction.is_rtl();
      let is_rtl_column = direction.is_column() && layout_direction.is_rtl();
@@ -5882,7 +5898,7 @@ index a8dbbcf2..38169214 100644
      let main_relative_inset = item.relative_inset.main(direction);
      let cross_relative_inset = item.relative_inset.cross(direction);
      let effective_line_offset_cross = if is_rtl_column { 0.0 } else { line_offset_cross };
-@@ -2660,21 +3945,75 @@ fn calculate_flex_item(
+@@ -2660,21 +3954,75 @@ fn calculate_flex_item(
          *total_offset_main + item.offset_main + item.margin.main_start(direction) + main_relative_inset
      };
  
@@ -5963,7 +5979,7 @@ index a8dbbcf2..38169214 100644
      }
  
      let location = if direction.is_row() {
-@@ -2683,8 +4022,8 @@ fn calculate_flex_item(
+@@ -2683,8 +4031,8 @@ fn calculate_flex_item(
          Point { x: offset_cross, y: offset_main }
      };
      let scrollbar_size = Size {
@@ -5974,7 +5990,7 @@ index a8dbbcf2..38169214 100644
      };
  
      tree.set_unrounded_layout(
-@@ -2739,6 +4078,7 @@ fn calculate_layout_line(
+@@ -2739,6 +4087,7 @@ fn calculate_layout_line(
      tree: &mut impl LayoutFlexboxContainer,
      line: &mut FlexLine,
      total_offset_cross: &mut f32,
@@ -5982,7 +5998,7 @@ index a8dbbcf2..38169214 100644
      #[cfg(feature = "content_size")] overflow_rect: &mut Rect<f32>,
      #[cfg(feature = "content_size")] overflow_container: &ScrollableOverflowContainer,
      constants: &AlgoConstants,
-@@ -2752,7 +4092,11 @@ fn calculate_layout_line(
+@@ -2752,7 +4101,11 @@ fn calculate_layout_line(
      } else {
          padding_border.main_start(direction)
      };
@@ -5994,7 +6010,7 @@ index a8dbbcf2..38169214 100644
  
      let is_rtl_column = layout_direction.is_rtl() && direction.is_column();
      if is_rtl_column {
-@@ -2767,6 +4111,10 @@ fn calculate_layout_line(
+@@ -2767,6 +4120,10 @@ fn calculate_layout_line(
                  &mut total_offset_main,
                  *total_offset_cross,
                  line_offset_cross,
@@ -6005,7 +6021,7 @@ index a8dbbcf2..38169214 100644
                  #[cfg(feature = "content_size")]
                  overflow_rect,
                  #[cfg(feature = "content_size")]
-@@ -2782,6 +4130,10 @@ fn calculate_layout_line(
+@@ -2782,6 +4139,10 @@ fn calculate_layout_line(
                  &mut total_offset_main,
                  *total_offset_cross,
                  line_offset_cross,
@@ -6016,7 +6032,7 @@ index a8dbbcf2..38169214 100644
                  #[cfg(feature = "content_size")]
                  overflow_rect,
                  #[cfg(feature = "content_size")]
-@@ -2792,7 +4144,76 @@ fn calculate_layout_line(
+@@ -2792,7 +4153,76 @@ fn calculate_layout_line(
      }
  
      if !is_rtl_column {
@@ -6094,7 +6110,7 @@ index a8dbbcf2..38169214 100644
      }
  }
  
-@@ -2802,7 +4223,7 @@ fn final_layout_pass(
+@@ -2802,7 +4232,7 @@ fn final_layout_pass(
      tree: &mut impl LayoutFlexboxContainer,
      flex_lines: &mut [FlexLine],
      constants: &AlgoConstants,
@@ -6103,7 +6119,7 @@ index a8dbbcf2..38169214 100644
      #[cfg(feature = "content_size")]
      let overflow_container = ScrollableOverflowContainer {
          parent_is_scroll_container: constants.is_scroll_container,
-@@ -2820,6 +4241,7 @@ fn final_layout_pass(
+@@ -2820,6 +4250,7 @@ fn final_layout_pass(
  
      #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
      let mut overflow_rect = Rect::ZERO;
@@ -6111,7 +6127,7 @@ index a8dbbcf2..38169214 100644
  
      if constants.is_wrap_reverse {
          for line in flex_lines.iter_mut().rev() {
-@@ -2827,6 +4249,7 @@ fn final_layout_pass(
+@@ -2827,6 +4258,7 @@ fn final_layout_pass(
                  tree,
                  line,
                  &mut total_offset_cross,
@@ -6119,7 +6135,7 @@ index a8dbbcf2..38169214 100644
                  #[cfg(feature = "content_size")]
                  &mut overflow_rect,
                  #[cfg(feature = "content_size")]
-@@ -2840,6 +4263,7 @@ fn final_layout_pass(
+@@ -2840,6 +4272,7 @@ fn final_layout_pass(
                  tree,
                  line,
                  &mut total_offset_cross,
@@ -6127,7 +6143,7 @@ index a8dbbcf2..38169214 100644
                  #[cfg(feature = "content_size")]
                  &mut overflow_rect,
                  #[cfg(feature = "content_size")]
-@@ -2863,23 +4287,13 @@ fn final_layout_pass(
+@@ -2863,23 +4296,13 @@ fn final_layout_pass(
              (constants.container_size.width - constants.border.horizontal_axis_sum() - constants.scrollbar_gutter.x)
                  .max(0.0);
          overflow_rect = overflow_rect.union(Rect {
@@ -6155,7 +6171,7 @@ index a8dbbcf2..38169214 100644
  }
  
  /// Collect out-of-flow candidates in document order: direct out-of-flow children (computing their
-@@ -2893,7 +4307,19 @@ fn collect_oof_candidates(
+@@ -2893,7 +4316,19 @@ fn collect_oof_candidates(
      constants: &AlgoConstants,
      flex_lines: &mut [FlexLine],
      candidates: &mut OofCandidates,
@@ -6175,7 +6191,7 @@ index a8dbbcf2..38169214 100644
      // Lines are contiguous slices of the items in document order (reversal is applied to
      // positions, not storage), so walking the lines yields items sorted by `order`
      let mut items = flex_lines
-@@ -2961,24 +4387,30 @@ fn collect_oof_candidates(
+@@ -2961,24 +4396,30 @@ fn collect_oof_candidates(
          // distributed keywords' fallbacks are flex-relative.
          let main_keyword = constants.justify_content.keyword();
          let main_start_position = match main_keyword {
@@ -6213,7 +6229,7 @@ index a8dbbcf2..38169214 100644
              | (AlignContentKeyword::Normal | AlignContentKeyword::Stretch, true)
              | (AlignContentKeyword::SpaceBetween, true) => AxisStaticEdge::End,
              (AlignContentKeyword::SpaceEvenly, _)
-@@ -2994,24 +4426,30 @@ fn collect_oof_candidates(
+@@ -2994,24 +4435,30 @@ fn collect_oof_candidates(
          let cross_edge_for = |keyword: AlignItemsKeyword| {
              let start_position = match keyword {
                  AlignItemsKeyword::Start | AlignItemsKeyword::Baseline => !cross_is_rtl,
@@ -6250,7 +6266,7 @@ index a8dbbcf2..38169214 100644
                  (AlignItemsKeyword::Center, _) => AxisStaticEdge::Center,
                  // Normal is resolved to Stretch, and SelfStart/SelfEnd are resolved to Start/End
                  // against the item's own direction where `align_self` is read above.
-@@ -3028,11 +4466,12 @@ fn collect_oof_candidates(
+@@ -3028,11 +4475,12 @@ fn collect_oof_candidates(
                  safety: align_self.safety,
                  fallback: cross_edge_for(resolve_self_alignment_safety(align_self, true)),
              },
@@ -6265,7 +6281,7 @@ index a8dbbcf2..38169214 100644
      }
  }
  
-@@ -3588,3 +5027,17 @@ impl AlgoConstants {
+@@ -3588,3 +5036,17 @@ impl AlgoConstants {
          Point { x: x ^ self.layout_direction.is_rtl(), y }
      }
  }

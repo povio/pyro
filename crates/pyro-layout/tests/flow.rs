@@ -5547,3 +5547,49 @@ fn link_interest_button_rect_and_hit() {
     let hit_a = p.layout.element_from_point(&p.dom, (ra.x + ra.width + 25.0) as f64, (ra.y + 25.0) as f64);
     assert_eq!(hit_a, Some(p.id("a")));
 }
+
+#[test]
+fn overflow_hidden_truncate_flex_child_keeps_min_content_width() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div style="width:min-content">
+          <button id="btn" style="display:flex;padding:0;border:0;font-size:16px">
+            <span id="label" style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">Master Data</span>
+          </button>
+        </div>
+        <div style="width:min-content">
+          <button id="wrap_btn" style="display:flex;flex-wrap:wrap;padding:0;border:0;font-size:16px">
+            <span id="wrap_label" style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">Master Data</span>
+          </button>
+        </div>
+        <button style="display:flex;padding:0;border:0;font-size:16px"><span id="ref" style="white-space:nowrap">Master Data</span></button>
+        </body>"#,
+    );
+    let ref_w = p.layout.bounding_client_rect(&p.dom, p.id("ref")).width;
+    let label_w = p.layout.bounding_client_rect(&p.dom, p.id("label")).width;
+    let wrap_label_w = p.layout.bounding_client_rect(&p.dom, p.id("wrap_label")).width;
+    assert!(ref_w > 50.0, "reference text should have non-trivial width: {ref_w}");
+    assert!(
+        (label_w - ref_w).abs() < 1.0,
+        "overflow:hidden truncate label in min-content flex should keep full width ({label_w} vs {ref_w})"
+    );
+    assert!(
+        (wrap_label_w - ref_w).abs() < 1.0,
+        "overflow:hidden truncate label in wrapped min-content flex should keep full width ({wrap_label_w} vs {ref_w})"
+    );
+}
+
+#[test]
+fn overflow_auto_table_in_flex_does_not_blow_up_min_content_width() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div id="wrap" style="display:flex;width:min-content">
+          <div id="scroller" style="overflow-x:auto">
+            <table style="border-spacing:0;width:1200px"><tr><td style="width:1200px;height:20px">wide</td></tr></table>
+          </div>
+        </div>
+        </body>"#,
+    );
+    let w = p.layout.bounding_client_rect(&p.dom, p.id("wrap")).width;
+    assert!(w < 10.0, "overflow-x:auto container in flex min-content should not blow up to table width: {w}");
+}

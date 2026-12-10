@@ -148,6 +148,10 @@ pub(crate) struct Images {
     /// `fetch` event of the worker; it is answered with the element's failure instead.
     failures: VecDeque<(Shape, NodeId, String)>,
     entries: HashMap<NodeId, Image>,
+    /// Shared per-document `<svg><use href="...">` fetches keyed by fragment-stripped URL so
+    /// thousands of `<use href="sprite.svg#...">` icons trigger one network request.
+    svg_use_urls: HashMap<String, SvgUseFetch, rustc_hash::FxBuildHasher>,
+    svg_use_seq: u64,
     /// pyro: every URL the document's elements requested as images (`<img>`, SVG `<image>`,
     /// `<object>`), kept after the request ends (a loaded `<img>`'s entry goes): a capture
     /// waits for those, the document fetched them (`Images::urls`).
@@ -190,6 +194,7 @@ impl Images {
         self.generation = self.generation.wrapping_add(1);
         self.deferred.clear();
         self.approved.clear();
+        self.svg_use_urls.clear();
         for image in self.entries.values_mut() {
             if image.pending {
                 image.pending = false;
@@ -211,6 +216,14 @@ struct ImageFlight {
     waiters: BTreeMap<u64, (bool, FetchDone)>,
     next: u64,
     cancel: Option<ResourceCancellation>,
+}
+
+enum SvgUseFetch {
+    Pending {
+        waiters: Vec<(NodeId, u64)>,
+        cancel: Option<ResourceCancellation>,
+    },
+    Done(bool),
 }
 
 impl Images {
@@ -1930,28 +1943,29 @@ impl Browser {
         if state.images.entries.get(&node).is_some_and(|i| i.url == url) {
             return;
         }
-        let next_gen = state.images.entries.get(&node).map_or(1, |i| i.generation.saturating_add(1));
         drop(state);
-        if let Some(mut doc) = self.doc_mut(page) {
-            doc.images.entries.insert(
-                node,
-                Image {
-                    _node: None,
-                    url: url.clone(),
-                    src: url.clone(),
-                    density: 1.0,
-                    generation: next_gen,
-                    pending: false,
-                    blocks_load: false,
-                    lazy: false,
-                    cancel: None,
-                    request_state: (0, None, None),
-                    outcome: None,
-                    env_change: false,
-                },
-            );
-        }
+        let Some(mut doc) = self.doc_mut(page) else { return };
+        doc.images.svg_use_seq = doc.images.svg_use_seq.wrapping_add(1);
+        let next_gen = doc.images.svg_use_seq;
+        doc.images.entries.insert(
+            node,
+            Image {
+                _node: None,
+                url: url.clone(),
+                src: url.clone(),
+                density: 1.0,
+                generation: next_gen,
+                pending: false,
+                blocks_load: false,
+                lazy: false,
+                cancel: None,
+                request_state: (0, None, None),
+                outcome: None,
+                env_change: false,
+            },
+        );
         if immediate_error {
+            drop(doc);
             if bindings.dom.borrow_mut().add_ref(node).is_err() {
                 return;
             }
@@ -1972,7 +1986,47 @@ impl Browser {
             });
             return;
         }
+        match doc.images.svg_use_urls.get_mut(&url) {
+            Some(SvgUseFetch::Done(ok)) => {
+                let ok = *ok;
+                drop(doc);
+                if bindings.dom.borrow_mut().add_ref(node).is_err() {
+                    return;
+                }
+                let hold = ResourceNode { dom: bindings.dom.clone(), node };
+                let weak = Rc::downgrade(&bindings);
+                let loader = frame.loader_id.clone();
+                let expected_url = url;
+                self.scheduler().post(TaskSource::Networking, move |b| {
+                    let _pin = &hold;
+                    if b.doc(page).is_some_and(|p| {
+                        p.main_frame.loader_id == loader
+                            && p.images.entries.get(&hold.node).is_some_and(|i| i.url == expected_url && i.generation == next_gen)
+                    }) {
+                        if let Some(bindings) = weak.upgrade() {
+                            pyro_webapi::lifecycle::resource_loaded(&bindings, hold.node, ok);
+                        }
+                        b.maybe_fire_load(page);
+                    }
+                });
+                return;
+            }
+            Some(SvgUseFetch::Pending { waiters, .. }) => {
+                waiters.push((node, next_gen));
+                return;
+            }
+            None => {}
+        }
+        drop(doc);
         let Some(resource_loader) = self.loader_for(page) else { return };
+        if let Some(mut doc) = self.doc_mut(page) {
+            doc.images.svg_use_urls.insert(
+                url.clone(),
+                SvgUseFetch::Pending { waiters: vec![(node, next_gen)], cancel: None },
+            );
+        } else {
+            return;
+        }
         let request = FetchRequest {
             csp: None,
             required_csp: None,
@@ -2000,29 +2054,39 @@ impl Browser {
             integrity: None,
         };
         let bindings_cb = bindings.clone();
-        let expected_url = url;
+        let expected_url = url.clone();
+        let loader_cb = frame.loader_id.clone();
         if let Some(cancel) = self.fetch_document_resource(
             page,
             &resource_loader,
             request,
             Box::new(move |browser, result| {
-                let still_active = browser.doc(page).is_some_and(|d| {
-                    d.images.entries.get(&node).is_some_and(|i| i.url == expected_url && i.generation == next_gen)
-                });
-                if !still_active {
-                    return;
-                }
                 let ok = result.is_ok_and(|r| (200..300).contains(&r.status) && pyro_dom::xml::is_well_formed_xml(&r.body));
-                pyro_webapi::lifecycle::resource_loaded(&bindings_cb, node, ok);
+                let waiters = {
+                    let Some(mut doc) = browser.doc_mut(page) else { return };
+                    if doc.main_frame.loader_id != loader_cb {
+                        return;
+                    }
+                    match doc.images.svg_use_urls.insert(expected_url.clone(), SvgUseFetch::Done(ok)) {
+                        Some(SvgUseFetch::Pending { waiters, .. }) => waiters,
+                        _ => Vec::new(),
+                    }
+                };
+                for (waiter_node, waiter_gen) in waiters {
+                    let still_active = browser.doc(page).is_some_and(|d| {
+                        d.images.entries.get(&waiter_node).is_some_and(|i| i.url == expected_url && i.generation == waiter_gen)
+                    });
+                    if still_active {
+                        pyro_webapi::lifecycle::resource_loaded(&bindings_cb, waiter_node, ok);
+                    }
+                }
                 browser.maybe_fire_load(page);
             }),
         ) {
             if let Some(mut doc) = self.doc_mut(page) {
-                if let Some(entry) = doc.images.entries.get_mut(&node) {
-                    if entry.generation == next_gen {
-                        entry.cancel = Some(cancel);
-                        return;
-                    }
+                if let Some(SvgUseFetch::Pending { cancel: slot, .. }) = doc.images.svg_use_urls.get_mut(&url) {
+                    *slot = Some(cancel);
+                    return;
                 }
             }
             cancel.disarm();

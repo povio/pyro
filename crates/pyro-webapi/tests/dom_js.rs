@@ -8363,3 +8363,38 @@ fn resnap_to_focused_preserves_peers_across_focus_reveal() {
     assert_eq!(out, "2,3,true | 2,4,true | 2,3,true");
     e.page.dispose();
 }
+
+#[test]
+fn select_add_remove_and_rect_methods_allow_reentrant_collection_access() {
+    let e = env(
+        "<!doctype html><body>\
+         <select id=sel><option>a</option><option>b</option></select>\
+         <p id=para>hello world</p>\
+         <svg id=svg width=100 height=100><rect id=r width=10 height=10 /></svg>\
+         </body>",
+    );
+    let out = eval(
+        &e.main,
+        "(() => {
+            const sel = document.getElementById('sel');
+            const opt = document.createElement('option');
+            opt.textContent = 'c';
+            sel.add(opt, { valueOf() { return document.body.children.length * 0; } });
+            sel.options.add(document.createElement('option'), {
+                valueOf() { return document.body.classList.length; }
+            });
+            sel.remove({ valueOf() { return document.body.children.length * 0; } });
+            const range = document.createRange();
+            range.selectNodeContents(document.getElementById('para'));
+            const r1 = range.getBoundingClientRect();
+            const svgRect = document.getElementById('r').getBBox();
+            const hiddenSvg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+            hiddenSvg.setAttribute('style', 'display:none');
+            document.getElementById('svg').appendChild(hiddenSvg);
+            const hiddenBox = hiddenSvg.getBBox();
+            return [sel.options.length, typeof r1.width, svgRect.width, hiddenBox.width].join(',');
+        })()",
+    );
+    assert_eq!(out, "3,number,10,0");
+    e.page.dispose();
+}
