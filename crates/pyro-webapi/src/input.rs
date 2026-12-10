@@ -969,6 +969,26 @@ pub fn script_focus(page: &Rc<PageDom>, el: NodeId) {
     as_script(page, "focus", move |page| focus_element(page, el));
 }
 
+/// Reveals `el` and flushes any resulting `scroll` events before running
+/// [`script_focus`], so a focus-triggered overlay with a close-on-scroll
+/// listener (e.g. React-Aria `Tooltip`) does not receive the focus-reveal's
+/// own async `scroll` event right after mounting.
+pub fn driver_focus(page: &Rc<PageDom>, el: NodeId) {
+    let doc = page.document();
+    let should_reveal = {
+        let dom = page.dom.borrow();
+        dom.focused(doc).ok().flatten() != Some(el)
+    } && can_focus(page, el);
+    if should_reveal {
+        let scrolled = page.layout.borrow_mut().reveal_for_focus(&page.dom.borrow(), el);
+        if !scrolled.is_empty() {
+            queue_scroll_targets(page, scrolled);
+            crate::layout_api::flush_pending_scrolls(page);
+        }
+    }
+    script_focus(page, el);
+}
+
 /// [`blur_element`] as a script's `el.blur()` runs it (see [`script_focus`]).
 pub fn script_blur(page: &Rc<PageDom>, el: NodeId) {
     as_script(page, "blur", move |page| blur_element(page, el));

@@ -3563,6 +3563,8 @@ fn allows_name_from_content(role: &str, descendant: bool) -> bool {
                     | "definition"
                     | "deletion"
                     | "emphasis"
+                    | "generic"
+                    | "group"
                     | "insertion"
                     | "list"
                     | "listitem"
@@ -6372,7 +6374,7 @@ fn act(
             Attempt::Done(json!({}))
         }
         Action::Focus => {
-            input::script_focus(page, id);
+            input::driver_focus(page, id);
             Attempt::Done(json!({}))
         }
         Action::Blur => {

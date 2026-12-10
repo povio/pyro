@@ -3707,10 +3707,20 @@ impl Layout {
     }
 
     fn sticky_only_shift_in(&self, dom: &Dom, sticky: &FxHashMap<NodeId, ExternalSticky>, node: NodeId) -> (f64, f64) {
+        self.sticky_only_shift_until(dom, sticky, node, None)
+    }
+
+    fn sticky_only_shift_until(
+        &self,
+        dom: &Dom,
+        sticky: &FxHashMap<NodeId, ExternalSticky>,
+        node: NodeId,
+        stop_at: Option<NodeId>,
+    ) -> (f64, f64) {
         if sticky.is_empty() {
             return (0.0, 0.0);
         }
-        self.sticky_shift_with(dom, node, &|n| sticky.get(&n).copied(), &|n| self.layout_box(dom, n))
+        self.sticky_shift_until(dom, node, stop_at, &|n| sticky.get(&n).copied(), &|n| self.layout_box(dom, n))
     }
 
     fn sticky_shift_with(
@@ -3720,10 +3730,24 @@ impl Layout {
         sticky_of: &dyn Fn(NodeId) -> Option<ExternalSticky>,
         box_of: &dyn Fn(NodeId) -> Option<LayoutBox>,
     ) -> (f64, f64) {
+        self.sticky_shift_until(dom, node, None, sticky_of, box_of)
+    }
+
+    fn sticky_shift_until(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        stop_at: Option<NodeId>,
+        sticky_of: &dyn Fn(NodeId) -> Option<ExternalSticky>,
+        box_of: &dyn Fn(NodeId) -> Option<LayoutBox>,
+    ) -> (f64, f64) {
         let (mut x, mut y) = (0.0, 0.0);
         let mut memo = FxHashMap::default();
         let mut cur = Some(node);
         while let Some(n) = cur {
+            if stop_at == Some(n) {
+                break;
+            }
             if sticky_of(n).is_some() {
                 let (dx, dy) = self.sticky_delta(dom, n, sticky_of, box_of, &mut memo);
                 x += dx;
@@ -8162,7 +8186,7 @@ impl Layout {
                 // pyro: the target's `scroll-margin` grows it and the scroller's `scroll-padding`
                 // shrinks the part of the scrollport that counts as visible (CSS Scroll Snap 1 § 3, § 4;
                 // WPT css-scroll-snap `scroll-margin-focus`, `scroll-padding-focus`).
-                let mut target = self.unshifted_sticky_scroll_margin_rect(dom, el);
+                let mut target = self.unshifted_sticky_scroll_margin_rect(dom, el, Some(node));
                 // pyro: focusing a `<textarea>` with a non-zero selection reveals the caret line
                 // (not just the top of the textarea) in ancestor scroll containers.
                 if dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea") {
@@ -8221,7 +8245,7 @@ impl Layout {
             (true, true)
         };
         if scroll_vp_x || scroll_vp_y {
-            let target = self.unshifted_sticky_scroll_margin_rect(dom, el);
+            let target = self.unshifted_sticky_scroll_margin_rect(dom, el, None);
             let root = dom.document_element(self.document()).ok().flatten();
             let alignment = RevealAlignment::logical(ScrollAlign::Nearest, ScrollAlign::Nearest);
             let [pad_left, pad_top, pad_right, pad_bottom] =
@@ -8727,12 +8751,13 @@ impl Layout {
         self.scroll_margin_rect_clipped(dom, el, None)
     }
 
-    fn unshifted_sticky_scroll_margin_rect(&self, dom: &Dom, el: NodeId) -> Rect {
+    fn unshifted_sticky_scroll_margin_rect(&self, dom: &Dom, el: NodeId, stop_at: Option<NodeId>) -> Rect {
         let mut r = self.scroll_margin_rect(dom, el);
-        // CSS Position 3 § 3.1: focusing a sticky element reveals its unshifted (normal-flow) position.
+        // CSS Position 3 § 3.1: focusing a sticky element reveals its unshifted (normal-flow) position
+        // within `stop_at` without subtracting sticky shifts on `stop_at` or its outer ancestors.
         let sticky = self.sticky_map(dom);
         if !sticky.is_empty() {
-            let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
+            let (kx, ky) = self.sticky_only_shift_until(dom, &sticky, el, stop_at);
             r.x -= kx;
             r.y -= ky;
         }

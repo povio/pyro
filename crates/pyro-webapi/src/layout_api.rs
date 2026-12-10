@@ -210,15 +210,23 @@ fn svg_text_range_rect(page: &Rc<PageDom>, text_node: NodeId, start: u32, end: u
 pub(crate) fn range_rect<'s>(
     s: &Scope<'s>,
     page: &Rc<PageDom>,
-    (start, start_offset, end, end_offset): (NodeId, u32, NodeId, u32),
+    points: (NodeId, u32, NodeId, u32),
 ) -> JsResult<Value<'s>> {
+    let rect = range_rect_inner(page, points)?;
+    crate::canvas::rect_value(s, page, false, rect)
+}
+
+fn range_rect_inner(
+    page: &Rc<PageDom>,
+    (start, start_offset, end, end_offset): (NodeId, u32, NodeId, u32),
+) -> JsResult<pyro_dom::layout::Rect> {
     // CSSOM View getBoundingClientRect: no rects (so a zero rect) for a range with no layout: in a
     // tree that is not in the document, or whose boundary points are in different trees (one
     // crossing a shadow boundary).
     {
         let dom = page.dom.borrow();
         if crate::range::common_ancestor(&dom, start, end).is_err() || !dom.is_connected(start).unwrap_or(false) {
-            return crate::canvas::rect_value(s, page, false, pyro_dom::layout::Rect::default());
+            return Ok(pyro_dom::layout::Rect::default());
         }
     }
     let text = {
@@ -245,14 +253,14 @@ pub(crate) fn range_rect<'s>(
         }
         if t == start && start == end {
             if let Some(rect) = page.layout().text_range_rect(&page.dom.borrow(), t, start_offset, end_offset) {
-                return crate::canvas::rect_value(s, page, false, rect.layout_units());
+                return Ok(rect.layout_units());
             }
             if let Some(rect) = svg_text_range_rect(page, t, start_offset.min(end_offset), end_offset.max(start_offset)) {
-                return crate::canvas::rect_value(s, page, false, rect.layout_units());
+                return Ok(rect.layout_units());
             }
         }
         if let Some(r) = page.layout().text_rect(&page.dom.borrow(), t) {
-            return crate::canvas::rect_value(s, page, false, r.layout_units());
+            return Ok(r.layout_units());
         }
     }
     // A range over the children of one node (`selectNodeContents`,
@@ -276,7 +284,7 @@ pub(crate) fn range_rect<'s>(
             for c in children {
                 unite_node_rects(&dom, &layout, c, &mut union);
             }
-            return crate::canvas::rect_value(s, page, false, union.unwrap_or_default().layout_units());
+            return Ok(union.unwrap_or_default().layout_units());
         }
     }
     let el = {
@@ -291,7 +299,7 @@ pub(crate) fn range_rect<'s>(
         Some(e) => page.layout().bounding_client_rect(&page.dom.borrow(), e),
         None => pyro_dom::layout::Rect::default(),
     };
-    crate::canvas::rect_value(s, page, false, r.layout_units())
+    Ok(r.layout_units())
 }
 
 /// Adds `node`'s rect to `union`: a text node's line box, an element's

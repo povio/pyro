@@ -7483,6 +7483,50 @@ fn the_turn_after_an_action_that_does_not_settle_delivers_its_scroll_event() {
     assert_eq!(r["result"]["reads"]["pressed"], "scroll,open,scroll", "{r}");
 }
 
+#[test]
+fn driver_focus_tooltip_survives_scroll_reveal_close_on_scroll() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body style="margin:0">
+          <div id="pane" style="height:300px;overflow-y:auto">
+            <div style="height:1200px"></div>
+            <button id="trigger" type="button" aria-label="Hint">i</button>
+          </div>
+          <script>
+            const pane = document.getElementById('pane');
+            const trigger = document.getElementById('trigger');
+            trigger.addEventListener('focus', () => {
+              const tip = document.createElement('div');
+              tip.setAttribute('role', 'tooltip');
+              tip.setAttribute('data-placement', 'top');
+              tip.textContent = 'Hint text';
+              document.body.appendChild(tip);
+              const ch = new MessageChannel();
+              ch.port1.onmessage = () => {
+                pane.addEventListener('scroll', () => tip.remove(), true);
+              };
+              ch.port2.postMessage(null);
+            });
+          </script>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"idle": {}},
+            {"act": {"locator": {"css": "#trigger"}, "action": "focus"}},
+            {"idle": {}},
+            {"eval": {"expression": "new Promise(r => setTimeout(r, 40))"}},
+            {"read": {"locator": {"css": "[role=\"tooltip\"][data-placement]"}, "read": "count", "as": "count"}},
+            {"read": {"locator": {"css": "[role=\"tooltip\"][data-placement]"}, "read": "text", "as": "text"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["count"], 1, "{r}");
+    assert_eq!(r["result"]["reads"]["text"], "Hint text", "{r}");
+}
+
 /// A settle waits for the requests its own action started, not for as many
 /// requests as were in flight before it: a click made while an earlier
 /// request (100 ms) is half-way does not settle when that one ends but when
@@ -8955,6 +8999,206 @@ mod screenshot {
         // A second capture reuses the resolved sprite.
         let again = png_of(&h.page("Page.captureScreenshot", json!({}))["result"]["data"]);
         assert_eq!(pixel(&again, 25, 25), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn external_svg_use_deduplicates_fetches_by_url() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let sprite_requests = Arc::new(AtomicUsize::new(0));
+        let sprite_requests_srv = Arc::clone(&sprite_requests);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let sprite_requests_srv = Arc::clone(&sprite_requests_srv);
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let (kind, body) = if request.starts_with(b"GET /sprite.svg") {
+                        sprite_requests_srv.fetch_add(1, Ordering::Relaxed);
+                        (
+                            "image/svg+xml",
+                            r#"<svg xmlns="http://www.w3.org/2000/svg"><symbol id="a" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></symbol><symbol id="b" viewBox="0 0 10 10"><rect width="10" height="10" fill="blue"/></symbol></svg>"#,
+                        )
+                    } else {
+                        (
+                            "text/html",
+                            r#"<!doctype html><script>window.loaded = [];</script>
+                               <svg><use id="u1" href="/sprite.svg#a" onload="window.loaded.push('u1')"/></svg>
+                               <svg><use id="u2" href="/sprite.svg#b" onload="window.loaded.push('u2')"/></svg>
+                               <svg><use id="u3" href="/sprite.svg#a" onload="window.loaded.push('u3')"/></svg>"#,
+                        )
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                });
+            }
+        });
+        let mut h = Harness::new();
+        h.page("Page.enable", json!({}));
+        h.page("Page.navigate", json!({"url": format!("http://{address}/")}));
+        h.until_event(|m| m["method"] == "Page.loadEventFired");
+        let r = h.page(
+            "Pyro.run",
+            json!({
+                "timeout": 3000,
+                "steps": [
+                    {"eval": {"expression": "new Promise(resolve => { const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); const use = document.createElementNS('http://www.w3.org/2000/svg', 'use'); use.onload = () => { window.loaded.push('u4'); resolve(window.loaded); }; use.setAttribute('href', '/sprite.svg#b'); svg.appendChild(use); document.body.appendChild(svg); })", "as": "loaded"}}
+                ]
+            }),
+        );
+        assert!(r.get("error").is_none(), "{r}");
+        let loaded = r["result"]["reads"]["loaded"].as_array().cloned().unwrap_or_default();
+        assert_eq!(loaded.len(), 4, "all four <use> elements should fire load: {r}");
+        assert_eq!(
+            sprite_requests.load(Ordering::Relaxed),
+            1,
+            "shared sprite.svg should only be fetched once per document"
+        );
+    }
+
+    #[test]
+    fn screenshot_paints_dynamically_opened_listbox_popover() {
+        let mut h = Harness::new();
+        h.page(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": 300, "height": 300, "deviceScaleFactor": 1, "mobile": false}),
+        );
+        load_html(
+            &mut h,
+            r#"<!doctype html><body style="margin:0;background:white">
+              <style>
+                #css-pop { display: none; position: absolute; top: 160px; left: 40px; width: 100px; height: 100px; background: rgb(30, 120, 255); }
+                #css-trigger[aria-expanded="true"] ~ #css-pop { display: block; }
+              </style>
+              <button id="open-native" type="button" style="width:60px;height:20px">Native</button>
+              <button id="open-portal" type="button" style="width:60px;height:20px">Portal</button>
+              <div id="css-trigger" aria-expanded="false" style="width:60px;height:20px">Trigger</div>
+              <div id="css-pop" role="listbox"><div role="option">Blue</div></div>
+              <div id="pop" popover="manual" role="listbox"
+                   style="margin:0;border:0;padding:0;position:fixed;top:40px;left:40px;width:100px;height:100px;background:rgb(255,0,128)">
+                <div role="option">Pink</div>
+              </div>
+              <script>
+                document.getElementById('open-native').addEventListener('click', () => {
+                  document.getElementById('pop').showPopover();
+                });
+                document.getElementById('open-portal').addEventListener('click', () => {
+                  const p = document.createElement('div');
+                  p.setAttribute('role', 'listbox');
+                  p.style.cssText = 'position:fixed;top:40px;left:160px;width:100px;height:100px;z-index:50;background:rgb(0,200,100)';
+                  p.innerHTML = '<div role="option">Green</div>';
+                  document.body.appendChild(p);
+                });
+              </script>
+            </body>"#,
+        );
+        // Initial screenshot before opening popovers (warms LiveFbMeta & CachedFramebuffer).
+        let initial = png_of(&h.page("Page.captureScreenshot", json!({}))["result"]["data"]);
+        assert_eq!(pixel(&initial, 80, 80), [255, 255, 255, 255]);
+        assert_eq!(pixel(&initial, 200, 80), [255, 255, 255, 255]);
+        assert_eq!(pixel(&initial, 80, 200), [255, 255, 255, 255]);
+
+        // Case 0: Sibling CSS restyle outside the mutated element while live-paint dirty tile is active
+        // (and after check(visible) runs style_only sync -> already_style_synced).
+        let r = h.page(
+            "Pyro.run",
+            json!({
+                "timeout": 1500,
+                "steps": [
+                    {"eval": {"expression": "document.getElementById('css-trigger').setAttribute('aria-expanded', 'true'); 1"}},
+                    {"check": {"locator": {"css": "#css-pop"}, "assert": "visible"}}
+                ]
+            }),
+        );
+        assert!(r.get("error").is_none(), "{r}");
+        let after_css = png_of(&h.page("Page.captureScreenshot", json!({}))["result"]["data"]);
+        assert_eq!(pixel(&after_css, 80, 200), [30, 120, 255, 255], "CSS-revealed listbox should not be skipped by dirty-tile paint");
+        h.page("Runtime.evaluate", json!({"expression": "document.getElementById('css-trigger').setAttribute('aria-expanded', 'false'); 1"}));
+        let after_hide = png_of(&h.page("Page.captureScreenshot", json!({}))["result"]["data"]);
+        assert_eq!(pixel(&after_hide, 80, 200), [255, 255, 255, 255], "CSS-hidden listbox should clear painted pixels");
+
+        // Case 1: Native popover="manual" opened via button click, check visible, then capture.
+        let r = h.page(
+            "Pyro.run",
+            json!({
+                "timeout": 1500,
+                "steps": [
+                    {"act": {"locator": {"css": "#open-native"}, "action": "click"}},
+                    {"check": {"locator": {"role": "listbox"}, "assert": "visible"}}
+                ]
+            }),
+        );
+        assert!(r.get("error").is_none(), "{r}");
+        let after_native = png_of(&h.page("Page.captureScreenshot", json!({}))["result"]["data"]);
+        assert_eq!(pixel(&after_native, 80, 80), [255, 0, 128, 255], "native popover should be painted while button focused");
+
+        // Blur to test can_paint_live() == true path too, and click #open-portal
+        h.page("Runtime.evaluate", json!({"expression": "document.activeElement && document.activeElement.blur(); document.getElementById('open-portal').click(); document.activeElement && document.activeElement.blur(); 1"}));
+        let r = h.page(
+            "Pyro.run",
+            json!({
+                "timeout": 1500,
+                "steps": [
+                    {"check": {"locator": {"role": "listbox", "nth": 1}, "assert": "visible"}}
+                ]
+            }),
+        );
+        assert!(r.get("error").is_none(), "{r}");
+        let after_portal = png_of(&h.page("Page.captureScreenshot", json!({}))["result"]["data"]);
+        assert_eq!(pixel(&after_portal, 200, 80), [0, 200, 100, 255], "portal listbox should be painted in live path");
+
+        // Case 2: display: contents wrapper around a popover="manual" listbox opened via keyboard
+        // while the trigger button remains focused (can_paint_live() == false) and captured with captureBeyondViewport (fullPage).
+        h.page(
+            "Runtime.evaluate",
+            json!({"expression": r#"(() => {
+                document.getElementById('pop').hidePopover();
+                const btn = document.createElement('button');
+                btn.id = 'open-dc';
+                btn.type = 'button';
+                btn.style.cssText = 'width:60px;height:20px';
+                btn.textContent = 'DC';
+                document.body.appendChild(btn);
+                const holder = document.createElement('div');
+                holder.style.display = 'contents';
+                holder.innerHTML = `<div id="pop-dc" popover="manual" role="listbox"
+                  style="margin:0;border:0;padding:0;position:fixed;top:160px;left:160px;width:100px;height:100px;background:rgb(220,170,20)">
+                  <div role="option">Gold</div>
+                </div>`;
+                document.body.appendChild(holder);
+                btn.addEventListener('keydown', (e) => {
+                  if (e.key === 'Enter') document.getElementById('pop-dc').showPopover();
+                });
+            })()"#}),
+        );
+        let r = h.page(
+            "Pyro.run",
+            json!({
+                "timeout": 1500,
+                "steps": [
+                    {"act": {"locator": {"css": "#open-dc"}, "action": "focus"}},
+                    {"act": {"locator": {"css": "#open-dc"}, "action": "press", "value": "Enter"}},
+                    {"check": {"locator": {"css": "#pop-dc"}, "assert": "visible"}}
+                ]
+            }),
+        );
+        assert!(r.get("error").is_none(), "{r}");
+        let after_dc = png_of(&h.page("Page.captureScreenshot", json!({"captureBeyondViewport": true}))["result"]["data"]);
+        assert_eq!(pixel(&after_dc, 200, 200), [220, 170, 20, 255], "display:contents popover should paint on focused fullPage snapshot");
     }
 
     /// `mobile: true`, as Playwright sends it for `devices['iPhone 13']`: a
@@ -13059,4 +13303,66 @@ fn closing_a_popup_frees_its_document_while_the_opener_keeps_its_handle() {
     assert!(after < before + 100.0, "the closed popup's document is freed: before {before}, after {after}");
     let r = h.page("Runtime.evaluate", json!({"expression": "[w.closed, typeof w.document].join()", "returnByValue": true}));
     assert_eq!(r["result"]["result"]["value"], json!("true,undefined"), "{r}");
+}
+
+#[test]
+fn driver_table_role_row_name_dynamic_and_svg() {
+    let address = driver_site();
+    let mut h = Harness::new();
+    let steps = json!([
+        {"goto": {"url": format!("http://{address}/form")}},
+        {"eval": {"expression": r#"() => {
+            document.head.innerHTML = `<style>
+              .transition-transform { transition: transform 150ms cubic-bezier(0.4, 0, 0.2, 1); }
+              .overflow-hidden { overflow: hidden; }
+            </style>`;
+            document.body.innerHTML = `
+              <div data-overview-table="DOCUBOX">
+                <table id="t">
+                  <thead><tr><th>Action</th><th>Position</th></tr></thead>
+                  <tbody>
+                    <tr>
+                      <td><button type="button" aria-label="Expand"><svg class="transition-transform" width="16" height="16"><path d="M0 0h10v10z"/></svg></button></td>
+                      <td>OLD_ROW</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>`;
+        }"#, "call": true}},
+        {"read": {"locator": {"role": "row", "within": {"css": "#t"}}, "read": "count", "as": "initialRows"}},
+        {"eval": {"expression": r##"() => {
+            const tbody = document.querySelector('#t tbody');
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+              <td><div draggable="false"><svg class="transition-transform" width="16" height="16"><use href="#missing"/></svg><span>T1SE261200001</span></div></td>
+              <td>Folder</td>`;
+            tbody.appendChild(tr);
+            const trPos = document.createElement('tr');
+            trPos.innerHTML = `
+              <td><div draggable="true"><svg class="transition-transform" width="16" height="16"><path d="M0 0h10v10z"/></svg><span>Positions</span></div></td>
+              <td>Folder</td>`;
+            tbody.appendChild(trPos);
+            // Also test > 32 children rebuild and sibling replacement
+            for (let i = 0; i < 4; i++) {
+              const extra = document.createElement('tr');
+              extra.innerHTML = `<td>x</td><td>OTHER_${i}</td>`;
+              tbody.appendChild(extra);
+            }
+        }"##, "call": true}},
+        {"read": {"locator": {"role": "row", "name": "T1SE261200001", "within": {"css": "[data-overview-table=\"DOCUBOX\"] table"}}, "read": "count", "as": "byDocuboxCssTable"}},
+        {"read": {"locator": {"css": "svg.transition-transform", "within": {"role": "row", "name": "Positions", "within": {"css": "[data-overview-table=\"DOCUBOX\"] table"}}}, "read": "count", "as": "svgInPositionsRow"}},
+        {"read": {"locator": {"role": "row", "name": "T1SE261200001", "within": {"role": "table"}}, "read": "count", "as": "byRoleTable"}},
+        {"read": {"locator": {"role": "row", "name": {"regex": "T1SE261200001"}, "within": {"css": "table"}}, "read": "count", "as": "byRegex"}},
+        {"read": {"locator": {"role": "row", "name": "T1SE261200001", "within": {"role": "table", "nth": 0}}, "read": "count", "as": "byRoleTableNth"}},
+        {"read": {"locator": {"role": "row", "name": "T1SE261200001", "within": {"role": "table"}}, "read": "name", "as": "rowName"}},
+    ]);
+    let r = h.page("Pyro.run", json!({ "steps": steps }));
+    assert!(r.get("error").is_none(), "{r}");
+    let reads = &r["result"]["reads"];
+    assert_eq!(reads["initialRows"], 2, "{r}");
+    assert_eq!(reads["byDocuboxCssTable"], 1, "{r}");
+    assert_eq!(reads["svgInPositionsRow"], 1, "{r}");
+    assert_eq!(reads["byRoleTable"], 1, "{r}");
+    assert_eq!(reads["byRegex"], 1, "{r}");
+    assert_eq!(reads["byRoleTableNth"], 1, "{r}");
 }

@@ -3272,7 +3272,7 @@ impl Renderer {
         let mut timings = Timings::default();
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let vp_changed = update_mirror_viewport(m, viewport);
-        let mut fast_style_tracked: Option<(u64, usize, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
+        let mut fast_style_tracked: Option<(u64, Vec<blitz_dom::NodeId>, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
         if !vp_changed
             && style_only
             && m.live_fb_meta.is_some()
@@ -3280,7 +3280,6 @@ impl Renderer {
             && changes.len() <= 16
         {
             let mut mutated_els = Vec::new();
-            let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
             for change in changes {
                 if let pyro_dom::snapshot::FastDomChange::PlainElementAttrs { key, .. } = *change {
                     if let Some(el_id) = m.node(key) {
@@ -3290,29 +3289,8 @@ impl Renderer {
                     }
                 }
             }
-            if !mutated_els.is_empty() {
-                let mut stack = Vec::new();
-                for &el_id in &mutated_els {
-                    if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
-                        stack.push(el_id);
-                    }
-                    while let Some(nid) = stack.pop() {
-                        if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
-                            continue;
-                        }
-                        let Some(node) = m.doc.get_node(nid) else { continue };
-                        let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
-                        let had_bg = node
-                            .primary_styles()
-                            .is_some_and(|s| !s.get_background().background_image.0.is_empty());
-                        tracked_styles.push((nid, ptr, had_bg));
-                        for &child in &node.children {
-                            stack.push(child);
-                        }
-                    }
-                }
-            }
-            fast_style_tracked = Some((blitz_restyles(), mutated_els.len(), tracked_styles));
+            let tracked_styles = collect_dirty_tracked_styles(&m.doc, &mutated_els);
+            fast_style_tracked = Some((blitz_restyles(), mutated_els, tracked_styles));
         }
         m.apply_fast_dom_changes(changes)
             .map_err(|_| RenderError::BadArea("fast dom changes do not fit the document".into()))?;
@@ -3348,28 +3326,9 @@ impl Renderer {
             crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
         }
         *last_fast_style_only_safe = if style_only {
-            if let Some((pre_restyles, mutated_count, tracked_styles)) = fast_style_tracked {
+            if let Some((pre_restyles, mutated_els, tracked_styles)) = fast_style_tracked {
                 let restyle_delta = blitz_restyles().saturating_sub(pre_restyles);
-                if mutated_count == 0 {
-                    true
-                } else {
-                    let mut bg_image_added = false;
-                    let mut missing = false;
-                    for &(nid, _old_ptr, had_bg) in &tracked_styles {
-                        let Some(node) = doc.get_node(nid) else {
-                            missing = true;
-                            break;
-                        };
-                        if !had_bg
-                            && node
-                                .primary_styles()
-                                .is_some_and(|s| !s.get_background().background_image.0.is_empty())
-                        {
-                            bg_image_added = true;
-                        }
-                    }
-                    !missing && !bg_image_added && restyle_delta <= (tracked_styles.len() as u64 + 12)
-                }
+                fast_subtree_styles_safe(doc, &tracked_styles, &mutated_els, restyle_delta)
             } else {
                 false
             }
@@ -6036,7 +5995,6 @@ impl Renderer {
         }
         let started = Instant::now();
         let mut tracked: Vec<(blitz_dom::NodeId, bool, (f32, f32), (f32, f32), Rect, Rect)> = Vec::new();
-        let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
         let mut mutated_els: Vec<blitz_dom::NodeId> = Vec::new();
         for change in changes {
             let target_id = match *change {
@@ -6075,28 +6033,11 @@ impl Renderer {
                 ink,
             ));
         }
-        if !already_style_synced && !mutated_els.is_empty() {
-            let mut stack: Vec<blitz_dom::NodeId> = Vec::new();
-            for &el_id in &mutated_els {
-                if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
-                    stack.push(el_id);
-                }
-                while let Some(nid) = stack.pop() {
-                    if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
-                        continue;
-                    }
-                    let Some(node) = m.doc.get_node(nid) else { continue };
-                    let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
-                    let had_bg = node
-                        .primary_styles()
-                        .is_some_and(|s| !s.get_background().background_image.0.is_empty());
-                    tracked_styles.push((nid, ptr, had_bg));
-                    for &child in &node.children {
-                        stack.push(child);
-                    }
-                }
-            }
-        }
+        let tracked_styles = if !already_style_synced {
+            collect_dirty_tracked_styles(&m.doc, &mutated_els)
+        } else {
+            Vec::new()
+        };
         let pre_restyles = blitz_restyles();
         if !already_style_synced {
             m.apply_fast_dom_changes(changes).ok()?;
@@ -6112,25 +6053,8 @@ impl Renderer {
         let restyle_delta = post_restyles.saturating_sub(pre_restyles);
         let style_safe = if already_style_synced {
             m.last_fast_style_only_safe
-        } else if mutated_els.is_empty() {
-            true
         } else {
-            let mut bg_image_added = false;
-            let mut dirty_fb = false;
-            for &(nid, _old_ptr, had_bg) in &tracked_styles {
-                let Some(node) = m.doc.get_node(nid) else {
-                    dirty_fb = true;
-                    break;
-                };
-                if !had_bg
-                    && node
-                        .primary_styles()
-                        .is_some_and(|s| !s.get_background().background_image.0.is_empty())
-                {
-                    bg_image_added = true;
-                }
-            }
-            !dirty_fb && !bg_image_added && restyle_delta <= (tracked_styles.len() as u64 + 12)
+            fast_subtree_styles_safe(&m.doc, &tracked_styles, &mutated_els, restyle_delta)
         };
 
         let page_dark = m.doc.page_color_scheme_is_dark();
@@ -8506,6 +8430,71 @@ fn style_is_dirty_safe(style: &style::properties::ComputedValues, is_target: boo
         return false;
     }
     true
+}
+
+/// Captures `(node_id, style_ptr, had_bg_image)` for every node in `mutated_els`'s subtrees.
+fn collect_dirty_tracked_styles(
+    doc: &blitz_dom::BaseDocument,
+    mutated_els: &[blitz_dom::NodeId],
+) -> Vec<(blitz_dom::NodeId, usize, bool)> {
+    let mut tracked_styles = Vec::new();
+    if mutated_els.is_empty() {
+        return tracked_styles;
+    }
+    let mut stack = Vec::new();
+    for &el_id in mutated_els {
+        if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
+            stack.push(el_id);
+        }
+        while let Some(nid) = stack.pop() {
+            if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
+                continue;
+            }
+            let Some(node) = doc.get_node(nid) else { continue };
+            let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
+            let had_bg = node
+                .primary_styles()
+                .is_some_and(|s| !s.get_background().background_image.0.is_empty());
+            tracked_styles.push((nid, ptr, had_bg));
+            for &child in &node.children {
+                stack.push(child);
+            }
+        }
+    }
+    tracked_styles
+}
+
+/// Verifies post-style that every restyle stayed inside `tracked_styles` (no sibling or
+/// ancestor selector invalidated an untracked node outside the dirty region).
+fn fast_subtree_styles_safe(
+    doc: &blitz_dom::BaseDocument,
+    tracked_styles: &[(blitz_dom::NodeId, usize, bool)],
+    mutated_els: &[blitz_dom::NodeId],
+    restyle_delta: u64,
+) -> bool {
+    if mutated_els.is_empty() {
+        return restyle_delta == 0;
+    }
+    let mut known_inside_styled = 0u64;
+    for &(nid, old_ptr, had_bg) in tracked_styles {
+        let Some(node) = doc.get_node(nid) else {
+            return false;
+        };
+        let Some(style) = node.primary_styles() else {
+            return false;
+        };
+        if !style_is_dirty_safe(&style, mutated_els.contains(&nid)) {
+            return false;
+        }
+        if !had_bg && !style.get_background().background_image.0.is_empty() {
+            return false;
+        }
+        let new_ptr = (&*style as *const _) as usize;
+        if new_ptr != old_ptr || mutated_els.contains(&nid) {
+            known_inside_styled += 1;
+        }
+    }
+    restyle_delta <= known_inside_styled
 }
 
 /// Finds the paint target for an element mutation: if the element sits inside an

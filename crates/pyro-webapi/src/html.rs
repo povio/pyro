@@ -3465,14 +3465,15 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
         Ok(s.undefined())
     });
     def.method("remove", 0, |s, n, a| {
+        let index = if a.is_empty() { None } else { Some(to_i32(a.get(0))?) };
         let mut dom = n.page().dom.borrow_mut();
-        if a.is_empty() {
-            dom.remove_node(n.id).js()?;
-        } else {
-            let i = to_i32(a.get(0))?;
-            let opts = dom.select_options(n.id).js()?;
-            if let Some(&o) = usize::try_from(i).ok().and_then(|i| opts.get(i)) {
-                dom.remove_node(o).js()?;
+        match index {
+            None => dom.remove_node(n.id).js()?,
+            Some(i) => {
+                let opts = dom.select_options(n.id).js()?;
+                if let Some(&o) = usize::try_from(i).ok().and_then(|i| opts.get(i)) {
+                    dom.remove_node(o).js()?;
+                }
             }
         }
         Ok(s.undefined())
@@ -4962,26 +4963,26 @@ simple_class!(SvgGraphicsElement, "SVGGraphicsElement", SvgElement, |def| {
         let page = n.page();
         // (What SMIL animation changes, sampled before the layout is borrowed.)
         let animated = collections::SmilGeometry::new(page);
-        let dom = page.dom.borrow();
-        let layout = page.layout();
-        if layout.style().has_display_none(&dom, n.id) {
-            return crate::canvas::svg_rect_value(s, page, pyro_dom::layout::Rect::default());
-        }
-        // A `text` or `tspan` is the union of its characters' glyph cells from the text layout
-        // (`svg_text`: the shaped advances, `x`/`dx`/`text-anchor`/`textLength`), the same
-        // numbers `getExtentOfChar` reports.
-        let text_rect = if dom.element(n.id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && matches!(&*e.name.local, "text" | "tspan")) {
-            let text = crate::svg_text::layout_of(page, &dom, &layout, n.id);
-            let (from, to) = text.range(n.id);
-            text.bbox(from, to)
-        } else {
-            None
+        let rect = {
+            let dom = page.dom.borrow();
+            let layout = page.layout();
+            if layout.style().has_display_none(&dom, n.id) {
+                pyro_dom::layout::Rect::default()
+            } else {
+                // A `text` or `tspan` is the union of its characters' glyph cells from the text layout
+                // (`svg_text`: the shaped advances, `x`/`dx`/`text-anchor`/`textLength`), the same
+                // numbers `getExtentOfChar` reports.
+                let text_rect = if dom.element(n.id).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg) && matches!(&*e.name.local, "text" | "tspan")) {
+                    let text = crate::svg_text::layout_of(page, &dom, &layout, n.id);
+                    let (from, to) = text.range(n.id);
+                    text.bbox(from, to)
+                } else {
+                    None
+                };
+                pyro_dom::svg_geometry::bbox_with_options(&dom, &layout, n.id, &animated, options, text_rect)
+            }
         };
-        crate::canvas::svg_rect_value(
-            s,
-            page,
-            pyro_dom::svg_geometry::bbox_with_options(&dom, &layout, n.id, &animated, options, text_rect),
-        )
+        crate::canvas::svg_rect_value(s, page, rect)
     });
     // The matrices to the outermost viewport and to the screen (client) space.
     def.method("getCTM", 0, |s, n, _a| {
