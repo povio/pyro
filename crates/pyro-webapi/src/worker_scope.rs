@@ -1542,6 +1542,7 @@ fn run_script(
     state.graph.mixed.set(true);
     let (started, failed) = (state.starting.clone(), state.starting.clone());
     let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
+    let (fail_poster, id) = (state.poster.clone(), state.id);
     let evaluated = s.eval_module(&script.0, &script.1).and_then(|promise| {
         s.then(
             promise,
@@ -1552,14 +1553,22 @@ fn run_script(
             move |s, error| {
                 failed.set(false);
                 graph_failed.mixed.set(false);
-                s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
+                if crate::paint_worklet::is_link_error(s, error) {
+                    load_failed(&fail_poster, id);
+                } else {
+                    s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
+                }
             },
         )
     });
     if let Err(e) = evaluated {
         state.starting.set(false);
         state.graph.mixed.set(false);
-        s.report_exception(&e);
+        if matches!(&e, JsError::Thrown(val) if crate::paint_worklet::is_link_error(&s, val.get(&s))) {
+            load_failed(&state.poster, state.id);
+        } else {
+            s.report_exception(&e);
+        }
         return false;
     }
     true

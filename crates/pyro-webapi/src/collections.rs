@@ -3159,9 +3159,32 @@ pub fn detached_transform<'s>(s: &Scope<'s>, matrix: [f64; 6]) -> JsResult<Value
     transform_item(s, TransformItem::detached(TransformValue::from_matrix(matrix)))
 }
 
+fn inherit_dom_geometry_proto(s: &Scope<'_>, obj: Object<'_>, ctor_name: &'static str) -> JsResult<()> {
+    let Some(my_proto) = obj.prototype().as_object() else { return Ok(()) };
+    if let Some(ctor) = s.global().get_atom(ctor_name)?.as_object() {
+        let dom_proto = ctor.get_atom("prototype")?;
+        if !dom_proto.is_undefined() && !my_proto.prototype().strict_equals(dom_proto) {
+            my_proto.set_prototype(dom_proto);
+        }
+    }
+    Ok(())
+}
+
+fn wrap_svg_matrix<'s>(s: &Scope<'s>, matrix: [f64; 6], key: Option<IdentityKey>) -> JsResult<Object<'s>> {
+    let obj = s.wrap::<SvgMatrix>(Cell::new(matrix), key)?;
+    inherit_dom_geometry_proto(s, obj, "DOMMatrix")?;
+    Ok(obj)
+}
+
+fn wrap_svg_point<'s>(s: &Scope<'s>, data: SvgPointData, key: Option<IdentityKey>) -> JsResult<Object<'s>> {
+    let obj = s.wrap::<SvgPoint>(data, key)?;
+    inherit_dom_geometry_proto(s, obj, "DOMPoint")?;
+    Ok(obj)
+}
+
 /// A detached `SVGMatrix`.
 pub fn detached_matrix<'s>(s: &Scope<'s>, matrix: [f64; 6]) -> JsResult<Value<'s>> {
-    Ok(s.wrap::<SvgMatrix>(Cell::new(matrix), None)?.value())
+    Ok(wrap_svg_matrix(s, matrix, None)?.value())
 }
 
 /// The six numbers of an `SVGMatrix` argument (a TypeError for anything else).
@@ -3246,7 +3269,7 @@ impl JsClass for SvgTransform {
             // SVG 2: `SVGTransform.matrix` is `[SameObject]` (WPT svg/types/SameObject-identity).
             let key = IdentityKey((1 << 59) | (7 << 56) | 1, Rc::as_ptr(t) as u64);
             let matrix = t.value().matrix;
-            let w = s.wrap::<SvgMatrix>(Cell::new(matrix), Some(key))?;
+            let w = wrap_svg_matrix(s, matrix, Some(key))?;
             if let Some(m) = s.unwrap::<SvgMatrix>(w.value()) {
                 m.set(matrix);
             }
@@ -3315,6 +3338,24 @@ impl JsClass for SvgMatrix {
         def.accessor("d", |s, m| Ok(s.number(m.get()[3])), |_s, m, v| set_matrix_component(m, 3, v));
         def.accessor("e", |s, m| Ok(s.number(m.get()[4])), |_s, m, v| set_matrix_component(m, 4, v));
         def.accessor("f", |s, m| Ok(s.number(m.get()[5])), |_s, m, v| set_matrix_component(m, 5, v));
+        def.accessor("m11", |s, m| Ok(s.number(m.get()[0])), |_s, m, v| set_matrix_component(m, 0, v));
+        def.accessor("m12", |s, m| Ok(s.number(m.get()[1])), |_s, m, v| set_matrix_component(m, 1, v));
+        def.getter("m13", |s, _| Ok(s.number(0.0)));
+        def.getter("m14", |s, _| Ok(s.number(0.0)));
+        def.accessor("m21", |s, m| Ok(s.number(m.get()[2])), |_s, m, v| set_matrix_component(m, 2, v));
+        def.accessor("m22", |s, m| Ok(s.number(m.get()[3])), |_s, m, v| set_matrix_component(m, 3, v));
+        def.getter("m23", |s, _| Ok(s.number(0.0)));
+        def.getter("m24", |s, _| Ok(s.number(0.0)));
+        def.getter("m31", |s, _| Ok(s.number(0.0)));
+        def.getter("m32", |s, _| Ok(s.number(0.0)));
+        def.getter("m33", |s, _| Ok(s.number(1.0)));
+        def.getter("m34", |s, _| Ok(s.number(0.0)));
+        def.accessor("m41", |s, m| Ok(s.number(m.get()[4])), |_s, m, v| set_matrix_component(m, 4, v));
+        def.accessor("m42", |s, m| Ok(s.number(m.get()[5])), |_s, m, v| set_matrix_component(m, 5, v));
+        def.getter("m43", |s, _| Ok(s.number(0.0)));
+        def.getter("m44", |s, _| Ok(s.number(1.0)));
+        def.getter("is2D", |s, _| Ok(s.boolean(true)));
+        def.getter("isIdentity", |s, m| Ok(s.boolean(m.get() == IDENTITY_MATRIX)));
         def.method("multiply", 0, |s, m, a| {
             let other = matrix_init_argument(s, a.get(0))?;
             matrix_then(s, m, other)
@@ -3978,14 +4019,14 @@ use pyro_dom::svg_point_list::PointItem;
 /// `SVGSVGElement.currentTranslate` (`[SameObject]`): one wrapper per element while it is held.
 pub(crate) fn current_translate<'s>(s: &Scope<'s>, page: &Rc<PageDom>, id: NodeId) -> JsResult<Value<'s>> {
     let key = coll_identity(page, 480, id);
-    Ok(s.wrap::<SvgPoint>(SvgPointData::Translate(NodeHold::new(page, id)?), Some(key))?.value())
+    Ok(wrap_svg_point(s, SvgPointData::Translate(NodeHold::new(page, id)?), Some(key))?.value())
 }
 
 fn point_value<'s>(s: &Scope<'s>, item: Rc<PointItem>) -> JsResult<Value<'s>> {
     // The wrapper owns this Rc and its weak identity entry ends at GC. Each
     // realm therefore gets one wrapper per point for as long as it is held.
     let key = IdentityKey((1 << 59) | (1 << 56), Rc::as_ptr(&item) as u64);
-    Ok(s.wrap::<SvgPoint>(SvgPointData::Item(item), Some(key))?.value())
+    Ok(wrap_svg_point(s, SvgPointData::Item(item), Some(key))?.value())
 }
 
 fn point_argument(s: &Scope<'_>, value: Value<'_>) -> JsResult<Rc<PointItem>> {

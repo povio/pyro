@@ -769,7 +769,6 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // Note: the short-circuit above has already handled the case where the container's width is known.
     let rerun_orthogonal_columns = run_mode == RunMode::ComputeSize
         && inputs.axis == RequestedAxis::Horizontal
-        && inner_node_size.height.is_some()
         && own_subgrid.is_none()
         && tree.has_orthogonal_grid_item(node);
     if run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal && !rerun_orthogonal_columns {

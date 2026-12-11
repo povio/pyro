@@ -1507,6 +1507,8 @@ impl LayoutPassState<'_> {
                 // Anonymous blocks do not establish the containing block for percentages.
                 height: if self.nodes[node_id].is_anonymous() {
                     parent_size.height
+                } else if quirky_fill.is_some() {
+                    quirky_fill
                 } else if quirks_percent_height {
                     // pyro: the percentage height quirk (`quirks_skips_for_percent_height`)
                     parent_size.height

@@ -416,6 +416,7 @@ pub fn after_task(page: &PageDom) {
     }
 }
 fn notify(page: &Rc<PageDom>) {
+    crate::resize_observer::deliver_if_queued(page);
     page.intersections.queued.set(false);
     if page.is_disposed() {
         return;

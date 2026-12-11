@@ -1554,6 +1554,8 @@
         throw new TypeError("Failed to construct 'AnimationPlaybackEvent': 1 argument required, but only 0 present.");
       }
       super(type, init);
+      const tag = new.target && new.target.prototype && new.target.prototype[Symbol.toStringTag];
+      if (tag) Object.defineProperty(this, Symbol.toStringTag, { value: tag, configurable: true });
       const nullable = v => (v === undefined || v === null ? null : (typeof CSSUnitValue === 'function' && v instanceof CSSUnitValue ? v : Number(v)));
       eventTimes.set(this, {
         currentTime: isObject(init) ? nullable(init.currentTime) : null,
@@ -2327,6 +2329,8 @@
   class Animation extends ET {
     constructor(effect = null, timeline = undefined) {
       super();
+      const tag = new.target && new.target.prototype && new.target.prototype[Symbol.toStringTag];
+      if (tag) Object.defineProperty(this, Symbol.toStringTag, { value: tag, configurable: true });
       if (effect !== undefined && effect !== null && !(effects.has(effect))) {
         throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
       }

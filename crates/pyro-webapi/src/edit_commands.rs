@@ -1411,6 +1411,15 @@ fn command_target(page: &PageDom) -> Option<Target> {
             return None;
         }
         if let Some(h) = editing::editing_host(&dom, f) {
+            drop(dom);
+            if let Some((start, _)) = editing::selection_range(page) {
+                let dom = page.dom.borrow();
+                if let Some(sel_host) = editing::editing_host(&dom, start.0) {
+                    if sel_host != h && dom.contains(h, sel_host).unwrap_or(false) {
+                        return Some(Target::Host(sel_host));
+                    }
+                }
+            }
             return Some(Target::Host(h));
         }
         if dom.shadow_root_count() != 0
@@ -1737,6 +1746,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
         "inserthtml" => editing::insert_html(page, host, value, "insertHTML"),
         "insertimage" | "inserthorizontalrule" => {
             if cmd == "insertimage" && value.is_empty() {
+                editing::input_event(page, host, "input", "", None, false);
                 return false;
             }
             // Record the original selection and content only if insertion
@@ -1757,6 +1767,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
         }
         "createlink" => {
             if value.is_empty() {
+                editing::input_event(page, host, "input", "insertLink", None, false);
                 return false;
             }
             format_inline(page, host, "a", &[], "insertLink", Some(value));
@@ -1777,6 +1788,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
         "formatblock" => {
             let tag = value.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
             if tag == "dl" || !FORMAT_BLOCKS.contains(&tag.as_str()) {
+                editing::input_event(page, host, "input", "formatBlock", None, false);
                 return false;
             }
             return format_block(page, host, &tag);
@@ -5358,6 +5370,45 @@ fn toggle_list(page: &Rc<PageDom>, host: NodeId, tag: &str, input_type: &str) {
                                 rem = next_p.filter(|&p| local_html(&dom, p, "blockquote"));
                             }
                         }
+                    }
+                    let is_ws = |d: &Dom, n: NodeId| {
+                        editing::is_text(d, n)
+                            && d.char_data(n).is_ok_and(|s| {
+                                !s.is_empty() && s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                            })
+                    };
+                    let compat_list = |d: &Dom, n: NodeId| {
+                        local_html(d, n, tag)
+                            && d.attributes(n).is_ok_and(|a| a.is_empty())
+                            && editing::editing_host(d, n) == Some(host)
+                    };
+                    let mut list = list;
+                    let prev_ws = dom.prev_sibling(list).ok().flatten().filter(|&n| is_ws(&dom, n));
+                    let prev_list = prev_ws
+                        .map_or_else(|| dom.prev_sibling(list).ok().flatten(), |w| dom.prev_sibling(w).ok().flatten())
+                        .filter(|&n| compat_list(&dom, n));
+                    if let Some(prev) = prev_list {
+                        if let Some(ws) = prev_ws {
+                            let _ = dom.append_child(prev, ws);
+                        }
+                        while let Ok(Some(c)) = dom.first_child(list) {
+                            let _ = dom.append_child(prev, c);
+                        }
+                        let _ = dom.remove_node(list);
+                        list = prev;
+                    }
+                    let next_ws = dom.next_sibling(list).ok().flatten().filter(|&n| is_ws(&dom, n));
+                    let next_list = next_ws
+                        .map_or_else(|| dom.next_sibling(list).ok().flatten(), |w| dom.next_sibling(w).ok().flatten())
+                        .filter(|&n| compat_list(&dom, n));
+                    if let Some(next) = next_list {
+                        if let Some(ws) = next_ws {
+                            let _ = dom.append_child(list, ws);
+                        }
+                        while let Ok(Some(c)) = dom.first_child(next) {
+                            let _ = dom.append_child(list, c);
+                        }
+                        let _ = dom.remove_node(next);
                     }
                 }
             }

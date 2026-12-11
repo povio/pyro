@@ -259,7 +259,14 @@ fn srgb(color: &AbsoluteColor) -> [f32; 4] {
 }
 
 fn components(color: &AbsoluteColor, space: Space) -> [f32; 4] {
-    let c = color.to_color_space(space.stylo());
+    let target = space.stylo();
+    let mut c = color.to_color_space(target);
+    let in_gamut = [c.c0(), c.c1(), c.c2()]
+        .into_iter()
+        .all(|v| v.unwrap_or(0.0) >= 0.0 && v.unwrap_or(0.0) <= 1.0);
+    if !in_gamut {
+        c = color.gamut_map_binary_search(target);
+    }
     let unit = |v: Option<f32>| v.unwrap_or(0.0).clamp(0.0, 1.0);
     [unit(c.c0()), unit(c.c1()), unit(c.c2()), unit(color.alpha())]
 }

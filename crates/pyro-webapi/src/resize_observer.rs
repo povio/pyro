@@ -837,6 +837,12 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
 /// than every target of the round, so a callback that resizes its own target cannot loop (WPT
 /// `eventloop`). What is left active is skipped: the `error` event reports it and the next
 /// rendering update delivers it (`change-layout-in-error`).
+pub(crate) fn deliver_if_queued(page: &Rc<PageDom>) {
+    if page.resizes.queued.get() {
+        notify(page);
+    }
+}
+
 fn notify(page: &Rc<PageDom>) {
     page.resizes.queued.set(false);
     if page.is_disposed() {

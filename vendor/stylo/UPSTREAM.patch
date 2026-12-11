@@ -34,7 +34,7 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  
 diff -ruN a/color/color_function.rs b/color/color_function.rs
 --- a/color/color_function.rs	2026-11-11 19:55:57
-+++ b/color/color_function.rs	2026-12-06 18:41:58
++++ b/color/color_function.rs	2026-12-11 04:50:12
 @@ -13,11 +13,13 @@
      parsing::{NumberOrAngleComponent, NumberOrPercentageComponent},
  };
@@ -63,12 +63,10 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
      /// <https://drafts.csswg.org/css-color-5/#relative-alpha>
      Alpha(
          OriginColor,                                 // origin
-@@ -99,6 +108,113 @@
-     /// Return true if the color function has an origin color specified.
-     pub fn has_origin_color(&self) -> bool {
+@@ -101,6 +110,113 @@
          self.origin_color().is_some()
-+    }
-+
+     }
+ 
 +    /// pyro: whether a component of the function is a `calc()`.
 +    pub fn has_calc_component(&self) -> bool {
 +        fn calc<T>(component: &ColorComponent<T>) -> bool {
@@ -174,9 +172,11 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
 +            },
 +            Self::Alpha(..) => {},
 +        }
-     }
- 
++    }
++
      /// Try to compute the color function to a computed color.
+     ///
+     /// If the origin color (if any) is absolute, the function is resolved to an
 @@ -169,6 +285,16 @@
                  alpha.clone(),
                  *color_space,
@@ -204,42 +204,16 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
              Self::Alpha(o, ..) => Some(o),
          }
      }
-@@ -199,8 +326,33 @@
-         // Builds a variant where the origin is converted to `$space` (the
+@@ -200,7 +327,7 @@
          // function's color space) before its channels are read.
          macro_rules! convert {
-+            ($variant:ident, $space:expr, $c0:expr, $c1:expr, $c2:expr, $alpha:expr, legacy_hue) => {{
-+                // pyro: the hue a legacy sRGB origin (`rgb()`, a hex color or a keyword) has
-+                // when it is achromatic reads as 0 rather than missing. pyro's CSSOM keeps inline
-+                // styles as text, so an `hsl()`/`hwb()` origin comes back as `rgb()` and its
-+                // authored hue would otherwise be lost to the conversion.
-+                let converted = abs_origin.map(|o| {
-+                    let mut c = o.convert_with_missing($space);
-+                    if o.color_space == ColorSpace::Srgb
-+                        && o.flags.contains(ColorFlags::IS_LEGACY_SRGB)
-+                        && !o.flags.intersects(ColorFlags::NONE_FLAGS)
-+                        && c.c0().is_none()
-+                    {
-+                        c.components.0 = 0.0;
-+                        c.flags.remove(ColorFlags::C0_IS_NONE);
-+                    }
-+                    c
-+                });
-+                ColorFunction::$variant(
-+                    Optional::from(origin),
-+                    $c0.to_computed_value(context, converted.as_ref())?,
-+                    $c1.to_computed_value(context, converted.as_ref())?,
-+                    $c2.to_computed_value(context, converted.as_ref())?,
-+                    $alpha.to_computed_value(context, converted.as_ref())?,
-+                )
-+            }};
              ($variant:ident, $space:expr, $c0:expr, $c1:expr, $c2:expr, $alpha:expr) => {{
 -                let converted = abs_origin.map(|o| o.to_color_space($space));
 +                let converted = abs_origin.map(|o| o.convert_with_missing($space));
                  ColorFunction::$variant(
                      Optional::from(origin),
                      $c0.to_computed_value(context, converted.as_ref())?,
-@@ -216,7 +368,7 @@
+@@ -216,7 +343,7 @@
                  // rgb(..) channels are in the [0..255] range, so map the origin's
                  // components accordingly.
                  let converted = abs_origin.map(|o| {
@@ -248,20 +222,7 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
                      AbsoluteColor::new(
                          ColorSpace::Srgb,
                          o.c0().map(|v| v * 255.0),
-@@ -234,10 +386,10 @@
-                 )
-             },
-             ColorFunction::Hsl(_, c0, c1, c2, alpha) => {
--                convert!(Hsl, ColorSpace::Hsl, c0, c1, c2, alpha)
-+                convert!(Hsl, ColorSpace::Hsl, c0, c1, c2, alpha, legacy_hue)
-             },
-             ColorFunction::Hwb(_, c0, c1, c2, alpha) => {
--                convert!(Hwb, ColorSpace::Hwb, c0, c1, c2, alpha)
-+                convert!(Hwb, ColorSpace::Hwb, c0, c1, c2, alpha, legacy_hue)
-             },
-             ColorFunction::Lab(_, c0, c1, c2, alpha) => {
-                 convert!(Lab, ColorSpace::Lab, c0, c1, c2, alpha)
-@@ -253,7 +405,7 @@
+@@ -253,7 +380,7 @@
              },
              ColorFunction::Color(_, c0, c1, c2, alpha, color_space) => {
                  let converted = abs_origin.map(|o| {
@@ -270,7 +231,7 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
                      // Drop the legacy flag so the origin is read as a `color()`.
                      result.flags.set(ColorFlags::IS_LEGACY_SRGB, false);
                      result
-@@ -267,6 +419,18 @@
+@@ -267,6 +394,18 @@
                      *color_space,
                  )
              },
@@ -289,7 +250,7 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
              ColorFunction::Alpha(_, alpha) => {
                  let alpha = alpha.to_computed_value(context, abs_origin)?;
                  let stored = origin.expect("alpha() is always relative");
-@@ -343,18 +507,12 @@
+@@ -343,18 +482,12 @@
                      h.resolve()?.map(|angle| normalize_hue(angle.degrees())),
                      s.resolve()?.map(|s| {
                          if use_rgb_sytax {
@@ -310,7 +271,7 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
                      alpha!(alpha),
                  );
  
-@@ -448,6 +606,15 @@
+@@ -448,6 +581,15 @@
                  b.resolve()?.map(|c| c.to_number(1.0)),
                  alpha!(alpha),
              ),
@@ -326,7 +287,7 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
              ColorFunction::Alpha(origin_color, alpha) => {
                  let origin_color = origin_color.as_absolute().ok_or(())?;
                  origin_color.with_alpha(alpha!(alpha))
-@@ -466,7 +633,7 @@
+@@ -466,7 +608,7 @@
              .and_then(|r| r.to_absolute_color())
              .unwrap_or_else(|_| {
                  debug_assert!(
@@ -335,7 +296,7 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
                      "the color could not be resolved even with a currentcolor specified?"
                  );
                  AbsoluteColor::TRANSPARENT_BLACK
-@@ -512,6 +679,10 @@
+@@ -512,6 +654,10 @@
                  dest.write_str("color(")?;
                  (origin_color.as_ref(), alpha, true)
              },
@@ -346,7 +307,7 @@ diff -ruN a/color/color_function.rs b/color/color_function.rs
              Self::Alpha(origin_color, alpha) => {
                  dest.write_str("alpha(")?;
                  (Some(origin_color), alpha, false)
-@@ -567,6 +738,13 @@
+@@ -567,6 +713,13 @@
                  dest.write_str(" ")?;
                  serialize_components!(c0, c1, c2);
              },

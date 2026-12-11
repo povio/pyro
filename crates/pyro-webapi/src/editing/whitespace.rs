@@ -785,14 +785,15 @@ pub(super) fn delete_inline_space(page: &PageDom, dom: &mut Dom, host: NodeId, f
     // Rebalance at the first position downstream of the deleted character.
     // At the boundary this belongs to the following text, while the caret
     // can still be represented at the end of the preceding text.
+    let keep_left = from.1 == 0 && left.is_some_and(|l| edited_parent == host && collapses(page, dom, l));
     let point = if let Some(n) = right.filter(|_| expose_right) {
         (n, 0)
-    } else if let Some(n) = left.filter(|_| from.1 == 0) {
+    } else if let Some(n) = left.filter(|_| keep_left) {
         (n, editing::len(dom, n))
     } else {
         from
     };
-    let repair = if right.is_none() && left.is_some() && from.1 == 0 {
+    let repair = if right.is_none() && keep_left {
         Repair::Deleted
     } else {
         Repair::RemovedBox
