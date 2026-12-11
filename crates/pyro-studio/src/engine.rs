@@ -78,6 +78,21 @@ pub struct Hit {
     pub source: Option<String>,
 }
 
+/// An interaction state of one element, produced by the engine's real input path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Forced {
+    /// Releases whatever was forced.
+    None,
+    /// A pointer move to the element's centre (the pointer is then over it, as for the user).
+    Hover,
+    /// `focus()` as a pointer focus would leave it.
+    Focus,
+    /// `focus({focusVisible: true})`, as a key focus would leave it.
+    FocusVisible,
+    /// The pointer over the element with its button held down.
+    Active,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mouse {
     Move,
@@ -97,6 +112,12 @@ enum Cmd {
     Rect(FrameId, Vec<u32>, Sender<Option<(f64, f64, f64, f64)>>),
     SetStyle { frames: Vec<FrameId>, path: Vec<u32>, property: String, value: String, reply: Sender<u32> },
     Eval(FrameId, String, Sender<Result<String, String>>),
+    /// The same script in each of the frames, as one command: one paint pass follows.
+    EvalMany { frames: Vec<FrameId>, source: String, reply: Sender<Vec<Result<String, String>>> },
+    /// Forces an interaction state on the element `path` names, with the engine's own input.
+    Force { frame: FrameId, path: Vec<u32>, state: Forced, reply: Sender<bool> },
+    /// Emulates `prefers-color-scheme` (and `light-dark()`) in a frame.
+    Scheme(FrameId, bool),
     /// A read-only script (inspection): paints what is pending first and causes no frame.
     Query(FrameId, String, Sender<Result<String, String>>),
     /// What a frame's render stamp is now: changes whenever its DOM or styles do.
@@ -190,6 +211,19 @@ impl Engine {
     pub fn generation(&self, frame: FrameId) -> Option<u64> {
         self.ask(|r| Cmd::Stamp(frame, r)).flatten()
     }
+    /// Runs one script in each of `frames` as a single command (all frames change before the
+    /// next paint pass); one answer per frame.
+    pub fn eval_many(&self, frames: Vec<FrameId>, source: String) -> Vec<Result<String, String>> {
+        self.ask(|reply| Cmd::EvalMany { frames, source, reply }).unwrap_or_default()
+    }
+    /// Forces `state` on the element `path` names in `frame`; whether the frame had it.
+    pub fn force(&self, frame: FrameId, path: Vec<u32>, state: Forced) -> bool {
+        self.ask(|reply| Cmd::Force { frame, path, state, reply }).unwrap_or(false)
+    }
+    /// Dark (or light) colour scheme in one frame.
+    pub fn set_scheme(&self, frame: FrameId, dark: bool) {
+        self.send(Cmd::Scheme(frame, dark));
+    }
     pub fn eval(&self, frame: FrameId, source: String) -> Result<String, String> {
         self.ask(|r| Cmd::Eval(frame, source, r)).unwrap_or_else(|| Err("the engine stopped".into()))
     }
@@ -248,6 +282,9 @@ struct Frame {
     /// When the oldest command that should change this frame's pixels ran.
     cause: Option<Instant>,
     buttons: u16,
+    /// Width, height, scale, mobile of the frame's viewport; and its emulated colour scheme.
+    dims: (u32, u32, f64, bool),
+    dark: bool,
 }
 
 struct State {
@@ -335,9 +372,11 @@ impl State {
             }
             Cmd::Resize(id, width, height, scale) => {
                 if let Some(page) = self.frame(id).map(|f| f.page) {
-                    let old = self.dom(id).map(|d| d.render_view().device_scale_factor);
-                    let _ = old;
-                    let _ = self.thread.browser.set_viewport(page, viewport(width, height, scale, false));
+                    let dark = self.frame(id).is_some_and(|f| f.dark);
+                    if let Some(f) = self.frame(id) {
+                        f.dims = (width, height, scale, false);
+                    }
+                    let _ = self.thread.browser.set_viewport(page, with_scheme(viewport(width, height, scale, false), dark));
                     self.caused(id);
                 }
             }
@@ -383,6 +422,25 @@ impl State {
                 self.caused(id);
                 let _ = reply.send(r);
             }
+            Cmd::EvalMany { frames, source, reply } => {
+                let mut out = Vec::with_capacity(frames.len());
+                for id in frames {
+                    out.push(self.eval(id, &source));
+                    self.caused(id);
+                }
+                let _ = reply.send(out);
+            }
+            Cmd::Force { frame, path, state, reply } => {
+                let _ = reply.send(self.force(frame, &path, state));
+            }
+            Cmd::Scheme(id, dark) => {
+                if let Some(f) = self.frame(id) {
+                    f.dark = dark;
+                    let (page, (w, h, s, m)) = (f.page, f.dims);
+                    let _ = self.thread.browser.set_viewport(page, with_scheme(viewport(w, h, s, m), dark));
+                    self.caused(id);
+                }
+            }
             Cmd::Query(id, source, reply) => {
                 let _ = reply.send(self.eval(id, &source));
             }
@@ -413,6 +471,8 @@ impl State {
             loaded: false,
             cause: None,
             buttons: 0,
+            dims: (spec.width, spec.height, spec.scale, spec.mobile),
+            dark: false,
         });
         Ok(id)
     }
@@ -424,6 +484,49 @@ impl State {
         let scope = realm.scope().map_err(|e| format!("{e:?}"))?;
         let value = scope.eval(source, None, 1).map_err(|e| format!("{e:?}"))?;
         Ok(value.to_json(0).ok().flatten().unwrap_or_else(|| "undefined".into()))
+    }
+
+    fn force(&mut self, id: FrameId, path: &[u32], state: Forced) -> bool {
+        let Some(dom) = self.dom(id) else { return false };
+        let centre = {
+            let d = dom.dom.borrow();
+            resolve(&d, dom.document(), path).map(|el| {
+                let r = dom.layout().bounding_client_rect(&d, el);
+                (r.x + r.width / 2.0, r.y + r.height / 2.0)
+            })
+        };
+        let focus = |visible: bool| {
+            format!(
+                "(function(p){{let e=document.documentElement;for(const i of p){{e=e&&e.children[i]}}if(!e||!e.focus)return 0;e.focus({{focusVisible:{visible}}});return document.activeElement===e?1:0}})({})",
+                serde_json::to_string(path).unwrap_or_default()
+            )
+        };
+        match state {
+            Forced::None => {
+                // The viewport's last pixel: outside the element, still inside the page.
+                let (x, y) = self.frame(id).map_or((0.0, 0.0), |f| (f64::from(f.dims.0) - 1.0, f64::from(f.dims.1) - 1.0));
+                if self.frame(id).is_some_and(|f| f.buttons != 0) {
+                    self.mouse(id, Mouse::Up, x, y, 0.0, 0.0);
+                }
+                self.mouse(id, Mouse::Move, x, y, 0.0, 0.0);
+                let _ = self.eval(id, "(function(){const a=document.activeElement;if(a&&a!==document.body&&a.blur)a.blur();return 1})()");
+                self.caused(id);
+                true
+            }
+            Forced::Hover | Forced::Active => {
+                let Some((x, y)) = centre else { return false };
+                self.mouse(id, Mouse::Move, x, y, 0.0, 0.0);
+                if state == Forced::Active {
+                    self.mouse(id, Mouse::Down, x, y, 0.0, 0.0);
+                }
+                true
+            }
+            Forced::Focus | Forced::FocusVisible => {
+                let ok = self.eval(id, &focus(state == Forced::FocusVisible)).is_ok_and(|v| v == "1");
+                self.caused(id);
+                ok
+            }
+        }
     }
 
     fn mouse(&mut self, id: FrameId, kind: Mouse, x: f64, y: f64, dx: f64, dy: f64) {
@@ -608,6 +711,13 @@ impl RasterThread {
 
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
+}
+
+fn with_scheme(mut v: Viewport, dark: bool) -> Viewport {
+    if dark {
+        v.color_scheme = pyro_dom::media::ColorScheme::Dark;
+    }
+    v
 }
 
 fn viewport(width: u32, height: u32, scale: f64, mobile: bool) -> Viewport {

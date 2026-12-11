@@ -1,0 +1,838 @@
+//! Live editing: an edit session over the frames of one canvas.
+//!
+//! A session is a list of *changes*, each an [`EditIntent`] (what the designer meant: this
+//! property of this element, this class, this text, this design token), applied live to every
+//! frame in one engine command, so one paint pass shows it everywhere. The intents are plain
+//! data (`serde`), the contract of phase 7 (write back to source) and of agents: `pending()`
+//! lists what changed, old to new, each with the locator of its element.
+//!
+//! How it works, and where it stops:
+//! - Overrides are inline styles, class edits and attribute edits on the page's own elements, and
+//!   custom properties on the root (or an injected `<style id="__pyro-edit-tokens">` for a token
+//!   whose light and dark values live in separate rules). The page's first values are kept in
+//!   `window.__pyroEdit` of each frame, so undo and `revert` restore them exactly.
+//! - A [`Target`] names an element by its path (child indexes from `<html>`) and by a locator
+//!   (tag, id, classes, `data-pyro-src`, the component source when the inspector knew it). When the
+//!   path no longer names the same element (after a reload or HMR) the locator finds it again.
+//! - After a reload the page has lost its overrides: `maintain` notices (the render stamp moved and
+//!   the registry is gone, or an element it edited was replaced) and `reapply` puts them back.
+//! - Undo and redo walk steps; an edit marked `coalesce` that touches the same keys as the last step
+//!   joins it, so one scrub of a field is one step.
+//! - Forced states are the engine's own input (a pointer move for hover, a held button for active,
+//!   `focus()` for focus, `focus({focusVisible: true})` for focus-visible). Dark mode is the
+//!   viewport's colour scheme (which `prefers-color-scheme` and `light-dark()` follow) plus, when
+//!   the stylesheets use them, the `.dark` class or the `data-theme` attribute on `<html>`.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::engine::Forced;
+use crate::engine::{Engine, FrameId};
+use crate::inspect::Source;
+
+/// Where a token's value applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    Light,
+    Dark,
+    Both,
+}
+
+/// An element, locatable after the page was rebuilt and mappable to source.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Target {
+    /// Child-element indexes from `<html>`: the same element in every frame of a route.
+    pub path: Vec<u32>,
+    pub tag: String,
+    pub id: String,
+    pub classes: Vec<String>,
+    /// `data-pyro-src` of the element or its nearest ancestor that has one.
+    pub data_src: Option<String>,
+    /// Where the element's JSX is written, when the inspector found it.
+    pub source: Option<Source>,
+}
+
+impl Target {
+    /// Reads the locator of the element `path` names in `frame`.
+    pub fn locate(engine: &Engine, frame: FrameId, path: &[u32], source: Option<Source>) -> Result<Target, String> {
+        #[derive(Deserialize)]
+        struct Raw {
+            tag: String,
+            id: String,
+            classes: Vec<String>,
+            data_src: Option<String>,
+        }
+        let script = format!(
+            "(function(p){{let e=document.documentElement;for(const i of p){{e=e&&e.children[i]}}if(!e)return null;const s=e.closest('[data-pyro-src]');return {{tag:e.tagName.toLowerCase(),id:e.id||'',classes:[...e.classList],data_src:s?s.getAttribute('data-pyro-src'):null}}}})({})",
+            json(&path)
+        );
+        let raw: Option<Raw> = serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())?;
+        let raw = raw.ok_or("the element is not in this frame")?;
+        Ok(Target { path: path.to_vec(), tag: raw.tag, id: raw.id, classes: raw.classes, data_src: raw.data_src, source })
+    }
+
+    /// A short name for lists: `button#save.primary`.
+    pub fn label(&self) -> String {
+        let mut s = self.tag.clone();
+        if !self.id.is_empty() {
+            s += &format!("#{}", self.id);
+        }
+        for c in self.classes.iter().take(2) {
+            s += &format!(".{c}");
+        }
+        s
+    }
+
+    fn path_key(&self) -> String {
+        self.path.iter().map(u32::to_string).collect::<Vec<_>>().join(".")
+    }
+}
+
+/// What the designer meant. Serializes as `{"type": "set_style", ...}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EditIntent {
+    /// `value` empty removes the inline declaration.
+    SetStyle { target: Target, property: String, value: String },
+    SetClass { target: Target, add: Vec<String>, remove: Vec<String> },
+    SetText { target: Target, text: String },
+    /// `value: None` removes the attribute.
+    SetAttribute { target: Target, name: String, value: Option<String> },
+    /// A design token (a custom property such as `--color-accent`).
+    SetToken { name: String, value: String, scope: Scope },
+}
+
+impl EditIntent {
+    pub fn target(&self) -> Option<&Target> {
+        match self {
+            EditIntent::SetStyle { target, .. } | EditIntent::SetClass { target, .. } | EditIntent::SetText { target, .. } | EditIntent::SetAttribute { target, .. } => Some(target),
+            EditIntent::SetToken { .. } => None,
+        }
+    }
+
+    /// What two intents share when the later one replaces the earlier.
+    pub fn key(&self) -> String {
+        match self {
+            EditIntent::SetStyle { target, property, .. } => format!("style|{}|{property}", target.path_key()),
+            EditIntent::SetClass { target, .. } => format!("class|{}", target.path_key()),
+            EditIntent::SetText { target, .. } => format!("text|{}", target.path_key()),
+            EditIntent::SetAttribute { target, name, .. } => format!("attr|{}|{name}", target.path_key()),
+            EditIntent::SetToken { name, scope, .. } => format!("token|{name}|{scope:?}"),
+        }
+    }
+
+    /// The new value as a list shows it.
+    pub fn new_value(&self) -> String {
+        match self {
+            EditIntent::SetStyle { value, .. } => value.clone(),
+            EditIntent::SetClass { add, remove, .. } => add.iter().map(|c| format!("+{c}")).chain(remove.iter().map(|c| format!("-{c}"))).collect::<Vec<_>>().join(" "),
+            EditIntent::SetText { text, .. } => text.clone(),
+            EditIntent::SetAttribute { value, .. } => value.clone().unwrap_or_default(),
+            EditIntent::SetToken { value, .. } => value.clone(),
+        }
+    }
+
+    /// What is edited: a property, `class`, `text`, an attribute or a token name.
+    pub fn property(&self) -> String {
+        match self {
+            EditIntent::SetStyle { property, .. } => property.clone(),
+            EditIntent::SetClass { .. } => "class".into(),
+            EditIntent::SetText { .. } => "text".into(),
+            EditIntent::SetAttribute { name, .. } => format!("[{name}]"),
+            EditIntent::SetToken { name, .. } => name.clone(),
+        }
+    }
+}
+
+/// One live override: the intent, and the value it replaced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub id: u64,
+    pub intent: EditIntent,
+    /// The element's value before the first edit of this key (computed style, class list, text,
+    /// attribute, or the token's raw value); `None` when it had none.
+    pub old: Option<String>,
+    pub new: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// Overrides off in every frame.
+    Before,
+    After,
+    /// Overrides on; the canvas draws the frames' pixels from before the first edit on their left half.
+    Split,
+}
+
+/// What an apply, undo or redo did to the frames.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// Per frame: operations that found their element, and those that did not.
+    pub frames: Vec<(FrameId, u32, u32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DarkStrategy {
+    /// A selector mentions `.dark`.
+    pub class: bool,
+    /// A selector mentions `[data-theme=dark]`.
+    pub attr: Option<String>,
+    /// A `prefers-color-scheme` media query is used.
+    pub media: bool,
+    /// `light-dark()` is used.
+    pub light_dark: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Token {
+    pub name: String,
+    /// Colors, Typography, Spacing, Radius, Sizing, Effects, Other.
+    pub group: String,
+    /// As declared on the root (light).
+    pub value: String,
+    /// As declared for dark, when a separate rule does.
+    pub dark: Option<String>,
+    /// What it is now for this frame: colours as `rgb()`, lengths in px.
+    pub resolved: Option<String>,
+    /// Style rules whose declarations read it with `var()`.
+    pub usage: u32,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    /// `(old, new)` while the session overrides it.
+    pub changed: Option<(String, String)>,
+}
+
+struct Step {
+    /// `(key, before, after)`.
+    entries: Vec<(String, Option<Change>, Option<Change>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Forcing {
+    pub state: Forced,
+    pub dark: Option<bool>,
+}
+
+pub struct EditSession {
+    frames: Vec<FrameId>,
+    changes: Vec<Change>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    next_id: u64,
+    view: View,
+    stamps: HashMap<FrameId, u64>,
+    forced: HashMap<FrameId, (Vec<u32>, Forcing)>,
+    strategy: Option<DarkStrategy>,
+}
+
+impl EditSession {
+    pub fn new(frames: Vec<FrameId>) -> EditSession {
+        EditSession { frames, changes: Vec::new(), undo: Vec::new(), redo: Vec::new(), next_id: 1, view: View::After, stamps: HashMap::new(), forced: HashMap::new(), strategy: None }
+    }
+
+    pub fn set_frames(&mut self, frames: Vec<FrameId>) {
+        self.frames = frames;
+    }
+    pub fn frames(&self) -> &[FrameId] {
+        &self.frames
+    }
+    pub fn view(&self) -> View {
+        self.view
+    }
+    /// What changed, old to new, oldest first: what Save writes back.
+    pub fn pending(&self) -> Vec<Change> {
+        self.changes.clone()
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    // MARK: Apply
+
+    /// Applies `intents` as one undo step to every frame. `coalesce`: join the previous step when
+    /// it edited the same keys (one scrub of a field is one step).
+    pub fn apply(&mut self, engine: &Engine, intents: Vec<EditIntent>, coalesce: bool) -> Result<Report, String> {
+        if intents.is_empty() {
+            return Ok(Report::default());
+        }
+        let olds = self.read_olds(engine, &intents)?;
+        let mut entries = Vec::new();
+        for (intent, old) in intents.into_iter().zip(olds) {
+            let key = intent.key();
+            let before = self.changes.iter().find(|c| c.intent.key() == key).cloned();
+            let intent = match (&before, intent) {
+                (Some(Change { intent: EditIntent::SetClass { add: a0, remove: r0, .. }, .. }), EditIntent::SetClass { target, add, remove }) => {
+                    // Later class edits stack on earlier ones.
+                    let mut a: Vec<String> = a0.iter().filter(|c| !remove.contains(c)).cloned().collect();
+                    let mut r: Vec<String> = r0.iter().filter(|c| !add.contains(c)).cloned().collect();
+                    for c in add {
+                        if !a.contains(&c) {
+                            a.push(c);
+                        }
+                    }
+                    for c in remove {
+                        if !r.contains(&c) {
+                            r.push(c);
+                        }
+                    }
+                    EditIntent::SetClass { target, add: a, remove: r }
+                }
+                (_, intent) => intent,
+            };
+            let old = before.as_ref().map_or(old, |b| b.old.clone());
+            let id = before.as_ref().map_or_else(|| self.take_id(), |b| b.id);
+            let after = Change { id, new: intent.new_value(), intent, old };
+            entries.push((key, before, Some(after)));
+        }
+        self.commit(entries, coalesce);
+        let all = self.view == View::Before;
+        self.view = if all { View::After } else { self.view };
+        let keys: Vec<String> = self.undo.last().map(|s| s.entries.iter().map(|e| e.0.clone()).collect()).unwrap_or_default();
+        let ops = if all { self.ops_for_all(true) } else { self.ops_for_keys(&keys) };
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    fn take_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Records `entries` as the newest step and updates the change list to their `after`.
+    fn commit(&mut self, entries: Vec<(String, Option<Change>, Option<Change>)>, coalesce: bool) {
+        for (key, _, after) in &entries {
+            self.set_change(key, after.clone());
+        }
+        self.redo.clear();
+        let same = |top: &Step| top.entries.len() == entries.len() && top.entries.iter().zip(&entries).all(|(a, b)| a.0 == b.0);
+        match self.undo.last_mut() {
+            Some(top) if coalesce && same(top) => {
+                for (t, e) in top.entries.iter_mut().zip(entries) {
+                    t.2 = e.2;
+                }
+            }
+            _ => self.undo.push(Step { entries }),
+        }
+    }
+
+    fn set_change(&mut self, key: &str, change: Option<Change>) {
+        let at = self.changes.iter().position(|c| c.intent.key() == key);
+        match (at, change) {
+            (Some(i), Some(c)) => self.changes[i] = c,
+            (Some(i), None) => {
+                self.changes.remove(i);
+            }
+            (None, Some(c)) => self.changes.push(c),
+            (None, None) => {}
+        }
+    }
+
+    pub fn undo(&mut self, engine: &Engine) -> Result<Report, String> {
+        let Some(step) = self.undo.pop() else { return Ok(Report::default()) };
+        let r = self.walk(engine, &step, true);
+        self.redo.push(step);
+        r
+    }
+
+    pub fn redo(&mut self, engine: &Engine) -> Result<Report, String> {
+        let Some(step) = self.redo.pop() else { return Ok(Report::default()) };
+        let r = self.walk(engine, &step, false);
+        self.undo.push(step);
+        r
+    }
+
+    /// Moves the changes to the step's `before` (backwards) or `after`, and the frames with them.
+    fn walk(&mut self, engine: &Engine, step: &Step, backwards: bool) -> Result<Report, String> {
+        let mut gone: Vec<Change> = Vec::new();
+        for (key, before, after) in &step.entries {
+            let (from, to) = if backwards { (after, before) } else { (before, after) };
+            if to.is_none() {
+                gone.extend(from.clone());
+            }
+            self.set_change(key, to.clone());
+        }
+        let keys: Vec<String> = step.entries.iter().map(|e| e.0.clone()).collect();
+        let mut ops = self.ops_for_keys(&keys);
+        ops.extend(gone.iter().filter(|c| !matches!(c.intent, EditIntent::SetToken { .. })).map(|c| op(c, false)));
+        if self.view == View::Before {
+            // The frames show the originals; the change list moved on without them.
+            return Ok(Report::default());
+        }
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    /// Drops the override `id` (an undoable step).
+    pub fn revert(&mut self, engine: &Engine, id: u64) -> Result<Report, String> {
+        let Some(c) = self.changes.iter().find(|c| c.id == id).cloned() else { return Ok(Report::default()) };
+        let key = c.intent.key();
+        let step = vec![(key.clone(), Some(c.clone()), None)];
+        self.set_change(&key, None);
+        self.undo.push(Step { entries: step });
+        self.redo.clear();
+        let mut ops = self.ops_for_keys(std::slice::from_ref(&key));
+        if !matches!(c.intent, EditIntent::SetToken { .. }) {
+            ops.push(op(&c, false));
+        }
+        if self.view == View::Before {
+            return Ok(Report::default());
+        }
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    /// Drops every override and the undo history.
+    pub fn clear(&mut self, engine: &Engine) -> Result<Report, String> {
+        let ops = self.ops_for_all(false);
+        self.changes.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.view = View::After;
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    /// Before: the originals in every frame; After and Split: the overrides.
+    pub fn set_view(&mut self, engine: &Engine, view: View) -> Result<Report, String> {
+        let was = self.view;
+        self.view = view;
+        if (was == View::Before) == (view == View::Before) {
+            return Ok(Report::default());
+        }
+        let ops = self.ops_for_all(view != View::Before);
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    // MARK: Reload and HMR
+
+    /// Frames whose page no longer carries the session's overrides (reloaded, or the element was
+    /// replaced). Cheap: only frames whose render stamp moved are asked.
+    pub fn maintain(&mut self, engine: &Engine) -> Vec<FrameId> {
+        let mut lost = Vec::new();
+        if self.changes.is_empty() && self.forced.is_empty() || self.view == View::Before {
+            return lost;
+        }
+        for &f in &self.frames {
+            let Some(stamp) = engine.generation(f) else { continue };
+            if self.stamps.insert(f, stamp) == Some(stamp) {
+                continue;
+            }
+            let ok = engine.query(f, CHECK_JS.to_string()).is_ok_and(|v| v == "\"ok\"");
+            if !ok {
+                lost.push(f);
+            }
+        }
+        lost
+    }
+
+    /// Puts every override, and the forced states, back on `frames`.
+    pub fn reapply(&mut self, engine: &Engine, frames: &[FrameId]) -> Result<Report, String> {
+        let ops = self.ops_for_all(true);
+        let report = self.run(engine, frames, &ops)?;
+        for &f in frames {
+            let Some((path, forcing)) = self.forced.get(&f).cloned() else { continue };
+            if let Some(dark) = forcing.dark {
+                self.apply_dark(engine, f, Some(dark));
+            }
+            if forcing.state != Forced::None {
+                engine.force(f, path, forcing.state);
+            }
+        }
+        Ok(report)
+    }
+
+    // MARK: Forced states
+
+    /// Forces `state` on the element `path` names in `frame`.
+    pub fn force_state(&mut self, engine: &Engine, frame: FrameId, path: Vec<u32>, state: Forced) -> bool {
+        let ok = engine.force(frame, path.clone(), state);
+        let entry = self.forced.entry(frame).or_insert((path.clone(), Forcing { state: Forced::None, dark: None }));
+        entry.0 = path;
+        entry.1.state = state;
+        ok
+    }
+
+    /// Dark or light in `frame`; `None` goes back to the page's own.
+    pub fn set_dark(&mut self, engine: &Engine, frame: FrameId, dark: Option<bool>) {
+        self.apply_dark(engine, frame, dark);
+        let entry = self.forced.entry(frame).or_insert((Vec::new(), Forcing { state: Forced::None, dark: None }));
+        entry.1.dark = dark;
+    }
+
+    pub fn forcing(&self, frame: FrameId) -> Option<Forcing> {
+        self.forced.get(&frame).map(|f| f.1)
+    }
+
+    fn apply_dark(&mut self, engine: &Engine, frame: FrameId, dark: Option<bool>) {
+        let strategy = self.dark_strategy(engine, frame);
+        engine.set_scheme(frame, dark == Some(true));
+        let script = format!(
+            "(function(d,s){{const R=window.__pyroEdit||(window.__pyroEdit={{orig:new Map(),rules:new Map()}});const h=document.documentElement;if(!R.dark){{R.dark={{cls:h.classList.contains('dark'),attr:s.attr?h.getAttribute(s.attr):null}}}}if(s.class){{if(d===true)h.classList.add('dark');else if(d===false)h.classList.remove('dark');else R.dark.cls?h.classList.add('dark'):h.classList.remove('dark');}}if(s.attr){{if(d===null){{R.dark.attr===null?h.removeAttribute(s.attr):h.setAttribute(s.attr,R.dark.attr)}}else h.setAttribute(s.attr,d?'dark':'light');}}return 1}})({},{})",
+            json(&dark),
+            json(&serde_json::json!({"class": strategy.class, "attr": strategy.attr.as_ref().map(|_| "data-theme")}))
+        );
+        let _ = engine.eval(frame, script);
+    }
+
+    /// How the page's stylesheets switch to dark (read once).
+    pub fn dark_strategy(&mut self, engine: &Engine, frame: FrameId) -> DarkStrategy {
+        if let Some(s) = &self.strategy {
+            return s.clone();
+        }
+        let s: DarkStrategy = engine.query(frame, DARK_JS.to_string()).ok().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        self.strategy = Some(s.clone());
+        s
+    }
+
+    // MARK: Tokens
+
+    /// The design tokens of `frame`'s page, as of now (an overridden token shows its new value in
+    /// `resolved` and `changed`).
+    pub fn tokens(&self, engine: &Engine, frame: FrameId) -> Result<Vec<Token>, String> {
+        #[derive(Deserialize)]
+        struct Raw {
+            name: String,
+            value: String,
+            dark: Option<String>,
+            resolved: Option<String>,
+            usage: u32,
+            file: Option<String>,
+        }
+        let raws: Vec<Raw> = serde_json::from_str(&engine.query(frame, TOKENS_JS.to_string())?).map_err(|e| e.to_string())?;
+        let mut files: HashMap<String, Vec<String>> = HashMap::new();
+        let mut out = Vec::new();
+        for r in raws {
+            let line = r.file.as_ref().filter(|f| f.starts_with('/')).and_then(|f| {
+                let lines = files.entry(f.clone()).or_insert_with(|| std::fs::read_to_string(f).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default());
+                lines.iter().position(|l| l.contains(&format!("{}:", r.name)) || l.contains(&format!("{} :", r.name))).map(|i| i as u32 + 1)
+            });
+            let changed = self.changes.iter().filter_map(|c| match &c.intent {
+                EditIntent::SetToken { name, value, .. } if *name == r.name => Some((c.old.clone().unwrap_or_default(), value.clone())),
+                _ => None,
+            });
+            let changed = changed.last();
+            out.push(Token { group: group_of(&r.name, &r.value).into(), name: r.name, value: r.value, dark: r.dark, resolved: r.resolved, usage: r.usage, file: r.file, line, changed });
+        }
+        Ok(out)
+    }
+
+    // MARK: Operations
+
+    /// The old values of the keys the session has not seen, read once from the first frame.
+    fn read_olds(&self, engine: &Engine, intents: &[EditIntent]) -> Result<Vec<Option<String>>, String> {
+        let mut asks = Vec::new();
+        for i in intents {
+            let key = i.key();
+            let known = match i {
+                EditIntent::SetToken { name, .. } => self.changes.iter().any(|c| matches!(&c.intent, EditIntent::SetToken { name: n, .. } if n == name)),
+                _ => self.changes.iter().any(|c| c.intent.key() == key),
+            };
+            asks.push(if known { serde_json::Value::Null } else { read_op(i) });
+        }
+        if asks.iter().all(serde_json::Value::is_null) {
+            return Ok(vec![None; intents.len()]);
+        }
+        let Some(&frame) = self.frames.first() else { return Ok(vec![None; intents.len()]) };
+        let script = format!("(function(ops){{{PRELUDE}return ops.map(o=>{{if(!o)return null;if(o.kind==='token')return getComputedStyle(document.documentElement).getPropertyValue(o.name).trim();const e=find(o.t);if(!e)return null;switch(o.kind){{case 'style':return getComputedStyle(e).getPropertyValue(o.prop);case 'class':return e.getAttribute('class')||'';case 'text':return e.textContent;case 'attr':return e.getAttribute(o.name);}}return null}})}})({})", json(&asks));
+        serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())
+    }
+
+    fn ops_for_keys(&self, keys: &[String]) -> Vec<serde_json::Value> {
+        let mut ops = Vec::new();
+        let mut tokens: Vec<String> = Vec::new();
+        for key in keys {
+            if let Some(rest) = key.strip_prefix("token|") {
+                let name = rest.rsplit_once('|').map_or(rest, |x| x.0).to_string();
+                if !tokens.contains(&name) {
+                    ops.push(self.token_op(&name));
+                    tokens.push(name);
+                }
+            } else if let Some(c) = self.changes.iter().find(|c| &c.intent.key() == key) {
+                ops.push(op(c, true));
+            }
+        }
+        ops
+    }
+
+    fn ops_for_all(&self, on: bool) -> Vec<serde_json::Value> {
+        let mut ops = Vec::new();
+        let mut tokens: Vec<String> = Vec::new();
+        for c in &self.changes {
+            if let EditIntent::SetToken { name, .. } = &c.intent {
+                if !tokens.contains(name) {
+                    ops.push(if on { self.token_op(name) } else { serde_json::json!({"kind":"token","name":name,"inline":null,"rules":[]}) });
+                    tokens.push(name.clone());
+                }
+            } else {
+                ops.push(op(c, on));
+            }
+        }
+        ops
+    }
+
+    /// The root declaration and rules that realise all of one token's overrides.
+    fn token_op(&self, name: &str) -> serde_json::Value {
+        let mut both = None;
+        let mut light = None;
+        let mut dark = None;
+        let mut base = String::new();
+        for c in &self.changes {
+            if let EditIntent::SetToken { name: n, value, scope } = &c.intent {
+                if n != name {
+                    continue;
+                }
+                base = c.old.clone().unwrap_or_default();
+                match scope {
+                    Scope::Both => both = Some(value.clone()),
+                    Scope::Light => light = Some(value.clone()),
+                    Scope::Dark => dark = Some(value.clone()),
+                }
+            }
+        }
+        let strategy = self.strategy.clone().unwrap_or_default();
+        let mut inline = both.clone();
+        let mut rules = Vec::new();
+        if light.is_some() || dark.is_some() {
+            let pair = both.clone().map(|v| (v.clone(), v)).or_else(|| light_dark_args(&base));
+            if let Some((a, b)) = pair {
+                // A value written as light-dark(a, b): replace the half that was meant.
+                inline = Some(format!("light-dark({}, {})", light.clone().unwrap_or(a), dark.clone().unwrap_or(b)));
+            } else {
+                let decl = |v: &str| format!("--{}:{v} !important", name.trim_start_matches('-'));
+                let (dark_sel, light_sel) = if strategy.class {
+                    ("html.dark".to_string(), "html:not(.dark)".to_string())
+                } else if let Some(attr) = &strategy.attr {
+                    (format!("html[{attr}=\"dark\"]"), format!("html:not([{attr}=\"dark\"])"))
+                } else {
+                    (String::new(), String::new())
+                };
+                for (v, sel, scheme) in [(dark.as_ref(), &dark_sel, "dark"), (light.as_ref(), &light_sel, "light")] {
+                    let Some(v) = v else { continue };
+                    if !sel.is_empty() {
+                        rules.push(format!("{sel}{{{}}}", decl(v)));
+                    } else if strategy.media {
+                        rules.push(format!("@media (prefers-color-scheme: {scheme}){{html{{{}}}}}", decl(v)));
+                    } else {
+                        inline = Some(v.clone());
+                    }
+                }
+            }
+        }
+        serde_json::json!({"kind":"token","name":name,"inline":inline,"rules":rules})
+    }
+
+    fn run(&self, engine: &Engine, frames: &[FrameId], ops: &[serde_json::Value]) -> Result<Report, String> {
+        if ops.is_empty() {
+            return Ok(Report::default());
+        }
+        let script = format!("(function(ops){{{PRELUDE}{RUN}}})({})", json(&ops));
+        let answers = engine.eval_many(frames.to_vec(), script);
+        let mut report = Report::default();
+        for (&f, a) in frames.iter().zip(answers) {
+            let a = a?;
+            let v: (u32, u32) = serde_json::from_str(&a).map_err(|e| format!("{e}: {a}"))?;
+            report.frames.push((f, v.0, v.1));
+        }
+        Ok(report)
+    }
+}
+
+fn json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "null".into())
+}
+
+fn target_json(t: &Target) -> serde_json::Value {
+    serde_json::json!({"path": t.path, "tag": t.tag, "id": t.id, "classes": t.classes, "data_src": t.data_src})
+}
+
+fn read_op(i: &EditIntent) -> serde_json::Value {
+    match i {
+        EditIntent::SetStyle { target, property, .. } => serde_json::json!({"kind":"style","t":target_json(target),"prop":property}),
+        EditIntent::SetClass { target, .. } => serde_json::json!({"kind":"class","t":target_json(target)}),
+        EditIntent::SetText { target, .. } => serde_json::json!({"kind":"text","t":target_json(target)}),
+        EditIntent::SetAttribute { target, name, .. } => serde_json::json!({"kind":"attr","t":target_json(target),"name":name}),
+        EditIntent::SetToken { name, .. } => serde_json::json!({"kind":"token","name":name}),
+    }
+}
+
+/// The operation that puts a change on (or, `on` false, takes it off) a page. Tokens go through
+/// `token_op`, which needs every change of the name.
+fn op(c: &Change, on: bool) -> serde_json::Value {
+    let (set, key) = (on, c.intent.key());
+    match &c.intent {
+        EditIntent::SetStyle { target, property, value } => serde_json::json!({"kind":"style","set":set,"key":key,"t":target_json(target),"prop":property,"value":value}),
+        EditIntent::SetClass { target, add, remove } => serde_json::json!({"kind":"class","set":set,"key":key,"t":target_json(target),"add":add,"remove":remove}),
+        EditIntent::SetText { target, text } => serde_json::json!({"kind":"text","set":set,"key":key,"t":target_json(target),"text":text}),
+        EditIntent::SetAttribute { target, name, value } => serde_json::json!({"kind":"attr","set":set,"key":key,"t":target_json(target),"name":name,"value":value}),
+        EditIntent::SetToken { name, value, .. } => serde_json::json!({"kind":"token","name":name,"inline":if on { Some(value.clone()) } else { None },"rules":[]}),
+    }
+}
+
+/// `a` and `b` of `light-dark(a, b)`.
+fn light_dark_args(v: &str) -> Option<(String, String)> {
+    let inner = v.trim().strip_prefix("light-dark(")?.strip_suffix(')')?;
+    let mut depth = 0;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return Some((inner[..i].trim().to_string(), inner[i + 1..].trim().to_string())),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn group_of(name: &str, value: &str) -> &'static str {
+    let n = name.trim_start_matches('-');
+    let starts = |ps: &[&str]| ps.iter().any(|p| n == *p || n.starts_with(&format!("{p}-")));
+    if starts(&["color", "colors"]) {
+        "Colors"
+    } else if starts(&["font", "text", "leading", "tracking", "letter-spacing", "line-height"]) {
+        "Typography"
+    } else if starts(&["spacing", "space", "gap", "padding", "margin"]) {
+        "Spacing"
+    } else if starts(&["radius", "rounded"]) {
+        "Radius"
+    } else if starts(&["shadow", "inset-shadow", "drop-shadow", "blur", "ease", "animate", "opacity"]) {
+        "Effects"
+    } else if starts(&["container", "size", "width", "height", "breakpoint"]) {
+        "Sizing"
+    } else {
+        let v = value.trim();
+        if v.starts_with('#') || v.starts_with("rgb") || v.starts_with("hsl") || v.starts_with("oklch") || v.starts_with("light-dark(") || v.starts_with("color-mix(") {
+            "Colors"
+        } else {
+            "Other"
+        }
+    }
+}
+
+/// Helpers every script of the session starts with: the element of a target.
+const PRELUDE: &str = r#"
+function byPath(p){let e=document.documentElement;for(const i of p){e=e&&e.children[i];}return e||null;}
+function find(t){
+  const ok=x=>x&&x.tagName&&x.tagName.toLowerCase()===t.tag&&(!t.id||x.id===t.id);
+  let e=byPath(t.path);
+  if(ok(e))return e;
+  if(t.id){const x=document.getElementById(t.id);if(ok(x))return x;}
+  try{
+    const sel=t.tag+t.classes.map(c=>'.'+c.replace(/[^\w-]/g,'\\$&')).join('');
+    const all=[...document.querySelectorAll(sel)];
+    if(t.data_src){const m=all.filter(x=>{const s=x.closest('[data-pyro-src]');return s&&s.getAttribute('data-pyro-src')===t.data_src;});if(m.length)return m[0];}
+    if(all.length===1)return all[0];
+  }catch(_){}
+  return null;
+}
+"#;
+
+/// Runs `ops` (see `op`, `token_op`) on this page; answers `[found, missing]`.
+const RUN: &str = r#"
+const R=window.__pyroEdit||(window.__pyroEdit={orig:new Map(),rules:new Map()});
+if(!R.rules)R.rules=new Map();
+let found=0,missing=0;
+function rebuild(){
+  let s=document.getElementById('__pyro-edit-tokens');
+  const css=[...R.rules.values()].flat().join('\n');
+  if(!css){if(s)s.remove();return;}
+  if(!s){s=document.createElement('style');s.id='__pyro-edit-tokens';document.head.appendChild(s);}
+  if(s.textContent!==css)s.textContent=css;
+}
+for(const o of ops){
+  if(o.kind==='token'){
+    const root=document.documentElement,k='token|'+o.name;
+    if(!R.orig.has(k))R.orig.set(k,{el:root,prev:root.style.getPropertyValue(o.name)});
+    const e=R.orig.get(k);
+    if(o.inline!==null){root.style.setProperty(o.name,o.inline);e.exp=[o.name,o.inline];}
+    else{if(e.prev)root.style.setProperty(o.name,e.prev);else root.style.removeProperty(o.name);e.exp=null;}
+    if(o.rules.length)R.rules.set(o.name,o.rules);else R.rules.delete(o.name);
+    rebuild();found++;continue;
+  }
+  const e=find(o.t);
+  if(!e){missing++;continue;}
+  found++;
+  let reg=R.orig.get(o.key);
+  if(reg&&reg.el!==e){reg=null;}
+  if(!reg){
+    reg={el:e};
+    if(o.kind==='style'){reg.prev=[e.style.getPropertyValue(o.prop),e.style.getPropertyPriority(o.prop)];reg.had=e.hasAttribute('style');}
+    else if(o.kind==='class')reg.prev=e.getAttribute('class');
+    else if(o.kind==='text')reg.prev=e.innerHTML;
+    else if(o.kind==='attr')reg.prev=e.getAttribute(o.name);
+    R.orig.set(o.key,reg);
+  }
+  if(o.set){
+    if(o.kind==='style'){if(o.value==='')e.style.removeProperty(o.prop);else e.style.setProperty(o.prop,o.value);reg.exp=[o.prop,e.style.getPropertyValue(o.prop)];}
+    else if(o.kind==='class'){for(const c of o.remove)e.classList.remove(c);for(const c of o.add)e.classList.add(c);}
+    else if(o.kind==='text'){e.textContent=o.text;}
+    else if(o.kind==='attr'){if(o.value===null)e.removeAttribute(o.name);else e.setAttribute(o.name,o.value);}
+  }else{
+    if(o.kind==='style'){if(reg.prev[0]==='')e.style.removeProperty(o.prop);else e.style.setProperty(o.prop,reg.prev[0],reg.prev[1]);if(!reg.had&&!e.style.length)e.removeAttribute('style');}
+    else if(o.kind==='class'){if(reg.prev===null)e.removeAttribute('class');else e.setAttribute('class',reg.prev);}
+    else if(o.kind==='text'){e.innerHTML=reg.prev;}
+    else if(o.kind==='attr'){if(reg.prev===null)e.removeAttribute(o.name);else e.setAttribute(o.name,reg.prev);}
+    R.orig.delete(o.key);
+  }
+}
+return [found,missing];
+"#;
+
+/// `"ok"` while this page still carries what the session applied.
+const CHECK_JS: &str = r#"(function(){const R=window.__pyroEdit;if(!R)return 'lost';for(const [k,v] of R.orig){if(!v.el.isConnected)return 'stale';if(v.exp&&v.el.style.getPropertyValue(v.exp[0])!==v.exp[1])return 'stale';}return 'ok';})()"#;
+
+const DARK_JS: &str = r#"(function(){
+const s={class:false,attr:null,media:false,light_dark:false};
+function walk(list){for(const r of list){
+  if(r.selectorText!==undefined){const t=r.selectorText;if(/\.dark\b/.test(t))s.class=true;if(/\[data-theme\s*=\s*["']?dark/.test(t))s.attr='data-theme';}
+  const txt=(r.media&&r.media.mediaText)||r.conditionText||'';
+  if(/prefers-color-scheme/.test(txt))s.media=true;
+  if(r.style&&/light-dark\(/.test(r.style.cssText||''))s.light_dark=true;
+  if(r.cssRules&&r.cssRules.length)walk(r.cssRules);
+}}
+for(const sh of document.styleSheets){let l;try{l=sh.cssRules}catch(e){continue}if(l)walk(l);}
+return s;})()"#;
+
+/// Custom properties declared on the root (and the dark variants), with their usage counts.
+const TOKENS_JS: &str = r#"(function(){
+const rootish=t=>t.split(',').map(x=>x.trim()).some(x=>x===':root'||x==='html'||x===':host'||x==='html:root'||x===':root:root');
+const darkish=t=>/\.dark\b|\[data-theme\s*=\s*["']?dark/.test(t);
+const tokens=new Map(),usage=new Map();
+function sheetId(s){const o=s.ownerNode;return (o&&o.getAttribute&&o.getAttribute('data-vite-dev-id'))||null;}
+function walk(list,sid,dark){for(const r of list){
+  if(r.selectorText!==undefined&&r.style){
+    const t=r.selectorText;
+    if(rootish(t)||darkish(t)){
+      const isDark=dark||darkish(t);
+      for(let i=0;i<r.style.length;i++){const n=r.style[i];if(!n.startsWith('--'))continue;
+        const v=r.style.getPropertyValue(n).trim();
+        let e=tokens.get(n);if(!e){e={name:n,value:'',dark:null,file:sid};tokens.set(n,e);}
+        if(isDark)e.dark=v;else{e.value=v;if(sid)e.file=sid;}}
+    }
+    const css=r.style.cssText||'';
+    if(css.indexOf('var(')>=0){const seen=new Set();for(const m of css.matchAll(/var\(\s*(--[\w-]+)/g)){if(seen.has(m[1]))continue;seen.add(m[1]);usage.set(m[1],(usage.get(m[1])||0)+1);}}
+  }
+  const txt=(r.media&&r.media.mediaText)||'';
+  if(r.cssRules&&r.cssRules.length)walk(r.cssRules,sid,dark||/prefers-color-scheme\s*:\s*dark/.test(txt));
+}}
+for(const sh of document.styleSheets){
+  if(sh.ownerNode&&sh.ownerNode.id==='__pyro-edit-tokens')continue;
+  let l;try{l=sh.cssRules}catch(e){continue}if(l)walk(l,sheetId(sh),false);}
+const root=document.documentElement,cs=getComputedStyle(root);
+const probe=document.createElement('i');probe.style.cssText='position:absolute;visibility:hidden;pointer-events:none';
+root.appendChild(probe);
+const out=[];
+for(const e of tokens.values()){
+  if(e.value===''&&e.dark===null)continue;
+  const raw=(e.value||e.dark||'');
+  let resolved=null;
+  try{
+    if(/^(#|rgb|hsl|oklch|oklab|color\(|light-dark|color-mix|var\()/.test(raw)||e.name.startsWith('--color')){probe.style.color='';probe.style.color='var('+e.name+')';resolved=getComputedStyle(probe).color;}
+    else if(/(rem|em|px|vw|vh|calc)/.test(raw)&&!/^[a-z-]+\(/.test(raw.replace(/^calc/,'x(')+'')){probe.style.paddingLeft='';probe.style.paddingLeft='var('+e.name+')';resolved=getComputedStyle(probe).paddingLeft;}
+    else resolved=cs.getPropertyValue(e.name).trim()||null;
+  }catch(_){}
+  out.push({name:e.name,value:e.value||e.dark||'',dark:e.value?e.dark:null,resolved,usage:usage.get(e.name)||0,file:e.file});
+}
+probe.remove();
+return out;})()"#;
