@@ -337,7 +337,8 @@ impl IoChannel {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let (s2, c2) = (self.shared.clone(), self.cookies.clone());
-        let thread = std::thread::Builder::new().name("pyro-net-io".into()).spawn(move || io_main(rx, s2, c2))?;
+        let live = LiveIoThread::enter();
+        let thread = std::thread::Builder::new().name("pyro-net-io".into()).spawn(move || io_main(rx, s2, c2, live))?;
         self.sender = tx;
         self.thread = Some(thread);
         self.can_spawn = false;
@@ -973,9 +974,14 @@ impl Drop for Inner {
         if let Some(t) = thread {
             // The last handle may go on the I/O thread itself (a sink or an
             // upgraded `RequestCanceller` there owned it). A thread cannot
-            // join itself: its loop ends once it is back at the closed channel.
+            // join itself: record it so `suspend_for_fork` still waits for it
+            // to exit before `fork()`.
             if t.thread().id() != std::thread::current().id() {
                 let _ = t.join();
+            } else {
+                let mut detached = DETACHED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+                detached.retain(|h| !h.is_finished());
+                detached.push(t);
             }
         } else {
             // No live I/O thread ran `CloseObservers`, so close observers now.
@@ -1838,6 +1844,36 @@ fn header_case_map(headers: &HeaderMap, spelled: &[(http::HeaderName, Bytes)]) -
 /// Every client of the process, for [`suspend_for_fork`].
 static CLIENTS: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
 
+/// I/O thread handles whose last [`Inner`] was dropped on the I/O thread
+/// itself (cannot join themselves), so [`suspend_for_fork`] still joins them.
+static DETACHED_THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Count of live `pyro-net-io` threads (incremented before spawn, decremented
+/// as the very last action of `io_main`), so [`suspend_for_fork`] cannot miss
+/// a thread in the window between `Arc<Inner>` refcount hitting zero and
+/// `DETACHED_THREADS` receiving its handle.
+static LIVE_IO_THREADS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+struct LiveIoThread;
+
+impl LiveIoThread {
+    fn enter() -> Self {
+        let mut count = LIVE_IO_THREADS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        LiveIoThread
+    }
+}
+
+impl Drop for LiveIoThread {
+    fn drop(&mut self) {
+        let mut count = LIVE_IO_THREADS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            LIVE_IO_THREADS.1.notify_all();
+        }
+    }
+}
+
 /// Run on an I/O thread once it has been quiet for [`IO_IDLE_RELEASE`]
 /// ([`set_idle_release`]).
 static IDLE_RELEASE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
@@ -1908,22 +1944,48 @@ impl IdleRelease {
 /// flight fail with `Aborted`; cookies, cache and observers are kept. Call
 /// [`resume_after_fork`] afterwards, in the parent and in the child.
 pub fn suspend_for_fork() {
-    let clients: Vec<Arc<Inner>> =
-        CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|c| c.upgrade()).collect();
-    for inner in clients {
-        inner.shared.suspending.store(true, Ordering::Release);
-        inner.abort_local();
-        let thread = {
-            let mut io = inner.tx.lock().unwrap_or_else(|e| e.into_inner());
-            io.can_spawn = false;
-            if !io.sender.is_closed() {
-                let (dead, _) = mpsc::unbounded_channel();
-                io.sender = dead;
-            }
-            io.thread.take()
+    loop {
+        let clients: Vec<Arc<Inner>> = {
+            let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+            clients.retain(|c| c.strong_count() > 0);
+            clients.iter().filter_map(|c| c.upgrade()).collect()
         };
-        if let Some(t) = thread {
-            let _ = t.join();
+        let mut threads = Vec::new();
+        for inner in clients {
+            inner.shared.suspending.store(true, Ordering::Release);
+            inner.abort_local();
+            let thread = {
+                let mut io = inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+                io.can_spawn = false;
+                if !io.sender.is_closed() {
+                    let (dead, _) = mpsc::unbounded_channel();
+                    io.sender = dead;
+                }
+                io.thread.take()
+            };
+            if let Some(t) = thread {
+                threads.push(t);
+            }
+        }
+        {
+            let mut detached = DETACHED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            threads.append(&mut detached);
+        }
+        if threads.is_empty() {
+            let mut count = LIVE_IO_THREADS.0.lock().unwrap_or_else(|e| e.into_inner());
+            while *count > 0 {
+                count = LIVE_IO_THREADS.1.wait(count).unwrap_or_else(|e| e.into_inner());
+            }
+            let mut detached = DETACHED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            threads.append(&mut detached);
+            if threads.is_empty() {
+                break;
+            }
+        }
+        for t in threads {
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -1987,7 +2049,13 @@ struct Io {
     background_revalidations: Mutex<HashSet<String>>,
 }
 
-fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: Arc<Mutex<CookieJar>>) {
+fn io_main(
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    shared: Arc<Shared>,
+    cookies: Arc<Mutex<CookieJar>>,
+    live: LiveIoThread,
+) {
+    let _live = live;
     struct CloseObservers(Arc<Shared>);
     impl Drop for CloseObservers {
         fn drop(&mut self) {
@@ -5982,5 +6050,77 @@ mod fork_tests {
                 other => panic!("observers did not close: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn suspend_for_fork_joins_io_thread_detached_by_self_drop() {
+        const CHILD: &str = "PYRO_NET_DETACHED_FORK_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "client::fork_tests::suspend_for_fork_joins_io_thread_detached_by_self_drop", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = finish_rx.recv();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        });
+
+        let client = NetClient::new(NetConfig::default()).unwrap();
+        let sub = client.subscribe();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        struct DropOnIo {
+            _client: NetClient,
+            tx: std::sync::mpsc::Sender<Option<String>>,
+        }
+        impl Drop for DropOnIo {
+            fn drop(&mut self) {
+                let _ = self.tx.send(std::thread::current().name().map(str::to_owned));
+            }
+        }
+        let guard = DropOnIo { _client: client.clone(), tx: dropped_tx };
+        client.fetch(
+            Request::get(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(), Destination::Fetch),
+            Box::new(move |_ev| {
+                let _keep = &guard;
+            }),
+        );
+        accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Drop the caller's handle while the request is in flight so the sink on
+        // pyro-net-io owns the sole remaining Arc<Inner>.
+        drop(client);
+        let _ = finish_tx.send(());
+        let drop_thread = dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(drop_thread.as_deref(), Some("pyro-net-io"));
+
+        // suspend_for_fork must join the detached pyro-net-io handle and wait
+        // for io_main to exit before returning.
+        suspend_for_fork();
+        assert!(DETACHED_THREADS.lock().unwrap().is_empty());
+        assert_eq!(*LIVE_IO_THREADS.0.lock().unwrap(), 0);
+        loop {
+            match sub.try_recv() {
+                Ok(_) => continue,
+                Err(crate::SubscriptionError::Closed) => break,
+                Err(other) => panic!("observers did not close before suspend_for_fork returned: {other:?}"),
+            }
+        }
+        let _ = server.join();
     }
 }
