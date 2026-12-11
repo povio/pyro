@@ -168,6 +168,8 @@ fn main() {
                 );
                 frames.iter().filter(|f| engine.eval(**f, src.clone()).is_ok()).count() as u32
             }
+            // A change of the layout: every frame is a whole repaint.
+            Ok("layout") => engine.set_style(frames.clone(), target.path.clone(), "padding-top".into(), format!("{}px", 4 + round % 4 * 6)),
             _ => engine.set_style(frames.clone(), target.path.clone(), "background-color".into(), colors[round % colors.len()].into()),
         };
         let got = sink.wait(Duration::from_secs(5), |s| {
@@ -196,6 +198,22 @@ fn main() {
         sink.settle(Duration::from_millis(30), Duration::from_millis(300));
     }
     println!("style edit: {tiles} dirty-tile frames, {fulls} full frames");
+    // Dirty tiles against a full repaint of the same state (a resize by a pixel and back).
+    if std::env::var_os("VERIFY").is_some() {
+        for (i, &f) in frames.iter().enumerate() {
+            let (_, w, h, _) = sizes[i];
+            let tiled = sink.0 .0.lock().unwrap().last.get(&f).cloned().unwrap();
+            for width in [w + 1, w] {
+                let before = sink.count();
+                engine.resize(f, width, h, scale);
+                sink.wait(Duration::from_secs(5), |s| s.updates[before..].iter().any(|(_, u)| u.frame == f));
+                sink.settle(Duration::from_millis(100), Duration::from_secs(2));
+            }
+            let full = sink.0 .0.lock().unwrap().last.get(&f).cloned().unwrap();
+            let differ = tiled.2.chunks(4).zip(full.2.chunks(4)).filter(|(a, b)| a != b).count();
+            println!("verify {}: {}x{} vs {}x{}, {} px differ", sizes[i].0, tiled.0, tiled.1, full.0, full.1, differ);
+        }
+    }
     stats("style edit -> pixels, all 3 frames", "ms", all3);
     for i in 0..3 {
         stats(&format!("  {}: edit -> pixels", sizes[i].0), "ms", per_frame[i].clone());

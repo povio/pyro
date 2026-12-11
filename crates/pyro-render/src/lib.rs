@@ -8081,8 +8081,9 @@ fn find_safe_inline_root(doc: &blitz_dom::BaseDocument, text_id: blitz_dom::Node
 
 /// Screen-space (viewport-scrolled) ink bounding box of `id` in device pixels,
 /// expanded for scrollable overflow, box-shadow, outline, text-shadow, and AA margin.
-/// Returns `None` if `id` or any containing block is `position: fixed` or has a
-/// non-finite transform.
+/// Returns `None` if `id` or any containing block is `position: fixed` while the viewport is
+/// scrolled (unscrolled, a fixed box is where its layout says, as any other; an app shell is
+/// often one fixed box around the whole page), or has a non-finite transform.
 fn node_ink_screen_bbox(
     doc: &blitz_dom::BaseDocument,
     id: blitz_dom::NodeId,
@@ -8099,6 +8100,7 @@ fn node_ink_screen_bbox(
         if current_node
             .primary_styles()
             .is_some_and(|s| s.get_box().position == style::computed_values::position::T::Fixed)
+            && (scroll_x != 0.0 || scroll_y != 0.0)
         {
             return None;
         }

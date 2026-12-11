@@ -226,8 +226,9 @@ fn look(dom: &PageDom) -> Look {
 struct Frame {
     id: FrameId,
     page: PageId,
-    /// One per page: a renderer caches one page's framebuffer for dirty tiles.
-    renderer: Renderer,
+    /// One per page: a renderer caches one page's framebuffer for dirty tiles, and frames
+    /// rasterize at the same time.
+    raster: RasterThread,
     seen: Option<Look>,
     hash: Option<u64>,
     seq: u64,
@@ -298,6 +299,11 @@ impl State {
     }
 
     fn command(&mut self, cmd: Cmd) {
+        // A question about the layout syncs it, and a paint that finds the layout already synced
+        // repaints the whole viewport: paint what an earlier command changed first.
+        if matches!(cmd, Cmd::HitTest(..) | Cmd::Rect(..)) && self.frames.iter().any(|f| f.cause.is_some()) {
+            self.render();
+        }
         match cmd {
             Cmd::Open(spec, reply) => {
                 let _ = reply.send(self.open(spec));
@@ -379,7 +385,7 @@ impl State {
         self.frames.push(Frame {
             id,
             page,
-            renderer: Renderer::new(),
+            raster: RasterThread::start()?,
             seen: None,
             hash: None,
             seq: 0,
@@ -431,8 +437,12 @@ impl State {
         self.caused(id);
     }
 
-    /// Renders every frame whose page would look different from its last frame.
+    /// Renders every frame whose page would look different from its last frame: paints them
+    /// here, one after another (a page's document lives on this thread), then rasterizes them at
+    /// the same time, each on its frame's thread, so that an edit of every frame costs the
+    /// slowest frame, not their sum.
     fn render(&mut self) {
+        let mut jobs: Vec<Job> = Vec::new();
         for i in 0..self.frames.len() {
             let page = self.frames[i].page;
             let Some(p) = self.thread.browser.page(page) else { continue };
@@ -459,46 +469,35 @@ impl State {
             let paint = pyro_layout::paint_viewport_capture(&dom.dom.borrow(), &dom.layout(), None, &visited);
             let paint_ms = ms(t0);
             let now = look(&dom);
-            let t1 = Instant::now();
-            let (image, damage, full) = match paint {
+            match paint {
                 // No layout yet.
                 None => continue,
-                Some(Err(_)) => {
+                Some(Err(_)) => f.seen = Some(now),
+                // The same display list: the same pixels.
+                Some(Ok(LiveCapturePaint::Full { painted, .. })) if f.hash == Some(painted.hash) => f.seen = Some(now),
+                Some(Ok(LiveCapturePaint::Tile(tile))) if tile.rect.2 == 0 || tile.rect.3 == 0 => f.seen = Some(now),
+                Some(Ok(paint)) => {
                     f.seen = Some(now);
-                    continue;
+                    jobs.push(Job { index: i, paint: Some(paint), paint_ms, sent: false });
                 }
-                Some(Ok(LiveCapturePaint::Full { page: key, painted })) => {
-                    if f.hash == Some(painted.hash) {
-                        // The same display list: the same pixels.
-                        f.seen = Some(now);
-                        continue;
-                    }
-                    let (image, hash, _) = f.renderer.raster_live_capture(painted, Backend::Cpu, Some(key));
-                    f.hash = Some(hash);
-                    let damage = (0, 0, image.width, image.height);
-                    (image, damage, true)
-                }
-                Some(Ok(LiveCapturePaint::Tile(tile))) => {
-                    let rect = tile.rect;
-                    if rect.2 == 0 || rect.3 == 0 {
-                        f.seen = Some(now);
-                        continue;
-                    }
-                    match f.renderer.raster_dirty_tile(tile) {
-                        Ok((image, hash, _)) => {
-                            f.hash = Some(hash);
-                            (image, rect, false)
-                        }
-                        Err(_) => {
-                            // The cached framebuffer is gone: paint the whole viewport next time.
-                            f.hash = None;
-                            continue;
-                        }
-                    }
-                }
+            }
+        }
+        for job in &mut jobs {
+            if let Some(paint) = job.paint.take() {
+                job.sent = self.frames[job.index].raster.tx.send(paint).is_ok();
+            }
+        }
+        for job in jobs {
+            let f = &mut self.frames[job.index];
+            let Some(Rastered { image, hash, damage, full, raster_ms }) =
+                job.sent.then(|| f.raster.rx.recv().ok()).flatten().flatten()
+            else {
+                // The cached framebuffer is gone: paint the whole viewport next time.
+                f.hash = None;
+                f.seen = None;
+                continue;
             };
-            let raster_ms = ms(t1);
-            f.seen = Some(now);
+            f.hash = Some(hash);
             f.seq += 1;
             let update = FrameUpdate {
                 frame: f.id,
@@ -507,13 +506,82 @@ impl State {
                 height: image.height,
                 damage,
                 full,
-                paint_ms,
+                paint_ms: job.paint_ms,
                 raster_ms,
                 since_cause_ms: f.cause.take().map(ms),
             };
             self.sink.frame(&update, &image.data);
-            f.renderer.recycle_rgba(image.data);
+            let _ = f.raster.recycle.send(image.data);
         }
+    }
+}
+
+/// A painted frame, to rasterize.
+struct Job {
+    /// Of its frame in `State::frames`.
+    index: usize,
+    paint: Option<LiveCapturePaint>,
+    paint_ms: f64,
+    sent: bool,
+}
+
+struct Rastered {
+    image: pyro_render::RgbaImage,
+    hash: u64,
+    /// `(x, y, width, height)` in device px.
+    damage: (u32, u32, u32, u32),
+    full: bool,
+    raster_ms: f64,
+}
+
+/// A frame's rasterizer on its own thread (a `Renderer` stays on the thread that made it).
+/// The thread ends when its frame is dropped.
+struct RasterThread {
+    tx: Sender<LiveCapturePaint>,
+    /// `None`: the tile had no framebuffer to go on.
+    rx: Receiver<Option<Rastered>>,
+    /// Pixel buffers the sink is done with.
+    recycle: Sender<Vec<u8>>,
+}
+
+impl RasterThread {
+    fn start() -> Result<RasterThread, String> {
+        let (tx, jobs) = mpsc::channel::<LiveCapturePaint>();
+        let (done, rx) = mpsc::channel();
+        let (recycle, used) = mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("pyro-studio-raster".into())
+            .spawn(move || {
+                let mut renderer = Renderer::new();
+                for paint in jobs {
+                    for buffer in used.try_iter() {
+                        renderer.recycle_rgba(buffer);
+                    }
+                    let t = Instant::now();
+                    let rastered = match paint {
+                        LiveCapturePaint::Full { page, painted } => {
+                            let (image, hash, _) = renderer.raster_live_capture(painted, Backend::Cpu, Some(page));
+                            let damage = (0, 0, image.width, image.height);
+                            Some(Rastered { image, hash, damage, full: true, raster_ms: ms(t) })
+                        }
+                        LiveCapturePaint::Tile(tile) => {
+                            let damage = tile.rect;
+                            renderer.raster_dirty_tile(tile).ok().map(|(image, hash, _)| Rastered {
+                                image,
+                                hash,
+                                damage,
+                                full: false,
+                                raster_ms: ms(t),
+                            })
+                        }
+                    };
+                    if done.send(rastered).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(RasterThread { tx, rx, recycle })
     }
 }
 
