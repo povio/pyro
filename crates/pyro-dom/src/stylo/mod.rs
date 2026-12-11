@@ -454,6 +454,9 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     if property.starts_with("--") && property.bytes().any(|b| b.is_ascii_whitespace()) {
         return false;
     }
+    if property.len() >= 5 && property[..5].eq_ignore_ascii_case("-moz-") {
+        return false;
+    }
     let Ok(id) = style::properties::PropertyId::parse_enabled_for_all_content(property) else {
         let lower = property.to_ascii_lowercase();
         return crate::gecko_only::handles(&lower) && !value.trim().is_empty();

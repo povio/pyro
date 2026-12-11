@@ -1107,21 +1107,11 @@ fn expose_on_style_properties_prototype(property: &str) -> bool {
     pyro_dom::stylo::is_property(property)
         && !matches!(
             property,
-            "size"
-                | "page-orientation"
+            "page-orientation"
                 | "font-width"
-                | "grid-gap"
-                | "grid-column-gap"
-                | "grid-row-gap"
-                | "page-break-after"
-                | "page-break-before"
-                | "page-break-inside"
-                | "word-wrap"
-                | "color-adjust"
                 | "max-size"
                 | "min-size"
                 | "-webkit-font-smoothing"
-                | "-webkit-line-clamp"
                 | "-webkit-mask-box-image"
                 | "-webkit-mask-box-image-outset"
                 | "-webkit-mask-box-image-repeat"
