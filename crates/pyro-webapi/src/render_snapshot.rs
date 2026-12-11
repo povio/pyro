@@ -260,8 +260,12 @@ impl PageDom {
         }
         let dom = self.dom.borrow();
         let doc = self.document();
-        if dom.hovered(doc).is_some()
-            || dom.focused(doc).ok().flatten().is_some()
+        // (A hovered element does not keep a page from painting live: `Layout::sync_interaction`
+        // puts `:hover` on the live document at every sync, which is all the snapshot's hover
+        // carries; the renderer poisons a pending dirty tile when it changes. Proved by pixels in
+        // `screencast_rgba_hovered_page_style_edits_are_dirty_tiles`. Focus and `:active` stay
+        // here: their rings and states are not proved the same.)
+        if dom.focused(doc).ok().flatten().is_some()
             || dom.activated(doc).is_some()
             || dom.is_xml_document(doc)
             || !dom.frame_table(doc).entries.is_empty()
