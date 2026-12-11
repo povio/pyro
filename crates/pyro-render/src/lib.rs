@@ -6166,7 +6166,7 @@ impl Renderer {
             }
             _ => {
                 let threads =
-                    if width as usize * height as usize >= THREADED_RASTER_PIXELS { raster_threads() } else { 0 };
+                    if width as usize * height as usize >= threaded_raster_pixels() { raster_threads() } else { 0 };
                 let slot = if threads > 0 { &mut self.cpu_threaded } else { &mut self.cpu };
                 let r = ensure_cpu(slot, width, height, threads);
                 r.set_text_aliasing_threshold((!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD));
@@ -8215,6 +8215,19 @@ fn media_type(print: bool) -> style::media_queries::MediaType {
 /// extra CPU and IPC contention, so 2M+ px frames use threads while 720p stays
 /// single-threaded.
 const THREADED_RASTER_PIXELS: usize = 2_000_000;
+
+/// [`THREADED_RASTER_PIXELS`], or `PYRO_THREADED_RASTER_PIXELS`: an interactive host with a few
+/// pages (Pyro Studio) rasterizes every frame on threads, since a frame's latency matters there
+/// more than the CPU spent on hand-offs.
+fn threaded_raster_pixels() -> usize {
+    static PIXELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PIXELS.get_or_init(|| {
+        std::env::var("PYRO_THREADED_RASTER_PIXELS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(THREADED_RASTER_PIXELS)
+    })
+}
 
 /// Raster threads for large frames: `PYRO_RASTER_THREADS` (0: none, every
 /// frame on the render thread), else vello_cpu's default, one less than the

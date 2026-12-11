@@ -1,0 +1,250 @@
+import AppKit
+import IOSurface
+import QuartzCore
+import SwiftUI
+
+enum Mode: String, CaseIterable, Identifiable {
+    case select = "Select"
+    case interact = "Interact"
+    var id: String { rawValue }
+}
+
+struct FrameSlot: Identifiable {
+    let id: UInt32
+    let name: String
+    let width: CGFloat
+    let height: CGFloat
+    /// Left edge on the canvas (world units = CSS px).
+    let x: CGFloat
+}
+
+struct FrameStats {
+    var frames = 0
+    var full = 0
+    var paintMs = 0.0
+    var rasterMs = 0.0
+    var copyMs = 0.0
+    var sinceCauseMs: Double?
+}
+
+/// The app's state, and the core's listener. The core calls `frame` and `loaded` on its browser
+/// thread; everything published is set on the main thread.
+final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
+    @Published var mode: Mode = .select
+    @Published var status = "Starting"
+    @Published var selection: HitInfo?
+    @Published var stats: [UInt32: FrameStats] = [:]
+    /// The last style edit, from the click to the last of the frames showing it.
+    @Published var editMs: Double?
+    @Published var editSamples: [Double] = []
+    @Published var hoverUs: Double?
+
+    private(set) var slots: [FrameSlot] = []
+    private var studio: Studio?
+    weak var canvas: CanvasNSView?
+    /// Calls into the core block until its browser thread answers: keep them off the main thread.
+    private let commands = DispatchQueue(label: "studio.commands")
+    private var editStart: CFTimeInterval?
+    private var editPending: Set<UInt32> = []
+    private var hoverBusy = false
+    private var hoverNext: (UInt32, CGPoint)?
+    private var loadedCount = 0
+    private let selftest: Bool
+    let url: String
+
+    init(arguments: [String]) {
+        let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }
+        url = rest.first ?? "http://127.0.0.1:5301/"
+        selftest = arguments.contains("--selftest")
+        do {
+            let studio = try Studio(listener: self)
+            self.studio = studio
+            var x: CGFloat = 0
+            for (name, w, h, mobile) in [("Phone", 390, 844, true), ("Tablet", 820, 1180, true), ("Desktop", 1280, 900, false)] {
+                let id = try studio.open(url: url, width: UInt32(w), height: UInt32(h), scale: 2, mobile: mobile)
+                slots.append(FrameSlot(id: id, name: "\(name)  \(w) × \(h)", width: CGFloat(w), height: CGFloat(h), x: x))
+                x += CGFloat(w) + 80
+            }
+            status = "Loading \(url)"
+        } catch {
+            status = "The engine did not start: \(error)"
+        }
+    }
+
+    // MARK: FrameListener (browser thread)
+
+    func frame(info: FrameInfo) {
+        guard let raw = UnsafeRawPointer(bitPattern: UInt(info.surface)) else { return }
+        // Retained here: the core reuses its surfaces a few frames later.
+        let surface = Unmanaged<IOSurfaceRef>.fromOpaque(raw).takeUnretainedValue()
+        DispatchQueue.main.async { [self] in
+            canvas?.show(frame: info.frame, surface: surface)
+            var s = stats[info.frame] ?? FrameStats()
+            s.frames += 1
+            s.full += info.full ? 1 : 0
+            s.paintMs = info.paintMs
+            s.rasterMs = info.rasterMs
+            s.copyMs = info.copyMs
+            s.sinceCauseMs = info.sinceCauseMs ?? s.sinceCauseMs
+            stats[info.frame] = s
+            if let start = editStart, editPending.remove(info.frame) != nil, editPending.isEmpty {
+                let ms = (CACurrentMediaTime() - start) * 1000
+                editStart = nil
+                editMs = ms
+                editSamples.append(ms)
+                if editSamples.count > 200 { editSamples.removeFirst() }
+            }
+            if selection != nil { refreshSelection() }
+        }
+    }
+
+    func loaded(frame: UInt32, ok: Bool) {
+        DispatchQueue.main.async { [self] in
+            loadedCount += 1
+            status = ok ? "Loaded \(loadedCount) of \(slots.count)" : "A frame could not load \(url)"
+            if loadedCount == slots.count {
+                status = url
+                if selftest { runSelftest() }
+            }
+        }
+    }
+
+    // MARK: From the canvas (main thread)
+
+    func slot(at world: CGPoint) -> (FrameSlot, CGPoint)? {
+        for s in slots where world.x >= s.x && world.x < s.x + s.width && world.y >= 0 && world.y < s.height {
+            return (s, CGPoint(x: world.x - s.x, y: world.y))
+        }
+        return nil
+    }
+
+    func mouse(_ event: MouseEvent, frame: UInt32, at p: CGPoint, dx: CGFloat = 0, dy: CGFloat = 0) {
+        guard let studio else { return }
+        commands.async { studio.mouse(frame: frame, event: event, x: p.x, y: p.y, dx: dx, dy: dy) }
+    }
+
+    func text(_ text: String, frame: UInt32) {
+        guard let studio else { return }
+        commands.async { studio.text(frame: frame, text: text) }
+    }
+
+    /// The element under the pointer, for the hover outline. One hit test at a time; the newest
+    /// point waits.
+    func hover(frame: UInt32, at p: CGPoint) {
+        guard let studio else { return }
+        if hoverBusy {
+            hoverNext = (frame, p)
+            return
+        }
+        hoverBusy = true
+        commands.async { [self] in
+            let t = CACurrentMediaTime()
+            let hit = studio.hitTest(frame: frame, x: p.x, y: p.y)
+            let us = (CACurrentMediaTime() - t) * 1e6
+            DispatchQueue.main.async { [self] in
+                hoverUs = us
+                canvas?.showHover(frame: frame, hit: hit)
+                hoverBusy = false
+                if let (f, p) = hoverNext {
+                    hoverNext = nil
+                    hover(frame: f, at: p)
+                }
+            }
+        }
+    }
+
+    func select(frame: UInt32, at p: CGPoint) {
+        guard let studio else { return }
+        commands.async { [self] in
+            let hit = studio.hitTest(frame: frame, x: p.x, y: p.y)
+            DispatchQueue.main.async { [self] in
+                selection = hit
+                refreshSelection()
+            }
+        }
+    }
+
+    /// Where the selected element is in every frame (the same element, by its path).
+    func refreshSelection() {
+        guard let studio, let path = selection?.path else {
+            canvas?.showSelection([:])
+            return
+        }
+        let ids = slots.map(\.id)
+        commands.async { [self] in
+            var rects: [UInt32: CGRect] = [:]
+            for id in ids {
+                if let r = studio.rect(frame: id, path: path) {
+                    rects[id] = CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
+                }
+            }
+            DispatchQueue.main.async { [self] in canvas?.showSelection(rects) }
+        }
+    }
+
+    /// Sets a style on the selected element in every frame.
+    func setStyle(_ property: String, _ value: String, done: (() -> Void)? = nil) {
+        guard let studio, let path = selection?.path else { return }
+        let ids = slots.map(\.id)
+        editStart = CACurrentMediaTime()
+        editPending = Set(ids)
+        commands.async {
+            _ = studio.setStyle(frames: ids, path: path, property: property, value: value)
+            if let done { DispatchQueue.main.async(execute: done) }
+        }
+    }
+
+    // MARK: Selftest
+
+    /// `--selftest`: picks an element, edits it 30 times and prints what the app measured.
+    private func runSelftest() {
+        guard let studio, let desktop = slots.last else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+            commands.async { [self] in
+                var hit: HitInfo?
+                search: for y in stride(from: 40.0, to: 400.0, by: 12.0) {
+                    for x in stride(from: 40.0, to: 600.0, by: 20.0) {
+                        if let h = studio.hitTest(frame: desktop.id, x: x, y: y), h.width < 400, h.height < 120, h.width > 20, h.tag != "div" {
+                            hit = h
+                            break search
+                        }
+                    }
+                }
+                DispatchQueue.main.async { [self] in
+                    guard let hit else {
+                        print("selftest: no element to edit")
+                        exit(1)
+                    }
+                    selection = hit
+                    refreshSelection()
+                    print("selftest: editing <\(hit.tag)> class=\"\(hit.classes)\"")
+                    editSamples = []
+                    step(0)
+                }
+            }
+        }
+    }
+
+    private func step(_ i: Int) {
+        let colors = ["rgb(220, 31, 38)", "rgb(20, 110, 220)", "rgb(16, 150, 90)", "rgb(240, 170, 0)"]
+        if i == 30 {
+            let v = editSamples.sorted()
+            if v.isEmpty {
+                print("selftest: no edit reached the pixels of all frames")
+                exit(1)
+            }
+            print(String(format: "selftest: style edit -> all %d frames on the main thread: n=%d p50 %.1f ms  p95 %.1f ms  max %.1f ms", slots.count, v.count, v[v.count / 2], v[min(v.count - 1, v.count * 95 / 100)], v[v.count - 1]))
+            for s in slots {
+                if let st = stats[s.id] {
+                    print(String(format: "selftest:   %@: %d frames (%d full), last paint %.1f ms, raster %.1f ms, copy to surface %.1f ms", s.name, st.frames, st.full, st.paintMs, st.rasterMs, st.copyMs))
+                }
+            }
+            if let us = hoverUs { print(String(format: "selftest: last hover hit test %.0f us", us)) }
+            canvas?.snapshot(to: "/tmp/studio-mac-selftest.png")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(0) }
+            return
+        }
+        setStyle("background-color", colors[i % colors.count])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in step(i + 1) }
+    }
+}

@@ -1,0 +1,3 @@
+.build/
+Sources/pyro_studioFFI/include/
+Sources/StudioMac/PyroStudio.generated.swift
