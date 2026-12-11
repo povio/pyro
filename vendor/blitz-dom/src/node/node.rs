@@ -2886,8 +2886,15 @@ impl Node {
     /// (`LayoutStyles::derive` returns `Default`, keeping its authored `height` / `max-height`).
     #[inline]
     pub(crate) fn skips_table_layout_styles(&self) -> bool {
+        self.skips_table_layout_styles_with_style(None)
+    }
+
+    /// pyro: [`Self::skips_table_layout_styles`], using `self_style` when the caller already holds
+    /// an active `ElementDataMut` borrow on `self` (so `primary_styles()` is not called on `self`).
+    #[inline]
+    pub(crate) fn skips_table_layout_styles_with_style(&self, self_style: Option<&ComputedValues>) -> bool {
         self.is_fieldset()
-            || self.is_rendered_legend_candidate()
+            || self.is_rendered_legend_in_fieldset_with_style(false, self_style)
             || crate::layout::multicol::uses_anonymous_content_box(self)
             || self.element_data().is_some_and(|el| el.is_button_input())
     }
@@ -2907,18 +2914,26 @@ impl Node {
     }
 
     pub(crate) fn is_rendered_legend_in_fieldset(&self, assume_self_eligible: bool) -> bool {
+        self.is_rendered_legend_in_fieldset_with_style(assume_self_eligible, None)
+    }
+
+    pub(crate) fn is_rendered_legend_in_fieldset_with_style(
+        &self,
+        assume_self_eligible: bool,
+        self_style: Option<&ComputedValues>,
+    ) -> bool {
         if !self.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend")) {
             return false;
         }
-        let is_eligible = |node: &Node| -> bool {
-            node.primary_styles().is_some_and(|s| {
-                let d = s.clone_display();
-                !matches!(d.inside(), DisplayInside::None | DisplayInside::Contents)
-                    && !s.get_box().float.is_floating()
-                    && !style_is_out_of_flow(&s)
-            })
+        let style_is_eligible = |s: &ComputedValues| -> bool {
+            let d = s.clone_display();
+            !matches!(d.inside(), DisplayInside::None | DisplayInside::Contents)
+                && !s.get_box().float.is_floating()
+                && !style_is_out_of_flow(s)
         };
-        if !assume_self_eligible && !is_eligible(self) {
+        let is_eligible = |node: &Node| -> bool { node.primary_styles().is_some_and(|s| style_is_eligible(&s)) };
+        let self_eligible = assume_self_eligible || self_style.map_or_else(|| is_eligible(self), style_is_eligible);
+        if !self_eligible {
             return false;
         }
         let tree = self.tree();
@@ -2948,7 +2963,7 @@ impl Node {
                 continue;
             }
             if child.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend"))
-                && ((cid == self.id && assume_self_eligible) || is_eligible(child))
+                && if cid == self.id { self_eligible } else { is_eligible(child) }
             {
                 return cid == self.id;
             }

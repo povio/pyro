@@ -5629,3 +5629,20 @@ fn offset_parent_of_child_inside_fixed_ancestor_returns_fixed_element() {
     assert_eq!(p.layout.offset_parent(&p.dom, p.id("abs")), Some(p.id("fixed")));
     assert_eq!(p.layout.offset_parent(&p.dom, p.id("fixed")), None);
 }
+
+#[test]
+fn fieldset_legend_table_display_recalculates_style_without_refcell_panic() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <fieldset style="width:300px">
+          <legend id="first" style="display:table-cell;height:40px">First</legend>
+          <legend id="second" style="display:table-cell;height:20px">Second</legend>
+          <input type="text">
+        </fieldset>
+        </body>"#,
+    );
+    let first = p.layout.bounding_client_rect(&p.dom, p.id("first"));
+    let second = p.layout.bounding_client_rect(&p.dom, p.id("second"));
+    assert!(first.height >= 40.0, "rendered legend keeps its height: {first:?}");
+    assert!(second.width > 0.0, "second legend lays out cleanly: {second:?}");
+}
