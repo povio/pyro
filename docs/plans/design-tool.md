@@ -538,10 +538,10 @@ the branch sees exactly the same project.
 ## 6. Architecture
 
 ```
-┌──────────── Tool UI (TypeScript/React) ─────────────┐
+┌──────────── Tool UI (Swift / SwiftUI) ──────────────┐
 │ canvas (pan/zoom, frames) │ layers │ style panel ... │
 └──────────────┬──────────────────────────────────────┘
-               │ typed IPC (commands, events, frame buffers)
+               │ UniFFI bindings (commands, events, frame surfaces)
 ┌──────────────┴─────────── Rust core ────────────────┐
 │ Session: pages (pyro-browser), frames (pyro-render) │
 │ Inspector: selection, boxes, computed/matched styles│
@@ -571,10 +571,20 @@ the branch sees exactly the same project.
 
 ### Shell
 
-- **v1:** Tauri (system webview) hosting the React UI; Pyro linked as a Rust library in the
-  same process. Frames go to the UI through shared memory → WebGL texture.
-- **Later:** Pyro renders the tool UI itself (one engine, one GPU compositor) and replaces the
-  system webview. The React UI code is unchanged; this waits on the engine work below.
+Decided 2026-12-11 (Urban); this replaces the earlier Tauri + React shell.
+
+- **Rust core.** One crate (`crates/pyro-studio`) links Pyro and holds everything that is not
+  a view: the model and its buttons, the store, and the adapters (git, agent, Boards, backend,
+  rendering). It is exposed to Swift through UniFFI: commands as async functions, events as
+  callback interfaces.
+- **Native macOS shell.** A Swift app with a SwiftUI interface. There is no webview. Pyro's
+  frames are drawn natively as Metal layers on the canvas (shared surfaces, no copy through a
+  browser).
+- **The prototype is the reference.** `apps/studio` (React) stays as the clickable
+  specification: its model, stories and tests say what the SwiftUI interface must do. Its
+  model functions and tests are ported to the Rust core; its views are rebuilt in SwiftUI.
+- **Linux later.** Swift's interface kit is macOS-only, so Linux gets its own shell over the
+  same Rust core. Keeping the model and store in Rust is what makes that affordable.
 
 ### Engine work needed (shared with any headed Pyro)
 
@@ -590,8 +600,10 @@ the branch sees exactly the same project.
 
 ### The app
 
-The tool UI is one app (`apps/studio`: React, Vite, TypeScript, Tailwind) with one store. Its
-structure keeps every mode on the same model (details in `apps/studio/AGENTS.md`).
+The prototype is one app (`apps/studio`: React, Vite, TypeScript, Tailwind) with one store. Its
+structure keeps every mode on the same model (details in `apps/studio/AGENTS.md`). The desktop
+app keeps the same layers: model, store and adapters move into the Rust core, and the UI kit,
+shell and modes are rebuilt in SwiftUI.
 
 | Layer | Folder | What it holds |
 |---|---|---|
@@ -613,8 +625,8 @@ the modes consistent:
 - Every change goes through one `change` action. It refuses when the workspace is not editable
   and says what to offer instead: start a branch, open locally, or resume.
 
-Today the adapters are mocks in the browser. The desktop app swaps them for the real thing,
-through the Rust core where Pyro is involved, without changing the UI.
+Today the adapters are mocks in the browser. In the desktop app they are real and live in
+the Rust core.
 
 | Adapter | Today (browser prototype) | Desktop app |
 |---|---|---|
@@ -657,7 +669,7 @@ States, demos, plans and tests are files on its branch, and Backend shows its da
 
 | # | Phase | What it is | Done when |
 |---|-------|------------|-----------|
-| 1 | **Engine spike** | Prove Pyro can drive an interactive canvas, and measure it | A Tauri app opens a Vite React + Tailwind app in 3 Pyro frames (phone, tablet, desktop) on a pan/zoom canvas; click selects, an overlay shows the box; pointer and keyboard reach the page; edit → pixels latency and frame cost are measured against the targets below |
+| 1 | **Engine spike** | Prove Pyro can drive an interactive canvas, and measure it | A Swift app, with the Rust core bound through UniFFI, opens a Vite React + Tailwind app in 3 Pyro frames, drawn as Metal layers, (phone, tablet, desktop) on a pan/zoom canvas; click selects, an overlay shows the box; pointer and keyboard reach the page; edit → pixels latency and frame cost are measured against the targets below |
 | 2 | **Workspaces** | The model on real git: a worktree, dev server and (with Robodev) local database per workspace, the switcher, the buttons of section 2. Includes opening a project from a folder or a GitHub clone | On a real app repo: Start work, and the first edit on base, each create a branch, worktree and dev server; switching keeps unsaved edits and dev servers intact; Save, Share, Sign off, Update from main, Pull, Park, Resume, Open locally and Discard do what section 2 says against GitHub; a conflict is listed in plain words; every mode reads the current workspace and the address names it |
 | 3 | **Inspector** | See what an element is and where it comes from | Layers tree; computed and matched styles with source file:line; box model; spacing guides; select ↔ open in editor (VS Code URL); drag to select several elements |
 | 4 | **Assistant and AI variants** | Claude Code and Codex inside Studio, able to do what the user can | Cmd K with Claude Code or Codex on the user's own account; an action bus shared by UI and agents (every user action is an agent tool); the selection's source as starting point; voice input; an ask runs in the current workspace or as a variant (a child workspace: worktree + dev server + frame); Keep merges it into the parent |
@@ -671,7 +683,6 @@ States, demos, plans and tests are files on its branch, and Backend shows its da
 | 12 | **Backend** | The Robodev backend of the current workspace | For a Robodev-linked project: the branch's schema and pending migrations, data browser, APIs, environments, logs, settings, backups; a migration applied in one workspace leaves every other database untouched; Share creates the preview with the branch's migrations; staging and production are read-only; a Robodev project can be opened or created from Projects |
 | 13 | **Pyro E2E for QA** | Tests in plain words, with runs you can scrub | Plain-word plans (typed or AI-drafted) mapped to Playwright code; a plan library with status; per-step recorded runs with filmstrip scrubbing; replay from snapshots; failure cause and one-click fix (test, app variant, flaky); every run stamped with branch, commit and target |
 | 14 | **Demos and videos** | Walkthroughs that stay current | Demo editor (steps over States, profile and screen jumps, element focus tags, per-language narration, internal notes) and library; live playback with optional spotlight; export to `feature-video` `script.json` with Pyro captures; live motion recordings; one-click and CI re-render |
-| 15 | **Pyro-hosted shell** | One engine for the tool and the app | The tool UI is rendered by Pyro; Tauri is removed |
 
 Engine spike targets:
 
@@ -712,9 +723,9 @@ All by Urban, 2026-12-03 unless a date is given.
 |-------|----------|
 | Product | An ABE, an Agentic Builder Environment, for teams that build apps with agents; not tied to one app template (2026-12-04). Not a website builder: the app's repo is the source of truth. Framework-agnostic core, React + Tailwind first |
 | Storage | Everything is code in the repo. Studio-only files live in `.pyro-studio/`. No Studio cloud, no private database |
-| Repo | Same repo: Pyro Studio lives in the Pyro workspace (for example `crates/pyro-studio` for the Rust core, `apps/studio` for the Tauri app and UI), building against Pyro crates directly |
+| Repo | Same repo: Pyro Studio lives in the Pyro workspace (for example `crates/pyro-studio` for the Rust core, `apps/studio-mac` for the Swift app; `apps/studio` stays as the React prototype), building against Pyro crates directly |
 | Users | Designers and developers, equally: states, tokens and demos, and inspector, write-back and agents, are all first-class |
-| Agents | Users sign in with their own Claude account through Claude Code. Studio checks that the `claude` CLI (and `codex`) is installed and signed in, offers install and sign-in steps if not, and drives the local CLI / SDK. No Povio-billed plan |
+| Agents | 2026-12-11: Studio drives the installed `claude` CLI (and `codex`) and checks that it is installed and has a credential. The supported credential is an Anthropic API key (Claude Console). Studio never shows a claude.ai sign-in of its own: Anthropic does not allow third-party products to offer claude.ai login or subscription rate limits without approval |
 | Demo and variants | 2026-12-04: Tours became the top-level **Demo** mode (Overview · Build · Design · Test · Demo · Backend), with files in `.pyro-studio/demos/`. Variants live on the Design canvas: select anything and make a variant, drawn beside the original; there is no separate Variants view |
 | Assistant | The assistant can do anything the user can, through one action bus. Variants are an assistant skill, not a screen. Voice input. Undo and redo for every command |
 | Modes | Overview · Build · Design · Test, plus Backend for Robodev-linked projects. Product is merged into Build (work items are Povio Boards cards); messaging-first chat; Cmd K spotlight instead of assistant panels. Product diagrams are generated by default, plus freeform. Build is for everyone, terminal and files collapsed by default |
@@ -724,6 +735,7 @@ All by Urban, 2026-12-03 unless a date is given.
 | QA | Pyro E2E: plain-word plans mapped to Playwright code, with runs you can scrub |
 | Video | Both modes: narrated stills with camera moves (`feature-video`) and live motion recordings with a visible pointer (Pyro screencast) |
 | Distribution | Desktop app for power users (signed macOS first, then Linux). No cloud version |
+| Shell | 2026-12-11: a Rust core exposed through UniFFI to a native Swift macOS app with a SwiftUI interface. No Tauri and no webview; the React prototype is the reference, not the shipped UI. The earlier idea that Pyro later renders Studio's own interface is dropped |
 | Plans | Ordered phases, each with a "done when". No time estimates |
 | Workspace model (2026-12-04) | One ticket = one branch = one workspace. Scratch workspaces are allowed. Base is read-only. One local database per workspace. Studio has no server of its own. The prototype is one app with one store and one simulated demo app, structured so that the desktop app swaps adapters |
 
