@@ -439,6 +439,11 @@ pub fn rebind_window(scope: &Scope<'_>, page: Rc<PageDom>) -> JsResult<()> {
     }
     let realm = scope.realm();
     page.register_realm(&realm);
+    if let Some(define) =
+        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
+    {
+        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
+    }
     let names = scope.impure_names();
     page.dom.borrow_mut().set_named_item_hook(Some(Rc::new(move |name: &str| names.announce(name))));
     install_listener_connected_hook(&page);
@@ -518,6 +523,11 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     }
     let realm = scope.realm();
     page.register_realm(&realm);
+    if let Some(define) =
+        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
+    {
+        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
+    }
     // Document named properties (`document.formName`): the engine drops its
     // caches of a name when an element that may be named it appears.
     let names = scope.impure_names();
@@ -560,11 +570,6 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     structured_clone::install(scope, &page, helpers.get_atom("structuredClone")?)?;
     secure_context::hide_if_insecure(scope, &page)?;
     window::apply_compatibility_mode(scope, &page)?;
-    if let Some(define) =
-        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
-    {
-        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
-    }
     if secure_context::secure(scope, &page) {
         cookie_store::exposure::install(scope, false)?;
         fetch_later::install(scope)?;
