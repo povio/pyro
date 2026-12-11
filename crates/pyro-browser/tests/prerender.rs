@@ -146,8 +146,8 @@ fn a_prerendered_page_that_navigates_itself_is_discarded() {
     eval(&t, tab, RULE);
     settle(&mut t);
     let hidden = t.browser.pages.iter().map(|p| p.id).find(|id| *id != tab).unwrap();
-    // The page's own script navigates it (a same-origin URL: still no, after its first commit).
-    eval(&t, hidden, "location.href = 'https://app.test/other'; 'ok'");
+    // The page's own script navigates it cross-origin, discarding the prerender.
+    eval(&t, hidden, "location.href = 'https://other.test/other'; 'ok'");
     settle(&mut t);
     let stats = t.browser.prerender_stats();
     assert_eq!((stats.started, stats.activated, stats.discarded), (1, 0, 1));
@@ -193,13 +193,37 @@ fn a_prerender_that_asked_to_leave_cannot_be_claimed_before_its_discard_runs() {
     // Both navigations are queued before either runs: the prerendered page's own (its gate marks the
     // entry and queues the discard) and the initiator's to the prerendered URL, which runs before that
     // discard did.
-    eval(&t, hidden, "location.href = 'https://app.test/other'; 'ok'");
+    eval(&t, hidden, "location.href = 'https://other.test/other'; 'ok'");
     eval(&t, tab, "location.href = 'https://app.test/next'; 'ok'");
     settle(&mut t);
     let stats = t.browser.prerender_stats();
     assert_eq!((stats.started, stats.activated, stats.discarded), (1, 0, 1));
     assert_eq!(t.browser.pages.len(), 1);
     assert_eq!(eval(&t, tab, "[document.prerendering, location.href].join()"), "false,https://app.test/next");
+}
+
+#[test]
+fn a_prerendered_page_navigating_same_origin_keeps_prerendering_and_activates() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    for url in ["https://app.test/init", "https://app.test/next", "https://app.test/other"] {
+        loader.insert(url, "text/html", "<script>document.addEventListener('prerenderingchange', () => window.__c = (window.__c || 0) + 1);</script>", Duration::ZERO);
+    }
+    t.browser.set_loader(Some(loader));
+    let tab = t.browser.create_page().unwrap();
+    t.browser.navigate(tab, NavigateOpts::address_bar("https://app.test/init")).unwrap();
+    settle(&mut t);
+    eval(&t, tab, RULE);
+    settle(&mut t);
+    let hidden = t.browser.pages.iter().map(|p| p.id).find(|id| *id != tab).unwrap();
+    eval(&t, hidden, "location.href = 'https://app.test/other'; 'ok'");
+    settle(&mut t);
+    assert_eq!(eval(&t, hidden, "[document.prerendering, location.href].join()"), "true,https://app.test/other");
+    eval(&t, tab, "location.href = 'https://app.test/next'; 'ok'");
+    settle(&mut t);
+    let stats = t.browser.prerender_stats();
+    assert_eq!((stats.activated, stats.discarded), (1, 0));
+    assert_eq!(eval(&t, tab, "[document.prerendering, window.__c].join()"), "false,1");
 }
 
 /// A tab showing `init` whose first rendering update ran (only a revealed document has a state to

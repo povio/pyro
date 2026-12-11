@@ -126,6 +126,30 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed> {
                 t.codec = "mp4a.40.2".into();
                 t.description = Bytes::copy_from_slice(asc);
             }
+            (b"soun", b"Opus") => {
+                let dops = child(e.get(28..).ok_or(Error::Invalid)?, b"dOps")?;
+                if dops.len() < 11 || dops[0] != 0 || !(1..=8).contains(&dops[1]) {
+                    return Err(Error::Unsupported);
+                }
+                let channels = dops[1];
+                let pre_skip = u16::from_be_bytes([dops[2], dops[3]]);
+                let rate = u32::from_be_bytes([dops[4], dops[5], dops[6], dops[7]]);
+                let gain = i16::from_be_bytes([dops[8], dops[9]]);
+                let family = dops[10];
+                let mut head = Vec::with_capacity(19 + dops.len().saturating_sub(11));
+                head.extend_from_slice(b"OpusHead");
+                head.push(1);
+                head.push(channels);
+                head.extend_from_slice(&pre_skip.to_le_bytes());
+                head.extend_from_slice(&rate.to_le_bytes());
+                head.extend_from_slice(&gain.to_le_bytes());
+                head.push(family);
+                head.extend_from_slice(&dops[11..]);
+                t.sample_rate = 48_000;
+                t.channels = u32::from(channels);
+                t.codec = "opus".into();
+                t.description = Bytes::from(head);
+            }
             _ => return Err(Error::Unsupported),
         }
         let (duration, size, flags) = defaults.remove(&id).ok_or(Error::Invalid)?;

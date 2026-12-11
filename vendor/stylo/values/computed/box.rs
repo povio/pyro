@@ -20,6 +20,7 @@ use style_traits::{CssWriter, ToCss};
 pub use crate::values::specified::box_::{
     AlignmentBaseline, Appearance, BackfaceVisibility, BaselineSource, BlockEllipsisProp, BoxAlign, BoxCollapse, Continue,
     BoxDirection, BoxOrient, BoxPack, BreakBetween, BreakWithin, Clear, Contain, ContainerName,
+    BlockStepAlign, BlockStepInsert, BlockStepRound,
     WrapFlow, WrapThrough,
     ContainerType, ContentVisibility, DirectionProperty, Display, DominantBaseline, Float,
     ImageOrientation, InterpolateSize, Isolation, ReadingFlow, Speak, MarginTrim, Orient, Overflow, OverflowAnchor, OverscrollBehavior, ViewTransitionGroup, ViewTransitionScope,
@@ -187,7 +188,7 @@ impl ToAnimatedValue for Zoom {
         // A value at or below zero (an extrapolated zoom) computes to 1, as `zoom: 0` does, not to the
         // `document` keyword that `0` stands for (WPT css-viewport `animations/zoom-interpolation`).
         let n = animated.max(0.0);
-        if n == 0.0 { Zoom::ONE } else { Zoom(n) }
+        if n <= 1e-6 { Zoom::ONE } else { Zoom(n) }
     }
 }
 

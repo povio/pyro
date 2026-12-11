@@ -83,7 +83,19 @@ pub fn parse(raw: &str, current: [f32; 4]) -> Option<CanvasColor> {
 
 /// [`parse`] with the components in `space` (a canvas's color space).
 pub fn parse_in(raw: &str, current: [f32; 4], space: Space) -> Option<CanvasColor> {
-    let color = absolute(raw.trim_matches(|c: char| c.is_ascii_whitespace()), current)?;
+    parse_in_with_style(raw, current, space, None, None)
+}
+
+/// [`parse_in`] with an element's computed style and viewport (resolving `AccentColor`,
+/// `AccentColorText`, and `color-scheme` against the canvas element).
+pub fn parse_in_with_style(
+    raw: &str,
+    current: [f32; 4],
+    space: Space,
+    style: Option<&style::properties::ComputedValues>,
+    viewport: Option<&crate::media::Viewport>,
+) -> Option<CanvasColor> {
+    let color = absolute_with_style(raw.trim_matches(|c: char| c.is_ascii_whitespace()), current, style, viewport)?;
     Some(CanvasColor { css: serialize(&color), rgba: components(&color, space), legacy: color.is_legacy_syntax() })
 }
 
@@ -118,6 +130,24 @@ pub fn convert_pixels(pixels: &mut [u8], from: Space, to: Space) {
     }
 }
 
+/// Converts straight RGBA `f32` pixels in-place between color spaces.
+pub fn convert_float_pixels(pixels: &mut [f32], from: Space, to: Space) {
+    if from == to {
+        return;
+    }
+    for p in pixels.chunks_exact_mut(4) {
+        let mut rgb = [p[0], p[1], p[2]].map(|v| if from.encoded() { to_linear(v) } else { v });
+        if from.p3() != to.p3() {
+            let m = if from.p3() { &P3_TO_SRGB } else { &SRGB_TO_P3 };
+            rgb = [0usize, 1, 2].map(|i| m[i][0] * rgb[0] + m[i][1] * rgb[1] + m[i][2] * rgb[2]);
+        }
+        for (out, v) in p[..3].iter_mut().zip(rgb) {
+            let v = v.clamp(0.0, 1.0);
+            *out = if to.encoded() { from_linear(v) } else { v };
+        }
+    }
+}
+
 /// Linear-light sRGB to linear-light Display P3 (CSS Color 4 matrices, D65).
 const SRGB_TO_P3: [[f32; 3]; 3] =
     [[0.822_462_1, 0.177_538, 0.0], [0.033_194_2, 0.966_805_8, 0.0], [0.017_082_7, 0.072_397_4, 0.910_519_9]];
@@ -136,7 +166,7 @@ fn to_linear(v: f32) -> f32 {
     }
 }
 
-fn from_linear(v: f32) -> f32 {
+pub fn from_linear(v: f32) -> f32 {
     if v <= 0.003_130_8 {
         v * 12.92
     } else {
@@ -144,7 +174,12 @@ fn from_linear(v: f32) -> f32 {
     }
 }
 
-fn absolute(raw: &str, current: [f32; 4]) -> Option<AbsoluteColor> {
+fn absolute_with_style(
+    raw: &str,
+    current: [f32; 4],
+    style: Option<&style::properties::ComputedValues>,
+    viewport: Option<&crate::media::Viewport>,
+) -> Option<AbsoluteColor> {
     crate::stylo::enable_features();
     let url = UrlExtraData(Arc::new(url::Url::parse("about:blank").ok()?));
     let context = style::parser::ParserContext::new(
@@ -159,18 +194,24 @@ fn absolute(raw: &str, current: [f32; 4]) -> Option<AbsoluteColor> {
         Default::default(),
     );
     use style::values::specified::Color;
-    let computed = match Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), None) {
-        Ok(computed) => computed,
-        // System colors and `light-dark()` compute only against a device. Font-relative lengths
-        // and `random()` / tree-counting functions depend on a style context, which a canvas
-        // color does not have (HTML: an OffscreenCanvas has none; an element canvas's em
-        // resolved against the default device before): such a color is invalid (WPT
-        // 2d.fillStyle.parse.invalid.no-context.em-*, random-*).
-        Err(()) if !needs_style_context(raw) => {
-            let device = crate::picture::sizes_device(&crate::media::Viewport::default());
-            Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), Some(&device)).ok()?
+    let computed = if let Some(s) = style.filter(|_| !needs_style_context(raw)) {
+        let default_vp = crate::media::Viewport::default();
+        let device = crate::picture::sizes_device(viewport.unwrap_or(&default_vp));
+        Color::parse_and_compute_with_style(&context, &mut cssparser::Parser::new(raw), &device, Some(s)).ok()?
+    } else {
+        match Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), None) {
+            Ok(computed) => computed,
+            // System colors and `light-dark()` compute only against a device. Font-relative lengths
+            // and `random()` / tree-counting functions depend on a style context, which a canvas
+            // color does not have (HTML: an OffscreenCanvas has none; an element canvas's em
+            // resolved against the default device before): such a color is invalid (WPT
+            // 2d.fillStyle.parse.invalid.no-context.em-*, random-*).
+            Err(()) if !needs_style_context(raw) => {
+                let device = crate::picture::sizes_device(&crate::media::Viewport::default());
+                Color::parse_and_compute(&context, &mut cssparser::Parser::new(raw), Some(&device)).ok()?
+            }
+            Err(()) => return None,
         }
-        Err(()) => return None,
     };
     let [r, g, b, a] = current;
     Some(computed.resolve_to_absolute(&AbsoluteColor::srgb_legacy((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8, a)))
@@ -218,7 +259,14 @@ fn srgb(color: &AbsoluteColor) -> [f32; 4] {
 }
 
 fn components(color: &AbsoluteColor, space: Space) -> [f32; 4] {
-    let c = color.to_color_space(space.stylo());
+    let target = space.stylo();
+    let mut c = color.to_color_space(target);
+    let in_gamut = [c.c0(), c.c1(), c.c2()]
+        .into_iter()
+        .all(|v| v.unwrap_or(0.0) >= 0.0 && v.unwrap_or(0.0) <= 1.0);
+    if !in_gamut {
+        c = color.gamut_map_binary_search(target);
+    }
     let unit = |v: Option<f32>| v.unwrap_or(0.0).clamp(0.0, 1.0);
     [unit(c.c0()), unit(c.c1()), unit(c.c2()), unit(color.alpha())]
 }

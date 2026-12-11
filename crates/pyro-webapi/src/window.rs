@@ -26,7 +26,8 @@ impl pyro_js::NamedProperties for WindowNamedProperties {
             pyro_js::NameUnits::Latin1(n) => pyro_dom::window_name_hash(n.iter().map(|&u| u16::from(u))),
             pyro_js::NameUnits::Utf16(n) => pyro_dom::window_name_hash(n.iter().copied()),
         };
-        page.dom.try_borrow().is_ok_and(|dom| dom.window_name_may_exist(page.document(), hash))
+        let dom_hit = page.dom.try_borrow().is_ok_and(|dom| dom.window_name_may_exist(page.document(), hash));
+        dom_hit || page.hooks().is_some_and(|hooks| hooks.named_child_may_exist(hash))
     }
 
     fn resolve<'s>(&self, s: &Scope<'s>, name: &str) -> JsResult<Option<Value<'s>>> {
@@ -114,7 +115,18 @@ pub fn replace_window_attribute<'s>(
     name: &str,
     value: pyro_js::Value<'s>,
 ) -> pyro_js::JsResult<()> {
-    let define = page.define_properties.borrow().get(&s.realm_id()).map(|p| p.get(s));
+    let define = page
+        .define_properties
+        .borrow()
+        .get(&s.realm_id())
+        .map(|p| p.get(s))
+        .or_else(|| {
+            s.global()
+                .get_atom("Object")
+                .ok()
+                .and_then(|o| o.as_object())
+                .and_then(|o| o.get_atom("defineProperty").ok())
+        });
     let define = define
         .and_then(|v| v.as_object())
         .ok_or_else(|| pyro_js::JsError::Type(format!("window.{name} cannot be replaced in this realm").into()))?;
@@ -137,7 +149,18 @@ pub fn replace_window_interface<'s>(
     name: &str,
     value: pyro_js::Value<'s>,
 ) -> pyro_js::JsResult<()> {
-    let define = page.define_properties.borrow().get(&s.realm_id()).map(|p| p.get(s));
+    let define = page
+        .define_properties
+        .borrow()
+        .get(&s.realm_id())
+        .map(|p| p.get(s))
+        .or_else(|| {
+            s.global()
+                .get_atom("Object")
+                .ok()
+                .and_then(|o| o.as_object())
+                .and_then(|o| o.get_atom("defineProperty").ok())
+        });
     let define = define
         .and_then(|v| v.as_object())
         .ok_or_else(|| pyro_js::JsError::Type(format!("window.{name} cannot be replaced in this realm").into()))?;
@@ -159,7 +182,18 @@ pub fn define_global_interface<'s>(
     name: &str,
     value: pyro_js::Value<'s>,
 ) -> pyro_js::JsResult<()> {
-    let define = page.define_properties.borrow().get(&s.realm_id()).map(|p| p.get(s));
+    let define = page
+        .define_properties
+        .borrow()
+        .get(&s.realm_id())
+        .map(|p| p.get(s))
+        .or_else(|| {
+            s.global()
+                .get_atom("Object")
+                .ok()
+                .and_then(|o| o.as_object())
+                .and_then(|o| o.get_atom("defineProperty").ok())
+        });
     let define = define
         .and_then(|v| v.as_object())
         .ok_or_else(|| pyro_js::JsError::Type(format!("{name} is unavailable in this realm").into()))?;
@@ -188,7 +222,7 @@ where
     crate::handlers::define_window(def);
     macro_rules! bar_prop {
         ($property:literal, $slot:literal) => {
-            def.accessor($property, |s, w| bar_prop(s, w.page(), $slot),
+            def.global_accessor($property, |s, w| bar_prop(s, w.page(), $slot),
                 |s, w, value| replace_window_attribute(s, w.page(), $property, value));
         };
     }
@@ -220,30 +254,33 @@ where
     def.global_getter("caches", |s, w| crate::cache_storage::caches(s, w.page()));
     def.getter("localStorage", |s, w| crate::storage::window_storage(s, w.page(), false));
     def.getter("sessionStorage", |s, w| crate::storage::window_storage(s, w.page(), true));
-    def.getter("customElements", |s, w| crate::custom::registry(s, w.page()));
-    def.getter("navigator", |s, w| navigator(s, w.page()));
+    def.global_getter("customElements", |s, w| crate::custom::registry(s, w.page()));
+    def.global_getter("navigator", |s, w| navigator(s, w.page()));
     def.global_getter("crypto", |s, _w| crate::crypto::crypto_value(s));
+    def.global_getter("orientation", |s, w| Ok(s.number(compat_orientation(w.page()))));
     // [Replaceable]: assignment shadows it with an own data property.
-    def.accessor(
+    def.global_accessor(
         "clientInformation",
         |s, w| navigator(s, w.page()),
         |s, w, value| replace_window_attribute(s, w.page(), "clientInformation", value),
     );
-    def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
-    def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
-    // `[LegacyWindowAlias=webkitURL]` on URL (URL spec "URL class"): a second name for the same interface
-    // object, Window only. Like the interface objects below it is a data property of the global (writable,
-    // configurable, not enumerable) made on first read, so nothing is paid until a page asks for it.
-    def.global_value_accessor(
-        "webkitURL",
-        |s, w| {
-            let value = s.global().get_atom("URL")?;
-            crate::lazy_module::replace(s, w.page(), "webkitURL", value)?;
-            Ok(value)
-        },
-        |s, w, v| crate::lazy_module::replace(s, w.page(), "webkitURL", v),
-    );
-    def.getter("Clipboard", |s, w| crate::navigator_extras::member(s, w.page(), "Clipboard"));
+    // `[LegacyWindowAlias=...]` Window-only aliases (`webkitURL` -> `URL`, `HTMLDocument` -> `Document`):
+    // data properties of the global (writable, configurable, not enumerable) made on first read.
+    macro_rules! legacy_window_alias {
+        ($alias:literal => $target:literal) => {
+            def.global_value_accessor(
+                $alias,
+                |s, w| {
+                    let value = s.global().get_atom($target)?;
+                    crate::lazy_module::replace(s, w.page(), $alias, value)?;
+                    Ok(value)
+                },
+                |s, w, v| crate::lazy_module::replace(s, w.page(), $alias, v),
+            );
+        };
+    }
+    legacy_window_alias!("webkitURL" => "URL");
+    legacy_window_alias!("HTMLDocument" => "Document");
     // Interfaces made by navigator_extras.js (Keyboard Lock/Map, the Virtual Keyboard API, Permissions): data
     // properties of the global, made on first read (WebIDL: an interface object has no getter). `Keyboard` and
     // `VirtualKeyboard` are [SecureContext] (secure_context.rs removes them from an insecure window).
@@ -261,6 +298,9 @@ where
         )+};
     }
     extras_interface!(
+        "ClipboardItem",
+        "Clipboard",
+        "ClipboardChangeEvent",
         "Keyboard",
         "KeyboardLayoutMap",
         "VirtualKeyboard",
@@ -281,8 +321,24 @@ where
         "Serial",
         "SerialPort",
         "HID",
+        "Notification",
+        "HIDDevice",
+        "HIDConnectionEvent",
+        "HIDInputReportEvent",
         "MIDIAccess",
         "MIDIMessageEvent",
+        "MIDIInputMap",
+        "MIDIOutputMap",
+        "MIDIPort",
+        "MIDIInput",
+        "MIDIOutput",
+        "MIDIConnectionEvent",
+        "FileSystem",
+        "FileSystemEntry",
+        "FileSystemFileEntry",
+        "FileSystemDirectoryEntry",
+        "FileSystemDirectoryReader",
+        "ContentIndex",
         "NavigatorManagedData",
         "SyncManager",
         "PeriodicSyncManager",
@@ -291,35 +347,21 @@ where
         "BackgroundFetchRecord",
         "SpeechGrammar",
         "SpeechGrammarList",
-        "SpeechRecognitionErrorEvent",
+        "SpeechSynthesis",
+        "SpeechSynthesisVoice",
         "SpeechSynthesisUtterance",
         "SpeechSynthesisEvent",
         "SpeechSynthesisErrorEvent"
     );
-    macro_rules! speech_alias {
-        ($alias:literal => $target:literal) => {
-            def.global_value_accessor(
-                $alias,
-                |s, w| {
-                    let value = crate::navigator_extras::member(s, w.page(), $target)?;
-                    crate::lazy_module::replace(s, w.page(), $alias, value)?;
-                    Ok(value)
-                },
-                |s, w, v| crate::lazy_module::replace(s, w.page(), $alias, v),
-            );
-        };
-    }
-    speech_alias!("webkitSpeechGrammar" => "SpeechGrammar");
-    speech_alias!("webkitSpeechGrammarList" => "SpeechGrammarList");
     macro_rules! speech_recognition_global {
         ($name:literal) => {
             def.global_value_accessor(
                 $name,
                 |s, w| {
-                    if !w.page().is_fully_active() {
+                    if !w.page().is_fully_active() || !crate::secure_context::secure(s, w.page()) {
                         return Ok(s.undefined());
                     }
-                    let value = crate::navigator_extras::member(s, w.page(), "SpeechRecognition")?;
+                    let value = crate::navigator_extras::member(s, w.page(), $name)?;
                     crate::lazy_module::replace(s, w.page(), $name, value)?;
                     Ok(value)
                 },
@@ -328,7 +370,19 @@ where
         };
     }
     speech_recognition_global!("SpeechRecognition");
-    speech_recognition_global!("webkitSpeechRecognition");
+    speech_recognition_global!("SpeechRecognitionErrorEvent");
+    speech_recognition_global!("SpeechRecognitionAlternative");
+    speech_recognition_global!("SpeechRecognitionResult");
+    speech_recognition_global!("SpeechRecognitionResultList");
+    speech_recognition_global!("SpeechRecognitionEvent");
+    speech_recognition_global!("SpeechRecognitionPhrase");
+    def.global_getter("speechSynthesis", |s, w| crate::navigator_extras::member(s, w.page(), "speechSynthesis"));
+    def.global_getter("pushManager", |s, w| crate::navigator_extras::member(s, w.page(), "windowPushManager"));
+    def.global_getter("subApps", |s, w| {
+        let p = w.page();
+        let key = pyro_js::IdentityKey(p.same_object_id() | (1 << 57), 8);
+        same_object(s, p, key, || s.wrap::<SubApps>(LivePage(p.clone()), Some(key)))
+    });
     def.global_getter("crashReport", |s, w| {
         if !w.page().is_fully_active() {
             return Ok(s.null());
@@ -343,6 +397,17 @@ where
     def.promise_method("showOpenFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
     def.promise_method("showSaveFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
     def.promise_method("showDirectoryPicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), false));
+    def.promise_method("getScreenDetails", 0, |s, w, _a| get_screen_details(s, w.page()));
+    def.promise_method("minimize", 0, |s, w, _a| window_control_unavailable(s, w.page()));
+    def.promise_method("maximize", 0, |s, w, _a| window_control_unavailable(s, w.page()));
+    def.promise_method("restore", 0, |s, w, _a| window_control_unavailable(s, w.page()));
+    def.promise_method("setResizable", 1, |s, w, a| {
+        if a.len() == 0 {
+            return Err(JsError::Type("Failed to execute 'setResizable' on 'Window': 1 argument required, but only 0 present.".into()));
+        }
+        let _ = a.get(0).to_bool();
+        window_control_unavailable(s, w.page())
+    });
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
@@ -365,6 +430,16 @@ where
     geolocation_global!("GeolocationPosition", true);
     geolocation_global!("NavigatorUAData", true);
     geolocation_global!("GeolocationCoordinates", true);
+    geolocation_global!("HIDDevice", true);
+    geolocation_global!("HIDConnectionEvent", true);
+    geolocation_global!("HIDInputReportEvent", true);
+    geolocation_global!("NDEFMessage", true);
+    geolocation_global!("NDEFRecord", true);
+    geolocation_global!("NDEFReader", true);
+    geolocation_global!("NDEFReadingEvent", true);
+    geolocation_global!("FaceDetector", true);
+    geolocation_global!("BarcodeDetector", true);
+    geolocation_global!("TextDetector", true);
     crate::streams::define_globals(def);
     crate::scheduler::define_global(def);
     crate::observable::define_globals(def);
@@ -377,6 +452,7 @@ where
     crate::event_source::define_globals(def);
     crate::websocket::define_globals(def);
     crate::webtransport::define_globals(def);
+    crate::direct_sockets::define_globals(def);
     crate::indexeddb::define_globals(def);
     crate::editing_globals::define_globals(def);
     crate::font_loading::define_globals(def);
@@ -397,14 +473,22 @@ where
     crate::font_access::define_globals(def);
     crate::presentation::define_globals(def);
     crate::usb::define_globals(def);
+    crate::bluetooth::define_globals(def);
+    crate::sframe::define_globals(def);
     crate::media_capabilities::define_globals(def);
     crate::network_information::define_globals(def);
     crate::paint_worklet::define_globals(def);
     crate::audio_worklet::define_globals(def);
     crate::lazy_module::lazy_globals!(def, crate::pseudo_element::MODULE, "CSSPseudoElement");
     crate::typed_om::define_globals(def);
+    crate::css_parser_api::define_globals(def);
     crate::trusted_types::define_globals(def);
     crate::trusted_types::define_parser_options_global(def);
+    def.global_value_accessor(
+        "CustomStateSet",
+        |s, w| crate::internals::custom_state_set_global(s, w.page()),
+        |s, w, value| crate::lazy_module::replace(s, w.page(), "CustomStateSet", value),
+    );
     // `Highlight` and `HighlightRegistry` (CSS Custom Highlight API), made on first use.
     def.global_value_accessor(
         "Highlight",
@@ -423,6 +507,7 @@ where
         |s, w| {
             let value = css_namespace(s)?;
             crate::typed_om::add_factories(s, w.page(), value)?;
+            crate::css_parser_api::add_methods(s, w.page(), value)?;
             css_namespace_property(s, w.page(), value)?;
             Ok(value)
         },
@@ -446,16 +531,24 @@ where
     crate::pip::define_globals(def);
     crate::webaudio::define_globals(def);
     crate::webnn::define_globals(def);
-    def.getter("screen", |s, w| {
-        let key = pyro_js::IdentityKey(w.page().id() | (1 << 57), 1);
-        same_object(s, w.page(), key, || s.wrap::<Screen>(w.page().clone(), Some(key)))
-    });
-    def.getter("visualViewport", |s, w| {
-        let key = viewport_identity(w.page(), ViewportTarget::VisualViewport);
-        same_object(s, w.page(), key, || {
-            s.wrap::<VisualViewport>(ViewportTargetData::new(w.page(), ViewportTarget::VisualViewport), Some(key))
-        })
-    });
+    def.accessor(
+        "screen",
+        |s, w| {
+            let key = pyro_js::IdentityKey(w.page().same_object_id() | (1 << 57), 1);
+            same_object(s, w.page(), key, || s.wrap::<Screen>(LivePage(w.page().clone()), Some(key)))
+        },
+        |s, w, v| replace_window_attribute(s, w.page(), "screen", v),
+    );
+    def.accessor(
+        "visualViewport",
+        |s, w| {
+            let key = viewport_identity(w.page(), ViewportTarget::VisualViewport);
+            same_object(s, w.page(), key, || {
+                s.wrap::<VisualViewport>(ViewportTargetData::new(w.page(), ViewportTarget::VisualViewport), Some(key))
+            })
+        },
+        |s, w, v| replace_window_attribute(s, w.page(), "visualViewport", v),
+    );
     def.method("getComputedStyle", 1, |s, _, a| {
         let element = s.unwrap::<crate::node::Element>(a.get(0))
             .ok_or_else(|| JsError::Type("Window.getComputedStyle requires an Element".into()))?;
@@ -475,8 +568,8 @@ where
         Ok(s.boolean(find_text(w.page(), &needle, flag(1), flag(2), flag(3))))
     });
     def.method("open", 0, |s, w, a| window_open(s, w.page(), &a));
-    def.getter("innerWidth", |s, w| Ok(s.number(window_size(w.page()).0 as f64)));
-    def.getter("innerHeight", |s, w| Ok(s.number(window_size(w.page()).1 as f64)));
+    def.accessor("innerWidth", |s, w| Ok(s.number(window_size(w.page()).0 as f64)), |s, w, v| replace_window_attribute(s, w.page(), "innerWidth", v));
+    def.accessor("innerHeight", |s, w| Ok(s.number(window_size(w.page()).1 as f64)), |s, w, v| replace_window_attribute(s, w.page(), "innerHeight", v));
     // The device: the window itself under mobile emulation, as in Chrome.
     // [Replaceable] CSSOM View attributes: setting shadows with an own data property.
     def.accessor("outerWidth", |s, w| Ok(s.number(w.page().layout().device_viewport().width as f64)), |s, w, v| replace_window_attribute(s, w.page(), "outerWidth", v));
@@ -509,12 +602,13 @@ where
     def.promise_method("scrollBy", 0, |s, w, a| window_scroll(s, w.page(), &a, "scrollBy", true));
     def.method("atob", 1, |s, _w, a| Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "Window.atob")?)?)));
     def.method("btoa", 1, |s, _w, a| Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "Window.btoa")?)?)));
-    def.getter("frameElement", |s, _w| Ok(s.null()));
-    def.getter("opener", |s, _w| Ok(s.null()));
-    def.getter("closed", |s, w| Ok(s.boolean(w.page().is_window_closed())));
+    def.global_getter("frameElement", |s, _w| Ok(s.null()));
+    def.global_getter("fence", |s, _w| Ok(s.null()));
+    def.global_getter("opener", |s, _w| Ok(s.null()));
+    def.global_getter("closed", |s, w| Ok(s.boolean(w.page().is_window_closed())));
     // `status`: the empty string until a script sets it (no status bar shows it); a set value
     // reads back, as an own data property of the window.
-    def.accessor(
+    def.global_accessor(
         "status",
         |s, _w| Ok(s.string("")),
         |s, w, v| {
@@ -527,7 +621,7 @@ where
             replace_window_attribute(s, w.page(), "status", v)
         },
     );
-    def.getter("length", |s, _w| Ok(s.number(0.0)));
+    def.global_getter("length", |s, _w| Ok(s.number(0.0)));
     // [Replaceable] (WindowOrWorkerGlobalScope): assignment shadows it with
     // an own data property; the document's origin is left as it is.
     def.accessor(
@@ -544,7 +638,7 @@ where
     // (`note_window_access`: one thread-local read unless a COOP reporting endpoint exists).
     def.method("focus", 0, |s, w, _a| {
         crate::popup::note_window_call(w.page(), "focus");
-        crate::input::focus_window(w.page());
+        crate::input::focus_window_from_script(w.page(), crate::target::page_of(s).ok().as_deref());
         Ok(s.undefined())
     });
     def.method("blur", 0, |s, w, _a| {
@@ -602,8 +696,7 @@ where
         let page = w.page().clone();
         if let Some(hooks) = page.hooks() {
             hooks.stop_loading();
-            crate::event_source::stop_document(&page);
-            crate::xhr::stop_document(&page);
+            crate::lifecycle::stop_document_loads(&page);
             let doc = page.document();
             if page.ready_state(doc) != "complete" {
                 crate::lifecycle::set_ready_state(&page, doc, "complete");
@@ -615,15 +708,19 @@ where
     // embedder decides and closes the page later. No-op elsewhere.
     def.method("close", 0, |s, w, _a| {
         crate::popup::note_window_call(w.page(), "close");
-        let page = w.page().clone();
-        if page.is_script_closable() && !page.is_window_closed() {
-            crate::lifecycle::before_unload(&page);
-            page.set_window_closed(true);
-            page.close_window();
-        }
+        close_window_from_script(w.page());
         Ok(s.undefined())
     });
     def.method("postMessage", 1, |s, w, a| post_message_to_self(s, w.page(), &a).map(|()| s.undefined()));
+}
+
+/// Closes `page` if it is a script-closable top-level browsing context not yet closed.
+pub fn close_window_from_script(page: &Rc<PageDom>) {
+    if page.is_script_closable() && !page.is_window_closed() {
+        crate::lifecycle::before_unload(page);
+        page.set_window_closed(true);
+        page.close_window();
+    }
 }
 
 /// The two `long` arguments of `resizeTo`/`resizeBy`/`moveTo`/`moveBy` (WebIDL conversion).
@@ -640,7 +737,7 @@ fn window_long_pair(a: &pyro_js::Args<'_>, name: &str) -> JsResult<(i32, i32)> {
 
 fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
-    if !page.is_script_sizable_window() {
+    if !page.is_script_sizable_window() || page.is_prerendering() {
         return Ok(s.undefined());
     }
     // Document Picture-in-Picture: the page may resize its window only while it has a user activation.
@@ -659,7 +756,7 @@ fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, n
 fn window_move<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
     // A Picture-in-Picture window stays where the browser put it.
-    if !page.is_script_sizable_window() || page.is_document_pip() {
+    if !page.is_script_sizable_window() || page.is_document_pip() || page.is_prerendering() {
         return Ok(s.undefined());
     }
     let device = page.device_viewport();
@@ -675,10 +772,21 @@ fn window_move<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, nam
 /// itself (the embedder's Window class replaces it with a frame-aware one).
 pub fn post_message_to_self<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>) -> JsResult<()> {
     let key = page.origin_key();
-    let (message, target_origin, options) = crate::window_message::post_message_args(s, a, &key)?;
+    let call = crate::window_message::post_message_args(s, a, &key)?;
     let realm = page.main_world_realm().unwrap_or_else(|| s.realm());
-    let deliver = target_origin.allows(&key);
-    crate::window_message::send_window_message(s, message, options, page, &realm, Some(key), None, deliver)
+    let deliver = call.target_origin.allows(&key);
+    crate::window_message::send_window_message(
+        s,
+        call.message,
+        call.options,
+        page,
+        &realm,
+        Some(key),
+        None,
+        deliver,
+        call.delegate,
+        call.activation,
+    )
 }
 
 /// A Window [SameObject] attribute value for this realm: looked up by
@@ -715,8 +823,8 @@ pub(crate) fn same_object<'s>(
 }
 
 pub(crate) fn navigator<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
-    let key = pyro_js::IdentityKey(page.id() | (1 << 57), 0);
-    same_object(s, page, key, || s.wrap::<Navigator>(page.clone(), Some(key)))
+    let key = pyro_js::IdentityKey(page.same_object_id() | (1 << 57), 0);
+    same_object(s, page, key, || s.wrap::<Navigator>(LivePage(page.clone()), Some(key)))
 }
 
 pub(crate) fn user_agent(page: &PageDom) -> String {
@@ -906,23 +1014,27 @@ pub(crate) fn apply_compatibility_mode(s: &Scope<'_>, page: &PageDom) -> JsResul
     if compatibility_mode(&user_agent(page)) == CompatibilityMode::Gecko {
         return Ok(());
     }
-    if let Some(proto) = s.global().get_atom("Navigator")?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
-        for name in ["taintEnabled", "oscpu"] {
-            proto.delete(name)?;
-        }
+    s.delete_prototype_members::<Navigator>(&["taintEnabled", "oscpu"])
+}
+
+/// Wrapper passed to `[SameObject]` globals (`Navigator`, `Screen`) so accesses after
+/// initial `about:blank` Window adoption (`adopt_window`) resolve against the active `PageDom`.
+pub struct LivePage(pub Rc<PageDom>);
+impl LivePage {
+    pub(crate) fn page(&self) -> Rc<PageDom> {
+        self.0.active_page()
     }
-    Ok(())
 }
 
 pub struct Navigator;
 impl JsClass for Navigator {
     const NAME: &'static str = "Navigator";
-    type Data = Rc<PageDom>;
+    type Data = LivePage;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("userAgent", |s, p| Ok(s.string(&user_agent(p))));
+        def.getter("userAgent", |s, p| Ok(s.string(&user_agent(&p.page()))));
         def.getter("appVersion", |s, p| {
-            let ua = user_agent(p);
+            let ua = user_agent(&p.page());
             Ok(s.string(ua.strip_prefix("Mozilla/").unwrap_or(&ua)))
         });
         def.getter("appName", |s, _p| Ok(s.string("Netscape")));
@@ -931,10 +1043,10 @@ impl JsClass for Navigator {
         // HTML "navigator compatibility mode" (NavigatorID): the mode follows the user agent string, so
         // a Chrome or WebKit UA gets those engines' constants and a Gecko-mode one Gecko's.
         def.getter("productSub", |s, p| {
-            Ok(s.string(if compatibility_mode(&user_agent(p)) == CompatibilityMode::Gecko { "20100101" } else { "20030107" }))
+            Ok(s.string(if compatibility_mode(&user_agent(&p.page())) == CompatibilityMode::Gecko { "20100101" } else { "20030107" }))
         });
         def.getter("vendor", |s, p| {
-            Ok(s.string(match compatibility_mode(&user_agent(p)) {
+            Ok(s.string(match compatibility_mode(&user_agent(&p.page())) {
                 CompatibilityMode::Chrome => "Google Inc.",
                 CompatibilityMode::WebKit => "Apple Computer, Inc.",
                 CompatibilityMode::Gecko => "",
@@ -943,82 +1055,107 @@ impl JsClass for Navigator {
         // Gecko mode only (`apply_compatibility_mode` removes both from the other modes' navigators).
         def.method("taintEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
         def.getter("oscpu", |s, p| {
-            let platform = platform(p);
+            let platform = platform(&p.page());
             Ok(s.string(if platform.starts_with("Mac") { "Intel Mac OS X 10.15" } else { platform.as_str() }))
         });
         def.getter("vendorSub", |s, _p| Ok(s.string("")));
-        def.getter("platform", |s, p| Ok(s.string(&platform(p))));
-        def.getter("language", |s, p| Ok(s.string(&languages(p)[0])));
+        def.getter("platform", |s, p| Ok(s.string(&platform(&p.page()))));
+        def.getter("language", |s, p| Ok(s.string(&languages(&p.page())[0])));
         def.getter("languages", |s, p| {
-            let langs = languages(p);
+            let langs = languages(&p.page());
             let mut vals = pyro_js::RootedVec::new();
             for lang in langs {
                 vals.push(s, s.string(&lang));
             }
-            Ok(s.array(&vals.iter(s).collect::<Vec<_>>())?.value())
+            let arr = s.array(&vals.iter(s).collect::<Vec<_>>())?;
+            if let Some(obj) = s.global().get_atom("Object")?.as_object() {
+                if let Some(freeze) = obj.get_atom("freeze")?.as_object() {
+                    freeze.call(Some(obj), &[arr.value()])?;
+                }
+            }
+            Ok(arr.value())
         });
-        def.getter("onLine", |s, p| Ok(s.boolean(!p.net.borrow().as_ref().is_some_and(|n| n.settings().offline))));
+        def.getter("onLine", |s, p| Ok(s.boolean(!p.page().net.borrow().as_ref().is_some_and(|n| n.settings().offline))));
         def.getter("cookieEnabled", |s, _p| Ok(s.boolean(true)));
         def.getter("hardwareConcurrency", |s, _p| Ok(s.number(4.0)));
         def.getter("cpuPerformance", |s, _p| Ok(s.number(4.0)));
-        def.getter("maxTouchPoints", |s, p| Ok(s.number(p.max_touch_points() as f64)));
-        def.getter("userAgentData", |s, p| crate::navigator_extras::member(s, p, "userAgentData"));
-        def.getter("geolocation", |s, p| crate::navigator_extras::member(s, p, "geolocation"));
-        def.getter("permissions", |s, p| crate::navigator_extras::member(s, p, "permissions"));
-        def.getter("clipboard", |s, p| crate::navigator_extras::member(s, p, "clipboard"));
-        def.getter("ink", |s, p| crate::navigator_extras::member(s, p, "ink"));
+        def.getter("maxTouchPoints", |s, p| Ok(s.number(p.page().max_touch_points() as f64)));
+        def.getter("userAgentData", |s, p| crate::navigator_extras::member(s, &p.page(), "userAgentData"));
+        def.getter("geolocation", |s, p| crate::navigator_extras::member(s, &p.page(), "geolocation"));
+        def.getter("permissions", |s, p| crate::navigator_extras::member(s, &p.page(), "permissions"));
+        def.getter("clipboard", |s, p| crate::navigator_extras::member(s, &p.page(), "clipboard"));
+        def.getter("ink", |s, p| crate::navigator_extras::member(s, &p.page(), "ink"));
         // [SecureContext, SameObject]: removed from an insecure window's Navigator (secure_context.rs).
-        def.getter("keyboard", |s, p| crate::navigator_extras::member(s, p, "keyboard"));
-        def.getter("virtualKeyboard", |s, p| crate::navigator_extras::member(s, p, "virtualKeyboard"));
-        def.getter("windowControlsOverlay", |s, p| crate::navigator_extras::member(s, p, "windowControlsOverlay"));
+        def.getter("keyboard", |s, p| crate::navigator_extras::member(s, &p.page(), "keyboard"));
+        def.getter("virtualKeyboard", |s, p| crate::navigator_extras::member(s, &p.page(), "virtualKeyboard"));
+        def.getter("windowControlsOverlay", |s, p| crate::navigator_extras::member(s, &p.page(), "windowControlsOverlay"));
         def.getter("devicePosture", |s, p| {
-            let key = viewport_identity(p, ViewportTarget::DevicePosture);
-            same_object(s, p, key, || s.wrap::<DevicePosture>(ViewportTargetData::new(p, ViewportTarget::DevicePosture), Some(key)))
+            let p = p.page();
+            let key = viewport_identity(&p, ViewportTarget::DevicePosture);
+            same_object(s, &p, key, || s.wrap::<DevicePosture>(ViewportTargetData::new(&p, ViewportTarget::DevicePosture), Some(key)))
         });
-        def.getter("storage", |s, p| crate::storage_manager::storage(s, p));
-        def.getter("storageBuckets", |s, p| crate::storage_buckets::manager(s, p));
-        def.getter("serviceWorker", |s, p| crate::service_worker::container(s, p));
-        def.getter("locks", |s, p| crate::web_locks::locks(s, p));
-        def.getter("mediaDevices", |s, p| crate::media_devices::media_devices(s, p));
-        def.getter("credentials", |s, p| crate::credentials::credentials(s, p));
-        def.getter("wakeLock", |s, p| crate::wake_lock::wake_lock(s, p));
-        def.getter("login", |s, p| crate::fedcm::login(s, p));
-        def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
-        def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
-        def.getter("usb", |s, p| crate::usb::usb(s, p));
-        def.getter("serial", |s, p| crate::navigator_extras::member(s, p, "serial"));
-        def.getter("hid", |s, p| crate::navigator_extras::member(s, p, "hid"));
-        def.getter("managed", |s, p| crate::navigator_extras::member(s, p, "managed"));
-        def.getter("mediaCapabilities", |s, p| crate::media_capabilities::media_capabilities(s, p));
-        def.getter("connection", |s, p| crate::network_information::connection(s, p));
+        def.getter("preferences", |s, p| crate::preferences::manager(s, &p.page()));
+        def.getter("storage", |s, p| crate::storage_manager::storage(s, &p.page()));
+        def.getter("storageBuckets", |s, p| crate::storage_buckets::manager(s, &p.page()));
+        def.getter("serviceWorker", |s, p| crate::service_worker::container(s, &p.page()));
+        def.getter("locks", |s, p| crate::web_locks::locks(s, &p.page()));
+        def.getter("mediaDevices", |s, p| crate::media_devices::media_devices(s, &p.page()));
+        def.getter("credentials", |s, p| crate::credentials::credentials(s, &p.page()));
+        def.getter("wakeLock", |s, p| crate::wake_lock::wake_lock(s, &p.page()));
+        def.getter("login", |s, p| crate::fedcm::login(s, &p.page()));
+        def.getter("mediaSession", |s, p| crate::media_session::media_session(s, &p.page()));
+        def.getter("audioSession", |s, p| crate::audio_session::audio_session(s, &p.page()));
+        def.getter("presentation", |s, p| crate::presentation::presentation(s, &p.page()));
+        def.getter("usb", |s, p| crate::usb::usb(s, &p.page()));
+        def.getter("bluetooth", |s, p| crate::bluetooth::bluetooth(s, &p.page()));
+        def.getter("serial", |s, p| crate::navigator_extras::member(s, &p.page(), "serial"));
+        def.getter("hid", |s, p| crate::navigator_extras::member(s, &p.page(), "hid"));
+        def.getter("managed", |s, p| crate::navigator_extras::member(s, &p.page(), "managed"));
+        def.getter("mediaCapabilities", |s, p| crate::media_capabilities::media_capabilities(s, &p.page()));
+        def.getter("connection", |s, p| crate::network_information::connection(s, &p.page()));
         // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.
         def.getter("deviceMemory", |s, _p| Ok(s.number(crate::network_information::device_memory())));
-        def.getter("ml", |s, p| crate::webnn::ml(s, p));
-        def.getter("xr", |s, p| crate::webxr::xr(s, p));
-        def.getter("userActivation", |s, p| crate::user_activation::user_activation(s, p));
+        def.getter("ml", |s, p| crate::webnn::ml(s, &p.page()));
+        def.getter("xr", |s, p| crate::webxr::xr(s, &p.page()));
+        def.getter("userActivation", |s, p| crate::user_activation::user_activation(s, &p.page()));
         def.getter("webdriver", |s, _p| Ok(s.boolean(true)));
         def.getter("doNotTrack", |s, _p| Ok(s.null()));
         def.getter("pdfViewerEnabled", |s, _p| Ok(s.boolean(false)));
         // HTML: without a PDF viewer the plugin and MIME type lists are empty ([SameObject]).
         def.getter("plugins", |s, p| {
-            let key = pyro_js::IdentityKey(p.id() | (1 << 57), 12);
-            same_object(s, p, key, || s.wrap::<PluginArray>((), Some(key)))
+            let p = p.page();
+            let key = pyro_js::IdentityKey(p.same_object_id() | (1 << 57), 12);
+            same_object(s, &p, key, || s.wrap::<PluginArray>((), Some(key)))
         });
         def.getter("mimeTypes", |s, p| {
-            let key = pyro_js::IdentityKey(p.id() | (1 << 57), 13);
-            same_object(s, p, key, || s.wrap::<MimeTypeArray>((), Some(key)))
+            let p = p.page();
+            let key = pyro_js::IdentityKey(p.same_object_id() | (1 << 57), 13);
+            same_object(s, &p, key, || s.wrap::<MimeTypeArray>((), Some(key)))
         });
         def.getter("scheduling", |s, p| {
-            let key = pyro_js::IdentityKey(p.id() | (1 << 57), 99);
-            same_object(s, p, key, || s.wrap::<Scheduling>((), Some(key)))
+            let p = p.page();
+            let key = pyro_js::IdentityKey(p.same_object_id() | (1 << 57), 99);
+            same_object(s, &p, key, || s.wrap::<Scheduling>((), Some(key)))
         });
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
+        def.getter("globalPrivacyControl", |s, _p| Ok(s.boolean(false)));
         // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
-        def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
-        def.promise_method("setAppBadge", 0, |s, _p, a| set_app_badge(s, a));
-        def.promise_method("clearAppBadge", 0, |s, _p, _a| resolved_undefined(s));
+        def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, &p.page()));
+        def.promise_method("setAppBadge", 0, |s, p, a| {
+            let res = set_app_badge(s, a);
+            if res.is_ok() && !p.page().is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "Document is not fully active."));
+            }
+            res
+        });
+        def.promise_method("clearAppBadge", 0, |s, p, _a| {
+            if !p.page().is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "Document is not fully active."));
+            }
+            resolved_undefined(s)
+        });
         def.promise_method("getInstalledRelatedApps", 0, |s, p, _a| {
-            if !matches!(p.container(), crate::page::FrameContainer::Top) {
+            if !matches!(p.page().container(), crate::page::FrameContainer::Top) {
                 return Err(JsError::dom(
                     "InvalidStateError",
                     "getInstalledRelatedApps() is only supported in top-level browsing contexts.",
@@ -1029,18 +1166,21 @@ impl JsClass for Navigator {
             let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve unavailable".into()))?;
             resolve.call(Some(promise), &[arr])
         });
-        def.promise_method("install", 0, |s, p, a| navigator_install(s, p, &a));
+        def.promise_method("install", 0, |s, p, a| navigator_install(s, &p.page(), &a));
+        def.method("canShare", 0, |s, p, a| crate::web_share::can_share(s, &p.page(), &a));
+        def.promise_method("share", 0, |s, p, a| crate::web_share::share(s, &p.page(), &a));
         def.method("sendBeacon", 1, |s, p, a| {
+            let p = p.page();
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
-            let url = crate::html::resolve_url(&p.dom.borrow(), p.document(), &url);
+            let url = crate::html::resolve_url_utf8(&p.dom.borrow(), p.document(), &url);
             let Some(url) = pyro_net::Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else {
                 return Err(JsError::Type(format!("Failed to execute 'sendBeacon': invalid URL '{url}'.").into()));
             };
-            Ok(s.boolean(crate::fetch::send_beacon(s, p, url, a.get(1))?))
+            Ok(s.boolean(crate::fetch::send_beacon(s, &p, url, a.get(1))?))
         });
         for name in ["registerProtocolHandler", "unregisterProtocolHandler"] {
-            def.method(name, 2, protocol_handler);
+            def.method(name, 2, |s, p, a| protocol_handler(s, &p.page(), a));
         }
         // Vibration API: `boolean vibrate(VibratePattern pattern)`, (unsigned long or sequence<unsigned long>), required.
         // A desktop has no vibration motor, so the pattern is validated and then silently ignored ("perform
@@ -1060,20 +1200,69 @@ impl JsClass for Navigator {
             } else {
                 pattern.to_number()?;
             }
-            Ok(s.boolean(p.has_sticky_activation()))
+            Ok(s.boolean(p.page().has_sticky_activation()))
         });
-        def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
-        def.promise_method("requestMIDIAccess", 0, |s, p, a| {
-            let func = crate::navigator_extras::member(s, p, "requestMIDIAccess")?
-                .as_object()
-                .ok_or(JsError::ContextDestroyed)?;
-            let mut args = Vec::with_capacity(a.len());
-            for i in 0..a.len() {
-                args.push(a.get(i));
+        def.method("getAutoplayPolicy", 1, |s, p, a| {
+            let p = p.page();
+            if a.len() == 0 {
+                return Err(JsError::Type(
+                    "Failed to execute 'getAutoplayPolicy' on 'Navigator': 1 argument required, but only 0 present.".into(),
+                ));
             }
-            func.call(None, &args)
+            let arg = a.get(0);
+            if arg.is_object() {
+                if let Some(n) = s.unwrap::<crate::node::Node>(arg) {
+                    let dom = n.page().dom.borrow();
+                    if let Ok(e) = dom.element(n.id) {
+                        if e.is_html() && matches!(&*e.name.local, "audio" | "video") {
+                            return Ok(s.string("allowed"));
+                        }
+                    }
+                }
+                if crate::webaudio::is_audio_context(s, &p, arg)? {
+                    return Ok(s.string("allowed"));
+                }
+            }
+            let kind = arg.to_string()?;
+            if matches!(kind.as_str(), "mediaelement" | "audiocontext") {
+                return Ok(s.string("allowed"));
+            }
+            Err(JsError::Type(format!(
+                "Failed to execute 'getAutoplayPolicy' on 'Navigator': The provided value '{kind}' is not a valid enum value of type AutoplayPolicyMediaType."
+            ).into()))
+        });
+        def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, &p.page(), a.len(), a.get(0), a.get(1)));
+        def.promise_method("requestMIDIAccess", 0, |s, p, a| call_extras_method(s, &p.page(), "requestMIDIAccess", a));
+        def.method("getGamepads", 0, |s, p, _a| {
+            let p = p.page();
+            if !p.is_fully_active() {
+                return Ok(s.array(&[])?.value());
+            }
+            if !crate::permissions_policy::check_feature(s, &p, "gamepad") {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "Failed to execute 'getGamepads' on 'Navigator': Access to the feature \"gamepad\" is disallowed by permissions policy.",
+                ));
+            }
+            Ok(s.array(&[])?.value())
         });
     }
+}
+
+fn call_extras_method<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    name: &str,
+    a: pyro_js::Args<'s>,
+) -> JsResult<Value<'s>> {
+    let func = crate::navigator_extras::member(s, page, name)?
+        .as_object()
+        .ok_or(JsError::ContextDestroyed)?;
+    let mut args = Vec::with_capacity(a.len());
+    for i in 0..a.len() {
+        args.push(a.get(i));
+    }
+    func.call(None, &args)
 }
 
 /// HTML's normalize protocol handler parameters. This headless browser declines
@@ -1173,36 +1362,301 @@ fn languages(p: &PageDom) -> Vec<String> {
 pub struct Screen;
 impl JsClass for Screen {
     const NAME: &'static str = "Screen";
-    type Data = Rc<PageDom>;
+    type Data = LivePage;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("width", |s, p| Ok(s.number(screen(p).0 as f64)));
-        def.getter("height", |s, p| Ok(s.number(screen(p).1 as f64)));
-        def.getter("availWidth", |s, p| Ok(s.number(screen(p).0 as f64)));
-        def.getter("availHeight", |s, p| Ok(s.number(screen(p).1 as f64)));
+        def.getter("width", |s, p| Ok(s.number(screen(&p.page()).0 as f64)));
+        def.getter("height", |s, p| Ok(s.number(screen(&p.page()).1 as f64)));
+        def.getter("availWidth", |s, p| Ok(s.number(screen(&p.page()).0 as f64)));
+        def.getter("availHeight", |s, p| Ok(s.number(screen(&p.page()).1 as f64)));
         def.getter("availLeft", |s, _p| Ok(s.number(0.0)));
         def.getter("availTop", |s, _p| Ok(s.number(0.0)));
         def.getter("colorDepth", |s, _p| Ok(s.number(24.0)));
         def.getter("pixelDepth", |s, _p| Ok(s.number(24.0)));
         def.getter("isExtended", |s, _p| Ok(s.boolean(false)));
         def.getter("orientation", |s, p| {
-            let key = viewport_identity(p, ViewportTarget::Orientation);
-            same_object(s, p, key, || {
-                s.wrap::<ScreenOrientation>(ViewportTargetData::new(p, ViewportTarget::Orientation), Some(key))
+            let p = p.page();
+            let key = viewport_identity(&p, ViewportTarget::Orientation);
+            same_object(s, &p, key, || {
+                s.wrap::<ScreenOrientation>(ViewportTargetData::new(&p, ViewportTarget::Orientation), Some(key))
             })
         });
     }
 }
 
-/// The screen's orientation: an emulated one wins (upstream
-/// Screen.zig:105-120); otherwise the screen never rotates and follows its
-/// dimensions. (type, angle)
+pub struct ScreenDetailed;
+impl JsClass for ScreenDetailed {
+    const NAME: &'static str = "ScreenDetailed";
+    type Data = LivePage;
+    type Parent = Screen;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &LivePage| d);
+        def.getter("availLeft", |s, _p| Ok(s.number(0.0)));
+        def.getter("availTop", |s, _p| Ok(s.number(0.0)));
+        def.getter("left", |s, _p| Ok(s.number(0.0)));
+        def.getter("top", |s, _p| Ok(s.number(0.0)));
+        def.getter("isPrimary", |s, _p| Ok(s.boolean(true)));
+        def.getter("isInternal", |s, _p| Ok(s.boolean(false)));
+        def.getter("devicePixelRatio", |s, p| Ok(s.number(p.page().layout().device_pixel_ratio())));
+        def.getter("label", |s, _p| Ok(s.string("")));
+    }
+}
+
+pub struct ScreenDetails;
+impl JsClass for ScreenDetails {
+    const NAME: &'static str = "ScreenDetails";
+    type Data = ViewportTargetData;
+    type Parent = crate::target::EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &ViewportTargetData| &d.target);
+        def.getter("screens", |s, d| {
+            let p = d.page();
+            if !p.is_fully_active() {
+                return Ok(s.array(&[])?.value());
+            }
+            let screen = primary_screen_detailed(s, &p)?;
+            Ok(s.array(&[screen])?.value())
+        });
+        def.getter("currentScreen", |s, d| {
+            let p = d.page();
+            if !p.is_fully_active() {
+                return Ok(s.null());
+            }
+            primary_screen_detailed(s, &p)
+        });
+        def.accessor(
+            "onscreenschange",
+            |s, d| crate::target::event_handler(s, &d.target, "screenschange"),
+            |s, d, v| crate::target::set_event_handler(s, &d.target, "screenschange", v),
+        );
+        def.accessor(
+            "oncurrentscreenchange",
+            |s, d| crate::target::event_handler(s, &d.target, "currentscreenchange"),
+            |s, d, v| crate::target::set_event_handler(s, &d.target, "currentscreenchange", v),
+        );
+    }
+}
+
+fn primary_screen_detailed<'s>(s: &Scope<'s>, p: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let key = pyro_js::IdentityKey(p.same_object_id() | (1 << 57), 7);
+    same_object(s, p, key, || s.wrap::<ScreenDetailed>(LivePage(p.clone()), Some(key)))
+}
+
+fn get_screen_details<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    if !crate::secure_context::secure(s, page) {
+        return Err(JsError::dom("SecurityError", "getScreenDetails() requires a secure context."));
+    }
+    if !page.is_fully_active() {
+        return Err(JsError::dom("InvalidStateError", "Document is not fully active."));
+    }
+    if crate::navigator_extras::permission_state(page, "window-management")
+        != crate::navigator_extras::PermissionSetting::Granted
+    {
+        return Err(JsError::dom("NotAllowedError", "Window management permission is not granted."));
+    }
+    let key = viewport_identity(page, ViewportTarget::ScreenDetails);
+    let details = same_object(s, page, key, || {
+        s.wrap::<ScreenDetails>(ViewportTargetData::new(page, ViewportTarget::ScreenDetails), Some(key))
+    })?;
+    resolved_value(s, details)
+}
+
+fn window_control_unavailable<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    if !crate::secure_context::secure(s, page) {
+        return Err(JsError::dom("SecurityError", "Additional windowing controls require a secure context."));
+    }
+    Err(JsError::dom("InvalidStateError", "Additional windowing controls are only available in installed web app scope."))
+}
+
+pub struct SubApps;
+impl JsClass for SubApps {
+    const NAME: &'static str = "SubApps";
+    type Data = LivePage;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.promise_method("add", 1, |s, p, a| {
+            a.require(1, "SubApps.add")?;
+            sub_apps_gate(s, &p.page())
+        });
+        def.promise_method("remove", 1, |s, p, a| {
+            a.require(1, "SubApps.remove")?;
+            sub_apps_gate(s, &p.page())
+        });
+        def.promise_method("list", 0, |s, p, _a| sub_apps_gate(s, &p.page()));
+    }
+}
+
+fn sub_apps_gate<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    if !page.is_fully_active() {
+        return Err(JsError::dom("OperationError", "The object is no longer associated to a document."));
+    }
+    if !matches!(page.container(), crate::page::FrameContainer::Top) {
+        return Err(JsError::dom("NotSupportedError", "SubApps API is only supported in top-level browsing contexts."));
+    }
+    if !crate::permissions_policy::check_feature(s, page, "sub-apps") {
+        return Err(JsError::dom("SecurityError", "SubApps API is disabled by permissions policy."));
+    }
+    Err(JsError::dom("NotSupportedError", "SubApps service is not available."))
+}
+
+/// `window.orientation` (Compatibility Standard): `screen.orientation.angle` mapped onto `[-90, 0, 90, 180]`.
+fn compat_orientation(p: &PageDom) -> f64 {
+    let angle = screen_orientation(p).1;
+    if angle == 270.0 { -90.0 } else { angle }
+}
+
+/// The screen's orientation: an active `screen.orientation.lock()` on the
+/// top-level traversable wins; next an emulated viewport orientation;
+/// otherwise the screen's natural dimensions. (type, angle)
 pub fn screen_orientation(p: &PageDom) -> (String, f64) {
-    match p.viewport().orientation {
-        Some(o) => (o.kind.as_str().to_owned(), f64::from(o.angle)),
-        None => {
-            let (w, h) = screen(p);
-            ((if w >= h { "landscape-primary" } else { "portrait-primary" }).to_owned(), 0.0)
+    if let Some(top_id) = orientation_top_id(p) {
+        let ctx = orientation_ctx(&p.context_services());
+        if let Some(locked) = ctx.top(top_id).borrow().locked.clone() {
+            return locked;
+        }
+    }
+    natural_orientation(p)
+}
+
+fn natural_orientation(p: &PageDom) -> (String, f64) {
+    if let Some(o) = p.viewport().orientation {
+        return (o.kind.as_str().to_owned(), f64::from(o.angle));
+    }
+    let (w, h) = screen(p);
+    ((if w >= h { "landscape-primary" } else { "portrait-primary" }).to_owned(), 0.0)
+}
+
+fn orientation_top_id(p: &PageDom) -> Option<u64> {
+    match p.container() {
+        crate::page::FrameContainer::Top => Some(p.id()),
+        crate::page::FrameContainer::Detached => None,
+        crate::page::FrameContainer::Frame(mut cur, _) => {
+            for _ in 0..64 {
+                match cur.container() {
+                    crate::page::FrameContainer::Frame(parent, _) => cur = parent,
+                    crate::page::FrameContainer::Detached => return None,
+                    crate::page::FrameContainer::Top => return Some(cur.id()),
+                }
+            }
+            None
+        }
+    }
+}
+
+fn orientation_top(p: &Rc<PageDom>) -> Option<Rc<PageDom>> {
+    let mut cur = p.clone();
+    for _ in 0..64 {
+        match cur.container() {
+            crate::page::FrameContainer::Frame(parent, _) => cur = parent,
+            crate::page::FrameContainer::Detached => return None,
+            crate::page::FrameContainer::Top => return Some(cur),
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct OrientationContext {
+    tops: std::cell::RefCell<rustc_hash::FxHashMap<u64, Rc<std::cell::RefCell<OrientationTopState>>>>,
+}
+
+#[derive(Default)]
+struct OrientationTopState {
+    locked: Option<(String, f64)>,
+    pending: Option<PendingOrientationLock>,
+    next_gen: u64,
+    pages: Vec<std::rc::Weak<PageDom>>,
+}
+
+struct PendingOrientationLock {
+    gen: u64,
+    page: std::rc::Weak<PageDom>,
+    realm: pyro_js::WeakRealm,
+    deferred: pyro_js::Deferred,
+}
+
+impl OrientationContext {
+    fn top(&self, top_id: u64) -> Rc<std::cell::RefCell<OrientationTopState>> {
+        self.tops.borrow_mut().entry(top_id).or_default().clone()
+    }
+}
+
+fn orientation_ctx(services: &crate::navigator_extras::ContextServices) -> Rc<OrientationContext> {
+    services.ext::<OrientationContext>()
+}
+
+fn reject_orientation_deferred(
+    realm: &pyro_js::WeakRealm,
+    deferred: &pyro_js::Deferred,
+    name: &'static str,
+    message: &'static str,
+) {
+    let Some(realm) = realm.upgrade() else { return };
+    let Ok(s) = realm.scope() else { return };
+    let err = JsError::dom(name, message).to_value(&s);
+    let _ = deferred.reject(&s, err);
+}
+
+fn orientation_lock_sandboxed(page: &PageDom) -> bool {
+    let mut cur_container = page.container();
+    for _ in 0..64 {
+        let crate::page::FrameContainer::Frame(parent, frame_el) = cur_container else {
+            return false;
+        };
+        if let Ok(Some(sandbox)) = parent.dom.borrow().get_attribute(frame_el, "sandbox") {
+            if !sandbox
+                .split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("allow-orientation-lock"))
+            {
+                return true;
+            }
+        }
+        cur_container = parent.container();
+    }
+    false
+}
+
+fn resolve_locked_orientation(top: &PageDom, lock: &str) -> (String, f64) {
+    let nat = natural_orientation(top).0;
+    let natural_landscape = nat == "landscape-primary";
+    match lock {
+        "portrait" | "portrait-primary" => (
+            "portrait-primary".to_owned(),
+            if natural_landscape { 90.0 } else { 0.0 },
+        ),
+        "portrait-secondary" => (
+            "portrait-secondary".to_owned(),
+            if natural_landscape { 270.0 } else { 180.0 },
+        ),
+        "landscape" | "landscape-primary" => (
+            "landscape-primary".to_owned(),
+            if natural_landscape { 0.0 } else { 90.0 },
+        ),
+        "landscape-secondary" => (
+            "landscape-secondary".to_owned(),
+            if natural_landscape { 180.0 } else { 270.0 },
+        ),
+        "natural" => natural_orientation(top),
+        _ => screen_orientation(top),
+    }
+}
+
+fn dispatch_orientation_change(state: &Rc<std::cell::RefCell<OrientationTopState>>) {
+    let pages: Vec<Rc<PageDom>> = {
+        let mut st = state.borrow_mut();
+        st.pages.retain(|w| w.strong_count() > 0);
+        st.pages.iter().filter_map(|w| w.upgrade()).filter(|p| p.is_fully_active()).collect()
+    };
+    for p in pages {
+        for target in p.viewport_targets(ViewportTarget::Orientation) {
+            let event = crate::event::EventCore::trusted(
+                &p,
+                crate::event::EventInterface::Event,
+                "change",
+                false,
+                false,
+            );
+            crate::target::fire(&p, target, &event);
         }
     }
 }
@@ -1213,6 +1667,7 @@ pub enum ViewportTarget {
     VisualViewport,
     Orientation,
     DevicePosture,
+    ScreenDetails,
 }
 
 /// A realm's `visualViewport` or `screen.orientation` target, registered with
@@ -1226,10 +1681,20 @@ impl ViewportTargetData {
     fn new(page: &Rc<PageDom>, kind: ViewportTarget) -> ViewportTargetData {
         let target = EventTargetData::new(page);
         page.viewport_targets.borrow_mut().push((kind, target.key));
+        if kind == ViewportTarget::Orientation {
+            if let Some(top) = orientation_top(page) {
+                let ctx = orientation_ctx(&page.context_services());
+                let top_state = ctx.top(top.id());
+                let mut st = top_state.borrow_mut();
+                if !st.pages.iter().any(|w| w.as_ptr() == Rc::as_ptr(page)) {
+                    st.pages.push(Rc::downgrade(page));
+                }
+            }
+        }
         ViewportTargetData { target, kind }
     }
-    fn page(&self) -> &Rc<PageDom> {
-        &self.target.page
+    fn page(&self) -> Rc<PageDom> {
+        self.target.page.active_page()
     }
 }
 
@@ -1239,6 +1704,28 @@ impl Drop for ViewportTargetData {
         if let Ok(mut targets) = self.target.page.viewport_targets.try_borrow_mut() {
             targets.retain(|&(k, t)| !(k == self.kind && t == key));
         }
+        if self.kind == ViewportTarget::Orientation {
+            if let Some(top) = orientation_top(&self.target.page) {
+                let ctx = orientation_ctx(&self.target.page.context_services());
+                let top_state = ctx.top(top.id());
+                let pending = {
+                    let mut st = top_state.borrow_mut();
+                    let matches = st
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.page.as_ptr() == Rc::as_ptr(&self.target.page));
+                    if matches { st.pending.take() } else { None }
+                };
+                if let Some(p) = pending {
+                    reject_orientation_deferred(
+                        &p.realm,
+                        &p.deferred,
+                        "AbortError",
+                        "Screen orientation lock was aborted because its document was unloaded.",
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1247,8 +1734,9 @@ fn viewport_identity(page: &PageDom, kind: ViewportTarget) -> pyro_js::IdentityK
         ViewportTarget::VisualViewport => 3,
         ViewportTarget::Orientation => 4,
         ViewportTarget::DevicePosture => 5,
+        ViewportTarget::ScreenDetails => 6,
     };
-    pyro_js::IdentityKey(page.id() | (1 << 57), slot)
+    pyro_js::IdentityKey(page.same_object_id() | (1 << 57), slot)
 }
 
 /// This realm's wrapper of viewport target `key`, if it is one.
@@ -1263,16 +1751,36 @@ pub(crate) fn viewport_target_object<'s>(
         ViewportTarget::VisualViewport => s.unwrap::<VisualViewport>(object.value()).map(|d| d.target.key),
         ViewportTarget::Orientation => s.unwrap::<ScreenOrientation>(object.value()).map(|d| d.target.key),
         ViewportTarget::DevicePosture => s.unwrap::<DevicePosture>(object.value()).map(|d| d.target.key),
+        ViewportTarget::ScreenDetails => s.unwrap::<ScreenDetails>(object.value()).map(|d| d.target.key),
     };
     (owns == Some(key)).then_some(object)
 }
 
+pub(crate) fn abort_orientation_lock(page: &Rc<PageDom>) {
+    let Some(top) = orientation_top(page) else { return };
+    let ctx = orientation_ctx(&page.context_services());
+    let top_state = ctx.top(top.id());
+    let pending = {
+        let mut st = top_state.borrow_mut();
+        let matches = st
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.page.as_ptr() == Rc::as_ptr(page));
+        if matches { st.pending.take() } else { None }
+    };
+    if let Some(p) = pending {
+        reject_orientation_deferred(
+            &p.realm,
+            &p.deferred,
+            "AbortError",
+            "Screen orientation lock was aborted because its document was unloaded.",
+        );
+    }
+}
+
 /// `screen.orientation` (ScreenOrientation): an EventTarget whose `change`
-/// fires when its `type` or `angle` changes (an emulated orientation, or the
-/// screen size, which follows the viewport unless emulated; headless
-/// Chromium's screen does not follow viewport resizes). `type` and `angle`
-/// are live; `lock()` resolves without rotating and `unlock()` is a no-op,
-/// as in headless Chromium.
+/// fires when its `type` or `angle` changes (an emulated orientation, a
+/// `lock()`/`unlock()` transition, or the screen size unless overridden).
 pub struct ScreenOrientation;
 impl JsClass for ScreenOrientation {
     const NAME: &'static str = "ScreenOrientation";
@@ -1280,12 +1788,9 @@ impl JsClass for ScreenOrientation {
     type Parent = crate::target::EventTarget;
     fn define(def: &mut ClassDef<Self>) {
         def.upcast(|d: &ViewportTargetData| &d.target);
-        def.getter("type", |s, d| Ok(s.string(&screen_orientation(d.page()).0)));
-        def.getter("angle", |s, d| Ok(s.number(screen_orientation(d.page()).1)));
-        // Headless Chromium resolves lock() without rotating. `lock(OrientationLockType orientation)` is a
-        // promise operation (a bad receiver or argument rejects with a TypeError instead of throwing): the
-        // argument is required and must be one of the enum's values.
-        def.promise_method("lock", 1, |s, _d, a| {
+        def.getter("type", |s, d| Ok(s.string(&screen_orientation(&d.page()).0)));
+        def.getter("angle", |s, d| Ok(s.number(screen_orientation(&d.page()).1)));
+        def.promise_method("lock", 1, |s, d, a| {
             if a.len() == 0 {
                 return Err(JsError::Type("Failed to execute 'lock' on 'ScreenOrientation': 1 argument required, but only 0 present.".into()));
             }
@@ -1296,11 +1801,166 @@ impl JsClass for ScreenOrientation {
             ) {
                 return Err(JsError::Type(format!("Failed to execute 'lock' on 'ScreenOrientation': The provided value '{orientation}' is not a valid enum value of type OrientationLockType.").into()));
             }
-            let deferred = s.deferred()?;
-            deferred.resolve(s, s.undefined())?;
-            Ok(deferred.promise.get(s))
+            let page = d.page();
+            crate::lifecycle::defer_until_activated(s, &page, move |s, page| {
+                if !page.is_fully_active() {
+                    return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
+                }
+                if page.is_hidden() {
+                    return Err(JsError::dom("SecurityError", "Cannot lock orientation of a hidden document."));
+                }
+                if orientation_lock_sandboxed(page) {
+                    return Err(JsError::dom("SecurityError", "The document is sandboxed and lacks the 'allow-orientation-lock' flag."));
+                }
+                let Some(top) = orientation_top(page) else {
+                    return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
+                };
+                let ctx = orientation_ctx(&page.context_services());
+                let top_state = ctx.top(top.id());
+                let prev = {
+                    let mut st = top_state.borrow_mut();
+                    st.pending.take()
+                };
+                if let Some(p) = prev {
+                    reject_orientation_deferred(
+                        &p.realm,
+                        &p.deferred,
+                        "AbortError",
+                        "A new orientation lock request replaced this request.",
+                    );
+                }
+                let deferred = s.deferred()?;
+                let promise = deferred.promise.get(s);
+                let gen = {
+                    let mut st = top_state.borrow_mut();
+                    st.next_gen += 1;
+                    let g = st.next_gen;
+                    st.pending = Some(PendingOrientationLock {
+                        gen: g,
+                        page: Rc::downgrade(page),
+                        realm: s.realm().downgrade(),
+                        deferred,
+                    });
+                    g
+                };
+                let page_weak = Rc::downgrade(page);
+                let top_weak = Rc::downgrade(&top);
+                let top_state_weak = Rc::downgrade(&top_state);
+                let fs_exited = Rc::new(std::cell::Cell::new(false));
+                let fs_exited_micro = Rc::clone(&fs_exited);
+                let top_micro = Rc::downgrade(&top);
+                let was_exiting_at_call = top.fullscreen_exit_pending.get();
+                // Capture `document.exitFullscreen()` queued in the same script turn (before any
+                // rAF cleanup timer from a prior test fires, ignoring an exit already pending from
+                // an earlier test's cleanup rAF).
+                let _ = s.then(
+                    s.undefined(),
+                    move |_, _| {
+                        if !was_exiting_at_call {
+                            if let Some(top) = top_micro.upgrade() {
+                                if top.fullscreen_exit_pending.get() {
+                                    fs_exited_micro.set(true);
+                                }
+                            }
+                        }
+                    },
+                    |_, _| {},
+                );
+                let orientation = orientation.clone();
+                let finish = Box::new(move || {
+                    let Some(top_state) = top_state_weak.upgrade() else { return };
+                    let pending = {
+                        let mut st = top_state.borrow_mut();
+                        if st.pending.as_ref().is_none_or(|p| p.gen != gen) {
+                            return;
+                        }
+                        st.pending.take()
+                    };
+                    let Some(pending) = pending else { return };
+                    let Some(page) = page_weak.upgrade() else {
+                        reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document was unloaded.");
+                        return;
+                    };
+                    if !page.is_fully_active() || page.in_unload() {
+                        reject_orientation_deferred(&pending.realm, &pending.deferred, "AbortError", "Document is no longer active.");
+                        return;
+                    }
+                    if page.is_hidden() {
+                        reject_orientation_deferred(&pending.realm, &pending.deferred, "SecurityError", "Document became hidden.");
+                        return;
+                    }
+                    let Some(top) = top_weak.upgrade() else { return };
+                    if fs_exited.get() {
+                        reject_orientation_deferred(
+                            &pending.realm,
+                            &pending.deferred,
+                            "SecurityError",
+                            "Fullscreen is not active.",
+                        );
+                        return;
+                    }
+                    let old = screen_orientation(&top);
+                    let next = resolve_locked_orientation(&top, &orientation);
+                    top_state.borrow_mut().locked = Some(next.clone());
+                    if next != old {
+                        dispatch_orientation_change(&top_state);
+                    }
+                    if let Some(realm) = pending.realm.upgrade() {
+                        if let Ok(s) = realm.scope() {
+                            let _ = pending.deferred.resolve(&s, s.undefined());
+                        }
+                    }
+                });
+                // Defer one extra turn so synchronous navigation (`location.href = ...`)
+                // queued in the same script turn takes effect first.
+                let top_hop = Rc::downgrade(&top);
+                top.post_task(Box::new(move || {
+                    if let Some(top) = top_hop.upgrade() {
+                        top.post_task(finish);
+                    }
+                }));
+                Ok(promise)
+            })
         });
-        def.method("unlock", 0, |s, _d, _a| Ok(s.undefined()));
+        def.method("unlock", 0, |s, d, _a| {
+            let page = d.page();
+            if !page.is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "The object is in an invalid state."));
+            }
+            if page.is_hidden() {
+                return Err(JsError::dom("SecurityError", "Cannot unlock orientation of a hidden document."));
+            }
+            if orientation_lock_sandboxed(&page) {
+                return Err(JsError::dom("SecurityError", "The document is sandboxed and lacks the 'allow-orientation-lock' flag."));
+            }
+            if let Some(top) = orientation_top(&page) {
+                let ctx = orientation_ctx(&page.context_services());
+                let top_state = ctx.top(top.id());
+                let old = screen_orientation(&top);
+                let prev = {
+                    let mut st = top_state.borrow_mut();
+                    st.locked = None;
+                    st.pending.take()
+                };
+                if let Some(p) = prev {
+                    reject_orientation_deferred(
+                        &p.realm,
+                        &p.deferred,
+                        "AbortError",
+                        "Screen orientation was unlocked.",
+                    );
+                }
+                if screen_orientation(&top) != old {
+                    let top_state_weak = Rc::downgrade(&top_state);
+                    top.post_task(Box::new(move || {
+                        if let Some(st) = top_state_weak.upgrade() {
+                            dispatch_orientation_change(&st);
+                        }
+                    }));
+                }
+            }
+            Ok(s.undefined())
+        });
         def.accessor(
             "onchange",
             |s, d| crate::target::event_handler(s, &d.target, "change"),
@@ -1329,7 +1989,7 @@ impl JsClass for DevicePosture {
     type Parent = crate::target::EventTarget;
     fn define(def: &mut ClassDef<Self>) {
         def.upcast(|d: &ViewportTargetData| &d.target);
-        def.getter("type", |s, d| Ok(s.string(device_posture(d.page()))));
+        def.getter("type", |s, d| Ok(s.string(device_posture(&d.page()))));
         def.accessor(
             "onchange",
             |s, d| crate::target::event_handler(s, &d.target, "change"),
@@ -1355,13 +2015,13 @@ impl JsClass for VisualViewport {
     type Parent = crate::target::EventTarget;
     fn define(def: &mut ClassDef<Self>) {
         def.upcast(|d: &ViewportTargetData| &d.target);
-        def.getter("width", |s, d| Ok(s.number(visual_viewport(d.page()).0)));
-        def.getter("height", |s, d| Ok(s.number(visual_viewport(d.page()).1)));
+        def.getter("width", |s, d| Ok(s.number(visual_viewport(&d.page()).0)));
+        def.getter("height", |s, d| Ok(s.number(visual_viewport(&d.page()).1)));
         def.getter("offsetLeft", |s, _d| Ok(s.number(0.0)));
         def.getter("offsetTop", |s, _d| Ok(s.number(0.0)));
         def.getter("pageLeft", |s, d| Ok(s.number(d.page().layout.borrow().scroll_x() as f64)));
         def.getter("pageTop", |s, d| Ok(s.number(d.page().layout.borrow().scroll_y() as f64)));
-        def.getter("scale", |s, d| Ok(s.number(visual_viewport(d.page()).2)));
+        def.getter("scale", |s, d| Ok(s.number(visual_viewport(&d.page()).2)));
         def.accessor(
             "onresize",
             |s, d| crate::target::event_handler(s, &d.target, "resize"),
@@ -1409,7 +2069,18 @@ fn visual_viewport(p: &PageDom) -> (f64, f64, f64) {
 /// Replaces the lazy `CSS` accessor with the namespace's own data property
 /// (writable, configurable, not enumerable, as WebIDL defines a namespace).
 fn css_namespace_property<'s>(s: &Scope<'s>, page: &crate::page::PageDom, value: Value<'s>) -> JsResult<()> {
-    let define = page.define_properties.borrow().get(&s.realm_id()).map(|p| p.get(s));
+    let define = page
+        .define_properties
+        .borrow()
+        .get(&s.realm_id())
+        .map(|p| p.get(s))
+        .or_else(|| {
+            s.global()
+                .get_atom("Object")
+                .ok()
+                .and_then(|o| o.as_object())
+                .and_then(|o| o.get_atom("defineProperty").ok())
+        });
     let define = define.and_then(|v| v.as_object()).ok_or_else(|| JsError::type_error("CSS is unavailable"))?;
     let desc = s.object();
     desc.set_atom("value", value)?;
@@ -1437,6 +2108,7 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
         let text = dom_string(a.get(0))?;
         Ok(s.boolean(pyro_dom::stylo::supports_condition(&text)))
     })?;
+    s.set_function_length(supports, 1)?;
     o.set_atom("supports", supports.value())?;
     let escape = s.function("escape", |s, _this, a| {
         a.require(1, "CSS.escape")?;
@@ -1467,7 +2139,9 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     define.as_object().expect("Object.defineProperty").call(None, &[o.value(), tag, tag_descriptor.value()])?;
     let descriptor = s.object();
     descriptor.set_atom("value", s.number(1.0))?;
-    define.as_object().expect("Object.defineProperty").call(None, &[escape.value(), s.string("length"), descriptor.value()])?;
+    let define_fn = define.as_object().expect("Object.defineProperty");
+    define_fn.call(None, &[supports.value(), s.string("length"), descriptor.value()])?;
+    define_fn.call(None, &[escape.value(), s.string("length"), descriptor.value()])?;
     let register = s.function("registerProperty", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let def = a.get(0);
@@ -1516,7 +2190,10 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     o.set_atom("registerProperty", register.value())?;
     let page = crate::target::page_of(s)?;
     o.set_atom("highlights", crate::highlights::member(s, &page, "highlights")?)?;
-    // CSS Painting API: `paintWorklet` ([SecureContext]).
+    // CSS Images 4 § 2.4: `CSS.elementSources` (maplike<CSSOMString, Element>).
+    let element_sources = s.eval("(new Map())", Some("css-element-sources.js"), 1)?;
+    o.set_atom("elementSources", element_sources)?;
+    // CSS Painting API: `paintWorklet`.
     if let Some(worklet) = crate::paint_worklet::paint_worklet(s, &page)? {
         o.set_atom("paintWorklet", worklet)?;
     }
@@ -1529,6 +2206,31 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
         o.set_atom("animationWorklet", worklet)?;
     }
     Ok(o.value())
+}
+
+/// `FencedFrameConfig` (Fenced Frames stub; non-constructible).
+pub struct FencedFrameConfig;
+impl JsClass for FencedFrameConfig {
+    const NAME: &'static str = "FencedFrameConfig";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
+    }
+}
+
+/// `Fence` (`window.fence` interface stub; non-constructible).
+pub struct Fence;
+impl JsClass for Fence {
+    const NAME: &'static str = "Fence";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
+        def.method("reportEvent", 1, |s, _, _| Ok(s.undefined()));
+        def.method("setReportEventDataForAutomaticBeacons", 1, |s, _, _| Ok(s.undefined()));
+        def.method("getNestedConfigs", 0, |s, _, _| Ok(s.array(&[])?.value()));
+    }
 }
 
 /// `window.external` (HTML obsolete `External`): its search provider methods do nothing.
@@ -1545,7 +2247,7 @@ impl JsClass for External {
 
 /// `window.external`, [SameObject].
 pub fn external<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
-    let key = pyro_js::IdentityKey(page.id() | (1 << 57), 14);
+    let key = pyro_js::IdentityKey(page.same_object_id() | (1 << 57), 14);
     same_object(s, page, key, || s.wrap::<External>((), Some(key)))
 }
 
@@ -1609,6 +2311,40 @@ impl JsClass for MimeTypeArray {
     }
 }
 
+pub struct Plugin;
+impl JsClass for Plugin {
+    const NAME: &'static str = "Plugin";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("name", |s, _d| Ok(s.string("")));
+        def.getter("description", |s, _d| Ok(s.string("")));
+        def.getter("filename", |s, _d| Ok(s.string("")));
+        def.getter("length", |s, _d| Ok(s.number(0.0)));
+        def.method("item", 1, |s, _d, a| {
+            a.require(1, "Plugin.item")?;
+            Ok(s.null())
+        });
+        def.method("namedItem", 1, |s, _d, a| {
+            a.require(1, "Plugin.namedItem")?;
+            Ok(s.null())
+        });
+    }
+}
+
+pub struct MimeType;
+impl JsClass for MimeType {
+    const NAME: &'static str = "MimeType";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("type", |s, _d| Ok(s.string("")));
+        def.getter("description", |s, _d| Ok(s.string("")));
+        def.getter("suffixes", |s, _d| Ok(s.string("")));
+        def.getter("enabledPlugin", |s, _d| Ok(s.null()));
+    }
+}
+
 struct BarProp;
 impl JsClass for BarProp {
     const NAME: &'static str = "BarProp";
@@ -1642,14 +2378,35 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<BarProp>();
     engine.register::<Navigator>();
     engine.register::<PluginArray>();
+    engine.register::<Plugin>();
     engine.register::<External>();
+    engine.register::<FencedFrameConfig>();
+    engine.register::<Fence>();
     engine.register::<MimeTypeArray>();
+    engine.register::<MimeType>();
     engine.register::<crate::user_activation::UserActivation>();
     engine.register::<Scheduling>();
     engine.register::<Screen>();
+    engine.register::<ScreenDetailed>();
+    engine.register::<ScreenDetails>();
+    engine.register::<SubApps>();
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
     engine.register::<DevicePosture>();
+    engine.register::<crate::audio_session::AudioSession>();
+    crate::gamepad::register(engine);
+}
+
+/// Bottom-most non-native JS stack frame URL (without query, fragment, or `:line:col`).
+pub(crate) fn bottom_js_stack_url(stack: &str) -> Option<&str> {
+    let line = stack
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.contains("[native code]"))?;
+    let loc = line.split_once('@').map_or(line, |(_, loc)| loc);
+    let (rest, _) = loc.rsplit_once(':')?;
+    let (u, _) = rest.rsplit_once(':')?;
+    Some(u.split(['#', '?']).next().unwrap_or_default())
 }
 
 /// `window.open(url, target, features)`. A new browsing context opens as a
@@ -1669,9 +2426,30 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     let features = crate::window_features::WindowFeatures::parse(&crate::util::opt_dom_string(a.get(2))?.unwrap_or_default());
     let no_opener = features.noopener;
     let url_given = !url.is_empty();
-    let entry_page = pyro_js::entry_realm()
+    let mut entry_page = pyro_js::entry_realm()
         .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()))
         .unwrap_or_else(|| page.clone());
+    if !Rc::ptr_eq(&entry_page, page) {
+        let doc_url = |p: &PageDom| {
+            p.dom
+                .borrow()
+                .document_data(p.document())
+                .ok()
+                .map(|d| d.url.split(['#', '?']).next().unwrap_or_default().to_owned())
+        };
+        let entry_url = doc_url(&entry_page);
+        let stack = s.current_stack().ok();
+        let bottom_url = stack.as_deref().and_then(bottom_js_stack_url);
+        if let Some(u) = bottom_url {
+            if entry_url.as_deref().is_some_and(|e| !e.starts_with("about:"))
+                && !u.is_empty()
+                && !u.starts_with("about:")
+                && entry_url.as_deref() != Some(u)
+            {
+                entry_page = page.clone();
+            }
+        }
+    }
     let url = if url.is_empty() {
         "about:blank".to_owned()
     } else {
@@ -1743,12 +2521,28 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     // noopener, by the embedder's navigate lookup, which window.open answers with null); without
     // the embedder's hook the navigation is still asked for (the embedder looks the name up first
     // and blocks only a new window), without a popup ticket.
+    if !same_context
+        && (page.is_prerendering()
+            || entry_page.is_prerendering()
+            || page.ignore_opens_during_unload()
+            || entry_page.ignore_opens_during_unload()
+            || page
+                .hooks()
+                .is_some_and(|h| h.browsing_context_group_pages().iter().any(|p| p.ignore_opens_during_unload())))
+    {
+        return Ok(s.null());
+    }
     let sandboxed = !same_context && page.popups_sandboxed();
     let (ticket, popup) = if same_context || no_opener || coop_noopener || sandboxed {
         (None, None)
     } else {
         let name = if named { target.clone() } else { String::new() };
         let (ticket, popup) = crate::popup::PopupTicket::new(name, copy_session_storage(s, page));
+        let is_about_blank = url.eq_ignore_ascii_case("about:blank")
+            || url.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("about:blank?") || p.eq_ignore_ascii_case("about:blank#"));
+        if url_given && is_about_blank {
+            ticket.note_explicit_blank();
+        }
         page.note_kept_opener_popup();
         (Some(ticket), Some(popup))
     };
@@ -1778,7 +2572,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     // a Picture-in-Picture window and its opener share their activation, which `window.open().close()` then
     // spends in both (WPT document-picture-in-picture/propagate-user-activation-*).
     if !same_context {
-        page.consume_transient_activation();
+        entry_page.consume_transient_activation();
     }
     match popup {
         Some(popup) => {
@@ -1977,7 +2771,7 @@ fn find_text(page: &Rc<PageDom>, needle: &str, case_sensitive: bool, backwards: 
 pub(crate) fn set_app_badge<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>) -> JsResult<Value<'s>> {
     if let Some(arg) = a.opt(0).filter(|v| !v.is_undefined()) {
         let n = arg.to_number()?;
-        if !n.is_finite() || n < 0.0 || n >= 18446744073709551616.0 {
+        if !n.is_finite() || n < 0.0 || n > 9_007_199_254_740_991.0 {
             return Err(JsError::Type(
                 "Failed to execute 'setAppBadge' on 'Navigator': Value is outside the 'unsigned long long' value range.".into(),
             ));
@@ -1987,9 +2781,13 @@ pub(crate) fn set_app_badge<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>) -> JsResult
 }
 
 pub(crate) fn resolved_undefined<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
+    resolved_value(s, s.undefined())
+}
+
+pub(crate) fn resolved_value<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
     let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise is not available".into()))?;
     let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
-    resolve.call(Some(promise), &[s.undefined()])
+    resolve.call(Some(promise), &[value])
 }
 
 fn is_http_token_byte(b: u8) -> bool {

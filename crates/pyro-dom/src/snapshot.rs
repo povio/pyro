@@ -276,10 +276,34 @@ pub fn render_key(id: NodeId) -> u64 {
     ((id.generation() as u64) << 32) | id.index() as u64
 }
 
-/// pyro: the render key of `id`'s `::before` (`pseudo` 1) or `::after` (2) box: the element's
-/// with the pseudo-element in its two top bits (which generations never reach).
+/// Whether an HTML element's own DOM children are omitted from the render tree (`render_walk_from`, `render_delta`).
+fn is_childless_html(local: &str) -> bool {
+    matches!(local, "noscript" | "template" | "video" | "audio" | "geolocation" | "install" | "usermedia" | "camera" | "microphone")
+}
+
+impl Dom {
+    /// Whether a void HTML element omits script-added children from the render tree.
+    /// `<input type="checkbox|radio">` keeps children so `appearance: none` can generate boxes.
+    fn is_omitted_void_html(&self, n: u32, local: &str) -> bool {
+        matches!(local, "img" | "br" | "wbr" | "embed")
+            || (local == "input"
+                && !matches!(
+                    self.input_type_idx(n),
+                    crate::forms::InputType::Checkbox | crate::forms::InputType::Radio
+                ))
+    }
+}
+
+/// pyro: the render key of `id`'s `::before` (`pseudo` 1), `::after` (2), or `::scroll-button(...)`
+/// (4..=7) box: the element's with the pseudo-element in its top bits (which generations never reach).
 pub fn pseudo_render_key(id: NodeId, pseudo: u8) -> u64 {
-    render_key(id) | ((pseudo as u64 & 3) << 62)
+    if pseudo >= 8 {
+        render_key(id) | ((pseudo as u64 & 0x1f) << 54)
+    } else if pseudo >= 4 {
+        render_key(id) | ((pseudo as u64 & 7) << 59)
+    } else {
+        render_key(id) | ((pseudo as u64 & 3) << 62)
+    }
 }
 
 /// Tree scope of a node being serialized: index into the shadow hosts
@@ -301,8 +325,9 @@ enum Step {
     /// Text standing for element `.0`'s children.
     Synthetic(u32, String, TextKind),
     /// pyro: a slot of a `<details>` element's user-agent shadow tree (render key, whether it is
-    /// the content slot, its assigned nodes and their scope).
-    DetailsSlot(u64, bool, Vec<u32>, Scope),
+    /// the content slot, its assigned nodes and their scope, and optional owner node for
+    /// fallback "Details" text when the summary slot is empty).
+    DetailsSlot(u64, bool, Vec<u32>, Scope, Option<u32>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -798,10 +823,11 @@ impl Dom {
                     if !media.is_empty() {
                         attrs.push(RAttr { name: plain("media"), value: Cow::Borrowed(media.as_str()), valueless: false });
                     }
-                    sink.open(key, "link", &name, &attrs, true, false);
+                    sink.open(key, "link", &name, &attrs, false, false);
+                    sink.close("link");
                     continue;
                 }
-                Step::DetailsSlot(key, content, kids, kids_scope) => {
+                Step::DetailsSlot(key, content, kids, kids_scope, fallback_details) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("slot"));
                     let marker = |name: &str| RAttr {
                         name: Cow::Owned(QualName::new(None, state_ns(&walk_nonce).into(), name.into())),
@@ -815,7 +841,13 @@ impl Dom {
                     sink.open(key, "slot", &name, &attrs, false, false);
                     tags.push("slot".into());
                     stack.push(Step::Close);
-                    push_children(&mut stack, &kids, kids_scope);
+                    if kids.is_empty() {
+                        if let Some(details_n) = fallback_details {
+                            stack.push(Step::Synthetic(details_n, "Details".into(), TextKind::Node));
+                        }
+                    } else {
+                        push_children(&mut stack, &kids, kids_scope);
+                    }
                     continue;
                 }
                 Step::Enter(n, scope) => (n, scope),
@@ -841,7 +873,7 @@ impl Dom {
                     // structural selectors; the UA sheet gives them `display: none`.
                     // pyro: a permission element draws its own label, not its children
                     // (WPT html/semantics/permission-element).
-                    let childless = html && matches!(local, "noscript" | "template" | "geolocation" | "install" | "usermedia" | "camera" | "microphone");
+                    let childless = html && is_childless_html(local);
                     // pyro: a script element is in the tree, without its text: it counts for
                     // sibling and structural selectors, and `script { display: block }` boxes
                     // render (WPT CSS2 `content-072`, `-090`, `-138`).
@@ -887,6 +919,10 @@ impl Dom {
                     // would fetch it at its first layout).
                     let image_deferred = html && local == "img" && self.image_deferred(id);
                     let image_source = (html && local == "img" && !image_deferred).then(|| self.image_source(id)).flatten();
+                    let smil_class = self
+                        .smil_classes
+                        .get(&n)
+                        .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "));
                     let mut attrs: Vec<RAttr<'_>> = Vec::with_capacity(e.attrs.len() + 1);
                     for a in &e.attrs {
                         let name: &str = &a.name.local;
@@ -904,6 +940,7 @@ impl Dom {
                         }
                         if a.name.ns == ns!() {
                             let skip = match (local, name) {
+                                (_, "class") => smil_class.is_some(),
                                 ("input", "value" | "checked") => input_type.is_some(),
                                 ("option", "selected") => html,
                                 ("link", "href") => href.is_some(),
@@ -950,10 +987,39 @@ impl Dom {
                     // Only the declaration parser consumes this private snapshot value.
                     // pyro: a `style` attribute CSP blocked declares nothing in the renderer too.
                     let blocked_style = self.style_attribute_blocked_idx(n);
-                    if let Some(style) = if blocked_style { Some("") } else { e.semantic_inline_style() } {
+                    let cascade_style: Option<Cow<'_, str>> = if blocked_style {
+                        Some(Cow::Borrowed(""))
+                    } else if let Some(cascade) = e.cascade_inline_style() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        match (e.inline_style_base_url(), doc_base) {
+                            (Some(b), Some(cur)) if b != cur => {
+                                Some(Cow::Owned(crate::stylo::declarations::freeze_css_urls(cascade, b)))
+                            }
+                            _ => Some(Cow::Borrowed(cascade)),
+                        }
+                    } else if let Some(style) = e.semantic_inline_style() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        match (e.inline_style_base_url(), doc_base) {
+                            (Some(b), Some(cur)) if b != cur => {
+                                Some(Cow::Owned(crate::stylo::declarations::freeze_css_urls(style, b)))
+                            }
+                            _ => Some(Cow::Borrowed(style)),
+                        }
+                    } else if let Some(b) = e.inline_style_base_url() {
+                        let doc_base = self.document_base_url(self.id_of(self.n(n).owner_doc)).ok();
+                        if doc_base.is_some_and(|cur| b != cur) {
+                            e.attr_local(&markup5ever::local_name!("style"))
+                                .map(|attr| Cow::Owned(crate::stylo::declarations::freeze_css_urls(attr, b)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(style) = cascade_style {
                         attrs.push(RAttr {
                             name: Cow::Owned(QualName::new(None, STATE_NS.into(), "inline-declarations".into())),
-                            value: Cow::Borrowed(style),
+                            value: style,
                             valueless: false,
                         });
                     }
@@ -979,6 +1045,9 @@ impl Dom {
                     }
                     if let Some(source) = image_source {
                         attrs.push(RAttr { name: plain("src"), value: Cow::Borrowed(source), valueless: false });
+                    }
+                    if let Some(class) = smil_class {
+                        attrs.push(RAttr { name: plain("class"), value: Cow::Owned(class), valueless: false });
                     }
                     if let Some(ty) = input_type {
                         if matches!(ty, InputType::Checkbox | InputType::Radio) {
@@ -1139,7 +1208,7 @@ impl Dom {
                         && is_void(local)
                         && (!sink.preserves_void_children()
                             || self.n(n).first_child == NIL
-                            || matches!(local, "img" | "input" | "br" | "wbr" | "embed"));
+                            || self.is_omitted_void_html(n, local));
                     sink.open(render_key(id), &tag, &e.name, &attrs, mark == Some(n), void);
                     if single {
                         return;
@@ -1187,8 +1256,8 @@ impl Dom {
                         });
                         let rest: Vec<u32> = kids.iter().copied().filter(|&k| Some(k) != summary).collect();
                         let key = render_key(id);
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope));
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope));
+                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope, None));
+                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope, summary.is_none().then_some(n)));
                     } else if rendered_shadow {
                         hosts.push((n, scope));
                         // pyro: its light `<style>` children no slot takes still style its tree scope:
@@ -1201,7 +1270,7 @@ impl Dom {
                         // (the shadow tree's slots looked up once for all of them)
                         let unassigned = if styles.is_empty() { styles } else { self.unassigned_children(n, styles) };
                         if !unassigned.is_empty() {
-                            stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope));
+                            stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope, None));
                         }
                         self.push_adopted(&mut stack, opts, e.shadow_root, &mut emitted);
                         self.push_dom_children(&mut stack, e.shadow_root, hosts.len() - 1);
@@ -1269,7 +1338,7 @@ impl Dom {
         {
             return false;
         }
-        !(e.semantic_inline_style().is_some()
+        !(e.has_inline_style_backing()
             || self.style_attribute_blocked_idx(idx)
             || self.render_states(idx).is_some()
             || self.render_custom_states(idx).is_some()
@@ -1488,7 +1557,7 @@ impl Dom {
                 }
                 if let NodeKind::Element(e) = &self.n(i).kind {
                     let local: &str = &e.name.local;
-                    if e.is_html() && matches!(local, "script" | "noscript" | "template" | "iframe" | "frame" | "geolocation" | "install" | "usermedia" | "camera" | "microphone") {
+                    if e.is_html() && (is_childless_html(local) || self.is_omitted_void_html(i, local) || matches!(local, "script" | "iframe" | "frame")) {
                         return Ok(false);
                     }
                     if e.is_html() && matches!(local, "style" | "textarea" | "link" | "slot") {
@@ -1611,10 +1680,10 @@ impl Dom {
             let is_frame = matches!(&self.n(i).kind, NodeKind::Element(e)
                 if e.is_html() && (matches!(&*e.name.local, "iframe" | "frame")
                     || (matches!(&*e.name.local, "object" | "embed") && self.frame_documents.contains_key(&i))));
-            // A script's, noscript's or template's own attributes (`dir`, `class`): the element,
-            // which is rendered though its content is not.
+            // A script's, noscript's, template's or childless replaced/void element's own attributes
+            // (`dir`, `class`): the element, which is rendered though its content is not.
             let is_childless = matches!(&self.n(i).kind, NodeKind::Element(e)
-                if (e.is_html() && matches!(&*e.name.local, "script" | "noscript" | "template" | "geolocation" | "install" | "usermedia" | "camera" | "microphone"))
+                if (e.is_html() && (is_childless_html(&e.name.local) || self.is_omitted_void_html(i, &e.name.local) || &*e.name.local == "script"))
                     || (e.name.ns == ns!(svg) && &*e.name.local == "script"));
             let own_attributes = is_style || is_frame || is_childless || textarea_attributes.get(&i) == Some(&true);
             let place =
@@ -1698,14 +1767,32 @@ impl Dom {
         let control = matches!(local, "input" | "textarea" | "select" | "button" | "output");
         let kind = e.is_html()
             && (control
-                || matches!(local, "form" | "fieldset" | "option" | "optgroup" | "details" | "dialog" | "progress" | "menulist")
+                || matches!(
+                    local,
+                    "form"
+                        | "fieldset"
+                        | "option"
+                        | "optgroup"
+                        | "details"
+                        | "dialog"
+                        | "datalist"
+                        | "progress"
+                        | "menulist"
+                        | "menuitem"
+                        | "menuitemcheckbox"
+                        | "menuitemradio"
+                )
                 || e.attr("popover").is_some()
+                || self.is_popover_showing_idx(n)
                 // An interest invoker and its target (any element) carry their state.
                 || self.is_interest_source_idx(n)
                 || self.is_interest_target_idx(n)
                 || self.is_granted_idx(n)
                 || self.is_xr_overlay_idx(n)
                 || self.is_animated_image_idx(n)
+                || self.is_tool_form_active_idx(n)
+                || self.is_tool_submit_active_idx(n)
+                || self.is_navigation_source_idx(n)
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1713,6 +1800,7 @@ impl Dom {
         // A `<video>` with known metadata reports its video size the same way.
         let is_image = local == "img"
             || local == "video"
+            || local == "object"
             || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")));
         let natural = (e.is_html() && is_image).then(|| self.natural_size(self.id_of(n))).flatten();
         // The directionality of an element whose content decides it (`dir=auto`, `<bdi>`).
@@ -1725,7 +1813,8 @@ impl Dom {
         let vt_active = self.view_transition_active_idx(n);
         let fullscreen = self.is_fullscreen_idx(n);
         let picture_in_picture = self.is_picture_in_picture_idx(n);
-        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture {
+        let is_media = e.is_html() && matches!(local, "audio" | "video");
+        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture && !is_media {
             return None;
         }
         let mut out = String::new();
@@ -1764,6 +1853,11 @@ impl Dom {
             (Granted, "granted"),
             (XrOverlay, "xr-overlay"),
             (AnimatedImage, "animated-image"),
+            (ToolFormActive, "tool-form-active"),
+            (ToolSubmitActive, "tool-submit-active"),
+            (Filtered, "filtered"),
+            (ActiveOption, "active-option"),
+            (NavigationSource, "navigation-source"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),
@@ -1800,6 +1894,23 @@ impl Dom {
                 out.push(' ');
             }
             out.push_str("picture-in-picture");
+        }
+        if is_media {
+            let ms = self.media_css_state(self.id_of(n));
+            for (on, name) in [
+                (ms.paused, "media-paused"),
+                (ms.seeking, "media-seeking"),
+                (ms.buffering, "media-buffering"),
+                (ms.stalled, "media-stalled"),
+                (self.matches_media_muted_idx(n), "media-muted"),
+            ] {
+                if on {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(name);
+                }
+            }
         }
         if let Some(contained) = scope {
             if !out.is_empty() {

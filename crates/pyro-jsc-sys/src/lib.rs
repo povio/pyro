@@ -684,8 +684,19 @@ pub mod spi {
     /// called by inline caches with the receiver as `this_value` (any value,
     /// not only objects of the class) and the property name's unique string
     /// pointer. Throws with `JSContextThrowException` and returns undefined.
+    ///
+    /// On Windows x86_64, JSC invokes `GetValueFunc`/`PutValueFunc` with System V
+    /// calling convention (`SYSV_ABI`).
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub type JSCustomGetterCallback =
+        unsafe extern "sysv64" fn(ctx: JSContextRef, this_value: JSValueRef, uid: *const c_void) -> JSValueRef;
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     pub type JSCustomGetterCallback =
         unsafe extern "C" fn(ctx: JSContextRef, this_value: JSValueRef, uid: *const c_void) -> JSValueRef;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub type JSCustomSetterCallback =
+        unsafe extern "sysv64" fn(ctx: JSContextRef, this_value: JSValueRef, value: JSValueRef, uid: *const c_void) -> bool;
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     pub type JSCustomSetterCallback =
         unsafe extern "C" fn(ctx: JSContextRef, this_value: JSValueRef, value: JSValueRef, uid: *const c_void) -> bool;
     pub type JSObjectSetCustomAccessorFn = unsafe extern "C" fn(

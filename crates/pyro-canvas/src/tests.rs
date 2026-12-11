@@ -552,3 +552,28 @@ fn an_opaque_surface_stays_opaque_under_antialiasing() {
     s.put_image_data(&[9, 9, 9, 0], 1, 1, 3, 3, (0, 0, 1, 1));
     assert_eq!(px(&mut s, 3, 3)[3], 255);
 }
+
+#[test]
+fn subpixel_y_above_64_and_rotated_tile_boundary_rects_match_exact() {
+    let mut s_lo = Surface::new(16, 80);
+    s_lo.fill(&rect(0.0, 0.7, 10.0, 1.0), false, &rgb(0, 0, 0), &state(&[]));
+    let mut s_hi = Surface::new(16, 80);
+    s_hi.fill(&rect(0.0, 64.7, 10.0, 1.0), false, &rgb(0, 0, 0), &state(&[]));
+    assert_eq!(px(&mut s_hi, 5, 64), px(&mut s_lo, 5, 0));
+    assert_eq!(px(&mut s_hi, 5, 65), px(&mut s_lo, 5, 1));
+
+    let t = Affine::translate((30.0, 90.0))
+        * Affine::scale(2.0)
+        * Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let mut p_rot = rect(-30.0, -5.0, 60.0, 10.0);
+    p_rot.apply_affine(t);
+    let mut s_rot = Surface::new(200, 200);
+    s_rot.fill(&p_rot, false, &rgb(128, 128, 128), &state(&[]));
+    let mut s_exact = Surface::new(200, 200);
+    s_exact.fill(&rect(20.0, 30.0, 20.0, 120.0), false, &rgb(128, 128, 128), &state(&[]));
+    for y in 0..200 {
+        for x in 0..200 {
+            assert_eq!(px(&mut s_rot, x, y), px(&mut s_exact, x, y), "pixel ({x}, {y})");
+        }
+    }
+}

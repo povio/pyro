@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, HeaderValue, Uri};
-use hyper::rt::{Read, ReadBufCursor, Write};
+use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -430,7 +430,20 @@ impl Connection for ProxyStream {
 
 impl Read for ProxyStream {
     #[inline]
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: ReadBufCursor<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: ReadBufCursor<'_>) -> Poll<io::Result<()>> {
+        if self.times.is_awaiting_response() {
+            // SAFETY: `as_mut` exposes the caller's unfilled slice and `advance` moves the
+            // cursor by the exact number of bytes the inner stream initialized.
+            let raw = unsafe { buf.as_mut() };
+            let mut view = ReadBuf::uninit(raw);
+            let polled = Pin::new(&mut self.io).poll_read(cx, view.unfilled());
+            let n = view.filled().len();
+            if n > 0 {
+                unsafe { buf.advance(n) };
+                self.times.note_response_read();
+            }
+            return polled;
+        }
         Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
@@ -438,7 +451,11 @@ impl Read for ProxyStream {
 impl Write for ProxyStream {
     #[inline]
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let polled = Pin::new(&mut self.io).poll_write(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(n)) if n > 0) {
+            self.times.note_request_write();
+        }
+        polled
     }
     #[inline]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -458,7 +475,11 @@ impl Write for ProxyStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        let polled = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        if matches!(polled, Poll::Ready(Ok(n)) if n > 0) {
+            self.times.note_request_write();
+        }
+        polled
     }
 }
 

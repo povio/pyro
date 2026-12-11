@@ -311,6 +311,24 @@ fn part_rules_of_an_outer_shadow_tree() {
 }
 
 #[test]
+fn part_lang_restyle() {
+    let r = restyled(
+        "<style>\
+          my-element::part(inner){background-color:#ff0000}\
+          my-element::part(inner):lang(en){background-color:#00ffff}\
+          my-element::part(inner):lang(en-GB){background-color:#008000}\
+        </style>\
+        <my-element id=subject lang=en><template shadowrootmode=open><div id=inner part=inner>Test</div></template></my-element>",
+        &["inner"],
+        |d, doc| {
+            let inner = find(d, doc, "inner").unwrap();
+            d.set_attribute(inner, "lang", "en-GB").unwrap();
+        },
+    );
+    assert_eq!(background(&r[0].1), GREEN);
+}
+
+#[test]
 fn a_manually_assigning_slot_renders_its_assigned_nodes() {
     // Built from a tree after `assign()`: the slot holds the nodes assigned to it.
     let r = restyled(

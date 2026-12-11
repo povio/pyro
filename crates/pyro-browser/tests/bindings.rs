@@ -94,7 +94,7 @@ fn an_isolated_world_nothing_fills_is_made_when_first_entered() {
     assert!(!utility.is_disposed());
     assert!(!frame.world("filled").unwrap().is_deferred(), "a world with a script to run is made");
     assert!(!frame.world("bound").unwrap().is_deferred(), "a world with a binding is made");
-    assert!(!frame.main_realm().unwrap().is_deferred());
+    assert!(frame.main_realm().unwrap().is_deferred());
     // `Page.createIsolatedWorld` finds the deferred realm; a world nothing
     // named is created on demand, deferred too, and announced.
     let same = thread.browser.isolated_world(page, "utility").unwrap();

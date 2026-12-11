@@ -729,8 +729,8 @@ impl Server {
                         "200 OK",
                         &[("Content-Type", "text/html")],
                         b"<!doctype html><script>
-                          let access; try { access = typeof caches; } catch (e) { access = e.name; }
-                          parent.postMessage(access, '*');
+                          if (typeof caches !== 'object') parent.postMessage(typeof caches, '*');
+                          else caches.open('x').then(() => parent.postMessage('allowed', '*'), (e) => parent.postMessage(e.name, '*'));
                           </script>",
                     ),
                     "/nav-sw.js" => respond(&mut stream, "200 OK", &js, NAV_SW.as_bytes()),

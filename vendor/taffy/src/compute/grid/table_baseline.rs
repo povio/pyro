@@ -41,6 +41,7 @@ pub(super) fn resolve_table_cell_baselines<Tree: LayoutGridContainer>(
     rows: &[GridTrack],
     columns: &[GridTrack],
     inner_node_size: Size<Option<f32>>,
+    rows_sized: bool,
 ) {
     let mut start = 0;
     while start < items.len() {
@@ -50,6 +51,7 @@ pub(super) fn resolve_table_cell_baselines<Tree: LayoutGridContainer>(
         start = end;
         for item in run.iter_mut().filter(|item| item.table_baseline) {
             item.baseline_shim = 0.0;
+            tree.set_table_cell_baseline_offset(node, item.node, 0.0);
             item.baseline = None;
             item.known_dimensions_cache = None;
         }
@@ -58,7 +60,7 @@ pub(super) fn resolve_table_cell_baselines<Tree: LayoutGridContainer>(
         }
         let mut row_baseline: Option<f32> = None;
         for item in run.iter_mut().filter(|item| item.table_baseline) {
-            let baseline = cell_baseline(tree, node, item, rows, columns, inner_node_size);
+            let baseline = cell_baseline(tree, node, item, rows, columns, inner_node_size, rows_sized);
             item.baseline = baseline;
             if let Some(baseline) = baseline {
                 row_baseline = Some(row_baseline.map_or(baseline, |row: f32| row.max(baseline)));
@@ -68,6 +70,7 @@ pub(super) fn resolve_table_cell_baselines<Tree: LayoutGridContainer>(
         for item in run.iter_mut().filter(|item| item.table_baseline) {
             if let Some(baseline) = item.baseline {
                 item.baseline_shim = row_baseline - baseline;
+                tree.set_table_cell_baseline_offset(node, item.node, item.baseline_shim);
                 item.known_dimensions_cache = None;
             }
         }
@@ -83,9 +86,10 @@ fn cell_baseline<Tree: LayoutGridContainer>(
     rows: &[GridTrack],
     columns: &[GridTrack],
     inner_node_size: Size<Option<f32>>,
+    rows_sized: bool,
 ) -> Option<f32> {
     let calc = |val, basis| tree.calc(val, basis);
-    let area = item.grid_area_size(
+    let mut area = item.grid_area_size(
         AbstractAxis::Block,
         rows,
         columns,
@@ -93,10 +97,15 @@ fn cell_baseline<Tree: LayoutGridContainer>(
         |track: &GridTrack, _| Some(track.base_size),
         &calc,
     );
+    if rows_sized {
+        let row_height: f32 =
+            rows[item.track_range_excluding_lines(AbstractAxis::Block)].iter().map(|t| t.base_size).sum();
+        area.height = Some(row_height);
+    }
     let known = item.known_dimensions_in(tree, area);
     let width = known.width.or(area.width);
     let inputs = LayoutInput {
-        known_dimensions: Size { width, height: known.height },
+        known_dimensions: Size { width, height: None },
         known_dimensions_are_definite: Size { width: true, height: true },
         parent_size: area,
         available_space: Size {

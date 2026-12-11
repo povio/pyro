@@ -264,6 +264,9 @@ pub(crate) struct Screencasts {
 }
 
 impl Screencasts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
     /// Whether a screencast would start a frame now: free to, and its page
     /// changed since its last frame. Called between loop tasks.
     pub(super) fn due(&self, browser: &Browser) -> bool {

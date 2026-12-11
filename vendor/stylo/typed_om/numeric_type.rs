@@ -629,8 +629,9 @@ impl NumericType {
                 NumericBaseType::Angle => CalcType::Angle,
                 NumericBaseType::Time => CalcType::Time,
                 NumericBaseType::Resolution => CalcType::Resolution,
+                NumericBaseType::Flex => CalcType::Flex,
                 NumericBaseType::Percent => CalcType::Percentage,
-                NumericBaseType::Frequency | NumericBaseType::Flex => return Err(()),
+                NumericBaseType::Frequency => return Err(()),
             });
         }
 

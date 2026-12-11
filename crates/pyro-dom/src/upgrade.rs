@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 pub(crate) struct UpgradeQueue {
     /// Some window defined a custom element: until then no insertion walks a
     /// subtree looking for candidates.
-    enabled: bool,
+    pub(crate) enabled: bool,
     /// Preserve reaction order across parser creations and connected insertions.
     queued: Vec<UpgradeCandidate>,
     // Includes reactions currently being dispatched, because a constructor
@@ -143,6 +143,20 @@ impl Dom {
     /// until the caller invokes `finish_created_upgrade`.
     pub fn take_upgrade_reactions(&mut self) -> Vec<UpgradeCandidate> {
         std::mem::take(&mut self.upgrades.queued)
+    }
+
+    /// Takes only `Created` upgrade reactions (keeping `Connected` candidates queued).
+    pub fn take_created_upgrade_reactions(&mut self) -> Vec<UpgradeCandidate> {
+        let mut created = Vec::new();
+        let mut rest = Vec::new();
+        for item in std::mem::take(&mut self.upgrades.queued) {
+            match item {
+                UpgradeCandidate::Created { .. } => created.push(item),
+                UpgradeCandidate::Connected(_) => rest.push(item),
+            }
+        }
+        self.upgrades.queued = rest;
+        created
     }
 
     /// Put back reactions a caller took but could not run yet, ahead of any

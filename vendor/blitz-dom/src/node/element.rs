@@ -195,6 +195,10 @@ pub struct ElementRareData {
     /// pyro: the values of the animations in effect on the element's `::backdrop` (sampled by
     /// `BaseDocument::sample_animations`), which paint cascades on the backdrop's style.
     pub sampled_backdrop: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on the element's `::first-letter`.
+    pub sampled_first_letter: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on the element's `::first-line`.
+    pub sampled_first_line: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the values of the animations in effect on an `<option>`'s `::checkmark`.
     pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
@@ -269,6 +273,8 @@ impl Default for ElementRareData {
             sampled_animations: None,
             sampled_marker: None,
             sampled_backdrop: None,
+            sampled_first_letter: None,
+            sampled_first_line: None,
             sampled_checkmark: None,
             sampled_picker_icon: None,
             sampled_picker: (None, None),
@@ -414,6 +420,9 @@ pub struct LayoutData {
     /// positions and sets this (`Node::set_sticky_offset`). Painting applies it.
     pub sticky_offset: crate::Point<f64>,
     pub scrollable_overflow: KurboRect,
+    /// pyro: CSSOM `scrollWidth`/`scrollHeight` area (device px) when a non-scroll container's
+    /// direct in-flow children extend its own padding beyond [`Self::scrollable_overflow`].
+    pub self_scroll_overflow: Option<KurboRect>,
     /// pyro: a bound of what hit testing finds in this box's subtree
     /// (device px, its own coordinates, like `scrollable_overflow`): the
     /// scrollable overflow with the boxes and lines of no area that it drops
@@ -472,6 +481,7 @@ impl LayoutData {
             scroll_offset: crate::Point::ZERO,
             sticky_offset: crate::Point::ZERO,
             scrollable_overflow: KurboRect::ZERO,
+            self_scroll_overflow: None,
             hit_overflow: KurboRect::ZERO,
             hit_stale: true,
             rounded_from: None,
@@ -889,6 +899,16 @@ impl ElementData {
     #[inline]
     pub fn sampled_backdrop(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
         self.rare().and_then(|r| r.sampled_backdrop.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_first_letter(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_first_letter.as_ref())
+    }
+
+    #[inline]
+    pub fn sampled_first_line(&self) -> Option<&ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.rare().and_then(|r| r.sampled_first_line.as_ref())
     }
 
     #[inline]
@@ -1321,6 +1341,13 @@ impl ElementData {
     pub fn canvas_data(&self) -> Option<&CanvasData> {
         match &self.special_data {
             SpecialElementData::Canvas(data) => Some(&**data),
+            _ => None,
+        }
+    }
+
+    pub fn canvas_data_mut(&mut self) -> Option<&mut CanvasData> {
+        match &mut self.special_data {
+            SpecialElementData::Canvas(data) => Some(&mut **data),
             _ => None,
         }
     }
@@ -1798,6 +1825,7 @@ impl ImageResourceData {
 #[derive(Debug, Clone)]
 pub struct CanvasData {
     pub custom_paint_source_id: u64,
+    pub placeholder_size: Option<(u32, u32)>,
 }
 
 impl std::fmt::Debug for SpecialElementData {

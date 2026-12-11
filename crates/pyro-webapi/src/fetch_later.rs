@@ -284,7 +284,10 @@ fn quota_exceeded(s: &Scope<'_>, amounts: Option<(usize, usize)>) -> JsError {
 
 /// Defines `fetchLater` on a window global ([SecureContext]: only a secure context's).
 pub(crate) fn install(s: &Scope<'_>) -> JsResult<()> {
-    let function = s.function("fetchLater", |s, _this, args| {
+    let function = s.function("fetchLater", |s, this, args| {
+        if !this.is_undefined() && !this.is_null() && !this.strict_equals(s.global().value()) {
+            return Err(JsError::Type("Failed to execute 'fetchLater' on 'Window': Illegal invocation.".into()));
+        }
         args.require(1, "fetchLater")?;
         fetch_later(s, args.get(0), args.get(1))
     })?;

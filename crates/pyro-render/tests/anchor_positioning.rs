@@ -683,3 +683,32 @@ fn try_tactic_sizes_are_those_of_the_option_in_use() {
         assert_eq!(used, expected, "{tactic}");
     }
 }
+
+#[test]
+fn anchor_scroll_updates_outer_scroll_height() {
+    let html = r#"<!doctype html><style>
+      #s1 { width: 200px; height: 200px; position: relative; overflow: scroll; }
+      #s2 { width: 100px; height: 100px; overflow: scroll; }
+      #a { anchor-name: --a; height: 20px; }
+      #p { position: absolute; position-anchor: --a; left: anchor(left); top: anchor(bottom); width: 100px; height: 100px; }
+    </style>
+    <div id=s1>
+      <div style="height:100px"></div>
+      <div id=s2><div style="height:230px"></div><div id=a></div><div style="height:230px"></div></div>
+      <div style="height:100px"></div>
+      <div id=p></div>
+    </div>"#;
+    let mut doc = blitz_html::HtmlDocument::from_html(html, blitz_dom::DocumentConfig::default());
+    doc.viewport_mut().window_size = (800, 600);
+    doc.resolve(0.);
+    let s1 = doc.query_selector("#s1").unwrap().unwrap();
+    let s2 = doc.query_selector("#s2").unwrap().unwrap();
+    assert_eq!(doc.get_node(s1).unwrap().scrollable_overflow().y1, 450.0);
+    let mut map = std::collections::HashMap::new();
+    map.insert(s2, (0.0, 50.0));
+    let inv = doc.set_timeline_scroll(map, (0.0, 0.0));
+    assert!(inv);
+    doc.resolve(0.);
+    assert_eq!(doc.get_node(s1).unwrap().scrollable_overflow().y1, 400.0);
+    assert_eq!(doc.get_node(s1).unwrap().scroll_area_overflow().y1, 400.0);
+}

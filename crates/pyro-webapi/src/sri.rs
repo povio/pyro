@@ -76,6 +76,33 @@ pub fn sha256_expression(bytes: &[u8]) -> String {
     format!("sha256-{}", base64::engine::general_purpose::STANDARD.encode(Sha256::digest(bytes)))
 }
 
+fn normalized_tokens(metadata: &str) -> Vec<(Alg, String)> {
+    let mut out: Vec<(Alg, String)> = metadata
+        .split_ascii_whitespace()
+        .filter_map(parse)
+        .map(|(alg, val)| {
+            let norm: String = val
+                .bytes()
+                .map(|b| match b {
+                    b'-' => b'+',
+                    b'_' => b'/',
+                    b => b,
+                } as char)
+                .collect();
+            (alg, norm)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether two `integrity` metadata strings carry the exact same set of recognized digests
+/// (ignoring whitespace, token ordering, `?options` and base64 padding/alphabet differences).
+pub fn same_metadata(a: &str, b: &str) -> bool {
+    normalized_tokens(a) == normalized_tokens(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

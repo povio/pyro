@@ -12,6 +12,8 @@ pub(crate) fn object_url(s: &Scope<'_>, value: Value<'_>) -> Option<(Url, Option
         (node, false)
     } else if let Some(node) = s.unwrap::<html::HtmlAreaElement>(value) {
         (node, false)
+    } else if let Some(node) = s.unwrap::<html::MathMlAnchorElement>(value) {
+        (node, false)
     } else {
         (s.unwrap::<html::SvgAElement>(value)?, true)
     };

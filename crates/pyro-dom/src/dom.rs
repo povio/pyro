@@ -197,12 +197,29 @@ impl Default for NameCache {
     }
 }
 
+/// HTMLMediaElement selector state flags mirrored from `pyro-webapi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaCssState {
+    pub paused: bool,
+    pub seeking: bool,
+    pub buffering: bool,
+    pub stalled: bool,
+    pub muted: Option<bool>,
+}
+
+impl Default for MediaCssState {
+    fn default() -> Self {
+        Self { paused: true, seeking: false, buffering: false, stalled: false, muted: None }
+    }
+}
+
 /// HTML attributes reflecting a single invoker target.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub enum InvokerTarget {
     InterestFor,
     CommandFor,
     PopoverTarget,
+    SelectedContentElement,
 }
 
 impl InvokerTarget {
@@ -211,6 +228,7 @@ impl InvokerTarget {
             Self::InterestFor => "interestfor",
             Self::CommandFor => "commandfor",
             Self::PopoverTarget => "popovertarget",
+            Self::SelectedContentElement => "selectedcontentelement",
         }
     }
 }
@@ -228,6 +246,14 @@ enum JournalMode {
     Disabled,
 }
 
+/// CSS Images 3 intrinsic dimensions of an image element (`<svg:image>`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct IntrinsicDims {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub ratio: Option<f64>,
+}
+
 pub struct Dom {
     pub(crate) blob_hyperlinks: Option<Box<crate::blob_hyperlinks::BlobHyperlinks>>,
     /// Process-unique id (caches keyed by DOM identity and `version`).
@@ -237,6 +263,10 @@ pub struct Dom {
     walk: Vec<Walk>,
     /// Lazily-built Euler-tour `(enter, exit)` + `subtree_mask` cache (`select_query::EulerWalk`).
     pub(crate) euler_cache: std::cell::RefCell<Option<crate::select_query::EulerWalk>>,
+    /// Per-element connect generation for active CSS animations/transitions: bumped when an
+    /// animated element (or any ancestor) is disconnected from the document, even if re-parented
+    /// in the same task.
+    animated_nodes: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u64>>,
     /// True once any tree scope has lazily materialized its [`SemanticIndex`].
     /// False by default so non-semantic pages pay a single bool check on mutations.
     pub(crate) has_semantic_index: std::cell::Cell<bool>,
@@ -247,8 +277,18 @@ pub struct Dom {
     free_texts: Vec<String>,
     /// True once any `<iframe>`, `<frame>`, `<object>`, or `<embed>` was created.
     pub(crate) iframe_seen: bool,
+    /// True once any `<object>` or `<embed>` was created.
+    pub(crate) object_or_embed_seen: bool,
+    /// True once any `elementtiming` or `containertiming` attribute was set.
+    pub(crate) timing_attr_seen: bool,
     /// True once any `<style>`, `<link>`, or `<script>` was created.
     pub(crate) removal_resource_seen: bool,
+    pub(crate) tracked_iframes: Vec<u32>,
+    pub(crate) tracked_iframes_overflow: bool,
+    pub(crate) tracked_resources: Vec<u32>,
+    pub(crate) tracked_resources_overflow: bool,
+    /// True once any `<form>` or element with `toolname` was created or mutated.
+    pub tool_forms_seen: bool,
     /// The generation a new slot starts at: above that of every slot the
     /// store gave back (`release_free_tail`), so a `NodeId` of a node that
     /// lived at the index before never names the node made there after.
@@ -325,12 +365,25 @@ pub struct Dom {
     pub(crate) svg_transforms: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<&'static str, std::rc::Weak<crate::svg_point_list::TransformLists>>>,
     pub(crate) svg_strings: rustc_hash::FxHashMap<(u32, crate::svg_string_list::StringListAttribute), Vec<String>>,
     pub(crate) svg_pans: rustc_hash::FxHashMap<u32, (f64, f64, f64)>,
+    /// Exact UTF-16 code units for `CharacterData` nodes that contain lone
+    /// surrogates, keyed by slot; absent when valid UTF-8 suffices.
+    pub(crate) char_wtf16: rustc_hash::FxHashMap<u32, Box<[u16]>>,
+    /// Exact UTF-16 code units for element attributes (`(slot, lower_name)`) containing
+    /// lone surrogates; absent when valid UTF-8 suffices.
+    pub(crate) attr_wtf16: rustc_hash::FxHashMap<(u32, String), Box<[u16]>>,
+    /// Exact UTF-16 code units for form control `.value` containing lone surrogates, keyed by slot.
+    pub(crate) value_wtf16: rustc_hash::FxHashMap<u32, Box<[u16]>>,
+    /// Effective `class` tokens for elements with an active SMIL `class` animation, keyed by
+    /// slot; absent when only the `class` attribute applies.
+    pub(crate) smil_classes: rustc_hash::FxHashMap<u32, crate::node::ClassAtoms>,
     /// Trusted Types' [[ScriptText]] of the `<script>` elements that have one (`Dom::script_text`),
     /// by slot.
     pub(crate) script_texts: rustc_hash::FxHashMap<u32, Box<str>>,
     /// Explicitly reflected ARIA element references (e.g. `el.ariaLabelledByElements = [...]`)
     /// mirrored from `PageDom` so accessibility / `id_refs` can read them with `referenceTarget`.
     pub(crate) aria_explicit_refs: rustc_hash::FxHashMap<(NodeId, &'static str), Vec<NodeId>>,
+    /// OffscreenCanvas placeholder intrinsic sizes (`transferControlToOffscreen()`), by node.
+    pub(crate) canvas_placeholder_sizes: rustc_hash::FxHashMap<NodeId, (u32, u32)>,
     /// The document each iframe shows as the renderer paints it (by slot): its render HTML, URL and
     /// scroll position (`set_frame_documents`, snapshot `srcdoc` + `data-pyro-frame-*`).
     pub(crate) frame_documents: rustc_hash::FxHashMap<u32, FrameDocument>,
@@ -371,6 +424,9 @@ pub struct Dom {
     /// Shadow roots adopted into an unrelated document whose `adoptedStyleSheets`
     /// must be cleared per the Constructable Stylesheets spec.
     cleared_adopted_shadow_roots: Vec<NodeId>,
+    /// Declarative shadow roots whose `shadowrootadoptedstylesheets` specifiers
+    /// still need to be resolved and adopted.
+    pending_shadow_adopted: Vec<(NodeId, String)>,
     pub(crate) mutation: MutationState,
     /// Ranges to adjust on mutation (`crate::live_range`); empty when none exists.
     pub(crate) live_ranges: Vec<std::rc::Weak<crate::live_range::LiveRange>>,
@@ -382,6 +438,8 @@ pub struct Dom {
     /// pyro: `:target-current` (bit 0), `:target-before` (bit 1), `:target-after` (bit 2) states
     /// synced from the layout engine for `scroll-target-group: auto` links.
     pub(crate) scroll_target_states: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u8>>,
+    /// HTMLMediaElement CSS selector state per `<audio>`/`<video>` node.
+    pub(crate) media_css_states: rustc_hash::FxHashMap<NodeId, MediaCssState>,
     /// Only controls with registered ranges have an entry. Weak references
     /// let unobserved ranges die independently of their control.
     pub(crate) value_ranges: rustc_hash::FxHashMap<u32, Vec<std::rc::Weak<crate::forms::OpaqueRange>>>,
@@ -391,6 +449,8 @@ pub struct Dom {
     /// A `<selectedcontent>` was created: the select steps of
     /// `crate::selectedcontent` run (none before, at no cost).
     pub(crate) selectedcontent_seen: bool,
+    /// A `selectedcontentelement` attribute or JS property target was set.
+    pub(crate) selectedcontent_attr_seen: bool,
     /// A `<select>` was created: the selectedness steps of insertions and
     /// removals (`Dom::options_after_insert`) run (none before).
     pub(crate) select_seen: bool,
@@ -406,9 +466,16 @@ pub struct Dom {
     /// mutations start no update.
     pub(crate) selectedcontent_updating: bool,
     /// Updates queued for a microtask (`run_selectedcontent_updates`): a
-    /// select whose options were removed or moved (`false`), or a moved
-    /// selectedcontent (`true`).
+    /// `<select>` and whether to force-update all of its `<selectedcontent>`s.
     pub(crate) selectedcontent_pending: Vec<(NodeId, bool)>,
+    /// True while `flush_mutation_events` is draining post-connection steps,
+    /// so `selectedcontent_filled_in_flush` only records elements filled in
+    /// the current flush batch.
+    pub(crate) selectedcontent_flushing: bool,
+    /// `<selectedcontent>`s already filled by `update_select_selectedcontent`
+    /// during the current post-connection flush batch, so a trailing
+    /// `IframeChange::SelectedContent` in the same batch does not double-fill.
+    pub(crate) selectedcontent_filled_in_flush: Vec<u32>,
     pub(crate) live_iterators: Vec<std::rc::Weak<crate::live_iterator::LiveIterator>>,
     /// The document whose window a node was created for, by node slot: for
     /// the nodes that moved to a document of another window, and for the
@@ -429,7 +496,7 @@ pub struct Dom {
     /// `ElementInternals` state (`internals`).
     pub(crate) internals: crate::internals::InternalsStore,
     /// Explicitly reflected invoker targets. Generation-checked handles are weak.
-    invoker_targets: rustc_hash::FxHashMap<(u32, InvokerTarget), NodeId>,
+    pub(crate) invoker_targets: rustc_hash::FxHashMap<(u32, InvokerTarget), NodeId>,
     /// Modal dialogs and showing popovers (`top_layer`).
     pub(crate) top_layer: crate::top_layer::TopLayer,
     /// Active validation bubble `(reported_control, anchor_element, message)` shown by `reportValidity()`.
@@ -441,15 +508,23 @@ pub struct Dom {
     /// view transition is active, with the transition's types that `:active-view-transition-type()`
     /// can match (`Dom::set_view_transition_active`).
     pub(crate) view_transition_actives: rustc_hash::FxHashMap<NodeId, Box<[Box<str>]>>,
+    /// Active navigation URLs `(at, from, to)` for `@navigation` / `if(navigation(...))`.
+    pub(crate) navigation_urls: (Option<String>, Option<String>, Option<String>),
+    /// Active `:navigation-source` element, if any.
+    pub(crate) navigation_source: Option<NodeId>,
     /// Queued `<details>` toggles and whether accordions are in use.
     pub(crate) details: crate::details::DetailsState,
     /// Nonces hidden from content attributes (`nonce`).
     pub(crate) nonces: crate::nonce::NonceState,
     /// Natural sizes of loaded `<img>` elements, set by the embedder.
     natural_sizes: rustc_hash::FxHashMap<NodeId, (f64, f64)>,
+    /// Intrinsic dimensions `(width, height, ratio)` for CSS Images 3 default sizing (`<svg:image>`).
+    intrinsic_dims: rustc_hash::FxHashMap<NodeId, IntrinsicDims>,
     /// `naturalWidth`/`naturalHeight` where they differ from what layout uses: an SVG image's
     /// natural dimensions completed against the default object size (CSS Images 3).
     reported_natural_sizes: rustc_hash::FxHashMap<NodeId, (f64, f64)>,
+    /// Parsed SVG `<image>` target `(width, height, aspect_ratio)` for CSS `auto` sizing.
+    svg_intrinsic_sizes: rustc_hash::FxHashMap<NodeId, (Option<f64>, Option<f64>, Option<f64>)>,
     /// The source an `<img>` selected from its `srcset` or its `<picture>`'s `<source>`s (the URL
     /// as written), set by the image loader: what a render snapshot gives as the image's `src`.
     image_sources: rustc_hash::FxHashMap<NodeId, String>,
@@ -491,12 +566,20 @@ impl Dom {
             slots: Vec::new(),
             walk: Vec::new(),
             euler_cache: std::cell::RefCell::new(None),
+            animated_nodes: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
             free_elements: Vec::new(),
             free_texts: Vec::new(),
             iframe_seen: false,
+            object_or_embed_seen: false,
+            timing_attr_seen: false,
             removal_resource_seen: false,
+            tracked_iframes: Vec::new(),
+            tracked_iframes_overflow: false,
+            tracked_resources: Vec::new(),
+            tracked_resources_overflow: false,
+            tool_forms_seen: false,
             version: 0,
             tree_version: 0,
             style_text_revision: 0,
@@ -517,8 +600,13 @@ impl Dom {
             svg_transforms: Default::default(),
             svg_strings: Default::default(),
             svg_pans: Default::default(),
+            char_wtf16: Default::default(),
+            attr_wtf16: Default::default(),
+            value_wtf16: Default::default(),
+            smil_classes: Default::default(),
             script_texts: Default::default(),
             aria_explicit_refs: Default::default(),
+            canvas_placeholder_sizes: Default::default(),
             frame_documents: Default::default(),
             snapshot_nonces: Default::default(),
             sheet_policies: Default::default(),
@@ -536,6 +624,7 @@ impl Dom {
             shadow_roots: 0,
             pending_inline_handlers: Vec::new(),
             cleared_adopted_shadow_roots: Vec::new(),
+            pending_shadow_adopted: Vec::new(),
             base_seen: false,
             viewport_meta_version: 0,
             parsing_written: false,
@@ -551,15 +640,19 @@ impl Dom {
             selection_hint: None,
             selection_tracked: std::cell::Cell::new(false),
             scroll_target_states: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
+            media_css_states: Default::default(),
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,
+            selectedcontent_attr_seen: false,
             select_seen: false,
             dialog_seen: false,
             input_seen: false,
             options_batch_removal: false,
             selectedcontent_updating: false,
+            selectedcontent_flushing: false,
             selectedcontent_pending: Vec::new(),
+            selectedcontent_filled_in_flush: Vec::new(),
             live_iterators: Vec::new(),
             creation_docs: Default::default(),
             upgrades: Default::default(),
@@ -575,10 +668,14 @@ impl Dom {
             validation_bubble: None,
             view_transition_scopes: Default::default(),
             view_transition_actives: Default::default(),
+            navigation_urls: Default::default(),
+            navigation_source: None,
             details: Default::default(),
             nonces: Default::default(),
             natural_sizes: Default::default(),
+            intrinsic_dims: Default::default(),
             reported_natural_sizes: Default::default(),
+            svg_intrinsic_sizes: Default::default(),
             image_sources: Default::default(),
             image_deferred: Default::default(),
             image_lazy: Default::default(),
@@ -618,7 +715,13 @@ impl Dom {
     }
     /// Recomputes element `idx`'s [`summary`] after its classes changed.
     pub(crate) fn resummarize(&mut self, idx: u32) {
-        self.walk[idx as usize].sum = summary(&self.n(idx).kind);
+        let mut sum = summary(&self.n(idx).kind);
+        if let Some(over) = self.smil_classes.get(&idx) {
+            for c in over.as_slice() {
+                sum |= class_bit(c);
+            }
+        }
+        self.walk[idx as usize].sum = sum;
     }
     #[inline(always)]
     pub(crate) fn id_of(&self, idx: u32) -> NodeId {
@@ -680,6 +783,66 @@ impl Dom {
     pub fn smil_seen(&self) -> bool {
         self.smil_seen
     }
+    /// Effective class tokens of element `idx`, reflecting active SMIL `class` animations.
+    #[inline]
+    pub fn effective_classes_idx<'a>(&'a self, idx: u32, el: &'a ElementData) -> &'a [Atom] {
+        self.smil_classes.get(&idx).map_or_else(|| el.classes(), |c| c.as_slice())
+    }
+    /// Whether element `idx` effectively has class `name` (accounting for SMIL `class` animations).
+    #[inline]
+    pub fn effective_has_class(&self, idx: u32, el: &ElementData, name: &Atom) -> bool {
+        self.effective_classes_idx(idx, el).contains(name)
+    }
+    /// Whether any node currently carries a SMIL-animated `class` override.
+    #[inline]
+    pub fn has_smil_classes(&self) -> bool {
+        !self.smil_classes.is_empty()
+    }
+    /// Live `NodeId`s that currently carry a SMIL-animated `class` override.
+    pub fn smil_class_slots(&self) -> Vec<NodeId> {
+        self.smil_classes.keys().map(|&i| self.id_of(i)).collect()
+    }
+    /// Sets or clears the SMIL-animated `class` value for `id`; returns `true` if changed.
+    pub fn set_smil_classes(&mut self, id: NodeId, value: Option<&str>) -> bool {
+        let Ok(i) = self.check(id) else { return false };
+        let next = value.map(crate::node::parse_classes);
+        if self.smil_classes.get(&i) == next.as_ref() {
+            return false;
+        }
+        if self.has_style_snapshots.get() {
+            let old = if let NodeKind::Element(el) = &self.n(i).kind {
+                let slice = self.effective_classes_idx(i, el);
+                (!slice.is_empty()).then(|| slice.iter().map(|a| &**a).collect::<Vec<_>>().join(" "))
+            } else {
+                None
+            };
+            let name = QualName::new(None, ns!(), local_name!("class"));
+            self.note_style_attr(i, &name, old.as_deref());
+        }
+        match next {
+            Some(atoms) => {
+                self.smil_classes.insert(i, atoms);
+            }
+            None => {
+                self.smil_classes.remove(&i);
+            }
+        }
+        self.resummarize(i);
+        self.bump();
+        if self.journal_mode.get() == JournalMode::Active {
+            self.note(Change::Attr(i, local_name!("class").get_hash(), false));
+        }
+        true
+    }
+    /// Whether a frame-embedding element (`<iframe>`, `<object>`, `<embed>`) was ever created.
+    pub fn iframe_seen(&self) -> bool {
+        self.iframe_seen
+    }
+
+    /// Whether an `<object>` or `<embed>` element was ever created.
+    pub fn object_or_embed_seen(&self) -> bool {
+        self.object_or_embed_seen
+    }
 
     /// Whether a `style` attribute that mentions `transition` was ever set or parsed in this
     /// store: its elements' style changes may start transitions (React and UI kits set
@@ -695,11 +858,49 @@ impl Dom {
         self.check(el).ok()?;
         self.natural_sizes.get(&el).copied()
     }
+    /// CSS Images 3 intrinsic dimensions (`width`, `height`, `ratio`) for `el`, falling back to [`Self::natural_size`].
+    pub fn intrinsic_dims(&self, el: NodeId) -> Option<IntrinsicDims> {
+        self.check(el).ok()?;
+        self.intrinsic_dims.get(&el).copied().or_else(|| {
+            self.natural_sizes.get(&el).map(|&(w, h)| IntrinsicDims {
+                width: Some(w),
+                height: Some(h),
+                ratio: (w > 0.0 && h > 0.0).then_some(w / h),
+            })
+        })
+    }
+    /// Records or clears CSS Images 3 intrinsic dimensions of `el`.
+    pub fn set_intrinsic_dims(&mut self, el: NodeId, dims: Option<IntrinsicDims>) {
+        let Ok(i) = self.check(el) else { return };
+        let changed = match dims {
+            Some(d) => self.intrinsic_dims.insert(el, d) != Some(d),
+            None => self.intrinsic_dims.remove(&el).is_some(),
+        };
+        if changed {
+            self.bump();
+            self.note(Change::Attr(i, 0, false));
+        }
+    }
     /// `naturalWidth` and `naturalHeight` of an image element: [`Dom::set_reported_natural_size`]'s
     /// value, else its [`Dom::natural_size`].
     pub fn reported_natural_size(&self, el: NodeId) -> Option<(f64, f64)> {
         self.check(el).ok()?;
         self.reported_natural_sizes.get(&el).or_else(|| self.natural_sizes.get(&el)).copied()
+    }
+    /// Parsed intrinsic `(width, height, aspect_ratio)` of an SVG image target, if recorded.
+    pub fn svg_intrinsic_size(&self, el: NodeId) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+        self.check(el).ok()?;
+        self.svg_intrinsic_sizes.get(&el).copied()
+    }
+    /// Records an SVG `<image>` target's intrinsic `(width, height, aspect_ratio)`.
+    pub fn set_svg_intrinsic_size(&mut self, el: NodeId, size: Option<(Option<f64>, Option<f64>, Option<f64>)>) {
+        if self.check(el).is_err() {
+            return;
+        }
+        match size {
+            Some(s) => self.svg_intrinsic_sizes.insert(el, s),
+            None => self.svg_intrinsic_sizes.remove(&el),
+        };
     }
     /// Records or clears what `naturalWidth`/`naturalHeight` report when it is not the layout's
     /// natural size (an SVG without natural dimensions reports the default object size).
@@ -849,6 +1050,38 @@ impl Dom {
             self.journal_floor.set(self.version);
         }
     }
+    /// Updates the CSS selector state of an `<audio>`/`<video>` element and bumps the DOM revision on change.
+    pub fn set_media_css_state(&mut self, id: NodeId, next: MediaCssState) {
+        let prev = self.media_css_states.get(&id).copied().unwrap_or_default();
+        if prev == next {
+            return;
+        }
+        if next == MediaCssState::default() {
+            self.media_css_states.remove(&id);
+        } else {
+            self.media_css_states.insert(id, next);
+        }
+        self.bump();
+    }
+
+    pub(crate) fn media_css_state(&self, id: NodeId) -> MediaCssState {
+        self.media_css_states.get(&id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn is_html_media_idx(&self, idx: u32) -> bool {
+        self.n(idx).element().is_some_and(|e| e.is_html() && matches!(&*e.name.local, "audio" | "video"))
+    }
+
+    pub(crate) fn matches_media_muted_idx(&self, idx: u32) -> bool {
+        if !self.is_html_media_idx(idx) {
+            return false;
+        }
+        let st = self.media_css_state(self.id_of(idx));
+        st.muted.unwrap_or_else(|| {
+            self.n(idx).element().is_some_and(|e| e.attr_local(&local_name!("muted")).is_some())
+        })
+    }
+
     /// Bumped only by node insertion/removal, attribute changes and
     /// character-data changes (not by form-control state, focus or hover),
     /// i.e. the mutations that invalidate XPath iterator results.
@@ -1234,6 +1467,7 @@ impl Dom {
             preferred_sheet_name: None,
             raster_budget: Default::default(),
             kind,
+            plain_interface: false,
             quirks: QuirksMode::NoQuirks,
             content_type: content_type.into(),
             charset: "UTF-8",
@@ -1242,7 +1476,9 @@ impl Dom {
             base_url: None,
             html_base: Default::default(),
             url_target: url_target(url),
+            text_target: None,
             frame_margins: (None, None),
+            frame_scrolling_disabled: false,
             ids: Default::default(),
             inert_doc: NIL,
             scripting: false,
@@ -1253,6 +1489,7 @@ impl Dom {
             fragment_parse_host: false,
             focused: NIL,
             hovered: NIL,
+            hovered_pseudo: None,
             activated: NIL,
             activated_alone: false,
             focus_visible: false,
@@ -1354,7 +1591,21 @@ impl Dom {
     /// in tree order whose id is the URL's fragment, in the document tree.
     pub fn url_target_element(&self, doc: NodeId) -> Option<NodeId> {
         let id = self.document_data(doc).ok()?.url_target.clone()?;
-        self.get_element_by_id(doc, &id).ok().flatten()
+        if let Some(el) = self.get_element_by_id(doc, &id).ok().flatten() {
+            return Some(el);
+        }
+        // HTML "the indicated part of the document": fall back to the first `<a>`
+        // element whose `name` attribute matches the fragment.
+        if !self.is_xml_document(doc) {
+            return self.descendants(doc).ok()?.find(|&nid| {
+                self.element(nid).is_ok_and(|e| {
+                    e.is_html()
+                        && e.name.local == local_name!("a")
+                        && e.attr_local(&local_name!("name")) == Some(&*id)
+                })
+            });
+        }
+        None
     }
 
     /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths.
@@ -1368,6 +1619,20 @@ impl Dom {
         if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
             if d.frame_margins != margins {
                 d.frame_margins = margins;
+                self.bump_tree();
+            }
+        }
+    }
+
+    pub fn frame_scrolling_disabled(&self, doc: NodeId) -> bool {
+        self.document_data(doc).is_ok_and(|d| d.frame_scrolling_disabled)
+    }
+
+    pub fn set_frame_scrolling_disabled(&mut self, doc: NodeId, disabled: bool) {
+        let Ok(i) = self.check(doc) else { return };
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            if d.frame_scrolling_disabled != disabled {
+                d.frame_scrolling_disabled = disabled;
                 self.bump_tree();
             }
         }
@@ -1416,8 +1681,26 @@ impl Dom {
         let retargeted = match &mut self.n_mut(i).kind {
             NodeKind::Document(d) => {
                 let target = url_target(url);
-                let retargeted = d.url_target != target;
+                let retargeted = d.url_target != target || d.text_target.take().is_some();
                 d.url_target = target;
+                retargeted
+            }
+            _ => return Err(DomError::Type("not a document")),
+        };
+        if retargeted {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    /// Updates the document's text-directive `:target` element (`:~:text=...`).
+    pub fn set_text_target(&mut self, doc: NodeId, el: Option<NodeId>) -> DomResult<()> {
+        let idx = el.map(|id| self.check(id)).transpose()?;
+        let i = self.check(doc)?;
+        let retargeted = match &mut self.n_mut(i).kind {
+            NodeKind::Document(d) => {
+                let retargeted = d.text_target != idx;
+                d.text_target = idx;
                 retargeted
             }
             _ => return Err(DomError::Type("not a document")),
@@ -1436,7 +1719,7 @@ impl Dom {
                 d.parsed_url.take();
                 if update_target {
                     let target = url_target(url);
-                    let retargeted = d.url_target != target;
+                    let retargeted = d.url_target != target || d.text_target.take().is_some();
                     d.url_target = target;
                     retargeted
                 } else {
@@ -1687,6 +1970,52 @@ impl Dom {
     /// (a policy token), if any did.
     pub fn meta_referrer_policy(&self, doc: NodeId) -> Option<&'static str> {
         self.document_data(doc).ok()?.meta_referrer_policy
+    }
+
+    /// HTML's `<meta name=color-scheme>` (CSS Color Adjust 1 § 2.2): the first document-tree
+    /// `<meta name="color-scheme">` whose `content` parses as valid gives the page's supported
+    /// color schemes.
+    pub fn page_color_scheme(&self, doc: NodeId) -> style::values::specified::color::ColorSchemeFlags {
+        use style::values::specified::color::ColorSchemeFlags;
+        let Ok(doc_idx) = self.check(doc) else { return ColorSchemeFlags::empty() };
+        let mut i = doc_idx;
+        while i != NIL {
+            let n = self.n(i);
+            if n.in_document_tree() {
+                if let Some(e) = n.element() {
+                    if e.is_html()
+                        && e.name.local == local_name!("meta")
+                        && e.attr_local(&local_name!("name")).is_some_and(|name| name.trim().eq_ignore_ascii_case("color-scheme"))
+                    {
+                        if let Some(content) = e.attr_local(&local_name!("content")) {
+                            let mut has_normal = false;
+                            let mut count = 0usize;
+                            let mut flags = ColorSchemeFlags::empty();
+                            for token in content.split_ascii_whitespace() {
+                                count += 1;
+                                if token.eq_ignore_ascii_case("normal") {
+                                    has_normal = true;
+                                } else if token.eq_ignore_ascii_case("light") {
+                                    flags |= ColorSchemeFlags::LIGHT;
+                                } else if token.eq_ignore_ascii_case("dark") {
+                                    flags |= ColorSchemeFlags::DARK;
+                                } else if token.eq_ignore_ascii_case("only") {
+                                    flags |= ColorSchemeFlags::ONLY;
+                                }
+                            }
+                            if count == 1 && has_normal {
+                                return ColorSchemeFlags::empty();
+                            }
+                            if count > 0 && !has_normal && flags.intersects(ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK) {
+                                return flags;
+                            }
+                        }
+                    }
+                }
+            }
+            i = self.following_in(i, doc_idx);
+        }
+        ColorSchemeFlags::empty()
     }
 
     /// [`Dom::process_viewport_meta`] for the `<meta>` elements of an
@@ -1967,7 +2296,19 @@ impl Dom {
             (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "href").ok().flatten().map(|href| (id, href)))?
         })?;
         let fallback = url::Url::parse(self.document_fallback_base_url(doc).ok()?).ok();
-        let url = url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?;
+        // HTML "set the frozen base URL": "encoding-parse a URL", the query in the document's encoding.
+        let encoder = Self::url_query_encoder(self.charset(doc));
+        let url = match encoder.as_ref() {
+            Some(encode) => {
+                let encode: &dyn Fn(&str) -> std::borrow::Cow<'_, [u8]> = &|q| std::borrow::Cow::Owned(encode(q));
+                url::Url::options().base_url(fallback.as_ref()).encoding_override(Some(encode)).parse(href).ok()?
+            }
+            None => url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?,
+        };
+        // Fetch "potentially dangling markup": ignore a `<base href>` whose raw URL contains `\n`/`\r`/`\t` and `<`.
+        if matches!(url.scheme(), "http" | "https") && href.contains(['\n', '\r', '\t']) && href.contains('<') {
+            return None;
+        }
         (!matches!(url.scheme(), "data" | "javascript")).then_some((el, url))
     }
     fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {
@@ -2011,6 +2352,24 @@ impl Dom {
         Ok(())
     }
 
+    /// Sets only the document's character encoding label (an initial `about:blank` document takes
+    /// its creator's, HTML "initialise the Document object").
+    pub fn set_charset(&mut self, doc: NodeId, charset: &'static str) -> DomResult<()> {
+        let i = self.check(doc)?;
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            d.charset = charset;
+        }
+        Ok(())
+    }
+
+    pub fn set_plain_interface(&mut self, doc: NodeId, plain: bool) -> DomResult<()> {
+        let i = self.check(doc)?;
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            d.plain_interface = plain;
+        }
+        Ok(())
+    }
+
     /// The language of `doc` from the protocol: an HTTP `Content-Language`
     /// header's first language, as Chromium takes it (`FrameLoader::
     /// DidBeginDocument` keeps what comes before the first comma, trimmed).
@@ -2043,6 +2402,53 @@ impl Dom {
     /// selectors match names case-sensitively.
     pub fn is_xml_document(&self, doc: NodeId) -> bool {
         self.check(doc).is_ok_and(|i| matches!(&self.n(i).kind, NodeKind::Document(d) if d.kind == DocumentKind::Xml))
+    }
+
+    /// Whether `doc` uses visual Hebrew encoding `ISO-8859-8` (HTML § 15.3.5 bidi UA rules).
+    pub fn is_iso_8859_8(&self, doc: NodeId) -> bool {
+        self.check(doc)
+            .is_ok_and(|i| matches!(&self.n(i).kind, NodeKind::Document(d) if d.charset.eq_ignore_ascii_case("ISO-8859-8")))
+    }
+
+    /// The document's character encoding label (defaults to `"UTF-8"`).
+    pub fn charset(&self, doc: NodeId) -> &'static str {
+        self.check(doc)
+            .ok()
+            .and_then(|i| match &self.n(i).kind {
+                NodeKind::Document(d) => Some(d.charset),
+                _ => None,
+            })
+            .unwrap_or("UTF-8")
+    }
+
+    /// URL query percent-encoder with numeric character references (`%26%23<dec>%3B`) for
+    /// non-UTF-8 document encodings (Encoding "get an output encoding" + URL "percent-encode after encoding").
+    pub fn url_query_encoder(charset: &str) -> Option<std::sync::Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>> {
+        if charset.is_empty() || charset.eq_ignore_ascii_case("UTF-8") {
+            return None;
+        }
+        let enc = encoding_rs::Encoding::for_label(charset.as_bytes())?.output_encoding();
+        if enc == encoding_rs::UTF_8 {
+            return None;
+        }
+        Some(std::sync::Arc::new(move |input: &str| {
+            let mut encoder = enc.new_encoder();
+            let mut out = Vec::new();
+            let mut rest = input;
+            loop {
+                let needed = encoder.max_buffer_length_from_utf8_without_replacement(rest.len()).unwrap_or(rest.len() * 4 + 8);
+                out.reserve(needed);
+                let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+                rest = &rest[read..];
+                match result {
+                    encoding_rs::EncoderResult::InputEmpty => return out,
+                    encoding_rs::EncoderResult::OutputFull => {}
+                    encoding_rs::EncoderResult::Unmappable(c) => {
+                        out.extend_from_slice(format!("%26%23{}%3B", c as u32).as_bytes());
+                    }
+                }
+            }
+        }))
     }
 
     /// Whether `doc` is in quirks mode (not limited quirks): an HTML document whose doctype
@@ -2194,21 +2600,31 @@ impl Dom {
     fn create_element_in_owner(&mut self, owner: u32, name: QualName, push_candidate: bool) -> u32 {
         let is_template = name.ns == ns!(html) && name.local == local_name!("template");
         self.base_seen |= name.local == local_name!("base");
+        let mut track_iframe = false;
+        let mut track_resource = false;
         match name.local {
             local_name!("audio") | local_name!("video") | local_name!("track") => self.media_seen = true,
             local_name!("canvas") => self.canvas_seen = true,
             local_name!("select") => self.select_seen = true,
             local_name!("dialog") => self.dialog_seen = true,
             local_name!("input") => self.input_seen = true,
+            _ if matches!(&*name.local, "menuitemcheckbox" | "menuitemradio") => self.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 self.iframe_seen = true;
+                if matches!(name.local, local_name!("object") | local_name!("embed")) {
+                    self.object_or_embed_seen = true;
+                }
+                track_iframe = true;
             }
             local_name!("script") => {
                 self.iframe_seen = true;
                 self.removal_resource_seen = true;
+                track_iframe = true;
+                track_resource = true;
             }
             local_name!("style") | local_name!("link") => {
                 self.removal_resource_seen = true;
+                track_resource = true;
             }
             local_name!("animate") if name.ns == ns!(svg) => self.smil_seen = true,
             _ if name.ns == ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => self.smil_seen = true,
@@ -2223,6 +2639,7 @@ impl Dom {
             None => Box::new(ElementData::new(name)),
         };
         let idx = self.alloc_raw(NodeKind::Element(data), owner);
+        self.track_removal_node(idx, track_iframe, track_resource);
         if !self.registry_associations.is_empty() {
             self.set_registry_idx(idx, self.registry_idx(owner));
         }
@@ -2312,9 +2729,21 @@ impl Dom {
         let owner = self.owner_for(doc)?;
         Ok(self.alloc_id(NodeKind::Text(data.to_owned()), owner))
     }
+    pub fn create_text_wtf16(&mut self, doc: NodeId, units: &[u16]) -> DomResult<NodeId> {
+        let id = self.create_text(doc, &String::from_utf16_lossy(units))?;
+        let i = self.check(id)?;
+        self.char_wtf16.insert(i, units.to_vec().into_boxed_slice());
+        Ok(id)
+    }
     pub fn create_comment(&mut self, doc: NodeId, data: &str) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
         Ok(self.alloc_id(NodeKind::Comment(data.to_owned()), owner))
+    }
+    pub fn create_comment_wtf16(&mut self, doc: NodeId, units: &[u16]) -> DomResult<NodeId> {
+        let id = self.create_comment(doc, &String::from_utf16_lossy(units))?;
+        let i = self.check(id)?;
+        self.char_wtf16.insert(i, units.to_vec().into_boxed_slice());
+        Ok(id)
     }
     pub fn create_cdata(&mut self, doc: NodeId, data: &str) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
@@ -2335,11 +2764,18 @@ impl Dom {
             return Err(DomError::new(DomErrorKind::InvalidCharacter, "processing instruction data contains '?>'"));
         }
         let owner = self.owner_for(doc)?;
-        if target == "xml-stylesheet" {
+        let track_resource = target == "xml-stylesheet";
+        if track_resource {
             self.removal_resource_seen = true;
         }
         let kind = NodeKind::ProcessingInstruction(Box::new(PiData { target: target.into(), data: data.to_owned() }));
-        Ok(self.alloc_id(kind, owner))
+        let id = self.alloc_id(kind, owner);
+        if track_resource {
+            if let Ok(idx) = self.check(id) {
+                self.track_removal_node(idx, false, true);
+            }
+        }
+        Ok(id)
     }
     pub fn create_fragment(&mut self, doc: NodeId) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
@@ -2529,6 +2965,12 @@ impl Dom {
             // Setting the content attribute clears its explicit target, even
             // on a same-value write. Install the new reference after that step.
             self.invoker_targets.insert((invoker.idx, attr), target);
+            if attr == InvokerTarget::SelectedContentElement {
+                self.selectedcontent_attr_seen = true;
+                if self.selectedcontent_seen {
+                    self.selectedcontent_after_attr(invoker.idx, "selectedcontentelement");
+                }
+            }
         } else {
             self.remove_attribute_ns(invoker, None, attr.name())?;
         }
@@ -2622,6 +3064,12 @@ impl Dom {
     }
 
     /// Whether `i`'s root is a shadow root (a bit kept by `tree_scope`).
+    #[inline]
+    /// Whether `id` is in a user-agent shadow tree (e.g. an SVG `<use>` instance).
+    pub fn is_in_ua_shadow_tree(&self, id: NodeId) -> bool {
+        self.check(id).is_ok_and(|i| self.in_ua_shadow_tree(i))
+    }
+
     #[inline]
     /// Whether `i` is in a user-agent shadow tree (a `<use>` instance), at
     /// any depth of shadow trees.
@@ -2735,6 +3183,9 @@ impl Dom {
             if parent == NIL {
                 return matches!(self.n(cur).kind, NodeKind::Document(_));
             }
+            if self.html_local(parent).is_some_and(|l| matches!(&**l, "video" | "audio")) {
+                return false;
+            }
             if self.n(parent).element().is_some_and(|e| e.shadow_root != NIL) {
                 let Some(slot) = self.find_slot(cur, false) else { return false };
                 cur = slot;
@@ -2768,7 +3219,7 @@ impl Dom {
     }
 
     /// DOM "find flattened slottables".
-    fn flatten_slot(&self, slot: u32, out: &mut Vec<u32>) {
+    pub(crate) fn flatten_slot(&self, slot: u32, out: &mut Vec<u32>) {
         if !self.in_shadow_tree(slot) {
             return;
         }
@@ -2787,6 +3238,17 @@ impl Dom {
                 out.push(c);
             }
         }
+    }
+
+    /// Flattened slottables for CSS `:has-slotted` on a shadow-tree `<slot>`: `None` unless the
+    /// slot is in a shadow tree, has at least one assigned node, and flattens to >= 1 slottable.
+    pub(crate) fn has_slotted_items(&self, slot: u32) -> Option<Vec<u32>> {
+        if !(self.is_slot(slot) && self.in_shadow_tree(slot)) || self.slot_assigned(slot).is_empty() {
+            return None;
+        }
+        let mut flat = Vec::new();
+        self.flatten_slot(slot, &mut flat);
+        (!flat.is_empty()).then_some(flat)
     }
 
     /// `HTMLSlotElement.assignedNodes({flatten})`.
@@ -3141,6 +3603,34 @@ impl Dom {
         }
         false
     }
+    /// Tracks a newly allocated node for O(tracked) removal checks on small documents.
+    pub(crate) fn track_removal_node(&mut self, idx: u32, is_iframe: bool, is_resource: bool) {
+        if is_iframe && !self.tracked_iframes_overflow {
+            if self.tracked_iframes.len() >= 64 {
+                self.tracked_iframes_overflow = true;
+            } else {
+                self.tracked_iframes.push(idx);
+            }
+        }
+        if is_resource && !self.tracked_resources_overflow {
+            if self.tracked_resources.len() >= 64 {
+                self.tracked_resources_overflow = true;
+            } else {
+                self.tracked_resources.push(idx);
+            }
+        }
+    }
+
+    pub(crate) fn has_tracked_in_subtree(&self, list: &[u32], root: u32) -> bool {
+        let len = self.slots.len() as u32;
+        list.iter().any(|&r| {
+            r < len
+                && self.slot_live(r)
+                && self.n(r).parent != NIL
+                && self.is_host_including_inclusive_ancestor(root, r)
+        })
+    }
+
     pub(crate) fn is_host_including_inclusive_ancestor(&self, anc: u32, mut node: u32) -> bool {
         loop {
             if self.is_inclusive_ancestor(anc, node) {
@@ -3483,6 +3973,7 @@ impl Dom {
         }
         let new_prev = if child == NIL { self.n(parent).last_child } else { self.n(child).prev };
         self.link(node, parent, child);
+        self.options_after_insert(&[node], parent);
         self.slots_after_move(old_parent, parent, node);
         self.resources_after_move(node, old_parent);
         self.media_after_move(node);
@@ -3644,6 +4135,102 @@ impl Dom {
 
     /// The rest of `insert` for `nodes` (not empty), already parentless.
     fn insert_nodes(&mut self, nodes: &[u32], parent: u32, child: u32, suppress: bool) {
+        if nodes.len() == 1
+            && child == NIL
+            && self.shadow_roots == 0
+            && !self.mutation.any_registration()
+            && !self.touch_watch_on()
+            && !self.selectedcontent_seen
+            && self.internals.faces == 0
+            && self.nonces.csp_documents.is_empty()
+            && (!self.n(parent).is_connected() || !self.has_any_listeners())
+            && !self.reactions.any_custom
+            && !self.upgrades.enabled
+        {
+            let k = nodes[0];
+            let p_node = self.n(parent);
+            let k_node = self.n(k);
+            if k_node.owner_doc == p_node.owner_doc
+                && matches!(
+                    &p_node.kind,
+                    NodeKind::Element(pe)
+                        if pe.is_html()
+                            && !matches!(
+                                pe.name.local,
+                                local_name!("script")
+                                    | local_name!("style")
+                                    | local_name!("picture")
+                                    | local_name!("textarea")
+                            )
+                )
+                && matches!(
+                    &k_node.kind,
+                    NodeKind::Element(ke)
+                        if ke.is_html()
+                            && ke.shadow_root == NIL
+                            && matches!(
+                                ke.name.local,
+                                local_name!("div")
+                                    | local_name!("p")
+                                    | local_name!("span")
+                                    | local_name!("li")
+                                    | local_name!("ul")
+                                    | local_name!("ol")
+                                    | local_name!("tr")
+                                    | local_name!("td")
+                                    | local_name!("th")
+                                    | local_name!("tbody")
+                                    | local_name!("thead")
+                                    | local_name!("table")
+                                    | local_name!("section")
+                                    | local_name!("article")
+                                    | local_name!("header")
+                                    | local_name!("footer")
+                                    | local_name!("nav")
+                                    | local_name!("main")
+                                    | local_name!("aside")
+                                    | local_name!("h1")
+                                    | local_name!("h2")
+                                    | local_name!("h3")
+                                    | local_name!("h4")
+                                    | local_name!("h5")
+                                    | local_name!("h6")
+                                    | local_name!("strong")
+                                    | local_name!("em")
+                                    | local_name!("b")
+                                    | local_name!("i")
+                                    | local_name!("small")
+                                    | local_name!("code")
+                                    | local_name!("pre")
+                                    | local_name!("blockquote")
+                                    | local_name!("br")
+                                    | local_name!("hr")
+                                    | local_name!("label")
+                                    | local_name!("dt")
+                                    | local_name!("dd")
+                                    | local_name!("dl")
+                                    | local_name!("figure")
+                                    | local_name!("figcaption")
+                                    | local_name!("button")
+                            )
+                )
+                && (k_node.first_child == NIL
+                    || (k_node.first_child == k_node.last_child
+                        && matches!(self.n(k_node.first_child).kind, NodeKind::Text(_))))
+            {
+                self.link(k, parent, NIL);
+                self.bump_tree();
+                if self.journal_mode.get() == JournalMode::Active {
+                    self.note(Change::Inserted(parent, k));
+                }
+                if let Some(hook) = self.named_item_hook.as_ref() {
+                    if let Some(id) = self.n(k).element().and_then(|e| e.id()).filter(|v| !v.is_empty()) {
+                        hook(id);
+                    }
+                }
+                return;
+            }
+        }
         if child != NIL && !self.live_ranges.is_empty() {
             self.ranges_before_insert(parent, child, nodes.len() as u32);
         }
@@ -3791,6 +4378,9 @@ impl Dom {
         self.top_layer_before_remove(node);
         self.validation_bubble_before_remove(node);
         let disconnect = self.reactions.any_custom && self.is_connected_idx(parent);
+        if self.is_connected_idx(node) && !self.animated_nodes.borrow().is_empty() {
+            self.disconnect_animated_nodes(node);
+        }
         self.note_removal(node);
         self.add_transient_observers(parent, node);
         if !self.live_ranges.is_empty() {
@@ -3822,6 +4412,42 @@ impl Dom {
         self.candidates.push(node);
     }
 
+    /// Whether `i` is `ancestor` or a descendant of `ancestor` (including across shadow hosts).
+    fn is_inclusive_descendant_idx(&self, mut i: u32, ancestor: u32) -> bool {
+        loop {
+            if i == ancestor {
+                return true;
+            }
+            let p = self.n(i).parent;
+            i = match &self.n(i).kind {
+                NodeKind::Fragment(f) if p == NIL && f.shadow.is_some() => f.host,
+                _ => p,
+            };
+            if i == NIL {
+                return false;
+            }
+        }
+    }
+
+    pub fn track_animated_node(&self, el: NodeId) -> u64 {
+        *self.animated_nodes.borrow_mut().entry(el).or_insert(0)
+    }
+
+    pub fn animated_connect_gen(&self, el: NodeId) -> Option<u64> {
+        self.animated_nodes.borrow().get(&el).copied()
+    }
+
+    fn disconnect_animated_nodes(&self, removed: u32) {
+        let mut map = self.animated_nodes.borrow_mut();
+        for (&el, gen) in map.iter_mut() {
+            if let Ok((el_idx, _)) = self.live(el) {
+                if self.is_inclusive_descendant_idx(el_idx, removed) {
+                    *gen += 1;
+                }
+            }
+        }
+    }
+
     /// HTML's focus fixup rule: when the focused element leaves the
     /// document (it is `node` or inside it, already unlinked), the document
     /// has no focused element any more (`activeElement` is the body). No
@@ -3832,22 +4458,7 @@ impl Dom {
             NodeKind::Document(d) if d.focused != NIL => d.focused,
             _ => return,
         };
-        let mut i = focused;
-        let inside = loop {
-            if i == node {
-                break true;
-            }
-            let p = self.n(i).parent;
-            // The top of a shadow tree continues at its host: removing the host removes the tree.
-            i = match &self.n(i).kind {
-                NodeKind::Fragment(f) if p == NIL && f.shadow.is_some() => f.host,
-                _ => p,
-            };
-            if i == NIL {
-                break false;
-            }
-        };
-        if !inside {
+        if !self.is_inclusive_descendant_idx(focused, node) {
             return;
         }
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
@@ -3922,10 +4533,16 @@ impl Dom {
                     let source = if registry == RegistryAssociation::Null && parent != NIL
                         && !matches!(&self.n(parent).kind, NodeKind::Fragment(f) if f.shadow.is_none()) {
                         self.registry_idx(parent)
+                    } else if registry == RegistryAssociation::Default && self.is_inert_doc(doc) {
+                        RegistryAssociation::Default
                     } else {
                         self.registry_idx(doc)
                     };
-                    source.effective_global()
+                    if source == RegistryAssociation::Default && self.is_inert_doc(doc) {
+                        RegistryAssociation::Default
+                    } else {
+                        source.effective_global()
+                    }
                 } else if let Some(flags) = shadow_flags {
                     if registry == RegistryAssociation::Null && flags & shadow_flags::KEEP_REGISTRY_NULL != 0 {
                         RegistryAssociation::Null
@@ -3936,7 +4553,7 @@ impl Dom {
                     registry
                 };
                 self.n_mut(i).owner_doc = doc;
-                if shadow_flags.is_some() && !same_template_family {
+                if shadow_flags.is_some() && !same_template_family && !self.is_fragment_parse_host(old) {
                     let sr_id = self.id_of(i);
                     self.cleared_adopted_shadow_roots.push(sr_id);
                 }
@@ -4081,8 +4698,44 @@ impl Dom {
         std::mem::take(&mut self.pending_inline_handlers)
     }
 
+    pub fn has_cleared_adopted_shadow_roots(&self) -> bool {
+        !self.cleared_adopted_shadow_roots.is_empty()
+    }
+    pub fn has_select_elements(&self) -> bool {
+        self.select_seen
+    }
+
     pub fn take_cleared_adopted_shadow_roots(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.cleared_adopted_shadow_roots)
+    }
+
+    pub fn has_pending_shadow_adopted(&self) -> bool {
+        !self.pending_shadow_adopted.is_empty()
+    }
+
+    pub fn push_pending_shadow_adopted(&mut self, shadow_root: NodeId, specifiers: String) {
+        if specifiers.split_ascii_whitespace().next().is_some() {
+            self.pending_shadow_adopted.push((shadow_root, specifiers));
+            self.touch_hook();
+        }
+    }
+
+    pub fn take_pending_shadow_adopted(&mut self, doc: NodeId) -> Vec<(NodeId, String)> {
+        if self.pending_shadow_adopted.is_empty() {
+            return Vec::new();
+        }
+        let Ok(d) = self.check(doc) else { return Vec::new() };
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for (sr, spec) in std::mem::take(&mut self.pending_shadow_adopted) {
+            if self.check(sr).is_ok_and(|i| self.n(i).owner_doc == d) {
+                taken.push((sr, spec));
+            } else if self.check(sr).is_ok() {
+                kept.push((sr, spec));
+            }
+        }
+        self.pending_shadow_adopted = kept;
+        taken
     }
 
     /// The pending entries whose node document is `doc`. One `Dom` holds the documents of every
@@ -4168,8 +4821,11 @@ impl Dom {
                     Box::new(ControlState {
                         selection: (0, 0),
                         selection_set: false,
+                        selection_generation: 0,
                         selection_direction: None,
                         selectedcontent_option: None,
+                        pending_selectedcontent_update: false,
+                        queued_selectedcontent_update: false,
                         // `<output>` has no cloning steps: a clone's default value is its text.
                         output_default_override: None,
                         ..(*c).clone()
@@ -4204,15 +4860,27 @@ impl Dom {
             }
             NodeKind::Text(s) => {
                 let s = s.clone();
-                self.alloc(NodeKind::Text(s), doc)
+                let slot = self.alloc(NodeKind::Text(s), doc);
+                if let Some(u) = self.char_wtf16.get(&n).cloned() {
+                    self.char_wtf16.insert(slot, u);
+                }
+                slot
             }
             NodeKind::CData(s) => {
                 let s = s.clone();
-                self.alloc(NodeKind::CData(s), doc)
+                let slot = self.alloc(NodeKind::CData(s), doc);
+                if let Some(u) = self.char_wtf16.get(&n).cloned() {
+                    self.char_wtf16.insert(slot, u);
+                }
+                slot
             }
             NodeKind::Comment(s) => {
                 let s = s.clone();
-                self.alloc(NodeKind::Comment(s), doc)
+                let slot = self.alloc(NodeKind::Comment(s), doc);
+                if let Some(u) = self.char_wtf16.get(&n).cloned() {
+                    self.char_wtf16.insert(slot, u);
+                }
+                slot
             }
             NodeKind::ProcessingInstruction(pi) => {
                 let kind = NodeKind::ProcessingInstruction(pi.clone());
@@ -4256,13 +4924,21 @@ impl Dom {
         // A clonable shadow tree comes along, even in a shallow clone.
         let src_sr = self.n(n).element().map_or(NIL, |e| e.shadow_root);
         if src_sr != NIL {
-            if let NodeKind::Fragment(FragmentData { shadow: Some(mode), flags, ref reference_target, .. }) = self.n(src_sr).kind {
+            if let NodeKind::Fragment(FragmentData { shadow: Some(mode), flags, ref reference_target, ref ids, .. }) = self.n(src_sr).kind {
                 if flags & shadow_flags::CLONABLE != 0 {
                     let reference_target = reference_target.clone();
+                    let adopted_stylesheets = ids.as_deref().and_then(|s| s.adopted_stylesheets.clone());
                     // The copy is as available to its host's ElementInternals as the original (Chrome): the host's constructor runs after the clone.
                     let dst_sr = self.new_shadow_root(copy, mode, flags);
                     if let NodeKind::Fragment(f) = &mut self.n_mut(dst_sr).kind {
                         f.reference_target = reference_target;
+                        if let Some(scope) = f.ids.as_deref_mut() {
+                            scope.adopted_stylesheets = adopted_stylesheets.clone();
+                        }
+                    }
+                    if let Some(raw) = adopted_stylesheets {
+                        let dst_id = self.id_of(dst_sr);
+                        self.push_pending_shadow_adopted(dst_id, raw);
                     }
                     let registry = self.registry_idx(src_sr);
                     let registry = if registry == RegistryAssociation::Default { self.registry_idx(doc).effective_global() } else { registry };
@@ -4407,13 +5083,16 @@ impl Dom {
         let want = self.script_name_for(el, n.owner_doc, name).clone();
         match self.find_attr_named(i, name) {
             Some(k) => self.change_attr(i, k, value),
-            None => self.append_attr(i, QualName::new(None, ns!(), want), value),
+            None => self.append_attr(i, QualName::new(None, ns!(), want.clone()), value),
         }
+        self.clear_aria_explicit_refs(id, &want);
         Ok(())
     }
     /// [`Dom::remove_attribute`] for an interned name.
     pub fn remove_attribute_named(&mut self, id: NodeId, name: &ScriptName) -> DomResult<bool> {
-        let (i, _) = self.el(id)?;
+        let (i, el) = self.el(id)?;
+        let want = self.script_name_for(el, self.n(i).owner_doc, name).clone();
+        self.clear_aria_explicit_refs(id, &want);
         match self.find_attr_named(i, name) {
             Some(k) => {
                 self.remove_attr_at(i, k);
@@ -4431,6 +5110,30 @@ impl Dom {
         Ok(&self.el(id)?.1.attrs)
     }
 
+    /// `setAttribute(qualifiedName, value)` preserving exact UTF-16 code units when `units` contains lone surrogates.
+    pub fn set_attribute_wtf16(&mut self, id: NodeId, name: &str, units: &[u16]) -> DomResult<()> {
+        let lossy = String::from_utf16_lossy(units);
+        self.set_attribute(id, name, &lossy)?;
+        if String::from_utf16(units).is_err() {
+            if let Ok((i, n)) = self.live(id) {
+                if let Some(el) = n.element() {
+                    let key = self.html_lower(el, n.owner_doc, name).into_owned();
+                    self.attr_wtf16.insert((i, key), units.to_vec().into_boxed_slice());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Exact UTF-16 code units of attribute `name`, if it holds lone surrogates.
+    pub fn get_attribute_wtf16(&self, id: NodeId, name: &str) -> DomResult<Option<&[u16]>> {
+        if self.attr_wtf16.is_empty() {
+            return Ok(None);
+        }
+        let (i, el) = self.el(id)?;
+        let n = self.n(i);
+        let key = self.html_lower(el, n.owner_doc, name);
+        Ok(self.attr_wtf16.get(&(i, key.into_owned())).map(|u| &**u))
+    }
     /// `setAttribute(qualifiedName, value)`.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> DomResult<()> {
         validate_attribute_name(name)?;
@@ -4445,10 +5148,14 @@ impl Dom {
                 self.append_attr(i, qn, value);
             }
         }
-        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
-            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == &*name));
-        }
+        self.clear_aria_explicit_refs(id, &name);
         Ok(())
+    }
+
+    fn clear_aria_explicit_refs(&mut self, id: NodeId, name: &str) {
+        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
+            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == name));
+        }
     }
 
     /// Stores or clears explicitly reflected ARIA element references for `(id, attr)`.
@@ -4471,6 +5178,27 @@ impl Dom {
         self.aria_explicit_refs.iter().find_map(|(&(nid, a), v)| (nid == id && a == attr).then_some(v.as_slice()))
     }
 
+    /// Records the OffscreenCanvas placeholder intrinsic size for a `<canvas>` element.
+    pub fn set_canvas_placeholder_size(&mut self, id: NodeId, w: u32, h: u32) {
+        if self.canvas_placeholder_sizes.insert(id, (w, h)) != Some((w, h)) {
+            self.bump();
+            if let Ok((i, _)) = self.live(id) {
+                self.note(Change::State(i));
+            }
+        }
+    }
+
+    /// Returns `(render_key, (width, height))` for live OffscreenCanvas placeholder `<canvas>` elements.
+    pub fn canvas_placeholder_sizes(&self) -> Vec<(u64, (u32, u32))> {
+        if self.canvas_placeholder_sizes.is_empty() {
+            return Vec::new();
+        }
+        self.canvas_placeholder_sizes
+            .iter()
+            .filter_map(|(&id, &size)| self.live(id).ok().map(|_| (crate::snapshot::render_key(id), size)))
+            .collect()
+    }
+
     /// Set both the CSSOM serialization and the style parser's backing in one DOM mutation.
     pub fn set_cssom_inline_style(&mut self, id: NodeId, canonical: String, semantic: Option<String>) -> DomResult<()> {
         self.set_cssom_inline_style_with_typed_values(id, canonical, semantic, None)
@@ -4479,11 +5207,47 @@ impl Dom {
     pub fn set_cssom_inline_style_with_typed_values(
         &mut self, id: NodeId, canonical: String, semantic: Option<String>, typed: Option<crate::stylo::declarations::TypedStyleValues>,
     ) -> DomResult<()> {
+        let doc_id = self.id_of(self.n(self.el(id)?.0).owner_doc);
+        let source = semantic.as_deref().unwrap_or(&canonical);
+        let base_url = Self::contains_css_url_icase(source)
+            .then(|| self.document_base_url(doc_id).ok().map(std::sync::Arc::<str>::from))
+            .flatten();
+        self.set_cssom_inline_style_full(id, canonical, semantic, typed, None, base_url)
+    }
+
+    /// Reads `(source_text, cascade_override, stored_base_url, current_doc_base_url)` for an
+    /// element's inline style when checking base URL preservation across incremental CSSOM edits.
+    pub fn inline_style_url_state(
+        &self,
+        id: NodeId,
+    ) -> DomResult<(Option<String>, Option<String>, Option<std::sync::Arc<str>>, String)> {
+        let (i, el) = self.el(id)?;
+        let doc_id = self.id_of(self.n(i).owner_doc);
+        let cur_base = self.document_base_url(doc_id).unwrap_or("about:blank").to_owned();
+        let source = el
+            .semantic_inline_style()
+            .or_else(|| el.attr_local(&local_name!("style")))
+            .map(str::to_owned);
+        let cascade = el.cascade_inline_style().map(str::to_owned);
+        let old_base = el.semantic_style().and_then(|s| s.base_url.clone());
+        Ok((source, cascade, old_base, cur_base))
+    }
+
+    pub fn set_cssom_inline_style_full(
+        &mut self,
+        id: NodeId,
+        canonical: String,
+        semantic: Option<String>,
+        typed: Option<crate::stylo::declarations::TypedStyleValues>,
+        cascade: Option<String>,
+        base_url: Option<std::sync::Arc<str>>,
+    ) -> DomResult<()> {
         let (i, el) = self.el(id)?;
         let local = local_name!("style");
         let slot = el.attrs.iter().position(|a| a.name.local == local && a.name.ns == ns!());
-        let backing = (semantic.is_some() || typed.is_some()).then(|| {
-            std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed })
+        let url_seen = base_url.is_some() || Self::contains_css_url_icase(&canonical);
+        let backing = (semantic.is_some() || typed.is_some() || cascade.is_some() || base_url.is_some()).then(|| {
+            std::sync::Arc::new(crate::node::InlineStyleBacking { semantic, typed, cascade, base_url })
         });
         let semantic_only = el.semantic_style() != backing.as_ref() && slot.is_some_and(|k| *el.attrs[k].value == *canonical);
         // pyro: a CSSOM write is no `style` attribute CSP checks (as Chrome).
@@ -4491,6 +5255,9 @@ impl Dom {
             Some(k) => dom.change_attr(i, k, &canonical),
             None => dom.append_attr(i, QualName::new(None, ns!(), local.clone()), &canonical),
         });
+        if url_seen {
+            self.inline_url_seen = true;
+        }
         let el = self.n_mut(i).element_mut().unwrap();
         el.set_semantic_style(backing);
         el.set_checked_style_backing(true);
@@ -4517,10 +5284,10 @@ impl Dom {
     /// checks (`id`, `for`, `style`, `href`, `type`, `value`, SVG lists,
     /// invokers, `drives_element_behaviour`) when adding a `class` attribute.
     pub fn set_class_name(&mut self, id: NodeId, value: &str) -> DomResult<()> {
-        if self.has_semantic_index.get() {
+        let (i, el) = self.el(id)?;
+        if self.n(i).tree_flags() != 0 && self.has_semantic_index.get() {
             return self.set_attribute_local(id, &local_name!("class"), value);
         }
-        let (i, el) = self.el(id)?;
         if let Some(k) = el.attrs.iter().position(|a| a.name.local == local_name!("class") && a.name.ns == ns!()) {
             self.change_attr(i, k, value);
             return Ok(());
@@ -4588,13 +5355,22 @@ impl Dom {
     /// Every write of element `i`'s attribute list goes through here (`name`:
     /// the attribute written), so what is derived from attributes elsewhere
     /// follows.
+    #[inline]
+    pub fn timing_attr_seen(&self) -> bool {
+        self.timing_attr_seen
+    }
+
     pub(crate) fn edit_attrs<R>(&mut self, i: u32, name: &QualName, f: impl FnOnce(&mut ElementData) -> R) -> R {
         let plain = name.ns == ns!();
+        if plain && matches!(&*name.local, "elementtiming" | "containertiming") {
+            self.timing_attr_seen = true;
+        }
         if plain && !self.invoker_targets.is_empty() {
             let attr = match &*name.local {
                 "interestfor" => Some(InvokerTarget::InterestFor),
                 "commandfor" => Some(InvokerTarget::CommandFor),
                 "popovertarget" => Some(InvokerTarget::PopoverTarget),
+                "selectedcontentelement" => Some(InvokerTarget::SelectedContentElement),
                 _ => None,
             };
             if let Some(attr) = attr { self.invoker_targets.remove(&(i, attr)); }
@@ -4765,6 +5541,7 @@ impl Dom {
 
     pub(crate) fn change_attr(&mut self, i: u32, k: usize, value: &str) {
         let unchanged = self.svg_strings.is_empty()
+            && self.attr_wtf16.is_empty()
             && self.invoker_targets.is_empty()
             && self.svg_points.is_empty()
             && self.svg_numbers.is_empty()
@@ -4780,6 +5557,16 @@ impl Dom {
             // custom element reactions, named items, and resource hooks.
             let name = self.n(i).element().unwrap().attrs[k].name.clone();
             if name.ns == ns!() && name.local == local_name!("style") {
+                if !self.nonces.cssom_style_write {
+                    let had_cascade = self.n(i).element().is_some_and(|e| e.cascade_inline_style().is_some());
+                    let el = self.n_mut(i).element_mut().unwrap();
+                    el.set_semantic_style(None);
+                    el.set_checked_style_backing(false);
+                    if had_cascade {
+                        self.bump();
+                        self.note(Change::attr(i, &name));
+                    }
+                }
                 self.note_inline_style(i);
             }
             self.tree_version = self.tree_version.wrapping_add(1);
@@ -4795,6 +5582,9 @@ impl Dom {
             return;
         }
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        if !self.attr_wtf16.is_empty() {
+            self.attr_wtf16.remove(&(i, name.local.to_string()));
+        }
         let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
         if name.ns == ns!() && name.local == local_name!("style") {
             let el = self.n_mut(i).element_mut().unwrap();
@@ -4847,9 +5637,7 @@ impl Dom {
     /// `removeAttribute(qualifiedName)`. Returns whether an attribute was removed.
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> DomResult<bool> {
         let (i, _) = self.el(id)?;
-        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
-            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == name));
-        }
+        self.clear_aria_explicit_refs(id, name);
         match self.find_attr_qualified(i, name) {
             Some(k) => {
                 self.remove_attr_at(i, k);
@@ -4871,6 +5659,9 @@ impl Dom {
     }
     fn remove_attr_at(&mut self, i: u32, k: usize) {
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        if !self.attr_wtf16.is_empty() {
+            self.attr_wtf16.remove(&(i, name.local.to_string()));
+        }
         let attr = self.edit_attrs(i, &name, |el| {
             if name.ns == ns!() && name.local == local_name!("style") {
                 el.set_semantic_style(None);
@@ -5020,6 +5811,29 @@ impl Dom {
         })
     }
 
+    /// Like [`Dom::text_content_ref`], but writes multi-node descendant text into `buf`
+    /// so callers can reuse a scratch buffer across calls.
+    pub fn text_content_into<'a>(&'a self, id: NodeId, buf: &'a mut String) -> DomResult<Option<&'a str>> {
+        let (i, n) = self.live(id)?;
+        Ok(match &n.kind {
+            NodeKind::Document(_) | NodeKind::Doctype(_) => None,
+            NodeKind::Attr(_) => self.attr_value_idx(i),
+            k => match k.char_data() {
+                Some(d) => Some(d),
+                None => {
+                    if n.first_child != NIL && n.first_child == n.last_child {
+                        if let NodeKind::Text(s) | NodeKind::CData(s) = &self.n(n.first_child).kind {
+                            return Ok(Some(s.as_str()));
+                        }
+                    }
+                    buf.clear();
+                    self.collect_text(i, buf);
+                    Some(buf.as_str())
+                }
+            },
+        })
+    }
+
     /// The concatenated data of the Text descendants of `root` (light tree)
     /// in one walk: borrowed while at most one of them is non-empty.
     pub(crate) fn descendant_text(&self, root: u32) -> std::borrow::Cow<'_, str> {
@@ -5039,7 +5853,7 @@ impl Dom {
                 } else if first.is_empty() {
                     first = s;
                 } else if !s.is_empty() {
-                    let mut o = String::with_capacity(2 * (first.len() + s.len()));
+                    let mut o = String::with_capacity(4096.max(2 * (first.len() + s.len())));
                     o.push_str(first);
                     o.push_str(s);
                     out = Some(o);
@@ -5078,12 +5892,34 @@ impl Dom {
 
     /// Concatenated data of descendant Text nodes (light tree).
     pub(crate) fn collect_text(&self, root: u32, out: &mut String) {
-        let mut cur = self.n(root).first_child;
-        while cur != NIL {
-            if let NodeKind::Text(s) | NodeKind::CData(s) = &self.n(cur).kind {
-                out.push_str(s);
+        let walk = &self.walk;
+        let mut cur = walk[root as usize].first_child;
+        if cur == NIL {
+            return;
+        }
+        loop {
+            match &self.n(cur).kind {
+                NodeKind::Text(s) | NodeKind::CData(s) => out.push_str(s),
+                NodeKind::Element(_) => {
+                    let fc = walk[cur as usize].first_child;
+                    if fc != NIL {
+                        cur = fc;
+                        continue;
+                    }
+                }
+                _ => {}
             }
-            cur = self.following_in(cur, root);
+            loop {
+                let w = walk[cur as usize];
+                if w.next != NIL {
+                    cur = w.next;
+                    break;
+                }
+                if w.parent == root || w.parent == NIL {
+                    return;
+                }
+                cur = w.parent;
+            }
         }
     }
 
@@ -5122,7 +5958,7 @@ impl Dom {
                     }
                     None => value.to_owned(),
                 };
-                let t = self.alloc_raw(NodeKind::Text(text), owner);
+                let t = self.alloc(NodeKind::Text(text), owner);
                 {
                     let tn = self.n_mut(t);
                     tn.parent = i;
@@ -5167,6 +6003,30 @@ impl Dom {
             self.set_script_text(id, "");
         }
         self.set_text_content(id, value)
+    }
+
+    /// Fast path for `Node.prototype.textContent = value` when `value` is a JS string:
+    /// checks `Attr` and `focused(doc)` in a single `check(id)` lookup; returns `Ok(false)`
+    /// if the caller needs the `Attr` or `blur()` slow path.
+    #[inline]
+    pub fn try_set_text_content_fast(&mut self, id: NodeId, doc: NodeId, value: &str) -> DomResult<bool> {
+        let i = self.check(id)?;
+        let n = self.n(i);
+        if matches!(n.kind, NodeKind::Attr(_)) {
+            return Ok(false);
+        }
+        if n.first_child != NIL {
+            let single_text =
+                self.n(n.first_child).next == NIL && matches!(self.n(n.first_child).kind, NodeKind::Text(_));
+            if !single_text && self.focused(doc).ok().flatten().is_some() {
+                return Ok(false);
+            }
+        }
+        if !self.script_texts.is_empty() {
+            self.set_script_text(id, "");
+        }
+        self.set_text_content(id, value)?;
+        Ok(true)
     }
 
     /// Streams every descendant `Text` / `CData` slice under `root` in document
@@ -5218,27 +6078,57 @@ impl Dom {
         self.node(id)?.kind.char_data().ok_or(DomError::Type("not character data"))
     }
 
+    /// Exact UTF-16 units for a `CharacterData` node when it stores lone surrogates.
+    pub fn char_data_wtf16(&self, id: NodeId) -> DomResult<Option<&[u16]>> {
+        let i = self.check(id)?;
+        let _ = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        Ok(self.char_wtf16.get(&i).map(|u| &**u))
+    }
+
     /// `CharacterData.length` in UTF-16 code units.
     pub fn char_length(&self, id: NodeId) -> DomResult<u32> {
-        Ok(utf16_len(self.char_data(id)?))
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        Ok(self.char_wtf16.get(&i).map_or_else(|| utf16_len(s), |u| u.len() as u32))
+    }
+
+    /// `substringData(offset, count)` in UTF-16 code units, preserving lone surrogates.
+    pub fn substring_data_wtf16(&self, id: NodeId, offset: u32, count: u32) -> DomResult<Result<String, Vec<u16>>> {
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        if let Some(units) = self.char_wtf16.get(&i) {
+            let len = units.len() as u64;
+            if offset as u64 > len {
+                return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length"));
+            }
+            let slice = &units[offset as usize..(offset as u64 + count as u64).min(len) as usize];
+            return Ok(String::from_utf16(slice).map_err(|_| slice.to_vec()));
+        }
+        if let Some((a, b)) = utf16_exact_range(s, offset, count)? {
+            return Ok(Ok(s[a..b].to_owned()));
+        }
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let slice = &units[offset as usize..(offset as u64 + count as u64).min(units.len() as u64) as usize];
+        Ok(String::from_utf16(slice).map_err(|_| slice.to_vec()))
     }
 
     /// `substringData(offset, count)` in UTF-16 code units.
     pub fn substring_data(&self, id: NodeId, offset: u32, count: u32) -> DomResult<String> {
-        let s = self.char_data(id)?;
-        let (a, b) = utf16_range(s, offset, count)?;
-        Ok(s[a..b].to_owned())
+        Ok(self.substring_data_wtf16(id, offset, count)?.unwrap_or_else(|u| String::from_utf16_lossy(&u)))
     }
 
-    /// `replaceData(offset, count, data)`; also backs append/insert/delete.
-    pub fn replace_data(&mut self, id: NodeId, offset: u32, count: u32, data: &str) -> DomResult<()> {
-        let i = self.check(id)?;
-        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
-        let (a, b) = utf16_range(s, offset, count)?;
-        let old = s.to_owned();
-        let old_value = self.tracked_textarea_value(self.n(i).parent);
-        self.n_mut(i).kind.char_data_mut().unwrap().replace_range(a..b, data);
-        if self.n(i).kind.char_data() == Some(old.as_str()) {
+    fn finish_replace_data(
+        &mut self,
+        i: u32,
+        old: &str,
+        old_len: u32,
+        offset: u32,
+        count: u32,
+        added_len: u32,
+        old_value: Option<(NodeId, String)>,
+        unchanged: bool,
+    ) {
+        if unchanged {
             // Unchanged text: a mutation for observers and XPath iterators
             // only (see change_attr).
             self.tree_version = self.tree_version.wrapping_add(1);
@@ -5247,12 +6137,71 @@ impl Dom {
             self.note(Change::Text(i));
         }
         if !self.live_ranges.is_empty() {
-            let count = count.min(utf16_len(&old) - offset);
-            self.ranges_after_replace_data(i, offset, count, utf16_len(data));
+            let count = count.min(old_len - offset);
+            self.ranges_after_replace_data(i, offset, count, added_len);
         }
         self.update_tracked_textarea(old_value);
-        self.queue_character_data(i, &old);
+        self.queue_character_data(i, old);
         self.resources_after_text(i);
+    }
+
+    /// `replaceData(offset, count, data)`; also backs append/insert/delete.
+    pub fn replace_data(&mut self, id: NodeId, offset: u32, count: u32, data: &str) -> DomResult<()> {
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        if self.char_wtf16.contains_key(&i) {
+            let units: Vec<u16> = data.encode_utf16().collect();
+            return self.replace_data_wtf16(id, offset, count, &units);
+        }
+        let Some((a, b)) = utf16_exact_range(s, offset, count)? else {
+            let units: Vec<u16> = data.encode_utf16().collect();
+            return self.replace_data_wtf16(id, offset, count, &units);
+        };
+        let old = s.to_owned();
+        let old_len = utf16_len(&old);
+        let old_value = self.tracked_textarea_value(self.n(i).parent);
+        self.n_mut(i).kind.char_data_mut().unwrap().replace_range(a..b, data);
+        let unchanged = self.n(i).kind.char_data() == Some(old.as_str());
+        self.finish_replace_data(i, &old, old_len, offset, count, utf16_len(data), old_value, unchanged);
+        Ok(())
+    }
+
+    /// `replaceData(offset, count, data)` over exact UTF-16 code units (preserving lone surrogates).
+    pub fn replace_data_wtf16(&mut self, id: NodeId, offset: u32, count: u32, units: &[u16]) -> DomResult<()> {
+        let i = self.check(id)?;
+        let s = self.n(i).kind.char_data().ok_or(DomError::Type("not character data"))?;
+        let new_utf8 = String::from_utf16(units);
+        if !self.char_wtf16.contains_key(&i) {
+            if let (Ok(data), Some(_)) = (&new_utf8, utf16_exact_range(s, offset, count)?) {
+                return self.replace_data(id, offset, count, data);
+            }
+        }
+        let cur: Vec<u16> = match self.char_wtf16.get(&i) {
+            Some(u) => u.to_vec(),
+            None => s.encode_utf16().collect(),
+        };
+        let cur_len = cur.len() as u64;
+        if offset as u64 > cur_len {
+            return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length"));
+        }
+        let a = offset as usize;
+        let b = (offset as u64 + count as u64).min(cur_len) as usize;
+        let mut next = cur.clone();
+        next.splice(a..b, units.iter().copied());
+        let unchanged = next == cur;
+        let (next_utf8, wtf16_box) = match String::from_utf16(&next) {
+            Ok(valid) => (valid, None),
+            Err(_) => (String::from_utf16_lossy(&next), Some(next.into_boxed_slice())),
+        };
+        let old = s.to_owned();
+        let old_value = self.tracked_textarea_value(self.n(i).parent);
+        *self.n_mut(i).kind.char_data_mut().unwrap() = next_utf8;
+        if let Some(boxed) = wtf16_box {
+            self.char_wtf16.insert(i, boxed);
+        } else {
+            self.char_wtf16.remove(&i);
+        }
+        self.finish_replace_data(i, &old, cur_len as u32, offset, count, units.len() as u32, old_value, unchanged);
         Ok(())
     }
 
@@ -5260,21 +6209,29 @@ impl Dom {
         self.replace_data(id, 0, u32::MAX, data)
     }
 
+    pub fn set_char_data_wtf16(&mut self, id: NodeId, units: &[u16]) -> DomResult<()> {
+        self.replace_data_wtf16(id, 0, u32::MAX, units)
+    }
+
     /// `Text.splitText(offset)`.
     pub fn split_text(&mut self, id: NodeId, offset: u32) -> DomResult<NodeId> {
         let i = self.check(id)?;
-        let s = match &self.n(i).kind {
-            NodeKind::Text(s) | NodeKind::CData(s) => s,
+        let is_cdata = match &self.n(i).kind {
+            NodeKind::Text(_) => false,
+            NodeKind::CData(_) => true,
             _ => return Err(DomError::Type("not a text node")),
         };
-        let (a, _) = utf16_range(s, offset, 0)?;
-        let tail = s[a..].to_owned();
-        let doc = self.n(i).owner_doc;
-        let kind = match &self.n(i).kind {
-            NodeKind::CData(_) => NodeKind::CData(tail),
-            _ => NodeKind::Text(tail),
+        let tail = self.substring_data_wtf16(id, offset, u32::MAX)?;
+        let (tail_utf8, tail_wtf16) = match tail {
+            Ok(s) => (s, None),
+            Err(u) => (String::from_utf16_lossy(&u), Some(u.into_boxed_slice())),
         };
+        let doc = self.n(i).owner_doc;
+        let kind = if is_cdata { NodeKind::CData(tail_utf8) } else { NodeKind::Text(tail_utf8) };
         let new = self.alloc(kind, doc);
+        if let Some(u) = tail_wtf16 {
+            self.char_wtf16.insert(new, u);
+        }
         let parent = self.n(i).parent;
         if parent != NIL {
             let next = self.n(i).next;
@@ -5285,7 +6242,7 @@ impl Dom {
         } else {
             self.candidates.push(new);
         }
-        self.replace_data(id, offset, u32::MAX, "")?;
+        self.replace_data_wtf16(id, offset, u32::MAX, &[])?;
         Ok(self.id_of(new))
     }
 
@@ -5722,7 +6679,12 @@ impl Dom {
         self.forget_hyperlink_blob(i);
         if !self.value_ranges.is_empty() { self.disconnect_value_ranges(i); }
         if !self.invoker_targets.is_empty() {
-            for attr in [InvokerTarget::InterestFor, InvokerTarget::CommandFor, InvokerTarget::PopoverTarget] {
+            for attr in [
+                InvokerTarget::InterestFor,
+                InvokerTarget::CommandFor,
+                InvokerTarget::PopoverTarget,
+                InvokerTarget::SelectedContentElement,
+            ] {
                 self.invoker_targets.remove(&(i, attr));
             }
         }
@@ -5739,6 +6701,10 @@ impl Dom {
             self.svg_strings.remove(&(i, StringListAttribute::RequiredExtensions));
             self.svg_strings.remove(&(i, StringListAttribute::SystemLanguage));
         }
+        if !self.char_wtf16.is_empty() { self.char_wtf16.remove(&i); }
+        if !self.attr_wtf16.is_empty() { self.attr_wtf16.retain(|(slot, _), _| *slot != i); }
+        if !self.value_wtf16.is_empty() { self.value_wtf16.remove(&i); }
+        if !self.smil_classes.is_empty() { self.smil_classes.remove(&i); }
         if owner == i {
             let doc = self.id_of(i);
             self.forget_registry_definitions(RegistryAssociation::Default, Some(doc));
@@ -5901,6 +6867,43 @@ pub fn utf16_len(s: &str) -> u32 {
         return s.len() as u32;
     }
     s.chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+/// Converts a UTF-16 `(offset, count)` to a byte range when both endpoints fall
+/// on UTF-8 code-point boundaries; returns `Ok(None)` when either splits a surrogate pair.
+fn utf16_exact_range(s: &str, offset: u32, count: u32) -> DomResult<Option<(usize, usize)>> {
+    if s.is_ascii() {
+        let len = s.len() as u64;
+        if offset as u64 > len {
+            return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length"));
+        }
+        let end = (offset as u64 + count as u64).min(len);
+        return Ok(Some((offset as usize, end as usize)));
+    }
+    let to_byte = |target: u64| -> Option<Result<usize, ()>> {
+        let mut u = 0u64;
+        for (b, ch) in s.char_indices() {
+            if u == target {
+                return Some(Ok(b));
+            }
+            u += ch.len_utf16() as u64;
+            if u > target {
+                return Some(Err(()));
+            }
+        }
+        (u >= target).then_some(Ok(s.len()))
+    };
+    let a = match to_byte(offset as u64) {
+        Some(Ok(b)) => Some(b),
+        Some(Err(())) => None,
+        None => return Err(DomError::new(DomErrorKind::IndexSize, "offset is greater than the length")),
+    };
+    let b = match to_byte(offset as u64 + count as u64) {
+        Some(Ok(b)) => Some(b),
+        Some(Err(())) => None,
+        None => Some(s.len()),
+    };
+    Ok(a.zip(b))
 }
 
 /// Converts a UTF-16 (offset, count) to a byte range, clamping count. An

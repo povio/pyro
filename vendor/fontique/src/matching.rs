@@ -45,15 +45,6 @@ pub fn match_font(
         1 => return Some(0),
         _ => {}
     }
-    #[derive(Copy, Clone)]
-    struct Candidate {
-        index: usize,
-        width: i32,
-        style: FontStyle,
-        weight: f32,
-    }
-    // pyro: a face with `@font-face` ranges is a candidate at the values of its ranges nearest
-    // the ones asked for (CSS Fonts 4 §5.2).
     let mut set: SmallVec<[Candidate; 16]> = set
         .iter()
         .enumerate()
@@ -146,6 +137,14 @@ pub fn match_font(
             // are checked in descending order until a match is found.
             else if let Some(found) = oblique_fonts
                 .clone()
+                .filter(|(_, a)| *a == 0.)
+                .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
+            {
+                use_style = found.0;
+            } else if set.iter().any(|f| f.style == FontStyle::Normal) {
+                use_style = FontStyle::Normal;
+            } else if let Some(found) = oblique_fonts
+                .clone()
                 .filter(|(_, a)| *a < 0.)
                 .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
             {
@@ -156,222 +155,70 @@ pub fn match_font(
         }
         // If the value of font-style is oblique...
         else if let Some(angle) = oblique_angle(style) {
-            // and the requested angle is greater than or equal to 14deg
-            if angle >= OBLIQUE_THRESHOLD {
-                // oblique values greater than or equal to angle are checked in
-                // ascending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a >= angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by positive oblique values below angle in descending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a > 0. && *a < angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
+            let cmp_angle = |x: &(FontStyle, f32), y: &(FontStyle, f32)| x.1.partial_cmp(&y.1).unwrap_or(Less);
+            if angle >= 0. {
+                let matched = if angle >= OBLIQUE_THRESHOLD {
+                    // oblique values greater than or equal to angle in ascending order,
+                    // followed by positive oblique values below angle in descending order
+                    oblique_fonts.clone().filter(|(_, a)| *a >= angle).min_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a > 0. && *a < angle).max_by(cmp_angle)
+                    })
+                } else {
+                    // positive oblique values below angle in descending order,
+                    // followed by oblique values greater than or equal to angle in ascending order
+                    oblique_fonts.clone().filter(|(_, a)| *a > 0. && *a < angle).max_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a >= angle).min_by(cmp_angle)
+                    })
+                };
+                if let Some(found) = matched {
                     use_style = found.0;
                 } else {
-                    // If font-synthesis-style has the value auto, then for variable
-                    // fonts with a slnt axis a match is created by setting the slnt
-                    // value with the specified oblique value; otherwise, a fallback
-                    // match is produced by geometric shearing to the specified
-                    // oblique value.
-                    // pyro: a face to slant or shear is a normal one; without one, the
-                    // fallback order follows as for no synthesis (the style kept here
-                    // matched no face, leaving none; WPT css-fonts
-                    // `stretch-distance-over-weight-distance`, as Blink).
-                    if synthesize_style && set.iter().any(|f| f.style == FontStyle::Normal) {
-                        use_style = FontStyle::Normal;
-                    } else {
-                        // Choose an italic style
-                        if set.iter().any(|f| f.style == FontStyle::Italic) {
-                            use_style = FontStyle::Italic;
-                        }
-                        // oblique values less than or equal to 0deg are checked in descending order
-                        else if let Some(found) = oblique_fonts
-                            .clone()
-                            .filter(|(_, a)| *a <= 0.)
-                            .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                        {
-                            use_style = found.0;
-                        } else {
-                            use_style = set[0].style;
-                        }
-                    }
+                    use_style = select_oblique_fallback(&set, synthesize_style, oblique_fonts, true);
                 }
-            }
-            // if the requested angle is greater than or equal to 0deg
-            // and less than 14deg
-            else if angle >= 0. {
-                // positive oblique values below angle in descending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a > 0. && *a < angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by oblique values greater than or equal to angle in
-                // ascending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a >= angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
+            } else {
+                let matched = if angle > -OBLIQUE_THRESHOLD {
+                    // negative oblique values above angle in ascending order,
+                    // followed by oblique values less than or equal to angle in descending order
+                    oblique_fonts.clone().filter(|(_, a)| *a < 0. && *a > angle).min_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a <= angle).max_by(cmp_angle)
+                    })
+                } else {
+                    // oblique values less than or equal to angle in descending order,
+                    // followed by negative oblique values above angle in ascending order
+                    oblique_fonts.clone().filter(|(_, a)| *a <= angle).max_by(cmp_angle).or_else(|| {
+                        oblique_fonts.clone().filter(|(_, a)| *a < 0. && *a > angle).min_by(cmp_angle)
+                    })
+                };
+                if let Some(found) = matched {
                     use_style = found.0;
                 } else {
-                    // If font-synthesis-style has the value auto, then for variable
-                    // fonts with a slnt axis a match is created by setting the slnt
-                    // value with the specified oblique value; otherwise, a fallback
-                    // match is produced by geometric shearing to the specified
-                    // oblique value.
-                    // pyro: a face to slant or shear is a normal one; without one, the
-                    // fallback order follows as for no synthesis (the style kept here
-                    // matched no face, leaving none; WPT css-fonts
-                    // `stretch-distance-over-weight-distance`, as Blink).
-                    if synthesize_style && set.iter().any(|f| f.style == FontStyle::Normal) {
-                        use_style = FontStyle::Normal;
-                    } else {
-                        // Choose an italic style
-                        if set.iter().any(|f| f.style == FontStyle::Italic) {
-                            use_style = FontStyle::Italic;
-                        }
-                        // oblique values less than or equal to 0deg are checked in descending order
-                        else if let Some(found) = oblique_fonts
-                            .clone()
-                            .filter(|(_, a)| *a <= 0.)
-                            .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                        {
-                            use_style = found.0;
-                        } else {
-                            use_style = set[0].style;
-                        }
-                    }
-                }
-            }
-            // -14deg < angle < 0deg
-            else if angle > -OBLIQUE_THRESHOLD {
-                // negative oblique values above angle in ascending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a < 0. && *a > angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by oblique values less than or equal to angle in
-                // descending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a <= angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                } else {
-                    // If font-synthesis-style has the value auto, then for variable
-                    // fonts with a slnt axis a match is created by setting the slnt
-                    // value with the specified oblique value; otherwise, a fallback
-                    // match is produced by geometric shearing to the specified
-                    // oblique value.
-                    // pyro: a face to slant or shear is a normal one; without one, the
-                    // fallback order follows as for no synthesis (the style kept here
-                    // matched no face, leaving none; WPT css-fonts
-                    // `stretch-distance-over-weight-distance`, as Blink).
-                    if synthesize_style && set.iter().any(|f| f.style == FontStyle::Normal) {
-                        use_style = FontStyle::Normal;
-                    } else {
-                        // Choose an italic style
-                        if set.iter().any(|f| f.style == FontStyle::Italic) {
-                            use_style = FontStyle::Italic;
-                        }
-                        // oblique values greater than or equal to 0deg are checked in ascending order
-                        else if let Some(found) = oblique_fonts
-                            .clone()
-                            .filter(|(_, a)| *a >= 0.)
-                            .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                        {
-                            use_style = found.0;
-                        } else {
-                            use_style = set[0].style;
-                        }
-                    }
-                }
-            }
-            // angle < -14 deg
-            else {
-                // oblique values less than or equal to angle are checked in
-                // descending order
-                if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a <= angle)
-                    .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                }
-                // followed by negative oblique values above angle in ascending order
-                else if let Some(found) = oblique_fonts
-                    .clone()
-                    .filter(|(_, a)| *a < 0. && *a > angle)
-                    .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                {
-                    use_style = found.0;
-                } else {
-                    // If font-synthesis-style has the value auto, then for variable
-                    // fonts with a slnt axis a match is created by setting the slnt
-                    // value with the specified oblique value; otherwise, a fallback
-                    // match is produced by geometric shearing to the specified
-                    // oblique value.
-                    // pyro: a face to slant or shear is a normal one; without one, the
-                    // fallback order follows as for no synthesis (the style kept here
-                    // matched no face, leaving none; WPT css-fonts
-                    // `stretch-distance-over-weight-distance`, as Blink).
-                    if synthesize_style && set.iter().any(|f| f.style == FontStyle::Normal) {
-                        use_style = FontStyle::Normal;
-                    } else {
-                        // Choose an italic style
-                        if set.iter().any(|f| f.style == FontStyle::Italic) {
-                            use_style = FontStyle::Italic;
-                        }
-                        // oblique values greater than or equal to 0deg are checked in ascending order
-                        else if let Some(found) = oblique_fonts
-                            .clone()
-                            .filter(|(_, a)| *a >= 0.)
-                            .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-                        {
-                            use_style = found.0;
-                        } else {
-                            use_style = set[0].style;
-                        }
-                    }
+                    use_style = select_oblique_fallback(&set, synthesize_style, oblique_fonts, false);
                 }
             }
         }
         // If the value of font-style is normal...
         else {
-            // oblique values greater than or equal to 0deg are checked in
-            // ascending order
+            // CSS Fonts 4 § 5.2 (CSSWG #9389): `normal` matches `oblique 0deg` (oblique >= 0deg
+            // ascending, then oblique < 0deg descending, then italic).
+            let cmp_angle = |x: &(FontStyle, f32), y: &(FontStyle, f32)| x.1.partial_cmp(&y.1).unwrap_or(Less);
             if let Some(found) = oblique_fonts
                 .clone()
                 .filter(|(_, a)| *a >= 0.)
-                .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
+                .min_by(cmp_angle)
+            {
+                use_style = found.0;
+            }
+            // followed by oblique values less than 0deg in descending order
+            else if let Some(found) = oblique_fonts
+                .clone()
+                .filter(|(_, a)| *a < 0.)
+                .max_by(cmp_angle)
             {
                 use_style = found.0;
             }
             // followed by italic fonts
             else if let Some(found) = set.iter().find(|f| f.style == FontStyle::Italic) {
                 use_style = found.style;
-            }
-            // followed by oblique values less than 0deg in descending order
-            else if let Some(found) = oblique_fonts
-                .clone()
-                .filter(|(_, a)| *a < 0.)
-                .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
-            {
-                use_style = found.0;
             } else {
                 use_style = set[0].style;
             }
@@ -462,8 +309,45 @@ fn oblique_angle(style: FontStyle) -> Option<f32> {
     }
 }
 
+#[derive(Copy, Clone)]
+struct Candidate {
+    index: usize,
+    width: i32,
+    style: FontStyle,
+    weight: f32,
+}
+
+fn select_oblique_fallback(
+    set: &[Candidate],
+    synthesize_style: bool,
+    oblique_fonts: impl Iterator<Item = (FontStyle, f32)>,
+    non_negative_request: bool,
+) -> FontStyle {
+    use core::cmp::Ordering::Less;
+    // pyro: a face to slant or shear is a normal one; without one, the fallback order follows
+    // as for no synthesis (WPT css-fonts `stretch-distance-over-weight-distance`, as Blink).
+    if synthesize_style && set.iter().any(|f| f.style == FontStyle::Normal) {
+        return FontStyle::Normal;
+    }
+    // CSS Fonts 4 § 5.2 (CSSWG #9389): check opposite-sign obliques (with `normal` treated as
+    // 0deg) before falling back to `italic`.
+    let opposite = if non_negative_request {
+        oblique_fonts.filter(|(_, a)| *a <= 0.).max_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
+    } else {
+        oblique_fonts.filter(|(_, a)| *a >= 0.).min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(Less))
+    };
+    if let Some((style, _)) = opposite {
+        style
+    } else if set.iter().any(|f| f.style == FontStyle::Italic) {
+        FontStyle::Italic
+    } else {
+        set[0].style
+    }
+}
+
 fn oblique_style(style: FontStyle) -> Option<(FontStyle, f32)> {
     match style {
+        FontStyle::Normal => Some((style, 0.0)),
         FontStyle::Oblique(angle) => Some((style, angle.unwrap_or(DEFAULT_OBLIQUE_ANGLE))),
         _ => None,
     }

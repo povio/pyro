@@ -150,6 +150,7 @@ impl Resolved {
                             new: None,
                             containing_group: None,
                             children_border: String::new(),
+                            old_children_border: String::new(),
                             children_border_insets: [0.0, 0.0],
                         });
                         groups.len()-1
@@ -163,6 +164,7 @@ impl Resolved {
                         }
                         if part.children_border.is_empty() && !item.children_border.is_empty() {
                             part.children_border = item.children_border.clone();
+                            part.old_children_border = item.children_border.clone();
                             part.children_border_insets = item.children_border_insets;
                         }
                         rasters[index].0 = item.rgba.as_ref().map(|pixels| opaque(Raster { pixels: pixels.clone(), ink: item.ink, size: item.size, raster_size: item.raster_size }, item.key));

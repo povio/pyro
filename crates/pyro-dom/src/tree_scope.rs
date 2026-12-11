@@ -452,6 +452,26 @@ fn add_implicit_role_buckets(e: &ElementData, out: &mut ElementRoles) {
         "mark" => out.push_bucket(RoleId::Mark),
         "math" => out.push_bucket(RoleId::Math),
         "menu" | "ol" | "ul" => out.push_bucket(RoleId::List),
+        "menubar" => {
+            out.push_bucket(RoleId::Menubar);
+            out.push_bucket(RoleId::List);
+        }
+        "menulist" => {
+            out.push_bucket(RoleId::Menu);
+            out.push_bucket(RoleId::List);
+        }
+        "menuitem" => {
+            out.push_bucket(RoleId::Menuitem);
+            out.push_bucket(RoleId::Listitem);
+        }
+        "menuitemcheckbox" => {
+            out.push_bucket(RoleId::Menuitemcheckbox);
+            out.push_bucket(RoleId::Checkbox);
+        }
+        "menuitemradio" => {
+            out.push_bucket(RoleId::Menuitemradio);
+            out.push_bucket(RoleId::Radio);
+        }
         "meter" => out.push_bucket(RoleId::Meter),
         "nav" => out.push_bucket(RoleId::Navigation),
         "option" => out.push_bucket(RoleId::Option),
@@ -562,7 +582,7 @@ impl SemanticIndex {
         for r in roles.iter_buckets() {
             let idx = r.index();
             let bucket = &mut self.by_role[idx];
-            if let Some(pos) = bucket.iter().position(|&x| x == slot) {
+            if let Some(pos) = bucket.iter().rposition(|&x| x == slot) {
                 bucket.swap_remove(pos);
                 self.role_sorted[idx] = false;
             }
@@ -667,6 +687,8 @@ pub(crate) struct ScopeIndex {
     /// Lazily built on first semantic query (`nodes_with_role`, `nodes_with_testid`,
     /// `semantic_index_candidates`); `None` until then so non-semantic pages pay 0 bytes / 0 ns.
     semantic: RefCell<Option<Box<SemanticIndex>>>,
+    /// Declarative `shadowrootadoptedstylesheets` attribute value stored out-of-line from `Node`.
+    pub(crate) adopted_stylesheets: Option<String>,
 }
 
 impl Dom {
@@ -718,7 +740,17 @@ impl Dom {
     /// are final: `html_base_changed` is not called from in here.
     fn retag(&mut self, node: u32, flags: u32) -> Option<u32> {
         let entering = flags != 0;
-        let check_semantic = self.has_semantic_index.get();
+        let mut check_semantic = self.has_semantic_index.get();
+        if check_semantic && self.n(node).child_count() > 32 {
+            let sc = self.root_idx(node);
+            if let Some(si) = self.scope_index(sc) {
+                *si.semantic.borrow_mut() = None;
+            }
+            if self.shadow_root_count() == 0 {
+                self.has_semantic_index.set(false);
+            }
+            check_semantic = false;
+        }
         // Fast path: a single ordinary element with at most one non-element
         // (e.g. text) child, no id, no shadow root, and no semantic index.
         if !check_semantic {

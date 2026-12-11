@@ -105,6 +105,9 @@ pub(crate) fn make_device(
             },
             primary_pointer_capabilities: pointer,
             prefers_reduced_motion: environment.reduced_motion,
+            prefers_reduced_transparency: false,
+            prefers_reduced_data: false,
+            prefers_contrast: Default::default(),
             device_posture_folded: environment.device_posture_folded,
             forced_colors: if environment.forced_colors {
                 style::values::specified::color::ForcedColors::Active

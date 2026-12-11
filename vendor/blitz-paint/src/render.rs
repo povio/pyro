@@ -1042,14 +1042,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let sy = static_top_in_container(tree, container, node.id, is_vertical)?;
         let phys_size = node.final_layout().size;
         let h = if is_vertical { node.unrounded_layout().size.height } else { phys_size.height };
-        let frag_top = if sy + h <= start {
-            start
+        let (frag_top, frag_bottom) = if sy + h <= start {
+            (start, (sy + h).min(end))
         } else if sy >= end {
-            end
+            // pyro: when an earlier column paints only out-of-flow descendants reaching
+            // before the transformed element starts, its zero-height fragment sits at the
+            // column's start or the OOF content's top within it (`transform-009`).
+            let fallback = if start.is_finite() { start } else { end };
+            let top = oof_subtree_strip_bounds(tree, container, node.id, is_vertical)
+                .map_or(fallback, |(oof_min, _)| start.max(oof_min).min(end));
+            (top, top)
         } else {
-            sy.max(start)
+            (sy.max(start), (sy + h).min(end))
         };
-        let frag_bottom = (sy + h).min(end);
         let local_frag_top = frag_top - sy;
         let frag_h = (frag_bottom - frag_top).max(0.0);
         if local_frag_top.abs() < 1e-4 && (frag_h - h).abs() < 1e-4 {
@@ -1520,6 +1525,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         Some(Color::BLACK),
                         None,
                         None,
+                        Some(node.id),
                         None,
                     );
                 }
@@ -1927,6 +1933,45 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         } else {
             source_rect
         };
+
+        // pyro: a `<fieldset>` painted in its painter's phases (`fieldset_in_phases`): its box
+        // with the block backgrounds, its legend and content after ancestor floats so a floated
+        // box before `<fieldset>` does not paint over its rendered `<legend>` while `<legend>`
+        // floats still paint before later `<fieldset>` contents.
+        if phase != FlowPhase::All && node.data.is_element_with_tag_name(&local_name!("fieldset")) {
+            match phase {
+                FlowPhase::Background if !hidden => {
+                    cx.draw_outset_box_shadow(scene);
+                    if cx.context.backgrounds && self.canvas_background != Some(node_id) {
+                        cx.draw_background(scene);
+                    }
+                    cx.draw_inset_box_shadow(scene);
+                    cx.draw_border(scene);
+                    cx.stroke_devtools(scene);
+                }
+                FlowPhase::Foreground => {
+                    if node.flags.intersects(
+                        blitz_dom::node::NodeFlags::HAS_FLOAT_PAINT_CHILDREN
+                            | blitz_dom::node::NodeFlags::FLOW_BOXES_OVERLAP,
+                    ) {
+                        cx.draw_children_in_phases(scene, cx.transform, child_clip_rect, content_position);
+                    } else {
+                        cx.draw_inline_layout(scene, content_position);
+                        let children = node.paint_children.borrow().clone().unwrap_or_default();
+                        for child_id in children {
+                            self.flow_phase.set(FlowPhase::All);
+                            cx.draw_paint_child(scene, child_id, cx.transform, child_clip_rect);
+                        }
+                    }
+                    if !hidden && cx.outline_line().is_some() {
+                        self.deferred_outlines.set(true);
+                    }
+                }
+                FlowPhase::Outline if !hidden => cx.draw_outline(scene),
+                _ => {}
+            }
+            return;
+        }
 
         // pyro: a flex or grid container painted in its painter's phases (`items_in_phases`): its box
         // with the block backgrounds, its items whole with the inline content, as inline blocks.
@@ -3674,12 +3719,26 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         fieldset: NodeId,
         layout: &Layout,
         wm: style::logical_geometry::WritingMode,
-    ) -> Option<(style::logical_geometry::PhysicalSide, f32)> {
+    ) -> Option<(style::logical_geometry::PhysicalSide, f32, f32)> {
+        use style::logical_geometry::PhysicalSide;
         if self.suppress_fieldset_legend.get() {
             return None;
         }
         let (side, shift, _) = self.fieldset_legend_metrics(fieldset, layout, wm)?;
-        Some((side, shift))
+        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
+        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
+        let max_extent = match side {
+            PhysicalSide::Top | PhysicalSide::Bottom => {
+                layout.size.height.max(legend.location.y + legend.size.height + legend.margin.bottom)
+            }
+            PhysicalSide::Left => {
+                layout.size.width.max(legend.location.x + legend.size.width + legend.margin.right)
+            }
+            PhysicalSide::Right => {
+                layout.size.width.max(layout.size.width - legend.location.x + legend.margin.left)
+            }
+        };
+        Some((side, shift, max_extent))
     }
 
     /// pyro: how far a fieldset's rendered legend pushes its anonymous content box inward past its
@@ -3898,23 +3957,26 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             // pyro: a fieldset paints its box from its block-start border, which is centred on its
             // rendered legend when that is taller (HTML § 15.3.13, as Chromium).
             _ => match self.fieldset_border_shift(node.id, &layout, style.writing_mode) {
-                Some((side, shift)) if shift > 0.0 => {
+                Some((side, shift, max_extent)) if shift > 0.0 => {
                     use style::logical_geometry::PhysicalSide;
                     let mut shifted = layout;
                     let delta = match side {
                         PhysicalSide::Top | PhysicalSide::Bottom => {
                             let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
-                            shifted.size.height = (layout.size.height - shift).max(min_h);
+                            let max_h = (max_extent - shift).max(0.0);
+                            shifted.size.height = (layout.size.height - shift).max(min_h.min(max_h));
                             Vec2::new(0.0, shift as f64 * scale)
                         }
                         PhysicalSide::Left => {
                             let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
-                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            let max_w = (max_extent - shift).max(0.0);
+                            shifted.size.width = (layout.size.width - shift).max(min_w.min(max_w));
                             Vec2::new(shift as f64 * scale, 0.0)
                         }
                         PhysicalSide::Right => {
                             let min_w = layout.border.left + layout.border.right + layout.padding.left + layout.padding.right;
-                            shifted.size.width = (layout.size.width - shift).max(min_w);
+                            let max_w = (max_extent - shift).max(0.0);
+                            shifted.size.width = (layout.size.width - shift).max(min_w.min(max_w));
                             Vec2::ZERO
                         }
                     };
@@ -4170,9 +4232,13 @@ fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
 
 fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
     match image_rendering {
-        ImageRendering::Auto => peniko::ImageQuality::Medium,
-        ImageRendering::CrispEdges => peniko::ImageQuality::Low,
-        ImageRendering::Pixelated => peniko::ImageQuality::Low,
+        ImageRendering::Auto | ImageRendering::Smooth | ImageRendering::Optimizequality => {
+            peniko::ImageQuality::Medium
+        },
+        ImageRendering::HighQuality => peniko::ImageQuality::High,
+        ImageRendering::CrispEdges | ImageRendering::Pixelated | ImageRendering::Optimizespeed => {
+            peniko::ImageQuality::Low
+        },
     }
 }
 
@@ -4225,7 +4291,13 @@ impl Privacy {
             if raster.tainting {
                 self.unclassified.set(true);
             } else {
-                self.allowed.borrow_mut().push(raster.data.id());
+                let mut allowed = self.allowed.borrow_mut();
+                allowed.push(raster.data.id());
+                if let Some(anim) = &raster.animation {
+                    for frame in &anim.frames {
+                        allowed.push(frame.blob.id());
+                    }
+                }
             }
         }
         true
@@ -6239,8 +6311,7 @@ impl ElementCx<'_, '_> {
             // by an ellipsis; a recording paint (the PDF's) draws no selection.
             let highlight = highlighted
                 .filter(|_| {
-                    text_layout.ellipsis.is_none()
-                        && text_layout.clamp.is_none()
+                    text_layout.clamp.is_none()
                         && self.context.draw_text_context.borrow().runs.is_none()
                 });
             if let (Some((sel_start, sel_end)), None) = (selection, highlight) {
@@ -6267,20 +6338,63 @@ impl ElementCx<'_, '_> {
                 shadows: true,
             };
             match highlight {
-                Some(ranges) => crate::highlight::stroke_highlighted_text(
-                    scene,
-                    self.context.dom,
-                    self.node.id,
-                    &text_layout.layout,
-                    &text_layout.text,
-                    |_| transform,
-                    tops,
-                    options,
-                    &self.context.highlight_layers,
-                    ranges,
-                    &mut draw_text_context,
-                    |_| None,
-                ),
+                Some(ranges) => {
+                    crate::highlight::stroke_highlighted_text(
+                        scene,
+                        self.context.dom,
+                        self.node.id,
+                        &text_layout.layout,
+                        &text_layout.text,
+                        |_| transform,
+                        tops,
+                        options,
+                        &self.context.highlight_layers,
+                        ranges,
+                        &mut draw_text_context,
+                        |_| None,
+                        |index, line| {
+                            line_truncation(self.node, text_layout, line, index, self.scale as f32)
+                                .map(|t| t.cut)
+                        },
+                    );
+                    if text_layout.ellipsis.is_some() {
+                        for (index, line) in text_layout.layout.lines().enumerate() {
+                            if let Some(LineTruncation { x, ellipsis, text, .. }) =
+                                line_truncation(self.node, text_layout, &line, index, self.scale as f32)
+                            {
+                                let filter = draw_text_context.run_filter.take();
+                                let baseline = ellipsis.lines().next().map_or(0.0, |l| l.metrics().baseline);
+                                let shift = tops.map_or(0.0, |tops| tops.shift(line.metrics()));
+                                let offset = (x as f64, (line.metrics().baseline - baseline) as f64 + shift);
+                                draw_text_context.line_tops = None;
+                                let mut ell_options = options;
+                                if index == 0
+                                    && let Some(first_line) = text_layout.first_line
+                                {
+                                    ell_options.brush_override = self
+                                        .context
+                                        .dom
+                                        .get_node(first_line)
+                                        .and_then(|node| node.primary_styles().map(|style| style.clone_color().as_srgb_color()));
+                                }
+                                crate::text::stroke_text(
+                                    scene,
+                                    ellipsis.lines(),
+                                    self.context.dom,
+                                    transform * Affine::translate(offset),
+                                    ell_options,
+                                    self.node.id,
+                                    Some(text),
+                                    &mut draw_text_context,
+                                    None,
+                                    None,
+                                );
+                                draw_text_context.line_tops = tops;
+                                draw_text_context.run_filter = filter;
+                            }
+                        }
+                    }
+                }
                 None => {
                     draw_text_context.positioned_pass = main_pass;
                     stroke_inline_text(
@@ -6405,6 +6519,7 @@ impl ElementCx<'_, '_> {
                         None,
                         cut,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(self.node.id),
                         Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
@@ -6779,6 +6894,7 @@ impl ElementCx<'_, '_> {
                 ranges,
                 &mut draw_text_context,
                 vertical,
+                |_, _| None,
             );
         }
         // pyro: `text-overflow` and line clamps cut the lines at the content box's inline size
@@ -6867,6 +6983,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
+                        Some(self.node.id),
                         Some(&mut |scene, id, xform| self.context.render_node(scene, id, xform, everything)),
                     );
                 }
@@ -7356,6 +7473,7 @@ impl ElementCx<'_, '_> {
                         None,
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -7565,6 +7683,7 @@ impl ElementCx<'_, '_> {
                         transform,
                         self.scale,
                         recording,
+                        None,
                         None,
                         None,
                         None,
@@ -9098,6 +9217,17 @@ impl ElementCx<'_, '_> {
             })
     }
 
+    /// pyro: whether `child` is a non-clipping `<fieldset>` painted in its painter's phases
+    /// (box with block backgrounds, legend and content after ancestor floats) when all its paint
+    /// children are in-flow.
+    fn fieldset_in_phases(&self, child: &Node) -> bool {
+        child.fieldset_paint_in_ancestor_phases()
+            && child.paint_children.borrow().as_ref().is_some_and(|children| {
+                let tree = self.context.dom.as_ref().tree();
+                children.iter().all(|&id| self.paint_level(&tree[id]) == 0)
+            })
+    }
+
     /// pyro: whether `child` is a flex or grid container painted in this box's phases
     /// (`Node::items_paint_in_ancestor_phases`), its paint children all in-flow items.
     fn items_in_phases(&self, child: &Node) -> bool {
@@ -9296,6 +9426,7 @@ impl ElementCx<'_, '_> {
                 || child.paints_in_table_phases()
                 || block_level_frame_in_phases(child)
                 || self.scroller_in_phases(child)
+                || self.fieldset_in_phases(child)
                 || self.items_in_phases(child)
             {
                 phase

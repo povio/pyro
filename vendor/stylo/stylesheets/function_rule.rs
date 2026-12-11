@@ -20,16 +20,23 @@ use cssparser::{
 };
 use servo_arc::Arc;
 use std::fmt::{self, Write};
-use style_traits::{CssStringWriter, ParseError, StyleParseErrorKind};
+use style_traits::{CssStringWriter, ParseError, StyleParseErrorKind, ToCss};
 
 /// A statement inside an `@function` body, preserving declaration and conditional rule order.
 #[derive(Clone, Debug, ToShmem)]
-pub(crate) enum FunctionStatement {
+pub enum FunctionStatement {
+    /// A local custom property declaration inside `@function`.
     Local(Name, Arc<VariableValue>),
+    /// A `result` descriptor declaration inside `@function`.
     Result(Arc<VariableValue>),
-    Supports(bool, Vec<FunctionStatement>),
+    /// A nested `@supports` condition and body statements.
+    Supports(String, bool, Vec<FunctionStatement>),
+    /// A nested `@media` query list and body statements.
     Media(MediaList, Vec<FunctionStatement>),
+    /// A nested `@container` condition list and body statements.
     Container(Vec<Arc<ContainerCondition>>, Vec<FunctionStatement>),
+    /// A nested `@navigation` condition and body statements.
+    Navigation(crate::stylesheets::NavigationCondition, Vec<FunctionStatement>),
 }
 
 /// A parsed function definition, including its signature and descriptors.
@@ -37,16 +44,23 @@ pub(crate) enum FunctionStatement {
 pub struct FunctionRule {
     /// The function name including its two leading dashes.
     pub name: Atom,
-    pub(crate) parameters: Vec<Parameter>,
-    pub(crate) returns: Descriptor,
-    pub(crate) statements: Vec<FunctionStatement>,
+    /// The ordered parameter declarations.
+    pub parameters: Vec<Parameter>,
+    /// The function return type descriptor.
+    pub returns: Descriptor,
+    /// The parsed body statements.
+    pub statements: Vec<FunctionStatement>,
     text: String,
 }
 
+/// One formal parameter of an `@function` rule.
 #[derive(Clone, Debug, ToShmem)]
-pub(crate) struct Parameter {
+pub struct Parameter {
+    /// Parameter name without the leading `--`.
     pub name: Name,
+    /// Parameter type syntax descriptor.
     pub syntax: Descriptor,
+    /// Optional default value tokens.
     pub default: Option<Arc<VariableValue>>,
 }
 
@@ -54,7 +68,7 @@ fn invalid() -> ParseError {
     ParseError::custom(StyleParseErrorKind::UnspecifiedError)
 }
 
-fn parse_type(input: &mut Parser) -> Result<Descriptor, ParseError> {
+pub(crate) fn parse_type(input: &mut Parser) -> Result<Descriptor, ParseError> {
     if input.try_parse(|i| i.expect_function_matching("type")).is_ok() {
         return input.parse_nested_block(Descriptor::from_css_parser);
     }
@@ -80,6 +94,25 @@ impl FunctionRule {
     pub fn from_css(context: &ParserContext, prelude: &str, body: &str) -> Result<Self, ParseError> {
         let signature = Parser::new(prelude).parse_entirely(|i| Self::prelude(context, i))?;
         Ok(signature.parse_body(context, &mut Parser::new(body)))
+    }
+
+    /// Parse the statements of a `@function` body block (for CSSOM inspection/mutation).
+    pub fn parse_statements(context: &ParserContext, body: &str) -> Vec<FunctionStatement> {
+        let mut statements = Vec::new();
+        let mut ctx = ParserContext::new(
+            context.stylesheet_origin,
+            context.url_data,
+            None,
+            context.parsing_mode,
+            context.quirks_mode,
+            context.namespaces.clone(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut input = Parser::new(body);
+        for _ in RuleBodyParser::new(&mut input, &mut BodyParser { context: &mut ctx, statements: &mut statements }) {}
+        statements
     }
 
     pub(crate) fn prelude(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -158,9 +191,10 @@ impl FunctionRule {
 }
 
 enum ConditionalPrelude {
-    Supports(bool),
+    Supports(String, bool),
     Media(MediaList),
     Container(Vec<Arc<ContainerCondition>>),
+    Navigation(crate::stylesheets::NavigationCondition),
 }
 
 struct BodyParser<'a, 'b, 'c> {
@@ -179,7 +213,8 @@ impl<'i> AtRuleParser<'i> for BodyParser<'_, '_, '_> {
     ) -> Result<Self::Prelude, ParseError> {
         if name.eq_ignore_ascii_case("supports") {
             let cond = SupportsCondition::parse(input)?;
-            return Ok(ConditionalPrelude::Supports(cond.eval(self.context)));
+            let text = cond.to_css_string();
+            return Ok(ConditionalPrelude::Supports(text, cond.eval(self.context)));
         }
         if name.eq_ignore_ascii_case("media") {
             return Ok(ConditionalPrelude::Media(MediaList::parse(self.context, input)));
@@ -190,6 +225,10 @@ impl<'i> AtRuleParser<'i> for BodyParser<'_, '_, '_> {
                 return Err(invalid());
             }
             return Ok(ConditionalPrelude::Container(conditions));
+        }
+        if name.eq_ignore_ascii_case("navigation") {
+            let cond = crate::stylesheets::NavigationCondition::parse_prelude(self.context, input)?;
+            return Ok(ConditionalPrelude::Navigation(cond));
         }
         Err(invalid())
     }
@@ -203,9 +242,10 @@ impl<'i> AtRuleParser<'i> for BodyParser<'_, '_, '_> {
         let mut nested = Vec::new();
         for _ in RuleBodyParser::new(input, &mut BodyParser { context: self.context, statements: &mut nested }) {}
         let stmt = match prelude {
-            ConditionalPrelude::Supports(ok) => FunctionStatement::Supports(ok, nested),
+            ConditionalPrelude::Supports(text, ok) => FunctionStatement::Supports(text, ok, nested),
             ConditionalPrelude::Media(media) => FunctionStatement::Media(media, nested),
             ConditionalPrelude::Container(conds) => FunctionStatement::Container(conds, nested),
+            ConditionalPrelude::Navigation(cond) => FunctionStatement::Navigation(cond, nested),
         };
         self.statements.push(stmt);
         Ok(())

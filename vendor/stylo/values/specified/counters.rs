@@ -243,3 +243,8 @@ impl Parse for Content {
         }))
     }
 }
+
+/// A specified value for the `bookmark-level` property.
+pub type BookmarkLevel = generics::GenericBookmarkLevel<crate::values::specified::PositiveInteger>;
+
+pub use generics::BookmarkState;

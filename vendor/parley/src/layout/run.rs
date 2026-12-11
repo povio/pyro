@@ -240,6 +240,10 @@ impl<'a, B: Brush> Run<'a, B> {
         Clusters::new(*self, self.is_rtl())
     }
 
+    pub(crate) fn visual_clusters_in(&self, shaped_clusters: Range<u32>) -> impl Iterator<Item = Cluster<'a, B>> + Clone + use<'a, B> {
+        Clusters::new_in(*self, self.full_slice().narrow(shaped_clusters), self.is_rtl())
+    }
+
     /// Returns an iterator over the clusters in reverse visual order.
     pub(crate) fn visual_clusters_rev(
         &self,
@@ -425,7 +429,10 @@ struct Clusters<'a, B: Brush> {
 
 impl<'a, B: Brush> Clusters<'a, B> {
     fn new(run: Run<'a, B>, rev: bool) -> Self {
-        let slice = run.line_slice();
+        Self::new_in(run, run.line_slice(), rev)
+    }
+
+    fn new_in(run: Run<'a, B>, slice: ShapedSlice<'a>, rev: bool) -> Self {
         Self {
             run,
             atoms: if rev {

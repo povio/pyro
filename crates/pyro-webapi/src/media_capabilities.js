@@ -26,6 +26,9 @@
 
   const VIDEO_CODECS = /^(avc[1-4]|hev1|hvc1|vp8$|vp9$|vp0?9|av01|theora$|mp4v|dvh[e1]|dva[v1]|vc-1|hevc$|h264$|h265$|av1$)/i;
   const AUDIO_CODECS = /^(mp4a|opus$|vorbis$|flac$|mp3$|ac-3|ec-3|alac$|pcm|ulaw$|alaw$|speex$|1$|g722|pcmu|pcma|isac|ilbc|telephone-event)/i;
+  const WEBRTC_VIDEO = new Set(['video/vp8', 'video/vp9', 'video/h264', 'video/av1']);
+  const WEBRTC_AUDIO = new Set(['audio/opus', 'audio/pcmu', 'audio/pcma']);
+  const TOKEN_RE = /^[!#$%&'*+.^_`|~0-9a-z-]+$/i;
   // Containers whose type alone names the one codec inside.
   const IMPLIED = new Set(['audio/mpeg', 'audio/mp3', 'audio/x-mp3', 'audio/aac', 'audio/flac', 'audio/wav', 'audio/x-wav', 'audio/wave']);
 
@@ -40,6 +43,18 @@
     const params = parts.slice(1);
     // A trailing or doubled ';' leaves an empty parameter: not a valid MIME type string.
     if (params.some((p) => p.trim() === '')) throw bad(`'${text}' is not a valid media MIME type.`);
+    const type = m[1];
+    if (type !== kind && !(type === 'application' && m[2] === 'ogg')) throw bad(`'${text}' is not a ${kind} MIME type.`);
+    if (webrtc && ((kind === 'video' && WEBRTC_VIDEO.has(essence)) || (kind === 'audio' && WEBRTC_AUDIO.has(essence)))) {
+      for (const p of params) {
+        const eq = p.indexOf('=');
+        const name = (eq < 0 ? p : p.slice(0, eq)).trim();
+        if (eq <= 0 || !TOKEN_RE.test(name) || name.toLowerCase() === 'codecs' || p.slice(eq + 1).trim() === '') {
+          throw bad(`'${text}' has an invalid WebRTC codec parameter.`);
+        }
+      }
+      return { essence, codecs: [], isWebrtcCodec: true };
+    }
     if (params.length > 1) throw bad(`'${text}' has more than one parameter.`);
     let codecs = null;
     if (params.length === 1) {
@@ -50,18 +65,18 @@
       if (v.length >= 2 && v[0] === '"' && v[v.length - 1] === '"') v = v.slice(1, -1);
       codecs = v.split(',').map((c) => c.trim()).filter((c) => c !== '');
     }
-    const type = m[1];
-    if (type !== kind && !(type === 'application' && m[2] === 'ogg')) throw bad(`'${text}' is not a ${kind} MIME type.`);
     if (codecs === null) {
       // A WebRTC type is the codec itself (video/VP8, audio/opus).
       if (!webrtc && !IMPLIED.has(essence)) throw bad(`'${text}' does not imply a single codec and has no codecs parameter.`);
-      return { essence, codecs: [] };
+      return { essence, codecs: [], isWebrtcCodec: false };
     }
-    const video = codecs.filter((c) => VIDEO_CODECS.test(c)).length;
-    const audio = codecs.filter((c) => AUDIO_CODECS.test(c) && !VIDEO_CODECS.test(c)).length;
-    if (kind === 'video') {
-      if (codecs.length !== 1 || video !== 1) throw bad(`'${text}' must name exactly one video codec.`);
-    } else if (codecs.length !== 1 || audio !== 1) {
+    if (codecs.length !== 1) {
+      throw bad(`'${text}' must name exactly one ${kind} codec.`);
+    }
+    if (kind === 'video' && AUDIO_CODECS.test(codecs[0]) && !VIDEO_CODECS.test(codecs[0])) {
+      throw bad(`'${text}' must name exactly one video codec.`);
+    }
+    if (kind === 'audio' && VIDEO_CODECS.test(codecs[0]) && !AUDIO_CODECS.test(codecs[0])) {
       throw bad(`'${text}' must name exactly one audio codec.`);
     }
     return { essence, codecs };
@@ -101,6 +116,11 @@
       if (v.hdrMetadataType !== undefined) enumOf(v.hdrMetadataType, HDR, 'HdrMetadataType', what);
       if (v.colorGamut !== undefined) enumOf(v.colorGamut, GAMUT, 'ColorGamut', what);
       if (v.transferFunction !== undefined) enumOf(v.transferFunction, TRANSFER, 'TransferFunction', what);
+      if (webrtc) {
+        for (const k of ['hdrMetadataType', 'colorGamut', 'transferFunction']) {
+          if (v[k] !== undefined) throw new TypeErrorC(`${what}: ${k} is not allowed for type webrtc.`);
+        }
+      }
       if (v.scalabilityMode !== undefined) String(v.scalabilityMode);
       out.parsed.video = parseContentType(contentType, 'video', what, webrtc);
       out.video = { contentType, width: width >>> 0, height: height >>> 0, bitrate, framerate, v };
@@ -176,9 +196,18 @@
       () => none(),
     );
   };
+  const webrtcSupported = (checked) => {
+    if (checked.parsed.video && !checked.parsed.video.isWebrtcCodec) return false;
+    if (checked.parsed.audio && !checked.parsed.audio.isWebrtcCodec) return false;
+    if (checked.video) {
+      const { width, height } = checked.video;
+      if (width === 0 || height === 0 || width > MAX_DIMENSION || height > MAX_DIMENSION) return false;
+    }
+    return true;
+  };
   const decoding = (checked) => {
     if (checked.keys !== null && checked.keys !== CLEAR_KEY) return false;
-    if (checked.type === 'webrtc') return false;
+    if (checked.type === 'webrtc') return webrtcSupported(checked);
     const check = (p) => {
       const type = p.essence + (p.codecs.length ? `; codecs="${p.codecs.join(',')}"` : '');
       if (checked.type === 'media-source') return native.mseSupported(type);
@@ -245,7 +274,8 @@
             if (v[k] !== undefined) throw new TypeErrorC(`${what}: ${k} is not allowed for type record.`);
           }
         }
-        return PromiseC.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: copy(configuration) });
+        const supported = checked.type === 'webrtc' ? webrtcSupported(checked) : false;
+        return PromiseC.resolve({ supported, smooth: supported, powerEfficient: false, configuration: copy(configuration) });
       } catch (e) {
         return PromiseC.reject(e);
       }

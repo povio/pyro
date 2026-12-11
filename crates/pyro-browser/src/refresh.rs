@@ -26,6 +26,25 @@ pub(crate) struct Refresh {
     claimed: bool,
     /// Parsed before `load`: seconds and URL, scheduled when it fires.
     pending: Option<(u64, String)>,
+    /// True while a 0-second refresh is queued or scheduled (`document.open()` aborts it).
+    immediate_active: bool,
+    /// Bumped when `document.open()` aborts any pending or scheduled refresh.
+    generation: u64,
+}
+
+impl Refresh {
+    /// Whether an immediate (0-second) declarative refresh is pending or scheduled.
+    pub(crate) fn has_immediate(&self) -> bool {
+        self.immediate_active
+    }
+
+    /// Cancels any pending or scheduled declarative refresh (HTML "abort a document").
+    pub(crate) fn cancel(&mut self) {
+        self.claimed = false;
+        self.pending = None;
+        self.immediate_active = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 /// HTML "shared declarative refresh steps", parsing only: the delay in
@@ -122,8 +141,8 @@ impl Browser {
             Some(u) => {
                 let Some(base) = base.and_then(|b| url::Url::parse(&b).ok()) else { return };
                 match base.join(u) {
-                    Ok(u) => u.to_string(),
-                    Err(_) => return,
+                    Ok(parsed) if !pyro_net::is_potentially_dangling_markup(u, &parsed) => parsed.to_string(),
+                    _ => return,
                 }
             }
         };
@@ -133,6 +152,9 @@ impl Browser {
             return;
         }
         doc.refresh.claimed = true;
+        if time == 0 {
+            doc.refresh.immediate_active = true;
+        }
         let loader = doc.main_frame.loader_id.clone();
         if doc.main_frame.loaded {
             drop(doc);
@@ -149,12 +171,18 @@ impl Browser {
     }
 
     fn schedule_refresh(&mut self, page: FrameKey, loader: LoaderId, time: u64, url: String) {
+        let Some(generation) = self.doc(page).map(|d| d.refresh.generation) else { return };
         let delay = std::time::Duration::from_secs(time.min(u32::MAX as u64));
         // An immediate redirect keeps the loop busy (an interstitial is
         // left before the page counts as idle); a periodic auto-refresh
         // does not.
         self.scheduler().set_timer(delay, false, time <= 1, move |b| {
-            let Some(doc) = b.doc(page).filter(|d| d.main_frame.loader_id == loader) else { return };
+            let Some(doc) = b
+                .doc(page)
+                .filter(|d| d.main_frame.loader_id == loader && d.refresh.generation == generation)
+            else {
+                return;
+            };
             let nav = doc.nav.clone();
             // HTML "shared declarative refresh steps" -> "navigate" (same-document fragment):
             // if the target differs only by fragment (and is not an exact-URL reload), perform a
@@ -198,6 +226,7 @@ impl Browser {
                 initiator_document,
                 initiator_csp,
                 initiator_base_url: None,
+                user_activated: None,
             };
             let _ = b.navigate_frame_with_handling(page, opts, history);
         });

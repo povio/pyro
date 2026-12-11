@@ -417,6 +417,14 @@ impl Graph {
         self.images
     }
 
+    /// The standard deviation when this graph is just a single Gaussian blur of the source.
+    pub(crate) fn single_blur_sigma(&self) -> Option<f64> {
+        match &self.nodes[..] {
+            [Node { op: Op::Blur { sigma }, inputs: [None | Some(Input::Source), None] }] => Some(*sigma),
+            _ => None,
+        }
+    }
+
     /// The pixels of the source the output over `out` reads.
     pub(crate) fn source_region(&self, out: PixelRect) -> PixelRect {
         PixelRect { x0: out.x0 - self.reach, y0: out.y0 - self.reach, x1: out.x1 + self.reach, y1: out.y1 + self.reach }

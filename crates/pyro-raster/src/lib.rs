@@ -62,6 +62,45 @@ pub fn decode_jpeg(bytes: &[u8]) -> ImageResult<(image::DynamicImage, Orientatio
     decode_jpeg_with_budget(bytes, usize::MAX, true)
 }
 
+/// Decodes a CMYK/YCCK JPEG with an embedded CMYK ICC profile into direct `(sRGB, Display P3)`
+/// `DynamicImage`s (pre-orientation) and its EXIF `Orientation`, avoiding intermediate sRGB clamping.
+pub fn decode_jpeg_cmyk_srgb_and_p3(bytes: &[u8]) -> Option<(image::DynamicImage, image::DynamicImage, Orientation)> {
+    use libjpeg_turbo_rs::{DecodeLimits, Decoder, PixelFormat};
+    let limits = DecodeLimits { max_memory: Limits::default().max_alloc, ..Default::default() };
+    let decoder = Decoder::new_with_limits(bytes, limits).ok()?;
+    let (width, height) = (u32::from(decoder.header().width), u32::from(decoder.header().height));
+    if decoder.header().components.len() != 4 {
+        return None;
+    }
+    let icc = decoder.icc_profile().ok()??;
+    if !icc::is_cmyk(&icc) {
+        return None;
+    }
+    if !capture::surface(width.into(), height.into(), 5) {
+        return None;
+    }
+    let expected_bytes = rgba_bytes(width.into(), height.into()).ok()?;
+    let decoder = decoder.with_output_format(PixelFormat::Cmyk);
+    if decoder.output_buffer_size().ok()? != expected_bytes {
+        return None;
+    }
+    let decoded = contained(image::ImageFormat::Jpeg, || {
+        decoder.decode_image().map_err(|err| {
+            ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), err))
+        })
+    })
+    .ok()?;
+    if (decoded.width as u64, decoded.height as u64) != (u64::from(width), u64::from(height)) {
+        return None;
+    }
+    let orientation = decoded.exif_orientation().and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
+    let srgb = icc::cmyk_to_srgb(&icc, &decoded.data)?;
+    let p3 = icc::cmyk_to_display_p3(&icc, &decoded.data)?;
+    let srgb_img = image::RgbaImage::from_raw(width, height, srgb)?;
+    let p3_img = image::RgbaImage::from_raw(width, height, p3)?;
+    Some((srgb_img.into(), p3_img.into(), orientation))
+}
+
 pub fn jpeg_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
     let limits = libjpeg_turbo_rs::DecodeLimits { max_memory: Limits::default().max_alloc, ..Default::default() };
     let decoder = libjpeg_turbo_rs::Decoder::new_header_only(bytes, limits).map_err(|error| {
@@ -116,8 +155,12 @@ fn decode_jpeg_noting(
             return Err(limit());
         }
     }
-    let decoder = Decoder::new_with_limits(bytes, limits).map_err(error)?.with_output_format(PixelFormat::Rgba);
+    let decoder = Decoder::new_with_limits(bytes, limits).map_err(error)?;
     let (width, height) = (u32::from(decoder.header().width), u32::from(decoder.header().height));
+    let cmyk_icc = color_convert
+        && decoder.header().components.len() == 4
+        && decoder.icc_profile().ok().flatten().is_some_and(|p| icc::is_cmyk(&p));
+    let decoder = decoder.with_output_format(if cmyk_icc { PixelFormat::Cmyk } else { PixelFormat::Rgba });
     if let Some((kw, kh)) = known_dims {
         if (width, height) != (kw, kh) {
             return Err(limit());
@@ -138,10 +181,30 @@ fn decode_jpeg_noting(
         return Err(error(libjpeg_turbo_rs::JpegError::CorruptData("decoded size differs from the header".into())));
     }
     let orientation = decoded.exif_orientation().and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
-    let mut pixels =
-        image::RgbaImage::from_raw(decoded.width as u32, decoded.height as u32, decoded.data).ok_or_else(limit)?;
     let mut own = decoded.warnings.is_empty();
-    if color_convert {
+    let pixels_data = if cmyk_icc {
+        let converted = decoded.icc_profile.as_deref().and_then(|p| icc::cmyk_to_srgb(p, &decoded.data));
+        match converted {
+            Some(rgba) => {
+                own = false;
+                rgba
+            }
+            None => {
+                // Unexpected CMYK transform failure: re-decode as RGBA rather than treating CMYK as RGBA.
+                let fallback = Decoder::new_with_limits(bytes, limits)
+                    .map_err(error)?
+                    .with_output_format(PixelFormat::Rgba)
+                    .decode_image()
+                    .map_err(error)?;
+                fallback.data
+            }
+        }
+    } else {
+        decoded.data
+    };
+    let mut pixels =
+        image::RgbaImage::from_raw(decoded.width as u32, decoded.height as u32, pixels_data).ok_or_else(limit)?;
+    if color_convert && !cmyk_icc {
         if let Some(profile) = decoded.icc_profile {
             own &= !icc::to_srgb(&profile, &mut pixels);
         }
@@ -166,6 +229,12 @@ pub struct Raster {
 /// post-orientation density `(density_x, density_y)` when consistent with the image's
 /// decoded dimensions, or `(1.0, 1.0)` otherwise.
 pub fn jpeg_exif_density(bytes: &[u8]) -> (f32, f32) {
+    let (dx, dy) = jpeg_exif_density_f64(bytes);
+    (dx as f32, dy as f32)
+}
+
+/// [`jpeg_exif_density`] without narrowing the density ratio to `f32`.
+pub fn jpeg_exif_density_f64(bytes: &[u8]) -> (f64, f64) {
     if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
         return (1.0, 1.0);
     }
@@ -175,7 +244,7 @@ pub fn jpeg_exif_density(bytes: &[u8]) -> (f32, f32) {
     exif_density_for_dims(bytes, w, h, orientation)
 }
 
-fn exif_density_for_dims(bytes: &[u8], raw_w: u32, raw_h: u32, orientation: u8) -> (f32, f32) {
+fn exif_density_for_dims(bytes: &[u8], raw_w: u32, raw_h: u32, orientation: u8) -> (f64, f64) {
     let Some(tiff) = find_jpeg_exif_tiff(bytes) else {
         return (1.0, 1.0);
     };
@@ -279,7 +348,6 @@ fn exif_density_for_dims(bytes: &[u8], raw_w: u32, raw_h: u32, orientation: u8) 
     if expected_w != pw || expected_h != ph {
         return (1.0, 1.0);
     }
-    let (dx, dy) = (dx as f32, dy as f32);
     if (5..=8).contains(&orientation) { (dy, dx) } else { (dx, dy) }
 }
 
@@ -877,7 +945,8 @@ fn decode_reserved(
     };
     let raw_dims = (image.width(), image.height());
     let density = if format == RasterFormat::Image(image::ImageFormat::Jpeg) {
-        exif_density_for_dims(bytes, raw_dims.0, raw_dims.1, orientation.to_exif())
+        let (dx, dy) = exif_density_for_dims(bytes, raw_dims.0, raw_dims.1, orientation.to_exif());
+        (dx as f32, dy as f32)
     } else {
         (1.0, 1.0)
     };

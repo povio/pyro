@@ -81,6 +81,9 @@ pub(crate) fn enabled(n: &NodeData) -> bool {
 pub(crate) fn element_for<'s>(s: &Scope<'s>, page: &Rc<PageDom>, root: NodeId) -> JsResult<Value<'s>> {
     let found = {
         let dom = page.dom.borrow();
+        if root != page.document() && !dom.is_connected(root).unwrap_or(false) {
+            return Ok(s.null());
+        }
         let Some(el) = dom.picture_in_picture_element(page.document()) else { return Ok(s.null()) };
         dom.retarget_node(el, root).filter(|&c| {
             let Ok(top) = dom.root_node(c, false) else { return false };
@@ -118,6 +121,18 @@ pub(crate) fn attribute_changed(page: &Rc<PageDom>, node: NodeId) {
     let Ok(s) = realm.scope() else { return };
     let done = crate::node::node_value(&s, page, Some(node)).and_then(|element| MODULE.helper(&s, page, "attributeChanged", &[element]));
     if let Err(error) = done {
+        s.report_exception(&error);
+    }
+}
+
+/// Exits Picture-in-Picture when the document is unloaded (Picture-in-Picture § 5.1).
+pub(crate) fn unload_document(page: &Rc<PageDom>) {
+    if page.dom.borrow().picture_in_picture_element(page.document()).is_none() {
+        return;
+    }
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(s) = realm.scope() else { return };
+    if let Err(error) = MODULE.helper(&s, page, "unload", &[]) {
         s.report_exception(&error);
     }
 }

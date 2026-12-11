@@ -54,6 +54,9 @@ pub(in super::super) struct GridItem {
     pub min_size_keyword: Size<Dimension>,
     /// The item's max_size style
     pub max_size: Size<LengthPercentageAuto>,
+    /// pyro: its `max-width`/`max-height` when they are sizing keywords
+    /// ([`GridItemStyle::grid_max_size_keyword`]).
+    pub max_size_keyword: Size<Dimension>,
     /// The item's aspect_ratio style
     pub aspect_ratio: Option<f32>,
     /// The item's padding style
@@ -95,6 +98,10 @@ pub(in super::super) struct GridItem {
     /// block flow then runs the other way from the grid's (`Some(true)`); `None` if it is perpendicular, so
     /// that the item's baselines in that axis are synthesized (css-align-3 §9.1).
     pub baseline_flow: Size<Option<bool>>,
+    /// pyro: per axis, whether baseline alignment was skipped because the item's percentage size
+    /// crosses an intrinsic/flexible track AND its baseline depends on that size (synthesized or
+    /// block-end relative).
+    pub cyclic_baseline_excluded: Size<bool>,
     /// pyro: a table cell aligned on its row's baseline (`table_baseline`): `baseline_shim` moves its content
     /// down inside it rather than acting as a margin.
     pub table_baseline: bool,
@@ -167,6 +174,19 @@ pub(in super::super) struct GridItem {
     /// pyro: the subgrid a virtual item belongs to, and its lines there (origin-zero)
     pub subgrid_owner: Option<NodeId>,
     pub owner_lines: Size<Line<OriginZeroLine>>,
+    /// pyro: per axis (`width`: inline, `height`: block), whether the item actually participated
+    /// in baseline alignment during `resolve_baseline_shims` (false when skipped for synthesized
+    /// cyclic dependency so alignment falls back to `start`/`end` rather than flipped group end).
+    pub baseline_participates: Size<bool>,
+    /// pyro: the unadjusted `group_max` baseline distance from the sizing grid's line in the
+    /// last-resolved baseline pass (`record_subgrid_baselines`).
+    pub baseline_group_max: Option<f32>,
+    /// pyro: the direct subgrid child of the sizing grid that owns this virtual item's baseline in each
+    /// axis of the sizing grid (`width`: Horizontal, `height`: Vertical), and its lines in that subgrid's
+    /// matching own axis (`record_subgrid_baselines`). Handles both single-axis nested and reversed subgrids.
+    pub baseline_owner: Size<Option<(NodeId, Line<OriginZeroLine>)>>,
+    /// pyro: physical side offsets between the sizing grid's lines and `baseline_owner`'s lines.
+    pub baseline_owner_extra: Rect<f32>,
     /// pyro: a virtual item's area in an axis where its subgrid has tracks of its own (`excluded`), from
     /// the sizes that subgrid's last layout gave them; `None` while unknown (indefinite)
     pub standalone_size: Size<Option<f32>>,
@@ -195,6 +215,7 @@ impl GridItem {
             min_size: style.min_size(),
             min_size_keyword: style.grid_min_size_keyword(),
             max_size: style.max_size(),
+            max_size_keyword: style.grid_max_size_keyword(),
             aspect_ratio: style.aspect_ratio(),
             padding: style.padding(),
             border: style.border(),
@@ -217,6 +238,7 @@ impl GridItem {
                 height: (style.subgrid_axis(crate::AbsoluteAxis::Vertical) == crate::AbsoluteAxis::Vertical)
                     .then(|| style.subgrid_reversed(crate::AbsoluteAxis::Vertical)),
             },
+            cyclic_baseline_excluded: Size { width: false, height: false },
             table_baseline: false,
             width_unfloored: false,
             row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
@@ -241,6 +263,10 @@ impl GridItem {
             extra_margin: Rect::ZERO,
             subgrid_owner: None,
             owner_lines: Size { width: UNPLACED, height: UNPLACED },
+            baseline_participates: Size { width: false, height: false },
+            baseline_group_max: None,
+            baseline_owner: Size { width: None, height: None },
+            baseline_owner_extra: Rect::ZERO,
             standalone_size: Size::NONE,
         }
     }
@@ -251,13 +277,12 @@ impl GridItem {
         self.margin.top.is_auto() || self.margin.bottom.is_auto()
     }
 
-    /// Whether the item's block size depends on the size of its row(s), creating a cyclic
-    /// dependency with baseline alignment (which affects row sizing). Per
-    /// <https://www.w3.org/TR/css-grid-1/#row-align> such items do not participate in baseline
-    /// alignment and are aligned using their fallback alignment instead.
+    /// Whether the item's size in `axis` depends on the size of its track(s), creating a potential
+    /// cyclic dependency with baseline alignment.
     #[inline(always)]
-    pub fn has_cyclic_block_size_dependency(&self) -> bool {
-        self.size.height.0.uses_percentage() && (self.crosses_intrinsic_row || self.crosses_flexible_row)
+    pub fn has_cyclic_size_dependency(&self, axis: AbstractAxis) -> bool {
+        self.size.get(axis).0.uses_percentage()
+            && (self.crosses_intrinsic_track(axis) || self.crosses_flexible_track(axis))
     }
 
     #[inline(always)]
@@ -265,7 +290,7 @@ impl GridItem {
         !self.excluded.height
             && matches!(self.align_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !self.has_auto_block_margin()
-            && !self.has_cyclic_block_size_dependency()
+            && !self.cyclic_baseline_excluded.height
     }
 
     #[inline(always)]
@@ -273,7 +298,7 @@ impl GridItem {
         !self.excluded.width
             && matches!(self.justify_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !(self.margin.left.is_auto() || self.margin.right.is_auto())
-            && !(self.size.width.0.uses_percentage() && (self.crosses_intrinsic_column || self.crosses_flexible_column))
+            && !self.cyclic_baseline_excluded.width
     }
 
     /// Whether the item participates in baseline alignment in `axis` via `align-content: baseline`
@@ -291,15 +316,14 @@ impl GridItem {
                     && self.baseline_flow.height.is_some()
                     && !self.self_baseline_in_block()
                     && !self.has_auto_block_margin()
-                    && !self.has_cyclic_block_size_dependency()
+                    && !self.cyclic_baseline_excluded.height
             }
             AbstractAxis::Inline => {
                 !self.excluded.width
                     && self.baseline_flow.width.is_some()
                     && !self.self_baseline_in_inline()
                     && !(self.margin.left.is_auto() || self.margin.right.is_auto())
-                    && !(self.size.width.0.uses_percentage()
-                        && (self.crosses_intrinsic_column || self.crosses_flexible_column))
+                    && !self.cyclic_baseline_excluded.width
             }
         }
     }
@@ -345,6 +369,16 @@ impl GridItem {
             AbstractAxis::Block => (self.align_self.keyword, self.baseline_flow.height),
         };
         (keyword == AlignItemsKeyword::LastBaseline) != reversed.unwrap_or(false)
+    }
+
+    /// pyro: whether this item's baseline in `axis` is synthesized on a non-zero offset from its
+    /// baseline-sharing group's edge (making its baseline position depend on its own size in `axis`).
+    #[inline(always)]
+    pub(in super::super) fn has_size_dependent_synthesized_baseline(&self, axis: AbstractAxis, synthesis: f32) -> bool {
+        if !self.participates_in_baseline_alignment_in(axis) || self.baseline_flow.get(axis).is_some() {
+            return false;
+        }
+        if self.baseline_group_is_end(axis) { synthesis < 1.0 } else { synthesis > 0.0 }
     }
 
     /// This item's placement in the specified axis in OriginZero coordinates
@@ -538,14 +572,21 @@ impl GridItem {
         if self.width_unfloored {
             min_size.width = None;
         }
-        if let Some(width) = keyword_min_width(tree, self.node, self.min_size_keyword.width, grid_area_size) {
-            min_size.width = min_size.width.maybe_max(Some(width)).or(Some(width));
-        }
-        let max_size = self
+        let mut max_size = self
             .max_size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment);
+        apply_keyword_min_max_sizes(
+            tree,
+            self.node,
+            self.min_size_keyword,
+            self.max_size_keyword,
+            inherent_size.width,
+            grid_area_size,
+            &mut min_size,
+            &mut max_size,
+        );
 
         let grid_area_minus_item_margins_size = grid_area_size.maybe_sub(margins).maybe_max(Size::ZERO);
 
@@ -956,7 +997,30 @@ impl GridItem {
                 // browser does (https://github.com/w3c/csswg-drafts/issues/6348).
                 let min_size = self.min_size.get(axis);
                 let max_size = self.max_size.get(axis);
-                if min_size.is_auto() && max_size.is_auto() {
+                let min_keyword = self.min_size_keyword.get(axis);
+                let max_keyword = self.max_size_keyword.get(axis);
+                let known_for_keyword = if axis == AbstractAxis::Block {
+                    Size { width: own_size.width.map(|w| w + box_sizing_adjustment.width), height: None }
+                } else {
+                    Size::NONE
+                };
+                let kw_min = keyword_content_size(
+                    tree,
+                    self.node,
+                    min_keyword,
+                    axis.as_abs_naive(),
+                    known_for_keyword,
+                    grid_area_size,
+                );
+                let kw_max = keyword_content_size(
+                    tree,
+                    self.node,
+                    max_keyword,
+                    axis.as_abs_naive(),
+                    known_for_keyword,
+                    grid_area_size,
+                );
+                if min_size.is_auto() && max_size.is_auto() && kw_min.is_none() && kw_max.is_none() {
                     return size;
                 }
                 let basis = grid_area_size.get(axis);
@@ -964,7 +1028,9 @@ impl GridItem {
                 let adjustment = box_sizing_adjustment.get(axis);
                 let min_size = min_size.maybe_resolve(basis, |val, basis| tree.calc(val, basis));
                 let max_size = max_size.maybe_resolve(max_size_basis, |val, basis| tree.calc(val, basis));
-                size.maybe_clamp(min_size.maybe_add(adjustment), max_size.maybe_add(adjustment))
+                let min_bound = min_size.maybe_add(adjustment).maybe_max(kw_min).or(kw_min);
+                let max_bound = max_size.maybe_add(adjustment).maybe_min(kw_max).or(kw_max);
+                size.maybe_clamp(min_bound, max_bound)
             })
             .or_else(|| {
                 // A preferred size that is a sizing keyword other than `stretch` does not behave as auto,
@@ -975,9 +1041,19 @@ impl GridItem {
             })
             // pyro: a `min-content`/`max-content` minimum size
             .or_else(|| {
-                (axis == AbstractAxis::Inline)
-                    .then(|| keyword_min_width(tree, self.node, self.min_size_keyword.width, grid_area_size))
-                    .flatten()
+                let known_for_keyword = if axis == AbstractAxis::Block {
+                    Size { width: own_size.width.map(|w| w + box_sizing_adjustment.width), height: None }
+                } else {
+                    Size::NONE
+                };
+                keyword_content_size(
+                    tree,
+                    self.node,
+                    self.min_size_keyword.get(axis),
+                    axis.as_abs_naive(),
+                    known_for_keyword,
+                    grid_area_size,
+                )
             })
             .or_else(|| {
                 self.min_size
@@ -1081,13 +1157,14 @@ impl GridItem {
     }
 }
 
-/// pyro: the width a `min-width` of `min-content` or `max-content` gives grid item `node` (its
-/// border box's min-content or max-content width; `None` for any other value). `fit-content` is
-/// left as `auto`.
-pub(in crate::compute::grid) fn keyword_min_width(
+/// pyro: the content size a `min-content` or `max-content` sizing keyword gives grid item `node`
+/// along `axis` (`None` for any other value).
+fn keyword_content_size(
     tree: &mut impl LayoutPartialTree,
     node: NodeId,
     keyword: Dimension,
+    axis: crate::geometry::AbsoluteAxis,
+    known_dimensions: Size<Option<f32>>,
     parent_size: Size<Option<f32>>,
 ) -> Option<f32> {
     let available = if keyword.0.is_max_content() {
@@ -1097,13 +1174,89 @@ pub(in crate::compute::grid) fn keyword_min_width(
     } else {
         return None;
     };
+    let available_space = match axis {
+        crate::geometry::AbsoluteAxis::Horizontal => Size { width: available, height: AvailableSpace::MaxContent },
+        crate::geometry::AbsoluteAxis::Vertical => Size { width: AvailableSpace::MaxContent, height: available },
+    };
     Some(tree.measure_child_size(
         node,
-        Size::NONE,
+        known_dimensions,
         parent_size,
-        Size { width: available, height: AvailableSpace::MaxContent },
+        available_space,
         SizingMode::ContentSize,
-        crate::geometry::AbsoluteAxis::Horizontal,
+        axis,
         Line::FALSE,
     ))
+}
+
+#[allow(dead_code)]
+pub(in crate::compute::grid) fn keyword_size(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    keyword: Dimension,
+    axis: crate::geometry::AbsoluteAxis,
+    parent_size: Size<Option<f32>>,
+) -> Option<f32> {
+    keyword_content_size(tree, node, keyword, axis, Size::NONE, parent_size)
+}
+
+/// pyro: the width a `min-width` of `min-content` or `max-content` gives grid item `node` (its
+/// border box's min-content or max-content width; `None` for any other value). `fit-content` is
+/// left as `auto`.
+pub(in crate::compute::grid) fn keyword_min_width(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    keyword: Dimension,
+    parent_size: Size<Option<f32>>,
+) -> Option<f32> {
+    keyword_content_size(tree, node, keyword, crate::geometry::AbsoluteAxis::Horizontal, Size::NONE, parent_size)
+}
+
+/// pyro: resolves `min-content`/`max-content` sizing keywords in `min_keyword`/`max_keyword`
+/// and folds them into `min_size`/`max_size`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::compute::grid) fn apply_keyword_min_max_sizes(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    min_keyword: Size<Dimension>,
+    max_keyword: Size<Dimension>,
+    known_width: Option<f32>,
+    parent_size: Size<Option<f32>>,
+    min_size: &mut Size<Option<f32>>,
+    max_size: &mut Size<Option<f32>>,
+) {
+    let vertical_known = Size { width: known_width, height: None };
+    if let Some(width) = keyword_min_width(tree, node, min_keyword.width, parent_size) {
+        min_size.width = min_size.width.maybe_max(Some(width)).or(Some(width));
+    }
+    if let Some(height) = keyword_content_size(
+        tree,
+        node,
+        min_keyword.height,
+        crate::geometry::AbsoluteAxis::Vertical,
+        vertical_known,
+        parent_size,
+    ) {
+        min_size.height = min_size.height.maybe_max(Some(height)).or(Some(height));
+    }
+    if let Some(width) = keyword_content_size(
+        tree,
+        node,
+        max_keyword.width,
+        crate::geometry::AbsoluteAxis::Horizontal,
+        Size::NONE,
+        parent_size,
+    ) {
+        max_size.width = max_size.width.maybe_min(Some(width)).or(Some(width));
+    }
+    if let Some(height) = keyword_content_size(
+        tree,
+        node,
+        max_keyword.height,
+        crate::geometry::AbsoluteAxis::Vertical,
+        vertical_known,
+        parent_size,
+    ) {
+        max_size.height = max_size.height.maybe_min(Some(height)).or(Some(height));
+    }
 }

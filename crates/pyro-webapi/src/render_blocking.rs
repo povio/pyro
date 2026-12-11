@@ -328,9 +328,12 @@ impl PageDom {
         if without_fragment(url.as_str()) != without_fragment(&document_url) {
             return false;
         }
-        // No fragment (or an empty one) indicates the top of the document,
-        // which is not an element to wait for.
-        let Some(fragment) = url.fragment().filter(|f| !f.is_empty()) else { return false };
+        // An empty fragment indicates the top of the document, which is a
+        // non-element target and blocks rendering until parsing finishes.
+        let Some(fragment) = url.fragment() else { return false };
+        if fragment.is_empty() {
+            return true;
+        }
         let indicated = self.potential_indicated_element(dom, fragment).or_else(|| {
             let decoded = percent_encoding::percent_decode_str(fragment).decode_utf8().ok()?;
             self.potential_indicated_element(dom, &decoded)

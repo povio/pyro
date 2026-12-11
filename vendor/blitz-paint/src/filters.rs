@@ -290,6 +290,9 @@ fn reference_graph(
             if local_name(&dom.tree()[node_id]) != Some("filter") {
                 return None;
             }
+            if for_canvas && dom.owner_drawable_canvas(node_id).is_none() {
+                return None;
+            }
             // pyro: and a filter with the image of an opaque response (an `feImage` of another
             // origin) is ignored whole, as Chromium does, not applied with that image empty.
             if for_canvas && dom.filter_has_opaque_image(node_id) {
@@ -593,7 +596,11 @@ pub(crate) fn convert_single_filter(
 /// `backdrop-filter: url()` matches `backdrop-filter: invert(1)` there). `None` for anything else.
 fn reference_filter(dom: &BaseDocument, url: &style::url::ComputedUrl) -> Option<Vec<FilterEffect>> {
     let id = url.url()?.fragment()?;
-    let filter = &dom.tree()[dom.get_element_by_id(id)?];
+    let node_id = dom.get_element_by_id(id)?;
+    if blitz_dom::node::UnvisitedPaint::active() && dom.owner_drawable_canvas(node_id).is_none() {
+        return None;
+    }
+    let filter = &dom.tree()[node_id];
     if local_name(filter) != Some("filter") {
         return None;
     }

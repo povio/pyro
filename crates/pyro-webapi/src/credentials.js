@@ -156,6 +156,13 @@
     }
     if (d.minPinLength !== undefined) out.minPinLength = !!d.minPinLength;
     if (d.payment !== undefined) out.payment = { isPayment: !!dict(d.payment, 'payment').isPayment };
+    if (d.remoteDesktopClientOverride !== undefined) {
+      const r = dict(d.remoteDesktopClientOverride, 'remoteDesktopClientOverride');
+      out.remoteDesktopClientOverride = {
+        origin: str(required(r.origin, 'remoteDesktopClientOverride.origin')),
+        sameOriginWithAncestors: !!r.sameOriginWithAncestors,
+      };
+    }
     if (d.prf !== undefined) {
       const p = dict(d.prf, 'prf');
       const prf = {};
@@ -355,6 +362,9 @@
     }
     if (pk.params.length === 0) algs = [-7, -257];
     const ext = pk.extensions || {};
+    if (ext.remoteDesktopClientOverride !== undefined) {
+      throw notAllowed("The origin is not authorized to use the 'remoteDesktopClientOverride' extension.");
+    }
     if (ext.appid !== undefined) throw dom("The 'appid' extension is only supported by get().", 'NotSupportedError');
     if (ext.largeBlob !== undefined && (ext.largeBlob.read !== undefined || ext.largeBlob.write !== undefined)) {
       throw dom("The 'largeBlob' read and write members are only supported by get().", 'NotSupportedError');
@@ -413,6 +423,9 @@
     if (immediate && mediation === 'conditional') throw dom("Immediate mediation can't be combined with conditional mediation.", 'NotSupportedError');
     const rpId = rpIdOf(pk.rpId, f);
     const ext = pk.extensions || {};
+    if (ext.remoteDesktopClientOverride !== undefined) {
+      throw notAllowed("The origin is not authorized to use the 'remoteDesktopClientOverride' extension.");
+    }
     if (ext.credProps !== undefined) throw dom("The 'credProps' extension is only supported by create().", 'NotSupportedError');
     if (ext.payment !== undefined) throw notAllowed("The 'payment' extension is only supported by create().");
     if (ext.largeBlob !== undefined && (ext.largeBlob.support !== undefined || (ext.largeBlob.read && ext.largeBlob.write !== undefined))) {
@@ -580,16 +593,18 @@
     return notAllowed(`The '${feature}' feature requires transient activation.`);
   };
   const digitalRequest = (kind, requests, signal) => {
-    const gate = native.digitalGate(kind, requests.length);
+    const preGate = native.digitalGate(kind, 1);
+    if (preGate === 1 || preGate === 2) throw digitalGateError(kind, preGate);
+    const supported = requests.filter((r) => native.dcAllowed(kind, r.protocol));
+    if (supported.length === 0) throw typeError('Digital Credentials API call with no well-formed allowed protocol requests.');
+    const gate = native.digitalGate(kind, supported.length);
     if (gate !== 0) throw digitalGateError(kind, gate);
     const protocols = [];
-    for (const r of requests) {
-      if (!native.dcAllowed(kind, r.protocol)) continue;
+    for (const r of supported) {
       // "Serialize a JavaScript value to a JSON string": a cycle, a BigInt or a throwing toJSON is a TypeError.
       JSONC.stringify(r.data);
       protocols[protocols.length] = r.protocol;
     }
-    if (protocols.length === 0) throw typeError('Digital Credentials API call with no well-formed allowed protocol requests.');
     // One request at a time per top-level traversable: a second one is rejected from a task, not synchronously
     // (a request whose document is gone no longer holds the slot).
     const id = native.dcAcquire();
@@ -624,6 +639,7 @@
         onAbort = () => settle(rejectPromise, apply(signalReason, signal, []));
         apply(addListener, signal, ['abort', onAbort]);
       }
+      native.dcWatch(id, () => settle(rejectPromise, dom('The document is not fully active.', 'AbortError')));
       if (native.walletAction() !== 'wait') {
         timer = setTimeoutC(() => {
           try {
@@ -1043,22 +1059,27 @@
         // FedCM: an opaque origin is the flow's own NetworkError, not the tuple origin check.
         if (o.kinds.length === 1 && o.kinds[0] === 'identity') return native.fedcm().get(o.identity, o.mediation, o.signal, makeIdentityCredential);
         needTuple();
-        const kinds = o.kinds;
-        const federatedPassword = kinds.length === 2 && kinds.includes('federated') && kinds.includes('password');
-        if (kinds.length === 0 || (kinds.length > 1 && !federatedPassword) || kinds.some((k) => k === 'identity' || k === 'otp')) {
-          throw dom('The options name no credential type this browser can request, or an unsupported combination.', 'NotSupportedError');
-        }
-        if (kinds.includes('digital')) return digitalRequest('get', o.digital, o.signal);
-        if (kinds.includes('publicKey')) return getPublicKey(o.publicKey, o.signal, o.mediation, o.uiMode);
-        // Passwords and federated identities: there is no password manager or identity provider to ask, and headless
-        // Chrome's get() for them resolves null the same way (checked against stable). A
-        // request that is not silent needs the user's activation first (it would show the account chooser),
-        // then finds nothing.
-        if (o.mediation !== 'silent') {
-          if (!native.activation()) throw notAllowed('A user activation is required to request a password or federated credential.');
-          native.consumeActivation();
-        }
-        return resolve(null);
+        const runGet = () => {
+          if (o.signal && o.signal.aborted) return reject(o.signal.reason);
+          const kinds = o.kinds;
+          const federatedPassword = kinds.length === 2 && kinds.includes('federated') && kinds.includes('password');
+          if (kinds.length === 0 || (kinds.length > 1 && !federatedPassword) || kinds.some((k) => k === 'identity' || k === 'otp')) {
+            return reject(dom('The options name no credential type this browser can request, or an unsupported combination.', 'NotSupportedError'));
+          }
+          if (kinds.includes('digital')) return digitalRequest('get', o.digital, o.signal);
+          if (kinds.includes('publicKey')) return getPublicKey(o.publicKey, o.signal, o.mediation, o.uiMode);
+          // Passwords and federated identities: there is no password manager or identity provider to ask, and headless
+          // Chrome's get() for them resolves null the same way (checked against stable). A
+          // request that is not silent needs the user's activation first (it would show the account chooser),
+          // then finds nothing.
+          if (o.mediation !== 'silent') {
+            if (!native.activation()) return reject(notAllowed('A user activation is required to request a password or federated credential.'));
+            native.consumeActivation();
+          }
+          return resolve(null);
+        };
+        if (o.signal && o.kinds.length === 0) return resolve().then(runGet);
+        return runGet();
       } catch (e) {
         return reject(e);
       }
@@ -1087,12 +1108,17 @@
         const o = readOptions(options, false);
         begin(o.signal);
         needTuple();
-        if (o.kinds.length !== 1) throw dom('The options must name exactly one credential type to create.', 'NotSupportedError');
-        const kind = o.kinds[0];
-        if (kind === 'digital') return digitalRequest('create', o.digital, o.signal);
-        if (kind === 'publicKey') return createPublicKey(o.publicKey, o.signal);
-        if (kind === 'password') return resolve(new PasswordCredential(o.password));
-        return resolve(new FederatedCredential(federatedInit(o.federated)));
+        const runCreate = () => {
+          if (o.signal && o.signal.aborted) return reject(o.signal.reason);
+          if (o.kinds.length !== 1) return reject(dom('The options must name exactly one credential type to create.', 'NotSupportedError'));
+          const kind = o.kinds[0];
+          if (kind === 'digital') return digitalRequest('create', o.digital, o.signal);
+          if (kind === 'publicKey') return createPublicKey(o.publicKey, o.signal);
+          if (kind === 'password') return resolve(new PasswordCredential(o.password));
+          return resolve(new FederatedCredential(federatedInit(o.federated)));
+        };
+        if (o.signal && o.kinds.length === 0) return resolve().then(runCreate);
+        return runCreate();
       } catch (e) {
         return reject(e);
       }

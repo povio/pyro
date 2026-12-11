@@ -30,7 +30,18 @@ where
     W: pyro_js::JsClass,
     W::Data: crate::window::WindowHost,
 {
-    crate::lazy_module::lazy_globals!(def, MODULE, "FontFace", "FontFaceSet", "FontFaceSetLoadEvent");
+    crate::lazy_module::lazy_globals!(
+        def,
+        MODULE,
+        "FontFace",
+        "FontFaceFeatures",
+        "FontFaceVariationAxis",
+        "FontFaceVariations",
+        "FontFacePalette",
+        "FontFacePalettes",
+        "FontFaceSet",
+        "FontFaceSetLoadEvent"
+    );
 }
 
 /// `document.fonts` / `self.fonts`: the realm's set.
@@ -110,8 +121,168 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     })?;
     natives.set_atom("descriptor", f.value())?;
     // fetch(url, init): fetch() of a FontFace source, as a "font" request (CSP: font-src, not
-    // connect-src).
-    let f = crate::fetch::internal_fetch(s, pyro_net::csp::RequestDest::Font)?;
+    // connect-src, and preload-claimed when a matching `<link rel=preload as=font>` exists).
+    let inner = crate::fetch::internal_fetch(s, pyro_net::csp::RequestDest::Font)?;
+    let inner_ref = pyro_js::Persistent::new(s, inner.value());
+    let f = s.function("fetch", move |s, this, args| {
+        fn call_font_fetch<'s>(
+            s: &Scope<'s>,
+            inner_ref: &pyro_js::Persistent,
+            this: Value<'s>,
+            input: Value<'s>,
+            init: Option<Value<'s>>,
+        ) -> JsResult<Value<'s>> {
+            let Some(func) = inner_ref.get(s).as_object() else {
+                return Err(pyro_js::JsError::Type("Failed to fetch".into()));
+            };
+            let args_vec = match init {
+                Some(i) => vec![input, i],
+                None => vec![input],
+            };
+            func.call(this.as_object(), &args_vec)
+        }
+        let input = args.get(0);
+        let has_init = args.len() >= 2 && !args.get(1).is_undefined();
+        let init = args.get(1);
+        if !input.is_string() {
+            return call_font_fetch(s, &inner_ref, this, input, has_init.then_some(init));
+        }
+        let page = crate::target::page_of(s)?;
+        let raw_url = crate::util::dom_string(input)?;
+        let resolved = crate::html::resolve_url(&page.dom.borrow(), page.document(), &raw_url);
+        let Ok(mut parsed) = pyro_net::Url::parse(&resolved) else {
+            return call_font_fetch(s, &inner_ref, this, input, has_init.then_some(init));
+        };
+        parsed.set_fragment(None);
+        let url = parsed.to_string();
+        let credentials = if init.is_object() {
+            let creds = init.as_object().unwrap().get("credentials")?;
+            if creds.is_string() && crate::util::dom_string(creds)?.eq_ignore_ascii_case("include") {
+                pyro_net::Credentials::Include
+            } else {
+                pyro_net::Credentials::SameOrigin
+            }
+        } else {
+            pyro_net::Credentials::SameOrigin
+        };
+        let integrity = if init.is_object() {
+            let integ = init.as_object().unwrap().get("integrity")?;
+            if integ.is_string() {
+                let val = crate::util::dom_string(integ)?;
+                (!val.is_empty()).then_some(val)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let crossorigin = Some(match credentials {
+            pyro_net::Credentials::Include => "use-credentials".to_owned(),
+            _ => "anonymous".to_owned(),
+        });
+        let doc_origin = page.document_url();
+        let same_origin = pyro_net::Url::parse(&doc_origin)
+            .ok()
+            .is_some_and(|u| u.origin() == parsed.origin());
+        let claim_req = crate::page::PreloadClaimRequest {
+            url,
+            destination: pyro_net::csp::RequestDest::Font,
+            crossorigin,
+            credentials,
+            referrer: page.client_referrer().map(|u| u.to_string()),
+            referrer_policy: page.referrer_policy(),
+            integrity,
+            csp: None,
+        };
+        let deferred = s.deferred()?;
+        let promise = deferred.promise.get(s);
+        let realm = s.realm().downgrade();
+        let pending = std::rc::Rc::new(std::cell::RefCell::new(Some((
+            deferred,
+            pyro_js::Persistent::new(s, inner_ref.get(s)),
+            pyro_js::Persistent::new(s, input),
+            has_init.then(|| pyro_js::Persistent::new(s, init)),
+        ))));
+        let pending_cb = pending.clone();
+        if !page.claim_preload_resource(
+            claim_req,
+            Box::new(move |claimed| {
+                let Some((deferred, inner_cb, input_cb, init_cb)) = pending_cb.borrow_mut().take() else {
+                    return;
+                };
+                let Some(realm) = realm.upgrade().filter(|r| !r.is_disposed()) else {
+                    return;
+                };
+                let Ok(s) = realm.scope() else {
+                    return;
+                };
+                match claimed {
+                    None => {
+                        let Some(func) = inner_cb.get(&s).as_object() else {
+                            let _ = deferred.reject(&s, pyro_js::JsError::Type("Failed to fetch".into()).to_value(&s));
+                            return;
+                        };
+                        let mut call_args = vec![input_cb.get(&s)];
+                        if let Some(init_cb) = init_cb {
+                            call_args.push(init_cb.get(&s));
+                        }
+                        match func.call(None, &call_args) {
+                            Ok(p) => {
+                                let d = std::rc::Rc::new(deferred);
+                                let d_ok = d.clone();
+                                let d_err = d;
+                                let _ = s.then(
+                                    p,
+                                    move |s, v| {
+                                        let _ = d_ok.resolve(s, v);
+                                    },
+                                    move |s, e| {
+                                        let _ = d_err.reject(s, e);
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                let _ = deferred.reject(&s, e.to_value(&s));
+                            }
+                        }
+                    }
+                    Some(Ok(resp)) => {
+                        if resp.opaque || (!same_origin && !resp.cors_same_origin) {
+                            let _ = deferred.reject(&s, pyro_js::JsError::Type("Failed to fetch".into()).to_value(&s));
+                            return;
+                        }
+                        let Ok(u8_arr) = s.uint8_array(&resp.body) else {
+                            let _ = deferred.reject(&s, pyro_js::JsError::Type("Failed to fetch".into()).to_value(&s));
+                            return;
+                        };
+                        let Ok(ab) = u8_arr.get("buffer") else {
+                            let _ = deferred.reject(&s, pyro_js::JsError::Type("Failed to fetch".into()).to_value(&s));
+                            return;
+                        };
+                        let ab_ref = pyro_js::Persistent::new(&s, ab);
+                        let res_obj = s.object();
+                        let _ = res_obj.set("ok", s.boolean((200..=299).contains(&resp.status)));
+                        let _ = res_obj.set("status", s.number(resp.status as f64));
+                        if let Ok(ab_fn) = s.function("arrayBuffer", move |s, _this, _args| {
+                            let d = s.deferred()?;
+                            d.resolve(s, ab_ref.get(s))?;
+                            Ok(d.promise.get(s))
+                        }) {
+                            let _ = res_obj.set("arrayBuffer", ab_fn.value());
+                        }
+                        let _ = deferred.resolve(&s, res_obj.value());
+                    }
+                    Some(Err(_)) => {
+                        let _ = deferred.reject(&s, pyro_js::JsError::Type("Failed to fetch".into()).to_value(&s));
+                    }
+                }
+            }),
+        ) {
+            drop(pending.borrow_mut().take());
+            return call_font_fetch(s, &inner_ref, this, input, has_init.then_some(init));
+        }
+        Ok(promise)
+    })?;
     natives.set_atom("fetch", f.value())?;
     // sources(text, base): the source string as [kind, url-or-name] pairs, or null.
     let f = s.function("sources", |s, _this, a| {

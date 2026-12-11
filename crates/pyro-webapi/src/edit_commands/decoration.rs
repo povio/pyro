@@ -169,16 +169,30 @@ pub(super) fn change_selected(
     let [text] = selected.as_slice() else { return false };
     let Ok(Some(carrier)) = dom.parent_element(*text) else { return false };
     let name = editing::local(&dom, carrier);
-    if carrier == host || !matches!(name.as_str(), "s" | "u" | "span") { return false; }
-    let Some(inline_style) = dom.get_attribute(carrier, "style").ok().flatten() else { return false };
+    if carrier == host || !matches!(name.as_str(), "s" | "strike" | "u" | "span" | "del" | "ins") { return false; }
+    let inline_style = dom.get_attribute(carrier, "style").ok().flatten().unwrap_or("");
     let style = DeclarationBlock::parse(inline_style);
     let authored = style.value("text-decoration-line");
+    let computed = Lines::parse(&page.layout().computed_style_value(&dom, carrier, "text-decoration-line"));
     // Removing an override can leave a semantic U or S with an empty style
     // attribute. Its UA line then supplies the starting state for a repeat.
-    if authored.is_empty() && (name == "span" || !inline_style.trim().is_empty()) { return false; }
-    if name == "span" && !dom.document_data(page.document()).is_ok_and(|d| d.style_with_css) { return false; }
-    let mut wanted = Lines::parse(&page.layout().computed_style_value(&dom, carrier, "text-decoration-line"));
+    // Plain <s>/<strike>/<u>/<del>/<ins> or styled-by-class <span> without
+    // inline style only enter this path in CSS mode when the entire text child
+    // is selected to toggle the opposite line cleanly.
+    let css = dom.document_data(page.document()).is_ok_and(|d| d.style_with_css);
+    let whole_plain = inline_style.trim().is_empty()
+        && css
+        && dom.prev_sibling(*text).ok().flatten().is_none()
+        && dom.next_sibling(*text).ok().flatten().is_none()
+        && start.1 == 0
+        && end.1 == editing::len(&dom, *text)
+        && ((tag == "u" && (matches!(name.as_str(), "s" | "strike" | "del") || (name == "span" && computed.strike && !computed.underline)))
+            || (tag == "strike" && (matches!(name.as_str(), "u" | "ins") || (name == "span" && computed.underline && !computed.strike))));
+    if authored.is_empty() && ((name == "span" && !whole_plain) || (!inline_style.trim().is_empty() && !whole_plain) || (inline_style.trim().is_empty() && !whole_plain && !dom.has_attribute(carrier, "style").unwrap_or(false))) { return false; }
+    let mut wanted = computed;
+    let had_authored = Lines::parse(&authored);
     wanted.toggle(tag);
+    let had_style_attr = dom.has_attribute(carrier, "style").unwrap_or(false);
     let backward = editing::selection(page).is_some_and(|(anchor, _)| anchor == end);
     drop(dom);
     editing::apply_edit(page, host, input_type, None, None, |page| {
@@ -186,42 +200,127 @@ pub(super) fn change_selected(
         let texts = super::split_texts(&mut dom, selected, start, end);
         let text = texts[0];
         let mut points = [(text, 0), (text, editing::len(&dom, text))];
-        let Some(parent) = dom.parent_element(carrier).ok().flatten() else { return };
-        let Some(middle) = super::alignment::split_edge(&mut dom, parent, text, false, &mut points) else { return };
-        super::alignment::split_edge(&mut dom, parent, text, true, &mut points);
         let Ok(doc) = dom.node_document(text) else { return };
         let css = dom.document_data(doc).is_ok_and(|d| d.style_with_css);
-        let mut style = style;
-        style.remove("text-decoration-line");
-        for (property, initial) in [("text-decoration-style", "solid"), ("text-decoration-color", "currentcolor"), ("text-decoration-thickness", "auto")] {
-            if style.value(property).eq_ignore_ascii_case(initial) { style.remove(property); }
-        }
-        let mut lines = Vec::new();
-        if css && wanted.underline { lines.push("underline"); }
-        for line in authored.split_ascii_whitespace().filter(|v| matches!(*v, "overline" | "blink")) { lines.push(line); }
-        if css && wanted.strike { lines.push("line-through"); }
-        let ua = match name.as_str() {
-            "s" => Lines { strike: true, ..Lines::default() },
-            "u" => Lines { underline: true, ..Lines::default() },
-            _ => Lines::default(),
-        };
-        if name != "span" && wanted == ua {
-            let _ = dom.set_attribute(middle, "style", &style.css_text());
+        let removing = (tag == "u" && !wanted.underline) || (tag == "strike" && !wanted.strike);
+        let has_siblings = dom.prev_sibling(text).ok().flatten().is_some()
+            || dom.next_sibling(text).ok().flatten().is_some();
+        // When removing an authored line from a partial slice of a multi-line span/s/u,
+        // update the outer carrier for the remaining lines and push the removed line down
+        // onto the unselected siblings.
+        if removing && has_siblings {
+            let mut style = style;
+            style.remove("text-decoration-line");
+            style.remove("text-decoration-style");
+            style.remove("text-decoration-color");
+            style.remove("text-decoration-thickness");
+            let mut outer_lines = Vec::new();
+            if had_authored.underline && wanted.underline { outer_lines.push("underline"); }
+            if authored.split_ascii_whitespace().any(|v| v == "overline") { outer_lines.push("overline"); }
+            if had_authored.strike && wanted.strike { outer_lines.push("line-through"); }
+            if !outer_lines.is_empty() { style.set("text-decoration", &outer_lines.join(" "), false); }
+            if style.is_empty() { let _ = dom.remove_attribute(carrier, "style"); }
+            else { let _ = dom.set_attribute(carrier, "style", &style.css_text()); }
+            let siblings: Vec<NodeId> = dom.children(carrier).into_iter().flatten().collect();
+            for sib in siblings {
+                if sib == text { continue; }
+                let wrapper_tag = if css { "span" } else if tag == "u" { "u" } else { "strike" };
+                if let Ok(el) = dom.create_element(doc, wrapper_tag) {
+                    if css {
+                        let prop = if tag == "u" { "underline" } else { "line-through" };
+                        let _ = dom.set_attribute(el, "style", &format!("text-decoration: {prop};"));
+                    }
+                    let _ = dom.insert_before(carrier, el, Some(sib));
+                    let _ = dom.append_child(el, sib);
+                }
+            }
+            if dom.attributes(carrier).is_ok_and(|attrs| attrs.is_empty()) {
+                super::indentation::unwrap(&mut dom, carrier, &mut points);
+            }
             drop(dom);
             super::select_texts(page, &texts, backward);
             return;
         }
-        if !lines.is_empty() { style.set("text-decoration-line", &lines.join(" "), false); }
+        // When adding a line onto a partial slice inside an element we should not split
+        // (anything except `<s style="...">` receiving strikethrough), let format_inline wrap inside it.
+        if !removing && has_siblings && !(name == "s" && tag == "strike") {
+            drop(dom);
+            // Fall through after `apply_edit`? Too late here — do the wrap directly inside `carrier`.
+            let mut dom = page.dom.borrow_mut();
+            let wrap_tag = if css { "span" } else { tag };
+            if let Ok(el) = dom.create_element(doc, wrap_tag) {
+                if css {
+                    let prop = if tag == "u" { "underline" } else { "line-through" };
+                    let _ = dom.set_attribute(el, "style", &format!("text-decoration: {prop};"));
+                }
+                let _ = dom.insert_before(carrier, el, Some(text));
+                let _ = dom.append_child(el, text);
+            }
+            drop(dom);
+            super::select_texts(page, &texts, backward);
+            return;
+        }
+        let Some(parent) = dom.parent_element(carrier).ok().flatten() else { return };
+        let Some(middle) = super::alignment::split_edge(&mut dom, parent, text, false, &mut points) else { return };
+        super::alignment::split_edge(&mut dom, parent, text, true, &mut points);
+        // When adding a line in legacy mode or adding underline onto `<u style="text-decoration:line-through">`,
+        // keep the authored carrier intact and wrap `middle` outside it.
+        if !removing && (!css || (name == "u" && tag == "u")) && !(name == "s" && tag == "strike") {
+            let wrap_tag = if css { "span" } else { tag };
+            if let Ok(el) = dom.create_element(doc, wrap_tag) {
+                if css {
+                    let prop = if tag == "u" { "underline" } else { "line-through" };
+                    let _ = dom.set_attribute(el, "style", &format!("text-decoration: {prop};"));
+                }
+                let _ = dom.insert_before(parent, el, Some(middle));
+                let _ = dom.append_child(el, middle);
+            }
+            drop(dom);
+            super::select_texts(page, &texts, backward);
+            return;
+        }
+        let keep_authored = removing;
+        let mut style = style;
+        style.remove("text-decoration-line");
+        style.remove("text-decoration-style");
+        style.remove("text-decoration-color");
+        style.remove("text-decoration-thickness");
+        let mut lines = Vec::new();
+        if name == "span" && authored.is_empty() {
+            if tag == "u" && wanted.underline { lines.push("underline"); }
+            if tag == "strike" && wanted.strike { lines.push("line-through"); }
+        } else {
+            if wanted.underline && (css || (keep_authored && had_authored.underline)) { lines.push("underline"); }
+            if authored.split_ascii_whitespace().any(|v| v == "overline") { lines.push("overline"); }
+            if wanted.strike && (css || (keep_authored && had_authored.strike)) { lines.push("line-through"); }
+        }
+        let ua = match name.as_str() {
+            "s" | "strike" | "del" => Lines { strike: true, ..Lines::default() },
+            "u" | "ins" => Lines { underline: true, ..Lines::default() },
+            _ => Lines::default(),
+        };
+        if !matches!(name.as_str(), "span" | "del" | "ins") && wanted == ua {
+            if style.is_empty() { let _ = dom.remove_attribute(middle, "style"); }
+            else { let _ = dom.set_attribute(middle, "style", &style.css_text()); }
+            drop(dom);
+            super::select_texts(page, &texts, backward);
+            return;
+        }
+        let prop = if name == "s" && had_style_attr && tag == "strike" { "text-decoration-line" } else { "text-decoration" };
+        if !lines.is_empty() { style.set(prop, &lines.join(" "), false); }
         if style.is_empty() { let _ = dom.remove_attribute(middle, "style"); }
         else { let _ = dom.set_attribute(middle, "style", &style.css_text()); }
         if dom.attributes(middle).is_ok_and(|attrs| attrs.is_empty()) {
             super::indentation::unwrap(&mut dom, middle, &mut points);
-        } else if name != "span" {
+        } else if !matches!(name.as_str(), "span" | "del" | "ins") {
             super::indentation::rename(&mut dom, middle, "span", &mut points);
         }
         if !css {
-            for (needed, name) in [(wanted.underline, "u"), (wanted.strike, "strike")] {
-                if needed {
+            for (needed, name, has_authored) in [
+                (wanted.underline, "u", keep_authored && had_authored.underline),
+                (wanted.strike, "strike", keep_authored && had_authored.strike),
+            ] {
+                if needed && !has_authored {
                     let Ok(Some(parent)) = dom.parent_element(text) else { return };
                     let Ok(el) = dom.create_element(doc, name) else { return };
                     let _ = dom.insert_before(parent, el, Some(text));

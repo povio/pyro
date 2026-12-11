@@ -42,7 +42,8 @@
   const runs = new Map();
   let nextGraph = 1;
   class Worklet {
-    constructor(t, backend = native) {
+    constructor(...args) {
+      const [t, backend = native] = args;
       if (t !== token) throw new TypeErrorC("Failed to construct 'Worklet': Illegal constructor");
       worklets.add(this);
       moduleMaps.set(this, new Map());
@@ -113,13 +114,52 @@
   O.defineProperty(Worklet.prototype, 'addModule', { enumerable: true });
   // Web Audio's AudioWorklet: a Worklet whose modules run in its BaseAudioContext's own
   // AudioWorkletGlobalScope (audio_worklet.rs).
+  const audioWorklets = new WeakMap();
+  const ensureAudioPort = (st) => {
+    if (!st.port) {
+      const ch = new MessageChannel();
+      st.port = ch.port1;
+      st.far = ch.port2;
+      st.far.onmessage = (e) => {
+        if (st.deliver) st.deliver(e.data);
+        else st.pending.push(e.data);
+      };
+    }
+    return st.port;
+  };
   class AudioWorklet extends Worklet {
     // (`...args`: AudioWorklet.length is 0, as its IDL declares no constructor arguments.)
     constructor(...args) {
       const [t, backend] = args;
       if (t !== token) throw new TypeErrorC("Failed to construct 'AudioWorklet': Illegal constructor");
       super(t, backend);
+      const st = { port: null, far: null, deliver: null, pending: [] };
+      audioWorklets.set(this, st);
+      if (backend && typeof backend === 'object') {
+        backend.bindGlobalPort = (deliver) => {
+          st.deliver = deliver;
+          for (const d of st.pending.splice(0)) deliver(d);
+        };
+        backend.postFromGlobal = (msg, transfer) => {
+          ensureAudioPort(st);
+          if (transfer === undefined) st.far.postMessage(msg);
+          else st.far.postMessage(msg, transfer);
+        };
+        backend.closeFromGlobal = () => {
+          if (st.far) st.far.close();
+        };
+      }
     }
+    get port() {
+      const st = audioWorklets.get(this);
+      if (!st) throw new TypeErrorC('Illegal invocation');
+      return ensureAudioPort(st);
+    }
+  }
+  {
+    const d = O.getOwnPropertyDescriptor(AudioWorklet.prototype, 'port');
+    d.enumerable = true;
+    O.defineProperty(AudioWorklet.prototype, 'port', d);
   }
   O.defineProperty(AudioWorklet.prototype, Symbol.toStringTag, { value: 'AudioWorklet', configurable: true });
   const audioWorklet = (backend) => new AudioWorklet(token, backend);

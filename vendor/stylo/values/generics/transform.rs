@@ -680,12 +680,33 @@ impl ToFloat for computed::Number {
     }
 }
 
+/// Convert an integer type into an accumulation count.
+pub trait ToCount {
+    /// Return the count as a `u64`.
+    fn to_count(&self) -> Result<u64, ()>;
+}
+
+impl ToCount for crate::values::specified::Integer {
+    #[inline]
+    fn to_count(&self) -> Result<u64, ()> {
+        self.get().map(|v| v.max(0) as u64).ok_or(())
+    }
+}
+
+impl ToCount for computed::Integer {
+    #[inline]
+    fn to_count(&self) -> Result<u64, ()> {
+        Ok((*self).max(0) as u64)
+    }
+}
+
 impl<Angle, Number, Length, Integer, LoP> ToMatrix
     for TransformOperation<Angle, Number, Length, Integer, LoP>
 where
     Angle: Zero + ToRadians + Clone,
     Number: PartialEq + Clone + ToFloat + ToFloat,
     Length: ToAbsoluteLength,
+    Integer: ToCount,
     LoP: Zero + ToAbsoluteLength + ZeroNoPercent,
 {
     #[inline]
@@ -694,6 +715,16 @@ where
         match *self {
             Translate3D(..) | TranslateZ(..) | Rotate3D(..) | RotateX(..) | RotateY(..)
             | RotateZ(..) | Scale3D(..) | ScaleZ(..) | Perspective(..) | Matrix3D(..) => true,
+            InterpolateMatrix {
+                ref from_list,
+                ref to_list,
+                ..
+            }
+            | AccumulateMatrix {
+                ref from_list,
+                ref to_list,
+                ..
+            } => from_list.0.iter().any(|op| op.is_3d()) || to_list.0.iter().any(|op| op.is_3d()),
             _ => false,
         }
     }
@@ -786,14 +817,37 @@ where
             ),
             Matrix3D(ref m) => m.clone().try_into()?,
             Matrix(ref m) => m.clone().try_into()?,
-            InterpolateMatrix { .. } | AccumulateMatrix { .. } => {
-                // TODO: Convert InterpolateMatrix/AccumulateMatrix into a valid Transform3D by
-                // the reference box and do interpolation on these two Transform3D matrices.
-                // Both Gecko and Servo don't support this for computing distance, and Servo
-                // doesn't support animations on InterpolateMatrix/AccumulateMatrix, so
-                // return an identity matrix.
-                // Note: DOMMatrix doesn't go into this arm.
-                Transform3D::identity()
+            InterpolateMatrix {
+                ref from_list,
+                ref to_list,
+                progress,
+            } => {
+                use crate::values::computed::transform::Matrix3D as AnimatedMatrix3D;
+                use crate::values::animated::{Animate, Procedure};
+                let (m1, _) = from_list.to_transform_3d_matrix_f64(reference_box)?;
+                let (m2, _) = to_list.to_transform_3d_matrix_f64(reference_box)?;
+                let a1: AnimatedMatrix3D = m1.cast::<f32>().into();
+                let a2: AnimatedMatrix3D = m2.cast::<f32>().into();
+                let res = a1
+                    .animate(&a2, Procedure::Interpolate { progress: progress.0 as f64 })
+                    .unwrap_or(if progress.0 < 0.5 { a1 } else { a2 });
+                res.try_into()?
+            },
+            AccumulateMatrix {
+                ref from_list,
+                ref to_list,
+                ref count,
+            } => {
+                use crate::values::computed::transform::Matrix3D as AnimatedMatrix3D;
+                use crate::values::animated::{Animate, Procedure};
+                let (m1, _) = from_list.to_transform_3d_matrix_f64(reference_box)?;
+                let (m2, _) = to_list.to_transform_3d_matrix_f64(reference_box)?;
+                let a1: AnimatedMatrix3D = m1.cast::<f32>().into();
+                let a2: AnimatedMatrix3D = m2.cast::<f32>().into();
+                let res = a1
+                    .animate(&a2, Procedure::Accumulate { count: count.to_count()? })
+                    .unwrap_or(a1);
+                res.try_into()?
             },
         };
         Ok(matrix)

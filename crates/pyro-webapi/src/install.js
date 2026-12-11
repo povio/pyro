@@ -11,11 +11,15 @@
   const freeze = Object.freeze, ownKeys = Reflect.ownKeys, apply = Reflect.apply, reflectConstruct = Reflect.construct;
   const reflectGet = Reflect.get, reflectSet = Reflect.set, reflectHas = Reflect.has;
   const reflectDelete = Reflect.deleteProperty, reflectDefine = Reflect.defineProperty, reflectGOPD = Reflect.getOwnPropertyDescriptor;
+  const reflectSetPrototypeOf = Reflect.setPrototypeOf, reflectIsExtensible = Reflect.isExtensible, reflectPreventExtensions = Reflect.preventExtensions;
   const Proxy_ = Proxy, WeakMap_ = WeakMap, wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set;
   const symbolIterator = Symbol.iterator, toStringTag = Symbol.toStringTag, symbolUnscopables = Symbol.unscopables;
   const symbolHasInstance = Symbol.hasInstance, symbolIsConcatSpreadable = Symbol.isConcatSpreadable;
   const symbolToPrimitive = Symbol.toPrimitive, objectValueOf = Object.prototype.valueOf;
-  const TypeError_ = TypeError, RangeError_ = RangeError, String_ = String, isFinite_ = Number.isFinite;
+  const TypeError_ = TypeError, RangeError_ = RangeError, DOMException_ = DOMException, String_ = String, isFinite_ = Number.isFinite;
+  const Number_ = Number, Boolean_ = Boolean, ArrayIsArray = Array.isArray;
+  const Map_ = Map, mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapDelete = Map.prototype.delete;
+  const arrayFrom = Array.from, arrayIncludes = Array.prototype.includes;
   const Uint8Array_ = Uint8Array, arraySort = Array.prototype.sort, arrayPush = Array.prototype.push;
   const iteratorPrototypeOfArrays = getPrototypeOf(getPrototypeOf([][symbolIterator]()));
   // A value appended to an array without reaching a setter a page put on
@@ -100,6 +104,118 @@
     delete iteratorPrototype.constructor;
     setPrototypeOf(iteratorPrototype, iteratorPrototypeOfArrays);
     defineProperty(iteratorPrototype, toStringTag, { __proto__: null, value: 'FormData Iterator', configurable: true });
+  };
+
+  const eventCountsPopulated = (proto) => {
+    defineProperty(proto, symbolIterator, { __proto__: null, value: proto.entries, writable: true, configurable: true });
+  };
+
+  // storage: WebIDL Storage wrapper Proxy over the host Storage object (whose
+  // named property hooks lack JSC [[DefineOwnProperty]] and enumerable
+  // descriptor attributes). `storageBacking` maps both proxy and raw wrapper
+  // to the raw wrapper so Storage.prototype members accept either receiver.
+  const storageBacking = new WeakMap_();
+  const storageProxies = new WeakMap_();
+  const storagePopulated = (proto) => {
+    const lenDesc = getOwnPropertyDescriptor(proto, 'length');
+    const lenGet = lenDesc.get;
+    defineProperty(proto, 'length', {
+      __proto__: null,
+      get: named(function () {
+        const target = apply(wmGet, storageBacking, [this]);
+        return apply(lenGet, target !== undefined ? target : this, []);
+      }, 'get length'),
+      enumerable: true,
+      configurable: true,
+    });
+    const wrap = (name) => {
+      const orig = proto[name];
+      const fn = function (...args) {
+        const target = apply(wmGet, storageBacking, [this]);
+        return apply(orig, target !== undefined ? target : this, args);
+      };
+      defineProperty(fn, 'length', { __proto__: null, value: orig.length, configurable: true });
+      defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
+      defineProperty(proto, name, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true });
+    };
+    wrap('key');
+    wrap('getItem');
+    wrap('setItem');
+    wrap('removeItem');
+    wrap('clear');
+  };
+  const storageProxyFactory = (native) => {
+    const get = native.get, set = native.set, del = native.del, keys = native.keys;
+    return (real) => {
+      const existing = apply(wmGet, storageProxies, [real]);
+      if (existing !== undefined) return existing;
+      const proto = getPrototypeOf(real);
+      const proxy = new Proxy_(real, {
+        __proto__: null,
+        getPrototypeOf: () => getPrototypeOf(real),
+        setPrototypeOf: (_, p) => reflectSetPrototypeOf(real, p),
+        isExtensible: () => reflectIsExtensible(real),
+        preventExtensions: () => reflectPreventExtensions(real),
+        getOwnPropertyDescriptor(_, prop) {
+          if (typeof prop === 'symbol') return reflectGOPD(real, prop);
+          if (prop in proto) return undefined;
+          const v = get(real, prop);
+          if (v === null) return undefined;
+          return { value: v, writable: true, enumerable: true, configurable: true };
+        },
+        defineProperty(_, prop, desc) {
+          if (typeof prop === 'symbol') return reflectDefine(real, prop, desc);
+          if ('get' in desc || 'set' in desc) return false;
+          if (('configurable' in desc && !desc.configurable) || ('enumerable' in desc && !desc.enumerable) || ('writable' in desc && !desc.writable)) return false;
+          if ('value' in desc) {
+            set(real, prop, desc.value);
+          } else if (get(real, prop) === null) {
+            set(real, prop, undefined);
+          }
+          return true;
+        },
+        has(_, prop) {
+          if (typeof prop === 'symbol') return (prop in proto) || reflectHas(real, prop);
+          return (prop in proto) || get(real, prop) !== null;
+        },
+        get(_, prop, receiver) {
+          if (typeof prop === 'symbol') {
+            if (prop in proto) return reflectGet(proto, prop, receiver);
+            return reflectGet(real, prop, real);
+          }
+          if (prop in proto) return reflectGet(proto, prop, receiver);
+          const v = get(real, prop);
+          return v === null ? undefined : v;
+        },
+        set(_, prop, value) {
+          if (typeof prop === 'symbol') return reflectSet(real, prop, value, real);
+          set(real, prop, value);
+          return true;
+        },
+        deleteProperty(_, prop) {
+          if (typeof prop === 'symbol') return reflectDelete(real, prop);
+          if (prop in proto) return true;
+          del(real, prop);
+          return true;
+        },
+        ownKeys() {
+          const k = keys(real);
+          const own = ownKeys(real);
+          for (let i = 0; i < own.length; i++) {
+            if (typeof own[i] === 'symbol') apply(arrayPush, k, [own[i]]);
+          }
+          return k;
+        },
+      });
+      apply(wmSet, storageBacking, [real, real]);
+      apply(wmSet, storageBacking, [proxy, real]);
+      apply(wmSet, storageProxies, [real, proxy]);
+      return proxy;
+    };
+  };
+  const unwrapStorage = (v) => {
+    if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return undefined;
+    return apply(wmGet, storageBacking, [v]);
   };
 
   // headers: [helpers, the step completing Headers.prototype once its
@@ -284,6 +400,33 @@
   };
   const resizable = getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')?.get;
   const growable = sharedProto ? getOwnPropertyDescriptor(sharedProto, 'growable')?.get : undefined;
+  // Returns true if `value` is a fixed-length BufferSource (rejects resizable ArrayBuffers and growable SharedArrayBuffers).
+  const checkFixedBufferSource = value => {
+    let buffer;
+    if (isView(value)) {
+      buffer = apply(apply(viewName, value, []) === undefined ? dataViewBuffer : viewBuffer, value, []);
+    } else {
+      try {
+        apply(bufferLength, value, []);
+        buffer = value;
+      } catch (_) {
+        if (!sharedLength) return false;
+        try {
+          apply(sharedLength, value, []);
+          buffer = value;
+        } catch (_) {
+          return false;
+        }
+      }
+    }
+    let variable = false;
+    if (resizable) {
+      try { variable = apply(resizable, buffer, []); }
+      catch (_) { if (growable) variable = apply(growable, buffer, []); }
+    }
+    if (variable) throw new TypeError_('Resizable or growable buffers are not allowed here.');
+    return true;
+  };
   // Web IDL [AllowShared] Uint8Array, without [AllowResizable].
   const encodeIntoCapacity = view => {
     if (apply(viewName, view, []) !== 'Uint8Array') throw new TypeError_('Expected a Uint8Array');
@@ -439,24 +582,45 @@
         return location;
       }
       let proxy;
-      const rebind = (fn) => (typeof fn === 'function'
-        ? new Proxy_(fn, { __proto__: null, apply: (f, thisArg, args) => apply(f, thisArg === proxy ? location : thisArg, args) })
+      const isCrossLocation = (v) => {
+        if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
+        try { reflectGOPD(v, 'ancestorOrigins'); return false; }
+        catch (e) { return e !== null && typeof e === 'object' && e.name === 'SecurityError'; }
+      };
+      const rebind = (fn, crossKind) => (typeof fn === 'function'
+        ? new Proxy_(fn, { __proto__: null, apply: (f, thisArg, args) => {
+            try { return apply(f, thisArg === proxy ? location : thisArg, args); }
+            catch (e) {
+              if (thisArg !== proxy && isCrossLocation(thisArg)) {
+                if (crossKind === 'href') {
+                  const url = args.length > 0 ? `${args[0]}` : 'undefined';
+                  reflectSet(thisArg, 'href', url, thisArg);
+                  return undefined;
+                }
+                if (crossKind === 'replace') {
+                  return apply(reflectGet(thisArg, 'replace', thisArg), thisArg, args);
+                }
+                throw new DOMException_('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');
+              }
+              throw e;
+            }
+          } })
         : fn);
       for (let i = 0; i < members.length; i += 2) {
-        const orig = members[i + 1];
+        const key = members[i], orig = members[i + 1];
         const desc = { __proto__: null, enumerable: orig.enumerable, configurable: orig.configurable };
         if ('value' in orig) {
-          desc.value = rebind(orig.value);
+          desc.value = key === 'valueOf' ? orig.value : rebind(orig.value, key === 'replace' ? 'replace' : '');
           desc.writable = orig.writable;
         } else {
-          desc.get = rebind(orig.get);
-          desc.set = rebind(orig.set);
+          desc.get = rebind(orig.get, '');
+          desc.set = rebind(orig.set, key === 'href' ? 'href' : '');
         }
-        defineProperty(location, members[i], desc);
+        defineProperty(location, key, desc);
       }
       const isCrossUndef = (k) => k === 'then' || k === toStringTag || k === symbolHasInstance || k === symbolIsConcatSpreadable;
       const crossReplace = (url) => { const fn = reflectGet(location, 'replace', location); apply(fn, location, [url]); };
-      const crossSetHref = (v) => { reflectSet(location, 'href', v, location); };
+      const crossSetHref = function (v) { if (this !== proxy) throw new TypeError_('Illegal invocation'); reflectSet(location, 'href', v, location); };
       const crossDescribe = (k) => {
         if (k === 'replace') return reflectGOPD(location, 'replace');
         if (k === 'href') return { __proto__: null, get: undefined, set: crossSetHref, enumerable: false, configurable: true };
@@ -465,20 +629,24 @@
       };
       proxy = new Proxy_(location, {
         __proto__: null,
-        get(t, k) {
+        get(t, k, receiver) {
           if (!checkOrigin()) {
             const d = crossDescribe(k);
             if ('value' in d) return d.value;
             return deny(k);
           }
-          return reflectGet(t, k, t);
+          return reflectGet(t, k, receiver === proxy ? t : receiver);
         },
-        set(t, k, v) {
+        set(t, k, v, receiver) {
           if (!checkOrigin()) {
-            if (k === 'href') { crossSetHref(v); return true; }
+            if (k === 'href') {
+              if (receiver !== proxy) throw new TypeError_('Illegal invocation');
+              apply(crossSetHref, proxy, [v]);
+              return true;
+            }
             return deny(k);
           }
-          return reflectSet(t, k, v, k === '__proto__' ? proxy : t);
+          return reflectSet(t, k, v, receiver === proxy ? (k === '__proto__' ? proxy : t) : receiver);
         },
         has(t, k) {
           if (!checkOrigin()) { crossDescribe(k); return true; }
@@ -519,6 +687,127 @@
   };
 
   const NativeModule = typeof WebAssembly === 'object' && WebAssembly !== null ? WebAssembly.Module : undefined;
+  if (NativeModule !== undefined) {
+    const wasmObj = WebAssembly;
+    const NativeInstance = wasmObj.Instance;
+    const NativeGlobal = wasmObj.Global;
+    const NativeLinkError = wasmObj.LinkError;
+    const NativeRefError = ReferenceError;
+    const wmHas = WeakMap_.prototype.has;
+    const objectToString = Object.prototype.toString;
+    const strCharCodeAt = String_.prototype.charCodeAt;
+    const byUrl = new Map_();
+    const objToInstance = new WeakMap_();
+    const syncs = [];
+    const syncAll = () => {
+      for (let i = 0; i < syncs.length; i++) syncs[i]();
+    };
+    if (typeof NativeGlobal === 'function' && NativeGlobal.prototype) {
+      const valueDesc = getOwnPropertyDescriptor(NativeGlobal.prototype, 'value');
+      if (valueDesc && typeof valueDesc.set === 'function') {
+        const origSet = valueDesc.set;
+        const valueSetter = named(function (v) {
+          apply(origSet, this, [v]);
+          syncAll();
+        }, 'set value');
+        defineProperty(NativeGlobal.prototype, 'value', {
+          get: valueDesc.get,
+          set: valueSetter,
+          enumerable: valueDesc.enumerable,
+          configurable: valueDesc.configurable,
+        });
+      }
+    }
+    const namespaceInstance = (ns) => {
+      if (ns === null || typeof ns !== 'object' || apply(objectToString, ns, []) !== '[object Module]') {
+        throw new TypeError_('Argument must be a WebAssembly module namespace object');
+      }
+      const keys = ownKeys(ns);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (typeof k !== 'string') continue;
+        let v;
+        try {
+          v = ns[k];
+        } catch {
+          continue;
+        }
+        if ((typeof v === 'function' || (v !== null && typeof v === 'object')) && apply(wmHas, objToInstance, [v])) {
+          return apply(wmGet, objToInstance, [v]);
+        }
+      }
+      throw new TypeError_('Module namespace is not a WebAssembly module');
+    };
+    defineProperty(wasmObj, 'namespaceInstance', {
+      value: namespaceInstance,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const b64 = (s) => {
+      const len = s.length;
+      const pad = len >= 2 && s[len - 2] === '=' ? 2 : (len >= 1 && s[len - 1] === '=' ? 1 : 0);
+      const out = new Uint8Array_((len >> 2) * 3 - pad);
+      const dec = (c) => (c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c === 43 ? 62 : 63);
+      let j = 0;
+      for (let i = 0; i < len; i += 4) {
+        const a = dec(apply(strCharCodeAt, s, [i]));
+        const b = dec(apply(strCharCodeAt, s, [i + 1]));
+        const c = s[i + 2] === '=' ? 0 : dec(apply(strCharCodeAt, s, [i + 2]));
+        const d = s[i + 3] === '=' ? 0 : dec(apply(strCharCodeAt, s, [i + 3]));
+        const n = (a << 18) | (b << 12) | (c << 6) | d;
+        out[j++] = (n >> 16) & 255;
+        if (s[i + 2] !== '=') out[j++] = (n >> 8) & 255;
+        if (s[i + 3] !== '=') out[j++] = n & 255;
+      }
+      return out;
+    };
+    defineProperty(wasmObj, Symbol.for('pyro.wasmEsm'), {
+      value: {
+        __proto__: null,
+        LinkError: NativeLinkError,
+        b64,
+        compile: (bytes, opts) => (opts ? reflectConstruct(NativeModule, [bytes, opts]) : reflectConstruct(NativeModule, [bytes])),
+        inst: (mod, imp) => reflectConstruct(NativeInstance, [mod, imp]),
+        def: (obj, key, val) => defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true }),
+        read: (obj, name) => {
+          try {
+            return obj[name];
+          } catch (e) {
+            if (e instanceof NativeRefError) throw new NativeLinkError(e.message);
+            throw e;
+          }
+        },
+        wrapFn: (fn, inst) => {
+          apply(wmSet, objToInstance, [fn, inst]);
+          const wrapped = new Proxy_(fn, {
+            apply(target, thisArg, args) {
+              try {
+                return apply(target, thisArg, args);
+              } finally {
+                syncAll();
+              }
+            },
+          });
+          apply(wmSet, objToInstance, [wrapped, inst]);
+          return wrapped;
+        },
+        regObj: (obj, inst) => {
+          if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
+            apply(wmSet, objToInstance, [obj, inst]);
+          }
+          return obj;
+        },
+        regUrl: (url, exportsObj) => { apply(mapSet, byUrl, [url, exportsObj]); },
+        getUrl: (url) => apply(mapGet, byUrl, [url]),
+        addSync: (fn) => { syncs[syncs.length] = fn; },
+        syncAll,
+      },
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  }
   // WebAssembly.Module is serializable (HTML "serializable objects", WebAssembly Web API
   // "serialization"): JavaScriptCore keeps no copy of a module's bytes, so every module a
   // realm makes (compile, instantiate's `module`, the constructor) is recorded here with a copy
@@ -570,13 +859,14 @@
   // before the source is); instantiate checks only bytes with a valid import
   // object, so its argument TypeErrors come first (as Chrome) and a compiled
   // Module passes.
-  const wasmStreaming = (read, allowed) => {
+  const wasmStreaming = (read, allowed, wrapImportFn) => {
     const wasm = typeof WebAssembly === 'object' && WebAssembly !== null ? WebAssembly : undefined;
     if (wasm === undefined) return undefined;
     const compile = wasm.compile, instantiate = wasm.instantiate;
     const Module = wasm.Module, CompileError = wasm.CompileError;
     const Promise_ = Promise, then = Promise.prototype.then, construct = Reflect.construct;
     let armed = false;
+    let isWasmFunc = () => false;
     const refusal = (method) => new CompileError(
       `${method}: Refused to compile or instantiate WebAssembly module because neither 'wasm-unsafe-eval' nor 'unsafe-eval' is an allowed source of script in the Content Security Policy`);
     const rejection = (method) => {
@@ -590,6 +880,47 @@
       if (value === null || typeof value !== 'object') return false;
       try { apply(bufferLength, value, []); return true; } catch (_) { return false; }
     };
+    const wrapImports = (importObject) => {
+      if (typeof wrapImportFn !== 'function' || importObject === null || (typeof importObject !== 'object' && typeof importObject !== 'function')) {
+        return importObject;
+      }
+      let out = null;
+      for (const modName of ownKeys(importObject)) {
+        if (typeof modName !== 'string') continue;
+        const modDesc = getOwnPropertyDescriptor(importObject, modName);
+        if (!modDesc || !modDesc.enumerable || !('value' in modDesc)) continue;
+        const modVal = modDesc.value;
+        if (modVal === null || (typeof modVal !== 'object' && typeof modVal !== 'function')) continue;
+        let modOut = null;
+        for (const impName of ownKeys(modVal)) {
+          if (typeof impName !== 'string') continue;
+          const impDesc = getOwnPropertyDescriptor(modVal, impName);
+          if (!impDesc || !impDesc.enumerable || !('value' in impDesc)) continue;
+          const fn = impDesc.value;
+          if (typeof fn === 'function' && !isWasmFunc(fn)) {
+            if (!modOut) {
+              modOut = { __proto__: null };
+              for (const k of ownKeys(modVal)) {
+                const d = getOwnPropertyDescriptor(modVal, k);
+                if (d && d.enumerable && 'value' in d) defineProperty(modOut, k, { __proto__: null, value: d.value, writable: true, enumerable: true, configurable: true });
+              }
+            }
+            defineProperty(modOut, impName, { __proto__: null, value: wrapImportFn(fn), writable: true, enumerable: true, configurable: true });
+          }
+        }
+        if (modOut) {
+          if (!out) {
+            out = { __proto__: null };
+            for (const k of ownKeys(importObject)) {
+              const d = getOwnPropertyDescriptor(importObject, k);
+              if (d && d.enumerable && 'value' in d) defineProperty(out, k, { __proto__: null, value: d.value, writable: true, enumerable: true, configurable: true });
+            }
+          }
+          defineProperty(out, modName, { __proto__: null, value: modOut, writable: true, enumerable: true, configurable: true });
+        }
+      }
+      return out || importObject;
+    };
 
     // `compile` and `instantiate` as they record the modules they make.
     const tracking = {
@@ -600,9 +931,13 @@
       },
       instantiate() {
         const bytes = sourceBytes(arguments[0]);
-        const promise = apply(instantiate, this, arguments);
-        return bytes === undefined ? promise : apply(then, promise, [(result) => {
-          if (result !== null && typeof result === 'object') track(result.module, bytes);
+        const args = arguments.length >= 2 ? [arguments[0], wrapImports(arguments[1]), ...Array.prototype.slice.call(arguments, 2)] : arguments;
+        const promise = apply(instantiate, this, args);
+        return apply(then, promise, [(result) => {
+          if (result !== null && typeof result === 'object') {
+            if (bytes !== undefined && result.module) track(result.module, bytes);
+            tagExports(result.instance || result);
+          }
           return result;
         }]);
       },
@@ -686,6 +1021,252 @@
           defineProperty(prototype, 'constructor', { __proto__: null, value: Gated, writable: own.writable, enumerable: own.enumerable, configurable: own.configurable });
       }
     }
+
+    // JS Type Reflection (`Global`/`Memory`/`Table`/`Tag`.prototype.type) + Type Reflection `WebAssembly.Function`.
+    const wrapWasmCtor = (name, onConstruct, proxyDesc = true) => {
+      const Orig = wasm[name];
+      if (typeof Orig !== 'function') return undefined;
+      const Wrapped = function () {
+        'use strict';
+        if (new.target === undefined) return apply(Orig, this, arguments);
+        if (!proxyDesc) {
+          const inst = construct(Orig, arguments, new.target);
+          onConstruct(inst, null);
+          return inst;
+        }
+        const rawDesc = arguments.length > 0 ? arguments[0] : undefined;
+        let captured = null;
+        let args = arguments;
+        if (rawDesc !== null && (typeof rawDesc === 'object' || typeof rawDesc === 'function')) {
+          captured = { __proto__: null };
+          const descProxy = new Proxy_(rawDesc, {
+            __proto__: null,
+            get(t, k) {
+              const v = reflectGet(t, k, t);
+              if (typeof k === 'string') captured[k] = v;
+              return v;
+            },
+          });
+          args = [descProxy];
+          for (let i = 1; i < arguments.length; i++) append(args, arguments[i]);
+        }
+        const inst = construct(Orig, args, new.target);
+        if (captured !== null || onConstruct.length <= 1) onConstruct(inst, captured);
+        return inst;
+      };
+      for (const key of ownKeys(Orig)) {
+        if (key === 'length' || key === 'name') continue;
+        const descriptor = getOwnPropertyDescriptor(Orig, key);
+        descriptor.__proto__ = null;
+        defineProperty(Wrapped, key, descriptor);
+      }
+      setPrototypeOf(Wrapped, getPrototypeOf(Orig));
+      if (replace(wasm, name, Orig, Wrapped) && Orig.prototype !== null && typeof Orig.prototype === 'object') {
+        const own = getOwnPropertyDescriptor(Orig.prototype, 'constructor');
+        if (own !== undefined && own.value === Orig) {
+          defineProperty(Orig.prototype, 'constructor', { __proto__: null, value: Wrapped, writable: own.writable, enumerable: own.enumerable, configurable: own.configurable });
+        }
+      }
+      return Orig;
+    };
+    const defineProtoMethod = (proto, name, fn, len = 0) => {
+      if (!proto || getOwnPropertyDescriptor(proto, name) !== undefined) return;
+      defineProperty(fn, 'length', { __proto__: null, value: len, configurable: true });
+      defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
+      defineProperty(proto, name, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true });
+    };
+    const resolveNum = (v) => (typeof v === 'number' ? v : Number_(v));
+    const resolveStr = (v) => (typeof v === 'function' ? v() : v);
+
+    const globalMeta = new WeakMap_();
+    const OrigGlobal = wrapWasmCtor('Global', (inst, cap) => {
+      if (cap === null) return;
+      const rawVal = cap.value;
+      apply(wmSet, globalMeta, [inst, {
+        __proto__: null,
+        mutable: Boolean_(cap.mutable),
+        value: typeof rawVal === 'string' ? rawVal : () => String_(rawVal),
+      }]);
+    });
+    if (OrigGlobal) {
+      defineProtoMethod(OrigGlobal.prototype, 'type', function type() {
+        const m = apply(wmGet, globalMeta, [this]);
+        if (m === undefined) throw new TypeError_('WebAssembly.Global.prototype.type called on incompatible object');
+        return { mutable: m.mutable, value: resolveStr(m.value) };
+      });
+    }
+
+    const memoryMeta = new WeakMap_();
+    const OrigMemory = wrapWasmCtor('Memory', (inst, cap) => {
+      if (cap === null) return;
+      const min = cap.minimum !== undefined ? cap.minimum : cap.initial;
+      const hasShared = 'shared' in cap && cap.shared !== undefined;
+      apply(wmSet, memoryMeta, [inst, {
+        __proto__: null,
+        minimum: min,
+        maximum: cap.maximum,
+        shared: hasShared ? Boolean_(cap.shared) : undefined,
+      }]);
+    });
+    if (OrigMemory) {
+      defineProtoMethod(OrigMemory.prototype, 'type', function type() {
+        const m = apply(wmGet, memoryMeta, [this]);
+        if (m === undefined) throw new TypeError_('WebAssembly.Memory.prototype.type called on incompatible object');
+        const out = { minimum: resolveNum(m.minimum) };
+        if (m.maximum !== undefined) out.maximum = resolveNum(m.maximum);
+        if (m.shared !== undefined) out.shared = m.shared;
+        return out;
+      });
+    }
+
+    const tagMeta = new WeakMap_();
+    const OrigTag = wrapWasmCtor('Tag', (inst, cap) => {
+      if (cap === null) return;
+      const params = cap.parameters !== undefined ? arrayFrom(cap.parameters, String_) : [];
+      apply(wmSet, tagMeta, [inst, params]);
+    });
+    if (OrigTag) {
+      defineProtoMethod(OrigTag.prototype, 'type', function type() {
+        const m = apply(wmGet, tagMeta, [this]);
+        if (m === undefined) throw new TypeError_('WebAssembly.Tag.prototype.type called on incompatible object');
+        return { parameters: arrayFrom(m) };
+      });
+    }
+
+    const tableMeta = new WeakMap_();
+    const tableJsFuncs = new WeakMap_();
+    const OrigTable = wrapWasmCtor('Table', (inst, cap) => {
+      if (cap === null) return;
+      const min = cap.minimum !== undefined ? cap.minimum : cap.initial;
+      const rawEl = cap.element;
+      apply(wmSet, tableMeta, [inst, {
+        __proto__: null,
+        element: typeof rawEl === 'string' ? rawEl : () => String_(rawEl),
+        minimum: min,
+        maximum: cap.maximum,
+      }]);
+    });
+    if (OrigTable) {
+      defineProtoMethod(OrigTable.prototype, 'type', function type() {
+        const m = apply(wmGet, tableMeta, [this]);
+        if (m === undefined) throw new TypeError_('WebAssembly.Table.prototype.type called on incompatible object');
+        const out = { element: resolveStr(m.element), minimum: resolveNum(m.minimum) };
+        if (m.maximum !== undefined) out.maximum = resolveNum(m.maximum);
+        return out;
+      });
+    }
+
+    let tagExports = (instance) => instance;
+    if (wasm.Function === undefined) {
+      const VALID_VALTYPES = ['i32', 'i64', 'f32', 'f64', 'v128', 'externref', 'anyfunc', 'funcref'];
+      const funcMeta = new WeakMap_();
+      const validateValTypeArray = (val, field) => {
+        if (val === null || (typeof val !== 'object' && typeof val !== 'function')) {
+          throw new TypeError_(`Failed to construct 'WebAssembly.Function': '${field}' must be a sequence.`);
+        }
+        const raw = arrayFrom(val);
+        const out = [];
+        for (let i = 0; i < raw.length; i++) {
+          const item = raw[i];
+          if (typeof item !== 'string' || !apply(arrayIncludes, VALID_VALTYPES, [item])) {
+            throw new TypeError_(`Failed to construct 'WebAssembly.Function': invalid ${field} value type.`);
+          }
+          append(out, item);
+        }
+        return out;
+      };
+      const WasmFunction = function Function(type, func) {
+        'use strict';
+        if (new.target === undefined) {
+          throw new TypeError_("Failed to construct 'WebAssembly.Function': Please use the 'new' operator.");
+        }
+        if (arguments.length < 2) {
+          throw new TypeError_(`Failed to construct 'WebAssembly.Function': 2 arguments required, but only ${arguments.length} present.`);
+        }
+        if (type === null || (typeof type !== 'object' && typeof type !== 'function')) {
+          throw new TypeError_("Failed to construct 'WebAssembly.Function': argument 0 must be an object.");
+        }
+        const rawParams = type.parameters;
+        const rawResults = type.results;
+        if (rawParams === undefined || rawResults === undefined) {
+          throw new TypeError_("Failed to construct 'WebAssembly.Function': 'parameters' and 'results' are required.");
+        }
+        const parameters = validateValTypeArray(rawParams, 'parameters');
+        const results = validateValTypeArray(rawResults, 'results');
+        if (typeof func !== 'function') {
+          throw new TypeError_("Failed to construct 'WebAssembly.Function': argument 1 must be a function.");
+        }
+        // Arrow wrapper: natively callable and natively non-constructible.
+        const wrapper = (...args) => apply(func, undefined, args);
+        setPrototypeOf(wrapper, new.target === WasmFunction ? WasmFunctionProto : new.target.prototype);
+        apply(wmSet, funcMeta, [wrapper, { __proto__: null, parameters, results }]);
+        return wrapper;
+      };
+      const WasmFunctionProto = WasmFunction.prototype;
+      const FuncProto = getPrototypeOf(() => {});
+      setPrototypeOf(WasmFunctionProto, FuncProto);
+      defineProperty(WasmFunction, 'length', { __proto__: null, value: 2, configurable: true });
+      defineProperty(WasmFunctionProto, toStringTag, { __proto__: null, value: 'WebAssembly.Function', configurable: true });
+      isWasmFunc = (v) => getPrototypeOf(v) === WasmFunctionProto;
+      defineProtoMethod(WasmFunctionProto, 'type', function type() {
+        const m = apply(wmGet, funcMeta, [this]);
+        if (m === undefined) throw new TypeError_('WebAssembly.Function.prototype.type called on incompatible object');
+        return { parameters: arrayFrom(m.parameters), results: arrayFrom(m.results) };
+      });
+      defineProperty(wasm, 'Function', { __proto__: null, value: WasmFunction, writable: true, enumerable: true, configurable: true });
+
+      tagExports = (instance) => {
+        if (instance === null || typeof instance !== 'object') return instance;
+        const ex = reflectGet(instance, 'exports', instance);
+        if (ex === null || typeof ex !== 'object') return instance;
+        for (const k of ownKeys(ex)) {
+          const v = reflectGet(ex, k, ex);
+          if (typeof v === 'function' && getPrototypeOf(v) === FuncProto && getOwnPropertyDescriptor(v, 'prototype') === undefined) {
+            setPrototypeOf(v, WasmFunctionProto);
+          }
+        }
+        return instance;
+      };
+      wrapWasmCtor('Instance', (inst) => { tagExports(inst); }, false);
+
+      if (OrigTable && OrigTable.prototype) {
+        const origGet = OrigTable.prototype.get;
+        const origSet = OrigTable.prototype.set;
+        if (typeof origGet === 'function' && typeof origSet === 'function') {
+          replace(OrigTable.prototype, 'set', origSet, function set(index, value) {
+            if (arguments.length < 1) return apply(origSet, this, arguments);
+            if (value !== null && typeof value === 'function' && apply(wmGet, funcMeta, [value]) !== undefined) {
+              apply(origSet, this, [index, null]);
+              const idx = index >>> 0;
+              let map = apply(wmGet, tableJsFuncs, [this]);
+              if (map === undefined) {
+                map = new Map_();
+                apply(wmSet, tableJsFuncs, [this, map]);
+              }
+              apply(mapSet, map, [idx, value]);
+              return undefined;
+            }
+            const res = apply(origSet, this, arguments);
+            const map = apply(wmGet, tableJsFuncs, [this]);
+            if (map !== undefined) apply(mapDelete, map, [index >>> 0]);
+            return res;
+          });
+          replace(OrigTable.prototype, 'get', origGet, function get(index) {
+            const res = apply(origGet, this, arguments);
+            if (res === null) {
+              const map = apply(wmGet, tableJsFuncs, [this]);
+              if (map !== undefined) {
+                const stored = apply(mapGet, map, [index >>> 0]);
+                if (stored !== undefined) return stored;
+              }
+            } else if (typeof res === 'function' && getPrototypeOf(res) === FuncProto && getOwnPropertyDescriptor(res, 'prototype') === undefined) {
+              setPrototypeOf(res, WasmFunctionProto);
+            }
+            return res;
+          });
+        }
+      }
+    }
     return () => { armed = true; };
   };
 
@@ -734,12 +1315,16 @@
     const getter = (proto, key) => getOwnPropertyDescriptor(proto, key).get;
     const AP = Array.prototype, SP = String.prototype, U8P = Uint8Array_.prototype, TAP = getPrototypeOf(U8P);
     const ABP = ArrayBuffer.prototype, DVP = DataView.prototype;
-    const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject, DOMException_ = DOMException;
+    const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject;
     const wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has, WeakMap_ = WeakMap;
+    const WeakRef_ = WeakRef, wrDeref = WeakRef.prototype.deref;
+    const Map_ = Map, Number_ = Number, DataView_ = DataView, BigInt_ = BigInt;
     return freeze({
       __proto__: null,
       apply, construct: reflectConstruct,
       Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, EvalError, String: String_,
+      Number: Number_, BigInt: BigInt_, DataView: DataView_, Map: Map_, isFinite: isFinite_, setPrototypeOf,
+      EventTarget: typeof EventTarget === 'function' ? EventTarget : undefined,
       domException: (name, message) => new DOMException_(message, name),
       defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames: Object.getOwnPropertyNames, keys: Object.keys, freeze,
       isFrozen: Object.isFrozen, getPrototypeOf, create, isArray: Array.isArray,
@@ -750,7 +1335,7 @@
       viewBuffer: getter(TAP, 'buffer'), viewOffset: getter(TAP, 'byteOffset'), viewLength: getter(TAP, 'byteLength'),
       typedTag: getter(TAP, toStringTag),
       dvBuffer: getter(DVP, 'buffer'), dvOffset: getter(DVP, 'byteOffset'), dvLength: getter(DVP, 'byteLength'),
-      u8Slice: U8P.slice,
+      u8Slice: U8P.slice, u8Set: U8P.set,
       jsonParse: JSON.parse, jsonStringify: JSON.stringify,
       promiseResolve: (value) => apply(promiseResolve, Promise_, [value]),
       promiseReject: (value) => apply(promiseReject, Promise_, [value]),
@@ -759,6 +1344,8 @@
       weakMapGet: (map, key) => apply(wmGet, map, [key]),
       weakMapSet: (map, key, value) => { apply(wmSet, map, [key, value]); },
       weakMapHas: (map, key) => apply(wmHas, map, [key]),
+      newWeakRef: (value) => new WeakRef_(value),
+      weakRefDeref: (wr) => apply(wrDeref, wr, []),
       symbolIterator, symbolToStringTag: toStringTag,
       mathTrunc: Math.trunc,
       // The realm's global object (`globalThis` is a property the page can replace), its timer and Event, and EventTarget's
@@ -771,21 +1358,123 @@
     });
   })();
 
+  // HTML agent formalism: Window's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
+  // DedicatedWorker and SharedWorker have [[CanBlock]] = true; ServiceWorker overrides it in worker_scope.rs.
+  if (typeof Window === 'function' && typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') {
+    const TE = TypeError;
+    defineProperty(Atomics, 'wait', {
+      value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); },
+      writable: true, enumerable: false, configurable: true,
+    });
+  }
+
+  const datasetProxies = new WeakMap_();
+  const datasetProxy = (real) => {
+    const existing = apply(wmGet, datasetProxies, [real]);
+    if (existing !== undefined) return existing;
+    const proxy = new Proxy_(create(null), {
+      __proto__: null,
+      getPrototypeOf: () => getPrototypeOf(real),
+      setPrototypeOf: (_, p) => reflectSetPrototypeOf(real, p),
+      isExtensible: () => reflectIsExtensible(real),
+      preventExtensions: () => reflectPreventExtensions(real),
+      getOwnPropertyDescriptor(_, k) {
+        const d = reflectGOPD(real, k);
+        if (d === undefined || typeof k === 'symbol') return d;
+        return { __proto__: null, value: d.value, writable: true, enumerable: true, configurable: true };
+      },
+      defineProperty: (_, k, desc) => reflectDefine(real, k, desc),
+      has: (_, k) => reflectHas(real, k),
+      get: (_, k, r) => reflectGet(real, k, r),
+      set: (_, k, v) => reflectSet(real, k, v, real),
+      deleteProperty: (_, k) => reflectDelete(real, k),
+      ownKeys: () => ownKeys(real),
+    });
+    apply(wmSet, datasetProxies, [real, proxy]);
+    return proxy;
+  };
+
+  // CustomStateSet: completes CustomStateSet.prototype's setlike<DOMString>
+  // members once its interface is populated (`after_populate`).
+  const customStateSet = (states) => (proto) => {
+    const Set_ = Set, setProto = Set_.prototype;
+    const setValues = setProto.values, setEntries = setProto.entries, setAdd = setProto.add,
+      setDelete = setProto.delete, setClear = setProto.clear;
+    const nativeAdd = proto.add, nativeDelete = proto.delete, nativeClear = proto.clear, nativeHas = proto.has;
+    const mirrors = new WeakMap_();
+    const mirror = (o) => {
+      let m = apply(wmGet, mirrors, [o]);
+      if (m === undefined) {
+        m = new Set_();
+        const current = states(o);
+        for (let i = 0; i < current.length; i++) apply(setAdd, m, [current[i]]);
+        apply(wmSet, mirrors, [o, m]);
+      }
+      return m;
+    };
+    const method = (name, length, fn) => {
+      defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
+      defineProperty(fn, 'length', { __proto__: null, value: length, configurable: true });
+      defineProperty(proto, name, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true });
+      return fn;
+    };
+    method('add', 1, function (value) {
+      if (arguments.length < 1) return apply(nativeAdd, this, []);
+      value = `${value}`;
+      apply(nativeAdd, this, [value]);
+      apply(setAdd, mirror(this), [value]);
+      return this;
+    });
+    method('delete', 1, function (value) {
+      if (arguments.length < 1) return apply(nativeDelete, this, []);
+      value = `${value}`;
+      const deleted = apply(nativeDelete, this, [value]);
+      apply(setDelete, mirror(this), [value]);
+      return deleted;
+    });
+    method('clear', 0, function () {
+      apply(nativeClear, this, []);
+      apply(setClear, mirror(this), []);
+    });
+    const brand = (o) => { apply(nativeHas, o, ['']); return mirror(o); };
+    const values = method('values', 0, function () { return apply(setValues, brand(this), []); });
+    method('keys', 0, function () { return apply(setValues, brand(this), []); });
+    defineProperty(proto, symbolIterator, { __proto__: null, value: values, writable: true, configurable: true });
+    method('entries', 0, function () { return apply(setEntries, brand(this), []); });
+    method('forEach', 1, function (callback, thisArg) {
+      if (typeof callback !== 'function') throw new TypeError_('CustomStateSet.forEach: callback is not a function');
+      for (const v of apply(setValues, brand(this), [])) apply(callback, thisArg, [v, v, this]);
+    });
+  };
+
   return {
     intrinsics,
+    datasetProxy,
     highlightPrimitives,
     rtcPrimitives,
     blobParts,
-    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
+    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, checkFixedBufferSource, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
     mutationOptions,
     intersection: [intersectionThresholds, freeze],
     formData: [formDataPopulated, formDataIteratorPopulated],
+    eventCountsPopulated,
+    storage: [storagePopulated, storageProxyFactory, unwrapStorage],
     headers: [headersHelpers, headersPopulated],
     urlSearchParams,
     fontFeatureMap,
     mediaSourceStatics(_prototype, constructor) {
       const descriptor = getOwnPropertyDescriptor({ get canConstructInDedicatedWorker() { return true; } }, 'canConstructInDedicatedWorker');
       defineProperty(constructor, 'canConstructInDedicatedWorker', descriptor);
+    },
+    iframePermissionsPolicy(nativeGet) {
+      return (proto) => {
+        defineProperty(proto, 'permissionsPolicy', {
+          __proto__: null,
+          get: named(function () { return nativeGet(this); }, 'get permissionsPolicy'),
+          enumerable: true,
+          configurable: true,
+        });
+      };
     },
     structuredClone: (guard, fail, domException) => structuredCloneFactory(guard, fail, domException, tracker),
     wasmStreaming,
@@ -795,5 +1484,49 @@
     // `window[0]`.. frame indices).
     accessor: (global, key, get) => defineProperty(global, key, { get, enumerable: true, configurable: true }),
     locationUnforgeables,
+    animGroupClasses: (ensureImpl) => {
+      const enumProto = (C) => {
+        for (const k of ownKeys(C.prototype)) {
+          if (k === 'constructor' || typeof k === 'symbol') continue;
+          const d = getOwnPropertyDescriptor(C.prototype, k);
+          if (d && d.configurable) { d.enumerable = true; defineProperty(C.prototype, k, d); }
+        }
+      };
+      class AnimationNodeList {
+        constructor() { throw new TypeError_('Illegal constructor'); }
+        get length() { return ensureImpl().nodeListLength(this); }
+        item(index) {
+          if (arguments.length < 1) throw new TypeError_("Failed to execute 'item' on 'AnimationNodeList': 1 argument required, but only 0 present.");
+          return ensureImpl().nodeListItem(this, index);
+        }
+      }
+      class GroupEffect {
+        constructor(children, timing = undefined) {
+          if (arguments.length < 1) throw new TypeError_("Failed to construct 'GroupEffect': 1 argument required, but only 0 present.");
+          ensureImpl().initGroup(this, children, timing, AnimationNodeList);
+        }
+        get children() { return ensureImpl().children(this); }
+        get firstChild() { return ensureImpl().firstChild(this); }
+        get lastChild() { return ensureImpl().lastChild(this); }
+        clone() { return ensureImpl().cloneGroup(this, GroupEffect); }
+        prepend(...items) { return ensureImpl().prepend(this, items); }
+        append(...items) { return ensureImpl().append(this, items); }
+      }
+      class SequenceEffect extends GroupEffect {
+        constructor(children, timing = undefined) {
+          if (arguments.length < 1) throw new TypeError_("Failed to construct 'SequenceEffect': 1 argument required, but only 0 present.");
+          super(children, timing);
+        }
+        clone() { return ensureImpl().cloneSeq(this, SequenceEffect); }
+      }
+      defineProperty(AnimationNodeList.prototype, toStringTag, { value: 'AnimationNodeList', configurable: true });
+      defineProperty(GroupEffect.prototype, toStringTag, { value: 'GroupEffect', configurable: true });
+      defineProperty(SequenceEffect.prototype, toStringTag, { value: 'SequenceEffect', configurable: true });
+      enumProto(AnimationNodeList);
+      enumProto(GroupEffect);
+      enumProto(SequenceEffect);
+      return { __proto__: null, AnimationNodeList, GroupEffect, SequenceEffect };
+    },
+    customStateSet,
   };
 }

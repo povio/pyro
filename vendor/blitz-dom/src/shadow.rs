@@ -134,7 +134,11 @@ impl Node {
         self.children.iter().any(|&id| {
             let child = self.with(id);
             match child.element_data() {
-                Some(data) if data.name.ns == markup5ever::ns!(html) && &*data.name.local == "slot" => {
+                Some(data)
+                    if data.name.ns == markup5ever::ns!(html)
+                        && &*data.name.local == "slot"
+                        && child.containing_shadow_host_id().is_some() =>
+                {
                     crate::util::ensure_stack(|| child.any_flattened_slottable(found))
                 }
                 Some(_) => found(child),
@@ -261,20 +265,49 @@ impl BaseDocument {
 
     /// pyro: `:has-slotted(<selector>)` matches a slot by its assigned elements (`stylo.rs`), whose
     /// attributes and states Stylo's invalidation does not relate to the slot: a change of one of
-    /// an element assigned to a slot restyles that slot, and the slots it is assigned to in turn
-    /// (`:has-slotted` takes flattened slottables). Assignment changes restyle the slot as a
-    /// change of its children (`restyle_for_child_list_change`).
+    /// an element assigned to a slot restyles that slot, its later siblings, and the slots it is
+    /// assigned to in turn (`:has-slotted` takes flattened slottables).
     pub(crate) fn invalidate_has_slotted(&self, node_id: NodeId) {
         if !self.nodes.has_shadow_hosts {
             return;
         }
         let Some(mut current) = self.nodes.get(node_id).filter(|node| node.is_element()) else { return };
         while let Some(slot) = current.assigned_slot_id().and_then(|id| self.nodes.get(id)) {
-            if let Some(mut data) = style::dom::TElement::mutate_data(&slot) {
-                data.hint.insert(RestyleHint::RESTYLE_SELF);
-            }
-            slot.mark_ancestors_dirty();
+            self.restyle_slot_and_later_siblings(slot);
             current = slot;
+        }
+    }
+
+    /// pyro: invalidates a `<slot>` whose assignment/children changed and any enclosing slots it is
+    /// assigned to (including later siblings for `slot:has-slotted + ...` / `~ ...`).
+    pub(crate) fn invalidate_slot_dependents(&self, slot_id: NodeId) {
+        if !self.nodes.has_shadow_hosts {
+            return;
+        }
+        if let Some(slot) = self.nodes.get(slot_id).filter(|node| node.is_element()) {
+            self.restyle_slot_and_later_siblings(slot);
+            self.invalidate_has_slotted(slot_id);
+        }
+    }
+
+    fn restyle_slot_and_later_siblings(&self, slot: &Node) {
+        if let Some(mut data) = style::dom::TElement::mutate_data(&slot) {
+            data.hint.insert(RestyleHint::RESTYLE_SELF);
+        }
+        // Mark ancestors before `parent.set_dirty_descendants()` below, since `mark_ancestors_dirty`
+        // stops as soon as an ancestor already has `dirty_descendants` set.
+        slot.mark_ancestors_dirty();
+        if let Some(parent) = slot.parent.and_then(|id| self.nodes.get(id)) {
+            if let Some(pos) = parent.children.iter().position(|&id| id == slot.id) {
+                for &sib_id in &parent.children[pos + 1..] {
+                    if let Some(sib) = self.nodes.get(sib_id).filter(|n| n.is_element()) {
+                        if let Some(mut data) = style::dom::TElement::mutate_data(&sib) {
+                            data.hint.insert(RestyleHint::restyle_subtree());
+                        }
+                    }
+                }
+            }
+            parent.set_dirty_descendants();
         }
     }
 
@@ -379,7 +412,7 @@ impl BaseDocument {
     /// Rebuilds the cascade data of the shadow roots whose sheets changed (the shadow trees,
     /// hosts and assigned nodes are restyled), and drops the styles of hosts no longer in the
     /// document.
-    pub(crate) fn flush_shadow_styles(&mut self) {
+    pub(crate) fn flush_shadow_styles(&mut self, doc_rebuilt: bool) {
         if self.nodes.shadow_roots.is_empty() {
             return;
         }
@@ -392,6 +425,7 @@ impl BaseDocument {
                 !self.nodes.get(host).is_some_and(|node| node.is_shadow_host() && node.flags.is_in_document())
             })
             .collect();
+        let mut changed_shadow_props = !gone.is_empty();
         for host in gone {
             if let Some(root) = self.nodes.shadow_roots.remove(&host) {
                 for node_id in root.sheets.keys() {
@@ -402,13 +436,75 @@ impl BaseDocument {
         let guard = self.guard.read();
         let mut restyle = Vec::new();
         let mut changed_rules = Vec::new();
-        for (&host, root) in self.nodes.shadow_roots.iter_mut() {
-            if root.styles.stylesheets.dirty() {
-                changed_rules.extend(root.styles.flush(&mut self.stylist, &guard).cascade_data_difference.changed_position_try_names);
-                restyle.push(host);
+        if doc_rebuilt {
+            for root in self.nodes.shadow_roots.values_mut() {
+                if root.styles.data.has_apply_or_mixins {
+                    root.styles.stylesheets.force_dirty();
+                }
             }
         }
+        let mut hosts: Vec<NodeId> = self.nodes.shadow_roots.keys().copied().collect();
+        hosts.sort_by_key(|&h| {
+            let mut depth = 0usize;
+            let mut cur = self.nodes.get(h).and_then(|n| n.containing_shadow_host_id());
+            while let Some(p) = cur {
+                depth += 1;
+                cur = self.nodes.get(p).and_then(|n| n.containing_shadow_host_id());
+            }
+            depth
+        });
+        let mut rebuilt_hosts: Vec<NodeId> = Vec::new();
+        for host in hosts {
+            let Some(mut root) = self.nodes.shadow_roots.remove(&host) else {
+                continue;
+            };
+            let mut ancestors = Vec::new();
+            let mut cur = self.nodes.get(host).and_then(|n| n.containing_shadow_host_id());
+            while let Some(p) = cur {
+                ancestors.push(p);
+                cur = self.nodes.get(p).and_then(|n| n.containing_shadow_host_id());
+            }
+            if root.styles.data.has_apply_or_mixins
+                && ancestors.iter().any(|h| rebuilt_hosts.contains(h))
+            {
+                root.styles.stylesheets.force_dirty();
+            }
+            if root.styles.stylesheets.dirty() {
+                let outer_data: Vec<&style::stylist::CascadeData> = ancestors
+                    .iter()
+                    .filter_map(|h| self.nodes.shadow_roots.get(h).map(|r| &*r.styles.data))
+                    .collect();
+                let inv = style::stylist::with_outer_mixin_maps(&outer_data, &mut self.stylist, |stylist| {
+                    root.styles.flush(stylist, &guard)
+                });
+                changed_rules.extend(inv.cascade_data_difference.changed_position_try_names);
+                restyle.push(host);
+                rebuilt_hosts.push(host);
+                changed_shadow_props = true;
+            }
+            self.nodes.shadow_roots.insert(host, root);
+        }
         drop(guard);
+        if changed_shadow_props {
+            let mut hosts: Vec<NodeId> = self.nodes.shadow_roots.keys().copied().collect();
+            hosts.sort_unstable();
+            let mut shadow_props = style::selector_map::PrecomputedHashMap::default();
+            for host in hosts {
+                if let Some(root) = self.nodes.shadow_roots.get(&host) {
+                    for (name, entries) in root.styles.data.custom_property_registrations().iter() {
+                        if let Some((reg, _)) = entries.last() {
+                            shadow_props.insert(name.clone(), reg.clone());
+                        }
+                    }
+                }
+            }
+            if self.stylist.set_shadow_custom_property_registrations(shadow_props) {
+                self.stylist.rebuild_initial_values_for_custom_properties();
+                if let Some(root_id) = self.try_root_element().map(|r| r.id) {
+                    self.nodes[root_id].set_restyle_hint(RestyleHint::restyle_subtree());
+                }
+            }
+        }
         if !changed_rules.is_empty() { self.invalidate_anchor_rule_users(changed_rules); }
         for host in restyle {
             // `:host` rules, the shadow tree and `::slotted()` (the assigned nodes are in the

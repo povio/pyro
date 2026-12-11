@@ -23,6 +23,9 @@ use style_traits::{StyleParseErrorKind, ToCss};
 /// Specified SVG Paint value
 pub type SVGPaint = generic::GenericSVGPaint<Color, SpecifiedUrl>;
 
+/// Specified value for `text-decoration-fill` / `text-decoration-stroke`.
+pub type TextDecorationPaint = generic::GenericTextDecorationPaint<SVGPaint>;
+
 /// `<length> | <percentage> | <number>` (preserves unitless `<number>` including `calc(3)` for
 /// specified serialization, while computing to `<length-percentage>` in user units).
 #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
@@ -183,9 +186,9 @@ impl Parse for SVGStrokeDashArray {
 /// <opacity-value> | context-fill-opacity | context-stroke-opacity
 pub type SVGOpacity = generic::SVGOpacity<Opacity>;
 
-/// `none | <length [0,∞]> | <number [0,∞]>`
+/// `none | <length [0,∞]>`
 pub type SVGPathLength =
-    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLengthOrNumber>;
+    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLength>;
 
 /// The specified value for a single CSS paint-order property.
 #[repr(u8)]
@@ -641,8 +644,10 @@ pub enum StrokeLinecap {
 #[repr(u8)]
 pub enum StrokeLinejoin {
     Miter,
+    MiterClip,
     Round,
     Bevel,
+    Arcs,
 }
 
 /// https://drafts.fxtf.org/css-masking-1/#propdef-mask-type

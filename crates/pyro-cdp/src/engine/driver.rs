@@ -1750,6 +1750,17 @@ const URL_POLL: Duration = Duration::from_millis(25);
 /// nothing in the DOM changes (see [`EngineHost::park_retry`]).
 const ACT_POLL: Duration = Duration::from_millis(100);
 
+/// A parked run's deadline published to [`RunningCommand`] for the watchdog.
+struct PublishedDeadline {
+    session: String,
+    id: u64,
+    at: Instant,
+    message: String,
+    /// For `Phase::Await`: once settled, the watchdog must not fail the step
+    /// even if the remainder of the current JS turn runs past `at`.
+    settled: Option<Settlement>,
+}
+
 /// The command running on the browser thread now (a page command, or a
 /// `Pyro.run` driven between commands), shared with the connection's
 /// watchdog check (conn.rs `check_during_script`): a `Pyro.cancelRun` for
@@ -1765,7 +1776,7 @@ pub(crate) struct RunningCommand {
     stopped: RefCell<Option<(String, u64)>>,
     /// Parked runs: session, command id, when the current step times out,
     /// and the error it then fails with ([`EngineHost::publish_deadlines`]).
-    deadlines: RefCell<Vec<(String, u64, Instant, String)>>,
+    deadlines: RefCell<Vec<PublishedDeadline>>,
     /// Runs answered with their step's timeout while page JavaScript held
     /// the thread ([`RunningCommand::expired`]): dropped, unanswered again,
     /// once the engine gets to them.
@@ -1826,15 +1837,18 @@ impl RunningCommand {
     /// it next serves its waiters.
     pub(crate) fn expired(&self, now: Instant) -> Vec<(String, u64, String)> {
         let mut deadlines = self.deadlines.borrow_mut();
-        if deadlines.iter().all(|(_, _, at, _)| now < *at + BUSY_DEADLINE_GRACE) {
+        let should_expire = |d: &PublishedDeadline| {
+            now >= d.at + BUSY_DEADLINE_GRACE && !d.settled.as_ref().is_some_and(|s| s.borrow().is_some())
+        };
+        if !deadlines.iter().any(should_expire) {
             return Vec::new();
         }
         let mut out = Vec::new();
-        deadlines.retain(|(session, id, at, message)| {
-            if now < *at + BUSY_DEADLINE_GRACE {
+        deadlines.retain(|d| {
+            if !should_expire(d) {
                 return true;
             }
-            out.push((session.clone(), *id, message.clone()));
+            out.push((d.session.clone(), d.id, d.message.clone()));
             false
         });
         self.answered.borrow_mut().extend(out.iter().map(|(s, id, _)| (s.clone(), *id)));
@@ -1979,7 +1993,7 @@ impl Waiter {
 
 #[derive(Default)]
 pub(crate) struct Waiters {
-    list: Vec<Waiter>,
+    pub(super) list: Vec<Waiter>,
     selectors: RefCell<SelectorCache>,
     /// Last `(page, handles_issued)` proven free of active rAF loops by a completed stability frame.
     quiet_handles: Option<(Weak<PageDom>, u32)>,
@@ -2672,6 +2686,9 @@ fn extract_regex_literals(pattern: &str, flags: &str) -> Option<RegexPrefilter> 
             continue;
         }
         match b[i] {
+            b'\\' if depth > 0 => {
+                i += if i + 1 < b.len() { 2 } else { 1 };
+            }
             b'\\' => {
                 if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() {
                     let ch = b[i + 1];
@@ -2948,34 +2965,110 @@ fn self_and_ancestors(dom: &Dom, id: NodeId) -> impl Iterator<Item = NodeId> + '
     std::iter::successors(Some(id), move |n| dom.parent_element(*n).ok().flatten())
 }
 
+/// Whether `id` has an explicit `aria-labelledby` content attribute or `ElementInternals.ariaLabelledByElements`.
+pub(super) fn has_aria_labelledby(dom: &Dom, id: NodeId) -> bool {
+    aria_attr(dom, id, "aria-labelledby").is_some()
+        || dom.aria_explicit_refs(id, "internals:aria-labelledby").is_some()
+}
+
 /// Playwright's `hasExplicitAccessibleName`: `<section>`/`<form>` are
 /// landmarks only with an aria name.
-fn has_explicit_name(dom: &Dom, id: NodeId) -> bool {
-    aria_attr(dom, id, "aria-label").is_some() || aria_attr(dom, id, "aria-labelledby").is_some()
+pub(super) fn has_explicit_name(dom: &Dom, id: NodeId) -> bool {
+    if aria_attr(dom, id, "aria-label").is_some_and(|l| !l.trim().is_empty()) {
+        return true;
+    }
+    if has_aria_labelledby(dom, id) || dom.aria_explicit_refs(id, "aria-labelledby").is_some() {
+        let doc = dom.root_node(id, true).unwrap_or(id);
+        if id_refs(dom, doc, id, "aria-labelledby").is_some_and(|refs| {
+            refs.iter().any(|r| {
+                !text_of(dom, *r).trim().is_empty()
+                    || aria_attr(dom, *r, "aria-label").is_some_and(|l| !l.trim().is_empty())
+            })
+        }) {
+            return true;
+        }
+    }
+    attr(dom, id, "title").is_some_and(|t| !t.trim().is_empty())
+}
+
+pub(super) fn has_minimum_group_attr(dom: &Dom, id: NodeId) -> bool {
+    attr(dom, id, "autofocus").is_some() || attr(dom, id, "draggable").is_some() || attr(dom, id, "popover").is_some()
+}
+
+fn element_aria_ref_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
+    let (Ok(target_root), Ok(mut root)) = (dom.root_node(target, false), dom.root_node(el, false)) else {
+        return false;
+    };
+    loop {
+        if root == target_root {
+            return true;
+        }
+        match dom.fragment_host(root) {
+            Ok(Some(host)) => match dom.root_node(host, false) {
+                Ok(r) => root = r,
+                Err(_) => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+fn explicit_id_refs(dom: &Dom, id: NodeId, name: &str, explicit: &[NodeId], element_scope: bool) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for &target in explicit {
+        if !dom.is_connected(target).unwrap_or(false) {
+            continue;
+        }
+        let valid = if element_scope {
+            element_aria_ref_valid(dom, id, target)
+        } else {
+            matches!((dom.root_node(id, true), dom.root_node(target, true)), (Ok(a), Ok(b)) if a == b)
+        };
+        if !valid {
+            continue;
+        }
+        let target = if name == "aria-owns" {
+            target
+        } else {
+            let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
+            target
+        };
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
 }
 
 /// The elements an IDREF list names, in order, each once (Playwright's
 /// `getIdRefs`), or `None` without the attribute.
 pub(super) fn id_refs(dom: &Dom, doc: NodeId, id: NodeId, name: &str) -> Option<Vec<NodeId>> {
     if let Some(explicit) = dom.aria_explicit_refs(id, name) {
-        let mut out = Vec::new();
-        for &target in explicit {
-            if !dom.is_connected(target).unwrap_or(false) {
-                continue;
-            }
-            let target = if name == "aria-owns" {
-                target
-            } else {
-                let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
-                target
-            };
-            if !out.contains(&target) {
-                out.push(target);
-            }
-        }
-        return Some(out);
+        return Some(explicit_id_refs(dom, id, name, explicit, true));
     }
-    let refs = attr(dom, id, name)?;
+    let refs = match attr(dom, id, name) {
+        Some(r) => r,
+        None => {
+            if let Some(suffix) = name.strip_prefix("aria-") {
+                let internals_key = match suffix {
+                    "actions" => Some("internals:aria-actions"),
+                    "controls" => Some("internals:aria-controls"),
+                    "describedby" => Some("internals:aria-describedby"),
+                    "details" => Some("internals:aria-details"),
+                    "errormessage" => Some("internals:aria-errormessage"),
+                    "flowto" => Some("internals:aria-flowto"),
+                    "labelledby" => Some("internals:aria-labelledby"),
+                    "owns" => Some("internals:aria-owns"),
+                    "activedescendant" => Some("internals:aria-activedescendant"),
+                    _ => None,
+                };
+                if let Some(explicit) = internals_key.and_then(|k| dom.aria_explicit_refs(id, k)) {
+                    return Some(explicit_id_refs(dom, id, name, explicit, false));
+                }
+            }
+            return None;
+        }
+    };
     let root = dom.root_node(id, false).unwrap_or(doc);
     let mut out = Vec::new();
     for token in refs.split_ascii_whitespace() {
@@ -3117,7 +3210,7 @@ fn has_global_aria(dom: &Dom, id: NodeId, role: &str) -> bool {
     ];
     ANY.iter().any(|a| aria_attr(dom, id, a).is_some())
         || (!LABEL_PROHIBITED.contains(&role)
-            && (aria_attr(dom, id, "aria-label").is_some() || aria_attr(dom, id, "aria-labelledby").is_some()))
+            && (aria_attr(dom, id, "aria-label").is_some() || has_aria_labelledby(dom, id)))
         || (role != "generic" && aria_attr(dom, id, "aria-roledescription").is_some())
 }
 
@@ -3213,14 +3306,24 @@ pub(super) fn role_of_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
             let implicit = implicit_role_str(dom, id);
             let conflict = implicit.unwrap_or("");
             if has_global_aria(dom, id, conflict) || pw_focusable(dom, id) {
-                implicit
+                implicit.or_else(|| (has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite")).then_some("group"))
+            } else if has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite") {
+                Some("group")
             } else {
                 Some(r)
             }
         }
+        Some("generic") => {
+            if has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite") {
+                Some("group")
+            } else {
+                Some("generic")
+            }
+        }
         Some(r) => Some(r),
-        // HTML-AAM: an element with the `popover` attribute and no other role is a `group`.
-        None => implicit_role_str(dom, id).or_else(|| attr(dom, id, "popover").map(|_| "group")),
+        // HTML-AAM minimum role: generic elements with autofocus/draggable/popover map to `group`.
+        None => implicit_role_str(dom, id)
+            .or_else(|| (has_minimum_group_attr(dom, id) && local(dom, id) != Some("cite")).then_some("group")),
     }
 }
 
@@ -3285,10 +3388,27 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
         "html" => "document",
         "img" => {
             let el = dom.element(id).ok()?;
-            let global_aria = el.attrs.iter().any(|a| a.name.local.starts_with("aria-"));
-            if attr(dom, id, "alt") == Some("")
-                && attr(dom, id, "title").is_none()
-                && !global_aria
+            let has_nonempty_label = aria_attr(dom, id, "aria-label").is_some_and(|v| !v.trim().is_empty());
+            let doc = dom.root_node(id, true).unwrap_or(id);
+            let has_valid_labelledby = aria_attr(dom, id, "aria-labelledby").is_some()
+                && id_refs(dom, doc, id, "aria-labelledby").is_some_and(|refs| {
+                    refs.iter().any(|r| {
+                        !text_of(dom, *r).trim().is_empty()
+                            || aria_attr(dom, *r, "aria-label").is_some_and(|l| !l.trim().is_empty())
+                    })
+                });
+            let other_global_aria = el.attrs.iter().any(|a| {
+                let n = &*a.name.local;
+                n.starts_with("aria-") && n != "aria-label" && n != "aria-labelledby"
+            });
+            let has_aria_name_or_state = has_nonempty_label || has_valid_labelledby || other_global_aria;
+            let blank_alt = attr(dom, id, "alt").is_some_and(|a| a.trim().is_empty());
+            let missing_alt_and_media = attr(dom, id, "alt").is_none()
+                && attr(dom, id, "src").is_none_or(|s| s.trim().is_empty())
+                && attr(dom, id, "srcset").is_none_or(|s| s.trim().is_empty())
+                && attr(dom, id, "title").is_none_or(|t| t.trim().is_empty());
+            if (blank_alt || missing_alt_and_media)
+                && !has_aria_name_or_state
                 && attr(dom, id, "tabindex").is_none()
             {
                 "presentation"
@@ -3331,7 +3451,7 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
                 // Playwright: "All browsers report it as a button" (named "Choose File").
                 "button"
             } else if raw.eq_ignore_ascii_case("checkbox") {
-                "checkbox"
+                if attr(dom, id, "switch").is_some() { "switch" } else { "checkbox" }
             } else if raw.eq_ignore_ascii_case("radio") {
                 "radio"
             } else if raw.eq_ignore_ascii_case("range") {
@@ -3343,11 +3463,33 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
             }
         }
         "ins" => "insertion",
-        "li" => "listitem",
+        "li" => {
+            let in_list = self_and_ancestors(dom, id).skip(1).any(|a| {
+                matches!(local(dom, a), Some("ul" | "ol" | "menu"))
+                    || aria_attr(dom, a, "role").is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "list"))
+            });
+            let owned_by_list = if !in_list && attr(dom, id, "id").is_some() {
+                let root = dom.root_node(id, true).unwrap_or(id);
+                elements(dom, root).any(|el| {
+                    aria_attr(dom, el, "aria-owns").is_some()
+                        && (matches!(local(dom, el), Some("ul" | "ol" | "menu"))
+                            || aria_attr(dom, el, "role").is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "list")))
+                        && id_refs(dom, root, el, "aria-owns").is_some_and(|refs| refs.contains(&id))
+                })
+            } else {
+                false
+            };
+            if in_list || owned_by_list { "listitem" } else { return None }
+        }
         "main" => "main",
         "mark" => "mark",
         "math" => "math",
         "menu" | "ol" | "ul" => "list",
+        "menubar" => if dom.is_menu_tree_violating(id) { "list" } else { "menubar" },
+        "menulist" => if dom.is_menu_tree_violating(id) { "list" } else { "menu" },
+        "menuitem" => if dom.is_menu_tree_violating(id) { "listitem" } else { "menuitem" },
+        "menuitemcheckbox" => if dom.is_menu_tree_violating(id) { "checkbox" } else { "menuitemcheckbox" },
+        "menuitemradio" => if dom.is_menu_tree_violating(id) { "radio" } else { "menuitemradio" },
         "meter" => "meter",
         "nav" => "navigation",
         "optgroup" => "group",
@@ -3438,6 +3580,8 @@ fn allows_name_from_content(role: &str, descendant: bool) -> bool {
                     | "definition"
                     | "deletion"
                     | "emphasis"
+                    | "generic"
+                    | "group"
                     | "insertion"
                     | "list"
                     | "listitem"
@@ -3498,15 +3642,30 @@ pub(super) fn hidden_for_aria(dom: &Dom, layout: &Layout, id: NodeId, ancestors:
         if local(dom, id) == Some("optgroup") && closed_select(dom, id) {
             return true;
         }
-        if ancestors {
+        let area_in_map = (local(dom, id) == Some("area"))
+            .then(|| self_and_ancestors(dom, id).skip(1).find(|a| local(dom, *a) == Some("map")))
+            .flatten();
+        if let Some(map) = area_in_map {
+            if attr(dom, id, "hidden").is_some()
+                || (ancestors && !layout.is_visible(dom, map))
+                || style.has_visibility_hidden_inherited(dom, id)
+            {
+                return true;
+            }
+        } else if ancestors {
             if !layout.is_visible(dom, id) {
                 return true;
             }
-        } else if style.has_display_none(dom, id) {
-            return true;
-        }
-        if style.has_visibility_hidden_inherited(dom, id) {
-            return true;
+            if style.has_visibility_hidden_inherited(dom, id) {
+                return true;
+            }
+        } else {
+            if style.has_display_none(dom, id) {
+                return true;
+            }
+            if style.has_visibility_hidden_inherited(dom, id) {
+                return true;
+            }
         }
     }
     // No `inert` rule: Playwright's isElementHiddenForAria has none, and
@@ -3623,6 +3782,7 @@ struct Names<'a> {
     /// ASCII whitespace is white space (a no-break space belongs to the name), whitespace-only text between
     /// inline elements is kept, and the native sources Chromium has beyond Playwright's apply.
     chrome: bool,
+    aria_owns: std::cell::OnceCell<(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>)>,
 }
 
 impl Names<'_> {
@@ -3792,9 +3952,10 @@ impl Names<'_> {
                 return name;
             }
         }
-        // 2F, 2H: content.
+        // 2F, 2H: content (Chromium does not name <tr>/<td>/<th> from cell text on the node itself).
         let summary = tag == "summary" && !matches!(role, "presentation" | "none");
-        if allows_name_from_content(role, opts.target == Target::Descendant) || summary || opts.embedded() {
+        let skip_table_cell_content = self.chrome && opts.target == Target::Own && matches!(tag, "tr" | "td" | "th");
+        if !skip_table_cell_content && (allows_name_from_content(role, opts.target == Target::Descendant) || summary || opts.embedded()) {
             self.visited.borrow_mut().insert(id);
             // The targets of the host's `aria-actions` are its actions, not part of its name.
             if self.chrome {
@@ -3812,6 +3973,16 @@ impl Names<'_> {
         }
         // 2I: title.
         self.visited.borrow_mut().insert(id);
+        // AccName 1.3 #comp_name_from_heading: `alertdialog`, `article`, `dialog`
+        // fall back to the first visible `heading` descendant in DFS order.
+        if self.chrome
+            && opts.target == Target::Own
+            && matches!(role, "alertdialog" | "article" | "dialog")
+        {
+            if let Some(name) = self.name_from_heading(id, opts) {
+                return name;
+            }
+        }
         if !matches!(role, "presentation" | "none") || tag == "iframe" {
             if let Some(title) = attr(dom, id, "title").filter(|t| !self.blank(t)) {
                 return title.to_owned();
@@ -3835,10 +4006,11 @@ impl Names<'_> {
         let from_labels = || {
             let parts: Vec<String> = labels(dom, self.doc, id)
                 .into_iter()
+                .filter(|l| !self.chrome || !hidden_for_aria(dom, self.layout, *l, true))
                 .map(|l| {
                     let o = NameOpts {
                         label: Some(l),
-                        allow_hidden: hidden_for_aria(dom, self.layout, l, true),
+                        allow_hidden: !self.chrome && hidden_for_aria(dom, self.layout, l, true),
                         ..NameOpts::default()
                     };
                     self.alternative(l, o)
@@ -3848,8 +4020,12 @@ impl Names<'_> {
             (!parts.is_empty()).then(|| parts.join(" "))
         };
         let child_named = |child: &str| {
-            let c = dom.children(id).into_iter().flatten().find(|c| local(dom, *c) == Some(child))?;
-            let o = NameOpts { native: true, allow_hidden: hidden_for_aria(dom, self.layout, c, true), ..child_opts };
+            let c = dom
+                .children(id)
+                .into_iter()
+                .flatten()
+                .find(|c| local(dom, *c) == Some(child) && (!self.chrome || !hidden_for_aria(dom, self.layout, *c, true)))?;
+            let o = NameOpts { native: true, allow_hidden: !self.chrome && hidden_for_aria(dom, self.layout, c, true), ..child_opts };
             let name = self.alternative(c, o);
             (!self.blank(&name)).then_some(name)
         };
@@ -3877,7 +4053,10 @@ impl Names<'_> {
                             }
                         }
                         return Some(
-                            attr_text("alt").or_else(|| attr_text("title")).unwrap_or_else(|| "Submit".into()),
+                            attr_text("alt")
+                                .or_else(|| (self.chrome && attr(dom, id, "alt") == Some("")).then(String::new))
+                                .or_else(|| attr_text("title"))
+                                .unwrap_or_else(|| "Submit".into()),
                         );
                     }
                     // Playwright's file input: its labels, else the button's text.
@@ -3887,7 +4066,11 @@ impl Names<'_> {
                                 return Some(name);
                             }
                         }
-                        return Some("Choose File".into());
+                        return Some(if self.chrome {
+                            attr_text("title").unwrap_or_default()
+                        } else {
+                            "Choose File".into()
+                        });
                     }
                     _ => {}
                 }
@@ -3918,17 +4101,74 @@ impl Names<'_> {
             ),
             // Playwright has no branch for <meter> / <progress>: their labels
             // never name them; they fall through to content and title.
+            // Chromium's AX tree (`self.chrome`) names labelable <meter>/<progress>
+            // from their associated <label>s.
+            "meter" | "progress" if self.chrome && !has_labelledby => {
+                if let Some(name) = from_labels() {
+                    return Some(name);
+                }
+                None
+            }
             "select" if !has_labelledby => Some(from_labels().or_else(|| attr_text("title")).unwrap_or_default()),
             "fieldset" if !has_labelledby => {
                 Some(child_named("legend").or_else(|| attr_text("title")).unwrap_or_default())
             }
             "figure" if !has_labelledby => {
-                Some(child_named("figcaption").or_else(|| attr_text("title")).unwrap_or_default())
+                let caption = if self.chrome { None } else { child_named("figcaption") };
+                Some(caption.or_else(|| attr_text("title")).unwrap_or_default())
             }
             // `alt=""` is an explicit empty name that a `title` does not replace (Chromium).
-            "img" => attr_text("alt").or_else(|| (self.chrome && attr(dom, id, "alt") == Some("")).then(String::new)),
+            "img" => {
+                if let Some(alt) = attr_text("alt") {
+                    return Some(alt);
+                }
+                if self.chrome && attr(dom, id, "alt") == Some("") {
+                    return Some(String::new());
+                }
+                if let Some(t) = attr_text("title") {
+                    return Some(t);
+                }
+                if self.chrome && attr(dom, id, "alt").is_none() {
+                    if let Ok(Some(fig)) = dom.parent_element(id) {
+                        if local(dom, fig) == Some("figure") {
+                            let mut figcaption = None;
+                            let mut sole_img = true;
+                            for c in dom.children(fig).into_iter().flatten() {
+                                if c == id {
+                                    continue;
+                                }
+                                if local(dom, c) == Some("figcaption") && figcaption.is_none() {
+                                    figcaption = Some(c);
+                                } else if matches!(dom.node(c).map(|n| &n.kind), Ok(NodeKind::Text(t) | NodeKind::CData(t)) if t.trim().is_empty())
+                                    || matches!(dom.node(c).map(|n| &n.kind), Ok(NodeKind::Comment(_)))
+                                {
+                                    continue;
+                                } else {
+                                    sole_img = false;
+                                    break;
+                                }
+                            }
+                            if sole_img {
+                                if let Some(fc) = figcaption {
+                                    let o = NameOpts { native: true, ..child_opts };
+                                    let name = self.alternative(fc, o);
+                                    if !self.blank(&name) {
+                                        return Some(name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
             "table" => child_named("caption").or_else(|| attr_text("summary")),
-            "area" => Some(attr_text("alt").or_else(|| attr_text("title")).unwrap_or_default()),
+            "area" => Some(
+                attr_text("alt")
+                    .or_else(|| (self.chrome && attr(dom, id, "alt") == Some("")).then(String::new))
+                    .or_else(|| attr_text("title"))
+                    .unwrap_or_default(),
+            ),
             _ => {
                 let svg = dom.element(id).ok().is_some_and(|e| e.namespace() == "http://www.w3.org/2000/svg");
                 if svg {
@@ -3969,29 +4209,73 @@ impl Names<'_> {
 
     /// The children of `id` in the flat tree (Chromium names shadow content as it renders): an open shadow root
     /// replaces its host's children, a `<slot>` shows the nodes assigned to it, or its own children as the
-    /// fallback.
+    /// fallback, with `aria-owns` relocations applied.
+    fn aria_owns_map(&self) -> &(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>) {
+        self.aria_owns.get_or_init(|| {
+            let mut owns: HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>> = Default::default();
+            let mut relocated = FxHashSet::default();
+            let style = self.layout.style();
+            for owner in elements(self.dom, self.doc) {
+                if aria_attr(self.dom, owner, "aria-owns").is_none() {
+                    continue;
+                }
+                if hidden_for_aria(self.dom, self.layout, owner, true) {
+                    continue;
+                }
+                for target in id_refs(self.dom, self.doc, owner, "aria-owns").unwrap_or_default() {
+                    if target == owner || self_and_ancestors(self.dom, owner).any(|a| a == target) {
+                        continue;
+                    }
+                    let hidden_all = self_and_ancestors(self.dom, target).any(|a| style.has_display_none(self.dom, a))
+                        || style.has_visibility_hidden_inherited(self.dom, target);
+                    if hidden_all {
+                        continue;
+                    }
+                    if relocated.insert(target) {
+                        owns.entry(owner).or_default().push(target);
+                    }
+                }
+            }
+            (owns, relocated)
+        })
+    }
+
     fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
         let dom = self.dom;
-        if let Some(sr) = open_shadow_root(dom, id) {
-            return dom.children(sr).into_iter().flatten().collect();
-        }
-        if local(dom, id) == Some("slot") {
+        let mut kids = if let Some(sr) = open_shadow_root(dom, id) {
+            dom.children(sr).into_iter().flatten().collect()
+        } else if local(dom, id) == Some("slot") {
             let assigned = dom.assigned_nodes(id, false).unwrap_or_default();
-            if !assigned.is_empty() {
-                return assigned;
-            }
+            if !assigned.is_empty() { assigned } else { dom.children(id).into_iter().flatten().collect() }
+        } else {
+            dom.children(id).into_iter().flatten().collect()
+        };
+        let (owns, relocated) = self.aria_owns_map();
+        if !relocated.is_empty() {
+            kids.retain(|c| !relocated.contains(c));
         }
-        dom.children(id).into_iter().flatten().collect()
+        if let Some(owned) = owns.get(&id) {
+            kids.extend(owned.iter().copied());
+        }
+        kids
     }
 
     /// Playwright's `innerAccumulatedElementText`: child text with a space
     /// around every child that is not `display:inline` (and `<br>`).
     fn inner_text(&self, id: NodeId, opts: NameOpts) -> String {
         let dom = self.dom;
-        // Generated `::before` / `::after` text counts (Playwright's
+        // Generated `::marker` / `::before` / `::after` text counts (Playwright's
         // `getPseudoContent`); the element's own `content` alternative text
         // replaces its children.
-        let mut out = self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::Before);
+        let mut out = if self.chrome
+            && role_of_str(dom, id) == Some("listitem")
+            && self.layout.computed_style_value(dom, id, "display").contains("list-item")
+        {
+            self.layout.pseudo_name_content(dom, id, &pyro_dom::stylo::PseudoElement::Marker, true)
+        } else {
+            String::new()
+        };
+        out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::Before));
         if let Some(content) = self.layout.style().css_content(dom, id, None) {
             out.push_str(&content);
             out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
@@ -4018,6 +4302,29 @@ impl Names<'_> {
         }
         out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
         out
+    }
+
+    /// AccName 1.3 `#comp_name_from_heading`: first non-hidden `heading`
+    /// descendant in DFS order.
+    fn name_from_heading(&self, root: NodeId, opts: NameOpts) -> Option<String> {
+        let dom = self.dom;
+        let mut stack: Vec<NodeId> = self.flat_children(root).into_iter().rev().collect();
+        while let Some(c) = stack.pop() {
+            if dom.node_type(c).ok() != Some(pyro_dom::NodeType::Element) {
+                continue;
+            }
+            if hidden_for_aria(dom, self.layout, c, false) {
+                continue;
+            }
+            if role_of_str(dom, c) == Some("heading") {
+                let name = self.alternative(c, NameOpts { target: Target::Own, ..opts });
+                if !self.blank(&name) {
+                    return Some(name);
+                }
+            }
+            stack.extend(self.flat_children(c).into_iter().rev());
+        }
+        None
     }
 }
 
@@ -4081,29 +4388,10 @@ pub(super) fn ax_name_in(
 }
 
 fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
-    let chrome_names = chrome && matches!(role, Some("definition" | "term"));
-    !chrome_names
-        && matches!(
-            role,
-            Some(
-                "caption"
-                    | "code"
-                    | "definition"
-                    | "deletion"
-                    | "emphasis"
-                    | "generic"
-                    | "insertion"
-                    | "mark"
-                    | "paragraph"
-                    | "presentation"
-                    | "strong"
-                    | "subscript"
-                    | "suggestion"
-                    | "superscript"
-                    | "term"
-                    | "time"
-            )
-        )
+    if chrome {
+        return matches!(role, Some("presentation"));
+    }
+    matches!(role, Some("caption" | "code" | "definition" | "deletion" | "emphasis" | "generic" | "insertion" | "mark" | "paragraph" | "presentation" | "strong" | "subscript" | "suggestion" | "superscript" | "term" | "time"))
 }
 
 impl Names<'_> {
@@ -4122,9 +4410,10 @@ impl Names<'_> {
             let tag = local(dom, id).unwrap_or("");
             if allows_name_from_content(role_s, false)
                 && !matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg" | "button")
-                && aria_attr(dom, id, "aria-labelledby").is_none()
+                && !has_aria_labelledby(dom, id)
                 && aria_attr(dom, id, "aria-label").is_none()
                 && dom.shadow_root(id).ok().flatten().is_none()
+                && aria_attr(dom, id, "aria-owns").is_none()
                 && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
             {
                 let mut children = dom.children(id).into_iter().flatten();
@@ -4159,7 +4448,7 @@ fn name_in(
     if name_prohibited(role, chrome) {
         return String::new();
     }
-    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome };
+    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome, aria_owns: std::cell::OnceCell::new() };
     names.name_for(id, role, false)
 }
 
@@ -5740,6 +6029,7 @@ impl Locator {
                             visited: RefCell::new(visited_set),
                             pseudo_content: &pseudo_content,
                             chrome: false,
+                            aria_owns: std::cell::OnceCell::new(),
                         };
                         let got = names.name_for(el, Some(&role), !self.include_hidden);
                         visited_set = names.visited.into_inner();
@@ -6026,7 +6316,11 @@ fn contains(dom: &Dom, ancestor: NodeId, mut node: NodeId) -> bool {
 /// Visible box with area, in viewport coordinates.
 fn visible_box(page: &PageDom, id: NodeId) -> Option<pyro_dom::layout::Rect> {
     let dom = page.dom.borrow();
-    page.layout().client_rect(&dom, id).filter(|r| r.width > 0.0 && r.height > 0.0)
+    let layout = page.layout();
+    if layout.in_hidden_contents(&dom, id) {
+        return None;
+    }
+    layout.client_rect(&dom, id).filter(|r| r.width > 0.0 && r.height > 0.0)
 }
 
 /// Playwright's `isVisible` semantics (`isElementVisible`): a box with an
@@ -6101,7 +6395,7 @@ fn act(
             Attempt::Done(json!({}))
         }
         Action::Focus => {
-            input::script_focus(page, id);
+            input::driver_focus(page, id);
             Attempt::Done(json!({}))
         }
         Action::Blur => {
@@ -9447,6 +9741,9 @@ impl EngineHost {
             .into_iter()
             .partition(|w| w.ready(browser, now) || (log_changed && w.waits_on_log()));
         self.waiters.list = waiting;
+        // Clear ready waiters from `running.deadlines` before driving them so
+        // an actively running step cannot be expired by its stale parked deadline.
+        self.publish_deadlines();
         for w in ready {
             let (id, session) = (w.job.id, w.job.session.clone());
             let _running = self.running.enter(&session, id);
@@ -9455,6 +9752,7 @@ impl EngineHost {
                 Ok(Drive::Park(w)) => {
                     w.trace_wait(&self.thread.browser, Instant::now());
                     self.waiters.list.push(*w);
+                    self.publish_deadlines();
                     continue;
                 }
                 Ok(Drive::Done(value)) => msg::result_frame(id, &value, Some(&session)),
@@ -9480,6 +9778,17 @@ impl EngineHost {
             .iter()
             .filter_map(|w| {
                 let (step, timeout) = w.job.steps.get(w.job.index)?;
+                // Only phases that actually fail on `step_deadline` may be
+                // failed by the watchdog: post-step turns (`Phase::Act`),
+                // bounded settle/deliver waits, and `Step::Idle` advance or
+                // return `{ settled: false }` instead of timing out.
+                if matches!(
+                    w.phase,
+                    Phase::Act { .. } | Phase::Settle { navigating: false, .. } | Phase::Deliver { .. }
+                ) || matches!(step, Step::Idle)
+                {
+                    return None;
+                }
                 let what = step.describe();
                 let message = if w.job.single {
                     format!("timed out after {} ms: {what}: page JavaScript kept the browser busy", timeout.as_millis())
@@ -9490,7 +9799,17 @@ impl EngineHost {
                         timeout.as_millis()
                     )
                 };
-                Some((w.job.session.clone(), w.job.id, w.step_deadline, message))
+                let settled = match &w.phase {
+                    Phase::Await(settled) => Some(settled.clone()),
+                    _ => None,
+                };
+                Some(PublishedDeadline {
+                    session: w.job.session.clone(),
+                    id: w.job.id,
+                    at: w.step_deadline,
+                    message,
+                    settled,
+                })
             })
             .collect();
         *self.running.deadlines.borrow_mut() = deadlines;
@@ -9592,5 +9911,62 @@ mod tests {
         assert!(pf.passes("Position Closed · 2026-01-01 · Manual · Closed by: Admin"));
         let pf_brace = extract_regex_literals(r"foo\u{B7}bar\x20baz\p{L}qux", "").expect("prefilter");
         assert_eq!(pf_brace.literals, vec!["foo", "bar", "baz", "qux"]);
+
+        let pf_group_escaped = extract_regex_literals(
+            r"/checklist\?.*(filter\[searchQuery\]|filter%5BsearchQuery%5D)=TP-3490",
+            "",
+        )
+        .expect("prefilter");
+        assert_eq!(pf_group_escaped.literals, vec!["/checklist?", "=TP-3490"]);
+        let pat_group_escaped = Pattern {
+            text: r"/checklist\?.*(filter\[searchQuery\]|filter%5BsearchQuery%5D)=TP-3490".into(),
+            compiled: Some(
+                compile_regex_cached(
+                    r"/checklist\?.*(filter\[searchQuery\]|filter%5BsearchQuery%5D)=TP-3490",
+                    "",
+                )
+                .unwrap(),
+            ),
+        };
+        assert!(pat_group_escaped.matches("https://app.test/checklist?page=1&filter[searchQuery]=TP-3490", false));
+        assert!(pat_group_escaped.matches("https://app.test/checklist?page=1&filter%5BsearchQuery%5D=TP-3490", false));
+
+        let pf_dot_group = extract_regex_literals(r"foo(a\.b\.c|d)bar", "").expect("prefilter");
+        assert_eq!(pf_dot_group.literals, vec!["foo", "bar"]);
+        assert!(pf_dot_group.passes_raw("foodbar"));
+
+        let pf_paren_group = extract_regex_literals(r"foo(\(a\)|b)bar", "").expect("prefilter");
+        assert_eq!(pf_paren_group.literals, vec!["foo", "bar"]);
+        assert!(pf_paren_group.passes_raw("foobbar"));
+        assert!(pf_paren_group.passes_raw("foo(a)bar"));
+    }
+
+    #[test]
+    fn settled_await_deadline_is_not_expired_by_watchdog() {
+        let running = RunningCommand::default();
+        let past = Instant::now() - Duration::from_secs(1);
+        let settled: Settlement = Rc::new(RefCell::new(Some(Ok(json!(42)))));
+        let unsettled: Settlement = Rc::new(RefCell::new(None));
+        *running.deadlines.borrow_mut() = vec![
+            PublishedDeadline {
+                session: "s1".into(),
+                id: 1,
+                at: past,
+                message: "eval settled".into(),
+                settled: Some(settled),
+            },
+            PublishedDeadline {
+                session: "s1".into(),
+                id: 2,
+                at: past,
+                message: "eval pending".into(),
+                settled: Some(unsettled),
+            },
+        ];
+        let expired = running.expired(Instant::now());
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].1, 2);
+        assert!(!running.was_answered("s1", 1));
+        assert!(running.was_answered("s1", 2));
     }
 }

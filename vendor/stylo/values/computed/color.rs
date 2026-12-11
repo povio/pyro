@@ -6,7 +6,7 @@
 
 use crate::color::AbsoluteColor;
 use crate::derives::*;
-use crate::values::specified::color::DynamicRangeLevel;
+use crate::values::specified::color::{ColorBlendMode, DynamicRangeLevel};
 use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
 use crate::values::animated::ToAnimatedZero;
 use crate::values::computed::percentage::Percentage;
@@ -82,7 +82,11 @@ impl ToCss for Color {
             },
             Self::ColorLayers(ref layers) => {
                 dest.write_str("color-layers(")?;
-                for (i, layer) in layers.iter().enumerate() {
+                if layers.blend_mode != ColorBlendMode::Normal {
+                    layers.blend_mode.to_css(dest)?;
+                    dest.write_str(", ")?;
+                }
+                for (i, layer) in layers.layers.iter().enumerate() {
                     if i > 0 {
                         dest.write_str(", ")?;
                     }
@@ -158,28 +162,161 @@ impl Color {
             },
             Self::ColorLayers(ref layers) => {
                 let resolved: Vec<AbsoluteColor> = layers
+                    .layers
                     .iter()
                     .map(|c| c.resolve_to_absolute(current_color))
                     .collect();
-                Self::resolve_color_layers(&resolved)
+                Self::resolve_color_layers(layers.blend_mode, &resolved)
             },
         }
     }
 
-    /// Composite `layers` (top-first) using normal sRGB source-over compositing.
-    pub fn resolve_color_layers(layers: &[AbsoluteColor]) -> AbsoluteColor {
+    /// Composite `layers` (top-first) using the given CSS Compositing blend mode in sRGB.
+    pub fn resolve_color_layers(
+        blend_mode: ColorBlendMode,
+        layers: &[AbsoluteColor],
+    ) -> AbsoluteColor {
         use crate::color::ColorSpace;
+
+        fn blend_channel(mode: ColorBlendMode, cb: f32, cs: f32) -> f32 {
+            match mode {
+                ColorBlendMode::Normal => cs,
+                ColorBlendMode::Multiply => cb * cs,
+                ColorBlendMode::Screen => cb + cs - cb * cs,
+                ColorBlendMode::Overlay => {
+                    if cb <= 0.5 {
+                        2.0 * cb * cs
+                    } else {
+                        1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+                    }
+                },
+                ColorBlendMode::Darken => cb.min(cs),
+                ColorBlendMode::Lighten => cb.max(cs),
+                ColorBlendMode::ColorDodge => {
+                    if cb == 0.0 {
+                        0.0
+                    } else if cs == 1.0 {
+                        1.0
+                    } else {
+                        (cb / (1.0 - cs)).min(1.0)
+                    }
+                },
+                ColorBlendMode::ColorBurn => {
+                    if cb == 1.0 {
+                        1.0
+                    } else if cs == 0.0 {
+                        0.0
+                    } else {
+                        1.0 - ((1.0 - cb) / cs).min(1.0)
+                    }
+                },
+                ColorBlendMode::HardLight => {
+                    if cs <= 0.5 {
+                        2.0 * cb * cs
+                    } else {
+                        1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+                    }
+                },
+                ColorBlendMode::SoftLight => {
+                    if cs <= 0.5 {
+                        cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+                    } else {
+                        let d = if cb <= 0.25 {
+                            ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                        } else {
+                            cb.sqrt()
+                        };
+                        cb + (2.0 * cs - 1.0) * (d - cb)
+                    }
+                },
+                ColorBlendMode::Difference => (cb - cs).abs(),
+                ColorBlendMode::Exclusion => cb + cs - 2.0 * cb * cs,
+                _ => cs,
+            }
+        }
+
+        fn lum(c: [f32; 3]) -> f32 {
+            0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+        }
+
+        fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
+            let l = lum(c);
+            let n = c[0].min(c[1]).min(c[2]);
+            let x = c[0].max(c[1]).max(c[2]);
+            if n < 0.0 {
+                for ch in &mut c {
+                    *ch = l + ((*ch - l) * l) / (l - n);
+                }
+            }
+            if x > 1.0 {
+                for ch in &mut c {
+                    *ch = l + ((*ch - l) * (1.0 - l)) / (x - l);
+                }
+            }
+            c
+        }
+
+        fn set_lum(mut c: [f32; 3], l: f32) -> [f32; 3] {
+            let d = l - lum(c);
+            for ch in &mut c {
+                *ch += d;
+            }
+            clip_color(c)
+        }
+
+        fn sat(c: [f32; 3]) -> f32 {
+            c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+        }
+
+        fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+            let mut idx = [0usize, 1, 2];
+            idx.sort_by(|&i, &j| c[i].total_cmp(&c[j]));
+            let (min_i, mid_i, max_i) = (idx[0], idx[1], idx[2]);
+            let mut out = [0.0f32; 3];
+            if c[max_i] > c[min_i] {
+                out[mid_i] = ((c[mid_i] - c[min_i]) * s) / (c[max_i] - c[min_i]);
+                out[max_i] = s;
+            }
+            out
+        }
+
+        fn blend_rgb(mode: ColorBlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+            match mode {
+                ColorBlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+                ColorBlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+                ColorBlendMode::Color => set_lum(cs, lum(cb)),
+                ColorBlendMode::Luminosity => set_lum(cb, lum(cs)),
+                _ => [
+                    blend_channel(mode, cb[0], cs[0]),
+                    blend_channel(mode, cb[1], cs[1]),
+                    blend_channel(mode, cb[2], cs[2]),
+                ],
+            }
+        }
+
         let mut acc = [0.0f32; 4];
         for color in layers.iter().rev() {
             let srgb = color.to_color_space(ColorSpace::Srgb);
             let [r, g, b, a] = srgb.raw_components();
-            let (r, g, b) = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
-            let a = a.clamp(0.0, 1.0);
-            let inv_a = 1.0 - a;
-            acc[0] = r * a + acc[0] * inv_a;
-            acc[1] = g * a + acc[1] * inv_a;
-            acc[2] = b * a + acc[2] * inv_a;
-            acc[3] = a + acc[3] * inv_a;
+            let cs = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+            let a_s = a.clamp(0.0, 1.0);
+            if a_s == 0.0 {
+                continue;
+            }
+            let a_b = acc[3];
+            let cb = if a_b > 0.0 {
+                [acc[0] / a_b, acc[1] / a_b, acc[2] / a_b]
+            } else {
+                [0.0; 3]
+            };
+            let blended = blend_rgb(blend_mode, cb, cs);
+            let inv_ab = 1.0 - a_b;
+            let inv_as = 1.0 - a_s;
+            for i in 0..3 {
+                let cr = inv_ab * cs[i] + a_b * blended[i];
+                acc[i] = a_s * cr + a_b * inv_as * cb[i];
+            }
+            acc[3] = a_s + a_b * inv_as;
         }
         if acc[3] > 0.0 {
             AbsoluteColor::new(

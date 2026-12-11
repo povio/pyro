@@ -15,6 +15,7 @@ pub(super) struct StorageKey {
     pub origin: String,
     pub top_level_site: Option<String>,
     pub cross_site_ancestor: bool,
+    pub bucket: Option<u64>,
     /// Embedders without a cross-thread wakeup route can participate only
     /// with other local-only clients on their own thread.
     pub local_thread: Option<ThreadId>,
@@ -45,12 +46,18 @@ pub(super) struct Client {
     pub page: u64,
     pub thread: ThreadId,
     pub poster: Option<RemotePoster>,
+    pub owner: crate::page::BfCacheOwner,
     inbox: Mutex<VecDeque<Notice>>,
 }
 
 impl Client {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(page: u64, poster: Option<RemotePoster>) -> Self {
-        Self { page, thread: std::thread::current().id(), poster, inbox: Default::default() }
+        Self::with_owner(page, poster, crate::page::BfCacheOwner::None)
+    }
+
+    pub fn with_owner(page: u64, poster: Option<RemotePoster>, owner: crate::page::BfCacheOwner) -> Self {
+        Self { page, thread: std::thread::current().id(), poster, owner, inbox: Default::default() }
     }
 
     pub fn next_notice(&self) -> Option<Notice> {
@@ -92,6 +99,16 @@ impl Queue {
     fn empty(&self) -> bool {
         self.held.is_empty() && self.pending.is_empty()
     }
+
+    /// Evicts any held or pending lock requests owned by a BFCached page and promotes newly unblocked waiters.
+    fn evict_bfcached(&mut self, wake: &mut Vec<Arc<Client>>) {
+        let before = (self.held.len(), self.pending.len());
+        self.held.retain(|r| !r.client.owner.evict_if_bfcached("lock"));
+        self.pending.retain(|r| !r.client.owner.evict_if_bfcached("lock"));
+        if (self.held.len(), self.pending.len()) != before {
+            self.process(wake);
+        }
+    }
 }
 
 type Manager = FxHashMap<String, Queue>;
@@ -115,16 +132,28 @@ impl LockService {
         if_available: bool,
     ) -> (bool, Vec<Arc<Client>>) {
         let mut managers = self.0.lock().unwrap();
-        let queue = managers.entry(key).or_default().entry(name).or_default();
         let mut wake = Vec::new();
+        let manager = managers.entry(key.clone()).or_default();
+        let queue = manager.entry(name.clone()).or_default();
         if steal {
             for held in queue.held.drain(..) {
+                let _ = held.client.owner.evict_if_bfcached("lock");
                 held.client.notify(Notice::Stolen(held.id), &mut wake);
             }
             queue.pending.push_front(req);
-        } else if if_available && !(queue.pending.is_empty() && queue.grantable(req.mode)) {
-            return (false, wake);
         } else {
+            if !(queue.pending.is_empty() && queue.grantable(req.mode)) {
+                queue.evict_bfcached(&mut wake);
+            }
+            if if_available && !(queue.pending.is_empty() && queue.grantable(req.mode)) {
+                if queue.empty() {
+                    manager.remove(&name);
+                    if manager.is_empty() {
+                        managers.remove(&key);
+                    }
+                }
+                return (false, wake);
+            }
             queue.pending.push_back(req);
         }
         queue.process(&mut wake);
@@ -155,20 +184,33 @@ impl LockService {
         (true, wake)
     }
 
-    pub(super) fn query(&self, key: &StorageKey) -> (Rows, Rows) {
-        let managers = self.0.lock().unwrap();
+    pub(super) fn query_evicting(&self, key: &StorageKey) -> ((Rows, Rows), Vec<Arc<Client>>) {
+        let mut managers = self.0.lock().unwrap();
+        let mut wake = Vec::new();
         let mut rows = (Vec::new(), Vec::new());
-        if let Some(manager) = managers.get(key) {
-            let mut names: Vec<_> = manager.keys().collect();
+        if let Some(manager) = managers.get_mut(key) {
+            manager.retain(|_, queue| {
+                queue.evict_bfcached(&mut wake);
+                !queue.empty()
+            });
+            let mut names: Vec<_> = manager.keys().cloned().collect();
             names.sort();
-            for name in names {
+            for name in &names {
                 let queue = &manager[name];
                 let info = |r: &Request| (name.clone(), r.mode.as_str(), r.client_id.clone());
                 rows.0.extend(queue.held.iter().map(info));
                 rows.1.extend(queue.pending.iter().map(info));
             }
+            if manager.is_empty() {
+                managers.remove(key);
+            }
         }
-        rows
+        (rows, wake)
+    }
+
+    #[cfg(test)]
+    pub(super) fn query(&self, key: &StorageKey) -> (Rows, Rows) {
+        self.query_evicting(key).0
     }
 
     pub(super) fn dispose(&self, page: u64) -> Vec<Arc<Client>> {
@@ -197,6 +239,7 @@ mod tests {
             top_level_site: Some("https://example.test".into()),
             cross_site_ancestor: false,
             local_thread: None,
+            bucket: None,
         }
     }
 

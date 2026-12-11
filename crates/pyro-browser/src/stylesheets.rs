@@ -182,17 +182,22 @@ impl Browser {
             let dom = bindings.dom.borrow();
             let attr = |name| dom.get_attribute(node, name).ok().flatten();
             let enabled = dom.is_connected(node).unwrap_or(false)
-                && attr("rel")
-                    .is_some_and(|r| r.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case("stylesheet")))
+                && attr("rel").is_some_and(|r| {
+                    let has = |tok: &str| r.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case(tok));
+                    has("stylesheet") && (!has("alternate") || attr("title").is_some_and(|t| !t.is_empty()))
+                })
                 && !dom.has_attribute(node, "disabled").unwrap_or(false)
                 && attr("type").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css"));
             enabled
                 .then(|| {
                     let href = attr("href").filter(|v| !v.trim().is_empty())?;
                     // `<base href>` aware; the referrer stays the frame's URL.
-                    let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| referrer.clone());
-                    let url = url::Url::parse(&base).ok()?.join(href).ok()?.to_string();
                     let shown = pyro_webapi::html::resolve_url(&dom, node, href);
+                    let parsed = url::Url::parse(&shown).ok()?;
+                    if pyro_net::is_potentially_dangling_markup(href, &parsed) {
+                        return None;
+                    }
+                    let url = parsed.to_string();
                     Some((
                         (url, shown),
                         attr("crossorigin").map(str::to_owned),
@@ -285,6 +290,7 @@ impl Browser {
         let weak = Rc::downgrade(&bindings);
         let cors = crossorigin.is_some();
         let req_integrity = integrity.clone();
+        let policy_loader = loader.clone();
         let finish = move |b: &mut Browser, result: Result<Resource, String>| {
             let Some(bindings) = weak.upgrade() else { return };
             // SRI: a mismatching (or opaque) response is a network error.
@@ -302,6 +308,22 @@ impl Browser {
             });
             b.finish_stylesheet(page, &loader, &bindings, node, generation, result);
         };
+        if pyro_webapi::integrity_policy::blocks_style(
+            &bindings,
+            &url,
+            req_integrity.as_deref().unwrap_or_default(),
+            cors,
+        ) {
+            let err = format!(
+                "Integrity Policy: the stylesheet '{url}' has no valid integrity metadata (or is not a CORS request) and was blocked."
+            );
+            let weak_blocked = Rc::downgrade(&bindings);
+            self.scheduler().post(TaskSource::Networking, move |b| {
+                let Some(bindings) = weak_blocked.upgrade() else { return };
+                b.finish_stylesheet(page, &policy_loader, &bindings, node, generation, Err(err));
+            });
+            return;
+        }
         let Some(resource_loader) = self.loader_for(page) else {
             self.scheduler().post(TaskSource::Networking, move |b| finish(b, Err("no resource loader".into())));
             return;
@@ -327,6 +349,7 @@ impl Browser {
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin,
             initiator: first_sheet.then_some(pyro_webapi::resource_timing::Initiator::Link),
+            initiator_url: bindings.dom.borrow().resource_initiator(node).map(str::to_owned),
             module: None,
             part: None,
             accept_signature: None,
@@ -362,6 +385,11 @@ impl Browser {
             cancel.disarm();
         }
         sheet.pending = false;
+        let cache_url = (sheet.crossorigin.is_none()
+            && sheet.integrity.is_none()
+            && !sheet.url.contains("pipe=")
+            && !sheet.url.contains(".py"))
+        .then(|| sheet.url.clone());
         let request_url = sheet.shown_href.clone();
         let parser_inserted = sheet.parser_inserted;
         let environment = link_environment(bindings, node);
@@ -396,9 +424,13 @@ impl Browser {
         if let Some(text) = text {
             sheet.bytes = text.len();
             sheets.bytes += text.len();
+            let policy_str = sheet_policy.map(|p| p.as_str());
             bindings.set_sheet_response(node, !opaque);
             // pyro: at its URL after redirects, which its URLs resolve against.
-            bindings.set_stylesheet_response(node, &sheet_url, &text, sheet_policy.map(|p| p.as_str()));
+            bindings.set_stylesheet_response(node, &sheet_url, &text, policy_str);
+            if let (Some(url), true) = (cache_url, !opaque && imports.is_empty()) {
+                bindings.cache_stylesheet(&url, &sheet_url, &text, policy_str);
+            }
         } else {
             bindings.set_sheet_response(node, !opaque);
             remove_sheet(bindings, node);
@@ -549,15 +581,18 @@ impl Browser {
                 );
                 let media = attr("media").unwrap_or("");
                 let media_matches = media.is_empty() || pyro_dom::media::matches(media, &bindings.viewport());
+                let has_matching_import = urls
+                    .iter()
+                    .any(|imp| imp.media.is_empty() || pyro_dom::media::matches(&imp.media, &bindings.viewport()));
                 let parser_inserted = flags & pyro_dom::node::element_flags::PARSER_INSERTED != 0;
                 let explicit = attr("blocking")
                     .is_some_and(|v| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("render")));
-                let blocker = match (media_matches, parser_inserted, explicit) {
+                let blocker = match (media_matches && has_matching_import, parser_inserted, explicit) {
                     (false, ..) => None,
                     (true, true, _) => Some(pyro_webapi::RenderBlocker::Implicit),
                     (true, false, explicit) => explicit.then_some(pyro_webapi::RenderBlocker::Explicit),
                 };
-                Some((urls, parser_inserted && media_matches, blocker))
+                Some((urls, parser_inserted && media_matches && has_matching_import, blocker))
             }
         };
         let previous = {
@@ -741,11 +776,16 @@ impl Browser {
             // Resource Timing: subresources fetched by a cross-origin stylesheet must not be
             // exposed in the document's timeline (WPT no-entries-for-cross-origin-css-fetched*).
             initiator: {
-                let same_origin = pyro_net::Url::parse(&referrer)
-                    .and_then(|r| pyro_net::Url::parse(&frame.url).map(|d| r.origin() == d.origin()))
-                    .unwrap_or(true);
+                // Compare against `frame.origin` rather than `frame.url` so `about:srcdoc`
+                // inherits its parent's tuple origin cleanly for same-origin `@import` entries.
+                let same_origin = referrer == frame.url
+                    || referrer.is_empty()
+                    || referrer.starts_with("about:")
+                    || pyro_net::Url::parse(&referrer)
+                        .is_ok_and(|r| r.origin().is_tuple() && r.origin().ascii_serialization() == frame.origin);
                 (same_origin && first_import).then_some(pyro_webapi::resource_timing::Initiator::Css)
             },
+            initiator_url: Some(referrer.clone()),
             module: None,
             part: None,
             accept_signature: None,

@@ -884,6 +884,36 @@ mod jxl_rs {
             .ok()
     }
 
+    /// Builds a CMYK-to-sRGB `f32` transform matching `skcms`/`libjxl` for ICC v2 `lut16Type` Lab
+    /// CMYK profiles (`moxcms` otherwise applies a `65535/65280` v2-to-v4 PCS Lab rescale to
+    /// `lut16` `a*`/`b*`, shifting neutral paper white and ink values away from `skcms`).
+    fn cmyk_transform_f32(
+        icc: &[u8],
+    ) -> Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>> {
+        let parsed = moxcms::ColorProfile::new_from_slice(icc).ok()?;
+        let is_v2_lab_lut = parsed.color_space == moxcms::DataColorSpace::Cmyk
+            && parsed.pcs == moxcms::DataColorSpace::Lab
+            && matches!(parsed.lut_a_to_b_perceptual, Some(moxcms::LutWarehouse::Lut(_)))
+            && icc.get(8) == Some(&2);
+        let from_p = if is_v2_lab_lut {
+            let mut v4 = icc.to_vec();
+            v4[8] = 4;
+            v4[9] = 0x30;
+            moxcms::ColorProfile::new_from_slice(&v4).unwrap_or(parsed)
+        } else {
+            parsed
+        };
+        let to_p = moxcms::ColorProfile::new_srgb();
+        let opts = moxcms::TransformOptions {
+            rendering_intent: moxcms::RenderingIntent::Perceptual,
+            prefer_fixed_point: false,
+            ..Default::default()
+        };
+        from_p
+            .create_transform_f32(moxcms::Layout::Rgba, &to_p, moxcms::Layout::Rgb, opts)
+            .ok()
+    }
+
     fn configure_pipeline(dec: &mut JxlDecoder, info: &JxlBasicInfo) -> ImageResult<ColorPipeline> {
         let is_cmyk = info
             .extra_channels
@@ -913,14 +943,7 @@ mod jxl_rs {
             let transform = dec
                 .embedded_color_profile()
                 .and_then(|p| p.try_as_icc())
-                .and_then(|icc| {
-                    moxcms_transform_f32(
-                        &icc,
-                        moxcms::Layout::Rgba,
-                        moxcms::Layout::Rgb,
-                        moxcms::RenderingIntent::Perceptual,
-                    )
-                });
+                .and_then(|icc| cmyk_transform_f32(&icc));
             return Ok(ColorPipeline::CmykF32 {
                 has_alpha: alpha_idx.is_some(),
                 transform,

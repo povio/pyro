@@ -34,11 +34,26 @@ const MAX_PREFACE: usize = 16 * 1024;
 #[derive(Debug, Default)]
 pub(crate) struct H2Session {
     connect_protocol: AtomicBool,
+    /// The server's preface frame was read (or found not to be a SETTINGS frame): `connect_protocol` is final.
+    settled: AtomicBool,
+    settled_wake: tokio::sync::Notify,
 }
 
 impl H2Session {
     pub(crate) fn connect_protocol(&self) -> bool {
         self.connect_protocol.load(Ordering::Acquire)
+    }
+
+    /// Waits for the server's first SETTINGS frame, which tells whether it allows the extended CONNECT
+    /// (RFC 8441 §3: a client must not send `:protocol` before it has seen the setting).
+    pub(crate) async fn settled(&self) {
+        loop {
+            let woken = self.settled_wake.notified();
+            if self.settled.load(Ordering::Acquire) {
+                return;
+            }
+            woken.await;
+        }
     }
 }
 
@@ -83,22 +98,152 @@ impl H2Sessions {
     }
 }
 
-/// The connector stack with HTTP/2 sessions registered in `sessions`.
-#[derive(Clone)]
-pub(crate) struct ProbeConnector<C> {
-    inner: C,
-    sessions: Arc<H2Sessions>,
+/// Maximum age of an unused preconnected stream before it is discarded (matches hyper's idle timeout).
+const PRECONNECT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_PRECONNECT_ORIGINS: usize = 16;
+
+enum PreconnectState<S> {
+    Connecting,
+    Ready(S, std::time::Instant),
+    Failed,
 }
 
-impl<C> ProbeConnector<C> {
+struct PreconnectSlot<S> {
+    state: Mutex<PreconnectState<S>>,
+    notify: tokio::sync::Notify,
+}
+
+struct PreconnectCache<S> {
+    map: Mutex<HashMap<String, Vec<Arc<PreconnectSlot<S>>>>>,
+}
+
+impl<S> Default for PreconnectCache<S> {
+    fn default() -> Self {
+        PreconnectCache { map: Mutex::default() }
+    }
+}
+
+impl<S> PreconnectCache<S> {
+    fn prune_list(list: &mut Vec<Arc<PreconnectSlot<S>>>) {
+        list.retain(|slot| match &*slot.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            PreconnectState::Connecting => true,
+            PreconnectState::Ready(_, at) => at.elapsed() < PRECONNECT_TTL,
+            PreconnectState::Failed => false,
+        });
+    }
+
+    fn reserve(&self, key: &str) -> Option<Arc<PreconnectSlot<S>>> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get_mut(key) {
+            Self::prune_list(list);
+            if !list.is_empty() {
+                return None;
+            }
+        }
+        if map.len() >= MAX_PRECONNECT_ORIGINS {
+            map.retain(|_, list| {
+                Self::prune_list(list);
+                !list.is_empty()
+            });
+            if map.len() >= MAX_PRECONNECT_ORIGINS {
+                if let Some(first_key) = map.keys().next().cloned() {
+                    map.remove(&first_key);
+                }
+            }
+        }
+        let slot = Arc::new(PreconnectSlot {
+            state: Mutex::new(PreconnectState::Connecting),
+            notify: tokio::sync::Notify::new(),
+        });
+        map.entry(key.to_owned()).or_default().push(slot.clone());
+        Some(slot)
+    }
+
+    fn take(&self, key: &str) -> Option<Arc<PreconnectSlot<S>>> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.get_mut(key)?;
+        Self::prune_list(list);
+        let slot = if list.is_empty() { None } else { Some(list.remove(0)) };
+        if list.is_empty() {
+            map.remove(key);
+        }
+        slot
+    }
+}
+
+/// The connector stack with HTTP/2 sessions registered in `sessions`.
+pub(crate) struct ProbeConnector<C: Service<Uri>> {
+    inner: C,
+    sessions: Arc<H2Sessions>,
+    preconnect: Arc<PreconnectCache<C::Response>>,
+}
+
+impl<C: Service<Uri> + Clone> Clone for ProbeConnector<C> {
+    fn clone(&self) -> Self {
+        ProbeConnector {
+            inner: self.inner.clone(),
+            sessions: self.sessions.clone(),
+            preconnect: self.preconnect.clone(),
+        }
+    }
+}
+
+impl<C: Service<Uri>> ProbeConnector<C> {
     pub(crate) fn new(inner: C, sessions: Arc<H2Sessions>) -> Self {
-        ProbeConnector { inner, sessions }
+        ProbeConnector { inner, sessions, preconnect: Arc::default() }
+    }
+}
+
+impl<C> ProbeConnector<C>
+where
+    C: Service<Uri> + Clone + Send + 'static,
+    C::Response: Connection + Read + Write + Unpin + Send + 'static,
+    C::Future: Send + 'static,
+    C::Error: Send + 'static,
+{
+    /// Opens a transport + TLS connection to `uri` and parks it in `preconnect` for reuse by the
+    /// next request to the same scheme+authority in this pool partition.
+    pub(crate) async fn preconnect(mut self, uri: Uri) {
+        let Some(key) = pool_key(&uri) else { return };
+        let Some(slot) = self.preconnect.reserve(&key) else { return };
+        let ready = std::future::poll_fn(|cx| self.inner.poll_ready(cx)).await;
+        if ready.is_err() {
+            *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = PreconnectState::Failed;
+            slot.notify.notify_waiters();
+            return;
+        }
+        match self.inner.call(uri).await {
+            Ok(stream) => {
+                *slot.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    PreconnectState::Ready(stream, std::time::Instant::now());
+            }
+            Err(_) => {
+                *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = PreconnectState::Failed;
+            }
+        }
+        slot.notify.notify_waiters();
+    }
+}
+
+async fn claim_preconnect<S>(slot: Arc<PreconnectSlot<S>>) -> Option<S> {
+    loop {
+        let notified = slot.notify.notified();
+        {
+            let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::mem::replace(&mut *guard, PreconnectState::Failed);
+            match prev {
+                PreconnectState::Ready(stream, at) if at.elapsed() < PRECONNECT_TTL => return Some(stream),
+                PreconnectState::Ready(..) | PreconnectState::Failed => return None,
+                PreconnectState::Connecting => *guard = PreconnectState::Connecting,
+            }
+        }
+        notified.await;
     }
 }
 
 impl<C> Service<Uri> for ProbeConnector<C>
 where
-    C: Service<Uri>,
+    C: Service<Uri> + Clone + Send + 'static,
     C::Response: Connection + Read + Write + Unpin + Send + 'static,
     C::Future: Send + 'static,
 {
@@ -113,9 +258,16 @@ where
     fn call(&mut self, uri: Uri) -> Self::Future {
         let key = pool_key(&uri);
         let sessions = self.sessions.clone();
-        let connecting = self.inner.call(uri);
+        let slot = key.as_deref().and_then(|k| self.preconnect.take(k));
+        let mut fallback = self.inner.clone();
         Box::pin(async move {
-            let inner = connecting.await?;
+            let inner = match slot {
+                Some(slot) => match claim_preconnect(slot).await {
+                    Some(stream) => stream,
+                    None => fallback.call(uri).await?,
+                },
+                None => fallback.call(uri).await?,
+            };
             let probe = match key {
                 Some(key) if inner.connected().is_negotiated_h2() => {
                     Some(Box::new(Probe { session: sessions.register(key), buf: Vec::new(), done: false }))
@@ -165,6 +317,8 @@ impl Probe {
     fn finish(&mut self) {
         self.done = true;
         self.buf = Vec::new();
+        self.session.settled.store(true, Ordering::Release);
+        self.session.settled_wake.notify_waiters();
     }
 }
 
@@ -216,6 +370,13 @@ pub(crate) struct ProbeStream<T> {
     inner: T,
     probe: Option<Box<Probe>>,
     state: Arc<ConnState>,
+}
+
+impl<T> ProbeStream<T> {
+    /// The HTTP/2 connection this stream carries, when it negotiated `h2`.
+    pub(crate) fn session(&self) -> Option<Arc<H2Session>> {
+        self.probe.as_ref().map(|probe| probe.session.clone())
+    }
 }
 
 impl<T: Connection> Connection for ProbeStream<T> {

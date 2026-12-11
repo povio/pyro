@@ -779,3 +779,17 @@ fn details_without_a_summary_is_a_tab_stop_that_enter_and_space_toggle() {
     assert_eq!(e.eval("document.activeElement.tagName"), "SUMMARY");
     e.page.dispose();
 }
+
+#[test]
+fn select_picker_click_does_not_light_dismiss() {
+    let e = env(
+        "<style>select, ::picker(select) { appearance: base-select; } ::picker(select) { width: 600px; height: 600px; top: 0; left: 0; position-area: none; position-try-fallbacks: none; }</style><select id=s></select>",
+    );
+    let _ = e.eval("window.clicked = []; s.onclick = () => clicked.push('select');");
+    e.click_at(15.0, 15.0);
+    assert_eq!(e.eval("s.matches(':open')"), "true");
+    e.click_at(300.0, 300.0);
+    assert_eq!(e.eval("s.matches(':open')"), "true");
+    assert_eq!(e.eval("clicked.join(',')"), "select,select");
+    e.page.dispose();
+}

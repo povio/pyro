@@ -295,16 +295,43 @@ fn compile(s: &Scope<'_>, source: &str, resolver: Value<'_>) -> JsResult<Compile
     if !resolver.is_nullish() {
         let not_resolver = || JsError::Type("The resolver is not an XPathNSResolver.".into());
         let obj = resolver.as_object().ok_or_else(not_resolver)?;
+        let report_target = s.object_realm(obj);
         for p in prefixes {
             let arg = s.string(&p);
-            let uri = if obj.is_function() {
-                obj.call(None, &[arg])?
-            } else {
-                let f = obj.get_atom("lookupNamespaceURI")?;
-                let f = f.as_object().filter(|f| f.is_function()).ok_or_else(not_resolver)?;
-                f.call(Some(obj), &[arg])?
-            };
-            bound.push((p, opt_dom_string(uri)?));
+            let res: JsResult<Option<String>> = (|| {
+                let uri = if obj.is_function() {
+                    obj.call(None, &[arg])?
+                } else {
+                    let f = obj.get_atom("lookupNamespaceURI")?;
+                    let f = f.as_object().filter(|f| f.is_function()).ok_or_else(not_resolver)?;
+                    f.call(Some(obj), &[arg])?
+                };
+                opt_dom_string(uri)
+            })();
+            match res {
+                Ok(uri) => bound.push((p, uri)),
+                Err(err) => {
+                    // A revoked Proxy throws TypeError in the caller realm when inspected/called,
+                    // whereas WebIDL callback conversion expects TypeError from the callback's realm.
+                    let err = match &err {
+                        JsError::Thrown(_) => {
+                            let details = err.details(s);
+                            if details.name.as_deref() == Some("TypeError") && details.message.contains("revoked") {
+                                JsError::Type(details.message.into())
+                            } else {
+                                err
+                            }
+                        }
+                        _ => err,
+                    };
+                    if let Some(target_scope) = report_target.as_ref().and_then(|r| r.scope().ok()) {
+                        target_scope.report_exception(&err);
+                    } else {
+                        s.report_exception(&err);
+                    }
+                    bound.push((p, None));
+                }
+            }
         }
     }
     expr.resolve_namespaces(|p| bound.iter().find(|(k, _)| k == p).and_then(|(_, v)| v.clone())).map_err(xpath_err)?;
@@ -396,6 +423,7 @@ impl JsClass for XPathEvaluator {
 
 pub struct XSLTProcessorState {
     params: std::cell::RefCell<std::collections::HashMap<(String, String), pyro_js::Persistent>>,
+    stylesheet: std::cell::RefCell<Option<crate::xslt::CompiledStylesheet>>,
 }
 
 pub struct XSLTProcessor;
@@ -406,41 +434,56 @@ impl JsClass for XSLTProcessor {
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, _a| {
             s.wrap_new::<XSLTProcessor>(
-                XSLTProcessorState { params: std::cell::RefCell::new(std::collections::HashMap::new()) },
+                XSLTProcessorState {
+                    params: std::cell::RefCell::new(std::collections::HashMap::new()),
+                    stylesheet: std::cell::RefCell::new(None),
+                },
                 nt,
                 None,
             )
         });
-        def.method("importStylesheet", 1, |s, _p, a| {
+        def.method("importStylesheet", 1, |s, p, a| {
             if a.len() < 1 {
                 return Err(JsError::Type("Failed to execute 'importStylesheet' on 'XSLTProcessor': 1 argument required, but only 0 present.".into()));
             }
-            if s.unwrap::<crate::node::Node>(a.get(0)).is_none() {
+            let Some(style) = s.unwrap::<crate::node::Node>(a.get(0)) else {
                 return Err(JsError::Type("Failed to execute 'importStylesheet' on 'XSLTProcessor': parameter 1 is not of type 'Node'.".into()));
-            }
+            };
+            let compiled = crate::xslt::compile_stylesheet(&style.page().dom.borrow(), style.id);
+            *p.stylesheet.borrow_mut() = compiled;
             Ok(s.undefined())
         });
-        def.method("transformToFragment", 2, |s, _p, a| {
+        def.method("transformToFragment", 2, |s, p, a| {
             if a.len() < 2 {
                 return Err(JsError::Type("Failed to execute 'transformToFragment' on 'XSLTProcessor': 2 arguments required, but fewer present.".into()));
             }
-            if s.unwrap::<crate::node::Node>(a.get(0)).is_none() {
+            let Some(src) = s.unwrap::<crate::node::Node>(a.get(0)) else {
                 return Err(JsError::Type("Failed to execute 'transformToFragment' on 'XSLTProcessor': parameter 1 is not of type 'Node'.".into()));
-            }
+            };
             let Some(out_doc) = s.unwrap::<crate::node::Document>(a.get(1)) else {
                 return Err(JsError::Type("Failed to execute 'transformToFragment' on 'XSLTProcessor': parameter 2 is not of type 'Document'.".into()));
             };
-            let frag = out_doc.page().dom.borrow_mut().create_fragment(out_doc.id).js()?;
+            let sheet = p.stylesheet.borrow();
+            let frag = if let Some(compiled) = sheet.as_ref() {
+                crate::xslt::transform_to_fragment(s, compiled, &p.params.borrow(), src.page(), src.id, out_doc.page(), out_doc.id)?
+            } else {
+                out_doc.page().dom.borrow_mut().create_fragment(out_doc.id).js()?
+            };
             Ok(crate::node::wrap_node(s, out_doc.page(), frag)?.value())
         });
-        def.method("transformToDocument", 1, |s, _p, a| {
+        def.method("transformToDocument", 1, |s, p, a| {
             if a.len() < 1 {
                 return Err(JsError::Type("Failed to execute 'transformToDocument' on 'XSLTProcessor': 1 argument required, but only 0 present.".into()));
             }
             let Some(src) = s.unwrap::<crate::node::Node>(a.get(0)) else {
                 return Err(JsError::Type("Failed to execute 'transformToDocument' on 'XSLTProcessor': parameter 1 is not of type 'Node'.".into()));
             };
-            let doc = src.page().dom.borrow_mut().create_document(pyro_dom::DocumentKind::Xml, "");
+            let sheet = p.stylesheet.borrow();
+            let doc = if let Some(compiled) = sheet.as_ref() {
+                crate::xslt::transform_to_document(s, compiled, &p.params.borrow(), src.page(), src.id)?
+            } else {
+                src.page().dom.borrow_mut().create_document(pyro_dom::DocumentKind::Xml, "")
+            };
             Ok(crate::node::wrap_node(s, src.page(), doc)?.value())
         });
         def.method("setParameter", 3, |s, p, a| {
@@ -475,6 +518,7 @@ impl JsClass for XSLTProcessor {
         });
         def.method("reset", 0, |s, p, _a| {
             p.params.borrow_mut().clear();
+            *p.stylesheet.borrow_mut() = None;
             Ok(s.undefined())
         });
     }

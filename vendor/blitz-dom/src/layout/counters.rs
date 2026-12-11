@@ -439,6 +439,14 @@ impl BaseDocument {
         self.generated_alt_text.get(&(node, before)).cloned()
     }
 
+    /// pyro: the resolved text of `node`'s `::marker` as of the last evaluation.
+    pub fn marker_text(&self, node: NodeId) -> Option<String> {
+        self.marker_texts.get(&node).cloned().or_else(|| {
+            let styles = self.nodes.get(node)?.primary_styles()?;
+            super::list::default_marker_text(self, node, &styles)
+        })
+    }
+
     /// Brings generated content up to date after a style traversal, before damage propagates: a
     /// `::first-letter` style that changed restyles the letter's inline layout
     /// (`first_letter::style_changed`), and counters and quotes are evaluated (see the module).
@@ -585,6 +593,12 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
     if display == Display::None {
         return;
     }
+    let resets_list_item = !display.is_contents()
+        && style
+            .get_counters()
+            .counter_reset
+            .iter()
+            .any(|pair| &*pair.name.0 == "list-item");
     // A `display: contents` element generates no box: its counter properties do nothing.
     let list = node.element_data().is_some_and(|element| {
         matches!(
@@ -689,7 +703,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
         }
         walk.leave(pseudo_scope());
     }
-    if list {
+    if list && resets_list_item {
         walk.html_list_depth += 1;
     }
     for &child_id in node.children.iter() {
@@ -697,7 +711,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
             crate::util::ensure_stack(|| walk_element(doc, child_id, scope, walk));
         }
     }
-    if list {
+    if list && resets_list_item {
         walk.html_list_depth -= 1;
     }
     if let Some(after) = pseudos[0].as_deref().filter(|style| generates(style)) {
@@ -769,9 +783,21 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
 /// item's number, `reversed` is `counter-reset: reversed(list-item)`), unless an author
 /// `counter-reset` wins; and the reversed counters (`reversed(name)`) its style resets.
 fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, list: bool, walk: &mut Walk) {
+    let ol_reversed_attr = doc.nodes[node]
+        .element_data()
+        .is_some_and(|e| {
+            e.name.local == markup5ever::local_name!("ol")
+                && e.attr(markup5ever::local_name!("reversed")).is_some()
+        })
+        && !doc.author_style_declares(style, &[style::properties::LonghandId::CounterReset]);
     for pair in style.get_counters().counter_reset.iter().filter(|pair| pair.is_reversed) {
         let siblings = reversed_scope_has_siblings(walk, &pair.name.0);
-        let value = if pair.value == i32::MIN { reversed_initial(doc, node, &pair.name.0, siblings, false) } else { pair.value };
+        let stops_if_nonempty = ol_reversed_attr && &*pair.name.0 == "list-item";
+        let value = if pair.value == i32::MIN {
+            reversed_initial(doc, node, &pair.name.0, siblings, stops_if_nonempty)
+        } else {
+            pair.value
+        };
         // pyro: the element's own increment of the counter follows its reset (this runs after
         // the walk applied it to the instance it reset).
         let own: i32 = style
@@ -980,7 +1006,7 @@ fn item_value(doc: &BaseDocument, node: NodeId, style: &ComputedValues, parent: 
 
 /// pyro: HTML's rules for parsing integers (leading white space, a sign, digits; trailing
 /// garbage ignored).
-fn parse_integer(text: &str) -> Option<i32> {
+pub(crate) fn parse_integer(text: &str) -> Option<i32> {
     let text = text.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
     let (negative, rest) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),

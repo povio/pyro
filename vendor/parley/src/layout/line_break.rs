@@ -562,13 +562,23 @@ impl LineBoxMetrics {
         self.last_text = (item_idx, style_index);
         if data.line_height_quirk {
             // pyro: under the line height quirk text adds only the box of its own style: an
-            // inline box without text of its own adds nothing (Quirks Mode §3.3, as in Blink).
-            if !contributed.contains(&style_index) {
-                contributed.push(style_index);
-                if let Some(metrics) = data.style_metrics.get(usize::from(style_index)) {
-                    let span_box = BoxMetrics::span(metrics);
-                    self.add_box(metrics.aligned_subtree_root, metrics.baseline_offset, span_box, subtrees);
+            // inline box without text of its own adds nothing (Quirks Mode §3.3, as in Blink),
+            // except `display: contents` generates no box so its direct text activates its
+            // enclosing box's strut too.
+            let mut cur = Some(style_index);
+            while let Some(idx) = cur {
+                if !contributed.contains(&idx) {
+                    contributed.push(idx);
+                    if let Some(metrics) = data.style_metrics.get(usize::from(idx)) {
+                        let span_box = BoxMetrics::span(metrics);
+                        self.add_box(metrics.aligned_subtree_root, metrics.baseline_offset, span_box, subtrees);
+                    }
                 }
+                cur = data
+                    .style_metrics
+                    .get(usize::from(idx))
+                    .filter(|m| m.is_contents && m.parent < idx)
+                    .map(|m| m.parent);
             }
         } else if contributed.last() != Some(&style_index) {
             self.add_style(style_index, &data.style_metrics, contributed, subtrees);
@@ -1739,6 +1749,42 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     self.state.line.x -= if rtl { k2 } else { k1 };
                 }
             }
+            let shaped = &self.layout.data.shaped_text;
+            if shy.is_none()
+                && let Some(last) = last
+            {
+                let is_ws = |index: u32| {
+                    let chars = shaped.shaped_clusters()[index as usize].chars_range();
+                    !chars.is_empty()
+                        && shaped.characters()[chars.start as usize..chars.end as usize]
+                            .iter()
+                            .all(|ch| ch.whitespace != Whitespace::None)
+                };
+                if is_ws(last) {
+                    let mut ws_first = last;
+                    while ws_first > self.state.line.clusters.start && is_ws(ws_first - 1) {
+                        ws_first -= 1;
+                    }
+                    if ws_first > self.state.line.clusters.start {
+                        let content_last = ws_first - 1;
+                        if let (Some(rtl), Some(ws_rtl)) =
+                            (shaped.cluster_is_rtl(content_last), shaped.cluster_is_rtl(ws_first))
+                            && rtl == ws_rtl
+                        {
+                            let (left, right) = if rtl {
+                                (ws_first, content_last)
+                            } else {
+                                (content_last, ws_first)
+                            };
+                            if let Some((k1, k2)) = shaped.legacy_kern_across(left, right) {
+                                self.layout.data.shift_edge_cluster(left, 0.0, -k1);
+                                self.layout.data.shift_edge_cluster(right, -k2, -k2);
+                                self.state.line.x -= k1 + k2;
+                            }
+                        }
+                    }
+                }
+            }
         }
         // pyro: a line ending after an ideograph or a letter drops the space `text-autospace`
         // put after it.
@@ -2809,6 +2855,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 box_metrics.root.content_box.or_zero(),
             )
         };
+        line.metrics.baseline_content_over = content_box_extents.over;
+        line.metrics.baseline_content_under = content_box_extents.under;
 
         let subtrees = self.state.subtrees.current();
         let mut top_height = box_metrics.line_relative_top_ann[0]

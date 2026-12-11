@@ -126,10 +126,11 @@ fn pixel(s: [f32; 4], d: [f32; 4], op: Composite) -> [f32; 4] {
         Composite::DestinationIn => porter_duff(0.0, sa),
         Composite::DestinationOut => porter_duff(0.0, 1.0 - sa),
         Composite::DestinationAtop => porter_duff(1.0 - da, sa),
+        Composite::Destination => d,
         Composite::Copy => s,
         Composite::Clear => [0.0; 4],
         Composite::Xor => porter_duff(1.0 - da, 1.0 - sa),
-        Composite::Lighter => {
+        Composite::Lighter | Composite::PlusLighter => {
             [(s[0] + d[0]).min(1.0), (s[1] + d[1]).min(1.0), (s[2] + d[2]).min(1.0), (sa + da).min(1.0)]
         }
         _ => blend(s, d, op),

@@ -55,6 +55,7 @@ pub struct RenderSnapshot {
     pub active: Option<u64>,
     pub focus_visible: bool,
     pub vertical_scroll_disabled: bool,
+    pub navigation_urls: (Option<String>, Option<String>, Option<String>),
     /// Bitmaps of the canvases drawn on (`PageDom::canvas_bitmaps_for_render`), in
     /// every form, with whether the RGBA rows are premultiplied.
     pub canvases: Vec<(NodeId, u32, u32, std::sync::Arc<Vec<u8>>, bool)>,
@@ -64,6 +65,10 @@ pub struct RenderSnapshot {
     pub tainting_canvases: Vec<NodeId>,
     /// An XML document (`pyro_dom::Dom::is_xml_document`), in every form.
     pub xml_document: bool,
+    /// Visual Hebrew encoding `ISO-8859-8` (`pyro_dom::Dom::is_iso_8859_8`).
+    pub iso_8859_8: bool,
+    /// Document character encoding label (`pyro_dom::Dom::charset`).
+    pub charset: Option<String>,
     /// A document in quirks mode (`pyro_dom::Dom::is_quirks_mode`), in every form.
     pub quirks_mode: bool,
     /// A document in limited-quirks mode (`pyro_dom::Dom::is_limited_quirks_mode`), in every form.
@@ -507,9 +512,12 @@ fn snapshot_of(
             active: dom.activated(document).map(pyro_dom::snapshot::render_key),
             focus_visible: dom.focus_visible(document),
             vertical_scroll_disabled: dom.vertical_scroll_disabled(document),
+            navigation_urls: dom.navigation_urls().clone(),
             canvases: Vec::new(),
             tainting_canvases: Vec::new(),
             xml_document: dom.is_xml_document(document),
+            iso_8859_8: dom.is_iso_8859_8(document),
+            charset: Some(dom.charset(document).to_owned()),
             quirks_mode: dom.is_quirks_mode(document),
             limited_quirks_mode: dom.is_limited_quirks_mode(document),
             content_language: dom.content_language(document).map(str::to_owned),

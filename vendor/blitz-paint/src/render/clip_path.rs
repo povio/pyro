@@ -480,22 +480,29 @@ pub(super) fn path_contains(path: &BezPath, fill: Fill, p: Point) -> bool {
 fn svg_clip_contains(tree: &blitz_dom::node::SvgTree, user: Affine, p: Point) -> bool {
     use anyrender_svg::usvg;
     use svg_reference::{clipped_group, to_affine, to_bez_path};
-    fn collect(group: &usvg::Group, clip: Affine, out: &mut Vec<(BezPath, Fill)>) {
-        for node in group.children() {
-            match node {
-                usvg::Node::Path(path) if path.is_visible() => {
-                    let mut shape = to_bez_path(path.data());
-                    shape.apply_affine(clip * to_affine(path.abs_transform()));
-                    let fill = match path.fill().map(|fill| fill.rule()) {
-                        Some(usvg::FillRule::EvenOdd) => Fill::EvenOdd,
-                        _ => Fill::NonZero,
-                    };
-                    out.push((shape, fill));
-                }
-                usvg::Node::Group(child) => collect(child, clip, out),
-                _ => {}
-            }
+    fn clip_contains(clip: &usvg::ClipPath, p: Point) -> bool {
+        if let Some(nested) = clip.clip_path() && !clip_contains(nested, p) {
+            return false;
         }
+        group_contains(clip.root(), to_affine(clip.transform()), p)
+    }
+    fn group_contains(group: &usvg::Group, clip: Affine, p: Point) -> bool {
+        if let Some(nested) = group.clip_path() && !clip_contains(nested, p) {
+            return false;
+        }
+        group.children().iter().any(|node| match node {
+            usvg::Node::Path(path) if path.is_visible() => {
+                let mut shape = to_bez_path(path.data());
+                shape.apply_affine(clip * to_affine(path.abs_transform()));
+                let fill = match path.fill().map(|fill| fill.rule()) {
+                    Some(usvg::FillRule::EvenOdd) => Fill::EvenOdd,
+                    _ => Fill::NonZero,
+                };
+                path_contains(&shape, fill, p)
+            }
+            usvg::Node::Group(child) => group_contains(child, clip, p),
+            _ => false,
+        })
     }
     let Some(clip) = clipped_group(tree.root()).and_then(|group| group.clip_path()) else {
         return false;
@@ -503,10 +510,7 @@ fn svg_clip_contains(tree: &blitz_dom::node::SvgTree, user: Affine, p: Point) ->
     if user.determinant().abs() < 1e-12 {
         return false;
     }
-    let p = user.inverse() * p;
-    let mut shapes = Vec::new();
-    collect(clip.root(), to_affine(clip.transform()), &mut shapes);
-    shapes.iter().any(|(shape, fill)| path_contains(shape, *fill, p))
+    clip_contains(clip, user.inverse() * p)
 }
 
 fn fill_rule(rule: FillRule) -> Fill {

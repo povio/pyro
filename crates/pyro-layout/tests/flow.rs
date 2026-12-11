@@ -3027,6 +3027,44 @@ fn sticky_offsets_lay_out_only_a_document_with_a_sticky_box() {
 }
 
 #[test]
+fn sticky_inside_scroll_container_inside_outer_sticky_ancestor_uses_shifted_scrollport() {
+    // A sticky table header (`top: 0`) inside an `overflow: auto` panel that itself lives inside an
+    // outer `position: sticky; bottom: 0` drawer pulled up by an overflowing `overflow: hidden`
+    // container (e.g. Shippy TS-490). The inner scroll container's scrollport moves with the outer
+    // sticky drawer, so at scrollTop = 0 the header stays flush with the panel top (delta = 0)
+    // instead of being pushed down by the outer drawer's shift.
+    let rows: String = (0..15).map(|i| format!("<tr><td id=r{i}>row {i}</td></tr>")).collect();
+    let html = format!(
+        "<!doctype html><style>*{{box-sizing:border-box;margin:0}}body{{margin:0}}\
+         table{{border-collapse:separate;border-spacing:0}}th,td{{padding:0;height:20px}}\
+         #outer{{height:400px;overflow:hidden}}\
+         #filler{{height:300px}}\
+         #drawer{{position:sticky;bottom:0;height:200px;overflow:hidden}}\
+         #panel{{height:160px;overflow:auto}}\
+         th{{position:sticky;top:0}}</style>\
+         <div id=outer><div id=filler></div>\
+         <div id=drawer><div id=panel><table><thead><tr><th id=th>H</th></tr></thead>\
+         <tbody>{rows}</tbody></table></div></div></div>"
+    );
+    let mut p = page(&html);
+    p.layout.set_viewport(Viewport::new(800, 600));
+    let rect = |p: &Page, id: &str| p.layout.bounding_client_rect(&p.dom, p.id(id));
+    let near = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 0.5, "{what}: {a} vs {b}");
+
+    // Outer container is 400px tall; filler (300) + drawer (200) = 500px, so drawer is pulled up
+    // by -100px from y=300 to y=200. Panel and th must both sit at y=200, and row 0 at y=220.
+    near(rect(&p, "drawer").y, 200.0, "drawer pulled up to bottom of outer container");
+    near(rect(&p, "panel").y, 200.0, "panel moves with drawer");
+    near(rect(&p, "th").y, 200.0, "sticky th stays flush with panel top at scrollTop=0");
+    near(rect(&p, "r0").y, 220.0, "first body row sits directly below sticky th");
+
+    // Scrolling the inner panel still holds th at the panel top (y=200).
+    let panel = p.id("panel");
+    p.layout.set_scroll_top(&p.dom, panel, 60);
+    near(rect(&p, "th").y, 200.0, "sticky th stays pinned to panel top when panel scrolls");
+}
+
+#[test]
 fn sticky_boxes_stay_in_their_scrollport_like_chromium() {
     // TOS finance tables (TP-4230 master charges header, TS-88 pinned Profit /
     // rightSticky columns, sticky totals footer): `position: sticky` was laid
@@ -5455,4 +5493,183 @@ fn css_exclusions_wrap_flow_both() {
     assert_eq!(r("right").unwrap().x, r("left").unwrap().x + 250.0);
     assert_eq!(r("right").unwrap().y, r("left").unwrap().y);
     assert_eq!(r("bot").unwrap().y, r("left").unwrap().y + 100.0);
+}
+
+#[test]
+fn table_tr_percent_height() {
+    let p = page(
+        r#"<!doctype html><style>table { width: 400px; height: 300px; border-spacing: 0px; } .float { width: 100px; height: 100px; float: left; margin: 10px; }</style>
+        <table id="t1"><tr id="table_tr" height="20%"><th id="table_th"></th></tr><tr id="r2"><td id="table_td"></td></tr></table>
+        <table id="t2"><tr><th></th></tr><tr><td id="td2" height="20%"></td></tr></table>
+        <button id="b_blk" style="display:block"><div class="float"></div></button>
+        <button id="b_tbl" style="display:table"><div class="float"></div></button>
+        <div><button id="b_rb" style="display:ruby-base"><div class="float"></div></button><span id="after_rb">after</span></div>
+        <button id="b_rbc" style="display:ruby-base-container"><div class="float"></div></button>"#,
+    );
+    assert_eq!(p.layout.computed_style_value(&p.dom, p.id("table_tr"), "height"), "60px");
+    assert_eq!(p.layout.computed_style_value(&p.dom, p.id("td2"), "height"), "60px");
+    assert_eq!(p.layout.client_width(&p.dom, p.id("b_tbl")), p.layout.client_width(&p.dom, p.id("b_blk")));
+    assert_eq!(p.layout.client_width(&p.dom, p.id("b_rb")), p.layout.client_width(&p.dom, p.id("b_blk")));
+    assert_eq!(p.layout.client_width(&p.dom, p.id("b_rbc")), p.layout.client_width(&p.dom, p.id("b_blk")));
+    assert_eq!(p.layout.client_rect(&p.dom, p.id("after_rb")).unwrap().x, 8.0);
+}
+
+#[test]
+fn button_table_cell_height() {
+    let p = page(
+        r#"<!doctype html><style>
+        #container { width: 300px; }
+        button { appearance: none; width: 100px; height: 50px; margin: 0; padding: 0; border: none; }
+        .table-cell { display: table-cell; }
+        </style>
+        <div id="container"><button id="btn" class="table-cell">Button</button></div>"#,
+    );
+    let r = p.layout.client_rect(&p.dom, p.id("btn")).unwrap();
+    assert_eq!(r.width, 100.0);
+    assert_eq!(r.height, 50.0);
+}
+
+#[test]
+fn link_interest_button_rect_and_hit() {
+    let p = page(
+        r##"<!doctype html><style>
+        ::interest-button { content: "pseudo"; width: 50px; height: 50px; padding: 0; margin: 0; }
+        button, a { width: 100px; height: 50px; }
+        </style>
+        <div id="examples">
+          <button id="b" interestfor="target">Button</button>
+          <a id="a" href="#" interestfor="target">Link</a>
+        </div>
+        <div id="target" popover>Target</div>"##,
+    );
+    let ra = p.layout.client_rect(&p.dom, p.id("a")).unwrap();
+    assert!(ra.width < 50.0, "a rect should exclude ::interest-button: {ra:?}");
+    let hit_a = p.layout.element_from_point(&p.dom, (ra.x + ra.width + 25.0) as f64, (ra.y + 25.0) as f64);
+    assert_eq!(hit_a, Some(p.id("a")));
+}
+
+#[test]
+fn overflow_hidden_truncate_flex_child_keeps_min_content_width() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div style="width:min-content">
+          <button id="btn" style="display:flex;padding:0;border:0;font-size:16px">
+            <span id="label" style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">Master Data</span>
+          </button>
+        </div>
+        <div style="width:min-content">
+          <button id="wrap_btn" style="display:flex;flex-wrap:wrap;padding:0;border:0;font-size:16px">
+            <span id="wrap_label" style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">Master Data</span>
+          </button>
+        </div>
+        <button style="display:flex;padding:0;border:0;font-size:16px"><span id="ref" style="white-space:nowrap">Master Data</span></button>
+        </body>"#,
+    );
+    let ref_w = p.layout.bounding_client_rect(&p.dom, p.id("ref")).width;
+    let label_w = p.layout.bounding_client_rect(&p.dom, p.id("label")).width;
+    let wrap_label_w = p.layout.bounding_client_rect(&p.dom, p.id("wrap_label")).width;
+    assert!(ref_w > 50.0, "reference text should have non-trivial width: {ref_w}");
+    assert!(
+        (label_w - ref_w).abs() < 1.0,
+        "overflow:hidden truncate label in min-content flex should keep full width ({label_w} vs {ref_w})"
+    );
+    assert!(
+        (wrap_label_w - ref_w).abs() < 1.0,
+        "overflow:hidden truncate label in wrapped min-content flex should keep full width ({wrap_label_w} vs {ref_w})"
+    );
+}
+
+#[test]
+fn overflow_auto_table_in_flex_does_not_blow_up_min_content_width() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div id="wrap" style="display:flex;width:min-content">
+          <div id="scroller" style="overflow-x:auto">
+            <table style="border-spacing:0;width:1200px"><tr><td style="width:1200px;height:20px">wide</td></tr></table>
+          </div>
+        </div>
+        </body>"#,
+    );
+    let w = p.layout.bounding_client_rect(&p.dom, p.id("wrap")).width;
+    assert!(w < 10.0, "overflow-x:auto container in flex min-content should not blow up to table width: {w}");
+}
+
+#[test]
+fn overflow_hidden_min_width_zero_flex_child_does_not_blow_up_to_table_max_width() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div style="width:1908px">
+          <div id="outer" style="display:flex;width:fit-content;min-width:100%">
+            <div id="wrap" style="display:flex;flex:1 1 0%;min-width:0;flex-direction:column;overflow:hidden">
+              <div style="display:flex;flex:1 1 0%;min-height:0;flex-direction:column;overflow:auto">
+                <table style="table-layout:fixed;width:100%">
+                  <tr><td id="cell">Charge/Fee</td></tr>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+        </body>"#,
+    );
+    let outer_w = p.layout.bounding_client_rect(&p.dom, p.id("outer")).width;
+    let wrap_w = p.layout.bounding_client_rect(&p.dom, p.id("wrap")).width;
+    assert_eq!(outer_w, 1908.0, "outer flex container should stay 1908px, got {outer_w}");
+    assert_eq!(wrap_w, 1908.0, "overflow:hidden + min-width:0 flex item should stay 1908px, got {wrap_w}");
+}
+
+#[test]
+fn offset_parent_of_child_inside_fixed_ancestor_returns_fixed_element() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div id="fixed" style="position:fixed;top:0;right:0;width:400px;height:900px">
+          <div id="abs" style="position:absolute;left:10px;top:20px;width:50px;height:50px"></div>
+        </div>
+        </body>"#,
+    );
+    assert_eq!(p.layout.offset_parent(&p.dom, p.id("abs")), Some(p.id("fixed")));
+    assert_eq!(p.layout.offset_parent(&p.dom, p.id("fixed")), None);
+}
+
+#[test]
+fn fieldset_legend_table_display_recalculates_style_without_refcell_panic() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <fieldset style="width:300px">
+          <legend id="first" style="display:table-cell;height:40px">First</legend>
+          <legend id="second" style="display:table-cell;height:20px">Second</legend>
+          <input type="text">
+        </fieldset>
+        </body>"#,
+    );
+    let first = p.layout.bounding_client_rect(&p.dom, p.id("first"));
+    let second = p.layout.bounding_client_rect(&p.dom, p.id("second"));
+    assert!(first.height >= 40.0, "rendered legend keeps its height: {first:?}");
+    assert!(second.width > 0.0, "second legend lays out cleanly: {second:?}");
+}
+
+#[test]
+fn details_and_until_found_children_lay_out_after_unskipping() {
+    let mut p = page(
+        r#"<!doctype html><body style="margin:0">
+        <details id="d">
+          <summary>Status history</summary>
+          <ul><li><span id="s1">Authorization card (Rule 7.1(b))</span></li></ul>
+        </details>
+        <div id="p" hidden="until-found">
+          <ul><li><span id="s2">decision-123</span></li></ul>
+        </div>
+        </body>"#,
+    );
+    assert_eq!(p.layout.laid_out_client_rect(&p.dom, p.id("s1")), pyro_dom::layout::Rect::default());
+    assert_eq!(p.layout.laid_out_client_rect(&p.dom, p.id("s2")), pyro_dom::layout::Rect::default());
+
+    let d = p.id("d");
+    let panel = p.id("p");
+    p.dom.set_attribute(d, "open", "").unwrap();
+    p.dom.remove_attribute(panel, "hidden").unwrap();
+
+    let r1 = p.layout.laid_out_client_rect(&p.dom, p.id("s1"));
+    let r2 = p.layout.laid_out_client_rect(&p.dom, p.id("s2"));
+    assert!(r1.width > 0.0 && r1.height > 0.0, "s1 should have non-zero box: {r1:?}");
+    assert!(r2.width > 0.0 && r2.height > 0.0, "s2 should have non-zero box: {r2:?}");
 }

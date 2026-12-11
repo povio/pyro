@@ -8,8 +8,9 @@ use self::transform::DirectionVector;
 use super::animated::ToAnimatedValue;
 use super::generics::grid::GridTemplateComponent as GenericGridTemplateComponent;
 use super::generics::grid::ImplicitGridTracks as GenericImplicitGridTracks;
-use super::generics::grid::{GenericGridLine, GenericTrackBreadth};
-use super::generics::grid::{GenericTrackSize, TrackList as GenericTrackList};
+use super::generics::grid::{
+    Flex, GenericGridLine, GenericTrackBreadth, GenericTrackList, GenericTrackSize,
+};
 use super::generics::transform::IsParallelTo;
 use super::generics::{self, GreaterThanOrEqualToOne, NonNegative, ZeroToOne};
 use super::specified;
@@ -60,13 +61,14 @@ pub use self::background::{
 };
 pub use self::basic_shape::FillRule;
 pub use self::border::{
-    BorderCornerRadius, BorderImageRepeat, BorderImageSideWidth, BorderImageSlice,
+    BorderClip, BorderCornerRadius, BorderImageRepeat, BorderImageSideWidth, BorderImageSlice,
     BorderImageWidth, BorderRadius, BorderSideOffset, BorderSideWidth, OutlineOffset, BorderSpacing,
     BoxDecorationBreak, FloatEdge, LineWidth,
 };
 pub use self::box_::{
     AlignmentBaseline, Appearance, BackfaceVisibility, BaselineShift, BaselineSource, BoxAlign,
     BoxCollapse, BoxDirection, BoxOrient, BoxPack, BreakBetween, BreakWithin, Clear, Contain,
+    BlockStepAlign, BlockStepInsert, BlockStepRound,
     WrapFlow, WrapThrough,
     ContainIntrinsicSize, ContainerName, ContainerType, ContentVisibility, DirectionProperty,
     Display, DominantBaseline, Float, ImageOrientation, InterpolateSize, Isolation, ReadingFlow, Speak, LineClamp, Continue, BlockEllipsisProp, MaxLinesProp, MarginTrim, Orient, ViewTransitionGroup, ViewTransitionScope,
@@ -80,9 +82,11 @@ pub use self::color::{
 };
 pub use self::column::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
 pub use self::corner_shape::{CornerShape, CornerShapeRect};
-pub use self::counters::{Content, ContentItem, CounterIncrement, CounterReset, CounterSet};
+pub use self::counters::{
+    BookmarkLevel, BookmarkState, Content, ContentItem, CounterIncrement, CounterReset, CounterSet,
+};
 pub use self::easing::TimingFunction;
-pub use self::effects::{Blend, BoxShadow, Filter, SimpleShadow};
+pub use self::effects::{Blend, BoxShadow, BoxShadowOffset, BoxShadowPosition, Filter, SimpleShadow};
 pub use self::flex::FlexBasis;
 pub use self::font::{
     FontFamily, FontKerning, FontLanguageOverride, FontOpticalSizing, FontPalette, FontSmoothing,
@@ -118,22 +122,22 @@ pub use self::position::{
 pub use self::position::{PositionArea, PositionAreaKeyword};
 pub use self::ratio::Ratio;
 pub use self::rect::NonNegativeLengthOrNumberRect;
-pub use self::resolution::Resolution;
+pub use self::resolution::{ImageResolution, Resolution};
 pub use self::svg::{
     ColorInterpolation, DProperty, MaskComposite, MaskMode, MaskType, MozContextProperties,
     ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
 };
-pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind, SVGPathLength};
+pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind, SVGPathLength, TextDecorationPaint};
 pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
 pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
 pub use self::text::{
-    HyphenateCharacter, HyphenateLimitChars, HyphenateLimitLines, Hyphens, RubyAlign, TextCombineUpright,
+    HyphenateCharacter, HyphenateLimitChars, HyphenateLimitLines, Hyphens, RubyAlign, RubyMerge, TextCombineUpright,
     TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust, TextWrapMode, TextWrapStyle,
     UnicodeBidi, WhiteSpaceCollapse,
 };
 pub use self::text::{InitialLetter, LetterSpacing, LineBreak, TextIndent};
 pub use self::text::{OverflowWrap, RubyOverhang, RubyPosition, TextOverflow, WordBreak, WordSpacing};
-pub use self::text::{TextAlign, TextAlignLast, TextEmphasisPosition, TextEmphasisStyle};
+pub use self::text::{TextAlign, TextAlignAll, TextAlignLast, TextEmphasisPosition, TextEmphasisStyle};
 pub use self::text::{TextAutospace, TextDecorationSkipSpaces, TextFit, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextUnderlinePosition};
 pub use self::text::{TextBoxEdge, TextBoxTrim};
 pub use self::text::{
@@ -146,7 +150,7 @@ pub use self::tree_counting::TreeCountingResult;
 #[cfg(feature = "gecko")]
 pub use self::ui::CursorImage;
 pub use self::ui::{
-    BoolInteger, CaretAnimation, CaretShape, Cursor, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
+    BoolInteger, CaretAnimation, CaretShape, Cursor, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, NavDir, PointerEvents,
     ScrollbarColor, ScrollbarWidth, UserFocus, UserSelect, WindowDragging, WindowShadow,
 };
 pub use super::specified::TextTransform;
@@ -263,9 +267,21 @@ pub struct Context<'a> {
 
     /// Caches for evaluation of tree-counting functions.
     pub tree_counting_caches: RefCell<&'a mut TreeCountingCaches>,
+
+    /// Active mixin frame when resolving `@result` declarations expanded from `@apply`.
+    pub(crate) mixin_frame: Option<std::rc::Rc<crate::substitution::function::Frame>>,
 }
 
 impl<'a> Context<'a> {
+    /// Returns the shadow-host identifier for tree-scoped `@font-face` rules (`0` = document).
+    pub fn font_tree_scope(&self) -> usize {
+        if self.in_media_query || self.in_container_query {
+            0
+        } else {
+            self.element_context.font_tree_scope(self.scope)
+        }
+    }
+
     /// Lazily evaluate the container size query, returning the result.
     pub fn get_container_size_query(&self) -> ContainerSizeQueryResult {
         let mut resolved = self.container_size_query.borrow_mut();
@@ -297,6 +313,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(ContainerSizeQuery::none()),
             element_context: &DummyElementContext {},
             tree_counting_caches: RefCell::new(&mut tree_counting_caches),
+            mixin_frame: None,
         };
         f(&context)
     }
@@ -340,6 +357,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(container_size_query),
             element_context,
             tree_counting_caches: RefCell::new(&mut tree_counting_caches),
+            mixin_frame: None,
         };
 
         f(&context)
@@ -377,6 +395,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(container_size_query),
             element_context,
             tree_counting_caches: RefCell::new(tree_counting_caches),
+            mixin_frame: None,
         }
     }
 
@@ -406,6 +425,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(container_size_query),
             element_context,
             tree_counting_caches: RefCell::new(tree_counting_caches),
+            mixin_frame: None,
         }
     }
 
@@ -434,6 +454,7 @@ impl<'a> Context<'a> {
             container_size_query: RefCell::new(ContainerSizeQuery::none()),
             element_context: &DummyElementContext {},
             tree_counting_caches: RefCell::new(tree_counting_caches),
+            mixin_frame: None,
         }
     }
 
@@ -509,6 +530,9 @@ impl<'a> Context<'a> {
     ) -> default::Size2D<Au> {
         self.builder
             .add_flags(ComputedValueFlags::USES_VIEWPORT_UNITS);
+        if self.in_media_query {
+            return self.builder.device.au_viewport_size();
+        }
         self.builder
             .device
             .au_viewport_size_for_viewport_unit_resolution(variant)
@@ -1209,23 +1233,23 @@ pub type ClipRect = generics::GenericClipRect<LengthOrAuto>;
 pub type ClipRectOrAuto = generics::GenericClipRectOrAuto<ClipRect>;
 
 /// The computed value of a grid `<track-breadth>`
-pub type TrackBreadth = GenericTrackBreadth<LengthPercentage>;
+pub type TrackBreadth = GenericTrackBreadth<LengthPercentage, Flex>;
 
 /// The computed value of a grid `<track-size>`
-pub type TrackSize = GenericTrackSize<LengthPercentage>;
+pub type TrackSize = GenericTrackSize<LengthPercentage, Flex>;
 
 /// The computed value of a grid `<track-size>+`
 pub type ImplicitGridTracks = GenericImplicitGridTracks<TrackSize>;
 
 /// The computed value of a grid `<track-list>`
 /// (could also be `<auto-track-list>` or `<explicit-track-list>`)
-pub type TrackList = GenericTrackList<LengthPercentage, Integer>;
+pub type TrackList = GenericTrackList<LengthPercentage, Integer, Flex>;
 
 /// The computed value of a `<grid-line>`.
 pub type GridLine = GenericGridLine<Integer>;
 
 /// `<grid-template-rows> | <grid-template-columns>`
-pub type GridTemplateComponent = GenericGridTemplateComponent<LengthPercentage, Integer>;
+pub type GridTemplateComponent = GenericGridTemplateComponent<LengthPercentage, Integer, Flex>;
 
 impl ClipRect {
     /// Given a border box, resolves the clip rect against the border box

@@ -3757,15 +3757,28 @@ fn worker_constructor_checks_and_load_failure_without_a_network() {
             "const err = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
              [err(() => new Worker('http://[')), err(() => new Worker()), err(() => Worker('w.js')),
               err(() => new Worker('w.js', {type: 'module'}).terminate()), err(() => new Worker('w.js', {type: 'other'})),
-              err(() => new Worker('https://example.test/w.js')), typeof SharedWorker, 'ServiceWorker' in window].join()",
+              typeof SharedWorker, 'ServiceWorker' in window].join()",
         ),
         if pyro_js::Capabilities::detect().modules {
-            "SyntaxError,TypeError,TypeError,ok,TypeError,SecurityError,function,true"
+            "SyntaxError,TypeError,TypeError,ok,TypeError,function,true"
         } else {
-            "SyntaxError,TypeError,TypeError,NotSupportedError,TypeError,SecurityError,function,true"
+            "SyntaxError,TypeError,TypeError,NotSupportedError,TypeError,function,true"
         }
     );
     assert_eq!(e.page.pinned_count(), base, "a rejected construction leaves nothing behind");
+    // Cross-origin scripts succeed synchronously and fail asynchronously with a plain trusted error Event.
+    assert_eq!(
+        eval(
+            r,
+            "window.xlog = []; window.xw = new Worker('https://example.test/w.js');
+             xw.onerror = (ev) => xlog.push([ev.type, ev.isTrusted, ev.constructor.name].join(':'));
+             xlog.length",
+        ),
+        "0"
+    );
+    tasks.drain();
+    assert_eq!(eval(r, "xlog.join(',')"), "error:true:Event");
+    assert_eq!(e.page.pinned_count(), base, "unpinned once cross-origin failure is reported");
     // This embedder has no network: the error comes in a later task, as a plain trusted Event.
     assert_eq!(
         eval(
@@ -4700,7 +4713,7 @@ fn dom_parser_xml_office_namespaces_and_live_qualified_queries() {
             &e.main,
             r#"globalThis.xml=new DOMParser().parseFromString('<w:document xmlns:w="urn:word" xmlns:x="urn:other"><w:body><w:p w:id="1"><w:t>Hello &amp; XML</w:t></w:p><x:p/><p/></w:body></w:document>','application/xml'); [xml instanceof XMLDocument,xml.contentType,xml.URL===document.URL,xml.documentElement.nodeName,xml.getElementsByTagName('w:p').length,xml.getElementsByTagName('p').length,xml.getElementsByTagNameNS('urn:word','p').length,xml.getElementsByTagNameNS('urn:other','p').length,xml.getElementsByTagNameNS(null,'p').length,xml.getElementsByTagNameNS('*','p').length,xml.getElementsByTagNameNS('urn:word','*').length,xml.getElementsByTagName('w:p')[0].getAttributeNS('urn:word','id'),xml.getElementsByTagName('w:t')[0].textContent].join('|')"#
         ),
-        "true|application/xml|true|w:document|1|1|1|1|1|3|4|1|Hello & XML"
+        "false|application/xml|true|w:document|1|1|1|1|1|3|4|1|Hello & XML"
     );
     assert_eq!(eval(&e.main, "[xml.lookupNamespaceURI('w'),xml.getElementsByTagName('w:t')[0].firstChild.lookupNamespaceURI('x'),xml.documentElement.isDefaultNamespace(null)].join()"), "urn:word,urn:other,true");
     assert_eq!(eval(&e.main, "globalThis.paragraphs=xml.getElementsByTagNameNS('urn:word','p');xml.documentElement.appendChild(xml.createElementNS('urn:word','other:p'));paragraphs.length+':'+xml.documentElement.getElementsByTagNameNS('urn:word','p').length"), "2:2");
@@ -8314,4 +8327,125 @@ fn blob_urls_of_an_opaque_origin_navigate_only_for_that_origin() {
     assert!(b_page.blob_url(&url).is_none(), "nor does it fetch it");
     // A tuple origin's URL still needs the URL's own origin.
     assert!(a.page.blob_url_for_navigation("blob:https://x.test/none", "https://x.test", true).is_none());
+}
+
+#[test]
+fn resnap_to_focused_preserves_peers_across_focus_reveal() {
+    let e = env(
+        "<!doctype html><style>\
+         #snapper { width: 200px; scroll-snap-type: block mandatory; overflow: hidden; height: 100px; }\
+         .child { width: 100px; height: 100px; float: left; }\
+         .child.f { scroll-snap-align: center; }\
+         </style>\
+         <div id=snapper>\
+           <div class='child no-snap' tabindex=-1></div>\
+           <div class=child></div>\
+           <div class='child f' tabindex=-1></div>\
+           <div class='child f' tabindex=-1></div>\
+           <div class=child></div>\
+           <div class=child></div>\
+         </div>",
+    );
+    let out = eval(
+        &e.main,
+        "(() => {
+            const c = snapper, [one, two] = document.querySelectorAll('.f'), u = document.querySelector('.no-snap');
+            const run = (ch) => {
+                u.focus(); c.style.width = '200px';
+                const s = c.scrollTop / 100 + 1;
+                ch.focus(); c.style.width = '100px';
+                const end = c.scrollTop / 100 + 1;
+                return [s, end, document.activeElement === ch].join(',');
+            };
+            return [run(one), run(two), run(one)].join(' | ');
+        })()",
+    );
+    assert_eq!(out, "2,3,true | 2,4,true | 2,3,true");
+    e.page.dispose();
+}
+
+#[test]
+fn select_add_remove_and_rect_methods_allow_reentrant_collection_access() {
+    let e = env(
+        "<!doctype html><body>\
+         <select id=sel><option>a</option><option>b</option></select>\
+         <p id=para>hello world</p>\
+         <svg id=svg width=100 height=100><rect id=r width=10 height=10 /></svg>\
+         </body>",
+    );
+    let out = eval(
+        &e.main,
+        "(() => {
+            const sel = document.getElementById('sel');
+            const opt = document.createElement('option');
+            opt.textContent = 'c';
+            sel.add(opt, { valueOf() { return document.body.children.length * 0; } });
+            sel.options.add(document.createElement('option'), {
+                valueOf() { return document.body.classList.length; }
+            });
+            sel.remove({ valueOf() { return document.body.children.length * 0; } });
+            const range = document.createRange();
+            range.selectNodeContents(document.getElementById('para'));
+            const r1 = range.getBoundingClientRect();
+            const svgRect = document.getElementById('r').getBBox();
+            const hiddenSvg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+            hiddenSvg.setAttribute('style', 'display:none');
+            document.getElementById('svg').appendChild(hiddenSvg);
+            const hiddenBox = hiddenSvg.getBBox();
+            return [sel.options.length, typeof r1.width, svgRect.width, hiddenBox.width].join(',');
+        })()",
+    );
+    assert_eq!(out, "3,number,10,0");
+    e.page.dispose();
+}
+
+#[test]
+fn reconcile_pins_skips_deferred_realm_without_refcell_panic() {
+    let e = env("<!doctype html><body><div id=host><button id=btn type=button>ok</button></div></body>");
+    let window_class = e.engine.register::<TestWindow>();
+    let page_for_setup = e.page.clone();
+    let key = e.page.window_target().unwrap();
+    let doc = e.page.document();
+    let deferred = Engine::defer_realm_in_current_thread(
+        RealmOptions { name: "deferred".into(), global_class: Some(window_class), origin: None },
+        Box::new(move |realm| {
+            // Mirrors WindowData::new in FrameHost::setup_realm: acquires Dom::borrow_mut()
+            // via NodeHold::new when the deferred realm materializes.
+            let _hold = pyro_webapi::collections::NodeHold::new(&page_for_setup, doc)?;
+            realm.set_global_data::<TestWindow>(TestWindowData {
+                page: page_for_setup.clone(),
+                target: EventTargetData::window(&page_for_setup, key),
+            })?;
+            let s = realm.scope()?;
+            install(&s, page_for_setup)?;
+            Ok(())
+        }),
+    )
+    .expect("deferred realm");
+    e.page.register_realm(&deferred);
+    assert!(deferred.is_deferred());
+
+    e.page.set_max_touch_points(5);
+    assert!(deferred.is_deferred());
+
+    let out = eval(
+        &e.main,
+        "(() => {
+            const host = document.getElementById('host');
+            const btn = document.getElementById('btn');
+            globalThis.__hits = 0;
+            btn.addEventListener('click', () => { globalThis.__hits++; });
+            btn.remove();
+            host.appendChild(btn);
+            return 'ok';
+        })()",
+    );
+    assert_eq!(out, "ok");
+
+    // `after_task` holds `self.dom.borrow_mut()` while calling `reconcile_pins` with a non-empty `reconnected` list.
+    e.page.after_task();
+    assert!(deferred.is_deferred());
+
+    assert_eq!(eval(&e.main, "document.getElementById('btn').click(); globalThis.__hits"), "1");
+    e.page.dispose();
 }

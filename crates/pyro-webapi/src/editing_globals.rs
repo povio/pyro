@@ -145,12 +145,13 @@ fn caret_at(page: &PageDom, x: f64, y: f64, allow_text_control: bool) -> Option<
         let layout = page.layout();
         let mut best: Option<((f64, f64), u32)> = None;
         for i in 0..=utf16_len {
-            let Some(r) = layout.value_range_rects(&dom, hit, i, i).into_iter().next() else { continue };
-            let dy = if y < r.y { r.y - y } else if y > r.y + r.height { y - (r.y + r.height) } else { 0.0 };
-            let dx = (x - r.x).abs();
-            let key = (dy, dx);
-            if best.is_none_or(|(b, _)| key < b) {
-                best = Some((key, i));
+            for r in layout.value_range_rects(&dom, hit, i, i) {
+                let dy = if y < r.y { r.y - y } else if y > r.y + r.height { y - (r.y + r.height) } else { 0.0 };
+                let dx = (x - r.x).abs();
+                let key = (dy, dx);
+                if best.is_none_or(|(b, _)| key < b) {
+                    best = Some((key, i));
+                }
             }
         }
         return Some((hit, best.map_or(0, |(_, i)| i)));
@@ -158,6 +159,9 @@ fn caret_at(page: &PageDom, x: f64, y: f64, allow_text_control: bool) -> Option<
     if !crate::editing::is_container(&dom, hit)
         || matches!(crate::editing::local(&dom, hit).as_str(), "textarea" | "select" | "button" | "audio")
     {
+        if !allow_text_control {
+            return Some((hit, 0));
+        }
         let parent = dom.parent(hit).ok().flatten()?;
         let index = dom.index_in_parent(hit).ok()?;
         let rect = page.layout().bounding_client_rect(&dom, hit);

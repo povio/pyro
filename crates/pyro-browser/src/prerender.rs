@@ -104,6 +104,8 @@ pub(crate) struct PrerenderTag {
     /// The initiator's CSP / Connection-Allowlist guard of the first document request (it checks
     /// the redirect hops too) with the document that reports its violations.
     guard: RefCell<Option<(Rc<pyro_webapi::PageDom>, Arc<pyro_net::csp::RequestCsp>)>>,
+    /// Whether this prerender was started with `prerender_until_script` and still pauses JS.
+    pub(crate) until_script: std::cell::Cell<bool>,
 }
 
 /// What the embedder had set on the tab when the prerender started: a prerender is activated
@@ -197,6 +199,10 @@ impl PrerenderTag {
     pub(crate) fn take_tags(&self) -> Option<String> {
         self.tags.borrow_mut().take()
     }
+
+    pub(crate) fn is_until_script(&self) -> bool {
+        self.until_script.get()
+    }
 }
 
 /// A prerender in flight or ready.
@@ -268,7 +274,7 @@ impl Browser {
         let mut candidates: Vec<Candidate> =
             self.speculation_candidates(page).into_iter().filter(|c| c.eagerness == Eagerness::Immediate).collect();
         candidates.extend(self.document_rule_candidates(page));
-        candidates.retain(|c| c.action == Action::Prerender);
+        candidates.retain(|c| matches!(c.action, Action::Prerender | Action::PrerenderUntilScript));
         candidates
     }
 
@@ -376,6 +382,27 @@ impl Browser {
         let policy = candidate.referrer_policy.or_else(|| frame.page_dom.as_ref().map(|d| d.referrer_policy())).unwrap_or_default();
         self.sweep_prerenders();
         let loader = frame.loader_id.0.clone();
+        if candidate.action == Action::Prerender {
+            if let Some(upgrade_page) = self
+                .prerenders
+                .entries
+                .iter()
+                .find(|e| {
+                    e.initiator == page.page
+                        && e.initiator_loader == loader
+                        && e.url == url
+                        && !e.doomed
+                        && self.page(e.page).and_then(|p| p.prerender.as_ref()).is_some_and(PrerenderTag::is_until_script)
+                })
+                .map(|e| e.page)
+            {
+                if let Some(tag) = self.page(upgrade_page).and_then(|p| p.prerender.as_ref()) {
+                    tag.until_script.set(false);
+                }
+                self.resume_prerender_until_script(upgrade_page);
+                return;
+            }
+        }
         if self.prerenders.entries.len() >= MAX_LIVE
             || self.prerenders.entries.iter().filter(|e| e.initiator == page.page && e.initiator_loader == loader).count() >= MAX_PER_DOCUMENT
         {
@@ -420,8 +447,18 @@ impl Browser {
         let id = self.prerenders.next_id;
         self.prerenders.next_id += 1;
         self.prerenders.stats.started += 1;
+        let session_snapshot = self
+            .page(page.page)
+            .map(|src| src.session_storage.clone_snapshot())
+            .unwrap_or_default();
         if let Some(state) = self.page_mut(p) {
-            state.prerender = Some(PrerenderTag { id, tags: RefCell::new(tags), origin: url.origin(), guard: RefCell::new(guard) });
+            state.prerender = Some(PrerenderTag {
+                id,
+                tags: RefCell::new(tags),
+                origin: url.origin(),
+                guard: RefCell::new(guard),
+                until_script: std::cell::Cell::new(candidate.action == Action::PrerenderUntilScript),
+            });
             // What the tab had set when the prerender started runs in the prerender's documents too
             // (init scripts, bindings, script and CSP switches); what is set later does not reach a
             // document that already ran, so activation checks the tab still has exactly this.
@@ -431,12 +468,14 @@ impl Browser {
             state.bypass_csp = tab_state.2.bypass_csp;
             state.max_touch_points = tab_state.2.max_touch_points;
             state.bypass_service_worker = tab_state.2.bypass_service_worker;
+            state.session_storage = session_snapshot.clone();
             {
                 let mut settings = state.frames.settings.borrow_mut();
                 settings.scripts = state.init_scripts.clone();
                 settings.bindings = state.bindings.clone();
                 settings.max_touch_points = state.max_touch_points;
                 settings.bypass_service_worker = state.bypass_service_worker;
+                settings.session = session_snapshot;
             }
             // The initiator made this page: a prefetch it asked for first answers the prerender's
             // navigation (`claim_prefetch` takes a popup's creator for the page that asked).
@@ -478,6 +517,15 @@ impl Browser {
             activation_beacon: None,
             accept_ch: None,
         });
+        let nav_tags: Vec<String> = candidate.tags().into_iter().flatten().collect();
+        if let Some(d) = self.doc(page) {
+            d.nav.record_navigation(
+                "prerender",
+                candidate.url.to_string(),
+                candidate.declared_eagerness,
+                (!nav_tags.is_empty()).then_some(nav_tags),
+            );
+        }
         let opts = NavigateOpts {
             post: None,
             url: url.to_string(),
@@ -490,6 +538,7 @@ impl Browser {
             // (A prerender's URL is a network one.)
             initiator_csp: None,
             initiator_base_url: None,
+            user_activated: None,
         };
         if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
             self.prerender_discard(id);
@@ -762,19 +811,35 @@ impl Browser {
     /// held until activation (HTML "delay while prerendering").
     pub(crate) fn prerender_gate(&mut self, page: FrameKey, opts: &NavigateOpts, history: HistoryHandling) -> Option<Result<LoaderId, JsError>> {
         let origin = self.page(page.page)?.prerender.as_ref()?.origin.clone();
-        // Any top-level navigation after the first one (the prerender request itself) cancels:
-        // the tab would be labelled with the URL asked for and show another page.
-        if page.child.is_none() && !self.page(page.page)?.nav.is_initial_blank() {
-            self.prerender_discard_later(page.page);
-            return Some(Err(JsError::ContextDestroyed));
-        }
-        let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
-        if url.origin() == origin {
-            return None;
-        }
+        let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
+        // Same-origin top-level navigation within a prerendering traversable stays prerendering;
+        // any cross-origin (or non-HTTP/HTTPS) top-level navigation after initial commit discards.
         if page.child.is_none() {
+            if self.page(page.page)?.nav.is_initial_blank() {
+                let Some(url) = url else { return None };
+                if url.origin() == origin {
+                    return None;
+                }
+            } else if url.as_ref().is_some_and(|u| u.origin() == origin) {
+                return None;
+            }
             self.prerender_discard_later(page.page);
             return Some(Err(JsError::ContextDestroyed));
+        }
+        let url = url?;
+        let p = self.page(page.page)?;
+        let opaque_sandbox = p.frames.frame(page).is_some_and(|f| f.sandbox.opaque);
+        let parent_key = p.frames.parent_key(page);
+        let same_origin_with_parent = !opaque_sandbox
+            && p.frames
+                .frame(parent_key)
+                .is_some_and(|f| f.origin != "null" && f.origin == url.origin().ascii_serialization());
+        let parent_allows_cross_origin = !opaque_sandbox
+            && p.frames
+                .page_dom(parent_key)
+                .is_some_and(|d| d.allows_prerender_cross_origin_frames());
+        if same_origin_with_parent || parent_allows_cross_origin {
+            return None;
         }
         let root = self.doc(FrameKey::from(page.page))?.main_frame.page_dom.clone()?;
         let (sched, key, held) = (self.sched.clone(), page, opts.clone());
@@ -920,6 +985,13 @@ impl Browser {
             }
         }
         // The documents the tab shows leave: `pagehide`, `visibilitychange`, `unload`.
+        let same_origin_dest = self.page(p).is_some_and(|pre| {
+            pre.main_frame.origin != "null"
+                && self.doc(page).is_some_and(|d| d.main_frame.origin == pre.main_frame.origin)
+        });
+        if let Some(d) = self.doc(page) {
+            d.nav.set_navigation_destination_url(same_origin_dest.then(|| opts.url.clone()));
+        }
         self.unload_documents(page);
         // The names the tab has: those that meant it, and what the embedder calls it.
         let sources = self.take_aliases_to(tab);
@@ -971,6 +1043,7 @@ impl Browser {
         if !self.speculation_sets(FrameKey::from(p)).is_empty() {
             self.speculation_changed(FrameKey::from(p), SpeculationChange::Added(RuleSetId(0)));
         }
+        self.resume_prerender_until_script(p);
         // The embedder learns the tab shows a new document (the prerender's page was silent).
         let page_state = self.page(p)?;
         let (frame_id, loader_id) = (page_state.main_frame.id.clone(), page_state.main_frame.loader_id.clone());
@@ -1014,9 +1087,12 @@ impl Browser {
         let opener_frame = old.frames.opener_frame.get();
         let creator_secure = old.frames.creator_secure.get();
         let creator_csp = old.frames.creator_csp.borrow_mut().take();
+        let old_session = old.session_storage.clone();
+        let old_local = old.frames.settings.borrow().local.clone();
         let old_nav = old.document.nav.clone();
         let viewport = old.viewport.clone();
         let Some(p) = self.page_mut(into) else { return };
+        p.session_storage = old_session.clone();
         p.prerender = None;
         p.init_scripts = std::mem::take(&mut old.init_scripts);
         p.bindings = std::mem::take(&mut old.bindings);
@@ -1040,6 +1116,13 @@ impl Browser {
             settings.scripts = p.init_scripts.clone();
             settings.bindings = p.bindings.clone();
             settings.window_chrome = old.frames.settings.borrow().window_chrome;
+            settings.script_sizable = old.frames.settings.borrow().script_sizable;
+            settings.session = old_session.clone();
+        }
+        for key in p.frames.keys() {
+            if let Some(dom) = p.frames.page_dom(key) {
+                dom.set_storage_namespaces(old_local.clone(), old_session.clone());
+            }
         }
         *p.frames.opener.borrow_mut() = opener;
         p.frames.opener_frame.set(opener_frame);
@@ -1078,6 +1161,7 @@ mod tests {
             tags: RefCell::new(Some("\"a\"".into())),
             origin: url::Url::parse("https://a.test/").unwrap().origin(),
             guard: RefCell::new(None),
+            until_script: std::cell::Cell::new(false),
         };
         assert_eq!(tag.take_tags().as_deref(), Some("\"a\""));
         assert_eq!(tag.take_tags(), None);
@@ -1116,6 +1200,7 @@ mod tests {
             initiator_document: Some(1),
             initiator_csp: None,
             initiator_base_url: None,
+            user_activated: None,
         }
     }
 

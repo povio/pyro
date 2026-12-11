@@ -474,6 +474,17 @@ impl Template {
         self.wait_ready()?;
         Ok(&self.socket)
     }
+
+    /// Hands an upgraded connection to the template; the receiver resolves once
+    /// the process serving it has exited.
+    pub fn connect(
+        &self,
+        socket: std::net::TcpStream,
+        buffered: Vec<u8>,
+        profile: Option<usize>,
+    ) -> std::io::Result<tokio::sync::oneshot::Receiver<()>> {
+        self.socket().and_then(|template| connect(template, socket, buffered, profile))
+    }
 }
 
 impl Drop for Template {
@@ -1023,7 +1034,12 @@ fn run_template_with_ready(
         t.watch_listener();
         let watch = &t.watch;
         let _ = watch.take_ready();
-        let outcome = if !ready && !pyro_browser::clock::virtual_time() {
+        let outcome = if ready {
+            // Once booted, the root template must remain frozen: pumping its
+            // page event loop while waiting for fork requests would fire live
+            // page timers (e.g. 5-minute SPA GC timers) and stall forks.
+            pyro_runtime::RunOutcome::Idle
+        } else if !pyro_browser::clock::virtual_time() {
             let booting = collect_boot_watches(&t.snapshot);
             let host = t.snapshot.browser.host_mut();
             host.thread.event_loop.run_until(&mut host.thread.browser, deadline, false, |b| {
@@ -1036,8 +1052,10 @@ fn run_template_with_ready(
         } else {
             t.snapshot.browser.host_mut().run_until_work(deadline, || watch.take_ready())
         };
-        t.snapshot.browser.host_mut().flush();
-        t.snapshot.drain();
+        if !ready {
+            t.snapshot.browser.host_mut().flush();
+            t.snapshot.drain();
+        }
         if matches!(outcome, pyro_runtime::RunOutcome::Idle) {
             let mut fds = vec![t.listener.as_raw_fd(), 0];
             if t.spares.is_empty() {
@@ -1957,6 +1975,7 @@ struct ForkSession {
 impl ForkSession {
     fn begin(snapshot: &Snapshot) -> Option<Self> {
         let engine = &snapshot.browser.host().thread.browser.engine;
+        pyro_render::shutdown_for_fork();
         pyro_net::client::suspend_for_fork();
         if let Err(e) = engine.prepare_for_fork() {
             eprintln!("pyro: template: {e}");
@@ -1965,8 +1984,25 @@ impl ForkSession {
         }
         // JSC's VMTraps queue thread (it fires watchdog timers) is the one expected
         // survivor: JSPrepareForFork holds it where it has no lock (patch 0026),
-        // and JSDidFork starts a new one in the child.
-        let others: Vec<String> = other_threads().into_iter().filter(|n| n != "JSC VMTraps Signal Sender").collect();
+        // and JSDidFork starts a new one in the child. On Linux `/proc/.../comm`
+        // truncates thread names to 15 bytes ("JSC VMTraps Signal Sender" -> "s Signal Sender").
+        let unexpected_threads = || -> Vec<String> {
+            other_threads()
+                .into_iter()
+                .filter(|n| n != "JSC VMTraps Signal Sender" && n != "s Signal Sender")
+                .collect()
+        };
+        let mut others = unexpected_threads();
+        if !others.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !others.is_empty() && Instant::now() < deadline {
+                if others.iter().any(|n| n == "pyro-net-io") {
+                    pyro_net::client::suspend_for_fork();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                others = unexpected_threads();
+            }
+        }
         if !others.is_empty() {
             eprintln!("pyro: template: threads alive at fork: {others:?}");
         }

@@ -489,8 +489,8 @@ where
                         }
                     }
                 });
-                shadow_cascade_order.inc();
             }
+            shadow_cascade_order.inc();
 
             inner_shadow = match outer_shadow {
                 Some(s) => s,

@@ -296,35 +296,51 @@ fn subtle_call<'s>(s: &Scope<'s>, name: &'static str, a: Args<'s>) -> JsResult<V
 }
 
 /// Adds the lazy `CryptoKey` interface name to a window or worker global.
-pub(crate) fn define_globals<W>(def: &mut ClassDef<W>)
+/// (`CryptoKey` is now registered directly as a `JsClass` data property on the global.)
+pub(crate) fn define_globals<W>(_def: &mut ClassDef<W>)
 where
     W: JsClass,
     W::Data: WindowHost,
 {
-    def.global_value_accessor("CryptoKey", |s, w| crypto_key(s, w.page()), |s, w, value| replace(s, w.page(), value));
 }
 
-fn crypto_key<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
-    // `[SecureContext] interface CryptoKey`: not there in an insecure context.
-    if !secure_realm(s, page) {
+const CRYPTO_KEY_SLOTS: &str = "cryptoKeySlots";
+
+pub struct CryptoKey;
+impl JsClass for CryptoKey {
+    const NAME: &'static str = "CryptoKey";
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter_this("type", |s, _d, this| crypto_key_slot(s, this, "type"));
+        def.getter_this("extractable", |s, _d, this| crypto_key_slot(s, this, "extractable"));
+        def.getter_this("algorithm", |s, _d, this| crypto_key_slot(s, this, "algorithm"));
+        def.getter_this("usages", |s, _d, this| crypto_key_slot(s, this, "usagesObject"));
+    }
+}
+
+fn crypto_key_slot<'s>(s: &Scope<'s>, this: Object<'s>, name: &'static str) -> JsResult<Value<'s>> {
+    let slots = s
+        .get_hidden(this, CRYPTO_KEY_SLOTS)?
+        .and_then(|v| v.as_object())
+        .ok_or_else(unavailable)?;
+    slots.get_atom(name)
+}
+
+pub(crate) fn make_crypto_key<'s>(s: &Scope<'s>, slots: Value<'s>) -> JsResult<Value<'s>> {
+    let obj = s.wrap::<CryptoKey>((), None)?;
+    s.set_hidden(obj, CRYPTO_KEY_SLOTS, slots)?;
+    Ok(obj.value())
+}
+
+pub(crate) fn crypto_key_slots<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
+    let Some(obj) = value.as_object() else {
+        return Ok(s.undefined());
+    };
+    if s.unwrap::<CryptoKey>(value).is_none() {
         return Ok(s.undefined());
     }
-    let value = subtle_module(s, page)?.get_atom("CryptoKey")?;
-    replace(s, page, value)?;
-    Ok(value)
-}
-
-/// Shadows the accessor with the interface object's usual data property.
-fn replace(s: &Scope<'_>, page: &Rc<PageDom>, value: Value<'_>) -> JsResult<()> {
-    let define = page.define_properties.borrow().get(&s.realm_id()).map(|p| p.get(s));
-    let define = define.and_then(|v| v.as_object()).ok_or_else(unavailable)?;
-    let desc = s.object();
-    desc.set_atom("value", value)?;
-    desc.set_atom("writable", s.boolean(true))?;
-    desc.set_atom("enumerable", s.boolean(false))?;
-    desc.set_atom("configurable", s.boolean(true))?;
-    define.call(None, &[s.global().value(), s.string("CryptoKey"), desc.value()])?;
-    Ok(())
+    Ok(s.get_hidden(obj, CRYPTO_KEY_SLOTS)?.unwrap_or_else(|| s.undefined()))
 }
 
 /// Structured clone of a platform object the clone script does not know:
@@ -492,6 +508,7 @@ pub fn crypto_value<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Crypto>();
     engine.register::<SubtleCrypto>();
+    engine.register::<CryptoKey>();
     crate::crypto_subtle::register(engine);
 }
 

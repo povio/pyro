@@ -230,6 +230,8 @@ pub(crate) struct OperatorProperties {
     pub(crate) stretchy: bool,
     /// The dictionary stretches it along the inline axis (arrows, braces, bars).
     pub(crate) horizontal: bool,
+    /// Whether `<mo>` acts as an accent (`accent` attribute or MathML 3 spacing accent character).
+    pub(crate) accent: bool,
 }
 
 impl OperatorProperties {
@@ -365,7 +367,12 @@ pub(crate) fn embellished_operator(doc: &BaseDocument, node_id: NodeId) -> Optio
         Some("infix") => Form::Infix,
         _ => inferred_mo_form(doc, mo),
     };
-    let entry = mathml_operator::entry(text.trim_matches(|c: char| c.is_ascii_whitespace()), form);
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let entry = mathml_operator::entry(trimmed, form);
+    let default_accent = matches!(
+        trimmed,
+        "\u{2D8}" | "\u{2C6}" | "\u{2C7}" | "\u{2D9}" | "\u{2DA}" | "\u{2DC}" | "\u{2DD}" | "\u{AF}" | "\u{B4}" | "\u{A8}" | "\u{203E}"
+    );
     let flag = |name: &str, default: bool| match element.attr(LocalName::from(name)).map(str::to_ascii_lowercase).as_deref() {
         Some("true") => true,
         Some("false") => false,
@@ -376,6 +383,7 @@ pub(crate) fn embellished_operator(doc: &BaseDocument, node_id: NodeId) -> Optio
         movablelimits: flag("movablelimits", entry.movablelimits()),
         stretchy: flag("stretchy", entry.stretchy()),
         horizontal: entry.horizontal(),
+        accent: flag("accent", default_accent),
     })
 }
 
@@ -413,11 +421,15 @@ fn top_accent_attachment(state: &LayoutPassState<'_>, child: &ChildMetrics) -> f
         .map_or(middle, |attachment| child.margin.left + attachment)
 }
 
-fn boolean_attribute(state: &LayoutPassState<'_>, node_id: NodeId, name: &str) -> bool {
-    state.nodes[node_id]
-        .element_data()
-        .and_then(|element| element.attr(LocalName::from(name)))
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+fn optional_boolean_attribute(state: &LayoutPassState<'_>, node_id: NodeId, name: &str) -> Option<bool> {
+    let value = state.nodes[node_id].element_data()?.attr(LocalName::from(name))?;
+    if value.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -491,8 +503,10 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
     };
     let fallbacks = Fallbacks::load(state, node_id, ctx);
     let constant = |c: MathConstant| math_constant(ctx, &fallbacks, c);
-    let accent = boolean_attribute(state, node_id, "accent");
-    let accent_under = boolean_attribute(state, node_id, "accentunder");
+    let accent = optional_boolean_attribute(state, node_id, "accent")
+        .unwrap_or_else(|| over.and_then(|o| embellished_operator(state, o.id)).is_some_and(|p| p.accent));
+    let accent_under = optional_boolean_attribute(state, node_id, "accentunder")
+        .unwrap_or_else(|| under.and_then(|u| embellished_operator(state, u.id)).is_some_and(|p| p.accent));
     let large_op_italic = if base_properties.largeop { child_italic_correction(state, &base) } else { 0.0 };
 
     let base_width = base.margin_box_width();

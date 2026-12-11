@@ -404,6 +404,8 @@ pub struct AdditionalRelativeSelectorInvalidationMap {
     /// in the relative selector map), so an embedder can tell with one flag
     /// test that a state change cannot change any `:has()` match.
     pub state_dependencies: ElementState,
+    /// pyro: union of `ts_state_to_selector` states in the relative selector map.
+    pub ts_state_dependencies: TSStateForInvalidation,
 }
 
 impl Default for AdditionalRelativeSelectorInvalidationMap {
@@ -422,6 +424,7 @@ impl AdditionalRelativeSelectorInvalidationMap {
             used: false,
             needs_ancestors_traversal: false,
             state_dependencies: ElementState::empty(),
+            ts_state_dependencies: TSStateForInvalidation::empty(),
         }
     }
 
@@ -431,6 +434,7 @@ impl AdditionalRelativeSelectorInvalidationMap {
         self.type_to_selector.clear();
         self.any_to_selector.clear();
         self.state_dependencies = ElementState::empty();
+        self.ts_state_dependencies = TSStateForInvalidation::empty();
     }
 
     /// Shrink the capacity of hash maps if needed.
@@ -607,6 +611,12 @@ trait Collector {
     /// (`AdditionalRelativeSelectorInvalidationMap::state_dependencies`).
     fn note_state_dependency(&mut self, element_state: ElementState);
 
+    /// pyro: whether the selector being collected is inside a relative selector (`:has()`), where
+    /// `type_map()` is available to record element tag dependencies.
+    fn is_relative_selector(&self) -> bool {
+        false
+    }
+
     // In normal invalidations, type-based dependencies don't need to be explicitly tracked;
     // elements don't change their types, and mutations cause invalidations to go descendant
     // (Where they are about to be styled anyway), and/or later-sibling direction (Where they
@@ -623,6 +633,8 @@ trait Collector {
     fn ts_state_map(&mut self) -> &mut TSStateDependencyMap {
         unreachable!();
     }
+
+    fn note_ts_state(&mut self, _state: TSStateForInvalidation) {}
 
     // Same story as type invalidation maps.
     fn any_vec(&mut self) -> &mut AnyDependencyMap {
@@ -717,7 +729,21 @@ fn on_pseudo_class<C: Collector>(pc: &NonTSPseudoClass, collector: &mut C) -> Re
         NonTSPseudoClass::Lang(..) => local_name!("lang"),
         NonTSPseudoClass::Heading(..) => {
             add_attr_dependency(&LocalName::from("headingoffset"), collector)?;
-            return add_attr_dependency(&LocalName::from("headingreset"), collector);
+            add_attr_dependency(&LocalName::from("headingreset"), collector)?;
+            if collector.is_relative_selector() {
+                for tag in [
+                    local_name!("h1"),
+                    local_name!("h2"),
+                    local_name!("h3"),
+                    local_name!("h4"),
+                    local_name!("h5"),
+                    local_name!("h6"),
+                ] {
+                    let dependency = collector.dependency();
+                    add_local_name(&tag, dependency, collector.type_map())?;
+                }
+            }
+            return Ok(());
         },
         #[cfg(feature = "servo")]
         NonTSPseudoClass::LinkTo(..) => local_name!("href"),
@@ -970,6 +996,10 @@ impl<'a, 'b, 'c> Collector for SelectorDependencyCollector<'a, 'b, 'c> {
                 .relative_selector_invalidation_map
                 .custom_state_affecting_selectors
         }
+    }
+
+    fn is_relative_selector(&self) -> bool {
+        self.relative_inner_collector.is_some()
     }
 
     fn type_map(&mut self) -> &mut LocalNameDependencyMap {
@@ -1317,6 +1347,7 @@ fn add_ts_pseudo_class_dependency<C: Collector>(
     if state.is_empty() {
         return Ok(());
     }
+    collector.note_ts_state(state);
     let dependency = collector.dependency();
     collector.ts_state_map().insert(
         TSStateDependency {
@@ -1494,6 +1525,10 @@ impl<'a, 'b> Collector for RelativeSelectorDependencyCollector<'a, 'b> {
         *self.document_state |= document_state;
     }
 
+    fn is_relative_selector(&self) -> bool {
+        true
+    }
+
     fn type_map(&mut self) -> &mut LocalNameDependencyMap {
         &mut self
             .additional_relative_selector_invalidation_map
@@ -1504,6 +1539,11 @@ impl<'a, 'b> Collector for RelativeSelectorDependencyCollector<'a, 'b> {
         &mut self
             .additional_relative_selector_invalidation_map
             .ts_state_to_selector
+    }
+
+    fn note_ts_state(&mut self, state: TSStateForInvalidation) {
+        self.additional_relative_selector_invalidation_map
+            .ts_state_dependencies |= state;
     }
 
     fn any_vec(&mut self) -> &mut AnyDependencyMap {

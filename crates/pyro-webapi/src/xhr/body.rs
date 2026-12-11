@@ -124,7 +124,19 @@ impl Xhr {
             None
         };
         let value = match document {
-            Some(document) => crate::node::wrap_node(s, &page, document)?.value(),
+            Some(document) => {
+                if let Some(ms) = self
+                    .head
+                    .borrow()
+                    .as_ref()
+                    .and_then(|h| h.headers.get(pyro_net::http::header::LAST_MODIFIED)?.to_str().ok())
+                    .and_then(pyro_net::parse_http_date)
+                    .map(|secs| secs * 1000.0)
+                {
+                    page.set_doc_last_modified(document, ms);
+                }
+                crate::node::wrap_node(s, &page, document)?.value()
+            }
             None => s.null(),
         };
         s.set_hidden(wrapper, RESPONSE, value)?;

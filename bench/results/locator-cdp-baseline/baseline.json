@@ -1,0 +1,759 @@
+{
+  "schema": "pyro-render-locator-ab/1",
+  "timestamp": "2026-12-07T06:52:55.183Z",
+  "rounds": 2,
+  "scale": 0.5,
+  "binaries": [
+    {
+      "label": "base",
+      "path": "/Users/xban1x/pyro/target/release/pyro",
+      "sha256": "fb9d9eac7f0f27324ccd22a14fa2d0c8157912e6c7509885f1a3323c416d984f"
+    }
+  ],
+  "scenarios": {
+    "locator.getByRole.2k": {
+      "group": "locators",
+      "what": "getByRole(button, {name}) on 2,000-row table + hidden subtree pruning check",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.18572949999999366,
+            0.1938754999999901
+          ],
+          "checks": {
+            "matched": "btn 1999",
+            "hiddenCss": 0,
+            "hiddenAria": 0
+          },
+          "error": null,
+          "summary": {
+            "n": 12,
+            "min": 0.1785,
+            "p10": 0.1794,
+            "median": 0.1868,
+            "p90": 0.2021,
+            "p95": 0.2035,
+            "max": 0.2049,
+            "mean": 0.1892,
+            "rsd": 0.0478
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.1857,
+            "p10": 0.1865,
+            "median": 0.1898,
+            "p90": 0.1931,
+            "p95": 0.1935,
+            "max": 0.1939,
+            "mean": 0.1898,
+            "rsd": 0.0318
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.getByLabel.500": {
+      "group": "locators",
+      "what": "getByLabel on 650-input form (for= and wrapped labels)",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.14937500000002046,
+            0.13927049999998076
+          ],
+          "checks": {
+            "field599": "val-599",
+            "wrapped49": "wval-49"
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 0.1288,
+            "p10": 0.1332,
+            "median": 0.143,
+            "p90": 0.1525,
+            "p95": 0.1556,
+            "max": 0.1583,
+            "mean": 0.1433,
+            "rsd": 0.0551
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.1393,
+            "p10": 0.1403,
+            "median": 0.1443,
+            "p90": 0.1484,
+            "p95": 0.1489,
+            "max": 0.1494,
+            "mean": 0.1443,
+            "rsd": 0.0519
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.text_testid_filter_or": {
+      "group": "locators",
+      "what": "getByTestId + getByText + locator.filter({has, hasText}) + .or() on 1,000 cards",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.5354164999999966,
+            0.5140420000000745
+          ],
+          "checks": {
+            "byText": 1,
+            "filtered": 1,
+            "orCount": 2,
+            "orFirst": "card-10"
+          },
+          "error": null,
+          "summary": {
+            "n": 12,
+            "min": 0.4951,
+            "p10": 0.5066,
+            "median": 0.5267,
+            "p90": 0.5829,
+            "p95": 34.4623,
+            "max": 75.8652,
+            "mean": 6.8057,
+            "rsd": 0.0443
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.514,
+            "p10": 0.5162,
+            "median": 0.5247,
+            "p90": 0.5333,
+            "p95": 0.5343,
+            "max": 0.5354,
+            "mean": 0.5247,
+            "rsd": 0.0302
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.click_and_hittest": {
+      "group": "locators",
+      "what": "locator.click() latency + hit-test coordinate correctness",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.21485400000000254,
+            0.21224999999998317
+          ],
+          "checks": {
+            "expectedClicks": 10,
+            "actualClicks": 10,
+            "inBox": true
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 0.1934,
+            "p10": 0.1997,
+            "median": 0.2128,
+            "p90": 0.2584,
+            "p95": 0.2768,
+            "max": 0.2958,
+            "mean": 0.2216,
+            "rsd": 0.0713
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.2122,
+            "p10": 0.2125,
+            "median": 0.2136,
+            "p90": 0.2146,
+            "p95": 0.2147,
+            "max": 0.2149,
+            "mean": 0.2136,
+            "rsd": 0.009
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.fill_reads": {
+      "group": "locators",
+      "what": "locator.fill() + textContent() + getAttribute() + isVisible() + isChecked()",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.4369784999999524,
+            0.4502289999999789
+          ],
+          "checks": {
+            "text": "Order #4821 confirmed",
+            "attr": "ready",
+            "vis": true,
+            "checked": true
+          },
+          "error": null,
+          "summary": {
+            "n": 20,
+            "min": 0.4005,
+            "p10": 0.4077,
+            "median": 0.4502,
+            "p90": 0.5696,
+            "p95": 0.5767,
+            "max": 0.5877,
+            "mean": 0.4629,
+            "rsd": 0.1153
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.437,
+            "p10": 0.4383,
+            "median": 0.4436,
+            "p90": 0.4489,
+            "p95": 0.4496,
+            "max": 0.4502,
+            "mean": 0.4436,
+            "rsd": 0.0221
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.expect_matchers": {
+      "group": "locators",
+      "what": "expect() matchers: plain text, regex text/contain, regex attr, CSS, class",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.3905000000000314,
+            0.36487499999998363
+          ],
+          "checks": {
+            "allMatchersPassed": true
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 0.3307,
+            "p10": 0.3411,
+            "median": 0.368,
+            "p90": 0.4523,
+            "p95": 0.4628,
+            "max": 0.4723,
+            "mean": 0.3833,
+            "rsd": 0.0795
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.3649,
+            "p10": 0.3674,
+            "median": 0.3777,
+            "p90": 0.3879,
+            "p95": 0.3892,
+            "max": 0.3905,
+            "mean": 0.3777,
+            "rsd": 0.0503
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "cdp.callFunctionOn.40kb": {
+      "group": "cdp",
+      "what": "Repeated Runtime.callFunctionOn with 40KB functionDeclaration (stock Playwright pattern)",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.12077050000004874,
+            0.13004149999994752
+          ],
+          "checks": {
+            "declBytes": 43804,
+            "result": 200
+          },
+          "error": null,
+          "summary": {
+            "n": 80,
+            "min": 0.1079,
+            "p10": 0.1158,
+            "median": 0.1275,
+            "p90": 0.1562,
+            "p95": 0.2136,
+            "max": 27.4508,
+            "mean": 0.8072,
+            "rsd": 0.117
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.1208,
+            "p10": 0.1217,
+            "median": 0.1254,
+            "p90": 0.1291,
+            "p95": 0.1296,
+            "max": 0.13,
+            "mean": 0.1254,
+            "rsd": 0.0548
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "dom.mutate.1k": {
+      "group": "dom",
+      "what": "Create, append 1,000 <p> elements with class+text, then remove container",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            4.434458500000005,
+            4.432687500000043
+          ],
+          "checks": {
+            "count": 1000
+          },
+          "error": null,
+          "summary": {
+            "n": 40,
+            "min": 4.0989,
+            "p10": 4.1474,
+            "median": 4.4345,
+            "p90": 4.9587,
+            "p95": 5.0696,
+            "max": 5.6102,
+            "mean": 4.5128,
+            "rsd": 0.0653
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 4.4327,
+            "p10": 4.4329,
+            "median": 4.4336,
+            "p90": 4.4343,
+            "p95": 4.4344,
+            "max": 4.4345,
+            "mean": 4.4336,
+            "rsd": 0.0003
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "dom.querySelectorAll.2k": {
+      "group": "dom",
+      "what": "document.querySelectorAll(\".item[data-k=\\\"3\\\"] span\").length over 2,000 rows",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.12568750000002638,
+            0.12391699999989214
+          ],
+          "checks": {
+            "count": 286
+          },
+          "error": null,
+          "summary": {
+            "n": 120,
+            "min": 0.0997,
+            "p10": 0.1086,
+            "median": 0.1244,
+            "p90": 0.1406,
+            "p95": 0.1478,
+            "max": 54.0948,
+            "mean": 1.0198,
+            "rsd": 0.1269
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.1239,
+            "p10": 0.1241,
+            "median": 0.1248,
+            "p90": 0.1255,
+            "p95": 0.1256,
+            "max": 0.1257,
+            "mean": 0.1248,
+            "rsd": 0.0105
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "css.pseudo_and_combinators": {
+      "group": "dom",
+      "what": "CSS pseudo-classes, sibling/child combinators, attr prefix, closest & matches on /locator-matrix",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.2781244999999899,
+            0.2835205000000087
+          ],
+          "checks": {
+            "counts": [
+              600,
+              150,
+              20,
+              1,
+              399,
+              116,
+              1200,
+              10,
+              1,
+              1
+            ]
+          },
+          "error": null,
+          "summary": {
+            "n": 40,
+            "min": 0.2693,
+            "p10": 0.2711,
+            "median": 0.2809,
+            "p90": 0.2924,
+            "p95": 0.2936,
+            "max": 0.2973,
+            "mean": 0.2814,
+            "rsd": 0.0344
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.2781,
+            "p10": 0.2787,
+            "median": 0.2808,
+            "p90": 0.283,
+            "p95": 0.2833,
+            "max": 0.2835,
+            "mean": 0.2808,
+            "rsd": 0.0142
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "css.strict_limit2": {
+      "group": "locators",
+      "what": "Strict single/nth CSS locators on /dom-2000 (.first(), .nth(5), #id, compound)",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.27043750000007094,
+            0.2826665000000048
+          ],
+          "checks": {
+            "a": "i0",
+            "b": "i5",
+            "c": "4",
+            "d": "row 3"
+          },
+          "error": null,
+          "summary": {
+            "n": 24,
+            "min": 0.2501,
+            "p10": 0.2661,
+            "median": 0.2771,
+            "p90": 0.3004,
+            "p95": 0.3055,
+            "max": 0.3093,
+            "mean": 0.2796,
+            "rsd": 0.0427
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.2704,
+            "p10": 0.2717,
+            "median": 0.2766,
+            "p90": 0.2814,
+            "p95": 0.2821,
+            "max": 0.2827,
+            "mean": 0.2766,
+            "rsd": 0.0328
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.placeholder_alt_title": {
+      "group": "locators",
+      "what": "getByPlaceholder + getByAltText + getByTitle on /locator-matrix",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.2590620000000854,
+            0.25587499999983265
+          ],
+          "checks": {
+            "v1": "v199",
+            "v2": "Banner 99",
+            "v3": "Tip 99"
+          },
+          "error": null,
+          "summary": {
+            "n": 20,
+            "min": 0.2498,
+            "p10": 0.2529,
+            "median": 0.2573,
+            "p90": 0.2743,
+            "p95": 0.2902,
+            "max": 0.2939,
+            "mean": 0.2623,
+            "rsd": 0.0221
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.2559,
+            "p10": 0.2562,
+            "median": 0.2575,
+            "p90": 0.2587,
+            "p95": 0.2589,
+            "max": 0.2591,
+            "mean": 0.2575,
+            "rsd": 0.0092
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.xpath": {
+      "group": "locators",
+      "what": "Repeated XPath locators (//button, //*[@data-testid], //tr[td=...]) on /locator-matrix",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.3301045000000613,
+            0.3310620000002018
+          ],
+          "checks": {
+            "c1": 16,
+            "t2": "Pay 160",
+            "r3": "200"
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 0.3103,
+            "p10": 0.3135,
+            "median": 0.3301,
+            "p90": 0.3452,
+            "p95": 0.3462,
+            "max": 0.3472,
+            "mean": 0.3297,
+            "rsd": 0.0604
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.3301,
+            "p10": 0.3302,
+            "median": 0.3306,
+            "p90": 0.331,
+            "p95": 0.331,
+            "max": 0.3311,
+            "mean": 0.3306,
+            "rsd": 0.0021
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.text_variants": {
+      "group": "locators",
+      "what": "getByText exact, regex, and legacy text=\"...\" on /cards",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            2.2317709999999806,
+            2.2112505000000056
+          ],
+          "checks": {
+            "c1": 1,
+            "c2": 2,
+            "c3": 1
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 2.1014,
+            "p10": 2.1125,
+            "median": 2.2113,
+            "p90": 39.7253,
+            "p95": 77.3668,
+            "max": 78.1802,
+            "mean": 11.636,
+            "rsd": 0.0406
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 2.2113,
+            "p10": 2.2133,
+            "median": 2.2215,
+            "p90": 2.2297,
+            "p95": 2.2307,
+            "max": 2.2318,
+            "mean": 2.2215,
+            "rsd": 0.0068
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.role_states_and_testid_regex": {
+      "group": "locators",
+      "what": "getByRole with checked/disabled states + getByTestId regex on /locator-matrix",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.18600000000014916,
+            0.18683349999969323
+          ],
+          "checks": {
+            "c1": 20,
+            "c2": 6,
+            "c3": 2
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 0.1791,
+            "p10": 0.1821,
+            "median": 0.186,
+            "p90": 0.2024,
+            "p95": 0.2102,
+            "max": 0.2191,
+            "mean": 0.19,
+            "rsd": 0.0193
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.186,
+            "p10": 0.1861,
+            "median": 0.1864,
+            "p90": 0.1868,
+            "p95": 0.1868,
+            "max": 0.1868,
+            "mean": 0.1864,
+            "rsd": 0.0033
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.combinators": {
+      "group": "locators",
+      "what": ".and(), chained within, filter({ hasNot, hasNotText }), .nth(3) on /locator-matrix",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.24654150000014852,
+            0.2503544999999576
+          ],
+          "checks": {
+            "cAnd": 10,
+            "nth3": "Pay 80",
+            "cFilt": 25
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 0.2283,
+            "p10": 0.2298,
+            "median": 0.249,
+            "p90": 0.2775,
+            "p95": 0.2919,
+            "max": 0.3093,
+            "mean": 0.2523,
+            "rsd": 0.0522
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.2465,
+            "p10": 0.2469,
+            "median": 0.2484,
+            "p90": 0.25,
+            "p95": 0.2502,
+            "max": 0.2504,
+            "mean": 0.2484,
+            "rsd": 0.0114
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.aria_snapshot": {
+      "group": "locators",
+      "what": "page.locator(\"body\").ariaSnapshot() on /interactive",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.14435450000019046,
+            0.13427049999995688
+          ],
+          "checks": {
+            "snapLen": 609
+          },
+          "error": null,
+          "summary": {
+            "n": 16,
+            "min": 0.1237,
+            "p10": 0.1288,
+            "median": 0.1419,
+            "p90": 0.157,
+            "p95": 0.1649,
+            "max": 0.1746,
+            "mean": 0.1429,
+            "rsd": 0.0747
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.1343,
+            "p10": 0.1353,
+            "median": 0.1393,
+            "p90": 0.1433,
+            "p95": 0.1439,
+            "max": 0.1444,
+            "mean": 0.1393,
+            "rsd": 0.0537
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.post_mutation": {
+      "group": "locators",
+      "what": "Mutate DOM then query getByRole, getByLabel, and tr:last-child on /locator-matrix",
+      "binaries": {
+        "base": {
+          "roundMedians": [
+            0.558645999999726,
+            0.547604500000034
+          ],
+          "checks": {
+            "mutated": true
+          },
+          "error": null,
+          "summary": {
+            "n": 12,
+            "min": 0.5213,
+            "p10": 0.5303,
+            "median": 0.5531,
+            "p90": 0.5793,
+            "p95": 0.5934,
+            "max": 0.6104,
+            "mean": 0.5577,
+            "rsd": 0.0313
+          },
+          "roundSummary": {
+            "n": 2,
+            "min": 0.5476,
+            "p10": 0.5487,
+            "median": 0.5531,
+            "p90": 0.5575,
+            "p95": 0.5581,
+            "max": 0.5586,
+            "mean": 0.5531,
+            "rsd": 0.0148
+          },
+          "stageMedians": {}
+        }
+      }
+    }
+  },
+  "verification": {
+    "passed": true,
+    "diffs": {},
+    "errors": []
+  },
+  "savedRefs": {}
+}

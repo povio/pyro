@@ -12,8 +12,10 @@
 //! worker's `PageDom` (its resource entries: the fetches the worker made)
 //! and its own User Timing. Made on the first read of `performance`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, NoParent, Persistent, Scope, Value};
@@ -24,6 +26,7 @@ use crate::server_timing::PerformanceServerTiming;
 use crate::target::EventTargetData;
 
 pub struct PerformanceEntryData {
+    pub id: u64,
     pub name: String,
     pub entry_type: &'static str,
     pub start: f64,
@@ -32,12 +35,18 @@ pub struct PerformanceEntryData {
     pub detail: Option<Persistent>,
     /// The document's Navigation Timing (`navigation` entries only).
     pub navigation: Option<Box<NavigationValues>>,
+    /// Live Navigation Timing source (`navigation` entries only), so cached JS objects
+    /// reflect updated `responseEnd`, `duration`, and load milestones.
+    pub live_navigation: Option<Rc<dyn Fn() -> NavigationValues>>,
     /// A `resource` entry's values (shared with the document's buffer).
     pub resource: Option<Rc<ResourceEntry>>,
     /// A `paint` entry's `paintTime` (PaintTimingMixin); `None` for other entries.
     pub paint_time: Option<f64>,
     /// A `paint` entry's `presentationTime`; `None` reads as null.
     pub presentation_time: Option<f64>,
+    /// `PerformanceBackForwardCacheRestoration.pageshowEventStart` / `pageshowEventEnd`.
+    pub pageshow_event_start: f64,
+    pub pageshow_event_end: f64,
     /// `PerformanceEntry.navigationId`: the navigation (hard or soft) the entry was made in; 0 is
     /// "absent" (a worker's entries).
     pub navigation_id: u64,
@@ -67,19 +76,56 @@ pub(crate) fn current_navigation_id(s: &Scope<'_>) -> u64 {
     crate::target::page_of(s).map_or(0, |page| page.timeline().navigation_id())
 }
 
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_entry_id() -> u64 {
+    NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl PerformanceEntryData {
     pub fn new(name: &str, entry_type: &'static str, start: f64, duration: f64) -> PerformanceEntryData {
         PerformanceEntryData {
+            id: next_entry_id(),
             name: name.to_owned(),
             entry_type,
             start,
             duration,
             detail: None,
             navigation: None,
+            live_navigation: None,
             resource: None,
             paint_time: None,
             presentation_time: None,
+            pageshow_event_start: 0.0,
+            pageshow_event_end: 0.0,
             navigation_id: WRAP_NAVIGATION_ID.with(|c| c.get()),
+        }
+    }
+    /// Live navigation values when this entry is backed by a document's navigation state.
+    pub fn navigation_values(&self) -> Option<Cow<'_, NavigationValues>> {
+        if let Some(live) = &self.live_navigation {
+            Some(Cow::Owned(live()))
+        } else {
+            self.navigation.as_deref().map(Cow::Borrowed)
+        }
+    }
+    /// Duration: live `loadEventEnd` for live navigation entries, otherwise `self.duration`.
+    pub fn current_duration(&self) -> f64 {
+        if let Some(live) = &self.live_navigation {
+            live().load_end
+        } else {
+            self.duration
+        }
+    }
+    /// Runs `f` with the fetch phases: a resource entry's, or the navigation entry's document fetch.
+    pub fn with_fetch<R>(&self, f: impl FnOnce(Option<&ResourceEntry>) -> R) -> R {
+        if let Some(r) = self.resource.as_deref() {
+            f(Some(r))
+        } else if let Some(live) = &self.live_navigation {
+            let n = live();
+            f(n.fetch.as_deref())
+        } else {
+            f(self.navigation.as_ref().and_then(|n| n.fetch.as_deref()))
         }
     }
     /// The fetch phases: a resource entry's, or the navigation entry's
@@ -145,10 +191,11 @@ impl NavigationValues {
 
 fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsResult<Value<'s>> {
     let o = s.object();
+    o.set("id", s.number(e.id as f64))?;
     o.set("name", s.string(&e.name))?;
     o.set("entryType", s.string(e.entry_type))?;
     o.set("startTime", s.number(e.start))?;
-    o.set("duration", s.number(e.duration))?;
+    o.set("duration", s.number(e.current_duration()))?;
     o.set("navigationId", s.number(e.navigation_id as f64))?;
     if detail {
         o.set("detail", e.detail.as_ref().map_or(s.null(), |d| d.get(s)))?;
@@ -157,24 +204,32 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
         o.set("paintTime", s.number(e.paint_time.unwrap_or(e.start)))?;
         o.set("presentationTime", e.presentation_time.map_or(s.null(), |t| s.number(t)))?;
     }
-    if e.navigation.is_some() || e.resource.is_some() {
-        let f = e.fetch();
-        o.set("initiatorType", s.string(initiator_type(e)))?;
-        o.set("deliveryType", s.string(f.map_or("", |f| f.delivery_type)))?;
-        o.set("nextHopProtocol", s.string(f.map_or("", |f| f.next_hop_protocol)))?;
-        o.set("renderBlockingStatus", s.string(render_blocking_status(e)))?;
-        o.set("contentType", s.string(f.map_or("", |f| &f.content_type)))?;
-        o.set("contentEncoding", s.string(f.map_or("", |f| f.content_encoding)))?;
-        o.set("workerRouterEvaluationStart", s.number(f.map_or(0.0, |f| f.worker_router_evaluation_start)))?;
-        o.set("workerCacheLookupStart", s.number(f.map_or(0.0, |f| f.worker_cache_lookup_start)))?;
-        o.set("workerMatchedRouterSource", s.string(f.map_or("", |f| f.worker_matched_router_source)))?;
-        o.set("workerFinalRouterSource", s.string(f.map_or("", |f| f.worker_final_router_source)))?;
-        for (key, value) in RESOURCE_TIMES.iter().chain(&RESOURCE_SIZES) {
-            o.set(key, s.number(f.map_or(0.0, value)))?;
-        }
+    if e.entry_type == "back-forward-cache-restoration" {
+        o.set("pageshowEventStart", s.number(e.pageshow_event_start))?;
+        o.set("pageshowEventEnd", s.number(e.pageshow_event_end))?;
+    }
+    let nav = e.navigation_values();
+    if nav.is_some() || e.resource.is_some() {
+        e.with_fetch(|f| {
+            o.set("initiatorType", s.string(initiator_type(e)))?;
+            o.set("initiatorUrl", s.string(f.map_or("", |f| &f.initiator_url)))?;
+            o.set("deliveryType", s.string(f.map_or("", |f| f.delivery_type)))?;
+            o.set("nextHopProtocol", s.string(f.map_or("", |f| f.next_hop_protocol)))?;
+            o.set("renderBlockingStatus", s.string(render_blocking_status(e)))?;
+            o.set("contentType", s.string(f.map_or("", |f| &f.content_type)))?;
+            o.set("contentEncoding", s.string(f.map_or("", |f| f.content_encoding)))?;
+            o.set("workerRouterEvaluationStart", s.number(f.map_or(0.0, |f| f.worker_router_evaluation_start)))?;
+            o.set("workerCacheLookupStart", s.number(f.map_or(0.0, |f| f.worker_cache_lookup_start)))?;
+            o.set("workerMatchedRouterSource", s.string(f.map_or("", |f| f.worker_matched_router_source)))?;
+            o.set("workerFinalRouterSource", s.string(f.map_or("", |f| f.worker_final_router_source)))?;
+            for (key, value) in RESOURCE_TIMES.iter().chain(&RESOURCE_SIZES) {
+                o.set(key, s.number(f.map_or(0.0, value)))?;
+            }
+            Ok::<_, JsError>(())
+        })?;
         o.set("serverTiming", server_metrics(s, e)?)?;
     }
-    if let Some(n) = &e.navigation {
+    if let Some(n) = &nav {
         for (key, value) in navigation_fields(n) {
             o.set(key, s.number(value))?;
         }
@@ -189,21 +244,25 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
 }
 
 fn server_metrics<'s>(s: &Scope<'s>, e: &PerformanceEntryData) -> JsResult<Value<'s>> {
-    let mut values = Vec::new();
-    if let Some(fetch) = e.fetch() {
-        values.reserve(fetch.server_timing.len());
-        for metric in &fetch.server_timing {
-            values.push(s.wrap::<PerformanceServerTiming>(metric.clone(), None)?.value());
+    e.with_fetch(|fetch| {
+        let mut values = Vec::new();
+        if let Some(fetch) = fetch {
+            values.reserve(fetch.server_timing.len());
+            for metric in &fetch.server_timing {
+                values.push(s.wrap::<PerformanceServerTiming>(metric.clone(), None)?.value());
+            }
         }
-    }
-    s.frozen_array(&values)
+        s.frozen_array(&values)
+    })
 }
 
 fn initiator_type(e: &PerformanceEntryData) -> &'static str {
-    match (&e.navigation, &e.resource) {
-        (Some(_), _) => "navigation",
-        (None, Some(r)) => r.initiator,
-        _ => "",
+    if e.navigation.is_some() || e.live_navigation.is_some() {
+        "navigation"
+    } else if let Some(r) = &e.resource {
+        r.initiator
+    } else {
+        ""
     }
 }
 
@@ -264,16 +323,21 @@ pub fn navigation_fields(n: &NavigationValues) -> [(&'static str, f64); 10] {
 
 pub struct PerformanceEntry;
 
+fn define_entry_core_getters<C: JsClass<Data = PerformanceEntryData>>(def: &mut ClassDef<C>) {
+    def.getter("name", |s, e| Ok(s.string(&e.name)));
+    def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
+    def.getter("startTime", |s, e| Ok(s.number(e.start)));
+    def.getter("duration", |s, e| Ok(s.number(e.current_duration())));
+}
+
 impl JsClass for PerformanceEntry {
     const NAME: &'static str = "PerformanceEntry";
     type Data = PerformanceEntryData;
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("name", |s, e| Ok(s.string(&e.name)));
-        def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
-        def.getter("startTime", |s, e| Ok(s.number(e.start)));
-        def.getter("duration", |s, e| Ok(s.number(e.duration)));
+        def.getter("id", |s, e| Ok(s.number(e.id as f64)));
+        define_entry_core_getters(def);
         def.getter("navigationId", |s, e| Ok(s.number(e.navigation_id as f64)));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
@@ -281,6 +345,19 @@ impl JsClass for PerformanceEntry {
 
 /// Paint Timing: `first-paint` / `first-contentful-paint`.
 pub struct PerformancePaintTiming;
+
+/// Scroll Performance Timing: `scroll`.
+pub struct PerformanceScrollTiming;
+
+impl JsClass for PerformanceScrollTiming {
+    const NAME: &'static str = "PerformanceScrollTiming";
+    type Data = PerformanceEntryData;
+    type Parent = PerformanceEntry;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
+    }
+}
 
 /// Page Visibility: `visibility-state` (`visible` / `hidden`).
 pub struct VisibilityStateEntry;
@@ -290,7 +367,25 @@ impl JsClass for VisibilityStateEntry {
     type Data = PerformanceEntryData;
     type Parent = PerformanceEntry;
 
-    fn define(_def: &mut ClassDef<Self>) {}
+    fn define(def: &mut ClassDef<Self>) {
+        // HTML `VisibilityStateEntry` re-declares the core entry attributes on its interface.
+        define_entry_core_getters(def);
+    }
+}
+
+/// BFCache restoration timing: `back-forward-cache-restoration`.
+pub struct PerformanceBackForwardCacheRestoration;
+
+impl JsClass for PerformanceBackForwardCacheRestoration {
+    const NAME: &'static str = "PerformanceBackForwardCacheRestoration";
+    type Data = PerformanceEntryData;
+    type Parent = PerformanceEntry;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("pageshowEventStart", |s, e| Ok(s.number(e.pageshow_event_start)));
+        def.getter("pageshowEventEnd", |s, e| Ok(s.number(e.pageshow_event_end)));
+        def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
+    }
 }
 
 impl JsClass for PerformancePaintTiming {
@@ -320,21 +415,22 @@ impl JsClass for PerformanceResourceTiming {
     fn define(def: &mut ClassDef<Self>) {
         macro_rules! values {
             ($table:ident: $($i:literal),*) => {$(
-                def.getter($table[$i].0, |s, e| Ok(s.number(e.fetch().map_or(0.0, $table[$i].1))));
+                def.getter($table[$i].0, |s, e| Ok(s.number(e.with_fetch(|f| f.map_or(0.0, $table[$i].1)))));
             )*};
         }
         values!(RESOURCE_TIMES: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
         values!(RESOURCE_SIZES: 0, 1, 2, 3);
         def.getter("initiatorType", |s, e| Ok(s.string(initiator_type(e))));
-        def.getter("nextHopProtocol", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.next_hop_protocol))));
-        def.getter("deliveryType", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.delivery_type))));
+        def.getter("initiatorUrl", |s, e| e.with_fetch(|f| Ok(s.string(f.map_or("", |f| &f.initiator_url)))));
+        def.getter("nextHopProtocol", |s, e| Ok(s.string(e.with_fetch(|f| f.map_or("", |f| f.next_hop_protocol)))));
+        def.getter("deliveryType", |s, e| Ok(s.string(e.with_fetch(|f| f.map_or("", |f| f.delivery_type)))));
         def.getter("renderBlockingStatus", |s, e| Ok(s.string(render_blocking_status(e))));
-        def.getter("contentType", |s, e| Ok(s.string(e.fetch().map_or("", |f| &f.content_type))));
-        def.getter("contentEncoding", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.content_encoding))));
-        def.getter("workerRouterEvaluationStart", |s, e| Ok(s.number(e.fetch().map_or(0.0, |f| f.worker_router_evaluation_start))));
-        def.getter("workerCacheLookupStart", |s, e| Ok(s.number(e.fetch().map_or(0.0, |f| f.worker_cache_lookup_start))));
-        def.getter("workerMatchedRouterSource", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.worker_matched_router_source))));
-        def.getter("workerFinalRouterSource", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.worker_final_router_source))));
+        def.getter("contentType", |s, e| e.with_fetch(|f| Ok(s.string(f.map_or("", |f| &f.content_type)))));
+        def.getter("contentEncoding", |s, e| Ok(s.string(e.with_fetch(|f| f.map_or("", |f| f.content_encoding)))));
+        def.getter("workerRouterEvaluationStart", |s, e| Ok(s.number(e.with_fetch(|f| f.map_or(0.0, |f| f.worker_router_evaluation_start)))));
+        def.getter("workerCacheLookupStart", |s, e| Ok(s.number(e.with_fetch(|f| f.map_or(0.0, |f| f.worker_cache_lookup_start)))));
+        def.getter("workerMatchedRouterSource", |s, e| Ok(s.string(e.with_fetch(|f| f.map_or("", |f| f.worker_matched_router_source)))));
+        def.getter("workerFinalRouterSource", |s, e| Ok(s.string(e.with_fetch(|f| f.map_or("", |f| f.worker_final_router_source)))));
         def.getter("serverTiming", server_metrics);
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
@@ -352,13 +448,13 @@ impl JsClass for PerformanceNavigationTiming {
         macro_rules! fields {
             ($($i:literal),*) => {$(
                 def.getter(navigation_fields(&NavigationValues::EMPTY)[$i].0, |s, e| {
-                    Ok(s.number(e.navigation.as_ref().map_or(0.0, |n| navigation_fields(n)[$i].1)))
+                    Ok(s.number(e.navigation_values().as_deref().map_or(0.0, |n| navigation_fields(n)[$i].1)))
                 });
             )*};
         }
         fields!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
-        def.getter("type", |s, e| Ok(s.string(e.navigation.as_ref().map_or("navigate", |n| n.nav_type))));
-        def.getter("redirectCount", |s, e| Ok(s.number(e.navigation.as_deref().map_or(0.0, redirect_count))));
+        def.getter("type", |s, e| Ok(s.string(e.navigation_values().as_deref().map_or("navigate", |n| n.nav_type))));
+        def.getter("redirectCount", |s, e| Ok(s.number(e.navigation_values().as_deref().map_or(0.0, redirect_count))));
         def.getter("notRestoredReasons", |s, _e| not_restored_reasons_value(s));
         def.getter("confidence", |s, _e| confidence(s));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
@@ -580,15 +676,19 @@ pub fn mark_data<'s>(s: &Scope<'s>, name: &str, options: Value<'s>, now: f64) ->
     };
     let detail = clone_detail(s, member(options, "detail")?)?;
     Ok(PerformanceEntryData {
+        id: next_entry_id(),
         name: name.to_owned(),
         entry_type: "mark",
         start,
         duration: 0.0,
         detail,
         navigation: None,
+        live_navigation: None,
         resource: None,
         paint_time: None,
         presentation_time: None,
+        pageshow_event_start: 0.0,
+        pageshow_event_end: 0.0,
         navigation_id: current_navigation_id(s),
     })
 }
@@ -725,15 +825,19 @@ impl UserTiming {
             _ => 0.0,
         };
         let data = PerformanceEntryData {
+            id: next_entry_id(),
             name: name.clone(),
             entry_type: "measure",
             start: start_time,
             duration: end_time - start_time,
             detail: clone_detail(s, detail)?,
             navigation: None,
+            live_navigation: None,
             resource: None,
             paint_time: None,
             presentation_time: None,
+            pageshow_event_start: 0.0,
+            pageshow_event_end: 0.0,
             navigation_id: current_navigation_id(s),
         };
         let object = s.wrap::<PerformanceMeasure>(data, None)?.value();
@@ -898,6 +1002,51 @@ pub fn observer_module<'s>(
         Ok(s.number(f64::from(page.timeline().dropped(&ty))))
     })?;
     natives.set_atom("dropped", dropped_of.value())?;
+    let weak = Rc::downgrade(&page_rc);
+    let queue_deliver = s.function("queueDeliver", move |s, _this, a| {
+        let Some(page) = weak.upgrade() else { return Ok(s.undefined()) };
+        if page.is_disposed() {
+            return Ok(s.undefined());
+        }
+        let cb = Persistent::new(s, a.get(0));
+        let realm = s.realm().downgrade();
+        let page_clone = Rc::clone(&page);
+        page.post_task(Box::new(move || {
+            if page_clone.is_disposed() {
+                return;
+            }
+            let Some(realm) = realm.upgrade() else { return };
+            let Ok(s) = realm.scope() else { return };
+            if let Some(f) = cb.get(&s).as_object() {
+                if let Err(e) = f.call(None, &[]) {
+                    s.report_exception(&e);
+                }
+            }
+        }));
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("queueDeliver", queue_deliver.value())?;
+    let weak = Rc::downgrade(&page_rc);
+    let invoke_cb = s.function("invokeCallback", move |s, _this, a| {
+        let Some(cb) = a.get(3).as_object() else { return Ok(s.undefined()) };
+        let observer = a.get(0);
+        let list = a.get(1);
+        let options = a.get(2);
+        if let Some(page) = weak.upgrade() {
+            let _span = crate::perf::script::ScriptSpan::begin_always(
+                &page,
+                s,
+                crate::perf::script::ScriptKind::UserCallback,
+                crate::perf::script::Invoker::Fixed("PerformanceObserverCallback"),
+                Some(cb),
+            );
+            cb.call(observer.as_object(), &[list, observer, options])?;
+        } else {
+            cb.call(observer.as_object(), &[list, observer, options])?;
+        }
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("invokeCallback", invoke_cb.value())?;
     let weak = Rc::downgrade(&page_rc);
     let observing = s.function("observing", move |s, _this, a| {
         let Some(page) = weak.upgrade() else { return Ok(s.undefined()) };
@@ -1076,12 +1225,17 @@ impl JsClass for WorkerPerformance {
             attr.set_atom("scope", s.string(&scope_name))?;
             attr.set_atom("container", s.null())?;
             entry.set_atom("attribution", s.array(&[attr.value()])?.value())?;
-            breakdown.set_index(0, entry.value())?;
             let empty = s.object();
             empty.set_atom("bytes", s.number(0.0))?;
             empty.set_atom("types", s.array(&[])?.value())?;
             empty.set_atom("attribution", s.array(&[])?.value())?;
-            breakdown.set_index(1, empty.value())?;
+            if random_coin_flip() {
+                breakdown.set_index(0, empty.value())?;
+                breakdown.set_index(1, entry.value())?;
+            } else {
+                breakdown.set_index(0, entry.value())?;
+                breakdown.set_index(1, empty.value())?;
+            }
             result.set_atom("breakdown", breakdown.value())?;
             let d = s.deferred()?;
             let promise = d.promise.get(s);
@@ -1089,6 +1243,64 @@ impl JsClass for WorkerPerformance {
             Ok(promise)
         });
     }
+}
+
+/// Returns a pseudo-random boolean for randomizing `measureUserAgentSpecificMemory` breakdown order.
+pub fn random_coin_flip() -> bool {
+    thread_local! {
+        static SEED: std::cell::Cell<u64> = std::cell::Cell::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64 | 1)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15),
+        );
+    }
+    SEED.with(|cell| {
+        let mut x = cell.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        cell.set(x);
+        (x & 1) == 0
+    })
+}
+
+/// `performance.bind(callback, thisArg, ...args)` (`user-entry-point` LoAF attribution).
+pub fn bind_callback<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    a.require(1, "Performance.bind")?;
+    let Some(cb) = a.get(0).as_object().filter(|f| f.is_function()) else {
+        return Err(JsError::Type(
+            "Failed to execute 'bind' on 'Performance': parameter 1 is not of type 'Function'.".into(),
+        ));
+    };
+    let cb = Persistent::new(s, cb.value());
+    let this_arg = a.opt(1).map(|v| Persistent::new(s, v));
+    let mut preset = Vec::new();
+    for i in 2..a.len() {
+        preset.push(Persistent::new(s, a.get(i)));
+    }
+    let callback_loc = crate::perf::script::capture_callback_location(page, s);
+    let page = Rc::downgrade(page);
+    let wrapped = s.function("bound", move |s, _this, call_args| {
+        let Some(cb_obj) = cb.get(s).as_object() else {
+            return Ok(s.undefined());
+        };
+        let this_obj = this_arg.as_ref().and_then(|t| t.get(s).as_object());
+        let mut args = Vec::with_capacity(preset.len() + call_args.len());
+        for p in &preset {
+            args.push(p.get(s));
+        }
+        for i in 0..call_args.len() {
+            args.push(call_args.get(i));
+        }
+        if let Some(page) = page.upgrade() {
+            let _span = crate::perf::script::ScriptSpan::begin_user_entry_point(&page, s, Some(cb_obj), callback_loc.clone());
+            cb_obj.call(this_obj, &args)
+        } else {
+            cb_obj.call(this_obj, &args)
+        }
+    })?;
+    Ok(wrapped.value())
 }
 
 /// Identity of a worker realm's `performance` when its target has none.

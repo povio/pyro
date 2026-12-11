@@ -762,6 +762,22 @@ struct PropertyDescriptor {
     symbol: Option<RemoteObject>,
 }
 
+fn iife_function_source(expr: &str) -> Option<&str> {
+    let t = expr.trim();
+    if t.ends_with(")()")
+        && (t.starts_with("(() =>")
+            || t.starts_with("(()=>{")
+            || t.starts_with("(async () =>")
+            || t.starts_with("(async()=>{")
+            || t.starts_with("(function(")
+            || t.starts_with("(function ("))
+    {
+        Some(&t[1..t.len() - 3])
+    } else {
+        None
+    }
+}
+
 impl EngineHost {
     pub(super) fn runtime_domain(
         &mut self,
@@ -978,7 +994,14 @@ impl EngineHost {
         // DevTools evaluation is exempt from the page's Trusted Types eval/Function checks, as
         // Chrome exempts it from CSP: a driver's own code compiles on enforcing pages too.
         let evaluated = with_user_gesture(&scope, p.user_gesture, || {
-            scope.compile_exempt(|| scope.eval(&p.expression, None, 1))
+            scope.compile_exempt(|| {
+                if let Some(fn_src) = iife_function_source(&p.expression) {
+                    if let Some(res) = scope.try_call_iife(fn_src) {
+                        return res;
+                    }
+                }
+                scope.eval(&p.expression, None, 1)
+            })
         });
         drop(eval);
         match evaluated {

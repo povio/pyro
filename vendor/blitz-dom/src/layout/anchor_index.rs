@@ -5,13 +5,10 @@ use style::values::DashedIdent;
 
 type Name = (Option<NodeId>, DashedIdent);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Exposure { Ordered, InFlow(Option<NodeId>) }
-
 #[derive(Default)]
 pub(crate) struct AnchorIndex {
     order: Option<Order>,
-    groups: HashMap<Name, HashMap<(Option<NodeId>, Exposure), Bucket>>,
+    groups: HashMap<Name, HashMap<Option<NodeId>, Bucket>>,
     pub(crate) work: std::cell::Cell<u64>,
 }
 
@@ -23,7 +20,7 @@ struct Order {
     boundaries: HashMap<Name, Vec<(usize, Option<NodeId>)>>,
     dom: HashMap<NodeId, usize>,
     boxes: HashMap<NodeId, Range<usize>>,
-    islands: HashMap<NodeId, Option<NodeId>>,
+    inflow_end: HashMap<NodeId, usize>,
     ids: Vec<NodeId>,
 }
 
@@ -102,31 +99,47 @@ impl Order {
             if let Some(parent) = parent {
                 children.entry(parent).or_default().push(id);
             } else {
-                roots.push((id, false, None));
+                roots.push(id);
             }
         }
         let mut boxes: HashMap<NodeId, Range<usize>> = HashMap::new();
+        let mut inflow_end: HashMap<NodeId, usize> = HashMap::new();
         let mut clock = 0;
-        let mut islands = HashMap::new();
-        while let Some((id, exit, inherited)) = roots.pop() {
+        enum Step {
+            Enter(NodeId),
+            InflowEnd(NodeId),
+            Exit(NodeId),
+        }
+        let mut stack: Vec<Step> = roots.into_iter().map(Step::Enter).collect();
+        while let Some(step) = stack.pop() {
             tick(work);
-            if exit {
-                boxes.get_mut(&id).unwrap().end = clock;
-                continue;
-            }
-            if boxes.contains_key(&id) {
-                continue;
-            }
-            boxes.insert(id, clock..clock + 1);
-            clock += 1;
-            let island = if doc.nodes[id].is_out_of_flow() { Some(id) } else { inherited };
-            islands.insert(id, island);
-            roots.push((id, true, island));
-            if let Some(kids) = children.remove(&id) {
-                roots.extend(kids.into_iter().map(|id| (id, false, island)));
+            match step {
+                Step::Exit(id) => {
+                    boxes.get_mut(&id).unwrap().end = clock;
+                }
+                Step::InflowEnd(id) => {
+                    inflow_end.insert(id, clock);
+                }
+                Step::Enter(id) => {
+                    if boxes.contains_key(&id) {
+                        continue;
+                    }
+                    boxes.insert(id, clock..clock + 1);
+                    clock += 1;
+                    stack.push(Step::Exit(id));
+                    if let Some(kids) = children.remove(&id) {
+                        let (inflow, oof): (Vec<_>, Vec<_>) =
+                            kids.into_iter().partition(|&kid| !doc.nodes[kid].is_out_of_flow());
+                        stack.extend(oof.into_iter().map(Step::Enter));
+                        stack.push(Step::InflowEnd(id));
+                        stack.extend(inflow.into_iter().map(Step::Enter));
+                    } else {
+                        inflow_end.insert(id, clock);
+                    }
+                }
             }
         }
-        Self { dom, boxes, ids, boundaries, islands }
+        Self { dom, boxes, inflow_end, ids, boundaries }
     }
 }
 
@@ -248,32 +261,32 @@ impl AnchorIndex {
                 };
                 if let Some(span) = order.boxes.get(&geometry_root) {
                     let boundary = boundary(id);
-                    let entry = (span.start, order.dom[&id]);
-                    entries.entry((boundary, Exposure::Ordered)).or_default().push(entry);
-                    if !node.is_out_of_flow() {
-                        entries.entry((boundary, Exposure::InFlow(order.islands[&geometry_root]))).or_default().push(entry);
-                    }
+                    entries.entry(boundary).or_default().push((span.start, order.dom[&id]));
                 }
             }
             entries.into_iter().map(|(key, values)| (key, Bucket::new(values, work))).collect()
         });
         let full = order.boxes.get(&container)?;
+        let inflow_end = *order.inflow_end.get(&container)?;
         let exclude = order.boxes.get(&target).filter(|span| full.contains(&span.start));
         let boundary = boundary(origin);
-        let mut best = None;
-        for (exposure, limit) in [(Exposure::InFlow(order.islands[&container]), usize::MAX), (Exposure::Ordered, *order.dom.get(&origin)?)] {
-            if let Some(bucket) = buckets.get(&(boundary, exposure)) {
-                if let Some(span) = exclude {
-                    best = best.max(bucket.best(full.start..span.start, limit, work)).max(bucket.best(
-                        span.end..full.end,
-                        limit,
-                        work,
-                    ));
-                } else {
-                    best = best.max(bucket.best(full.clone(), limit, work));
-                }
+        let bucket = buckets.get(&boundary)?;
+        let limit = *order.dom.get(&origin)?;
+        let query_without_exclude = |range: Range<usize>, max_rank: usize| -> Option<usize> {
+            if range.start >= range.end {
+                return None;
             }
-        }
+            match exclude {
+                Some(span) if span.start < range.end && span.end > range.start => {
+                    bucket.best(range.start..span.start.max(range.start), max_rank, work).max(
+                        bucket.best(span.end.min(range.end)..range.end, max_rank, work),
+                    )
+                }
+                _ => bucket.best(range, max_rank, work),
+            }
+        };
+        let best = query_without_exclude(full.start..inflow_end, usize::MAX)
+            .max(query_without_exclude(inflow_end..full.end, limit));
         best.map(|rank| order.ids[rank])
     }
 }

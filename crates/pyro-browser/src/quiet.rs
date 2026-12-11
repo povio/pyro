@@ -103,7 +103,7 @@ impl Browser {
                 let ((version, styles, ..), scrolls) = page.layout().observation_stamp(&page.dom.borrow());
                 documents = documents.wrapping_add(version).wrapping_add(styles).wrapping_add(scrolls);
             }
-            let Some(scope) = frame.main_realm().and_then(|r| r.scope().ok()) else { continue };
+            let Some(scope) = frame.main_realm().filter(|r| !r.is_deferred()).and_then(|r| r.scope().ok()) else { continue };
             if let Some(w) = scope.global_data::<Window>() {
                 handles += u64::from(w.handles_issued());
             }
@@ -149,7 +149,7 @@ impl Browser {
         let mut count = 0;
         for key in p.frames.keys() {
             let Some(doc) = self.doc(key) else { continue };
-            let Some(scope) = doc.main_frame.main_realm().and_then(|r| r.scope().ok()) else { continue };
+            let Some(scope) = doc.main_frame.main_realm().filter(|r| !r.is_deferred()).and_then(|r| r.scope().ok()) else { continue };
             if let Some(w) = scope.global_data::<Window>() {
                 count += w.timeouts_due_by(deadline);
             }
@@ -192,7 +192,7 @@ impl Browser {
                 work.requests += net.inflight_after(&frame.loader_id.0, mark);
                 work.event_streams += net.activity(&frame.loader_id.0).map_or(0, |a| a.event_streams);
             }
-            let Some(scope) = frame.main_realm().and_then(|r| r.scope().ok()) else { continue };
+            let Some(scope) = frame.main_realm().filter(|r| !r.is_deferred()).and_then(|r| r.scope().ok()) else { continue };
             if let Some(w) = scope.global_data::<Window>() {
                 let (timers, frames) = w.pending_work(now);
                 work.timers += timers;

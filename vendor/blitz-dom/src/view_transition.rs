@@ -20,6 +20,7 @@ pub struct Participant {
     /// pyro: border declarations copied onto `::view-transition-group-children(...)` when this
     /// participant has nested child groups, and `[border_left, border_top]` in CSS px.
     pub children_border: String,
+    pub old_children_border: String,
     pub children_border_insets: [f64; 2],
 }
 
@@ -412,11 +413,18 @@ impl BaseDocument {
                 css.push(';');
             }
             updates.push((format!("::view-transition-group({ident})"), css));
-            let children_css = if !part.children_border.is_empty() {
+            let mut children_css = if !part.children_border.is_empty() {
                 Some(part.children_border.clone())
             } else {
                 part.target.map(|t| self.children_border_declarations(t).0)
             };
+            if let Some(ref mut children_css) = children_css {
+                if part.old.is_some() && part.new.is_some() && !part.old_children_border.is_empty() && part.old_children_border != *children_css {
+                    children_css.push_str("animation-name:-ua-view-transition-group-children-anim-");
+                    let _ = cssparser::serialize_identifier(&part.name, children_css);
+                    children_css.push(';');
+                }
+            }
             if let Some(children_css) = children_css {
                 updates.push((format!("::view-transition-group-children({ident})"), children_css));
             }
@@ -555,6 +563,19 @@ impl BaseDocument {
             }
         }
         for (index,item) in tree.nodes.iter().enumerate() {
+            let mut hidden = false;
+            let mut cur = Some(item.id);
+            while let Some(nid) = cur {
+                let Some(node) = self.nodes.get(nid) else { break };
+                if node.primary_styles().is_some_and(|s| s.get_box().display.is_none()) {
+                    hidden = true;
+                    break;
+                }
+                cur = node.parent;
+            }
+            if hidden {
+                continue;
+            }
             let style = self.nodes.get(item.id)?.primary_styles()?;
             let mut animated = false;
             for name in style.get_ui().animation_name_iter() {
@@ -826,13 +847,23 @@ impl BaseDocument {
             }
             if has_children[part_idx] {
                 let children_idx = descriptors.len();
-                let children_css = if !part.children_border.is_empty() {
+                let mut children_css = if !part.children_border.is_empty() {
                     part.children_border.clone()
                 } else if let Some(target) = part.target {
                     self.children_border_declarations(target).0
                 } else {
                     String::new()
                 };
+                if both && !part.old_children_border.is_empty() && part.old_children_border != children_css {
+                    children_css.push_str("animation-name:-ua-view-transition-group-children-anim-");
+                    cssparser::serialize_identifier(&part.name, &mut children_css).ok()?;
+                    children_css.push(';');
+                    generated.push((
+                        children_idx,
+                        style::Atom::from(format!("-ua-view-transition-group-children-anim-{}", part.name)),
+                        part.old_children_border.clone(),
+                    ));
+                }
                 descriptors.push((
                     ViewTransitionGroupChildren(arg.clone()),
                     group,
@@ -1010,10 +1041,68 @@ impl BaseDocument {
     /// point through to the ones below it and then the page). `None`: no transition tree is up, or the
     /// point is over none of its boxes.
     pub fn transition_pseudo_hit(&mut self, x: f32, y: f32) -> Option<NodeId> {
+        self.transition_hit_node(x, y).map(|(origin, _)| origin)
+    }
+
+    /// pyro: the CSS selector of the view-transition pseudo-element of `origin` hit at (`x`, `y`).
+    pub fn transition_pseudo_hit_selector(&mut self, origin: NodeId, x: f32, y: f32) -> Option<String> {
+        use cssparser::ToCss;
+        let (hit_origin, hit_id) = self.transition_hit_node(x, y)?;
+        if hit_origin != origin {
+            return None;
+        }
+        let tree = self.transition_trees.as_ref()?.get(&origin)?;
+        let item = tree.nodes.iter().find(|node| node.id == hit_id)?;
+        Some(item.pseudo.to_css_string())
+    }
+
+    /// pyro: the node ID of a view-transition pseudo-element of `origin` and whether `origin` is
+    /// the document root (positioned against the viewport).
+    pub fn transition_pseudo_node(&self, origin: NodeId, pseudo: &PseudoElement) -> Option<(NodeId, bool)> {
+        let tree = self.transition_trees.as_ref()?.get(&origin)?;
+        let item = tree.nodes.iter().find(|node| node.pseudo.matches_transition_selector(pseudo))?;
+        let styles = self.nodes.get(item.id)?.primary_styles()?;
+        if stylo_taffy::CopyStyleGetters::clone_display(&**styles).is_none() {
+            return None;
+        }
+        let is_root = Some(origin) == self.try_root_element().map(|n| n.id);
+        Some((item.id, is_root))
+    }
+
+    /// pyro: whether a `@container` condition prelude matches for `id` in this document.
+    pub fn container_matches(&self, id: NodeId, condition: &str) -> bool {
+        use style::computed_value_flags::ComputedValueFlags;
+        use style::stylesheets::container_rule::ContainerCondition;
+        use style::stylesheets::{CssRuleType, Origin};
+        let Some(node) = self.nodes.get(id) else { return false };
+        let url = self.url.url_extra_data();
+        let parser_context = style::parser::ParserContext::new(
+            Origin::Author,
+            &url,
+            Some(CssRuleType::Container),
+            style_traits::ParsingMode::DEFAULT,
+            self.stylist.quirks_mode(),
+            Default::default(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut parser = cssparser::Parser::new(condition);
+        let Ok(cond) = ContainerCondition::parse(&parser_context, &mut parser) else {
+            return false;
+        };
+        let mut flags = ComputedValueFlags::empty();
+        cond.matches(&self.stylist, node, None, &mut flags).to_bool(false)
+    }
+
+    fn transition_hit_node(&mut self, x: f32, y: f32) -> Option<(NodeId, NodeId)> {
         let roots: Vec<(NodeId, NodeId)> = self.transition_trees.as_ref()?.iter().filter_map(|(origin, tree)| Some((*origin, tree.nodes.first()?.id))).collect();
         let scale = self.viewport().scale_f64();
         let document_root = self.try_root_element().map(|node| node.id);
         for (origin, root) in roots {
+            if Some(origin) != document_root && Self::clipped_by_ancestor(self, origin, x, y) {
+                continue;
+            }
             // (Transforms and the paint order of the boxes, as painting has them.)
             self.resolve_transition_transforms(root);
             self.build_transition_paint_tree(root);
@@ -1026,12 +1115,40 @@ impl BaseDocument {
                 let at = self.nodes[origin].absolute_position(0.0, 0.0);
                 (x - at.x, y - at.y)
             };
-            if self.nodes[root].hit(x, y, scale).is_some() {
-                return Some(origin);
+            if let Some(hit) = self.nodes[root].hit(x, y, scale) {
+                return Some((origin, hit.node_id));
             }
         }
         None
     }
+
+fn clipped_by_ancestor(doc: &BaseDocument, origin: NodeId, doc_x: f32, doc_y: f32) -> bool {
+    use style::values::specified::box_::Overflow;
+    let mut cur = doc.nodes[origin].containing_block().or(doc.nodes[origin].parent);
+    while let Some(id) = cur {
+        let Some(node) = doc.get_node(id) else { break };
+        if let Some(style) = node.primary_styles() {
+            let b = style.get_box();
+            let clip_x = !matches!(b.overflow_x, Overflow::Visible);
+            let clip_y = !matches!(b.overflow_y, Overflow::Visible);
+            if clip_x || clip_y {
+                let pos = node.absolute_position(0.0, 0.0);
+                let l = node.final_layout();
+                let left = pos.x + l.border.left;
+                let top = pos.y + l.border.top;
+                let right = pos.x + l.size.width - l.border.right;
+                let bottom = pos.y + l.size.height - l.border.bottom;
+                if (clip_x && (doc_x < left || doc_x >= right))
+                    || (clip_y && (doc_y < top || doc_y >= bottom))
+                {
+                    return true;
+                }
+            }
+        }
+        cur = node.containing_block().or(node.parent);
+    }
+    false
+}
 
     /// pyro: the elements whose boxes a running transition paints as its pseudo-elements instead of
     /// themselves (the captured elements that are still there): they, and what they contain, are not
@@ -1044,7 +1161,7 @@ impl BaseDocument {
         let document_root = self.try_root_element().map(|node| node.id);
         trees
             .iter()
-            .flat_map(|(origin, tree)| tree.live_participants.iter().copied().filter(move |id| id != origin))
+            .flat_map(|(_origin, tree)| tree.live_participants.iter().copied())
             .filter(|id| Some(*id) != document_root)
             .collect()
     }
@@ -1091,19 +1208,37 @@ impl BaseDocument {
                 {
                     let Some(mut style) = self.sample_transition_style(*origin,parent,item.pseudo.clone(),style,&item.samples,tree.group_frames.get(&item.id),&mut budget) else { complete = false; break; };
                     if !item.scripted.is_empty() {
-                        let block = Arc::new(self.guard.wrap(style::properties::declaration_block::parse_style_attribute(
+                        let parsed = style::properties::declaration_block::parse_style_attribute(
                             &item.scripted,
                             &self.url.url_extra_data(),
                             None,
                             self.stylist.quirks_mode(),
                             style::stylesheets::CssRuleType::Style,
-                        )));
+                        );
                         let _thread = crate::stylo::LayoutThreadScope::enter();
                         if let Some(parent_style) = self.nodes.get(parent).and_then(|n| n.primary_styles()) {
                             let guard = self.guard.read();
                             let guards = StylesheetGuards::same(&guard);
+                            let level = CascadeLevel::new(CascadeOrigin::Animations);
+                            let block = if let Some(source) = style
+                                .rules()
+                                .self_and_ancestors()
+                                .find(|n| n.cascade_level() == level)
+                                .and_then(|n| n.style_source())
+                            {
+                                let mut combined = style::properties::PropertyDeclarationBlock::new();
+                                for d in source.read(level.guard(&guards)).declarations().iter() {
+                                    combined.push(d.clone(), style::properties::Importance::Normal);
+                                }
+                                for d in parsed.normal_declaration_iter() {
+                                    combined.push(d.clone(), style::properties::Importance::Normal);
+                                }
+                                Arc::new(self.guard.wrap(combined))
+                            } else {
+                                Arc::new(self.guard.wrap(parsed))
+                            };
                             if let Some(rules) = self.stylist.rule_tree().update_rule_at_level(
-                                CascadeLevel::new(CascadeOrigin::Animations),
+                                level,
                                 LayerOrder::root(),
                                 Some(block.borrow_arc()),
                                 style.rules(),

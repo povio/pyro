@@ -346,7 +346,14 @@ pub(crate) fn build_children(doc: &BaseDocument, node_id: NodeId, children: &mut
 pub(crate) fn build_children_in(doc: &BaseDocument, node_id: NodeId, children: &mut thin_vec::ThinVec<NodeId>, cell: bool) -> bool {
     let node = &doc.nodes[node_id];
     let Some(display) = node.display_style() else { return false };
-    let flow = display.inside() == DisplayInside::Flow && matches!(display.outside(), DisplayOutside::Inline | DisplayOutside::Block);
+    let is_block_math = node.element_data().is_some_and(|e| {
+        &*e.name.local == "math"
+            && e.attr(LocalName::from("display")).is_some_and(|v| v.eq_ignore_ascii_case("block"))
+    });
+    let flow = display.inside() == DisplayInside::Flow
+        && !display.is_list_item()
+        && !display.is_pyro_ruby()
+        && (display.outside() == DisplayOutside::Inline || (display.outside() == DisplayOutside::Block && is_block_math));
     if !flow && !(cell && display.inside() == DisplayInside::TableCell) {
         return false;
     }
@@ -555,7 +562,12 @@ impl LayoutPassState<'_> {
             // and munder/mover/munderover centre their content in their content box (MathML Core § 3.4.2).
             || kind == MathKind::Table(TableKind::Cell)
             || matches!(kind, MathKind::Under | MathKind::Over | MathKind::UnderOver);
-        let centre = if centred { ((content_box_width - layout.content_width) / 2.0).max(0.0) } else { 0.0 };
+        let centre = if centred {
+            let offset = (content_box_width - layout.content_width) / 2.0;
+            if matches!(kind, MathKind::Under | MathKind::Over | MathKind::UnderOver) { offset } else { offset.max(0.0) }
+        } else {
+            0.0
+        };
         let mut placed_rects: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.children.len());
         for (order, placement) in layout.children.iter().enumerate() {
             let metrics = &placement.metrics;
@@ -645,7 +657,7 @@ fn token_ink_extents(node: &Node, margin: &taffy::Rect<f32>) -> Option<(f32, f32
     use skrifa::instance::{LocationRef, Size as SkrifaSize};
     use skrifa::raw::TableProvider as _;
     let element = node.element_data()?;
-    if element.name.ns != ns!(mathml) || kind_by_name(&element.name.local) != Some(MathKind::Token) {
+    if element.name.ns != ns!(mathml) || !matches!(kind_by_name(&element.name.local), Some(MathKind::Token | MathKind::Operator)) {
         return None;
     }
     let inline = element.inline_layout_data.as_ref()?;

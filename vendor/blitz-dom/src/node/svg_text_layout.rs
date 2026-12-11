@@ -706,13 +706,20 @@ pub(crate) fn rewrite_inline_size_text(
     let sideways = is_vertical
         && style.get_inherited_box().text_orientation
             == style::properties::longhands::text_orientation::computed_value::T::Sideways;
+    let rotate_latin = is_vertical && !sideways && !has_upright_vertical_chars(&flat);
+    let central_shift = if rotate_latin {
+        0.3 * f64::from(root_parley.font_size) / zoom
+    } else {
+        0.0
+    };
+    let use_rotate = sideways || rotate_latin;
     let mut out = String::new();
     for (range, baseline) in line_ranges {
         let offset = baseline - first_baseline;
-        let (lx, ly) = if sideways {
+        let (lx, ly) = if use_rotate {
             // In rotated horizontal-tb coordinates (`rotate(90, base_x, base_y)`),
             // +y in rotated space corresponds to -x in SVG user space.
-            (base_x, base_y + offset)
+            (base_x, base_y + central_shift + offset)
         } else if is_vertical {
             (base_x - offset, base_y)
         } else {
@@ -720,8 +727,30 @@ pub(crate) fn rewrite_inline_size_text(
         };
         emit_line_range(&flat, &runs, range, lx, ly, &mut out);
     }
-    let rotate = sideways.then_some((base_x, base_y));
+    let rotate = use_rotate.then_some((base_x, base_y));
     Some((out, rotate))
+}
+
+/// Whether `text` contains scripts that stand upright in vertical `tb-rl` (`text-orientation: mixed`).
+pub(crate) fn has_upright_vertical_chars(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x1100..=0x11FF
+                | 0x2E80..=0x2FFF
+                | 0x3000..=0x303F
+                | 0x3040..=0x30FF
+                | 0x3100..=0x312F
+                | 0x3130..=0x318F
+                | 0x3190..=0x31FF
+                | 0x3200..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+                | 0xFE30..=0xFE4F
+                | 0xFF00..=0xFFEF
+                | 0x20000..=0x2FA1F
+        )
+    })
 }
 
 #[derive(Clone, Copy)]

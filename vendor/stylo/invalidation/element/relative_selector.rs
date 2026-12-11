@@ -1082,6 +1082,11 @@ where
             traversal_map: &self.sibling_traversal_map,
         };
         let result = TreeStyleInvalidator::new(element, None, &mut processor).invalidate();
+        if result.has_invalidated_descendants() {
+            processor.data.hint.insert(RestyleHint::RESTYLE_DESCENDANTS);
+        }
+        drop(processor);
+        drop(data);
         (self.invalidated)(element, &result);
     }
 

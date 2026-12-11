@@ -8,10 +8,16 @@
 // frame's default context: found there, and in the same-origin frames inside it, depth first.
 const find = (id) => `(() => {
   const sel = '[data-pyro-testdriver="${id}"]';
-  const search = (doc) => {
-    const el = doc.querySelector(sel);
+  const search = (root) => {
+    const el = root.querySelector(sel);
     if (el) return el;
-    for (const f of doc.querySelectorAll('iframe, frame')) {
+    for (const node of root.querySelectorAll('*')) {
+      if (node.shadowRoot) {
+        const found = search(node.shadowRoot);
+        if (found) return found;
+      }
+    }
+    for (const f of root.querySelectorAll('iframe, frame')) {
       let d = null;
       try { d = f.contentDocument; } catch {}
       const found = d && search(d);

@@ -25,15 +25,22 @@ pub trait ResolveOrZero<TContext, TOutput: TaffyZero> {
     fn resolve_or_zero(self, context: TContext, calc: impl Fn(*const (), f32) -> f32) -> TOutput;
 }
 
+/// Clamp resolved CSS lengths (`calc(infinity * 1%)`, `calc(NaN * 1%)`) to finite f32s,
+/// matching Stylo's `Length::finite()` (`0.0` for `NaN`, `f32::MIN..=f32::MAX` for infinities).
+#[inline(always)]
+fn finite_px(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(f32::MIN, f32::MAX) }
+}
+
 impl MaybeResolve<Option<f32>, Option<f32>> for LengthPercentage {
     /// Converts the given [`LengthPercentage`] into an absolute length
     /// Can return `None`
     fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> Option<f32> {
         match self.0.tag() {
             CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+            CompactLength::PERCENT_TAG => context.map(|dim| finite_px(dim * self.0.value())),
             #[cfg(feature = "calc")]
-            _ if self.0.is_plain_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
+            _ if self.0.is_plain_calc() => context.map(|dim| finite_px(calc(self.0.calc_value(), dim))),
             _ => unreachable!(),
         }
     }
@@ -46,9 +53,9 @@ impl MaybeResolve<Option<f32>, Option<f32>> for LengthPercentageAuto {
         match self.0.tag() {
             CompactLength::AUTO_TAG => None,
             CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+            CompactLength::PERCENT_TAG => context.map(|dim| finite_px(dim * self.0.value())),
             #[cfg(feature = "calc")]
-            _ if self.0.is_plain_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
+            _ if self.0.is_plain_calc() => context.map(|dim| finite_px(calc(self.0.calc_value(), dim))),
             _ => unreachable!(),
         }
     }
@@ -65,7 +72,7 @@ pub(crate) fn maybe_resolve_min_size(
     let resolve = |value: LengthPercentageAuto, context: Option<f32>| {
         #[cfg(feature = "calc")]
         if context.is_none() && value.0.is_plain_calc() {
-            return Some(calc(value.0.calc_value(), 0.0));
+            return Some(finite_px(calc(value.0.calc_value(), 0.0)));
         }
         value.maybe_resolve(context, &calc)
     };
@@ -82,9 +89,9 @@ impl MaybeResolve<Option<f32>, Option<f32>> for Dimension {
             // The content keyword is only valid for flex-basis. In any other context it behaves as auto.
             CompactLength::CONTENT_TAG => None,
             CompactLength::LENGTH_TAG => Some(self.0.value()),
-            CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+            CompactLength::PERCENT_TAG => context.map(|dim| finite_px(dim * self.0.value())),
             #[cfg(feature = "calc")]
-            _ if self.0.is_plain_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
+            _ if self.0.is_plain_calc() => context.map(|dim| finite_px(calc(self.0.calc_value(), dim))),
             // Intrinsic sizing keywords cannot be resolved to a definite size out of context.
             // Layout algorithms that support them must handle them explicitly.
             _ if self.0.is_sizing_keyword() => None,
@@ -132,7 +139,7 @@ impl ResolveOrZero<Option<f32>, f32> for LengthPercentageAuto {
     fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> f32 {
         #[cfg(feature = "calc")]
         if context.is_none() && self.0.is_plain_calc() {
-            return calc(self.0.calc_value(), 0.0);
+            return finite_px(calc(self.0.calc_value(), 0.0));
         }
         self.maybe_resolve(context, calc).unwrap_or(0.0)
     }

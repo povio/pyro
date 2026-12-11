@@ -235,6 +235,7 @@ struct Stretched {
     descent: f32,
     /// The chosen glyph's advance width less the character's own: what the box grows by.
     width_delta: f32,
+    italic_correction: f32,
     large: bool,
     paint: MathStretch,
 }
@@ -263,6 +264,7 @@ pub(crate) fn stretch(state: &mut LayoutPassState<'_>, natural: ChildMetrics) ->
     metrics.size.width = (natural.size.width + stretched.width_delta).max(0.0);
     metrics.ascent = natural.margin.top + extra_top + stretched.ascent;
     metrics.descent = stretched.descent + extra_bottom + natural.margin.bottom;
+    metrics.italic_correction = stretched.italic_correction;
     if stretched.large {
         metrics.ink_ascent = metrics.ascent;
         metrics.ink_descent = metrics.descent;
@@ -364,6 +366,7 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
             ascent,
             descent,
             width_delta: length - base_advance,
+            italic_correction: 0.0,
             large: false,
             paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
         });
@@ -390,11 +393,35 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
         let min = attribute("minsize").unwrap_or(unstretched).max(0.0);
         let max = attribute("maxsize").unwrap_or(f32::INFINITY).max(min);
         let size = target_size.max(min).min(max).max(display_min);
-        let (choice, length) = match construction.variants.iter().find(|variant| f32::from(variant.advance) * scale >= size) {
+        let base_fits = !large
+            && unstretched > 0.0
+            && size <= unstretched
+            && construction.variants.first().is_none_or(|v| f32::from(v.advance) * scale > unstretched);
+        let (choice, length) = if base_fits {
+            (Choice::Variant(base), unstretched)
+        } else {
+            match construction.variants.iter().find(|variant| f32::from(variant.advance) * scale >= size) {
+                Some(variant) => (Choice::Variant(variant.glyph), f32::from(variant.advance) * scale),
+                None => {
+                    let overlap = f32::from(min_connector_overlap(math.as_bytes()).unwrap_or(0)) * scale;
+                    match assemble(&construction.parts, scale, overlap, size) {
+                        Some((parts, length)) => (Choice::Assembly(parts), length),
+                        None => {
+                            let last = construction.variants.last()?;
+                            (Choice::Variant(last.glyph), f32::from(last.advance) * scale)
+                        }
+                    }
+                }
+            }
+        };
+        let ascent = if target_size == 0.0 { length / 2.0 + axis } else { (target_ascent - axis).max(0.0) * length / target_size + axis };
+        (ascent, length - ascent, choice, length)
+    } else {
+        let (choice, length) = match construction.variants.iter().find(|variant| f32::from(variant.advance) * scale >= display_min) {
             Some(variant) => (Choice::Variant(variant.glyph), f32::from(variant.advance) * scale),
             None => {
                 let overlap = f32::from(min_connector_overlap(math.as_bytes()).unwrap_or(0)) * scale;
-                match assemble(&construction.parts, scale, overlap, size) {
+                match assemble(&construction.parts, scale, overlap, display_min) {
                     Some((parts, length)) => (Choice::Assembly(parts), length),
                     None => {
                         let last = construction.variants.last()?;
@@ -403,22 +430,23 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
                 }
             }
         };
-        let ascent = if target_size == 0.0 { length / 2.0 + axis } else { (target_ascent - axis).max(0.0) * length / target_size + axis };
-        (ascent, length - ascent, choice, length)
-    } else {
-        let variant = construction
-            .variants
-            .iter()
-            .find(|variant| f32::from(variant.advance) * scale >= display_min)
-            .or(construction.variants.last())?;
-        let length = f32::from(variant.advance) * scale;
         let (ascent, descent) = if properties.symmetric {
             (length / 2.0 + axis, length / 2.0 - axis)
         } else {
-            let (_, ink_ascent, ink_descent) = extents(variant.glyph)?;
-            (ink_ascent, ink_descent)
+            match &choice {
+                Choice::Variant(glyph) => {
+                    let (_, ink_ascent, ink_descent) = extents(*glyph)?;
+                    (ink_ascent, ink_descent)
+                }
+                Choice::Assembly(_) => (length / 2.0 + axis, length / 2.0 - axis),
+            }
         };
-        (ascent, descent, Choice::Variant(variant.glyph), length)
+        (ascent, descent, choice, length)
+    };
+
+    let italic_correction = match &choice {
+        Choice::Variant(glyph) => super::types::italic_correction(math.as_bytes(), *glyph).map_or(0.0, |v| f32::from(v) * scale),
+        Choice::Assembly(_) => f32::from(construction.assembly_italic_correction) * scale,
     };
 
     // The glyphs, placed in the border box: the variant's ink centred along the axis, the
@@ -448,6 +476,7 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
         ascent,
         descent,
         width_delta: width - base_advance,
+        italic_correction,
         large,
         paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
     })
@@ -484,19 +513,38 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
     if stretchy.is_empty() {
         return;
     }
-    // An embellished operator that is not the `mo` itself may hold a layout stretched for an
-    // earlier pass: measure it unstretched.
+    let is_display_largeop = |state: &LayoutPassState<'_>, core: NodeId| {
+        let Some(props) = properties(state, core) else { return false };
+        props.largeop
+            && state.nodes[core]
+                .primary_styles()
+                .is_some_and(|s| s.get_font().math_style == style::values::computed::MathStyle::Normal)
+    };
+    // Measure any stretchy display-style largeop first so its displayed height contributes to
+    // siblings' stretch target (MathML Core § 3.2.4.2; WPT stretchy-largeop-with-default-font-1).
+    let saved_stretch = state.math_stretch.take();
     for &(index, core) in &stretchy {
         let id = metrics[index].id;
-        if core != id {
+        if is_display_largeop(state, core) {
+            if core != id {
+                forget_layouts(state, id, core);
+            }
+            metrics[index] = state.measure_math_child(id, Size::NONE);
+        } else if core != id {
+            // An embellished operator that is not the `mo` itself may hold a layout stretched for an
+            // earlier pass: measure it unstretched.
             forget_layouts(state, id, core);
             metrics[index] = state.measure_math_child(id, Size::NONE);
         }
     }
+    state.math_stretch = saved_stretch;
+    let all_stretchy = stretchy.len() == metrics.len();
     let mut ascent = 0.0f32;
     let mut descent = 0.0f32;
     for (index, child) in metrics.iter().enumerate() {
-        if !stretchy.iter().any(|&(i, _)| i == index) {
+        let is_stretchy = stretchy.iter().any(|&(i, _)| i == index);
+        let is_large = stretchy.iter().find(|&&(i, _)| i == index).is_some_and(|&(_, core)| is_display_largeop(state, core));
+        if !is_stretchy || all_stretchy || is_large {
             ascent = ascent.max(child.ink_ascent);
             descent = descent.max(child.ink_descent);
         }

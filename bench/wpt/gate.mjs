@@ -74,8 +74,17 @@ const rel = (f) => { const r = path.relative(process.cwd(), f); return r.startsW
 const writeJson = (f, j) => fs.writeFileSync(f, JSON.stringify(j));
 
 function runRunner(args) {
-  const r = spawnSync(process.execPath, [path.join(HERE, 'run.mjs'), ...args], { stdio: 'inherit' });
-  if (r.status !== 0) throw new Error(`run.mjs exited with ${r.status}`);
+  const SERVER_LOST = 3;
+  const MAX_SERVER_RETRIES = 1;
+  for (let attempt = 0; attempt <= MAX_SERVER_RETRIES; attempt++) {
+    const r = spawnSync(process.execPath, [path.join(HERE, 'run.mjs'), ...args], { stdio: 'inherit' });
+    if (r.status === 0) return;
+    if (r.status === SERVER_LOST && attempt < MAX_SERVER_RETRIES) {
+      console.error(`gate.mjs: WPT server lost (exit ${SERVER_LOST}); retrying on fresh ports (attempt ${attempt + 1}/${1 + MAX_SERVER_RETRIES})`);
+      continue;
+    }
+    throw new Error(`run.mjs exited with ${r.status}`);
+  }
 }
 function gitRevision(dir) {
   const r = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' });

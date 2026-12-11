@@ -129,30 +129,13 @@ impl KeyframePercentage {
     pub fn new(value: f32) -> KeyframePercentage {
         KeyframePercentage(value)
     }
-
-    fn parse(input: &mut Parser) -> Result<KeyframePercentage, ParseError> {
-        let token = input.next()?.clone();
-        match token {
-            Token::Ident(ref identifier) if identifier.as_ref().eq_ignore_ascii_case("from") => {
-                Ok(KeyframePercentage::new(0.))
-            },
-            Token::Ident(ref identifier) if identifier.as_ref().eq_ignore_ascii_case("to") => {
-                Ok(KeyframePercentage::new(1.))
-            },
-            Token::Percentage {
-                unit_value: percentage,
-                ..
-            } if (0. ..=1.).contains(&percentage) => Ok(KeyframePercentage::new(percentage)),
-            _ => Err(ParseError::unexpected_token()),
-        }
-    }
 }
 
 /// A single `<keyframe-selector>`:
 /// `<keyframe-selector> = from | to | <percentage [0,100]> | <timeline-range-name> <percentage>`
 /// It could be a percentage, from/to, or a timeline range name together with a percentage.
 /// https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes
-#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, ToCss, ToShmem)]
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
 pub struct KeyframeSelector {
     /// The named timeline range name component of the selector. If it is omitted, we use
     /// `TimelineRangeName::None`. Note that `TimelineRangeName::Normal` is not used for the
@@ -161,6 +144,24 @@ pub struct KeyframeSelector {
     /// The percentage component of the selector. It is a percentage or a from/to symbol, which is
     /// converted at parse time to percentage.
     pub percentage: KeyframePercentage,
+    /// Preserved calc() percentage when specified as a math function.
+    pub specified: Option<Percentage>,
+}
+
+impl ToCss for KeyframeSelector {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        if !self.range_name.is_none() {
+            self.range_name.to_css(dest)?;
+            dest.write_char(' ')?;
+        }
+        match self.specified {
+            Some(ref p) => p.to_css(dest),
+            None => self.percentage.to_css(dest),
+        }
+    }
 }
 
 impl KeyframeSelector {
@@ -170,38 +171,65 @@ impl KeyframeSelector {
         KeyframeSelector {
             range_name: TimelineRangeName::None,
             percentage,
+            specified: None,
         }
     }
 
     /// Parse a keyframe selector from CSS input.
-    pub fn parse_internal(input: &mut Parser) -> Result<Self, ParseError> {
-        // `from | to | <percentage [0,100]>`
-        if let Ok(percentage) = input.try_parse(KeyframePercentage::parse) {
-            return Ok(Self::from_percentage(percentage));
+    pub fn parse_internal(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if let Ok(keyword) = input.try_parse(|i| {
+            let token = i.next()?;
+            match token {
+                Token::Ident(identifier) if identifier.eq_ignore_ascii_case("from") => Ok(0.),
+                Token::Ident(identifier) if identifier.eq_ignore_ascii_case("to") => Ok(1.),
+                _ => Err(ParseError::unexpected_token()),
+            }
+        }) {
+            return Ok(Self::from_percentage(KeyframePercentage::new(keyword)));
         }
 
-        // We parse the the extension of keyframe selector for scroll-driven animation.
+        // `from | to | <percentage [0,100]>`
+        if let Ok(p) = input.try_parse(|i| {
+            Percentage::parse_with_clamping_mode(
+                context,
+                i,
+                style_traits::values::specified::AllowedNumericType::ZeroToOne,
+            )
+        }) {
+            let value = p.resolve().map(|v| v.clamp(0., 1.)).unwrap_or(0.);
+            return Ok(Self {
+                range_name: TimelineRangeName::None,
+                percentage: KeyframePercentage::new(value),
+                specified: if p.is_calc() { Some(p) } else { None },
+            });
+        }
+
+        // We parse the extension of keyframe selector for scroll-driven animation.
         if !crate::pref!("layout.css.scroll-driven-animations.enabled") {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
         // `<timeline-range-name> <percentage>`
         // Note that <percentage> could be out of [0,100].
+        let range_name = TimelineRangeName::parse(input)?;
+        let p = Percentage::parse(context, input)?;
+        let value = p.resolve().unwrap_or(0.);
         Ok(Self {
-            range_name: TimelineRangeName::parse(input)?,
-            percentage: KeyframePercentage::new(input.expect_percentage()?),
+            range_name,
+            percentage: KeyframePercentage::new(value),
+            specified: if p.is_calc() { Some(p) } else { None },
         })
     }
 }
 
 impl Parse for KeyframeSelector {
-    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        KeyframeSelector::parse_internal(input)
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        KeyframeSelector::parse_internal(context, input)
     }
 }
 
 /// A list of `<keyframe-selector>`s.
-#[derive(Clone, Debug, Eq, PartialEq, ToCss, ToShmem)]
+#[derive(Clone, Debug, PartialEq, ToCss, ToShmem)]
 #[css(comma)]
 pub struct KeyframeSelectors(#[css(iterable)] Vec<KeyframeSelector>);
 
@@ -216,11 +244,35 @@ impl KeyframeSelectors {
         )
     }
 
-    /// Parse the keyframe selectors from CSS input.
-    pub fn parse(input: &mut Parser) -> Result<Self, ParseError> {
+    /// Parse the keyframe selectors from CSS input with an explicit parser context.
+    pub fn parse_with_context(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
         input
-            .parse_comma_separated(KeyframeSelector::parse_internal)
+            .parse_comma_separated(|i| KeyframeSelector::parse_internal(context, i))
             .map(KeyframeSelectors)
+    }
+
+    /// Parse the keyframe selectors from CSS input.
+    #[cfg(feature = "servo")]
+    pub fn parse(input: &mut Parser) -> Result<Self, ParseError> {
+        static DUMMY_URL: std::sync::OnceLock<crate::stylesheets::UrlExtraData> =
+            std::sync::OnceLock::new();
+        let url = DUMMY_URL
+            .get_or_init(|| ::url::Url::parse("about:blank").unwrap().into());
+        let context = ParserContext::new(
+            crate::stylesheets::Origin::Author,
+            url,
+            Some(CssRuleType::Keyframes),
+            ParsingMode::DEFAULT,
+            crate::context::QuirksMode::NoQuirks,
+            Cow::Owned(crate::stylesheets::Namespaces::default()),
+            None,
+            None,
+            Default::default(),
+        );
+        Self::parse_with_context(&context, input)
     }
 }
 
@@ -583,7 +635,7 @@ impl KeyframesAnimation {
             let keyframe = keyframe.read_with(guard);
             for selector in keyframe.selector.0.iter() {
                 let step = KeyframesStep::new(
-                    *selector,
+                    selector.clone(),
                     KeyframesStepValue::Declarations {
                         block: keyframe.block.clone(),
                     },
@@ -676,7 +728,7 @@ impl<'a, 'b, 'i> QualifiedRuleParser<'i> for KeyframeListParser<'a, 'b> {
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Self::Prelude, ParseError> {
         let start_position = input.position();
         let start_location = input.current_source_location();
-        KeyframeSelectors::parse(input).inspect_err(|e| {
+        KeyframeSelectors::parse_with_context(self.context, input).inspect_err(|e| {
             let error = ContextualParseError::InvalidKeyframeRule(
                 input.slice_from(start_position),
                 e.clone(),

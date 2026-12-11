@@ -88,6 +88,16 @@ impl CornerShape {
     pub fn round() -> Self {
         CornerShape::Round
     }
+
+    /// Whether this corner shape is `round` (`round` keyword or `superellipse(1)`).
+    #[inline]
+    pub fn is_round(&self) -> bool {
+        match self {
+            CornerShape::Round => true,
+            CornerShape::Superellipse(SuperellipseArg::Number(n)) => n.resolve() == Some(1.0),
+            _ => false,
+        }
+    }
 }
 
 impl Parse for CornerShape {

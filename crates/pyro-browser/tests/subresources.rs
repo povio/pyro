@@ -160,6 +160,51 @@ fn blob_urls_load_as_scripts_modules_stylesheets_and_frames() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn preload_and_prefetch_blob_revoked_after_insertion_still_load() {
+    let dir = std::env::temp_dir().join(format!("pyro-browser-preload-blob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<!doctype html><html><head></head><body></body></html>").unwrap();
+    let origin = "http://127.0.0.1:1";
+    let mut thread = crate::browser_thread().unwrap();
+    thread
+        .enable_network(pyro_net::NetConfig {
+            static_files: pyro_net::StaticFiles::new(vec![(origin.into(), dir.clone())]).unwrap(),
+            static_direct: true,
+            ..pyro_net::NetConfig::default()
+        })
+        .unwrap();
+    let page = thread.browser.create_page().unwrap();
+    thread.browser.navigate(page, NavigateOpts::address_bar(format!("{origin}/index.html"))).unwrap();
+    settle(&mut thread);
+    eval(
+        &thread,
+        page,
+        "globalThis.blobLog = [];
+         for (const [name, rel, asVal] of [['p', 'preload', 'script'], ['f', 'prefetch', '']]) {
+           const u = URL.createObjectURL(new Blob(['1'], {type: 'text/javascript'}));
+           const l = document.createElement('link');
+           l.rel = rel;
+           if (asVal) l.as = asVal;
+           l.href = u;
+           l.onload = () => blobLog.push(name + ':load');
+           l.onerror = () => blobLog.push(name + ':error');
+           document.head.appendChild(l);
+           URL.revokeObjectURL(u);
+         }
+         1",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    thread.run_until(Some(deadline), |b| {
+        let realm = b.page(page).unwrap().main_frame.main_realm().unwrap();
+        let scope = realm.scope().unwrap();
+        scope.eval("blobLog.length", None, 1).unwrap().to_string().unwrap() == "2"
+    });
+    assert_eq!(eval(&thread, page, "blobLog.sort().join('|')"), "f:load|p:load");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn url_of(thread: &BrowserThread, page: PageId) -> String {
     thread.browser.page(page).unwrap().main_frame.url.clone()
 }

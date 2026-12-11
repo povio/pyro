@@ -47,13 +47,57 @@ struct Sign {
     paint: Option<(parley::FontData, u16, f32)>,
 }
 
+/// Applies OpenType GSUB `rtlm` single substitution to `glyph` (if present) for RTL mirroring.
+fn rtlm_glyph(font_ref: &skrifa::FontRef<'_>, glyph: u16) -> Option<u16> {
+    use skrifa::raw::TableProvider as _;
+    use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
+    use skrifa::raw::types::GlyphId16;
+
+    let gsub = font_ref.gsub().ok()?;
+    let features = gsub.feature_list().ok()?;
+    let lookups = gsub.lookup_list().ok()?;
+    let gid = GlyphId16::new(glyph);
+    let rtlm = skrifa::Tag::new(b"rtlm");
+    for record in features.feature_records() {
+        if record.feature_tag() != rtlm {
+            continue;
+        }
+        let Ok(feature) = record.feature(features.offset_data()) else { continue };
+        for index in feature.lookup_list_indices() {
+            let Ok(lookup) = lookups.lookups().get(usize::from(index.get())) else { continue };
+            let Ok(SubstitutionSubtables::Single(subs)) = lookup.subtables() else { continue };
+            for sub in subs.iter().flatten() {
+                match sub {
+                    SingleSubst::Format1(t) => {
+                        if t.coverage().ok().and_then(|c| c.get(gid)).is_some() {
+                            let mapped = i32::from(glyph) + i32::from(t.delta_glyph_id());
+                            if let Ok(out) = u16::try_from(mapped) {
+                                return Some(out);
+                            }
+                        }
+                    }
+                    SingleSubst::Format2(t) => {
+                        if let Some(idx) = t.coverage().ok().and_then(|c| c.get(gid)) {
+                            if let Some(out) = t.substitute_glyph_ids().get(usize::from(idx)) {
+                                return Some(out.get().to_u16());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Chromium's "shape a stretchy glyph" for U+221A (§ 5.3): the first size variant at least
 /// `target` tall (its advance along the vertical axis); the largest one if there is none, the box
 /// then sized to `target` when the font has an assembly for it.
-fn shape_sign(face: &MathFace, target: f32) -> Sign {
+fn shape_sign(face: &MathFace, target: f32, rtl: bool) -> Sign {
     let Some(font_ref) = face.font_ref() else { return Sign::default() };
     let Some(scale) = face.scale(&font_ref) else { return Sign::default() };
     let Some(base) = face.glyph(&font_ref, '\u{221A}') else { return Sign::default() };
+    let base = if rtl { rtlm_glyph(&font_ref, base).unwrap_or(base) } else { base };
     let mut chosen = base;
     let mut assembly_bottom = None;
     if let Some(math) = font_ref.table_data(skrifa::Tag::new(b"MATH")) {
@@ -98,7 +142,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
     // The radicand, a row.
     let base = row::layout_row_with_spacing(state, ctx, radicand);
     let base_height = base.ascent + base.descent;
-    let sign = MathFace::of(state, node_id).map(|face| shape_sign(&face, rule + gap + base_height)).unwrap_or_default();
+    let sign = MathFace::of(state, node_id).map(|face| shape_sign(&face, rule + gap + base_height, ctx.rtl)).unwrap_or_default();
 
     // § 3.3.3.2: the radical (sign and radicand) `B`.
     let b_ascent = base.ascent.max(base.ascent + gap + rule + extra);

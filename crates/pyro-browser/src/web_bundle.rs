@@ -124,6 +124,7 @@ impl Browser {
             accept_signature: None,
             ch_width: None,
             integrity: None,
+            initiator_url: None,
         };
         if let Some(cancel) = self.fetch_document_resource(page, &loader, request, Box::new(finish)) {
             cancel.disarm();

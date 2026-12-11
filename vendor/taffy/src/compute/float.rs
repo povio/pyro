@@ -429,6 +429,15 @@ impl FloatContext {
             .min_by(|a, b| a.total_cmp(b))
     }
 
+    /// Returns the earliest exclusion edge (`top` or `bottom`) strictly below `y`.
+    pub fn next_exclusion_boundary_y(&self, y: f32) -> Option<f32> {
+        self.exclusions
+            .iter()
+            .flat_map(|ex| [ex.top, ex.bottom])
+            .filter(|&b| b > y)
+            .min_by(|a, b| a.total_cmp(b))
+    }
+
     /// pyro: the lowest `bottom > y` among full-width (`WrapFlow::Clear`) exclusions overlapping `[y, y + height.max(0.001))`.
     pub fn next_clear_exclusion_end_y(&self, y: f32, height: f32) -> Option<f32> {
         let end_y = y + height.max(0.001);

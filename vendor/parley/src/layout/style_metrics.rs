@@ -117,6 +117,8 @@ pub(crate) struct StyleMetrics {
     /// pyro: [`Self::over`] and [`Self::under`] before annotations grew them (see
     /// `LineMetrics::annotation_overflow`).
     pub(crate) bare: [f32; 2],
+    /// pyro: whether this style belongs to a `display: contents` element.
+    pub(crate) is_contents: bool,
 }
 
 /// Resolve the [`StyleMetrics`] of every style in `styles`, in table order.
@@ -180,6 +182,7 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
         let mut metrics = StyleMetrics::from_font(&font_metrics, line_height, quantum);
         metrics.font_size = style.font_size;
         metrics.font = Some(font_metrics);
+        metrics.is_contents = style.is_contents;
         // pyro: the ideographic boxes: the font's `BASE` table, else derived from the em box as
         // Blink derives them (the em box sits on the descent; the face box is 5% of the em in).
         {
@@ -296,6 +299,7 @@ pub(crate) fn scale_style_metrics<B: Brush>(
         let mut metrics = StyleMetrics::from_font(&font, line_height, quantum);
         metrics.font = Some(font);
         metrics.font_size = font_size;
+        metrics.is_contents = base.is_contents;
         metrics.ideographic = base.ideographic.map(|value| value * scale);
         metrics.named = base.named.map(|value| value * scale);
         // A side `text-box-trim` trims stays trimmed (to its scaled edge).
@@ -470,6 +474,7 @@ impl StyleMetrics {
             font: None,
             annotation: [0.; 2],
             bare: [box_metrics.over, box_metrics.under],
+            is_contents: false,
         }
     }
 }

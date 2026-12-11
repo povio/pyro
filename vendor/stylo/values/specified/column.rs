@@ -68,6 +68,7 @@ pub type ColumnCount = GenericColumnCount<PositiveInteger>;
 #[repr(u8)]
 pub enum ColumnFill {
     Balance,
+    BalanceAll,
     Auto,
 }
 
@@ -124,4 +125,5 @@ pub enum ColumnWrap {
 pub enum ColumnSpan {
     None,
     All,
+    Auto,
 }

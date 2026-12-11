@@ -511,6 +511,7 @@ fn line_pieces(
     scale: f64,
     ranges: &[(usize, usize, usize)],
     cache: &mut HighlightCache,
+    cut: Option<crate::text::TextCut>,
 ) -> SmallVec<[Piece; 4]> {
     let mut pieces: SmallVec<[Piece; 4]> = SmallVec::new();
     let metrics = line.metrics();
@@ -589,6 +590,16 @@ fn line_pieces(
             .flatten();
         let mut pen = glyph_run.offset();
         for (atom_idx, (text, count, advance)) in atom_advs.into_iter().enumerate() {
+            let kept = cut.is_none_or(|cut| match cut.split {
+                Some(split) => (text.start < split) == cut.keep_left,
+                None if cut.keep_left => pen + advance <= cut.edge + 1.0 / 128.0,
+                None => pen >= cut.edge - 1.0 / 128.0,
+            });
+            if !kept {
+                prev_selected = None;
+                pen += advance;
+                continue;
+            }
             let trailing_ls = if is_spaced(&text, count, advance) {
                 if last_spaced == Some(atom_idx) {
                     (ls - trim).max(0.0)
@@ -693,6 +704,7 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
     context: &mut DrawTextContext,
     // pyro: how the runs of a vertical line sit in it (lines turned by `line_transform`).
     vertical: impl Fn(&parley::Line<'_, TextBrush>) -> Option<crate::text::VerticalLine>,
+    cut_of: impl Fn(usize, &parley::Line<'_, TextBrush>) -> Option<crate::text::TextCut>,
 ) {
     let scale = options.scale;
     let shift = context.text_shift;
@@ -703,12 +715,14 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
     for (index, line) in layout.lines().enumerate() {
         let transform = line_transform(index);
         let turned = vertical(&line);
+        let cut = cut_of(index, &line);
         let [a, b, c, d, tx, ty] = transform.as_coeffs();
         let translation_only = (a, b, c, d) == (1.0, 0.0, 0.0, 1.0);
         let axis_aligned = (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0);
-        let pieces = line_pieces(doc, &line, text, scale, ranges, &mut cache);
+        let pieces = line_pieces(doc, &line, text, scale, ranges, &mut cache, cut);
         if pieces.is_empty() {
             context.highlights = std::mem::take(&mut cache);
+            context.cut = cut;
             stroke_text(
                 scene,
                 std::iter::once(line),
@@ -721,6 +735,7 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
                 turned,
                 Some(layout),
             );
+            context.cut = None;
             cache = std::mem::take(&mut context.highlights);
             continue;
         }
@@ -758,10 +773,17 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
         // (Its content: without the white space hanging at its end, the left in a right-to-left
         // line.)
         let hang = metrics.hanging_advance;
-        let (line_start, line_end) = match line.is_rtl() {
+        let (mut line_start, mut line_end) = match line.is_rtl() {
             true => (metrics.inline_min_coord + hang, metrics.inline_min_coord + metrics.advance),
             false => (metrics.inline_min_coord, metrics.inline_min_coord + metrics.advance - hang),
         };
+        if let Some(cut) = cut {
+            if cut.keep_left {
+                line_end = line_end.min(cut.edge);
+            } else {
+                line_start = line_start.max(cut.edge);
+            }
+        }
         let clips: SmallVec<[Rect; 4]> = pieces
             .iter()
             .zip(&rects)
@@ -876,6 +898,7 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
             if leads { &mut before } else { &mut after }.extend(gap.path_elements(0.1));
         }
         context.highlights = std::mem::take(&mut cache);
+        context.cut = cut;
         let mut masks: SmallVec<[u32; 4]> = sorted.iter().map(|(_, mask)| *mask).collect();
         masks.sort_unstable();
         masks.dedup();
@@ -1015,6 +1038,7 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
             }
             context.highlighting = false;
         }
+        context.cut = None;
         cache = std::mem::take(&mut context.highlights);
     }
     context.highlights = cache;

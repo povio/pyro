@@ -90,9 +90,16 @@ pub(crate) enum PartProbe {
 
 /// `BodyPart::enough` for a media resource.
 pub(crate) fn prefix_enough(prefix: &[u8], total: Option<u64>) -> bool {
+    if prefix.len() < PREFIX_MIN {
+        return false;
+    }
+    // A WAV header's `fmt ` + `data` chunks already establish exact duration from the prefix.
+    if wav(prefix, Body::Prefix(total)).is_ok_and(|info| info.duration.is_finite()) {
+        return true;
+    }
     // A body of known length that fits is read whole, so durations that
     // need its end stay exact.
-    if total.is_some_and(|t| t <= PREFIX_LIMIT as u64) || prefix.len() < PREFIX_MIN {
+    if total.is_some_and(|t| t <= PREFIX_LIMIT as u64) {
         return false;
     }
     !iso_bmff(prefix, false) || moov_extent(prefix) != Moov::Cut

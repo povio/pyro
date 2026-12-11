@@ -1579,10 +1579,15 @@ export class Page extends Scope {
     });
     on('Network.webSocketFrameSent', (p) => this._sockets.get(p.requestId)?._frame('framesent', p.response));
     on('Network.webSocketFrameReceived', (p) => this._sockets.get(p.requestId)?._frame('framereceived', p.response));
-    on('Network.webSocketFrameError', (p) => this._sockets.get(p.requestId)?._error(p.errorMessage));
+    on('Network.webSocketFrameError', (p) => {
+      const ws = this._sockets.get(p.requestId);
+      if (ws && ws._markNotified()) this._events.emit('websocket', ws);
+      ws?._error(p.errorMessage);
+    });
     on('Network.webSocketClosed', (p) => {
       const ws = this._sockets.get(p.requestId);
       this._sockets.delete(p.requestId);
+      if (ws && ws._markNotified()) this._events.emit('websocket', ws);
       ws?._closed();
     });
     on('Runtime.consoleAPICalled', (p) => {
@@ -2197,11 +2202,17 @@ export class Page extends Scope {
   async evaluate<R, Arg>(pageFunction: PageFunction<Arg, R>, arg?: Arg): Promise<R> {
     const fn = pageFunction as string | ((arg: unknown) => unknown);
     if (hasHandles(arg)) return this._callOn(null, fn, arg, true) as Promise<R>;
-    if (typeof fn === 'string') {
-      const r = await this._run('page.evaluate', [{ eval: { expression: fn, as: 'v', timeout: this._timeout() } }]);
-      return r.reads.v;
+    const expression =
+      typeof fn === 'string'
+        ? fn
+        : arg === undefined
+          ? `(${fn.toString()}\n)()`
+          : `(${fn.toString()}\n)(${JSON.stringify(arg)})`;
+    const r = await this._send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) {
+      throw new Error(`page.evaluate: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
     }
-    return this._call('page.evaluate', fn.toString(), { arg });
+    return valueOf(r.result) as R;
   }
   evaluateHandle<R, Arg>(pageFunction: PageFunction<Arg, R>, arg: Arg): Promise<SmartHandle<R>>;
   evaluateHandle<R>(pageFunction: PageFunction<void, R>, arg?: any): Promise<SmartHandle<R>>;

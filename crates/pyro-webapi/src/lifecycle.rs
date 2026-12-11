@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use pyro_dom::NodeId;
-use pyro_js::{JsError, JsException, Persistent, RealmId, Scope};
+use pyro_js::{JsError, JsException, JsResult, Persistent, RealmId, Scope, Value};
 
 use crate::event::{EventCore, EventData, EventInterface};
 use crate::page::PageDom;
@@ -89,7 +89,10 @@ fn autofocus_top_page_of(page: &Rc<PageDom>, doc: NodeId) -> Option<Rc<PageDom>>
     if !owner.is_nested_frame() {
         return Some(owner);
     }
-    (!page.is_nested_frame() && owner.origin_key() == page.origin_key()).then(|| page.clone())
+    (!page.is_nested_frame()
+        && (owner.origin_key() == page.origin_key()
+            || crate::permissions_policy::feature_delegated(&owner, "focus-without-user-activation")))
+        .then(|| page.clone())
 }
 
 /// The last of HTML's dialog focusing steps: the dialog's top-level document (when same origin)
@@ -184,15 +187,21 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
     }
     // HTML "flush autofocus candidates": a candidate whose node document now belongs to another
     // top-level browsing context's document is skipped (a child frame of this page's is fine,
-    // provided every ancestor up to the top-level document is same-origin).
+    // provided every ancestor up to the top-level document is same-origin, or Permissions Policy
+    // explicitly delegated `focus-without-user-activation` to the frame).
     if !Rc::ptr_eq(&owner, page)
-        && (!owner.is_nested_frame() || !owner.hooks().is_none_or(|h| h.autofocus_same_origin_ancestors()))
+        && (!owner.is_nested_frame()
+            || (!owner.hooks().is_none_or(|h| h.autofocus_same_origin_ancestors())
+                && !crate::permissions_policy::feature_delegated(&owner, "focus-without-user-activation")))
     {
+        return None;
+    }
+    if !crate::input::allow_focus_steps(&owner) {
         return None;
     }
     let target = {
         let layout = owner.layout();
-        let dom = page.dom.borrow();
+        let dom = owner.dom.borrow();
         if !dom.is_connected(el).unwrap_or(false)
             || owner.had_url_target.get()
             || dom.url_target_element(doc).is_some()
@@ -237,13 +246,18 @@ pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
     fire_svg_load_events(page, doc);
     if let Some(w) = window_key(page, doc) {
         page.note_timing(|t| &mut t.load_start);
-        let ev = EventCore::trusted(page, EventInterface::Event, "load", false, false);
-        // While the window's `load` runs: a frame of this document's own iframe re-inserted now
-        // stays on its initial document (pyro-browser `FrameHost::connected`, as in Chrome).
-        let outer = page.dispatching_load.replace(true);
-        fire_for_document(page, w, doc, &ev);
-        page.dispatching_load.set(outer);
+        if !crate::target::unheard(page, "load") {
+            let ev = EventCore::trusted(page, EventInterface::Event, "load", false, false);
+            // While the window's `load` runs: a frame of this document's own iframe re-inserted now
+            // stays on its initial document (pyro-browser `FrameHost::connected`, as in Chrome).
+            let outer = page.dispatching_load.replace(true);
+            fire_for_document(page, w, doc, &ev);
+            page.dispatching_load.set(outer);
+        }
         page.note_timing(|t| &mut t.load_end);
+    }
+    if doc == page.document() {
+        page.mark_load_complete();
     }
 }
 
@@ -301,7 +315,9 @@ pub fn finish_load(page: &Rc<PageDom>, doc: NodeId) {
         }
     }
     if let Some(w) = window_key(page, doc) {
-        fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));
+        if !crate::target::unheard(page, "pageshow") {
+            fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));
+        }
         // The SMIL clock of the document started with `load`: its animations begin.
         if doc == page.document() {
             crate::smil::start(page);
@@ -350,6 +366,11 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
         return;
     };
     let doc = page.document();
+    if let Some(realm) = page.main_world_realm() {
+        if let Ok(s) = realm.scope() {
+            crate::view_transition::skip_all_for_bfcache(&s, page);
+        }
+    }
     if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
         fire_for_document(page, window, doc, &page_transition_event_persisted(page, "pagehide", true));
     }
@@ -361,14 +382,21 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
     if !was_hidden && listens {
         crate::input::fire_simple(page, doc, "visibilitychange", true, false);
     }
+    crate::fetch_later::flush(page);
+    crate::webtransport::close_for_bfcache(page);
 }
 
 /// HTML "reactivate" when restoring a document from BFCache: transitions visibility to `"visible"`
-/// with `visibilitychange` and fires `pageshow` (`persisted: true`) at the Window.
+/// with `visibilitychange`, resets reveal state so the next rendering update fires `pagereveal`,
+/// fires `pageshow` (`persisted: true`) at the Window, and records `back-forward-cache-restoration`.
 pub fn restore_from_bfcache(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
+    let restoration_start = crate::event::page_now_ms(page);
+    let new_nav_id = page.timeline().allocate_navigation_id();
+    page.timeline().adopt_navigation_id(new_nav_id);
+    page.revealed.set(false);
     let was_hidden = page.is_hidden();
     page.set_hidden(false);
     if page.scripting_disabled() {
@@ -382,8 +410,17 @@ pub fn restore_from_bfcache(page: &Rc<PageDom>) {
     if was_hidden && listens {
         crate::input::fire_simple(page, doc, "visibilitychange", true, false);
     }
+    let pageshow_start = crate::event::page_now_ms(page).max(restoration_start + 0.1);
     if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
         fire_for_document(page, window, doc, &page_transition_event_persisted(page, "pageshow", true));
+    }
+    let pageshow_end = crate::event::page_now_ms(page).max(pageshow_start);
+    crate::perf::timeline::report_bfcache_restoration(page, restoration_start, pageshow_start, pageshow_end);
+    for task in page.take_bfcache_deferred() {
+        task();
+    }
+    for task in page.bfcache_gate().take_deferred() {
+        task();
     }
 }
 
@@ -393,7 +430,7 @@ pub fn restore_from_bfcache(page: &Rc<PageDom>) {
 /// event or set `returnValue`). There is nobody to answer one, and Chrome
 /// shows none without a user gesture, so the embedder navigates either way.
 pub fn before_unload(page: &Rc<PageDom>) -> bool {
-    if page.is_disposed() || page.scripting_disabled() {
+    if page.is_disposed() || page.scripting_disabled() || page.is_document_pip() {
         return false;
     }
     let Some(window) = page.window_target() else { return false };
@@ -402,10 +439,20 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
     }
     let ev = EventCore::trusted(page, EventInterface::BeforeUnloadEvent, "beforeunload", false, true);
     page.enter_before_unload();
+    page.enter_ignore_opens_during_unload();
     let canceled = !fire_for_document(page, window, page.document(), &ev);
+    page.leave_ignore_opens_during_unload();
     page.leave_before_unload();
     let asked = ev.fields.borrow().data.as_deref().is_some_and(|text| !text.is_empty());
     canceled || asked
+}
+
+/// Aborts active document-owned network loads (`EventSource`, `XMLHttpRequest`, `fetch()`),
+/// used by `window.stop()` and by `document.open()` when an ongoing navigation is aborted.
+pub fn stop_document_loads(page: &Rc<PageDom>) {
+    crate::event_source::stop_document(page);
+    crate::xhr::stop_document(page);
+    crate::fetch::stop_document(page);
 }
 
 /// HTML "unload" of a document being navigated away from or closed, as
@@ -415,11 +462,17 @@ pub fn before_unload(page: &Rc<PageDom>) -> bool {
 /// `unload` at the Window (`pagehide` and `unload` with the document as
 /// their target). Runs once per document. Documents without listeners for
 /// any of them only get the flag set: no event is made.
-/// The embedder calls it for a navigable's descendants first, and keeps
+/// The embedder calls it for a navigable before its descendants, and keeps
 /// the network running afterwards, so keepalive requests made by the
 /// listeners (`sendBeacon`, `fetch(.., {keepalive})`) go out.
 pub fn unload(page: &Rc<PageDom>) {
-    unload_document(page, true);
+    unload_document(page, crate::permissions_policy::unload_allowed(page), false);
+}
+
+/// Finishes unloading a document whose `pagehide` and `visibilitychange` already ran while
+/// attempting BFCache entry (after `pagehide`, a blocking feature remained open).
+pub fn unload_after_bfcache_pagehide(page: &Rc<PageDom>) {
+    unload_document(page, crate::permissions_policy::unload_allowed(page), true);
 }
 
 /// HTML "prerendering navigable activation" at one document of the activated tree: it is no longer
@@ -474,15 +527,17 @@ pub fn set_window_hidden(page: &Rc<PageDom>, hidden: bool) {
 /// permissions policy allows `unload`; never its descendants). HTML's "destroy a child navigable"
 /// fires none of them; pyro follows Chrome.
 pub fn removed(page: &Rc<PageDom>, fire_unload: bool) {
-    unload_document(page, fire_unload);
+    unload_document(page, fire_unload, false);
 }
 
-fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
+fn unload_document(page: &Rc<PageDom>, fire_unload: bool, pagehide_already_fired: bool) {
     // Once per document, marked before any listener runs: one that removes an ancestor frame unloads
     // that frame's documents, this one among them, which must not get its events again.
     if page.is_disposed() || page.is_unloaded() || !page.start_unloading() {
         return;
     }
+    crate::window::abort_orientation_lock(page);
+    crate::pip::unload_document(page);
     // A document that is going away shows no payment sheet (the top-level page's other frames may show theirs).
     crate::payment::release_document(page);
     let window = page.window_target().filter(|_| !page.scripting_disabled());
@@ -492,24 +547,29 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
         Ok(dom) => (dom.has_listeners(window), dom.node_key(doc).is_some_and(|key| dom.has_listeners(key))),
         Err(_) => (false, false),
     };
-    if listens(page).0 {
-        fire_for_document(page, window, doc, &page_transition_event(page, "pagehide"));
-    }
-    // A minimized window's document is hidden already: the state does not change, so no event.
-    let was_hidden = page.is_hidden();
-    page.set_hidden(true);
-    let (window_listens, document_listens) = listens(page);
-    if !was_hidden && (document_listens || window_listens) {
-        crate::input::fire_simple(page, doc, "visibilitychange", true, false);
+    page.enter_ignore_opens_during_unload();
+    if !pagehide_already_fired {
+        if listens(page).0 {
+            fire_for_document(page, window, doc, &page_transition_event(page, "pagehide"));
+        }
+        // A minimized window's document is hidden already: the state does not change, so no event.
+        let was_hidden = page.is_hidden();
+        page.set_hidden(true);
+        let (window_listens, document_listens) = listens(page);
+        if !was_hidden && (document_listens || window_listens) {
+            crate::input::fire_simple(page, doc, "visibilitychange", true, false);
+        }
     }
     // A listener may have added an `unload` one: look again.
     if fire_unload && page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
         let ev = EventCore::trusted(page, EventInterface::Event, "unload", false, false);
         fire_for_document(page, window, doc, &ev);
     }
+    page.leave_ignore_opens_during_unload();
     // The document is no longer fully active: its deferred fetches go out now, those its
     // `pagehide` and `unload` listeners queued included (Fetch "process deferred fetches").
     crate::fetch_later::flush(page);
+    crate::webtransport::close_for_bfcache(page);
 }
 
 fn window_key(page: &PageDom, _doc: NodeId) -> Option<pyro_dom::events::TargetKey> {
@@ -622,16 +682,19 @@ pub fn reveal(page: &Rc<PageDom>, scope: &Scope<'_>) {
     if let Some(transition) = transition {
         crate::view_transition::reveal_done(scope, page, &transition);
     }
+    page.clear_crossdoc_if_done();
 }
 
-/// Whether the document is still to be revealed and its Window listens for `pagereveal`: the
-/// embedder then asks for a rendering opportunity once the document has loaded, so a document that
-/// never requests an animation frame is revealed too.
+/// Whether the document is still to be revealed and its Window listens for `pagereveal` (or
+/// holds an inbound transition / cross-document navigation state): the embedder then asks for a
+/// rendering opportunity once the document has loaded, so a document that never requests an
+/// animation frame is revealed too.
 pub fn reveal_pending(page: &PageDom) -> bool {
     !page.revealed.get()
         && !page.is_prerendering()
         && !page.is_disposed()
         && (page.has_inbound_transition()
+            || page.has_crossdoc_navigation()
             || page.window_target().is_some_and(|w| page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(w))))
 }
 
@@ -757,8 +820,10 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
     crate::fetch::cancel_realm(page, realm);
     crate::websocket::cancel_realm(realm);
     crate::webtransport::cancel_realm(realm);
+    crate::direct_sockets::cancel_realm(realm);
     crate::cookie_store::events::detach(page, realm);
-    crate::xhr::cancel_realm(page, realm);
+    crate::dbsc_observer::cancel_realm(page, realm);
+    crate::xhr::detach_realm(page, realm);
     crate::file_reader::cancel_realm(page, realm);
     crate::mutation_observer::cancel_realm(page, realm);
     crate::intersection_observer::cancel_realm(page, realm);
@@ -781,4 +846,59 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
 /// script-created parser (`PageHooks::written_script_queued`).
 pub fn written_script_fetched(page: &Rc<PageDom>, node: NodeId, url: &str, source: Result<String, String>) {
     crate::html::written_script_fetched(page, node, url, source);
+}
+
+/// Defers `work` behind a Promise until `page` leaves prerendering (`PageDom::when_activated`);
+/// runs `work` synchronously when `page` is not prerendering.
+pub(crate) fn defer_until_activated<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    work: impl for<'a> FnOnce(&Scope<'a>, &Rc<PageDom>) -> JsResult<Value<'a>> + 'static,
+) -> JsResult<Value<'s>> {
+    if !page.is_prerendering() {
+        return work(s, page);
+    }
+    let deferred = s.deferred()?;
+    let promise = deferred.promise.get(s);
+    let realm = s.realm().downgrade();
+    let weak = Rc::downgrade(page);
+    if let Some(immediate) = page.when_activated(Box::new(move || {
+        let Some(realm) = realm.upgrade() else { return };
+        let Ok(s) = realm.scope() else { return };
+        let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
+        match work(&s, &page) {
+            Ok(v) => {
+                let _ = deferred.resolve(&s, v);
+            }
+            Err(e) => {
+                let err = e.to_value(&s);
+                let _ = deferred.reject(&s, err);
+            }
+        }
+    })) {
+        immediate();
+    }
+    Ok(promise)
+}
+
+/// Defers JS zero-arg `callback` via [`defer_until_activated`] when `page` is prerendering.
+pub(crate) fn defer_js_until_activated<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    callback: Value<'s>,
+) -> JsResult<Value<'s>> {
+    let Some(cb) = callback.as_object() else {
+        return Err(JsError::Type("expected callback".into()));
+    };
+    if !page.is_prerendering() {
+        return cb.call(None, &[]);
+    }
+    let persisted = pyro_js::Persistent::new(s, callback);
+    defer_until_activated(s, page, move |s, _| {
+        let _keep = &persisted;
+        let Some(cb) = persisted.get(s).as_object() else {
+            return Ok(s.undefined());
+        };
+        cb.call(None, &[])
+    })
 }

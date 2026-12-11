@@ -180,6 +180,114 @@ fn webp(b: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// Extracts the last complete `image/*` part `(mime, payload)` from a
+/// `multipart/x-mixed-replace` body using `boundary` (or a leading `--...` line).
+pub fn unwrap_multipart_x_mixed_replace(boundary: Option<&str>, body: &[u8]) -> Option<(String, Vec<u8>)> {
+    let boundary = boundary.map(str::trim).filter(|b| !b.is_empty()).map(str::as_bytes).or_else(|| {
+        let rest = body.trim_ascii_start().strip_prefix(b"--")?;
+        let end = rest.iter().position(|&b| matches!(b, b'\r' | b'\n' | b' ' | b'\t')).unwrap_or(rest.len());
+        let token = rest[..end].strip_suffix(b"--").unwrap_or(&rest[..end]);
+        (!token.is_empty()).then_some(token)
+    })?;
+    let mut delim = Vec::with_capacity(boundary.len() + 2);
+    delim.extend_from_slice(b"--");
+    delim.extend_from_slice(boundary);
+
+    let find_bytes = |haystack: &[u8], needle: &[u8]| -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    };
+    let find_header_end = |slice: &[u8]| -> Option<(usize, usize)> {
+        let crlf = find_bytes(slice, b"\r\n\r\n").map(|p| (p, 4));
+        let lf = find_bytes(slice, b"\n\n").map(|p| (p, 2));
+        match (crlf, lf) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    };
+
+    let mut pos = 0usize;
+    while pos < body.len() && matches!(body[pos], b'\r' | b'\n' | b' ' | b'\t') {
+        pos += 1;
+    }
+    if body[pos..].starts_with(&delim) {
+        pos += delim.len();
+    } else if find_header_end(&body[pos..]).is_some_and(|(hdr_end, _)| {
+        let hdr = &body[pos..pos + hdr_end];
+        hdr.split(|&b| b == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(colon) = line.iter().position(|&b| b == b':') else { return false };
+            line[..colon].trim_ascii().eq_ignore_ascii_case(b"content-type")
+        })
+    }) {
+        // Some servers (including WPT multipart-image.py) omit the initial `--boundary`.
+    } else {
+        let first = find_bytes(body, &delim)?;
+        pos = first + delim.len();
+    }
+
+    let mut last_valid: Option<(String, Vec<u8>)> = None;
+    while pos < body.len() {
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let Some((hdr_len, sep_len)) = find_header_end(&body[pos..]) else { break };
+        let hdr = &body[pos..pos + hdr_len];
+        let mut part_mime = String::new();
+        for line in hdr.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(colon) = line.iter().position(|&b| b == b':') {
+                if line[..colon].trim_ascii().eq_ignore_ascii_case(b"content-type") {
+                    if let Ok(val) = std::str::from_utf8(line[colon + 1..].trim_ascii()) {
+                        part_mime = val.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                    }
+                }
+            }
+        }
+        let payload_start = pos + hdr_len + sep_len;
+        if payload_start > body.len() {
+            break;
+        }
+        let (end, next_pos, terminated) = match find_bytes(&body[payload_start..], &delim) {
+            Some(rel) => (payload_start + rel, payload_start + rel + delim.len(), true),
+            None => (body.len(), body.len(), false),
+        };
+        let mut payload = &body[payload_start..end];
+        if terminated {
+            if let Some(stripped) = payload.strip_suffix(b"\r\n") {
+                if dimensions(payload).is_none() || dimensions(stripped).is_some() || part_mime == "image/svg+xml" {
+                    payload = stripped;
+                }
+            } else if let Some(stripped) = payload.strip_suffix(b"\n") {
+                if dimensions(payload).is_none() || dimensions(stripped).is_some() || part_mime == "image/svg+xml" {
+                    payload = stripped;
+                }
+            }
+        }
+        if !payload.is_empty()
+            && (part_mime.starts_with("image/") || (part_mime.is_empty() && dimensions(payload).is_some()))
+        {
+            let is_known_raster = matches!(
+                part_mime.as_str(),
+                "image/png" | "image/gif" | "image/jpeg" | "image/webp" | "image/bmp" | "image/jxl"
+            );
+            if !is_known_raster || dimensions(payload).is_some() {
+                last_valid = Some((part_mime, payload.to_vec()));
+            }
+        }
+        pos = next_pos;
+        if !terminated {
+            break;
+        }
+    }
+    last_valid
+}
+
 #[cfg(test)]
 mod tests {
     use super::dimensions;
@@ -237,5 +345,39 @@ mod tests {
         assert_eq!(dimensions(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0"), None);
         assert_eq!(dimensions(b"GIF89a\0\0\0\0"), None, "zero-size images are broken");
         assert_eq!(dimensions(&[0xff, 0xd8, 0xff, 0xda, 0, 2]), None, "scan before any SOF");
+    }
+
+    #[test]
+    fn unwraps_multipart_x_mixed_replace_with_or_without_leading_boundary() {
+        let png1 = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0,
+        ];
+        let mut png2 = png1.clone();
+        png2[19] = 16;
+        png2[23] = 16;
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"Content-Type: image/png\r\n\r\n");
+        body.extend_from_slice(&png1);
+        body.extend_from_slice(b"--cutHere");
+        body.extend_from_slice(b"Content-Type: image/png\r\n\r\n");
+        body.extend_from_slice(&png2);
+        body.extend_from_slice(b"--cutHere");
+        assert_eq!(
+            super::unwrap_multipart_x_mixed_replace(Some("cutHere"), &body),
+            Some(("image/png".to_owned(), png2.clone()))
+        );
+
+        let mut rfc = Vec::new();
+        rfc.extend_from_slice(b"--b1\r\nContent-Type: image/png\r\n\r\n");
+        rfc.extend_from_slice(&png1);
+        rfc.extend_from_slice(b"\r\n--b1\r\nContent-Type: image/png\r\n\r\n");
+        rfc.extend_from_slice(&png2);
+        rfc.extend_from_slice(b"\r\n--b1--\r\n");
+        assert_eq!(
+            super::unwrap_multipart_x_mixed_replace(Some("b1"), &rfc),
+            Some(("image/png".to_owned(), png2))
+        );
     }
 }

@@ -668,11 +668,12 @@ impl LonghandId {
     /// Returns whether this property is animatable in a discrete way.
     #[inline]
     pub fn is_discrete_animatable(self) -> bool {
-        // `display` and `content-visibility` are discrete but have a custom Animate impl, so
+        // `display`, `content-visibility` and `overlay` are discrete but have a custom Animate impl, so
         // they are not in the set.
         LonghandIdSet::discrete_animatable().contains(self)
             || self == LonghandId::Display
             || self == LonghandId::ContentVisibility
+            || self == LonghandId::Overlay
     }
 
     /// Converts from a LonghandId to an adequate NonCustomCSSPropertyId.
@@ -811,6 +812,10 @@ fn parse_non_custom_property_declaration_value_into(
             cssparser::Token::Ident(ident) => {
                 if let Ok(wk) = CSSWideKeyword::from_ident(ident)
                     && input.expect_exhausted().is_ok()
+                    && !matches!(
+                        context.property_declaration_context.property_id(),
+                        Some(PropertyIdRef::NonCustom(id)) if id == LonghandId::PageOrientation.into()
+                    )
                 {
                     parsed_wide_keyword(declarations, wk);
                     let _ = input.seen_arbitrary_substitution_functions();

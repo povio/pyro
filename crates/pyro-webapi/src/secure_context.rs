@@ -9,7 +9,6 @@ use crate::page::PageDom;
 /// Interface objects on the global that exist only in a secure context.
 const GLOBALS: &[&str] = &[
     "LockManager",
-    "GamepadEvent",
     "SubtleCrypto",
     "CryptoKey",
     "Lock",
@@ -17,7 +16,7 @@ const GLOBALS: &[&str] = &[
     "FontData", "queryLocalFonts",
     "DocumentPictureInPicture", "DocumentPictureInPictureEvent", "documentPictureInPicture",
     "MediaKeySystemAccess", "MediaKeys", "MediaKeySession", "MediaKeyStatusMap", "MediaKeyMessageEvent",
-    "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent",
+    "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent", "MerchantValidationEvent",
     "Credential",
     "DigitalCredential",
     "CredentialsContainer",
@@ -48,17 +47,39 @@ const GLOBALS: &[&str] = &[
     "showOpenFilePicker",
     "showSaveFilePicker",
     "showDirectoryPicker",
+    "getScreenDetails",
+    "minimize",
+    "maximize",
+    "restore",
+    "setResizable",
+    "subApps",
+    "SubApps",
+    "ScreenDetails",
+    "ScreenDetailed",
     "Serial",
     "SerialPort",
     "HID",
+    "HIDDevice",
+    "HIDConnectionEvent",
+    "HIDInputReportEvent",
     "NavigatorManagedData",
     "PushManager",
+    "pushManager",
     "PushSubscription",
     "PushSubscriptionOptions",
     "PaymentManager",
     "LanguageModel",
     "Summarizer",
     "Translator",
+    "SpeechRecognition",
+    "SpeechRecognitionErrorEvent",
+    "SpeechRecognitionAlternative",
+    "SpeechRecognitionResult",
+    "SpeechRecognitionResultList",
+    "SpeechRecognitionEvent",
+    "SpeechRecognitionPhrase",
+    "NDEFMessage", "NDEFRecord", "NDEFReader", "NDEFReadingEvent",
+    "FaceDetector", "BarcodeDetector", "TextDetector",
     "AudioPlaybackStats",
     "FetchLaterResult",
     "ML",
@@ -70,6 +91,8 @@ const GLOBALS: &[&str] = &[
     "PressureObserver",
     "PressureRecord",
     "Keyboard",
+    "ClipboardItem",
+    "Clipboard",
     "VirtualKeyboard",
     "Presentation", "PresentationRequest", "PresentationAvailability", "PresentationConnection", "PresentationConnectionAvailableEvent", "PresentationConnectionCloseEvent", "PresentationReceiver", "PresentationConnectionList",
     "DevicePosture", "WakeLock", "WakeLockSentinel", "BatteryManager", "GeolocationPosition", "GeolocationCoordinates",
@@ -77,17 +100,24 @@ const GLOBALS: &[&str] = &[
     "IdleDetector",
     "EyeDropper",
     "USB", "USBConnectionEvent", "USBDevice", "USBConfiguration", "USBInterface", "USBAlternateInterface", "USBEndpoint", "USBInTransferResult", "USBOutTransferResult", "USBIsochronousInTransferPacket", "USBIsochronousInTransferResult", "USBIsochronousOutTransferPacket", "USBIsochronousOutTransferResult",
-    "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "Magnetometer", "AmbientLightSensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
-    "MIDIAccess", "MIDIMessageEvent",
+    "Bluetooth", "BluetoothDevice", "BluetoothRemoteGATTServer", "BluetoothRemoteGATTService", "BluetoothRemoteGATTCharacteristic", "BluetoothRemoteGATTDescriptor", "BluetoothCharacteristicProperties", "BluetoothManufacturerDataMap", "BluetoothServiceDataMap", "BluetoothAdvertisingEvent", "ValueEvent", "BluetoothDataFilter", "BluetoothManufacturerDataFilter", "BluetoothServiceDataFilter", "BluetoothLEScanFilter", "BluetoothLEScan", "BluetoothPermissionResult", "BluetoothLEScanPermissionResult",
+    "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "Magnetometer", "UncalibratedMagnetometer", "AmbientLightSensor", "ProximitySensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
+    "MIDIAccess", "MIDIMessageEvent", "MIDIInputMap", "MIDIOutputMap", "MIDIPort", "MIDIInput", "MIDIOutput", "MIDIConnectionEvent",
     // `[SecureContext] readonly attribute CacheStorage caches`: absent rather than an accessor
     // reading undefined, so a page's own `var caches = ...` (fetch/api/request/request-init-001)
     // gets a plain global variable, as in Chrome.
     "caches",
     // `[SecureContext]` WebTransport (webtransport.js).
     "WebTransport", "WebTransportError", "WebTransportBidirectionalStream", "WebTransportDatagramDuplexStream", "WebTransportSendStream", "WebTransportReceiveStream", "WebTransportSendGroup", "WebTransportDatagramsWritable",
+    // `[SecureContext]` Device Bound Session Credentials.
+    "DeviceBoundSessionRegistrationObserver",
+    // `[SecureContext]` WebXR (webxr.rs).
+    "XRSystem", "XRSession", "XRRenderState", "XRFrame", "XRSpace", "XRReferenceSpace", "XRBoundedReferenceSpace", "XRView", "XRViewport", "XRRigidTransform", "XRPose", "XRViewerPose", "XRInputSource", "XRInputSourceArray", "XRLayer", "XRWebGLLayer", "XRWebGLBinding", "XRSessionEvent", "XRInputSourceEvent", "XRInputSourcesChangeEvent", "XRReferenceSpaceEvent", "XRRay", "XRHitTestSource", "XRTransientInputHitTestSource", "XRHitTestResult", "XRTransientInputHitTestResult", "XRAnchor", "XRAnchorSet", "XRPlane", "XRPlaneSet", "XRLightProbe", "XRLightEstimate", "XRDepthInformation", "XRCPUDepthInformation", "XRWebGLDepthInformation", "XRCamera", "XRHand", "XRJointSpace", "XRJointPose", "XRCompositionLayer", "XRProjectionLayer", "XRQuadLayer", "XRCylinderLayer", "XREquirectLayer", "XRCubeLayer", "XRSubImage", "XRWebGLSubImage", "XRMediaBinding", "XRMediaQuadLayer", "XRMediaCylinderLayer", "XRMediaEquirectLayer", "XRDOMOverlayState", "XRVisibilityMaskChangeEvent", "XRPermissionStatus", "XRLayerEvent",
+    // `[SecureContext]` Web Preferences API (preferences.rs).
+    "PreferenceManager", "PreferenceObject",
 ];
 /// `Navigator` members that exist only in a secure context.
-const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "requestMIDIAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
+const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "preferences", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "requestMIDIAccess", "share", "canShare", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "bluetooth", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
 
 /// A secure context (HTML): the document and every ancestor document are potentially trustworthy,
 /// as the embedder reports it (`PageHooks::is_secure_context`); without one, the realm's origin or the
@@ -122,10 +152,7 @@ pub(crate) fn hide_subtle_crypto(s: &Scope<'_>) -> JsResult<()> {
     let global = s.global();
     global.delete("SubtleCrypto")?;
     global.delete("CryptoKey")?;
-    if let Some(proto) = global.get_atom("Crypto")?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
-        proto.delete("subtle")?;
-    }
-    Ok(())
+    s.delete_prototype_members_by_name("Crypto", &["subtle"])
 }
 
 /// Restores `SharedArrayBuffer` onto the global when a document becomes cross-origin isolated
@@ -167,36 +194,21 @@ pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
     for name in ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute", "onpointerrawupdate"] {
         global.delete(name)?;
     }
-    if let Some(window) = global.get_atom("Window")?.as_object() {
-        if let Some(proto) = window.get_atom("prototype")?.as_object() {
-            proto.delete("caches")?;
-            for name in ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute"] {
-                proto.delete(name)?;
-            }
-        }
-    }
+    s.delete_prototype_members_by_name(
+        "Window",
+        &["caches", "ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute", "onpointerrawupdate"],
+    )?;
     // `PointerEvent.getCoalescedEvents()` and `onpointerrawupdate` are `[SecureContext]` too.
     for (interface, members) in [
         ("PointerEvent", &["getCoalescedEvents"][..]),
         ("HTMLMediaElement", &["mediaKeys", "setMediaKeys", "sinkId", "setSinkId"][..]),
-        ("Window", &["onpointerrawupdate"][..]),
         ("Document", &["onpointerrawupdate", "modelContext"][..]),
         ("HTMLElement", &["onpointerrawupdate"][..]),
         ("SVGElement", &["onpointerrawupdate"][..]),
         ("MathMLElement", &["onpointerrawupdate"][..]),
     ] {
-        if let Some(proto) = global.get_atom(interface)?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
-            for name in members {
-                proto.delete(name)?;
-            }
-        }
+        s.delete_prototype_members_by_name(interface, members)?;
     }
-    if let Some(navigator) = global.get_atom("Navigator")?.as_object() {
-        if let Some(proto) = navigator.get_atom("prototype")?.as_object() {
-            for name in NAVIGATOR {
-                proto.delete(name)?;
-            }
-        }
-    }
+    s.delete_prototype_members_by_name("Navigator", NAVIGATOR)?;
     Ok(())
 }

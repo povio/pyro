@@ -62,3 +62,30 @@ fn a_long_callback_is_recorded_for_its_observer() {
     assert!(after.1 > before.1, "the long callback must be recorded: {before:?} -> {after:?}");
     assert!(eval(&realm, "seen").contains("user-callback:TimerHandler:setTimeout"), "seen: {}", eval(&realm, "seen"));
 }
+
+#[test]
+fn subframe_raf_promise_attribution() {
+    let mut t = crate::browser_thread().unwrap();
+    let realm = page(&mut t);
+    eval(
+        &realm,
+        "globalThis.seen = []; \
+         new PerformanceObserver(list => { \
+           for (const e of list.getEntries()) { \
+             seen.push({ dur: e.duration, scripts: e.scripts.map(s => ({ t: s.invokerType, i: s.invoker, attr: s.windowAttribution, same: s.window === f.contentWindow, winNull: s.window === null })) }); \
+           } \
+         }).observe({ type: 'long-animation-frame' }); \
+         globalThis.f = document.createElement('iframe'); \
+         document.body.appendChild(f); \
+         (async () => { \
+           await new f.contentWindow.Promise(resolve => f.contentWindow.requestAnimationFrame(resolve)); \
+           const end = performance.now() + 80; while (performance.now() < end) {} \
+         })();",
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    let res = eval(&realm, "JSON.stringify(seen)");
+    assert!(
+        res.contains("\"attr\":\"descendant\"") && res.contains("\"same\":true"),
+        "expected descendant-attributed script on parent LoAF: {res}"
+    );
+}

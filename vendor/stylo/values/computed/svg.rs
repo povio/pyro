@@ -19,6 +19,9 @@ pub use crate::values::specified::{DProperty, MozContextProperties, SVGPaintOrde
 /// Computed SVG Paint value
 pub type SVGPaint = generic::GenericSVGPaint<Color, ComputedUrl>;
 
+/// Computed value for `text-decoration-fill` / `text-decoration-stroke`.
+pub type TextDecorationPaint = generic::GenericTextDecorationPaint<SVGPaint>;
+
 /// Computed SVG Paint Kind value
 pub type SVGPaintKind = generic::GenericSVGPaintKind<Color, ComputedUrl>;
 
@@ -69,6 +72,6 @@ impl Default for SVGOpacity {
     }
 }
 
-/// `none | <length [0,∞]> | <number [0,∞]>`
+/// `none | <length [0,∞]>`
 pub type SVGPathLength =
-    generic::GenericSVGPathLength<crate::values::computed::NonNegativeLengthOrNumber>;
+    generic::GenericSVGPathLength<crate::values::computed::NonNegativeLength>;

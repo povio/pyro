@@ -189,6 +189,45 @@ fn svg_text_draws_its_text_shadow() {
 }
 
 #[test]
+fn straight_line_text_path_matches_linear_text() {
+    let transformed_tp = render(
+        r##"<svg width="450" height="140">
+            <defs><path id="g" d="M 0 50 H 200" transform="scale(2)"/></defs>
+            <text font-size="24"><textPath href="#g">hello</textPath></text>
+        </svg>"##,
+    );
+    let transformed_ref = render(
+        r##"<svg width="450" height="140">
+            <text x="0" y="100" font-size="24">hello</text>
+        </svg>"##,
+    );
+    assert_eq!(transformed_tp.data, transformed_ref.data, "transformed straight textPath must match linear text");
+
+    let spaced_tp = render(
+        r##"<svg width="450" height="100">
+            <defs><path id="p" d="M 10 50 L 400 50"/></defs>
+            <text x="5" font-size="20" letter-spacing="6"><textPath href="#p" startOffset="15">ABCDE</textPath></text>
+        </svg>"##,
+    );
+    let spaced_ref = render(
+        r##"<svg width="450" height="100">
+            <text x="30" y="50" font-size="20" letter-spacing="6">ABCDE</text>
+        </svg>"##,
+    );
+    assert_eq!(spaced_tp.data, spaced_ref.data, "letter-spaced straight textPath must match linear text");
+
+    // Glyphs overflowing the end of the path must still fall back to textPath clipping.
+    let overflow_tp = render(
+        r##"<svg width="200" height="80">
+            <defs><path id="short" d="M 10 50 H 45"/></defs>
+            <text font-size="20"><textPath href="#short">MMMMMM</textPath></text>
+        </svg>"##,
+    );
+    let has_past_path = (80..200).any(|x| (20..60).any(|y| px(&overflow_tp, x, y) != WHITE));
+    assert!(!has_past_path, "overflowing textPath must keep clipping glyphs past path end");
+}
+
+#[test]
 fn shadow_lengths_on_zoomed_svg_content_are_zoomed_once() {
     // Stylo's computed lengths carry `zoom`; user units are scaled by the `<svg>`'s box: a 20 px
     // offset under `zoom: 2` is 40 device px, not 80.
@@ -502,4 +541,122 @@ fn shape_inside_vertical_renders_lines_when_trailing_space_hangs() {
     );
     let dark = img.data.chunks_exact(4).filter(|p| p[0] < 50 && p[1] < 50 && p[2] < 50).count();
     assert!(dark > 200, "vertical shape-inside should render wrapped lines even when trailing space hangs past height (dark={dark})");
+}
+
+#[test]
+fn svg_text_shadow_blur_renders_halo() {
+    let img = render(
+        r##"<svg width="160" height="100" style="font: bold 36px sans-serif; text-shadow: 0 35px 6px #0000ff">
+            <text x="15" y="40">HH</text></svg>"##,
+    );
+    let soft_blue = img
+        .data
+        .chunks_exact(4)
+        .filter(|p| p[2] == 255 && p[0] > 0 && p[0] < 255)
+        .count();
+    assert!(soft_blue > 20, "blurred SVG text-shadow must produce soft halo pixels, got {soft_blue}");
+}
+
+#[test]
+fn svg_text_shadow_paint_order_stroke_suppresses_fill_shadow() {
+    let stroke_only = render(
+        r##"<svg width="140" height="110" style="font: bold 32px sans-serif">
+            <text x="15" y="32" style="fill: none; stroke: #008000; stroke-width: 2px; text-shadow: 0 50px 0 #0000ff">OO</text></svg>"##,
+    );
+    let paint_order_stroke = render(
+        r##"<svg width="140" height="110" style="font: bold 32px sans-serif">
+            <text x="15" y="32" style="fill: #008000; stroke: #008000; stroke-width: 2px; paint-order: stroke; text-shadow: 0 50px 0 #0000ff">OO</text></svg>"##,
+    );
+    let paint_order_normal = render(
+        r##"<svg width="140" height="110" style="font: bold 32px sans-serif">
+            <text x="15" y="32" style="fill: #008000; stroke: #008000; stroke-width: 2px; text-shadow: 0 50px 0 #0000ff">OO</text></svg>"##,
+    );
+    // In the offset shadow band (y=45..110), paint-order: stroke casts only the stroke's shadow,
+    // whereas paint-order: normal casts both fill and stroke shadows.
+    assert_eq!(
+        max_difference(&paint_order_stroke, &stroke_only, (0, 45, 140, 110)),
+        0,
+        "paint-order: stroke shadow must match fill:none stroke shadow"
+    );
+    let count_blue = |img: &RgbaImage| -> usize {
+        (45..110)
+            .flat_map(|y| (0..140).map(move |x| px(img, x, y)))
+            .filter(|&p| p == BLUE)
+            .count()
+    };
+    assert!(count_blue(&stroke_only) > 0, "stroke-only shadow should be visible");
+    assert!(
+        count_blue(&paint_order_normal) > count_blue(&stroke_only),
+        "paint-order: normal should include fill in its shadow"
+    );
+}
+
+#[test]
+fn marker_path_use_translation_matches_expanded_path() {
+    let render_full = |body: &str| {
+        let s = Snapshot {
+            html: format!("<!doctype html><style>body{{margin:0;background:white}}svg{{display:block}}</style>{body}"),
+            base_url: "http://test/".into(),
+            width: 500,
+            height: 200,
+            device_scale_factor: 1.0,
+            ..Default::default()
+        };
+        let fetcher: Arc<dyn Fetcher> = Arc::new(Resources);
+        Renderer::new().render(&s, Area::Viewport, Backend::Cpu, &fetcher).unwrap().0
+    };
+    let with_use = render_full(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="500" height="200">
+          <defs>
+            <marker id="mk" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+              <circle cx="5" cy="5" r="4" fill="black"/>
+            </marker>
+            <g id="g"><path d="M50,50 L150,50" stroke="blue" stroke-width="2" marker-start="url(#mk)" marker-end="url(#mk)"/></g>
+          </defs>
+          <use href="#g" transform="translate(240, 0)"/>
+        </svg>"##,
+    );
+    let direct = render_full(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="500" height="200">
+          <defs>
+            <marker id="mk" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="10" markerHeight="10" orient="auto">
+              <circle cx="5" cy="5" r="4" fill="black"/>
+            </marker>
+          </defs>
+          <g transform="translate(240, 0)">
+            <path d="M50,50 L150,50" stroke="blue" stroke-width="2" marker-start="url(#mk)" marker-end="url(#mk)"/>
+          </g>
+        </svg>"##,
+    );
+    assert_eq!(max_difference(&with_use, &direct, (0, 0, 500, 200)), 0);
+}
+
+#[test]
+fn text_decoration_underline_in_nested_svg_use_preserves_transform() {
+    let render_full = |body: &str| {
+        let s = Snapshot {
+            html: body.to_string(),
+            base_url: "http://test/".into(),
+            width: 200,
+            height: 120,
+            device_scale_factor: 1.0,
+            ..Default::default()
+        };
+        let fetcher: Arc<dyn Fetcher> = Arc::new(Resources);
+        Renderer::new().render(&s, Area::Viewport, Backend::Cpu, &fetcher).unwrap().0
+    };
+    let via_style = render_full(
+        r##"<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg">
+          <style>text { text-decoration: underline; }</style>
+          <defs><svg id="p" viewBox="-10 -10 420 420"><text y="300" font-family="sans-serif" font-size="200" fill="blue">test</text></svg></defs>
+          <use href="#p" width="50" height="50" x="50"/>
+        </svg>"##,
+    );
+    let inline = render_full(
+        r##"<svg viewBox="0 0 200 120" xmlns="http://www.w3.org/2000/svg">
+          <defs><svg id="p" viewBox="-10 -10 420 420"><text y="300" font-family="sans-serif" font-size="200" fill="blue" style="text-decoration: underline">test</text></svg></defs>
+          <use href="#p" width="50" height="50" x="50"/>
+        </svg>"##,
+    );
+    assert_eq!(max_difference(&via_style, &inline, (0, 0, 200, 120)), 0);
 }

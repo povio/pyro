@@ -64,7 +64,7 @@ impl VarFunction {
             .value
             .and_then(|name| {
                 if inherited {
-                    if let Some(frame) = context.function_frame.clone() {
+                    if let Some(frame) = context.function_frame.clone().or_else(|| context.mixin_frame.clone()) {
                         return frame.outer(&name.0, context).map(|(v, tainted)| {
                             context.function_units |= v.references.flags & crate::substitution::ReferenceFlags::NON_CUSTOM;
                             Substitution::from_value(v, tainted)

@@ -266,6 +266,17 @@ impl CookieBlocking {
         Self { own_site: partition_key(url), granted: true, ..self.clone() }
     }
 
+    /// `Sec-Fetch-Storage-Access` for a cross-site request to `url`: `active` when the document was
+    /// granted storage access for `url`'s site, else `none`.
+    pub fn storage_access(&self, url: &Url) -> &'static str {
+        let site = partition_key(url);
+        if self.granted && site.is_some() && site == self.own_site {
+            "active"
+        } else {
+            "none"
+        }
+    }
+
     /// Whether the unpartitioned cookies of `url` are unavailable to the document: `url` is a
     /// third party (another site than the top-level one, or the document has a cross-site
     /// ancestor), the document has no storage access grant for `url`'s site, and the last rule
@@ -369,14 +380,7 @@ fn trim_wsp(s: &str) -> &str {
 /// malformed attributes are ignored, and a control character other than
 /// tab rejects the whole string.
 fn parse_set_cookie(header: &str) -> Option<ParsedSetCookie<'_>> {
-    // As Chrome: a CR or LF in the name-value pair ends the cookie line there
-    // (`test=13\nZYX` is `test=13`); a NUL anywhere rejects the line (`b=A\0Z` sets nothing,
-    // the check below), as does a control character in an attribute.
-    let pair_end = header.find(';').unwrap_or(header.len());
-    let header = match header.as_bytes()[..pair_end].iter().copied().position(|b| matches!(b, b'\r' | b'\n')) {
-        Some(end) => &header[..end],
-        None => header,
-    };
+    // Any control character other than tab rejects the entire cookie line (RFC 6265bis 5.6).
     if header.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return None;
     }
@@ -959,6 +963,37 @@ impl CookieJar {
         Some(s)
     }
 
+    /// Snapshots the cookie values matching `url` for each name in `names`.
+    pub fn cookie_values_for(
+        &mut self,
+        url: &Url,
+        names: &[String],
+        site: SiteContext,
+        now: f64,
+        partition: Option<&str>,
+        ancestor: bool,
+    ) -> Vec<(String, Option<String>)> {
+        let list = self.matching_partition(url, Access::Http, site, now, partition, ancestor);
+        names
+            .iter()
+            .map(|name| {
+                let mut combined: Option<String> = None;
+                for c in &list {
+                    if c.name == *name {
+                        match &mut combined {
+                            Some(buf) => {
+                                buf.push_str("; ");
+                                buf.push_str(&c.value);
+                            }
+                            None => combined = Some(c.value.clone()),
+                        }
+                    }
+                }
+                (name.clone(), combined)
+            })
+            .collect()
+    }
+
     /// `document.cookie` getter.
     pub fn document_cookie(&mut self, url: &Url, now: f64) -> String {
         self.document_cookie_in(url, now, None, SiteContext::SameSite)
@@ -1533,7 +1568,7 @@ mod tests {
         assert_eq!(doc_cookie_after(&["a=1; Domain=.example.com"]), "a=1");
         // An empty Domain after a mismatched one leaves a host-only cookie.
         assert_eq!(doc_cookie_after(&["a=1; Domain=other.example.com; Domain="]), "a=1");
-        assert_eq!(doc_cookie_after(&["a=1\nZYX"]), "a=1");
+        assert_eq!(doc_cookie_after(&["a=1\nZYX"]), "");
         assert_eq!(doc_cookie_after(&["a=1; Path=/\n"]), "");
         // `__Host-` needs an explicit Path=/ attribute.
         assert_eq!(doc_cookie_after(&["__Host-a=1; Secure"]), "");

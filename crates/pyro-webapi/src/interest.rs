@@ -79,11 +79,48 @@ pub(crate) fn pointer_focus<R>(page: &Rc<PageDom>, f: impl FnOnce(&Rc<PageDom>) 
 
 /// The element `el`'s `interestfor` names, when `el` is an interest invoker now: a button that is
 /// not disabled, or a link or area with an `href` (SVG `a` too), connected.
+fn implicit_submenu_target(dom: &Dom, el: NodeId) -> Option<NodeId> {
+    let e = dom.element(el).ok()?;
+    if !e.is_html() || &*e.name.local != "menuitem" || dom.is_disabled(el).unwrap_or(true) {
+        return None;
+    }
+    let submenu = dom.parent_element(el).ok().flatten().filter(|&p| {
+        dom.element(p).is_ok_and(|pe| pe.is_html() && &*pe.name.local == "submenu")
+    })?;
+    dom.children(submenu).ok()?.find(|&c| {
+        dom.element(c).is_ok_and(|ce| ce.is_html() && &*ce.name.local == "menulist")
+    })
+}
+
+fn menubar_allows_implicit_hover(dom: &Dom, el: NodeId) -> bool {
+    if has_attr(dom, el) {
+        return true;
+    }
+    let Some(submenu) = dom.parent_element(el).ok().flatten() else { return false };
+    let Some(parent) = dom.parent_element(submenu).ok().flatten() else { return false };
+    if !dom.element(parent).is_ok_and(|pe| pe.is_html() && &*pe.name.local == "menubar") {
+        return true;
+    }
+    // Directly under a `<menubar>`, implicit hover only opens a submenu when another submenu
+    // in that `<menubar>` is already showing.
+    dom.children(parent).ok().is_some_and(|mut ch| {
+        ch.any(|c| {
+            dom.element(c).is_ok_and(|ce| ce.is_html() && &*ce.name.local == "submenu")
+                && dom.children(c).ok().is_some_and(|mut sc| {
+                    sc.any(|m| {
+                        dom.element(m).is_ok_and(|me| me.is_html() && &*me.name.local == "menulist")
+                            && dom.is_popover_showing(m)
+                    })
+                })
+        })
+    })
+}
+
 fn invoker_target(dom: &Dom, el: NodeId) -> Option<NodeId> {
     let e = dom.element(el).ok()?;
     let valid = if e.is_html() {
         match &*e.name.local {
-            "button" => !dom.is_disabled(el).unwrap_or(true),
+            "button" | "menuitem" => !dom.is_disabled(el).unwrap_or(true),
             "a" | "area" => dom.has_attribute(el, "href").unwrap_or(false),
             _ => false,
         }
@@ -93,13 +130,19 @@ fn invoker_target(dom: &Dom, el: NodeId) -> Option<NodeId> {
     if !valid || !dom.is_connected(el).unwrap_or(false) {
         return None;
     }
-    let target = dom.interest_for_element(el).ok().flatten()?;
-    let target = dom.resolve_reference_target(target).ok().flatten()?;
-    (target != el).then_some(target)
+    if let Some(target) = dom.interest_for_element(el).ok().flatten() {
+        let target = dom.resolve_reference_target(target).ok().flatten()?;
+        return (target != el).then_some(target);
+    }
+    implicit_submenu_target(dom, el)
 }
 
 fn has_attr(dom: &Dom, el: NodeId) -> bool {
     dom.element(el).ok().is_some_and(|e| e.attr("interestfor").is_some())
+}
+
+fn is_candidate_invoker(dom: &Dom, el: NodeId) -> bool {
+    has_attr(dom, el) || implicit_submenu_target(dom, el).is_some()
 }
 
 /// `n` and its flat-tree ancestor elements, innermost first.
@@ -152,9 +195,13 @@ fn delay_of(page: &Rc<PageDom>, invoker: NodeId, start: bool) -> Duration {
     Duration::from_micros((ms.max(0.0) * 1000.0) as u64)
 }
 
-/// Fires the trusted, cancelable, composed, non-bubbling `InterestEvent` `ty` at `target` with
+/// Fires the trusted, composed, non-bubbling `InterestEvent` `ty` at `target` with
 /// `source` the invoker. False when a listener canceled it.
 fn fire_interest(page: &Rc<PageDom>, ty: &str, target: NodeId, source: NodeId) -> bool {
+    fire_interest_with(page, ty, target, source, true)
+}
+
+fn fire_interest_with(page: &Rc<PageDom>, ty: &str, target: NodeId, source: NodeId, cancelable: bool) -> bool {
     if crate::target::unheard(page, ty) {
         return true;
     }
@@ -163,10 +210,9 @@ fn fire_interest(page: &Rc<PageDom>, ty: &str, target: NodeId, source: NodeId) -
         (dom.node_key(target), dom.node_key(source))
     };
     let Some(key) = key else { return true };
-    let ev = EventCore::trusted(page, EventInterface::InterestEvent, ty, false, true);
-    ev.state.borrow_mut().composed = true;
+    let ev = EventCore::trusted(page, EventInterface::InterestEvent, ty, false, cancelable);
     ev.fields.borrow_mut().submitter = source;
-    crate::target::fire(page, key, &ev)
+    crate::target::fire(page, key, &ev) || !cancelable
 }
 
 /// Drops the interest records of `el`'s invoker whose element left the document.
@@ -220,7 +266,7 @@ fn show(page: &Rc<PageDom>, invoker: NodeId, trigger: Trigger) {
     // Listeners may have changed the invoker or its target.
     let (still, popover) = {
         let dom = page.dom.borrow();
-        let popover = dom.get_attribute(target, "popover").ok().flatten().is_some() && !dom.is_popover_showing(target);
+        let popover = crate::popover::is_popover(&dom, target) && !dom.is_popover_showing(target);
         (invoker_target(&dom, invoker) == Some(target), popover)
     };
     if !still {
@@ -283,7 +329,7 @@ pub(crate) fn touch_tap_interest_button(page: &Rc<PageDom>, invoker: NodeId) {
         }
         let _ = page.dom.borrow_mut().set_interest(invoker, Some(target));
     }
-    let is_popover = page.dom.borrow().get_attribute(target, "popover").ok().flatten().is_some();
+    let is_popover = crate::popover::is_popover(&page.dom.borrow(), target);
     if is_popover {
         if !page.dom.borrow().is_popover_showing(target) {
             let _ = crate::popover::show_popover(page, target, false, Some(invoker));
@@ -307,10 +353,14 @@ pub(crate) fn touch_tap_interest_button(page: &Rc<PageDom>, invoker: NodeId) {
 /// The invoker loses interest: `loseinterest` at the target (a listener canceling it keeps the
 /// interest; false then), then the state, then the popover the interest opened.
 fn lose(page: &Rc<PageDom>, invoker: NodeId, focus_previous: bool) -> bool {
+    lose_with(page, invoker, focus_previous, true)
+}
+
+fn lose_with(page: &Rc<PageDom>, invoker: NodeId, focus_previous: bool, cancelable: bool) -> bool {
     let found = page.interest.borrow().active.iter().find(|a| a.invoker == invoker).cloned();
     let Some(a) = found else { return true };
     let valid = invoker_target(&page.dom.borrow(), invoker) == Some(a.target);
-    if valid && !fire_interest(page, "loseinterest", a.target, invoker) {
+    if valid && !fire_interest_with(page, "loseinterest", a.target, invoker, cancelable) {
         return false;
     }
     let a = {
@@ -440,7 +490,12 @@ pub(crate) fn hover_changed(page: &Rc<PageDom>, entered: &[NodeId], now: Option<
     reevaluate(page, Trigger::Hover, now);
     let gains: Vec<NodeId> = {
         let dom = page.dom.borrow();
-        entered.iter().rev().copied().filter(|&n| has_attr(&dom, n) && invoker_target(&dom, n).is_some()).collect()
+        entered
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&n| is_candidate_invoker(&dom, n) && menubar_allows_implicit_hover(&dom, n) && invoker_target(&dom, n).is_some())
+            .collect()
     };
     for invoker in gains {
         gain(page, invoker, Trigger::Hover);
@@ -464,7 +519,7 @@ pub(crate) fn focus_changed(page: &Rc<PageDom>, prev: Option<NodeId>, now: Optio
             }
         }
         if !page.interest.borrow().pointer_focus {
-            let candidates: Vec<NodeId> = now_chain.iter().copied().filter(|&n| has_attr(&dom, n)).collect();
+            let candidates: Vec<NodeId> = now_chain.iter().copied().filter(|&n| is_candidate_invoker(&dom, n)).collect();
             if !candidates.is_empty() {
                 let prev_chain = prev.map(|p| flat_chain(&dom, p)).unwrap_or_default();
                 gains = candidates
@@ -527,8 +582,8 @@ pub(crate) fn lose_interest_hotkey(page: &Rc<PageDom>) -> bool {
         let all: Vec<NodeId> = st.active.iter().map(|a| a.invoker).collect();
         all
     };
-    for invoker in invokers {
-        lose(page, invoker, true);
+    for invoker in invokers.into_iter().rev() {
+        lose_with(page, invoker, true, false);
     }
     true
 }

@@ -11,10 +11,11 @@ use crate::parser::{Parse, ParserContext};
 use crate::shared_lock::{DeepCloneWithLock, SharedRwLock, SharedRwLockReadGuard, ToCssWithGuard};
 use crate::stylesheets::{
     CssRule, CssRuleType, StylesheetInDocument, layer_rule::LayerName,
-    supports_rule::SupportsCondition,
+    scope_rule::ScopeBounds, supports_rule::SupportsCondition,
 };
 use crate::values::CssUrl;
 use cssparser::{Parser, SourceLocation};
+use selectors::parser::ParseRelative;
 use std::fmt::{self, Write};
 use style_traits::{CssStringWriter, CssWriter, ToCss};
 use to_shmem::{SharedMemoryBuilder, ToShmem};
@@ -164,15 +165,19 @@ pub struct ImportRule {
     /// A `layer()` function name.
     pub layer: ImportLayer,
 
+    /// Optional `scope()` bounds.
+    pub scope: Option<ScopeBounds>,
+
     /// The line and column of the rule's source code.
     pub source_location: SourceLocation,
 }
 
 impl ImportRule {
-    /// Parses the layer() / layer / supports() part of the import header, as per
-    /// https://drafts.csswg.org/css-cascade-5/#at-import:
+    /// Parses the layer() / layer / scope() / supports() part of the import header, as per
+    /// https://drafts.csswg.org/css-cascade-6/#at-import:
     ///
     ///     [ layer | layer(<layer-name>) ]?
+    ///     [ scope( [ <scope-start> ]? [ to ( <scope-end> ) ]? ) ]?
     ///     [ supports([ <supports-condition> | <declaration> ]) ]?
     ///
     /// We do this here so that the import preloader can look at this without having to parse the
@@ -180,7 +185,7 @@ impl ImportRule {
     pub fn parse_layer_and_supports(
         input: &mut Parser,
         context: &mut ParserContext,
-    ) -> (ImportLayer, Option<ImportSupportsCondition>) {
+    ) -> (ImportLayer, Option<ScopeBounds>, Option<ImportSupportsCondition>) {
         let layer = if input
             .try_parse(|input| input.expect_ident_matching("layer"))
             .is_ok()
@@ -198,6 +203,17 @@ impl ImportRule {
                 .unwrap_or(ImportLayer::None)
         };
 
+        let scope = input
+            .try_parse(|input| {
+                input.expect_function_matching("scope")?;
+                input.parse_nested_block(|input| {
+                    let bounds = ScopeBounds::parse(context, input, ParseRelative::No)?;
+                    input.expect_exhausted()?;
+                    Ok(bounds)
+                })
+            })
+            .ok();
+
         let supports = input
             .try_parse(SupportsCondition::parse_for_import)
             .map(|condition| {
@@ -207,7 +223,7 @@ impl ImportRule {
             })
             .ok();
 
-        (layer, supports)
+        (layer, scope, supports)
     }
 }
 
@@ -226,6 +242,7 @@ impl DeepCloneWithLock for ImportRule {
             stylesheet: self.stylesheet.deep_clone_with_lock(lock, guard),
             supports: self.supports.clone(),
             layer: self.layer.clone(),
+            scope: self.scope.clone(),
             source_location: self.source_location,
         }
     }
@@ -239,6 +256,27 @@ impl ToCssWithGuard for ImportRule {
         if !matches!(self.layer, ImportLayer::None) {
             dest.write_char(' ')?;
             self.layer.to_css(&mut CssWriter::new(dest))?;
+        }
+
+        if let Some(ref scope) = self.scope {
+            dest.write_str(" scope(")?;
+            let mut writer = CssWriter::new(dest);
+            let mut need_space = false;
+            if let Some(ref start) = scope.start {
+                writer.write_char('(')?;
+                cssparser::ToCss::to_css(start, &mut writer)?;
+                writer.write_char(')')?;
+                need_space = true;
+            }
+            if let Some(ref end) = scope.end {
+                if need_space {
+                    writer.write_char(' ')?;
+                }
+                writer.write_str("to (")?;
+                cssparser::ToCss::to_css(end, &mut writer)?;
+                writer.write_char(')')?;
+            }
+            dest.write_char(')')?;
         }
 
         if let Some(ref supports) = self.supports {

@@ -309,6 +309,8 @@ pub(crate) struct WorkerInner {
     realm: WeakRealm,
     shared: Arc<Shared>,
     state: RefCell<State>,
+    needs_prefetch: Cell<bool>,
+    can_start: Cell<bool>,
     /// Whether the embedder was told (`WorkerEvent::Created`).
     announced: Cell<bool>,
     /// The worker as a service worker client (a document's worker; `None` for a nested one).
@@ -373,6 +375,12 @@ pub enum WorkerEvent {
 }
 
 impl WorkerInner {
+    fn try_start(self: &Rc<Self>) {
+        if !self.needs_prefetch.get() && self.can_start.get() {
+            self.start();
+        }
+    }
+
     /// Starts a held worker's thread.
     fn start(self: &Rc<Self>) {
         let start = match std::mem::replace(&mut *self.state.borrow_mut(), State::Closed) {
@@ -614,23 +622,20 @@ impl Default for WorkerCsp {
 }
 
 /// HTML "run a worker" fetches same-origin scripts only; `data:` runs with an
-/// opaque origin and a `blob:` URL carries its creator's.
-pub(crate) fn check_script_url(page: &PageDom, s: &Scope<'_>, input: &str, url: &pyro_net::Url) -> JsResult<()> {
+/// opaque origin and a `blob:` URL carries its creator's. Non-same-origin URLs
+/// fail asynchronously during script fetch (a plain `error` Event), not here.
+pub(crate) fn check_script_url(page: &PageDom, s: &Scope<'_>, url: &mut pyro_net::Url) -> bool {
+    if pyro_net::should_upgrade_insecure(page.insecure_policy(), pyro_net::Destination::Worker, false, url) {
+        let _ = url.set_scheme("https");
+    }
     let document = page.dom.borrow().document_data(page.document()).map(|d| d.url.to_string()).unwrap_or_default();
     let document = pyro_net::Url::parse(&document).ok();
     let scheme = url.scheme();
     let owner = s.realm().origin().or_else(|| document.as_ref().map(origin_of));
-    let same = scheme == "data"
+    scheme == "data"
         || scheme == "blob"
         || (scheme == "file" && document.as_ref().is_some_and(|d| d.scheme() == "file"))
-        || owner.as_deref() == Some(origin_of(url).as_str());
-    if !same {
-        return Err(JsError::dom(
-            "SecurityError",
-            format!("Failed to construct 'Worker': Script at '{input}' cannot be accessed from this origin."),
-        ));
-    }
-    Ok(())
+        || (owner.as_deref() != Some("null") && owner.as_deref() == Some(origin_of(url).as_str()))
 }
 
 pub struct WorkerData(Rc<WorkerInner>);
@@ -695,15 +700,17 @@ impl JsClass for Worker {
                 return Err(JsError::Type("Failed to construct 'Worker': options must be an object.".into()));
             }
             let resolved = crate::html::resolve_url(&page.dom.borrow(), page.document(), &input);
-            let Ok(url) = pyro_net::Url::parse(&resolved) else {
+            let Ok(mut url) = pyro_net::Url::parse(&resolved) else {
                 return Err(JsError::dom(
                     "SyntaxError",
                     format!("Failed to construct 'Worker': The URL '{input}' is invalid."),
                 ));
             };
-            check_script_url(&page, s, &input, &url)?;
+            let same_origin = check_script_url(&page, s, &mut url);
+            let resolved = url.to_string();
             // CSP `worker-src`: a blocked script fails to load (below), as a network error.
             let csp = csp_check(&page, &url, pyro_net::csp::RequestDest::Worker);
+            let allowed = same_origin && csp.is_ok();
             // Compiled before any message, with the intrinsics of this moment.
             crate::structured_clone::prepare_wire(s)?;
             let target = EventTargetData::new(&page);
@@ -732,9 +739,21 @@ impl JsClass for Worker {
             let refused = nested && slot.is_none();
             // A service worker client: a document's worker is controlled by the registration its
             // script URL matches (a `blob:` one by its creator's controller) and a controlled
-            // one's requests go through its controller; a worker's worker shares its creator's link.
-            let (sw_client, control) = if nested {
-                (None, crate::service_worker::inherited_control(&page))
+            // one's requests go through its controller; a nested worker resolves its own client
+            // on the browser thread against the same registration registry.
+            let (sw_client, control) = if !allowed {
+                (None, None)
+            } else if nested {
+                let alive = shared.clone();
+                (
+                    None,
+                    crate::service_worker::nested_worker_client(
+                        &page,
+                        &url,
+                        "worker",
+                        Box::new(move || !alive.closing.load(Ordering::Acquire)),
+                    ),
+                )
             } else {
                 let alive = shared.clone();
                 let client = crate::service_worker::worker_client(
@@ -746,9 +765,8 @@ impl JsClass for Worker {
                 let control = client.as_ref().map(|c| c.link());
                 (client, control)
             };
-            // A script CSP blocked fails to load, as one that never arrived.
-            let blocked = csp.is_err();
-            let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).filter(|_| !blocked).map(|mut start| {
+            // A script blocked by CSP or cross-origin policy fails to load, as one that never arrived.
+            let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).filter(|_| allowed).map(|mut start| {
                 start.module = module;
                 start.credentials = credentials;
                 start.referrer = referrer;
@@ -767,6 +785,8 @@ impl JsClass for Worker {
                 realm: s.realm().downgrade(),
                 shared,
                 state: RefCell::new(start.map_or(State::Failed, |start| State::Held(Box::new(start)))),
+                needs_prefetch: Cell::new(false),
+                can_start: Cell::new(!page.is_prerendering()),
                 announced: Cell::new(false),
                 sw_client,
             });
@@ -787,9 +807,46 @@ impl JsClass for Worker {
                 hooks.worker_event(WorkerEvent::Created(WorkerHandle(HandleKind::Dedicated(inner.clone()))));
             }
             if HOLD.load(Ordering::Relaxed) {
+                inner.can_start.set(true);
                 HELD.with(|held| held.borrow_mut().push(Rc::downgrade(&inner)));
+            } else if page.is_prerendering() {
+                if let State::Held(start) = &*inner.state.borrow() {
+                    if start.script.is_none() && matches!(start.url.scheme(), "http" | "https") {
+                        inner.needs_prefetch.set(true);
+                        let weak_fetch = Rc::downgrade(&inner);
+                        let page_fetch = page.clone();
+                        worker_scope::prefetch_worker_script(
+                            &page,
+                            start,
+                            true,
+                            Box::new(move |res| {
+                                let Some(worker) = weak_fetch.upgrade() else { return };
+                                if let State::Held(held) = &mut *worker.state.borrow_mut() {
+                                    if let Some(guard) = &held.csp.guard {
+                                        let violations = guard.take_violations();
+                                        if !violations.is_empty() {
+                                            crate::csp::report(&page_fetch, violations, None);
+                                        }
+                                    }
+                                    held.prefetched = Some(res);
+                                }
+                                worker.needs_prefetch.set(false);
+                                worker.try_start();
+                            }),
+                        );
+                    }
+                }
+                let weak = Rc::downgrade(&inner);
+                if let Some(work) = page.when_activated(Box::new(move || {
+                    if let Some(worker) = weak.upgrade() {
+                        worker.can_start.set(true);
+                        worker.try_start();
+                    }
+                })) {
+                    work();
+                }
             } else {
-                inner.start();
+                inner.try_start();
             }
             Ok(object)
         });

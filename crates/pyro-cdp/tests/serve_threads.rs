@@ -656,3 +656,28 @@ async fn a_parked_run_is_not_a_quiet_moment() {
     assert!(left < 100, "{left} of 2000 left after a quiet moment: {after}");
     let _ = s.shutdown().await;
 }
+
+/// An `eval` step that already returned and entered its post-eval turn
+/// (`Phase::Act`) must not be failed by the watchdog as `page JavaScript
+/// kept the browser busy` if page JS runs past the step's timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_post_step_turn_is_not_failed_by_busy_watchdog() {
+    let addr = serve(ServerConfig::default()).await;
+    let mut s = connect(addr).await;
+    let session = page_session(&mut s).await;
+    // Schedule a 600ms synchronous busy timer during eval (with 150ms timeout).
+    // Eval itself finishes immediately, queues the timer, and enters its
+    // post-eval turn (`Phase::Act`). The 600ms timer blocks the loop well past
+    // `150ms + BUSY_DEADLINE_GRACE (100ms)` before the post-eval turn completes.
+    let eval = json!({
+        "eval": {
+            "expression": "setTimeout(() => { const end = Date.now() + 600; while (Date.now() < end) {} }, 0); 42",
+            "as": "val",
+            "timeout": 150
+        }
+    });
+    let run = call(&mut s, json!({"id": 3, "method": "Pyro.run", "params": {"steps": [eval]}, "sessionId": session})).await;
+    assert!(run.get("error").is_none(), "post-eval turn should not fail with busy timeout: {run}");
+    assert_eq!(run["result"]["reads"]["val"], 42, "{run}");
+    let _ = s.shutdown().await;
+}

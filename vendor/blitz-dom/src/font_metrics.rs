@@ -19,16 +19,43 @@ fn query_for_font_styles<'a>(
 ) -> parley::fontique::Query<'a> {
     use parley::fontique::Attributes;
 
-    let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
     let families = &font_styles.font_family.families;
+    let tree_scope = font_styles.font_family.tree_scope;
     let fallback = stylo_to_parley::fallback_font_family(families);
-    query.set_families(
+    let scoped_names: Vec<String> = if tree_scope != 0 {
         families
             .iter()
             .filter(|family| !stylo_to_parley::is_hidden_family(family))
-            .map(stylo_to_parley::query_font_family)
-            .chain(fallback.map(parley::fontique::QueryFamily::Generic)),
-    );
+            .filter_map(|family| match family {
+                style::values::computed::font::SingleFontFamily::FamilyName(name) => {
+                    Some(stylo_to_parley::scoped_family_name(tree_scope, name.name.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut query_families: Vec<parley::fontique::QueryFamily<'_>> =
+        Vec::with_capacity(scoped_names.len() + families.list.len() + 1);
+    let mut scoped_idx = 0;
+    for family in families.iter() {
+        if stylo_to_parley::is_hidden_family(family) {
+            continue;
+        }
+        if tree_scope != 0
+            && matches!(family, style::values::computed::font::SingleFontFamily::FamilyName(_))
+        {
+            query_families.push(parley::fontique::QueryFamily::Named(&scoped_names[scoped_idx]));
+            scoped_idx += 1;
+        }
+        query_families.push(stylo_to_parley::query_font_family(family));
+    }
+    if let Some(fb) = fallback {
+        query_families.push(parley::fontique::QueryFamily::Generic(fb));
+    }
+    let mut query = font_ctx.collection.query(&mut font_ctx.source_cache);
+    query.set_families(query_families);
     query.set_attributes(Attributes {
         width: stylo_to_parley::font_width(font_styles.font_width),
         weight: stylo_to_parley::font_weight(font_styles.font_weight),
@@ -487,14 +514,29 @@ impl BlitzFontMetricsProvider {
             metrics_of(&mut query, text_char, font_size.px(), &variations, size_adjust)
                 .unwrap_or((0.0, None, None));
 
+        let (script_percent_scale_down, script_script_percent_scale_down) = (|| {
+            use crate::layout::math::{MathConstant, read_math_constants};
+            let font = find_font_for(&mut query, text_char)?;
+            let font_ref = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+            let math_data = font_ref.table_data(skrifa::Tag::new(b"MATH"))?;
+            let constants = read_math_constants(math_data.as_bytes())?;
+            let s1 = constants[MathConstant::ScriptPercentScaleDown as usize];
+            let s2 = constants[MathConstant::ScriptScriptPercentScaleDown as usize];
+            Some((
+                (s1 > 0).then(|| f32::from(s1) / 100.0),
+                (s2 > 0).then(|| f32::from(s2) / 100.0),
+            ))
+        })()
+        .unwrap_or((None, None));
+
         FontMetrics {
             ascent: CSSPixelLength::new(ascent),
             x_height: x_height.filter(|xh| *xh != 0.0).map(CSSPixelLength::new),
             cap_height: cap_height.map(CSSPixelLength::new),
             zero_advance_measure: zero_advance.map(CSSPixelLength::new),
             ic_width: ic_advance.map(CSSPixelLength::new),
-            script_percent_scale_down: None,
-            script_script_percent_scale_down: None,
+            script_percent_scale_down,
+            script_script_percent_scale_down,
         }
     }
 }

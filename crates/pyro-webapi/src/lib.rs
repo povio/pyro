@@ -29,6 +29,7 @@ pub mod canvas;
 mod canvas_path;
 mod clipboard;
 mod close_watcher;
+mod combobox;
 pub mod collections;
 mod compression;
 mod computed_properties;
@@ -40,9 +41,12 @@ pub fn dbsc_keys() -> std::sync::Arc<dyn pyro_net::KeyFactory> {
     std::sync::Arc::new(crypto_subtle::dbsc::SessionKeys)
 }
 pub mod css;
+pub mod css_modules;
+mod wasm_esm;
 pub mod csp;
 pub mod custom;
 pub mod data_transfer;
+pub mod dbsc_observer;
 pub mod dom_rect;
 pub mod dom_parser;
 mod edit_commands;
@@ -68,6 +72,7 @@ pub mod font_loading;
 mod geometry_utils;
 mod pseudo_element;
 pub mod typed_om;
+mod css_parser_api;
 pub mod trusted_types;
 pub mod csp_report;
 pub mod reporting;
@@ -77,7 +82,11 @@ pub mod formdata;
 pub mod fullscreen;
 pub(crate) mod pointer_lock;
 pub mod permissions_policy;
+pub mod document_policy;
 mod battery;
+mod bluetooth;
+mod bluetooth_emulation;
+mod gamepad;
 mod wake_lock;
 mod webmcp;
 mod web_locks;
@@ -85,8 +94,11 @@ mod media_devices;
 mod media_stream;
 mod media_recorder;
 mod rtc;
+mod sframe;
 mod webxr;
 mod media_session;
+mod audio_session;
+mod web_share;
 mod remote_playback;
 mod font_access;
 mod presentation;
@@ -199,7 +211,9 @@ pub(crate) mod webaudio;
 pub(crate) mod webnn;
 pub mod websocket;
 pub mod webtransport;
+pub mod direct_sockets;
 pub mod window;
+pub(crate) mod preferences;
 pub mod window_features;
 pub mod window_message;
 pub mod worker;
@@ -209,6 +223,7 @@ mod svg_text;
 mod worker_scope;
 pub mod xhr;
 pub mod xpath;
+mod xslt;
 
 use std::rc::Rc;
 
@@ -241,7 +256,8 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     BodyPart, DialogAnswer, DocumentTiming, DownloadRequest, FocusTarget, FocusTransition, FrameViewportSource,
     ResponsiveFramesSource,
     IframeAttribute, MediaFetchHandle, MediaRequest, MediaResponse, NavigationRequest, PageDom, PageHooks, Partial,
-    RemotePoster,
+    ScriptWindowRelation,
+    PreloadClaimRequest, PreloadClaimResponse, RemotePoster,
 };
 pub use popup::{
     coop_reporting_active, coop_reporting_documents, document_pip_pages, named_popup_page, navigate_named_popup, note_window_access, note_window_call,
@@ -249,7 +265,7 @@ pub use popup::{
     PopupState, PopupTicket, ACCESS_NOTE,
 };
 pub use render_blocking::RenderBlocker;
-pub use service_worker::{navigation_redirect_stop, navigation_route, prefetch_redirect_stop, subresource_route, LoadRoute};
+pub use service_worker::{client_id as service_worker_client_id, drop_reserved, fail_client_navigate, navigation_redirect_stop, navigation_route, next_focus_seq, prefetch_redirect_stop, subresource_route, LoadRoute};
 pub use storage::{StorageNamespace, StorageSeed};
 pub use structured_clone::{
     decode_message as deserialize_message, encode_for_storage as serialize_for_storage, encode_message as serialize_message,
@@ -303,6 +319,8 @@ pub fn register(engine: &pyro_js::Engine) {
     validity::register(engine);
     fetch_later::register(engine);
     window::register(engine);
+    preferences::register(engine);
+    engine.register::<permissions_policy::PermissionsPolicyApi>();
     engine.register::<origin::Origin>();
     mutation_observer::register(engine);
     intersection_observer::register(engine);
@@ -311,6 +329,7 @@ pub fn register(engine: &pyro_js::Engine) {
     form_data::register(engine);
     dom_parser::register(engine);
     resize_observer::register(engine);
+    dbsc_observer::register(engine);
     html_in_canvas::register(engine);
     xpath::register(engine);
     engine.register::<storage::Storage>();
@@ -420,6 +439,11 @@ pub fn rebind_window(scope: &Scope<'_>, page: Rc<PageDom>) -> JsResult<()> {
     }
     let realm = scope.realm();
     page.register_realm(&realm);
+    if let Some(define) =
+        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
+    {
+        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
+    }
     let names = scope.impure_names();
     page.dom.borrow_mut().set_named_item_hook(Some(Rc::new(move |name: &str| names.announce(name))));
     install_listener_connected_hook(&page);
@@ -450,8 +474,10 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
     // Snapshot `old`'s origin before its realm is handed over to `new` (so non-active documents
     // like navigated-away about:blank iframes keep their true origin for `document.open()`).
     old.set_origin_key_override(Some(old.origin_key()));
-    // Preserve cached BarProp objects across initial about:blank Window reuse.
+    // Preserve cached BarProp objects and [SameObject] Window identities across initial about:blank Window reuse.
     *new.bar_props.borrow_mut() = old.bar_props.borrow().clone();
+    new.set_same_object_id(old.same_object_id());
+    old.set_adopted_into(new);
     old.window_keys.borrow_mut().retain(|(d, _)| *d != old_doc);
     for entry in new.window_keys.borrow_mut().iter_mut().filter(|(d, _)| *d == new_doc) {
         entry.1 = old_key;
@@ -466,6 +492,9 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
     // `realm_disposed` then clears whatever is left on `old` for this realm:
     // a helper missing here is gone for the reused Window (without
     // `blob_parts`, every Blob and File it made was empty).
+    if let Some(moved) = old.same_objects.borrow_mut().remove(&realm) {
+        new.same_objects.borrow_mut().insert(realm, moved);
+    }
     for (from, to) in [
         (&old.window_holders, &new.window_holders),
         (&old.blob_parts, &new.blob_parts),
@@ -494,6 +523,11 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     }
     let realm = scope.realm();
     page.register_realm(&realm);
+    if let Some(define) =
+        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
+    {
+        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
+    }
     // Document named properties (`document.formName`): the engine drops its
     // caches of a name when an element that may be named it appears.
     let names = scope.impure_names();
@@ -511,8 +545,10 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.keep_value("highlight primitives", helpers.get_atom("highlightPrimitives")?);
     // rtc_peer_connection.js's pristine FinalizationRegistry, for the same reason.
     scope.keep_value("rtc primitives", helpers.get_atom("rtcPrimitives")?);
+    scope.keep_value("dataset proxy", helpers.get_atom("datasetProxy")?);
     // The pristine intrinsics every lazily made module gets as its second argument (lazy_module.rs).
     scope.keep_value(lazy_module::INTRINSICS, helpers.get_atom("intrinsics")?);
+    scope.keep_value("anim group classes", helpers.get_atom("animGroupClasses")?);
     file::install(scope, helpers.get_atom("blobParts")?)?;
     mutation_observer::install(scope, &page, helpers.get_atom("mutationOptions")?)?;
     intersection_observer::install(scope, &page, helpers.get_atom("intersection")?)?;
@@ -524,27 +560,16 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     )?;
     url_search_params::install(scope, helpers.get_atom("urlSearchParams")?)?;
     form_data::install(scope, helpers.get_atom("formData")?)?;
+    storage::install(scope, helpers.get_atom("storage")?)?;
+    scope.after_populate::<perf::event::EventCounts>(
+        helpers.get_atom("eventCountsPopulated")?.as_object().expect("EventCounts hook"),
+    )?;
+    internals::install(scope, helpers.get_atom("customStateSet")?)?;
     fetch::install(scope)?;
     fetch::install_wasm_streaming(scope, helpers.get_atom("wasmStreaming")?)?;
     structured_clone::install(scope, &page, helpers.get_atom("structuredClone")?)?;
     secure_context::hide_if_insecure(scope, &page)?;
-    // HTML agent formalism: Window's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
-    let _ = scope.eval(
-        "if (typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') { \
-         const TE = TypeError; \
-         Object.defineProperty(Atomics, 'wait', { \
-           value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); }, \
-           writable: true, enumerable: false, configurable: true \
-         }); }",
-        Some("pyro://internal/can_block.js"),
-        1,
-    );
     window::apply_compatibility_mode(scope, &page)?;
-    if let Some(define) =
-        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
-    {
-        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
-    }
     if secure_context::secure(scope, &page) {
         cookie_store::exposure::install(scope, false)?;
         fetch_later::install(scope)?;
@@ -603,6 +628,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     scope.after_populate::<node::DocumentType>(hook(2)?)?;
     scope.after_populate::<node::Document>(hook(3)?)?;
     scope.after_populate::<node::DocumentFragment>(hook(4)?)?;
+    permissions_policy::install_iframe(scope, helpers.get_atom("iframePermissionsPolicy")?)?;
     Ok(helpers)
 }
 

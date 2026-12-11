@@ -111,6 +111,7 @@ impl Conn {
         config: ServerConfig,
     ) -> std::io::Result<Conn> {
         sock.set_nonblocking(true)?;
+        let _ = sock.set_nodelay(true);
         let mut decoder = Decoder::new(config.ws);
         decoder.feed(buffered);
         let watch = FdWatch::new(raw_fd(&sock));

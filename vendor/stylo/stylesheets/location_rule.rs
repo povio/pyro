@@ -212,6 +212,88 @@ impl<'a, 'i> DeclarationParser<'i> for LocationDescriptorParser<'a> {
     }
 }
 
+/// Match `target` against a raw `url-pattern` string with optional base URL.
+#[cfg(feature = "servo")]
+pub fn url_matches_pattern_str(
+    target: &::url::Url,
+    pat: &str,
+    base: Option<::url::Url>,
+) -> bool {
+    let Ok(init) = ::urlpattern::UrlPatternInit::parse_constructor_string::<::regex::Regex>(
+        pat,
+        base,
+    ) else {
+        return false;
+    };
+    let Ok(compiled) = ::urlpattern::UrlPattern::<::regex::Regex>::parse(
+        init,
+        ::urlpattern::UrlPatternOptions::default(),
+    ) else {
+        return false;
+    };
+    compiled
+        .test(::urlpattern::UrlPatternMatchInput::Url(target.clone()))
+        .unwrap_or(false)
+}
+
+/// Match `target` against a parsed [`LocationRule`].
+#[cfg(feature = "servo")]
+pub fn url_matches_location_rule(target: &::url::Url, rule: &LocationRule) -> bool {
+    let sheet_base: &::url::Url = &rule.url_data.0;
+    let explicit_base = rule
+        .descriptors
+        .base_url
+        .as_deref()
+        .and_then(|s| sheet_base.join(s).ok());
+    let init = if let Some(ref pat) = rule.descriptors.pattern {
+        let base = explicit_base.or_else(|| Some(sheet_base.clone()));
+        let Ok(init) = ::urlpattern::UrlPatternInit::parse_constructor_string::<::regex::Regex>(
+            pat,
+            base,
+        ) else {
+            return false;
+        };
+        init
+    } else {
+        ::urlpattern::UrlPatternInit {
+            protocol: rule.descriptors.protocol.clone(),
+            username: rule.descriptors.username.clone(),
+            password: rule.descriptors.password.clone(),
+            hostname: rule.descriptors.hostname.clone(),
+            port: rule.descriptors.port.clone(),
+            pathname: rule.descriptors.pathname.clone(),
+            search: rule.descriptors.search.clone(),
+            hash: rule.descriptors.hash.clone(),
+            base_url: explicit_base,
+        }
+    };
+    let Ok(compiled) = ::urlpattern::UrlPattern::<::regex::Regex>::parse(
+        init,
+        ::urlpattern::UrlPatternOptions::default(),
+    ) else {
+        return false;
+    };
+    compiled
+        .test(::urlpattern::UrlPatternMatchInput::Url(target.clone()))
+        .unwrap_or(false)
+}
+
+/// Match `target` against `@location --name` in `cascade_data`.
+#[cfg(feature = "servo")]
+pub fn url_matches_name(
+    target: &::url::Url,
+    name: &crate::Atom,
+    cascade_data: Option<&crate::stylist::DocumentCascadeData>,
+) -> bool {
+    let Some(cascade_data) = cascade_data else {
+        return false;
+    };
+    let Some(rule) = cascade_data.lookup_location(name) else {
+        return false;
+    };
+    url_matches_location_rule(target, rule)
+}
+
 /// Evaluate `:link-to(...)` matching for a link element.
 #[cfg(feature = "servo")]
 pub fn matches_link_to(
@@ -243,66 +325,8 @@ pub fn matches_link_to(
             resolved_href == target
         },
         LinkToArgument::UrlPattern(pat) => {
-            let Ok(init) = ::urlpattern::UrlPatternInit::parse_constructor_string::<::regex::Regex>(
-                pat,
-                elem_base.cloned(),
-            ) else {
-                return false;
-            };
-            let Ok(compiled) = ::urlpattern::UrlPattern::<::regex::Regex>::parse(
-                init,
-                ::urlpattern::UrlPatternOptions::default(),
-            ) else {
-                return false;
-            };
-            compiled
-                .test(::urlpattern::UrlPatternMatchInput::Url(resolved_href))
-                .unwrap_or(false)
+            url_matches_pattern_str(&resolved_href, pat, elem_base.cloned())
         },
-        LinkToArgument::Name(ident) => {
-            let Some(cascade_data) = cascade_data else {
-                return false;
-            };
-            let Some(rule) = cascade_data.lookup_location(&ident.0) else {
-                return false;
-            };
-            let sheet_base: &::url::Url = &rule.url_data.0;
-            let explicit_base = rule
-                .descriptors
-                .base_url
-                .as_deref()
-                .and_then(|s| sheet_base.join(s).ok());
-            let init = if let Some(ref pat) = rule.descriptors.pattern {
-                let base = explicit_base.or_else(|| Some(sheet_base.clone()));
-                let Ok(init) = ::urlpattern::UrlPatternInit::parse_constructor_string::<::regex::Regex>(
-                    pat,
-                    base,
-                ) else {
-                    return false;
-                };
-                init
-            } else {
-                ::urlpattern::UrlPatternInit {
-                    protocol: rule.descriptors.protocol.clone(),
-                    username: rule.descriptors.username.clone(),
-                    password: rule.descriptors.password.clone(),
-                    hostname: rule.descriptors.hostname.clone(),
-                    port: rule.descriptors.port.clone(),
-                    pathname: rule.descriptors.pathname.clone(),
-                    search: rule.descriptors.search.clone(),
-                    hash: rule.descriptors.hash.clone(),
-                    base_url: explicit_base,
-                }
-            };
-            let Ok(compiled) = ::urlpattern::UrlPattern::<::regex::Regex>::parse(
-                init,
-                ::urlpattern::UrlPatternOptions::default(),
-            ) else {
-                return false;
-            };
-            compiled
-                .test(::urlpattern::UrlPatternMatchInput::Url(resolved_href))
-                .unwrap_or(false)
-        },
+        LinkToArgument::Name(ident) => url_matches_name(&resolved_href, &ident.0, cascade_data),
     }
 }

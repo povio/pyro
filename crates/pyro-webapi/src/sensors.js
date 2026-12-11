@@ -193,7 +193,7 @@
       if (!native.active()) return;
       st.state = 'activating';
       const gen = ++st.gen;
-      native.post(() => begin(st, gen));
+      native.post(() => native.whenActivated(() => begin(st, gen)));
     }
     stop() {
       const st = need(this, 'stop');
@@ -281,6 +281,22 @@
     get z() { return xyz(need(this, 'z'), 2); }
   }
 
+  const bias = (st) => (st.values === null ? null : 0);
+  class UncalibratedMagnetometer extends Sensor {
+    constructor(init = {}) {
+      const s = setup(null, 'magnetometer', 'xyz', ['magnetometer'], init);
+      constructing = true;
+      super();
+      make(this, 'magnetometer', 'xyz', s.features, ['magnetometer'], s.opts);
+    }
+    get x() { return xyz(need(this, 'x'), 0); }
+    get y() { return xyz(need(this, 'y'), 1); }
+    get z() { return xyz(need(this, 'z'), 2); }
+    get xBias() { return bias(need(this, 'xBias')); }
+    get yBias() { return bias(need(this, 'yBias')); }
+    get zBias() { return bias(need(this, 'zBias')); }
+  }
+
   class AmbientLightSensor extends Sensor {
     constructor(init = {}) {
       const s = setup(null, 'ambient-light', 'single', ['ambient-light-sensor'], init);
@@ -289,6 +305,21 @@
       make(this, 'ambient-light', 'single', s.features, ['ambient-light-sensor'], s.opts);
     }
     get illuminance() { return xyz(need(this, 'illuminance'), 0); }
+  }
+
+  class ProximitySensor extends Sensor {
+    constructor(init = {}) {
+      const s = setup(null, 'proximity', 'proximity', [], init);
+      constructing = true;
+      super();
+      make(this, 'proximity', 'proximity', [], [], s.opts);
+    }
+    get distance() { return xyz(need(this, 'distance'), 0); }
+    get max() { return xyz(need(this, 'max'), 1); }
+    get near() {
+      const st = need(this, 'near');
+      return st.values === null ? null : Boolean(st.values[2]);
+    }
   }
 
   const matrixOf = (q) => {
@@ -384,13 +415,15 @@
   finish(GravitySensor, 'GravitySensor');
   finish(Gyroscope, 'Gyroscope');
   finish(Magnetometer, 'Magnetometer');
+  finish(UncalibratedMagnetometer, 'UncalibratedMagnetometer');
   finish(AmbientLightSensor, 'AmbientLightSensor');
+  finish(ProximitySensor, 'ProximitySensor');
   finish(OrientationSensor, 'OrientationSensor');
   finish(AbsoluteOrientationSensor, 'AbsoluteOrientationSensor');
   finish(RelativeOrientationSensor, 'RelativeOrientationSensor');
 
   return {
     Sensor, SensorErrorEvent, Accelerometer, LinearAccelerationSensor, GravitySensor, Gyroscope,
-    Magnetometer, AmbientLightSensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
+    Magnetometer, UncalibratedMagnetometer, AmbientLightSensor, ProximitySensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
   };
 });

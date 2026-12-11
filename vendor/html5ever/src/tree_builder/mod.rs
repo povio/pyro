@@ -965,7 +965,9 @@ where
     /// steps run for implicitly closed options and at EOF too
     /// (servo/html5ever#712).
     fn popped_off_stack(&self, elem: &Handle) {
-        if self.html_elem_named(elem, local_name!("option")) {
+        if self.html_elem_named(elem, local_name!("option"))
+            || self.html_elem_named(elem, local_name!("select"))
+        {
             self.sink.maybe_clone_an_option_into_selectedcontent(elem);
         }
     }

@@ -75,6 +75,7 @@ const CRATES = {
   stylo_taffy: { files: ['src'], prefix: 'packages/stylo_taffy/', style: 'blitz-dom', order: 'path' },
   // Cargo.toml is not upstream's (the workspace sections are cut), so it is not covered.
   taffy: { files: ['src', 'examples', 'README.md'], prefix: '', style: 'git-repo', order: 'path' },
+  vello_common: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
   vello_cpu: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
   // The pruned tag v1.17.0 plus a few upstream commits made after it (README.pyro.md names them). PIN is not upstream's.
   // scripts/vendor/libvpx.sh patch writes the same style of patch; this entry lets the CI check cover it too.

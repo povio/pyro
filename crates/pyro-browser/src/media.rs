@@ -50,15 +50,16 @@ impl Browser {
             return None;
         };
         use pyro_webapi::resource_timing::Initiator;
-        let (url, kind, crossorigin, initiator, part) = match request {
+        let (url, kind, crossorigin, initiator, part, on_progress) = match request {
             ElementRequest::Media(media) => (
                 media.url,
                 if media.video { ResourceKind::Video } else { ResourceKind::Audio },
                 media.crossorigin,
                 if media.video { Initiator::Video } else { Initiator::Audio },
                 Some(media.part),
+                media.on_progress,
             ),
-            ElementRequest::Track { url, crossorigin } => (url, ResourceKind::Track, crossorigin, Initiator::Track, None),
+            ElementRequest::Track { url, crossorigin } => (url, ResourceKind::Track, crossorigin, Initiator::Track, None, None),
         };
         let track = kind == ResourceKind::Track;
         let cors = crossorigin.is_some();
@@ -100,8 +101,10 @@ impl Browser {
             accept_signature: None,
             ch_width: None,
             integrity: None,
+            initiator_url: None,
         };
-        resource_loader.fetch_cancellable(
+        self.pending_part_progress = on_progress;
+        let result = resource_loader.fetch_cancellable(
             self,
             fetch,
             Box::new(move |b, result| {
@@ -112,10 +115,12 @@ impl Browser {
                         if track && (r.opaque || !clean || (r.nosniff && !r.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/vtt"))) {
                             return Err("text track response is not readable".into());
                         }
-                        Ok(MediaResponse { status: r.status, mime: r.mime, body: std::sync::Arc::unwrap_or_clone(r.body), partial: r.partial, clean })
+                        Ok(MediaResponse { status: r.status, mime: r.mime, body: std::sync::Arc::unwrap_or_clone(r.body), partial: r.partial, clean, opaque: r.opaque })
                     }));
                 }
             }),
-        )
+        );
+        self.pending_part_progress = None;
+        result
     }
 }

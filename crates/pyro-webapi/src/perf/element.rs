@@ -97,6 +97,9 @@ pub(super) fn forget_last() {
 /// nobody marks pays one walk per change, no layout).
 fn marks(page: &PageDom) -> (bool, bool) {
     let Ok(dom) = page.dom.try_borrow() else { return (true, true) };
+    if !dom.timing_attr_seen() {
+        return (false, false);
+    }
     let version = dom.version();
     if let Some((id, v, timed, container)) = LAST.get() {
         if id == page.id() && v == version {
@@ -337,18 +340,30 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
         return;
     }
     let scan = scan::painted_candidates(page, frame);
+    if scan.presented != frame.presented {
+        return;
+    }
     // The newly painted candidates of elements that carry the attribute (no layout here).
-    let marked: Vec<(Candidate, String, String)> = {
+    let (marked, current_set) = {
         let dom = page.dom.borrow();
-        scan.newly_painted(frame)
-            .filter(|c| matches!(c.kind, Kind::Text | Kind::Image | Kind::VideoPoster | Kind::BackgroundImage))
-            .filter_map(|c| {
-                let identifier = dom.get_attribute(c.node, "elementtiming").ok().flatten()?.to_owned();
+        let prev = page.timeline().element_painted.borrow();
+        let mut current = rustc_hash::FxHashSet::default();
+        let mut newly = Vec::new();
+        for c in &scan.candidates {
+            if !matches!(c.kind, Kind::Text | Kind::Image | Kind::VideoPoster | Kind::BackgroundImage) {
+                continue;
+            }
+            let Some(identifier) = dom.get_attribute(c.node, "elementtiming").ok().flatten() else { continue };
+            let key = (c.node, c.kind, c.url.clone());
+            if !prev.contains(&key) {
                 let id = dom.get_attribute(c.node, "id").ok().flatten().unwrap_or("").to_owned();
-                Some((c.clone(), identifier, id))
-            })
-            .collect()
+                newly.push((c.clone(), identifier.to_owned(), id));
+            }
+            current.insert(key);
+        }
+        (newly, current)
     };
+    *page.timeline().element_painted.borrow_mut() = current_set;
     for (c, identifier, id) in marked {
         let image = c.kind != Kind::Text;
         let source = if image { c.url.as_deref() } else { None };

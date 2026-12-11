@@ -54,7 +54,10 @@ pub(crate) fn wake_lock<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value
 
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
-    native.set_atom("active", s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?.value())?;
+    native.set_atom("active", s.function("active", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_none() && page.is_fully_active()))
+    })?.value())?;
     native.set_atom("hidden", s.function("hidden", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_hidden())))?.value())?;
     // The engine's gate (`check_feature` also queues the `permissions-policy-violation` report).
     native.set_atom(

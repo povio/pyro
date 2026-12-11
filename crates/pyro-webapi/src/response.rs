@@ -43,6 +43,8 @@ pub struct ResponseData {
     source_made: Cell<bool>,
     /// `head.headers` is the list the network gave (not a script's or a cache's).
     native_headers: bool,
+    /// Pre-redirect request URL for a network response (`None` for script/error responses).
+    first_url: Option<String>,
 }
 impl Drop for ResponseData {
     fn drop(&mut self) {
@@ -172,7 +174,7 @@ impl JsClass for Response {
                 let current = hidden(s, d, HEADERS)?;
                 let pairs = s.unwrap::<Headers>(current).map(|h| h.pairs()).unwrap_or_default();
                 let headers = HeadersData::from_pairs(pairs, false);
-                let clone = wrap_script(s, None, d.origin, d.head.clone(), d.body.clone(), headers)?;
+                let clone = wrap_script(s, None, d.origin, d.head.clone(), d.first_url.clone(), d.body.clone(), headers)?;
                 return adopt_stream(s, clone, pair.get_index(1)?).map(|o| o.value());
             }
             if d.origin != Origin::Network {
@@ -187,10 +189,10 @@ impl JsClass for Response {
                 } else {
                     Body::constructed(s, Some(d.body.constructed_bytes()), d.body.mime.borrow().clone())
                 };
-                return wrap_script(s, None, d.origin, d.head.clone(), body, headers);
+                return wrap_script(s, None, d.origin, d.head.clone(), d.first_url.clone(), body, headers);
             }
             let signal = hidden(s, d, SIGNAL)?;
-            wrap(s, &d.head, d.body.clone(), d.credentials, Some(signal))
+            wrap(s, &d.head, d.first_url.as_deref(), d.body.clone(), d.credentials, Some(signal))
         });
     }
 }
@@ -214,7 +216,8 @@ fn body_stream<'s>(s: &Scope<'s>, d: &ResponseData) -> JsResult<Value<'s>> {
     d.source_made.set(true);
     let read = source.get_atom("read")?;
     let cancel = source.get_atom("cancel")?;
-    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel])?;
+    let set_error = source.get_atom("setError")?;
+    let stream = crate::streams::helper(s, &page, "fromBody", &[source.value(), read, cancel, set_error])?;
     if d.used.get() {
         // text()/json()/... already read the body: its stream is unusable.
         crate::streams::helper(s, &page, "markConsumed", &[stream])?;
@@ -338,6 +341,7 @@ fn construct<'s>(
         headers: Default::default(),
         mime: mime.clone(),
         charset: None,
+        multipart_boundary: pyro_net::parse_content_type_boundary(&mime),
         redirected: false,
         from_cache: false,
         from_prefetch_cache: false,
@@ -347,7 +351,7 @@ fn construct<'s>(
         timing: Default::default(),
     };
     let body = crate::fetch::Body::constructed(s, bytes, mime);
-    wrap_script(s, new_target, origin, head, body, headers)
+    wrap_script(s, new_target, origin, head, None, body, headers)
 }
 
 fn wrap_script<'s>(
@@ -355,6 +359,7 @@ fn wrap_script<'s>(
     new_target: Option<pyro_js::Object<'s>>,
     origin: Origin,
     head: ResponseHead,
+    first_url: Option<String>,
     body: Rc<Body>,
     headers: HeadersData,
 ) -> JsResult<Value<'s>> {
@@ -371,6 +376,7 @@ fn wrap_script<'s>(
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
         native_headers: false,
+        first_url,
     };
     let wrapper = match new_target {
         Some(nt) => s.wrap_new::<Response>(data, nt, Some(id))?,
@@ -480,6 +486,7 @@ fn consume<'s>(s: &Scope<'s>, data: &ResponseData, kind: ReadKind) -> JsResult<V
 pub(crate) fn wrap<'s>(
     s: &Scope<'s>,
     head: &ResponseHead,
+    first_url: Option<&str>,
     body: Rc<Body>,
     credentials: Credentials,
     signal: Option<Value<'s>>,
@@ -497,6 +504,7 @@ pub(crate) fn wrap<'s>(
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
         native_headers: true,
+        first_url: first_url.map(str::to_owned),
     };
     let wrapper = s.wrap::<Response>(data, Some(id))?;
     let headers = s.wrap::<Headers>(filtered_headers(head, credentials), None)?;
@@ -531,6 +539,10 @@ pub(crate) struct Snapshot {
     pub inner_status: u16,
     pub inner_vary_all: bool,
     pub timing_allow_failed: bool,
+    pub internal_head: Option<(u16, Vec<(String, String)>)>,
+    /// Internal response final URL and pre-redirect request URL for network responses.
+    pub source_url: Option<String>,
+    pub first_url: Option<String>,
 }
 impl Snapshot {
     pub(crate) fn ok(&self) -> bool {
@@ -572,6 +584,12 @@ pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
         redirected: redirected_of(&d),
         corp: corp_header(response, s),
         body_used: d.used.get() || stream_state(s, &d).map(|(_, disturbed)| disturbed).unwrap_or(false),
+        internal_head: internal_head(s, response).or_else(|| {
+            (d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque)
+                .then(|| (d.head.status.as_u16(), Vec::new()))
+        }),
+        source_url: (d.origin == Origin::Network).then(|| d.head.url.to_string()),
+        first_url: d.first_url.clone(),
     })
 }
 
@@ -583,8 +601,8 @@ pub(crate) struct RespondInfo {
     pub status_text: String,
     pub headers: Vec<(String, String)>,
     pub url: String,
-    /// The `Cross-Origin-Resource-Policy` and URL a network response arrived with ([`network_source`]).
-    pub source: Option<(Option<String>, String)>,
+    /// The `Cross-Origin-Resource-Policy`, final URL, and pre-redirect URL a network response arrived with ([`network_source`]).
+    pub source: Option<(Option<String>, String, Option<String>)>,
     /// An opaque response whose bytes the worker's fetch kept: only [`read_opaque_for_relay`]
     /// answers with it, never a body script streams.
     pub opaque_with_bytes: bool,
@@ -604,6 +622,10 @@ pub(crate) struct RespondInfo {
     /// `Timing-Allow-Origin` check (Resource Timing: a redirect chain where an earlier hop lacked
     /// TAO stays tainted even if the final hop carries `Timing-Allow-Origin: *`).
     pub timing_allow_failed: bool,
+    /// Whether an opaque response was fetched without credentials (or by a credentialless /
+    /// require-corp service worker) so a `COEP: credentialless` or `DIP: isolate-and-credentialless`
+    /// client may accept it without a `Cross-Origin-Resource-Policy` header.
+    pub credentialless_opaque: bool,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -632,10 +654,12 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         headers,
         url: url_of(&d).to_owned(),
         source: network_source(response, s),
-        opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
+        opaque_with_bytes: d.origin == Origin::Network && opaque(d.head.kind) && !d.body.no_bytes(),
         redirected: redirected_of(&d),
         internal_mime: d.native_headers.then(|| (d.head.mime.clone(), d.head.charset.clone())),
         timing_allow_failed: d.head.timing.timing_allow_failed,
+        credentialless_opaque: d.credentials == Credentials::Omit
+            || crate::target::page_of(s).is_ok_and(|p| p.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone),
         internal_headers: d.native_headers.then(|| {
             d.head
                 .headers
@@ -702,7 +726,7 @@ pub(crate) fn read_for_cache(s: &Scope<'_>, response: Value<'_>, done: ChunksDon
 pub(crate) fn read_opaque_for_relay(s: &Scope<'_>, response: Value<'_>, done: ChunksDone) -> bool {
     let Some(data) = s.unwrap::<Response>(response) else { return false };
     // No retained bytes (a body-less opaque response): the ordinary path answers head and end.
-    if data.origin != Origin::Network || data.head.kind != ResponseKind::Opaque || data.body.no_bytes() {
+    if data.origin != Origin::Network || !opaque(data.head.kind) || data.body.no_bytes() {
         return false;
     }
     // `read` ends with the release of a consumer; this read is not the Response's own.
@@ -769,7 +793,7 @@ pub(crate) fn read_for_wasm<'s>(s: &Scope<'s>, response: Value<'_>, method: Valu
 /// A response read back from a cache (`cache_storage`): its stored type
 /// ("default" for a script's, "error", or a network one's), URL, status,
 /// status text, headers (as script saw them) and body, in a new object.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn stored<'s>(
     s: &Scope<'s>,
     corp: Option<&str>,
@@ -782,6 +806,24 @@ pub(crate) fn stored<'s>(
     timing_allow_failed: bool,
     body: Option<Vec<Bytes>>,
 ) -> JsResult<Value<'s>> {
+    stored_with_internal_head(s, corp, kind, url, status, status_text, headers, redirected, timing_allow_failed, body, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stored_with_internal_head<'s>(
+    s: &Scope<'s>,
+    corp: Option<&str>,
+    kind: &str,
+    url: &str,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    redirected: bool,
+    timing_allow_failed: bool,
+    body: Option<Vec<Bytes>>,
+    internal_head: Option<&(u16, Vec<(String, String)>)>,
+    first_url: Option<&str>,
+) -> JsResult<Value<'s>> {
     let (origin, kind) = match kind {
         "default" => (Origin::Script, ResponseKind::Basic),
         "error" => (Origin::Error, ResponseKind::Basic),
@@ -791,14 +833,40 @@ pub(crate) fn stored<'s>(
         _ => (Origin::Network, ResponseKind::Basic),
     };
     let mime = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
-    let mut head = ResponseHead {
+    let (head_status, mut head_headers, head_mime, head_charset) = if let Some((istatus, iheaders)) = internal_head {
+        let mut map = pyro_net::http::HeaderMap::new();
+        for (name, value) in iheaders {
+            if let (Ok(name), Ok(value)) = (
+                pyro_net::http::HeaderName::from_bytes(name.as_bytes()),
+                pyro_net::http::HeaderValue::from_str(value),
+            ) {
+                map.append(name, value);
+            }
+        }
+        let (imime, icharset) = map
+            .get(pyro_net::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(pyro_net::parse_content_type)
+            .unwrap_or_default();
+        (*istatus, map, imime, icharset)
+    } else {
+        (status, Default::default(), mime.clone().unwrap_or_default(), None)
+    };
+    // A filtered response hides its `Cross-Origin-Resource-Policy` from script, but the cache keeps it
+    // for the embedder policy check of a later `match` (and of a `put` of the response again).
+    if let Some(corp) = corp.and_then(|c| pyro_net::http::HeaderValue::from_str(c).ok()) {
+        head_headers.insert(pyro_net::http::HeaderName::from_static("cross-origin-resource-policy"), corp);
+    }
+    let multipart_boundary = pyro_net::extract_mime_boundary(&head_headers);
+    let head = ResponseHead {
         url: pyro_net::Url::parse(url).unwrap_or_else(|_| pyro_net::Url::parse("about:blank").expect("static URL")),
         // Opaque and error responses read 0 through their kind and origin.
-        status: pyro_net::http::StatusCode::from_u16(status).unwrap_or(pyro_net::http::StatusCode::OK),
+        status: pyro_net::http::StatusCode::from_u16(head_status).unwrap_or(pyro_net::http::StatusCode::OK),
         status_text,
-        headers: Default::default(),
-        mime: mime.clone().unwrap_or_default(),
-        charset: None,
+        headers: head_headers,
+        mime: head_mime,
+        charset: head_charset,
+        multipart_boundary,
         redirected,
         from_cache: false,
         from_prefetch_cache: false,
@@ -807,17 +875,12 @@ pub(crate) fn stored<'s>(
         protocol: pyro_net::http::Version::HTTP_11,
         timing: pyro_net::NetTiming { timing_allow_failed, ..Default::default() },
     };
-    // A filtered response hides its `Cross-Origin-Resource-Policy` from script, but the cache keeps it
-    // for the embedder policy check of a later `match` (and of a `put` of the response again).
-    if let Some(corp) = corp.and_then(|c| pyro_net::http::HeaderValue::from_str(c).ok()) {
-        head.headers.insert(pyro_net::http::HeaderName::from_static("cross-origin-resource-policy"), corp);
-    }
     let body = crate::fetch::Body::constructed_chunks(s, body, mime.unwrap_or_default());
-    if origin == Origin::Network && kind == ResponseKind::Opaque {
+    if origin == Origin::Network && opaque(kind) {
         body.mark_opaque();
     }
     let headers = HeadersData::from_pairs(headers, origin != Origin::Script);
-    wrap_script(s, None, origin, head, body, headers)
+    wrap_script(s, None, origin, head, first_url.map(str::to_owned), body, headers)
 }
 
 /// The `Cross-Origin-Resource-Policy` header `response` arrived with, which a filtered (opaque)
@@ -835,9 +898,9 @@ pub(crate) fn corp_header(response: Value<'_>, s: &Scope<'_>) -> Option<String> 
 /// Where a response that came from the network really came from, and the
 /// `Cross-Origin-Resource-Policy` it carried (see [`corp_header`]): an opaque response hides both
 /// from script. `None` for a response a script made.
-pub(crate) fn network_source(response: Value<'_>, s: &Scope<'_>) -> Option<(Option<String>, String)> {
+pub(crate) fn network_source(response: Value<'_>, s: &Scope<'_>) -> Option<(Option<String>, String, Option<String>)> {
     let data = s.unwrap::<Response>(response)?;
-    (data.origin == Origin::Network).then(|| (corp_header(response, s), data.head.url.to_string()))
+    (data.origin == Origin::Network).then(|| (corp_header(response, s), data.head.url.to_string(), data.first_url.clone()))
 }
 
 pub(crate) fn filtered_headers(head: &ResponseHead, credentials: Credentials) -> HeadersData {
@@ -911,6 +974,10 @@ impl JsClass for BodySource {
             let deferred = s.deferred()?;
             deferred.resolve(s, s.undefined())?;
             Ok(deferred.promise.get(s))
+        });
+        def.method("setError", 1, |s, d, a| {
+            d.state.set_error_cb(s, a.get(0));
+            Ok(s.undefined())
         });
     }
 }

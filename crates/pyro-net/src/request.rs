@@ -17,7 +17,7 @@ impl std::fmt::Display for RequestId {
 }
 
 /// Fetch "destination" / CDP resource type.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     Document,
     Iframe,
@@ -82,10 +82,10 @@ impl Destination {
     }
 
     /// The destinations whose opaque (`no-cors`, cross-origin) responses are subject to Opaque
-    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image or
-    /// media element, and a `no-cors` `fetch()` (its blocked response is an opaque one with an
-    /// empty body, not an error: see `client::orb_neuters`). Not navigations, workers' own scripts,
-    /// beacons and reports (their response is never observable), nor prefetches.
+    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image,
+    /// media element, `<link rel=prefetch>`, and a `no-cors` `fetch()` (its blocked response is an
+    /// opaque one with an empty body, not an error: see `client::orb_neuters`). Not navigations,
+    /// workers' own scripts, beacons and reports (their response is never observable).
     pub fn is_orb_checked(self) -> bool {
         matches!(
             self,
@@ -95,6 +95,7 @@ impl Destination {
                 | Destination::Audio
                 | Destination::Video
                 | Destination::Fetch
+                | Destination::Prefetch
         )
     }
 
@@ -192,6 +193,12 @@ pub struct EmbedderReporting {
     pub report_only_report_to: Option<String>,
     /// The report-only policy is a `Document-Isolation-Policy-Report-Only`'s.
     pub report_only_dip: bool,
+    /// Document-Isolation-Policy headers retained alongside a primary COEP policy so CORP checks
+    /// report both `"coep"` and `"dip"` violations independently.
+    pub extra_dip: EmbedderPolicy,
+    pub extra_dip_report_to: Option<String>,
+    pub extra_dip_report_only: EmbedderPolicy,
+    pub extra_dip_report_only_report_to: Option<String>,
 }
 
 /// What a context's Cross-Origin Resource Policy check reports (HTML § 7.1.4 "queue a cross-origin
@@ -209,6 +216,8 @@ pub struct CorpViolation {
     /// `true`: the report-only policy would have blocked the response (`disposition: "reporting"`);
     /// `false`: the enforced policy blocked it.
     pub report_only: bool,
+    /// `true`: emitted for Document-Isolation-Policy (`report.type == "dip"`), else `"coep"`.
+    pub dip: bool,
 }
 
 /// The reporting half of a context's embedder policy, for the network thread: the
@@ -217,6 +226,10 @@ pub struct CorpViolation {
 #[derive(Clone)]
 pub struct CorpReport {
     pub report_only: EmbedderPolicy,
+    pub dip: bool,
+    pub report_only_dip: bool,
+    /// Secondary DIP `(enforced, report_only)` checked independently when COEP is primary.
+    pub secondary_dip: Option<(EmbedderPolicy, EmbedderPolicy)>,
     pub sink: std::sync::Arc<dyn Fn(CorpViolation) + Send + Sync>,
     /// The URL the request was made for, set by the client when it starts the request: a blocked
     /// redirect target is reported under it.
@@ -314,6 +327,10 @@ pub struct Request {
     /// Trusted outermost document's schemeful site, used for CHIPS on
     /// subresource/iframe requests. Unknown contexts cannot select a partition.
     pub top_level_site: Option<String>,
+    /// Network partition key for socket connection pooling: `top_level_site` when non-opaque,
+    /// or an `"opaque:<id>"` key per opaque top-level document so sandboxed / opaque popups
+    /// never share sockets without polluting CHIPS `top_level_site`.
+    pub pool_partition: Option<String>,
     /// The initiator is nested below a cross-site ancestor, independently
     /// of its own origin's equality with the outermost site's key.
     pub cross_site_ancestor: bool,
@@ -329,6 +346,8 @@ pub struct Request {
     /// Frame / loader identifiers for CDP correlation.
     pub frame_id: Option<String>,
     pub loader_id: Option<String>,
+    /// Service Worker `FetchEvent.clientId` for navigation requests (`None` when browser-initiated).
+    pub client_id: Option<String>,
     pub parser_priority: bool,
     /// Upper bound on the decoded body; exceeded => `NetError::TooLarge`.
     pub max_body: Option<usize>,
@@ -374,6 +393,9 @@ pub struct Request {
     pub keepalive: bool,
     /// True when a `Destination::Iframe` navigation was initiated by a `<frame>` element (`"frame"`).
     pub is_frame_element: bool,
+    /// True when a `<link rel="prefetch" as="fetch">` set `destination` to `Destination::Fetch`
+    /// (`Sec-Fetch-Dest: fetch` rather than `"empty"` as for `fetch()` / `<link rel="preload" as="fetch">`).
+    pub is_prefetch_as_fetch: bool,
     /// True when a `Destination::Image` request has the `"imageset"` initiator (`<img srcset>` or
     /// `<picture>`), which Mixed Content §4.1 treats as blockable rather than auto-upgradeable.
     pub is_imageset: bool,
@@ -383,6 +405,21 @@ pub struct Request {
     pub is_history_navigation: bool,
     /// True for a user-activated document navigation (`Sec-Fetch-User: ?1`).
     pub user_activated: bool,
+    /// True once a cross-origin redirect tainted `Origin` to serialize as `"null"`.
+    pub origin_tainted: bool,
+    /// True when a service worker's `fetch(event.request)` relays a top-level document
+    /// navigation (`Sec-Fetch-Dest: empty`, but SameSite cookies still treat it as top-level).
+    pub is_top_level_navigation: bool,
+    /// Cumulative `Sec-Fetch-Site` floor carried across external navigation hops (service worker
+    /// routing splits hops across `NetClient::fetch` calls).
+    pub initial_site: crate::referrer::FetchSite,
+    /// True once any hop in a multi-hop navigation redirect chain crossed sites.
+    pub cross_site_redirect: bool,
+    /// Active `<script type="webbundle">` rule ID pinned when this request was constructed.
+    pub web_bundle_pin: Option<u64>,
+    /// Unparsed `data:` URL preserving ASCII tabs/newlines inside the payload (for HTML container
+    /// navigations where WHATWG URL canonicalization would otherwise strip them before decoding).
+    pub raw_data_url: Option<String>,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -505,6 +542,14 @@ pub enum CacheMode {
     OnlyIfCached,
 }
 
+/// Fetch "potentially dangling markup": `true` when `url` is `http:`/`https:` and its unparsed
+/// HTML attribute string `raw` contained both an ASCII tab/newline (which WHATWG URL parsing strips)
+/// and `<`. HTML element/navigation URLs containing potentially dangling markup are blocked, while
+/// JS APIs such as `fetch()` / `XMLHttpRequest` / `WebSocket` allow them.
+pub fn is_potentially_dangling_markup(raw: &str, url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && raw.contains(['\n', '\r', '\t']) && raw.contains('<')
+}
+
 impl Request {
     /// The credentials mode a hop is sent with: a `no-cors` request of a `credentialless` context
     /// carries none to another origin (HTML "credentialless": its response tainting is not basic).
@@ -531,16 +576,18 @@ impl Request {
             body: None,
             destination,
             mode,
-            credentials: Credentials::SameOrigin,
+            credentials: if mode == RequestMode::Navigate { Credentials::Include } else { Credentials::SameOrigin },
             redirect: RedirectMode::Follow,
             origin: None,
             top_level_site: None,
+            pool_partition: None,
             cross_site_ancestor: false,
             timing_origin: None,
             referrer: None,
             referrer_policy: Default::default(),
             frame_id: None,
             loader_id: None,
+            client_id: None,
             parser_priority: false,
             max_body: None,
             cache: CacheMode::Default,
@@ -555,11 +602,43 @@ impl Request {
             keepalive: false,
             initiator_origin: None,
             is_frame_element: false,
+            is_prefetch_as_fetch: false,
             is_imageset: false,
             is_reload_navigation: false,
             is_history_navigation: false,
             user_activated: false,
+            origin_tainted: false,
+            is_top_level_navigation: false,
+            initial_site: crate::referrer::FetchSite::None,
+            cross_site_redirect: false,
+            web_bundle_pin: None,
+            raw_data_url: None,
         }
+    }
+
+    /// Computes this hop's `Sec-Fetch-Site` from `origin` / `referrer` / `initiator_origin`.
+    pub fn hop_site(&self) -> crate::referrer::FetchSite {
+        if (self.destination == Destination::WebIdentity && self.cross_site_ancestor) || self.cross_site_redirect {
+            return crate::referrer::FetchSite::CrossSite;
+        }
+        match (&self.origin, &self.referrer, &self.initiator_origin) {
+            (Some(origin), _, _) => {
+                let origin_url = Url::parse(origin).ok();
+                crate::referrer::FetchSite::of(origin_url.as_ref(), &self.url)
+            }
+            (None, _, Some(init)) => {
+                let init_url = Url::parse(init).ok();
+                crate::referrer::FetchSite::of(init_url.as_ref(), &self.url)
+            }
+            (None, Some(referrer), None) => crate::referrer::FetchSite::of(Some(referrer), &self.url),
+            (None, None, None) => crate::referrer::FetchSite::None,
+        }
+    }
+
+    /// Records the current hop's `FetchSite` into `initial_site` before updating `url`/`referrer`
+    /// for a redirect hop.
+    pub fn record_hop_site(&mut self) {
+        self.initial_site = self.initial_site.max(self.hop_site());
     }
 }
 
@@ -573,6 +652,9 @@ pub struct ResponseHead {
     /// Lowercased essence of Content-Type, e.g. "text/html".
     pub mime: String,
     pub charset: Option<String>,
+    /// `boundary=...` parameter of a `multipart/*` Content-Type (kept separately so opaque
+    /// responses with filtered headers still know their multipart delimiter).
+    pub multipart_boundary: Option<String>,
     pub redirected: bool,
     pub from_cache: bool,
     /// A navigation's response came from a speculation-rules prefetch (CDP
@@ -622,6 +704,9 @@ pub enum NetError {
     Cors(String),
     TooLarge,
     Decode(String),
+    /// Body ended early (e.g. truncated before `Content-Length`): carries the wire and decoded
+    /// byte counts received so Resource Timing still reports them.
+    Incomplete { encoded: u64, decoded: u64, message: String },
     /// Request blocked or failed by CDP Fetch.failRequest.
     Blocked(String),
     /// The server certificate did not verify; message is diagnostic only.
@@ -647,6 +732,7 @@ impl NetError {
             NetError::Cors(_) => "net::ERR_FAILED",
             NetError::TooLarge => "net::ERR_INSUFFICIENT_RESOURCES",
             NetError::Decode(_) => "net::ERR_CONTENT_DECODING_FAILED",
+            NetError::Incomplete { .. } => "net::ERR_CONTENT_LENGTH_MISMATCH",
             NetError::Blocked(r) => r,
             NetError::Certificate(_) => "net::ERR_CERT_AUTHORITY_INVALID",
             NetError::Proxy(text) => text,
@@ -658,7 +744,11 @@ impl NetError {
 impl std::fmt::Display for NetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NetError::Cors(m) | NetError::Decode(m) | NetError::Certificate(m) | NetError::Other(m) => {
+            NetError::Cors(m)
+            | NetError::Decode(m)
+            | NetError::Incomplete { message: m, .. }
+            | NetError::Certificate(m)
+            | NetError::Other(m) => {
                 write!(f, "{}: {m}", self.error_text())
             }
             NetError::UnsupportedScheme(s) => write!(f, "{}: {s}", self.error_text()),
@@ -716,6 +806,28 @@ pub fn parse_content_type(v: &str) -> (String, Option<String>) {
         k.trim().eq_ignore_ascii_case("charset").then(|| val.trim().trim_matches('"').to_ascii_lowercase())
     });
     (essence, charset)
+}
+
+/// Extracts the `boundary` parameter (unquoted, preserving case) from a `Content-Type` header.
+pub fn parse_content_type_boundary(v: &str) -> Option<String> {
+    v.split(';').skip(1).find_map(|p| {
+        let (k, val) = p.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("boundary") {
+            return None;
+        }
+        let val = val.trim().trim_matches('"');
+        (!val.is_empty()).then(|| val.to_owned())
+    })
+}
+
+/// Extracts the last `Content-Type` `boundary` parameter from `headers`, if any.
+pub fn extract_mime_boundary(headers: &http::HeaderMap) -> Option<String> {
+    headers
+        .get_all(http::header::CONTENT_TYPE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(parse_content_type_boundary)
+        .last()
 }
 
 /// Fetch "extract a MIME type" from a response's header list, as (essence, charset): every
@@ -782,7 +894,7 @@ fn split_header_value(value: &str) -> Vec<&str> {
 
 /// MIME Sniffing "parse a MIME type", as (lowercased essence, lowercased charset parameter);
 /// None on failure (a type or subtype that is not an HTTP token).
-fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
     let token = |s: &str| {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     };
@@ -840,7 +952,10 @@ fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
             }
             value
         };
-        if name == "charset" && charset.is_none() && token(&name) {
+        let quoted_token = |s: &str| {
+            s.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
+        };
+        if name == "charset" && charset.is_none() && token(&name) && quoted_token(&value) {
             charset = Some(value.to_ascii_lowercase());
         }
     }

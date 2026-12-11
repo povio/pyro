@@ -211,14 +211,40 @@ pub(crate) fn is_foreign_object(node: &Node) -> bool {
 /// are in its HTML content, which another `<svg>` there draws), in tree order.
 fn svg_foreign_objects(doc: &BaseDocument, svg: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
-    let mut stack: Vec<NodeId> = doc.nodes[svg].children.iter().rev().copied().collect();
-    while let Some(id) = stack.pop() {
+    let mut stack: Vec<(NodeId, bool)> = doc.nodes[svg].children.iter().rev().copied().map(|id| (id, false)).collect();
+    while let Some((id, in_use_shadow)) = stack.pop() {
         let node = &doc.nodes[id];
+        if node.primary_styles().is_none_or(|s| s.clone_display().is_none()) {
+            continue;
+        }
+        let mut child_in_use_shadow = in_use_shadow;
+        if let Some(e) = node.element_data()
+            && e.name.ns == ns!(svg)
+        {
+            match &*e.name.local {
+                "defs"
+                | "pattern"
+                | "clipPath"
+                | "mask"
+                | "marker"
+                | "linearGradient"
+                | "radialGradient"
+                | "filter" => continue,
+                "symbol" if !in_use_shadow => continue,
+                "use" => {
+                    if !node.is_shadow_host() {
+                        continue;
+                    }
+                    child_in_use_shadow = true;
+                }
+                _ => {}
+            }
+        }
         if is_foreign_object(node) {
             out.push(id);
             continue;
         }
-        stack.extend(node.children.iter().rev().copied());
+        stack.extend(node.children.iter().rev().copied().map(|cid| (cid, child_in_use_shadow)));
     }
     out
 }
@@ -626,8 +652,8 @@ fn classify_flow_children(
             }
 
             classification.all_out_of_flow = false;
-            let effective_outside = if matches!(display.outside(), DisplayOutside::InternalTable)
-                && child.element_data().is_some_and(super::replaced::is_replaced)
+            let effective_outside = if matches!(display.outside(), DisplayOutside::InternalTable | DisplayOutside::TableCaption)
+                && child.element_data().is_some_and(super::replaced::is_replaced_for_display_fixup)
             {
                 DisplayOutside::Inline
             } else {
@@ -1179,6 +1205,7 @@ fn collect_layout_children_with_wrap(
         }
     }
 
+    let mut fallthrough_input = false;
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
@@ -1200,29 +1227,37 @@ fn collect_layout_children_with_wrap(
                 return;
             } else if matches!(type_attr, Some("checkbox" | "radio")) {
                 create_checkbox_input(doc, container_node_id);
-                // pyro: with `appearance: none` or `base`, checkbox/radio inputs can render `::before`,
-                // `::checkmark` (`base`), and `::after` pseudo-elements.
+                // pyro: with `appearance: none`, checkbox/radio inputs are non-replaced and lay out
+                // both pseudo-elements and light-DOM children (`pseudo-replaced-elements.html`).
+                // With `appearance: base`, they render `::before`, `::checkmark`, and `::after`.
                 let node = &doc.nodes[container_node_id];
                 let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
-                if matches!(
-                    appearance,
-                    Some(style::computed_values::appearance::T::None | style::computed_values::appearance::T::Base)
-                ) {
-                    if let Some(before) = node.before() {
-                        out.children.push(before);
-                    }
+                if appearance == Some(style::computed_values::appearance::T::None) {
+                    fallthrough_input = true;
+                } else {
                     if appearance == Some(style::computed_values::appearance::T::Base) {
+                        if let Some(before) = node.before() {
+                            out.children.push(before);
+                        }
                         if let Some(checkmark) = node.checkmark() {
                             out.children.push(checkmark);
                         }
+                        if let Some(after) = node.after() {
+                            out.children.push(after);
+                        }
                     }
-                    if let Some(after) = node.after() {
-                        out.children.push(after);
-                    }
+                    return;
                 }
-                return;
             }
         }
+        let el = if fallthrough_input {
+            doc.nodes[container_node_id].data.downcast_element().unwrap()
+        } else if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
+            el
+        } else {
+            return;
+        };
+        let tag_name = el.name.local.as_ref();
 
         // pyro: a non-drawable `<canvas>` is a replaced element; its fallback children
         // generate no boxes regardless of the canvas's `display` (e.g. `display: table`;
@@ -1416,6 +1451,10 @@ fn collect_layout_children_with_wrap(
         if node.children.is_empty()
             && node.before().is_none()
             && node.after().is_none()
+            && node.checkmark().is_none()
+            && node.select_label().is_none()
+            && node.picker().is_none()
+            && node.picker_icon().is_none()
             && node.slider_track().is_none()
             && node.slider_fill().is_none()
             && !is_base_select_picker(node)
@@ -3070,8 +3109,8 @@ fn place_complex_child(
         let display_inside = child_display.inside();
         let display_outside = if contains_block {
             DisplayOutside::Block
-        } else if matches!(child_display.outside(), DisplayOutside::InternalTable)
-            && doc.nodes[child_id].element_data().is_some_and(super::replaced::is_replaced)
+        } else if matches!(child_display.outside(), DisplayOutside::InternalTable | DisplayOutside::TableCaption)
+            && doc.nodes[child_id].element_data().is_some_and(super::replaced::is_replaced_for_display_fixup)
         {
             DisplayOutside::Inline
         } else {
@@ -3188,6 +3227,9 @@ pub(crate) fn input_line_is_normal(style: &style::properties::ComputedValues) ->
     };
     if font_size >= line_height {
         return true;
+    }
+    if style.get_position().align_content.primary() != style::values::specified::align::AlignFlags::NORMAL {
+        return false;
     }
     let height = if style.writing_mode.is_vertical() { style.slow_clone_width() } else { style.slow_clone_height() };
     match height {
@@ -3567,9 +3609,11 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                     }
                     // Inline box
                     (_, _) => {
+                        let is_table_part = display.outside() == DisplayOutside::InternalTable
+                            && !super::replaced::is_replaced_for_display_fixup(element_data);
                         // pyro: a table part in an inline box is in an anonymous inline table, a box
                         // of the inline content once, at its first part (`table_fixup`).
-                        match (display.outside() == DisplayOutside::InternalTable)
+                        match is_table_part
                             .then(|| super::table_fixup::inline_table_of(nodes, node_id))
                             .flatten()
                         {
@@ -3578,7 +3622,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                             None => layout_children.push(node_id),
                         }
                         // pyro: a table part in an inline box (`table_fixup`).
-                        if display.outside() == DisplayOutside::InternalTable {
+                        if is_table_part {
                             if let Some(parent) = nodes[node_id].parent {
                                 nodes[parent].flags.insert(NodeFlags::ENCLOSES_TABLE_PARTS);
                             }

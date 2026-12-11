@@ -190,6 +190,10 @@ pub struct FrameInfo {
     /// The frame's rAF callbacks are done and its style and layout update begins: LoAF's
     /// `styleAndLayoutStart`. `start`/`render_start` precede it; callbacks run between.
     pub style_and_layout_start: f64,
+    /// Render-phase style duration (ms) between `styleAndLayoutStart` and `paintTime`.
+    pub style_ms: f64,
+    /// Render-phase layout duration (ms) between `styleAndLayoutStart` and `paintTime`.
+    pub layout_ms: f64,
 }
 
 /// One event-loop task, in the document's clock. See the module docs.
@@ -256,8 +260,17 @@ pub fn task_accounted(depth: u32, duration: f64) -> f64 {
 }
 
 /// Entry types every window has (User Timing, Resource Timing, Navigation
-/// Timing, Paint Timing's baseline).
-const BASE_TYPES: [&str; 6] = ["mark", "measure", "navigation", "paint", "resource", "visibility-state"];
+/// Timing, Paint Timing's baseline, BFCache restoration).
+const BASE_TYPES: [&str; 8] = [
+    "back-forward-cache-restoration",
+    "mark",
+    "measure",
+    "navigation",
+    "paint",
+    "resource",
+    "scroll",
+    "visibility-state",
+];
 
 /// `(ENABLED, ENTRY_TYPES)` of every module.
 fn modules() -> [(bool, &'static [&'static str]); 9] {

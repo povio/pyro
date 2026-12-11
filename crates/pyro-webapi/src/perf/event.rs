@@ -177,6 +177,7 @@ struct Pending {
     processing_end: f64,
     cancelable: bool,
     target: Option<TargetKey>,
+    target_selector: String,
     interaction_id: u32,
     /// Set by the first frame after the event.
     duration: Option<f64>,
@@ -346,6 +347,7 @@ struct Raw<'a> {
     processing_end: f64,
     cancelable: bool,
     target: Option<TargetKey>,
+    target_selector: String,
     pointer: i32,
     code: Option<&'a str>,
 }
@@ -383,6 +385,7 @@ fn record(page: &PageDom, raw: Raw<'_>) {
             processing_end: raw.processing_end,
             cancelable: raw.cancelable,
             target: raw.target,
+            target_selector: raw.target_selector,
             interaction_id,
             duration: None,
             held,
@@ -407,6 +410,7 @@ pub struct EventEntry {
     cancelable: bool,
     interaction_id: u32,
     target: Option<TargetKey>,
+    target_selector: String,
 }
 
 /// An `event` or `first-input` entry on the timeline.
@@ -469,6 +473,7 @@ impl JsClass for PerformanceEventTiming {
             }
             crate::target::target_value(s, &page, Some(key))
         });
+        def.getter("targetSelector", |s, d| Ok(s.string(&d.entry.target_selector)));
         def.method("toJSON", 0, |s, d, _a| {
             let e = &d.entry;
             let o = s.object();
@@ -480,6 +485,7 @@ impl JsClass for PerformanceEventTiming {
             o.set("processingEnd", s.number(e.processing_end))?;
             o.set("cancelable", s.boolean(e.cancelable))?;
             o.set("interactionId", s.number(f64::from(e.interaction_id)))?;
+            o.set("targetSelector", s.string(&e.target_selector))?;
             Ok(o.value())
         });
     }
@@ -644,6 +650,7 @@ fn expose(page: &PageDom, p: &Pending, first: bool) {
         cancelable: p.cancelable,
         interaction_id: p.interaction_id,
         target: p.target,
+        target_selector: p.target_selector.clone(),
     });
     if first {
         timeline::queue_entry(page, Rc::new(Timed { entry: entry.clone(), first_input: true }));
@@ -678,6 +685,64 @@ pub fn dispatch_begin(page: &PageDom, event: &EventData) -> Option<DispatchToken
     Some(DispatchToken { ty, start, processing_start: crate::event::page_now_ms(page) })
 }
 
+fn css_escape_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in s.chars().enumerate() {
+        let code = ch as u32;
+        if code == 0 {
+            out.push('\u{FFFD}');
+        } else if (0x01..=0x1F).contains(&code)
+            || code == 0x7F
+            || (i == 0 && ch.is_ascii_digit())
+            || (i == 1 && ch.is_ascii_digit() && s.starts_with('-'))
+        {
+            out.push_str(&format!("\\{code:x} "));
+        } else if (i == 0 && s == "-") || !(code >= 0x80 || ch == '-' || ch == '_' || ch.is_ascii_alphanumeric()) {
+            out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn compute_target_selector(page: &PageDom, target: Option<TargetKey>) -> String {
+    let Some(key) = target else { return String::new() };
+    let dom = page.dom.borrow();
+    let Some(mut cur) = dom.key_node(key) else { return String::new() };
+    if dom.tag_name(cur).is_err() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    loop {
+        let Ok(tag) = dom.tag_name(cur) else { break };
+        let id_attr = dom.get_attribute(cur, "id").ok().flatten().filter(|id| !id.is_empty());
+        let parent_el = dom.parent_element(cur).ok().flatten();
+        let seg = if let Some(id_val) = id_attr {
+            format!("{tag}#{}", css_escape_ident(id_val))
+        } else if let Some(p) = parent_el {
+            let mut idx = 1usize;
+            if let Ok(children) = dom.element_children(p) {
+                for child in children {
+                    if child == cur {
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            format!("{tag}:nth-child({idx})")
+        } else {
+            tag
+        };
+        parts.push(seg);
+        let Some(p) = parent_el else { break };
+        cur = p;
+    }
+    parts.reverse();
+    parts.join(" > ")
+}
+
 /// The listeners of the event ran; called when ENABLED.
 pub fn dispatch_end(page: &PageDom, event: &EventData, token: DispatchToken) {
     let processing_end = crate::event::page_now_ms(page);
@@ -687,13 +752,14 @@ pub fn dispatch_end(page: &PageDom, event: &EventData, token: DispatchToken) {
         let state = event.state.borrow();
         (state.target, state.cancelable)
     };
+    let target_selector = compute_target_selector(page, target);
     let pointer = if event.iface == crate::event::EventInterface::PointerEvent { event.fields.borrow().pointer_id } else { 1 };
     let keyed = matches!(token.ty, KEYDOWN | KEYPRESS | KEYUP);
     let fields = keyed.then(|| event.fields.borrow());
     let code = fields.as_ref().map(|f| f.code.as_str());
     record(
         page,
-        Raw { ty: token.ty, start: token.start, processing_start: token.processing_start, processing_end, cancelable, target, pointer, code },
+        Raw { ty: token.ty, start: token.start, processing_start: token.processing_start, processing_end, cancelable, target, target_selector, pointer, code },
     );
 }
 
@@ -727,6 +793,7 @@ pub fn note_unheard(page: &PageDom, event: &super::UnheardEvent<'_>) {
         }
         Some(key)
     };
+    let target_selector = compute_target_selector(page, target);
     record(
         page,
         Raw {
@@ -736,6 +803,7 @@ pub fn note_unheard(page: &PageDom, event: &super::UnheardEvent<'_>) {
             processing_end: now,
             cancelable: event.cancelable,
             target,
+            target_selector,
             pointer: 1,
             code: event.key_code,
         },

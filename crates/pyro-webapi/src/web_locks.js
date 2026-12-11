@@ -47,15 +47,16 @@
   };
   tag(Lock, 'Lock');
 
-  const managers = new WeakSet();
+  const managers = new WeakMap();
   class LockManager {
-    constructor(t) {
+    constructor(t, bucket = null) {
       if (t !== token) throw illegal('LockManager');
-      managers.add(this);
+      managers.set(this, bucket);
     }
     request(name, options, callback) {
       try {
         if (!managers.has(this)) throw fail('request', 'Illegal invocation');
+        const bucket = managers.get(this);
         if (arguments.length < 2) throw fail('request', `2 arguments required, but only ${arguments.length} present.`);
         // request(name, callback) or request(name, options, callback)
         if (arguments.length === 2 || (typeof options === 'function' && callback === undefined)) {
@@ -112,19 +113,26 @@
           run(new Lock(token, name, mode));
         };
         const stolen = () => fail2(dom("Lock broken by another request with the 'steal' option.", 'AbortError'));
-        id = native.request(encode(name), mode === 'exclusive', ifAvailable, steal, grant, stolen);
-        if (id === 0) {
-          // ifAvailable and not grantable now: the callback runs with null, nothing is queued.
-          resolve().then(() => run(null));
-          return promise;
-        }
-        if (signal !== undefined && !granted) {
-          abortSteps.set(id, () => {
-            abortSteps.delete(id);
-            if (native.abort(id)) fail2(call.call(signalReason, signal));
-          });
-          native.watchAbort(signal, id);
-        }
+        const startRequest = () => {
+          if (signal !== undefined && call.call(signalAborted, signal)) {
+            fail2(call.call(signalReason, signal));
+            return;
+          }
+          id = native.request(encode(name), mode === 'exclusive', ifAvailable, steal, grant, stolen, bucket);
+          if (id === 0) {
+            // ifAvailable and not grantable now: the callback runs with null, nothing is queued.
+            resolve().then(() => run(null));
+            return;
+          }
+          if (signal !== undefined && !granted) {
+            abortSteps.set(id, () => {
+              abortSteps.delete(id);
+              if (native.abort(id)) fail2(call.call(signalReason, signal));
+            });
+            native.watchAbort(signal, id);
+          }
+        };
+        native.whenActivated(startRequest);
         return promise;
       } catch (e) {
         return reject(e);
@@ -133,12 +141,18 @@
     query() {
       try {
         if (!managers.has(this)) throw new TypeErrorC("Failed to execute 'query' on 'LockManager': Illegal invocation");
+        const bucket = managers.get(this);
         const state = native.state();
         if (state === 'inactive') throw dom('The document is not fully active.', 'InvalidStateError');
         if (state === 'opaque') throw dom('Access to the Locks API is denied in this context.', 'SecurityError');
-        const [held, pending] = native.query();
-        const info = ([name, mode, clientId]) => ({ name: decode(name), mode, clientId });
-        return resolve({ held: held.map(info), pending: pending.map(info) });
+        return resolve(native.whenActivated(() => {
+          const s2 = native.state();
+          if (s2 === 'inactive') throw dom('The document is not fully active.', 'InvalidStateError');
+          if (s2 === 'opaque') throw dom('Access to the Locks API is denied in this context.', 'SecurityError');
+          const [held, pending] = native.query(bucket);
+          const info = ([name, mode, clientId]) => ({ name: decode(name), mode, clientId });
+          return { held: held.map(info), pending: pending.map(info) };
+        }));
       } catch (e) {
         return reject(e);
       }
@@ -158,5 +172,6 @@
   }
   // Called by the signal's abort algorithm (web_locks.rs) with the request it guards.
   const abortRequest = (id) => { const steps = abortSteps.get(id); if (steps) steps(); };
-  return { LockManager, Lock, locks: new LockManager(token), abortRequest };
+  const makeLocks = (bucket) => new LockManager(token, bucket);
+  return { LockManager, Lock, locks: new LockManager(token, null), makeLocks, abortRequest };
 });

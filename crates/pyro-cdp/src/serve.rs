@@ -862,7 +862,10 @@ pub fn serve_main(args: &[String]) -> ExitCode {
                 let template = template.expect("fork profile implies template");
                 let server = Server::bind(addr, options.server.clone(), ForkPerConnection { template }).await?;
                 if options.log_level <= LogLevel::Info {
+                    #[cfg(unix)]
                     eprintln!("pyro: CDP server listening on ws://{}/ (fork mode)", server.local_addr()?);
+                    #[cfg(not(unix))]
+                    eprintln!("pyro: CDP server listening on ws://{}/ (fork mode, thread-emulated)", server.local_addr()?);
                 }
                 return server.run().await;
             }
@@ -998,6 +1001,22 @@ fn set_timeshare(on: bool) -> bool {
 fn set_timeshare(_on: bool) -> bool {
     false
 }
+
+/// Requests `QOS_CLASS_USER_INTERACTIVE` on macOS so browser threads stay on
+/// performance cores instead of being scheduled onto efficiency cores.
+#[cfg(target_os = "macos")]
+fn set_interactive_qos() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_interactive_qos() {}
 
 /// What a thread that may be kept does during its connection for the one
 /// after it.
@@ -1312,6 +1331,7 @@ fn respawn(profile: &Arc<BrowserProfile>, park: &Arc<Park>, turn: Turn) {
 /// such a copy in a slot nothing wrote again (what decides it is the layout
 /// of the compiled frame, so it came and went with unrelated changes).
 fn browser_thread(profile: &Arc<BrowserProfile>, park: &Arc<Park>, first: Turn) {
+    set_interactive_qos();
     let mut turn = first;
     let mut engine: Option<pyro_js::Engine> = None;
     let fresh = FreshStart::default();
@@ -1575,7 +1595,7 @@ impl SessionFactory for ForkPerConnection {
             .split_once('?')
             .and_then(|(_, query)| query.split('&').find_map(|kv| kv.strip_prefix("profile=")))
             .and_then(|v| v.parse().ok());
-        Some(self.template.socket().and_then(|template| crate::fork::connect(template, socket, buffered, profile)))
+        Some(self.template.connect(socket, buffered, profile))
     }
 }
 
@@ -1782,14 +1802,20 @@ pub(crate) fn serve_browser(
             conn.borrow_mut().service(&mut inbox);
             !inbox.is_empty() || pyro_webapi::worker_ended()
         });
-        browser.host_mut().flush();
-        if parked {
+        if inbox.is_empty() || browser.host().has_pending_flush_work() {
+            browser.host_mut().flush();
+            if parked {
+                let now = std::time::Instant::now();
+                parked_at = Some(now);
+                idle.note_work(now);
+            }
+            browser.adopt_popups(&mut sink);
+            conn.borrow_mut().flush(&mut inbox);
+        } else if parked {
             let now = std::time::Instant::now();
             parked_at = Some(now);
             idle.note_work(now);
         }
-        browser.adopt_popups(&mut sink);
-        conn.borrow_mut().flush(&mut inbox);
         if closed(&inbox) || (matches!(outcome, RunOutcome::Idle | RunOutcome::Stopped) && inbox.is_empty()) {
             break; // queued commands of a closed connection are not run
         }

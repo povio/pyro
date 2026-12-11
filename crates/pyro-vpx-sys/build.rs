@@ -61,6 +61,8 @@ fn libvpx_target(arch: &str, os: &str) -> &'static str {
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let src = manifest.join("../../vendor/libvpx").canonicalize().expect("vendor/libvpx is missing (see its README.pyro.md)");
+    // MSVC cl.exe rejects `\\?\` verbatim paths returned by canonicalize() on Windows.
+    let src = PathBuf::from(src.to_string_lossy().strip_prefix(r"\\?\").unwrap_or(&src.to_string_lossy()).to_owned());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
@@ -168,7 +170,11 @@ fn main() {
     cc::Build::new().file("enc.c").include(&src).warnings(false).compile("pyro_vpx_enc");
 
     println!("cargo:rustc-link-search=native={}", dir.display());
-    println!("cargo:rustc-link-lib=static=vpx");
+    if is_windows {
+        println!("cargo:rustc-link-lib=static:-bundle=vpx");
+    } else {
+        println!("cargo:rustc-link-lib=static=vpx");
+    }
     if os != "macos" && os != "windows" {
         println!("cargo:rustc-link-lib=m");
     }
@@ -263,15 +269,30 @@ fn build_windows(src: &Path, dir: &Path, args: &[String], stamp: &str, arch: &st
         configure.current_dir(dir).arg(format!("{src_posix}/configure")).args(args);
         run(&mut configure, dir, "configure")?;
 
-        let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
+        // Generate vpx.vcxproj and RTCD/config headers via `make -n` + `sh -e`:
+        // Native Win32 GNU Make invokes recipes through cmd.exe (8,191-char limit), which silently
+        // truncates the ~35 KB `gen_msvs_vcxproj.sh` file list after vp8/*.c. Running the dry-run
+        // recipe script through MSYS2 `sh` avoids cmd.exe and Win32 CreateProcess length limits.
         let mut make = Command::new(env::var("MAKE").unwrap_or_else(|_| "make".into()));
-        make.current_dir(dir).arg(format!("-j{jobs}"));
+        make.current_dir(dir).args(["-n", "target=libs", "vpx.vcxproj"]);
         make.env_remove("MAKEFLAGS").env_remove("MFLAGS").env_remove("MAKELEVEL");
-        run(&mut make, dir, "make")?;
+        let output = make.output().map_err(|e| format!("make -n: {e}"))?;
+        if !output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+            eprintln!("pyro-vpx-sys: make -n failed in {}:\n{text}", dir.display());
+            return Err(format!("make -n exited with {}", output.status));
+        }
+        let gen_script = dir.join("gen_vcxproj.sh");
+        fs::write(&gen_script, &output.stdout).map_err(|e| e.to_string())?;
+        let mut gen = Command::new(&sh);
+        gen.current_dir(dir).args(["-e", "gen_vcxproj.sh"]);
+        run(&mut gen, dir, "gen_vcxproj.sh")?;
     }
     let vcxproj = dir.join("vpx.vcxproj");
-    if !vcxproj.is_file() {
-        return Err(format!("make produced no {}", vcxproj.display()));
+    let vcxproj_text = fs::read_to_string(&vcxproj)
+        .map_err(|_| format!("make produced no {}", vcxproj.display()))?;
+    if !vcxproj_text.contains("vpx_decoder.c") || !vcxproj_text.contains("vp9_dx_iface.c") {
+        return Err(format!("{} appears truncated (missing core/VP9 sources)", vcxproj.display()));
     }
     let mut msbuild = Command::new(env::var("MSBUILD").unwrap_or_else(|_| "msbuild".into()));
     msbuild
@@ -279,8 +300,12 @@ fn build_windows(src: &Path, dir: &Path, args: &[String], stamp: &str, arch: &st
         .arg(&vcxproj)
         .arg("/p:Configuration=Release")
         .arg(format!("/p:Platform={platform}"))
+        .arg("/p:WholeProgramOptimization=false")
+        .arg("/p:TrackFileAccess=false")
         .arg("/m")
-        .arg("/nologo");
+        .arg("/nologo")
+        .env_remove("CFLAGS")
+        .env_remove("CXXFLAGS");
     run(&mut msbuild, dir, "msbuild")?;
     // libvpx names the /MD static library `vpxmd.lib` under `<Platform>/Release/`.
     let produced = [

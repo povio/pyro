@@ -33,6 +33,9 @@ pub(crate) struct SharedBlob {
     /// `PageDom::id` of the creating global: its end (document replaced or removed, worker
     /// terminated) revokes the entry (File API "blob URL store" lifetime).
     pub(crate) owner: u64,
+    /// Creating global's embedder policy and reporting configuration (`blob:` workers inherit creator COEP).
+    pub(crate) embedder_policy: pyro_net::EmbedderPolicy,
+    pub(crate) embedder_reporting: pyro_net::EmbedderReporting,
 }
 
 /// File API "blob URL store" of a browser context, shared by its documents and workers
@@ -146,6 +149,8 @@ pub(crate) fn create_object_url(
         origin: if origin == "null" { page.origin_key() } else { origin },
         partition: if unpartitioned { crate::storage_access::first_party_partition(page) } else { page.blob_partition() },
         owner: page.id(),
+        embedder_policy: page.embedder_policy(),
+        embedder_reporting: page.embedder_reporting(),
     });
     page.blob_urls.borrow_mut().insert(url.clone(), BlobUrlEntry { _origin_registration: registration });
     Ok(url)
@@ -319,6 +324,8 @@ mod store_tests {
             origin: origin.into(),
             partition: partition.map(str::to_owned),
             owner,
+            embedder_policy: Default::default(),
+            embedder_reporting: Default::default(),
         }
     }
 

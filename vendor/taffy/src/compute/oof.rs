@@ -15,7 +15,7 @@ use crate::tree::{
     AxisStaticPosition, Layout, LayoutContainingBlock, LayoutInput, LayoutOutput, LayoutPartialTreeExt, NodeId,
     OofCandidate, OofCandidates, OofPositioningArea, RequestedAxis, RunMode, SizingMode,
 };
-use crate::util::sys::{abs, f32_max, Vec};
+use crate::util::sys::{abs, f32_max, f32_min, Vec};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{AxisStaticEdge, BoxSizing, Direction};
 
@@ -385,9 +385,11 @@ pub fn compute_oof_layout(tree: &mut impl LayoutContainingBlock, node_id: NodeId
         let overflow = style.overflow();
         let reversed = output.scrollable_overflow_rect.is_reversed();
         let rect = output.scrollable_overflow_rect.rect();
-        (overflow.x.is_scroll_container() || overflow.y.is_scroll_container()).then(|| Size {
-            width: if reversed.x { area.size.width } else { f32_max(area.size.width, rect.right) },
-            height: if reversed.y { area.size.height } else { f32_max(area.size.height, rect.bottom) },
+        (overflow.x.is_scroll_container() || overflow.y.is_scroll_container()).then(|| Rect {
+            left: if reversed.x { f32_min(0.0, rect.left) } else { 0.0 },
+            right: if reversed.x { area.size.width } else { f32_max(area.size.width, rect.right) },
+            top: if reversed.y { f32_min(0.0, rect.top) } else { 0.0 },
+            bottom: if reversed.y { area.size.height } else { f32_max(area.size.height, rect.bottom) },
         })
     };
     #[cfg(not(feature = "content_size"))]
@@ -611,11 +613,42 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     direction: Direction, container_overflow: Point<Overflow>, viewport_scrollable: Point<bool>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
     trial: bool, before_layout: impl FnOnce(&mut Tree, &LayoutInput),
 ) -> Result<OofBoxLayout, (bool, Size<f32>)> {
+    if trial {
+        tree.set_anchor_trial(true);
+    }
+    let result = solve_oof_box_inner(
+        tree,
+        candidate,
+        anchor_container,
+        area_size,
+        area_offset,
+        direction,
+        container_overflow,
+        viewport_scrollable,
+        #[cfg(feature = "grid")]
+        grid_owner,
+        trial,
+        before_layout,
+    );
+    if trial {
+        tree.set_anchor_trial(false);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_oof_box_inner<Tree: LayoutContainingBlock>(
+    tree: &mut Tree, candidate: OofCandidate, anchor_container: Option<NodeId>, area_size: Size<f32>, area_offset: Point<f32>,
+    direction: Direction, container_overflow: Point<Overflow>, viewport_scrollable: Point<bool>, #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
+    trial: bool, before_layout: impl FnOnce(&mut Tree, &LayoutInput),
+) -> Result<OofBoxLayout, (bool, Size<f32>)> {
     let anchor_container = anchor_container.filter(|_| tree.uses_anchor_queries(candidate.node));
     let child_style = tree.get_oof_item_style(candidate.node);
 
     // pyro: the scrollable containing block of a box with a valid default anchor in a scroll container
-    let area_size = anchor_container.and_then(|container| tree.oof_scrollable_area(candidate.node, container, area_size)).unwrap_or(area_size);
+    let (area_size, area_offset) = anchor_container
+        .and_then(|container| tree.oof_scrollable_area(candidate.node, container, area_size, area_offset))
+        .unwrap_or((area_size, area_offset));
     // The containing block before a grid area or `position-area` cell replaces it bounds the
     // default overflow limit (css-align-3 § auto-safety-position, css-position-3 § original-cb; Chrome)
     let (original_size, original_offset) = (area_size, area_offset);
@@ -720,6 +753,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
 
     let is_replaced = child_style.is_replaced();
     let is_table = child_style.is_table();
+    let is_block = child_style.is_block();
     let item_direction = child_style.direction();
     // Taffy only supports the `horizontal-tb` writing mode, so only the inline axis can be reversed.
     // `auto` (`None`) behaves as `normal` for absolutely positioned boxes: it does not defer to the
@@ -921,7 +955,14 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
                             height: available,
                         },
                     },
-                    SizingMode::ContentSize,
+                    // pyro: when resolving `min-height`/`max-height` content keywords on an abspos
+                    // block with a definite preferred height (`height: 0px` or `500px`), its
+                    // percentage-height children resolve against that preferred height (CSSWG #11387).
+                    if is_block && axis == AbsoluteAxis::Vertical && !is_replaced && !is_table && known.height.is_some() {
+                        SizingMode::InherentSize
+                    } else {
+                        SizingMode::ContentSize
+                    },
                     axis,
                     Line::FALSE,
                 )),
@@ -1183,6 +1224,9 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         extra_padding: Rect::ZERO,
     };
     before_layout(tree, &layout_input);
+    if !trial {
+        tree.prepare_oof_children(candidate.node);
+    }
     let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
     let calc_size = tree.uses_calc_size(candidate.node);
     let final_size = Size {
@@ -1402,7 +1446,11 @@ pub(crate) fn perform_oof_layout(
 
         #[cfg(feature = "content_size")]
         {
-            let relative_location = Point { x: location.x - area_offset.x, y: location.y - area_offset.y };
+            let anchor_shift = tree.oof_anchor_scroll_offset(candidate.node, node_id);
+            let relative_location = Point {
+                x: location.x - area_offset.x + anchor_shift.x,
+                y: location.y - area_offset.y + anchor_shift.y,
+            };
             absolute_overflow_rect = absolute_overflow_rect.union(compute_scrollable_overflow_contribution(
                 relative_location,
                 final_size,

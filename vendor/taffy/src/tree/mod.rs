@@ -26,7 +26,7 @@ pub use traits::{LayoutContainingBlock, LayoutPartialTree, PrintTree, RoundTree,
 pub use traits::LayoutFlexboxContainer;
 
 #[cfg(feature = "grid")]
-pub use traits::LayoutGridContainer;
+pub use traits::{LayoutGridContainer, TableRowGroupSpec, TableRowGroupsPlan};
 
 #[cfg(feature = "block_layout")]
 pub use traits::LayoutBlockContainer;

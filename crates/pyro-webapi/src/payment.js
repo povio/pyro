@@ -256,12 +256,24 @@
   }
 
   // ---- PaymentRequest ------------------------------------------------------------------------------
-  const requests = new WeakMap(), responses = new WeakMap(), updates = new WeakMap(), changes = new WeakMap();
+  const requests = new WeakMap(), responses = new WeakMap(), updates = new WeakMap(), changes = new WeakMap(), merchants = new WeakMap();
   const state = (map, self) => {
     const s = map.get(self);
     if (s === undefined) throw new TypeErrorC('Illegal invocation');
     return s;
   };
+
+  function checkShippingOptions(shippingOptions, what) {
+    const ids = new Set();
+    let selected = null;
+    for (const o of shippingOptions) {
+      o.amount = checkAmount(o.amount, what, true);
+      if (ids.has(o.id)) throw new TypeErrorC(`${what}: Duplicate shipping option id.`);
+      ids.add(o.id);
+      if (o.selected) selected = o.id;
+    }
+    return selected;
+  }
 
   // The constructor's steps once the arguments are converted: the identifiers, the SPC method data, the
   // shipping options.
@@ -283,16 +295,9 @@
     }
     // Shipping options count only when shipping is requested: duplicates are refused, and the last
     // option marked selected is the request's `shippingOption`.
-    let selected = null;
-    if (options.requestShipping && details.shippingOptions) {
-      const ids = new Set();
-      for (const o of details.shippingOptions) {
-        o.amount = checkAmount(o.amount, "Failed to construct 'PaymentRequest': PaymentShippingOption", true);
-        if (ids.has(o.id)) throw new TypeErrorC("Failed to construct 'PaymentRequest': Duplicate shipping option id.");
-        ids.add(o.id);
-        if (o.selected) selected = o.id;
-      }
-    }
+    const selected = options.requestShipping && details.shippingOptions
+      ? checkShippingOptions(details.shippingOptions, "Failed to construct 'PaymentRequest': PaymentShippingOption")
+      : null;
     return { spc, selected };
   }
 
@@ -310,6 +315,7 @@
       requests.set(this, {
         id: details.id !== undefined ? details.id : apply(randomUUID, cryptoC, []),
         methods, details, spc,
+        requestShipping: options.requestShipping,
         shippingOption: selected,
         shippingType: options.requestShipping ? options.shippingType : null,
         // 'created', 'interactive' or 'closed'
@@ -342,10 +348,14 @@
           PromiseC.resolve(detailsPromise).then((update) => {
             if (r.phase !== 'interactive') return;
             const next = detailsOf(update, "Failed to execute 'show' on 'PaymentRequest': PaymentDetailsUpdate", false);
+            if (r.requestShipping && next.shippingOptions) {
+              checkShippingOptions(next.shippingOptions, "Failed to execute 'show' on 'PaymentRequest': PaymentShippingOption");
+            }
             if (next.total) r.details.total = next.total;
             for (const k of ['displayItems', 'shippingOptions', 'modifiers']) if (next[k]) r.details[k] = next[k];
             proceed(r);
-          }).catch((reason) => close(r, reason === undefined ? dom('The update promise was rejected.', 'AbortError') : reason));
+          }, () => close(r, dom('The update promise was rejected.', 'AbortError')))
+            .catch((e) => close(r, e));
         } else {
           // Consulting the payment handlers is a task of its own, so an abort() made right after show()
           // still finds the request interactive.
@@ -568,13 +578,36 @@
     get methodName() { return state(changes, this).methodName; }
     get methodDetails() { return state(changes, this).methodDetails; }
   }
+  class MerchantValidationEvent extends EventC {
+    constructor(type, eventInitDict = {}) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MerchantValidationEvent': 1 argument required, but only 0 present.");
+      const d = dictionary(eventInitDict, "Failed to construct 'MerchantValidationEvent'");
+      const methodName = d.methodName === undefined ? '' : str(d.methodName, "Failed to construct 'MerchantValidationEvent'", Infinity);
+      if (methodName !== '') validatePMI(methodName);
+      const rawURL = d.validationURL === undefined ? '' : str(d.validationURL, "Failed to construct 'MerchantValidationEvent'", Infinity);
+      const validationURL = new URLC(rawURL, document.baseURI).href;
+      super(type, eventInitDict);
+      merchants.set(this, { methodName, validationURL });
+    }
+    get methodName() { return state(merchants, this).methodName; }
+    get validationURL() { return state(merchants, this).validationURL; }
+    complete(merchantSessionPromise) {
+      state(merchants, this);
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'complete' on 'MerchantValidationEvent': 1 argument required, but only 0 present.");
+      if (!this.isTrusted || this.eventPhase === 0) {
+        throw dom('complete() needs an event the user agent is dispatching.', 'InvalidStateError');
+      }
+      throw dom('The event does not belong to a payment request being validated.', 'InvalidStateError');
+    }
+  }
 
   // ---- event handler attributes --------------------------------------------------------------------
   function handler(proto, type, owners) {
     const handlers = new WeakMap();
-    define(proto, 'on' + type, { enumerable: true, configurable: true,
-      get() { state(owners, this); return handlers.get(this)?.value ?? null; },
-      set(v) {
+    const name = 'on' + type, g = 'get ' + name, st = 'set ' + name;
+    const getFn = { [g]() { state(owners, this); return handlers.get(this)?.value ?? null; } }[g];
+    const setFn = {
+      [st](v) {
         state(owners, this);
         const old = handlers.get(this);
         if (typeof v !== 'function') {
@@ -585,14 +618,17 @@
           handlers.set(this, entry);
           this.addEventListener(type, entry.fn);
         }
-      } });
+      },
+    }[st];
+    define(proto, name, { enumerable: true, configurable: true, get: getFn, set: setFn });
   }
   handler(PaymentRequest.prototype, 'shippingaddresschange', requests);
   handler(PaymentRequest.prototype, 'shippingoptionchange', requests);
   handler(PaymentRequest.prototype, 'paymentmethodchange', requests);
+  handler(PaymentRequest.prototype, 'merchantvalidation', requests);
   handler(PaymentResponse.prototype, 'payerdetailchange', responses);
 
-  for (const C of [PaymentRequest, PaymentResponse, PaymentRequestUpdateEvent, PaymentMethodChangeEvent]) {
+  for (const C of [PaymentRequest, PaymentResponse, PaymentRequestUpdateEvent, PaymentMethodChangeEvent, MerchantValidationEvent]) {
     define(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
     for (const k of O.getOwnPropertyNames(C.prototype)) {
       if (k === 'constructor') continue;
@@ -606,9 +642,11 @@
   define(PaymentRequest.prototype.show, 'length', { value: 0, configurable: true });
   define(PaymentRequestUpdateEvent, 'length', { value: 1, configurable: true });
   define(PaymentMethodChangeEvent, 'length', { value: 1, configurable: true });
+  define(MerchantValidationEvent, 'length', { value: 1, configurable: true });
+  define(MerchantValidationEvent.prototype.complete, 'length', { value: 1, configurable: true });
   define(PaymentResponse, 'length', { value: 0, configurable: true });
   define(PaymentResponse.prototype.retry, 'length', { value: 0, configurable: true });
   define(PaymentResponse.prototype.complete, 'length', { value: 0, configurable: true });
 
-  return { PaymentRequest, PaymentResponse, PaymentRequestUpdateEvent, PaymentMethodChangeEvent };
+  return { PaymentRequest, PaymentResponse, PaymentRequestUpdateEvent, PaymentMethodChangeEvent, MerchantValidationEvent };
 });

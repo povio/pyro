@@ -50,6 +50,8 @@ pub(crate) struct TouchCapture {
     pub(crate) pending: Option<NodeId>,
     pub(crate) current: Option<NodeId>,
     pub(crate) pending_removals: u64,
+    pub(crate) pending_explicit: bool,
+    pub(crate) current_explicit: bool,
 }
 
 thread_local! {
@@ -76,7 +78,7 @@ pub(crate) fn touch_capture_begin(page: &PageDom, id: i32, target: NodeId) {
     TOUCH_CAPTURE.with(|t| {
         let mut t = t.borrow_mut();
         t.retain(|(p, i, _)| !(*p == key && *i == id));
-        t.push((key, id, TouchCapture { pending: Some(target), current: None, pending_removals: removals }));
+        t.push((key, id, TouchCapture { pending: Some(target), current: None, pending_removals: removals, pending_explicit: false, current_explicit: false }));
     });
 }
 
@@ -175,20 +177,44 @@ fn node_removed_since(page: &PageDom, el: NodeId, since: u64) -> bool {
         )
 }
 
+/// Whether the mouse/pen pointer has an active or pending capture in `page`.
+pub(crate) fn mouse_has_capture(page: &PageDom) -> bool {
+    let c = page.mouse_capture.get();
+    c.pending.is_some() || c.current.is_some()
+}
+
+/// Whether the mouse/pen pointer has a pending capture in `page`.
+pub(crate) fn mouse_pending_capture(page: &PageDom) -> bool {
+    page.mouse_capture.get().pending.is_some()
+}
+
 /// "Process pending pointer capture" for touch pointer `id` (Pointer Events §4.1.3.2): returns
 /// where `lostpointercapture` fires (the old capture target, its document when that left the
 /// document) and where `gotpointercapture` does (the new one); the caller fires them, lost
-/// first. A pending target that left the document is no longer pending.
+/// first. Implicit touch capture routes events without dispatching capture notifications unless
+/// `setPointerCapture` was explicitly called.
 pub(crate) fn touch_process_pending(page: &PageDom, id: i32) -> (Option<NodeId>, Option<NodeId>) {
     let Some(c) = touch_capture(page, id) else { return (None, None) };
     let pending = c.pending.filter(|&p| capture_connected(page, p) && !node_removed_since(page, p, c.pending_removals));
-    let lost = c.current.filter(|&cur| Some(cur) != pending).map(|cur| if capture_connected(page, cur) { cur } else { page.document() });
-    let mut current = if lost.is_some() { None } else { c.current };
-    let got = pending.filter(|&p| Some(p) != current);
-    if got.is_some() {
-        current = got;
-    }
-    set_touch_capture(page, id, TouchCapture { pending, current, pending_removals: c.pending_removals });
+    let pending_explicit = c.pending_explicit && pending.is_some();
+    let lost = if c.current_explicit && c.current.is_some() && (c.current != pending || !pending_explicit) {
+        c.current.map(|cur| if capture_connected(page, cur) { cur } else { page.document() })
+    } else {
+        None
+    };
+    let same_target = pending.is_some() && c.current == pending && c.current_explicit == pending_explicit;
+    let (current, current_explicit, got) = if same_target {
+        (c.current, c.current_explicit, None)
+    } else if let Some(p) = pending {
+        (Some(p), pending_explicit, pending_explicit.then_some(p))
+    } else {
+        (None, false, None)
+    };
+    set_touch_capture(
+        page,
+        id,
+        TouchCapture { pending, current, pending_removals: c.pending_removals, pending_explicit, current_explicit },
+    );
     (lost, got)
 }
 
@@ -196,7 +222,7 @@ pub(crate) fn touch_process_pending(page: &PageDom, id: i32) -> (Option<NodeId>,
 /// any more, so [`touch_process_pending`] loses the current one (the returned lost target).
 pub(crate) fn touch_release_pending(page: &PageDom, id: i32) -> Option<NodeId> {
     if let Some(c) = touch_capture(page, id) {
-        set_touch_capture(page, id, TouchCapture { pending: None, ..c });
+        set_touch_capture(page, id, TouchCapture { pending: None, pending_explicit: false, ..c });
     }
     touch_process_pending(page, id).0
 }
@@ -232,7 +258,7 @@ pub(crate) fn set_pointer_capture<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) 
     if id != mouse {
         if let Some(c) = touch_capture(page, id).filter(|_| capture_connected(page, n.id)) {
             let removals = page.dom.borrow().removal_count();
-            set_touch_capture(page, id, TouchCapture { pending: Some(n.id), pending_removals: removals, ..c });
+            set_touch_capture(page, id, TouchCapture { pending: Some(n.id), pending_removals: removals, pending_explicit: true, ..c });
         }
         return Ok(s.undefined());
     }
@@ -253,7 +279,7 @@ pub(crate) fn release_pointer_capture<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'
     }
     if id != mouse {
         if let Some(c) = touch_capture(page, id).filter(|c| c.pending == Some(n.id)) {
-            set_touch_capture(page, id, TouchCapture { pending: None, ..c });
+            set_touch_capture(page, id, TouchCapture { pending: None, pending_explicit: false, ..c });
         }
         return Ok(s.undefined());
     }

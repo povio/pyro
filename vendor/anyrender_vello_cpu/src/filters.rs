@@ -337,10 +337,19 @@ impl FilterPlan {
         if w == 0 || h == 0 {
             return Vec::new();
         }
-        if let Some(graph) = &self.graph {
-            return vec![FilteredImage::scaled(graph.render(pixels, images, region), origin, 1)];
-        }
         let mut scratch = Vec::new();
+        if let Some(graph) = &self.graph {
+            let image = match (graph.single_blur_sigma(), uniform) {
+                (Some(sigma), Some(color)) => {
+                    let mut plane = alpha_plane(&pixels);
+                    blur(&mut plane, &mut scratch, w, h, 1, sigma);
+                    let color = color.with_alpha(1.0).to_rgba8();
+                    tinted(&plane, w, h, [color.r, color.g, color.b, 255])
+                }
+                _ => graph.render(pixels, images, region),
+            };
+            return vec![FilteredImage::scaled(image, origin, 1)];
+        }
         match self.steps[..] {
             [Step::Blur { sigma }] => {
                 let image = match uniform {

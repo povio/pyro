@@ -304,8 +304,9 @@ const paperCutScenario = ([key, { what, html, pages }]) => ({
       s.page.sessionId,
     );
     const got = Buffer.from(data, 'base64').toString('latin1').match(/\/Type\s*\/Page\b/g)?.length;
-    // Not exact: comparing versions is the point, and pagination rules change the count.
-    assert(Math.abs(got - pages) <= 2, `${got} pages, not about ${pages}`);
+    // Not exact: comparing versions is the point, and fallback font metrics / pagination rules vary by OS.
+    const tol = Math.max(2, Math.ceil(pages * 0.3));
+    assert(Math.abs(got - pages) <= tol, `${got} pages, not about ${pages} (±${tol})`);
   },
 });
 
@@ -1517,9 +1518,12 @@ async function runScenario(sc, bin, site, playwright) {
       (async () => {
         if (!sc.playwright && !sc.webview) env.cdp = cdp = await Cdp.open(b.wsUrl);
         if (sc.setup) state = await sc.setup(env);
-        for (let i = 0; i < warmup; i++) {
+        const warmupStart = now();
+        const maxWarmup = Math.max(warmup, Math.min(iterations, 500));
+        for (let i = 0; i < maxWarmup; i++) {
           await sc.before?.(state, -1 - i, env);
           await sc.run(state, -1 - i, env);
+          if (i + 1 >= warmup && now() - warmupStart >= 25) break;
         }
         // Stage timers are process-wide, so one control connection sees every client's commands.
         const control = PERF_TRACE ? (cdp ?? (perfCdp = await Cdp.open(b.wsUrl))) : null;
@@ -1685,7 +1689,8 @@ async function main() {
   const raw = new Map(scenarios.map((s) => [s.name, new Map(bins.map((b) => [b.label, { rounds: [], errors: [] }]))]));
 
   for (let round = 0; round < ROUNDS; round++) {
-    const order = round % 2 ? [...bins].reverse() : bins;
+    const shift = round % bins.length;
+    const order = [...bins.slice(shift), ...bins.slice(0, shift)];
     for (const sc of scenarios) {
       for (const bin of order) {
         const r = await runScenario(sc, bin, site.url, playwright);

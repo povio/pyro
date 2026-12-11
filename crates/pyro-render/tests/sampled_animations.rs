@@ -91,6 +91,7 @@ fn text(frames: &[(f64, &str)], progress: f64, easing: Option<&str>) -> Effect {
                     easing: None,
                     composite: None,
                     declarations: (*declarations).into(),
+                    attr_tainted: false,
                 })
                 .collect(),
         })),

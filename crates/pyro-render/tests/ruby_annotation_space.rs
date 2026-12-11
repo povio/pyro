@@ -80,3 +80,15 @@ fn the_first_line_has_no_line_to_take_room_from() {
     let img = render("", "<div><ruby>abc<rt>XYZ</rt></ruby><br>def</div>");
     assert_eq!(first_words(&img), vec![[10, 30], [34, 54]]);
 }
+
+#[test]
+fn intra_base_white_space_trailing_in_rb() {
+    let html_test = "<!doctype html><style>ruby { font: 40px/1 Ahem; }</style><ruby>b<rb> </rb><rb> c</rb><rb>d </rb><rb> </rb><rb>e</rb><rt>a</rt><rt></rt><rt>a</rt><rt>a</rt><rt></rt><rt>a</rt></ruby>";
+    let html_ref = "<!doctype html><style>ruby { font: 40px/1 Ahem; }</style><ruby><rb>b</rb><rt>a</rt><rb>&nbsp;</rb><rt></rt><rb>c</rb><rt>a</rt><rb>d&nbsp;</rb><rt>a</rt><rb>e</rb><rt>a</rt></ruby>";
+    let fetcher: Arc<dyn Fetcher> = Arc::new(AhemFetch);
+    let mut r = Renderer::new();
+    r.text_antialiasing = false;
+    let img1 = r.render(&Snapshot { html: html_test.into(), base_url: "http://t/".into(), width: 400, height: 120, device_scale_factor: 1.0, ..Default::default() }, Area::Viewport, Backend::Cpu, &fetcher).unwrap().0;
+    let img2 = r.render(&Snapshot { html: html_ref.into(), base_url: "http://t/".into(), width: 400, height: 120, device_scale_factor: 1.0, ..Default::default() }, Area::Viewport, Backend::Cpu, &fetcher).unwrap().0;
+    assert_eq!(img1.data, img2.data, "intra-base trailing ws should match nbsp");
+}

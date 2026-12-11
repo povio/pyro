@@ -634,9 +634,12 @@ impl Display {
         if is_root_element && (self.is_contents() || self.is_list_item()) {
             return Display::Block;
         }
-        // pyro: a blockified run-in is a block.
+        // pyro: `run-in` (or `run-in <display-inside>`) blockifies to `block` / `block <inside>`.
         if self.is_run_in() {
-            return Display::Block;
+            if self.is_pyro_ruby() {
+                return Display::PyroBlockRuby;
+            }
+            return Display::from3(DisplayOutside::Block, self.inside(), self.is_list_item());
         }
         // pyro: `ruby` blockifies to `block ruby`, `ruby-text` to `block` (as Blink).
         if self.is_pyro_ruby() {
@@ -706,6 +709,7 @@ enum DisplayKeyword {
     Full(Display),
     Inside(DisplayInside),
     Outside(DisplayOutside),
+    RunIn,
     ListItem,
     /// pyro: the `math` inside keyword (CSS Display 4, MathML Core): an inside of its own on a
     /// MathML element; on any other element it computes to `flow`, as it is kept here (pyro lays
@@ -771,7 +775,7 @@ impl DisplayKeyword {
             /// https://drafts.csswg.org/css-display/#typedef-display-outside
             "block" => Outside(DisplayOutside::Block),
             "inline" => Outside(DisplayOutside::Inline),
-            "run-in" => Full(Display::RunIn),
+            "run-in" => RunIn,
 
             "list-item" => ListItem,
 
@@ -800,7 +804,17 @@ impl ToCss for Display {
         let outside = self.outside();
         let inside = self.inside();
         if self.is_run_in() {
-            return dest.write_str("run-in");
+            dest.write_str("run-in")?;
+            if self.is_pyro_ruby() {
+                dest.write_str(" ruby")?;
+            } else if inside != DisplayInside::Flow {
+                dest.write_char(' ')?;
+                inside.to_css(dest)?;
+            }
+            if self.is_list_item() {
+                dest.write_str(" list-item")?;
+            }
+            return Ok(());
         }
         // pyro: see `Display::MATH_MASK`.
         if self.is_pyro_math() {
@@ -889,6 +903,10 @@ impl ToTyped for Display {
             return Err(());
         }
 
+        if self.is_run_in() && (inside != DisplayInside::Flow || self.is_pyro_ruby() || self.is_list_item()) {
+            return Err(());
+        }
+
         if self.is_list_item()
             && (outside != DisplayOutside::Block || inside != DisplayInside::Flow)
         {
@@ -906,6 +924,7 @@ impl ToTyped for Display {
 impl Parse for Display {
     fn parse(_: &ParserContext, input: &mut Parser) -> Result<Display, ParseError> {
         let mut got_list_item = false;
+        let mut got_run_in = false;
         let mut got_math = false;
         // pyro: see `Display::RUBY_MASK`.
         let mut got_ruby = false;
@@ -933,6 +952,9 @@ impl Parse for Display {
             DisplayKeyword::Inside(i) => {
                 inside = Some(i);
             },
+            DisplayKeyword::RunIn => {
+                got_run_in = true;
+            },
             DisplayKeyword::ListItem => {
                 got_list_item = true;
             },
@@ -942,6 +964,9 @@ impl Parse for Display {
             match kw {
                 DisplayKeyword::ListItem if !got_list_item => {
                     got_list_item = true;
+                },
+                DisplayKeyword::RunIn if !got_run_in => {
+                    got_run_in = true;
                 },
                 DisplayKeyword::Outside(o) if outside.is_none() => {
                     outside = Some(o);
@@ -966,6 +991,10 @@ impl Parse for Display {
             }
         }
 
+        if got_run_in && (outside.is_some() || got_math || layout_name.is_some()) {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+
         let inside = inside.unwrap_or(DisplayInside::Flow);
         let outside = outside.unwrap_or_else(|| {
             if got_math || got_ruby { DisplayOutside::Inline } else { inside.default_display_outside() }
@@ -977,14 +1006,22 @@ impl Parse for Display {
             return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
         }
         if got_ruby {
-            return Ok(Display(Display::new(outside, inside).0 | Display::RUBY_MASK));
+            let mut raw = Display::new(outside, inside).0 | Display::RUBY_MASK;
+            if got_run_in {
+                raw |= Display::RUN_IN_MASK;
+            }
+            return Ok(Display(raw));
         }
 
         if let Some(name) = layout_name {
             return Ok(Display::layout(outside, name.0.as_ref()));
         }
 
-        Ok(Display::from3(outside, inside, got_list_item))
+        let mut display = Display::from3(outside, inside, got_list_item);
+        if got_run_in {
+            display.0 |= Display::RUN_IN_MASK;
+        }
+        Ok(display)
     }
 }
 
@@ -1042,13 +1079,11 @@ pub type MaxLinesProp = GenericMaxLinesProp<PositiveInteger>;
 
 impl Parse for BlockEllipsisProp {
     fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
-            || input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
-        {
-            return Ok(Self::None);
+        if input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok() {
+            return Ok(Self::NoEllipsis);
         }
-        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
-            return Ok(Self::Auto);
+        if input.try_parse(|i| i.expect_ident_matching("ellipsis")).is_ok() {
+            return Ok(Self::Ellipsis);
         }
         let s = input.expect_string()?.as_ref();
         Ok(Self::String(crate::values::AtomString::from(s)))
@@ -1512,6 +1547,7 @@ impl ToCss for ScrollSnapAlign {
 pub enum ScrollSnapStop {
     Normal,
     Always,
+    Before,
 }
 
 /// pyro: the `scroll-initial-target` property (CSS Scroll Snap 2): `none | nearest`. With
@@ -1954,14 +1990,19 @@ impl Parse for LineClamp {
             return Ok(Self::none());
         }
 
-        let mut max_lines = None;
+        let mut lines = None;
+        let mut auto = false;
         let mut block_ellipsis = None;
 
         loop {
-            if max_lines.is_none()
-                && let Ok(value) = input.try_parse(|i| MaxLines::parse(context, i))
+            if lines.is_none()
+                && let Ok(value) = input.try_parse(|i| PositiveInteger::parse(context, i))
             {
-                max_lines = Some(value);
+                lines = Some(value);
+                continue;
+            }
+            if !auto && input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+                auto = true;
                 continue;
             }
             if block_ellipsis.is_none()
@@ -1974,7 +2015,7 @@ impl Parse for LineClamp {
             break;
         }
 
-        if max_lines.is_none() && block_ellipsis.is_none() {
+        if lines.is_none() && !auto && block_ellipsis.is_none() {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
@@ -1983,7 +2024,10 @@ impl Parse for LineClamp {
             .is_ok();
 
         let block_ellipsis = block_ellipsis.unwrap_or(BlockEllipsis::Ellipsis);
-        let max_lines = max_lines.unwrap_or_else(MaxLines::auto);
+        let max_lines = match lines {
+            Some(value) => MaxLines::lines(value, auto),
+            None => MaxLines::auto(),
+        };
 
         Ok(Self {
             max_lines,
@@ -2561,10 +2605,13 @@ pub enum BreakBetween {
     Avoid,
     AvoidPage,
     AvoidColumn,
+    AvoidRegion,
     Left,
     Right,
     /// pyro: `column` (CSS Fragmentation 3), forces a column break.
     Column,
+    /// CSS Fragmentation 3 `region`.
+    Region,
     /// css-break-4 `recto`: a forced page break to a right page (the page side follows the root's
     /// direction and writing mode), forcing the page break like `page` does here.
     Recto,
@@ -2588,7 +2635,9 @@ impl BreakBetween {
             BreakBetween::Page
             | BreakBetween::AvoidPage
             | BreakBetween::AvoidColumn
+            | BreakBetween::AvoidRegion
             | BreakBetween::Column
+            | BreakBetween::Region
             | BreakBetween::Recto
             | BreakBetween::Verso => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
         }
@@ -2610,7 +2659,9 @@ impl BreakBetween {
             BreakBetween::Always
             | BreakBetween::AvoidPage
             | BreakBetween::AvoidColumn
+            | BreakBetween::AvoidRegion
             | BreakBetween::Column
+            | BreakBetween::Region
             | BreakBetween::Recto
             | BreakBetween::Verso => Ok(()),
         }
@@ -2643,6 +2694,7 @@ pub enum BreakWithin {
     Avoid,
     AvoidPage,
     AvoidColumn,
+    AvoidRegion,
 }
 
 impl BreakWithin {
@@ -2655,7 +2707,7 @@ impl BreakWithin {
         let break_value = BreakWithin::parse(input)?;
         match break_value {
             BreakWithin::Auto | BreakWithin::Avoid => Ok(break_value),
-            BreakWithin::AvoidPage | BreakWithin::AvoidColumn => {
+            BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => {
                 Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
             },
         }
@@ -2671,9 +2723,100 @@ impl BreakWithin {
     {
         match *self {
             BreakWithin::Auto | BreakWithin::Avoid => self.to_css(dest),
-            BreakWithin::AvoidPage | BreakWithin::AvoidColumn => Ok(()),
+            BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => Ok(()),
         }
     }
+}
+
+/// Values for `block-step-insert`: `margin-box | padding-box | content-box`.
+///
+/// <https://drafts.csswg.org/css-rhythm/#block-step-insert>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BlockStepInsert {
+    MarginBox,
+    PaddingBox,
+    ContentBox,
+}
+
+/// Values for `block-step-align`: `auto | center | start | end`.
+///
+/// <https://drafts.csswg.org/css-rhythm/#block-step-align>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BlockStepAlign {
+    Auto,
+    Center,
+    Start,
+    End,
+}
+
+/// Values for `block-step-round`: `up | down | nearest`.
+///
+/// <https://drafts.csswg.org/css-rhythm/#block-step-round>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BlockStepRound {
+    Up,
+    Down,
+    Nearest,
 }
 
 /// The value for the `overflow-x` / `overflow-y` properties.
@@ -2819,6 +2962,7 @@ pub use crate::values::generics::box_::PositionProperty;
     PartialEq,
     Serialize,
     SpecifiedValueInfo,
+    ToAnimatedValue,
     ToComputedValue,
     ToCss,
     ToResolvedValue,
@@ -3116,6 +3260,9 @@ pub enum ReadingFlow {
     GridRows,
     GridColumns,
     GridOrder,
+    GridLanesFlow,
+    GridLanesTrack,
+    GridLanesOrder,
 }
 
 /// Whether the element's text is rendered aurally (CSS Speech Level 1).

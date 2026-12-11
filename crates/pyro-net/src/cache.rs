@@ -170,6 +170,77 @@ pub(crate) enum Lookup {
     /// Stale, but inside its `stale-while-revalidate` window: usable as-is
     /// while the caller revalidates it in the background.
     StaleWhileRevalidate(Cached),
+    /// Fresh partial response (`206`) starting at byte 0; the caller may
+    /// complete it with `Range: bytes={from}-`.
+    CompletePartial { cached: Cached, from: u64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PartialRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) total: Option<u64>,
+}
+
+enum ByteRange {
+    Exact(u64, u64),
+    From(u64),
+    Suffix(u64),
+    Unsupported,
+}
+
+pub(crate) fn parse_content_range(headers: &HeaderMap) -> Option<PartialRange> {
+    let raw = headers.get(header::CONTENT_RANGE)?.to_str().ok()?.trim();
+    let rest = raw.strip_prefix("bytes ")?.trim();
+    let (range, total_str) = rest.split_once('/')?;
+    if range == "*" {
+        return None;
+    }
+    let (start_s, end_s) = range.split_once('-')?;
+    let start = start_s.parse::<u64>().ok()?;
+    let end = end_s.parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_str == "*" {
+        None
+    } else {
+        let t = total_str.parse::<u64>().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some(PartialRange { start, end, total })
+}
+
+fn parse_request_range(headers: &HeaderMap) -> Option<ByteRange> {
+    let raw = headers.get(header::RANGE)?.to_str().ok()?.trim();
+    let spec = raw.strip_prefix("bytes=")?.trim();
+    if spec.contains(',') || spec.is_empty() {
+        return Some(ByteRange::Unsupported);
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return Some(ByteRange::Unsupported);
+    };
+    if start_s.is_empty() {
+        let Ok(n) = end_s.parse::<u64>() else { return Some(ByteRange::Unsupported) };
+        if n == 0 {
+            return Some(ByteRange::Unsupported);
+        }
+        Some(ByteRange::Suffix(n))
+    } else if end_s.is_empty() {
+        let Ok(s) = start_s.parse::<u64>() else { return Some(ByteRange::Unsupported) };
+        Some(ByteRange::From(s))
+    } else {
+        let (Ok(s), Ok(e)) = (start_s.parse::<u64>(), end_s.parse::<u64>()) else {
+            return Some(ByteRange::Unsupported);
+        };
+        if s > e {
+            return Some(ByteRange::Unsupported);
+        }
+        Some(ByteRange::Exact(s, e))
+    }
 }
 
 struct Entry {
@@ -178,6 +249,7 @@ struct Entry {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    partial: Option<PartialRange>,
     /// Wall-clock seconds (RFC 9111 §4.2.3 request_time / response_time).
     request_time: f64,
     response_time: f64,
@@ -277,6 +349,74 @@ impl Entry {
             encoded_len: self.encoded_len,
         }
     }
+
+    fn slice_range(&self, age: f64, spec: &ByteRange) -> Option<Cached> {
+        let len = self.body.len() as u64;
+        if len == 0 {
+            return None;
+        }
+        let (offset, slice_len, cr_start, cr_end, cr_total) = match self.partial {
+            None => {
+                if self.status != StatusCode::OK {
+                    return None;
+                }
+                let (s, e) = match *spec {
+                    ByteRange::Exact(s, e) => (s, e.min(len - 1)),
+                    ByteRange::From(s) => (s, len - 1),
+                    ByteRange::Suffix(n) => (len.saturating_sub(n), len - 1),
+                    ByteRange::Unsupported => return None,
+                };
+                if s > e || s >= len {
+                    return None;
+                }
+                (s as usize, (e - s + 1) as usize, s, e, Some(len))
+            }
+            Some(p) => {
+                let stored_end = p.start + len;
+                let reaches_eof = p.total.is_some_and(|t| p.end + 1 >= t);
+                match *spec {
+                    ByteRange::Exact(s, e) => {
+                        if s < p.start || s >= stored_end {
+                            return None;
+                        }
+                        if e >= stored_end && !reaches_eof {
+                            return None;
+                        }
+                        let actual_e = e.min(stored_end - 1);
+                        ((s - p.start) as usize, (actual_e - s + 1) as usize, s, actual_e, p.total)
+                    }
+                    ByteRange::From(s) => {
+                        if !reaches_eof || s < p.start || s >= stored_end {
+                            return None;
+                        }
+                        let actual_e = stored_end - 1;
+                        ((s - p.start) as usize, (actual_e - s + 1) as usize, s, actual_e, p.total)
+                    }
+                    ByteRange::Suffix(n) => {
+                        if !reaches_eof || len < n {
+                            return None;
+                        }
+                        let offset = (len - n) as usize;
+                        let total = p.total?;
+                        let s = total.saturating_sub(n);
+                        (offset, n as usize, s, total - 1, Some(total))
+                    }
+                    ByteRange::Unsupported => return None,
+                }
+            }
+        };
+        let mut cached = self.cached(age);
+        cached.status = StatusCode::PARTIAL_CONTENT;
+        cached.body = self.body.slice(offset..offset + slice_len);
+        let total_str = cr_total.map_or_else(|| "*".to_owned(), |t| t.to_string());
+        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {cr_start}-{cr_end}/{total_str}")) {
+            cached.headers.insert(header::CONTENT_RANGE, cr);
+        }
+        if let Ok(cl) = HeaderValue::from_str(&slice_len.to_string()) {
+            cached.headers.insert(header::CONTENT_LENGTH, cl);
+        }
+        Some(cached)
+    }
 }
 
 pub(crate) struct HttpCache {
@@ -331,15 +471,26 @@ impl HttpCache {
     }
 
     /// Removes the responses of `url`'s origin (`Clear-Site-Data: "cache"`).
-    pub fn clear_origin(&mut self, url: &Url) {
+    /// Removes the responses of `url`'s origin in `partition` (`Clear-Site-Data: "cache"`
+    /// partitioned by top-level site and ancestor cross-site bit).
+    pub fn clear_origin_in_partition(&mut self, url: &Url, partition: Option<&str>) {
         let origin = url.origin();
         let bytes = &mut self.bytes;
         self.entries.retain(|key, variants| {
-            let keep = Url::parse(key).map_or(true, |k| k.origin() != origin);
-            if !keep {
-                *bytes -= variants.iter().map(|e| e.size).sum::<usize>();
+            if Url::parse(key).is_ok_and(|k| k.origin() == origin) {
+                let mut removed = 0usize;
+                variants.retain(|e| {
+                    let drop_it = e.partition.as_deref() == partition;
+                    if drop_it {
+                        removed += e.size;
+                    }
+                    !drop_it
+                });
+                *bytes -= removed;
+                !variants.is_empty()
+            } else {
+                true
             }
-            keep
         });
         self.prune_nvs();
     }
@@ -383,6 +534,10 @@ impl HttpCache {
         if req.no_store {
             return Lookup::Miss;
         }
+        let req_range = parse_request_range(request);
+        if matches!(req_range, Some(ByteRange::Unsupported)) {
+            return Lookup::Miss;
+        }
         self.tick += 1;
         let tick = self.tick;
         // An entry stored under this very URL wins; failing that, one whose `No-Vary-Search` makes
@@ -407,9 +562,7 @@ impl HttpCache {
         entry.used = tick;
         let age = entry.current_age(now);
         let lifetime = entry.freshness_lifetime(self.shared);
-        let outcome = if matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached) {
-            Lookup::Hit(entry.cached(age))
-        } else {
+        let outcome = {
             let redirect = entry.status.is_redirection();
             let response = Directives::parse(&entry.headers, false);
             // `Pragma: no-cache` of a response is no standard directive (RFC 9111 §5.4 is for
@@ -443,10 +596,26 @@ impl HttpCache {
                 && req.min_fresh.is_none()
                 && !response.must_revalidate
                 && response.stale_while_revalidate.is_some_and(|window| age < lifetime + window as f64);
-            if fresh_enough || stale_accepted {
-                Lookup::Hit(entry.cached(age))
-            } else if redirect {
-                // A 304 to a redirect would be served as the final response.
+            if fresh_enough || stale_accepted || matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached) {
+                match (&req_range, entry.partial) {
+                    (None, None) => Lookup::Hit(entry.cached(age)),
+                    (None, Some(p)) if p.start == 0 && !entry.body.is_empty() => {
+                        if matches!(mode, CacheMode::OnlyIfCached) || req.only_if_cached {
+                            Lookup::Miss
+                        } else if mode == CacheMode::ForceCache {
+                            Lookup::Hit(entry.cached(age))
+                        } else {
+                            Lookup::CompletePartial { cached: entry.cached(age), from: entry.body.len() as u64 }
+                        }
+                    }
+                    (None, Some(_)) => Lookup::Miss,
+                    (Some(spec), _) => match entry.slice_range(age, spec) {
+                        Some(sliced) => Lookup::Hit(sliced),
+                        None => Lookup::Miss,
+                    },
+                }
+            } else if redirect || entry.partial.is_some() || req_range.is_some() {
+                // A 304 to a redirect, or stale partial/ranged responses, go to the network.
                 Lookup::Miss
             } else if stale_while_revalidate {
                 Lookup::StaleWhileRevalidate(entry.cached(age))
@@ -519,6 +688,42 @@ impl HttpCache {
         }
     }
 
+    /// Whether a final response to `method` for `url` may be stored (RFC 9111 §3).
+    pub fn storable_request(
+        &self,
+        method: &http::Method,
+        url: &Url,
+        status: StatusCode,
+        response: &HeaderMap,
+        request: &HeaderMap,
+        mode: CacheMode,
+    ) -> bool {
+        if *method == http::Method::GET {
+            return self.storable(status, response, request, mode);
+        }
+        if !matches!(*method, http::Method::POST | http::Method::PATCH) || self.shared {
+            return false;
+        }
+        // RFC 9111 §3 / §4.4: responses to POST/PATCH may only be stored (for subsequent GET/HEAD)
+        // when they include explicit freshness information AND a `Content-Location` that resolves
+        // to the same URI as the effective request URI (ignoring fragments).
+        let Some(cl_raw) = response.get(header::CONTENT_LOCATION).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let Ok(mut cl) = url.join(cl_raw.trim()) else {
+            return false;
+        };
+        cl.set_fragment(None);
+        let mut req_uri = url.clone();
+        req_uri.set_fragment(None);
+        if cl != req_uri {
+            return false;
+        }
+        let resp = Directives::parse(response, false);
+        let explicit = resp.max_age.is_some() || response.contains_key(header::EXPIRES);
+        explicit && self.storable(status, response, request, mode)
+    }
+
     /// Whether a final response may be stored (RFC 9111 §3, plus the scope above).
     pub fn storable(&self, status: StatusCode, response: &HeaderMap, request: &HeaderMap, mode: CacheMode) -> bool {
         if !self.enabled() || mode == CacheMode::NoStore {
@@ -531,9 +736,10 @@ impl HttpCache {
         // (`Range` is unsupported) aside; a redirect only with a `Location` it
         // can be followed to (and, below, an explicit lifetime).
         let followable = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) && response.contains_key(header::LOCATION);
+        let partial_ok = !self.shared && status == StatusCode::PARTIAL_CONTENT && parse_content_range(response).is_some();
         if status.is_informational()
             || (status.is_redirection() && !followable)
-            || status == StatusCode::PARTIAL_CONTENT
+            || (status == StatusCode::PARTIAL_CONTENT && !partial_ok)
             || !(200..600).contains(&status.as_u16())
         {
             return false;
@@ -542,7 +748,9 @@ impl HttpCache {
         if req.no_store || resp.no_store {
             return false;
         }
-        if response.contains_key(header::SET_COOKIE) || response.contains_key(header::CONTENT_RANGE) {
+        if response.contains_key(header::SET_COOKIE)
+            || (status != StatusCode::PARTIAL_CONTENT && response.contains_key(header::CONTENT_RANGE))
+        {
             return false;
         }
         if vary_names(response).is_none() {
@@ -597,12 +805,16 @@ impl HttpCache {
         let used = self.tick;
         let nvs = NoVarySearch::from_headers(response);
         let nvs = (!nvs.is_default()).then(|| (nvs, url.clone()));
+        let partial = (status == StatusCode::PARTIAL_CONTENT)
+            .then(|| parse_content_range(response))
+            .flatten();
         let entry = Entry {
             id,
             vary,
             status,
             headers,
             body,
+            partial,
             request_time,
             response_time,
             protocol,
@@ -617,7 +829,12 @@ impl HttpCache {
         let variants = self.entries.entry(k.to_owned()).or_default();
         if let Some(i) = variants
             .iter()
-            .position(|e| e.vary == entry.vary && e.credentialed == credentialed && e.partition == entry.partition)
+            .position(|e| {
+                e.vary == entry.vary
+                    && e.credentialed == credentialed
+                    && e.partition == entry.partition
+                    && (entry.partial.is_none() || e.partial == entry.partial)
+            })
         {
             self.bytes -= variants.remove(i).size;
         }

@@ -114,7 +114,7 @@
       // ends the attribution.)
       if (d.attribution !== 0) native.setAmbient(d.attribution);
       try {
-        d.callback.call(observer, list, observer, options);
+        native.invokeCallback(observer, list, options, d.callback);
       } catch (e) {
         native.reportException(e);
       }
@@ -123,7 +123,7 @@
   const schedule = () => {
     if (!scheduled) {
       scheduled = true;
-      setTimeoutC(deliver, 0);
+      native.queueDeliver(deliver);
     }
   };
   // Event Timing: an observer's durationThreshold (default 104, at least 16,

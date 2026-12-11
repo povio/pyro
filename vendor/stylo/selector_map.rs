@@ -12,7 +12,9 @@ use crate::derives::*;
 use crate::dom::TElement;
 use crate::rule_tree::CascadeLevel;
 use crate::selector_parser::SelectorImpl;
-use crate::stylist::{CascadeData, ContainerConditionId, Rule, ScopeConditionId, Stylist};
+use crate::stylist::{
+    CascadeData, ContainerConditionId, NavigationConditionId, Rule, ScopeConditionId, Stylist,
+};
 use crate::{Atom, LocalName, Namespace, ShrinkIfNeeded, WeakAtom};
 use dom::ElementState;
 use hashbrown::hash_map;
@@ -377,6 +379,14 @@ impl SelectorMap<Rule> {
                     stylist,
                     element,
                     matching_context,
+                )
+            {
+                continue;
+            }
+            if rule.navigation_condition_id != NavigationConditionId::none()
+                && !cascade_data.navigation_condition_matches(
+                    rule.navigation_condition_id,
+                    stylist,
                 )
             {
                 continue;

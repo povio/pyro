@@ -56,9 +56,9 @@
 
   const chapters = new WeakMap();
   class ChapterInformation {
-    constructor(t, title, startTime, artwork) {
-      if (t !== token) throw illegal('ChapterInformation');
-      chapters.set(this, { title, startTime, artwork });
+    constructor() {
+      if (arguments[0] !== token) throw illegal('ChapterInformation');
+      chapters.set(this, { title: arguments[1], startTime: arguments[2], artwork: arguments[3] });
       O.freeze(this);
     }
     get title() {
@@ -158,8 +158,8 @@
     })).catch(() => {});
   };
   class MediaSession {
-    constructor(t) {
-      if (t !== token) throw illegal('MediaSession');
+    constructor() {
+      if (arguments[0] !== token) throw illegal('MediaSession');
       sessions.set(this, {
         metadata: null, playbackState: 'none', handlers: new Map(), position: null,
         camera: false, microphone: false, screenshare: false,

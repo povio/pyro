@@ -145,7 +145,7 @@ impl JsClass for DomRectReadOnly {
         def.pure_getter_typed("right", GetterResult::Number, |s, d| Ok(s.number(d.right())));
         def.pure_getter_typed("bottom", GetterResult::Number, |s, d| Ok(s.number(d.bottom())));
         def.pure_getter_typed("left", GetterResult::Number, |s, d| Ok(s.number(d.left())));
-        def.method("toJSON", 0, |s, d, _args| {
+        def.current_realm_method("toJSON", 0, |s, d, _args| {
             let o = s.object();
             o.set_atom("x", s.number(d.x.get()))?;
             o.set_atom("y", s.number(d.y.get()))?;

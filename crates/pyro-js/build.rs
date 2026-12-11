@@ -19,17 +19,24 @@ const SLOTS: usize = 8192;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    let abi = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        "sysv64"
+    } else {
+        "C"
+    };
     let mut out = String::new();
     writeln!(out, "pub(crate) const SLOTS: usize = {SLOTS};").unwrap();
     for i in 0..SLOTS {
         writeln!(
             out,
-            "unsafe extern \"C\" fn g{i}(ctx: sys::JSContextRef, this: sys::JSValueRef, uid: *const c_void) -> sys::JSValueRef {{ unsafe {{ custom_getter_dispatch({i}, ctx, this, uid) }} }}"
+            "unsafe extern \"{abi}\" fn g{i}(ctx: sys::JSContextRef, this: sys::JSValueRef, uid: *const c_void) -> sys::JSValueRef {{ unsafe {{ custom_getter_dispatch({i}, ctx, this, uid) }} }}"
         )
         .unwrap();
         writeln!(
             out,
-            "unsafe extern \"C\" fn s{i}(ctx: sys::JSContextRef, this: sys::JSValueRef, value: sys::JSValueRef, uid: *const c_void) -> bool {{ unsafe {{ custom_setter_dispatch({i}, ctx, this, value, uid) }} }}"
+            "unsafe extern \"{abi}\" fn s{i}(ctx: sys::JSContextRef, this: sys::JSValueRef, value: sys::JSValueRef, uid: *const c_void) -> bool {{ unsafe {{ custom_setter_dispatch({i}, ctx, this, value, uid) }} }}"
         )
         .unwrap();
     }

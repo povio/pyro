@@ -50,6 +50,10 @@
   const inlineStyle = el => (SVGElement_ !== null && el instanceof SVGElement_ ? svgInlineStyle : htmlInlineStyle)(el);
   const setProperty = CSSStyleDeclaration.prototype.setProperty;
   const getPropertyValue = CSSStyleDeclaration.prototype.getPropertyValue;
+  const getPropertyPriority = CSSStyleDeclaration.prototype.getPropertyPriority;
+  const cssTextDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'cssText');
+  const ownerDocumentGetter = getter(Node.prototype, 'ownerDocument');
+  const createElementNS = Document.prototype.createElementNS;
   const computedStyle = globalThis.getComputedStyle;
   // A computed style is its own `CSSStyleProperties` class, not a `CSSStyleDeclaration`: the
   // declaration's `getPropertyValue` is an illegal invocation on it. Taken from the first one
@@ -330,15 +334,17 @@
     const beforeActive = Math.max(Math.min(t.delay, end), 0);
     const activeAfter = Math.max(Math.min(t.delay + active, end), 0);
     const [atStart, atEnd] = bounds || [false, false];
-    const at = (a, b) => (atStart || atEnd ? Math.abs(a - b) < 1e-9 : a === b);
-    if (localTime < beforeActive || (backwards && at(localTime, beforeActive) && !atStart)) out.phase = 'before';
-    else if (localTime > activeAfter || (!backwards && at(localTime, activeAfter) && !atEnd)) out.phase = 'after';
+    const at = (a, b) => (atStart || atEnd ? Math.abs(a - b) < 1e-5 : a === b);
+    const atStartHit = atStart && at(localTime, beforeActive);
+    const atEndHit = atEnd && at(localTime, activeAfter);
+    if ((localTime < beforeActive && !atStartHit) || (backwards && at(localTime, beforeActive) && !atStart)) out.phase = 'before';
+    else if ((localTime > activeAfter && !atEndHit) || (!backwards && at(localTime, activeAfter) && !atEnd)) out.phase = 'after';
     else out.phase = 'active';
     let activeTime = null;
     if (out.phase === 'before') {
       if (fill === 'backwards' || fill === 'both') activeTime = Math.max(localTime - t.delay, 0);
     } else if (out.phase === 'active') {
-      activeTime = localTime - t.delay;
+      activeTime = Math.max(Math.min(localTime - t.delay, active), 0);
     } else if (fill === 'forwards' || fill === 'both') {
       activeTime = Math.max(Math.min(localTime - t.delay, active), 0);
     }
@@ -463,7 +469,7 @@
     return n;
   };
   const compositeValue = v => {
-    if (v === undefined || v === null || v === 'auto') return 'auto';
+    if (v === undefined || v === 'auto') return 'auto';
     const s = String(v);
     if (!COMPOSITES.includes(s)) throw new TypeError(`'${s}' is not a valid value for composite`);
     return s;
@@ -471,6 +477,20 @@
 
   // The property members of a keyframe object, in Unicode code point order of
   // their CSS names (as Chrome reads them).
+  function keyframeDeclarationText(values) {
+    if (values.size <= 1) {
+      let text = '';
+      for (const { prop, value } of values.values()) text += `${prop}: ${value}; `;
+      return text;
+    }
+    const ordered = [...values.values()].sort(
+      (a, b) => native.keyframePriority(a.prop) - native.keyframePriority(b.prop)
+    );
+    let text = '';
+    for (const { prop, value } of ordered) text += `${prop}: ${value}; `;
+    return text;
+  }
+
   function propertyMembers(obj) {
     const out = [];
     for (const key of Object.keys(obj)) {
@@ -690,6 +710,7 @@
     constructor() { throw illegal(); }
     get currentTime() {
       const st = brand(timelines, this, 'an AnimationTimeline');
+      if (st.inactive) return null;
       return now() - st.origin;
     }
     // A time-based timeline has no fixed duration (progress timelines override this).
@@ -697,9 +718,44 @@
       brand(timelines, this, 'an AnimationTimeline');
       return null;
     }
+    play(effect = null) {
+      brand(timelines, this, 'an AnimationTimeline');
+      const anim = new Animation(effect, this);
+      anim.play();
+      return anim;
+    }
+    getCurrentTime(rangeName) {
+      const st = brand(timelines, this, 'an AnimationTimeline');
+      if (rangeName === undefined) return this.currentTime;
+      if (!st.scroll) return null;
+      const name = String(rangeName);
+      if (!RANGE_NAMES.includes(name)) return null;
+      const state = stateOf(st);
+      if (state === null) return null;
+      if (!st.view) {
+        if (name !== 'cover' && name !== 'scroll') return null;
+        const [pos, start, end] = state;
+        return end > start ? percent((pos - start) / (end - start) * 100) : null;
+      }
+      const [pos, start, end, scroller, c0, c1, size] = state;
+      if (!(end > start)) return null;
+      if (name === 'scroll') {
+        const sc = timelineState(scroller, null, AXES.indexOf(st.axis), 0, 0, 0, 0, 0);
+        if (sc === null || !(sc[2] > sc[1])) return null;
+        return percent((sc[0] - sc[1]) / (sc[2] - sc[1]) * 100);
+      }
+      const entryCrossEnd = start + size;
+      const exitCrossStart = c0 + c1 - entryCrossEnd;
+      const named = {
+        cover: [start, end], contain: [c0, c1], entry: [start, c0], exit: [c1, end],
+        'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end],
+      };
+      const [lo, hi] = named[name];
+      return hi > lo ? percent((pos - lo) / (hi - lo) * 100) : null;
+    }
   }
   class DocumentTimeline extends AnimationTimeline {
-    constructor(options) {
+    constructor(options = {}) {
       // AnimationTimeline's constructor is not callable: skip it.
       const self = Reflect.construct(Object, [], new.target);
       let origin = 0;
@@ -707,13 +763,18 @@
         if (!isObject(options)) throw new TypeError('The provided value is not of type DocumentTimelineOptions');
         if (options.originTime !== undefined) origin = toDouble(options.originTime, 'originTime');
       }
-      timelines.set(self, { origin });
+      timelines.set(self, { origin, inactive: false });
       return self;
     }
   }
   Object.defineProperty(AnimationTimeline.prototype, Symbol.toStringTag, { value: 'AnimationTimeline', configurable: true });
   Object.defineProperty(DocumentTimeline.prototype, Symbol.toStringTag, { value: 'DocumentTimeline', configurable: true });
   const documentTimeline = new DocumentTimeline();
+  const inactiveTimeline = () => {
+    const tl = new DocumentTimeline();
+    timelines.get(tl).inactive = true;
+    return tl;
+  };
   const timelineStateOf = tl => {
     if (tl === null || tl === undefined) return null;
     const st = timelines.get(tl);
@@ -743,7 +804,7 @@
   // (`timelineState`). Animations do not run on these timelines yet (their time stays
   // unresolved, as on an inactive timeline); CSS animations with `animation-timeline` are
   // driven by the engine.
-  const { timelineState, pushScroll, timelineEpoch } = native;
+  const { timelineState, pushScroll, timelineEpoch, namedTimeline } = native;
   const AXES = ['block', 'inline', 'x', 'y'];
   const percent = v => new CSSUnitValue(v, 'percent');
   const pxValue = v => new CSSUnitValue(v, 'px');
@@ -812,30 +873,54 @@
   const RANGE_NAMES = ['cover', 'contain', 'entry', 'exit', 'entry-crossing', 'exit-crossing', 'scroll'];
   // A range boundary: 'normal', or { rangeName (null: none), offset: [value, unit] } with unit
   // 'percent' or 'px'.
+  const ABS_PX = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 96 / 72, pc: 96 / 6 };
+  const numericOffset = val => {
+    if (typeof CSSUnitValue === 'function' && val instanceof CSSUnitValue) {
+      if (val.unit === 'percent') return [val.value, 'percent'];
+      try { return [val.toSum('px').values[0].value, 'px']; } catch { return null; }
+    }
+    if (typeof CSSNumericValue === 'function' && val instanceof CSSNumericValue) {
+      try {
+        const sum = val.toSum('percent', 'px');
+        return [sum.values[0].value, 'calc', sum.values[1].value];
+      } catch { return null; }
+    }
+    return null;
+  };
   function parseRange(v, isEnd, what) {
     const dflt = isEnd ? [100, 'percent'] : [0, 'percent'];
     if (v === undefined || v === null) return 'normal';
-    const lp = t => {
-      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px)$/i.exec(t);
-      if (m) return [Number(m[1]), m[2] === '%' ? 'percent' : 'px'];
+    const lp = (t, depth = 0) => {
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px|in|cm|mm|q|pt|pc)$/i.exec(t);
+      if (m) {
+        const u = m[2].toLowerCase();
+        return u === '%' ? [Number(m[1]), 'percent'] : [Number(m[1]) * ABS_PX[u], 'px'];
+      }
       if (/^[+-]?0$/.test(t)) return [0, 'px'];
       // A sum of terms in percent and/or px (`calc(60% + 40%)` or `calc(10px + 10%)`).
       const calc = /^calc\((.*)\)$/i.exec(t);
       if (calc) {
         const terms = calc[1].trim().replace(/\s+([+-])\s+/g, ' $1 ').split(/\s+(?=[+-] )/);
         let pct = 0, px = 0, hasPct = false, hasPx = false;
+        let ok = true;
         for (const term of terms) {
           const sign = term.startsWith('- ') ? -1 : 1;
-          const one = lp(term.replace(/^[+-] /, ''));
-          if (one === null) return null;
+          const one = lp(term.replace(/^[+-] /, ''), depth + 1);
+          if (one === null) { ok = false; break; }
           if (one[1] === 'percent') { pct += sign * one[0]; hasPct = true; }
           else if (one[1] === 'px') { px += sign * one[0]; hasPx = true; }
           else if (one[1] === 'calc') { pct += sign * one[0]; px += sign * one[2]; hasPct = true; hasPx = true; }
-          else return null;
+          else { ok = false; break; }
         }
-        if (hasPct && hasPx) return [pct, 'calc', px];
-        if (hasPct) return [pct, 'percent'];
-        if (hasPx) return [px, 'px'];
+        if (ok) {
+          if (hasPct && hasPx) return [pct, 'calc', px];
+          if (hasPct) return [pct, 'percent'];
+          if (hasPx) return [px, 'px'];
+        }
+        if (depth === 0 && !/\d\s*(?:em|rem|ex|rex|cap|rcap|ch|rch|ic|ric|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax|dvw|dvh|dvi|dvb|dvmin|dvmax|cq[whib]|cqmin|cqmax)\b/i.test(t)) {
+          const simplified = native.keyframeValue('margin-left', t);
+          if (simplified !== null) return lp(simplified.toLowerCase(), 1);
+        }
         return null;
       }
       return null;
@@ -859,8 +944,9 @@
       }
       throw new TypeError(`Failed to set the '${what}' property: '${v}' is not a valid timeline range`);
     }
-    if (typeof CSSUnitValue === 'function' && v instanceof CSSUnitValue) {
-      if (v.unit === 'percent' || v.unit === 'px') return { rangeName: null, offset: [v.value, v.unit] };
+    if (typeof CSSNumericValue === 'function' && v instanceof CSSNumericValue) {
+      const o = numericOffset(v);
+      if (o) return { rangeName: null, offset: o };
       throw new TypeError(`Failed to set the '${what}' property: invalid unit`);
     }
     if (isObject(v)) {
@@ -868,9 +954,9 @@
       if (name !== null && !RANGE_NAMES.includes(name)) throw new TypeError(`'${name}' is not a valid timeline range name`);
       let offset = dflt;
       if (v.offset !== undefined) {
-        if (typeof CSSUnitValue === 'function' && v.offset instanceof CSSUnitValue && (v.offset.unit === 'percent' || v.offset.unit === 'px')) {
-          offset = [v.offset.value, v.offset.unit];
-        } else throw new TypeError('Invalid range offset');
+        const o = numericOffset(v.offset);
+        if (o) offset = o;
+        else throw new TypeError('Invalid range offset');
       }
       return { rangeName: name, offset };
     }
@@ -926,19 +1012,22 @@
       cover: [start, end], contain: [c0, c1], entry: [start, c0], exit: [c1, end],
       'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end], scroll: scrollRange,
     };
+    let zoomVal = null;
+    const zoomTarget = a.rangeTarget || a.cssOwner || (a.effect && a.effect.target) || state[3] || null;
+    const zoom = () => (zoomVal === null ? (zoomVal = zoomTarget ? native.elementZoom(zoomTarget) : 1) : zoomVal);
     const at = (r, dflt) => {
       if (r === 'normal') return dflt;
       const [lo, hi] = r.rangeName === null || st.subject === null ? [start, end] : named[r.rangeName];
-      const px = r.offset[1] === 'percent' ? lo + (hi - lo) * r.offset[0] / 100
-        : r.offset[1] === 'calc' ? lo + (hi - lo) * r.offset[0] / 100 + r.offset[2]
-        : lo + r.offset[0];
+      const px = r.offset[1] === 'percent' ? (r.offset[0] === 0 ? lo : r.offset[0] === 100 ? hi : lo + (hi - lo) * r.offset[0] / 100)
+        : r.offset[1] === 'calc' ? lo + (hi - lo) * r.offset[0] / 100 + r.offset[2] * zoom()
+        : lo + r.offset[0] * zoom();
       return (px - start) / length * 100;
     };
     return [at(rs, 0), at(re, 100)];
   }
 
   class ScrollTimeline extends AnimationTimeline {
-    constructor(options) {
+    constructor(options = {}) {
       const self = Reflect.construct(Object, [], new.target);
       if (options !== undefined && options !== null && !isObject(options)) {
         throw new TypeError("Failed to construct 'ScrollTimeline': The provided value is not of type 'ScrollTimelineOptions'.");
@@ -1049,9 +1138,10 @@
         iterationStart: t.iterationStart, iterations: t.iterations, duration: time(iterationDuration(t)),
         direction: t.direction, easing: t.easing.text, endTime: time(c.end), activeDuration: time(c.active),
         localTime: time(c.localTime), progress: c.progress, currentIteration: c.currentIteration,
+        startTime: time(0),
       };
     }
-    updateTiming(timing) {
+    updateTiming(timing = {}) {
       const st = brand(effects, this, 'an AnimationEffect');
       const next = updateTimingFrom(st.timing, timing, false);
       // An animation on a progress-based timeline repeats within a finite range: no infinite
@@ -1071,7 +1161,131 @@
         timingChanged(st.animation);
       }
     }
+    get parent() { return brand(effects, this, 'an AnimationEffect').parentGroup || null; }
+    get previousSibling() {
+      const st = brand(effects, this, 'an AnimationEffect');
+      const p = st.parentGroup ? groupChildren.get(st.parentGroup) : null;
+      if (!p) return null;
+      const idx = p.indexOf(this);
+      return idx > 0 ? p[idx - 1] : null;
+    }
+    get nextSibling() {
+      const st = brand(effects, this, 'an AnimationEffect');
+      const p = st.parentGroup ? groupChildren.get(st.parentGroup) : null;
+      if (!p) return null;
+      const idx = p.indexOf(this);
+      return idx >= 0 && idx + 1 < p.length ? p[idx + 1] : null;
+    }
+    before(...effectsToInsert) {
+      const st = brand(effects, this, 'an AnimationEffect');
+      if (!st.parentGroup) return;
+      insertAroundEffect(st.parentGroup, this, effectsToInsert, 0);
+    }
+    after(...effectsToInsert) {
+      const st = brand(effects, this, 'an AnimationEffect');
+      if (!st.parentGroup) return;
+      insertAroundEffect(st.parentGroup, this, effectsToInsert, 1);
+    }
+    replace(...effectsToInsert) {
+      const st = brand(effects, this, 'an AnimationEffect');
+      const parent = st.parentGroup;
+      if (!parent) return;
+      insertAroundEffect(parent, this, effectsToInsert, 1);
+      removeFromGroup(this);
+    }
+    remove() {
+      brand(effects, this, 'an AnimationEffect');
+      removeFromGroup(this);
+    }
   }
+
+  const groupChildren = new WeakMap();
+  const nodeLists = new WeakMap();
+  function removeFromGroup(eff) {
+    const st = effects.get(eff);
+    if (!st || !st.parentGroup) return;
+    const list = groupChildren.get(st.parentGroup);
+    if (list) {
+      const i = list.indexOf(eff);
+      if (i >= 0) list.splice(i, 1);
+    }
+    st.parentGroup = null;
+  }
+  function insertAroundEffect(parent, ref, items, offset) {
+    const list = groupChildren.get(parent);
+    if (!list) return;
+    const valid = items.filter(x => {
+      if (!effects.has(x)) throw new TypeError('The provided value is not of type AnimationEffect');
+      return x !== parent;
+    });
+    let idx = list.indexOf(ref) + offset;
+    for (const item of valid) {
+      removeFromGroup(item);
+      effects.get(item).parentGroup = parent;
+      idx = list.indexOf(ref) + offset;
+      list.splice(idx, 0, item);
+      offset++;
+    }
+  }
+  const { AnimationNodeList, GroupEffect, SequenceEffect } = native.groupClasses();
+  const _groupImpl = {
+    nodeListLength(nl) { return brand(nodeLists, nl, 'an AnimationNodeList').length; },
+    nodeListItem(nl, index) {
+      const list = brand(nodeLists, nl, 'an AnimationNodeList');
+      const i = Number(index) >>> 0;
+      return i < list.length ? list[i] : null;
+    },
+    initGroup(self, children, timing, ListCtor) {
+      const list = [];
+      const childArr = children === null || children === undefined ? [] : [...children];
+      for (const c of childArr) {
+        if (!effects.has(c)) throw new TypeError("Failed to construct 'GroupEffect': parameter 1 contains non-AnimationEffect.");
+        removeFromGroup(c);
+        effects.get(c).parentGroup = self;
+        list.push(c);
+      }
+      groupChildren.set(self, list);
+      const nl = Reflect.construct(Object, [], ListCtor);
+      nodeLists.set(nl, list);
+      effects.set(self, {
+        keyframe: false, target: null, pseudo: null, timing: updateTimingFrom(defaultTiming(), timing, true),
+        animation: null, parentGroup: null, nodeList: nl,
+      });
+    },
+    children(self) { return brand(effects, self, 'a GroupEffect').nodeList; },
+    firstChild(self) { const l = groupChildren.get(brand(effects, self, 'a GroupEffect') && self); return l && l.length ? l[0] : null; },
+    lastChild(self) { const l = groupChildren.get(brand(effects, self, 'a GroupEffect') && self); return l && l.length ? l[l.length - 1] : null; },
+    cloneGroup(self, GroupCtor) {
+      brand(effects, self, 'a GroupEffect');
+      const cloned = (groupChildren.get(self) || []).map(c => c.clone ? c.clone() : new KeyframeEffect(c));
+      return new GroupCtor(cloned, self.getTiming());
+    },
+    cloneSeq(self, SeqCtor) {
+      brand(effects, self, 'a SequenceEffect');
+      const cloned = (groupChildren.get(self) || []).map(c => c.clone ? c.clone() : new KeyframeEffect(c));
+      return new SeqCtor(cloned, self.getTiming());
+    },
+    prepend(self, items) {
+      brand(effects, self, 'a GroupEffect');
+      const list = groupChildren.get(self);
+      const valid = items.map(x => { if (!effects.has(x)) throw new TypeError('The provided value is not of type AnimationEffect'); return x; });
+      for (let i = valid.length - 1; i >= 0; i--) {
+        removeFromGroup(valid[i]);
+        effects.get(valid[i]).parentGroup = self;
+        list.unshift(valid[i]);
+      }
+    },
+    append(self, items) {
+      brand(effects, self, 'a GroupEffect');
+      const list = groupChildren.get(self);
+      const valid = items.map(x => { if (!effects.has(x)) throw new TypeError('The provided value is not of type AnimationEffect'); return x; });
+      for (const item of valid) {
+        removeFromGroup(item);
+        effects.get(item).parentGroup = self;
+        list.push(item);
+      }
+    },
+  };
 
   // An effect's timing on a progress-based timeline, in percentages of it: an `auto` duration
   // fills it (iterations share it); times are proportions of delay + duration x iterations +
@@ -1105,13 +1319,23 @@
 
   function computedTimingOf(effect) {
     const anim = effect.animation;
-    const localTime = anim ? currentTimeOf(anim) : null;
+    const localTime = anim
+      ? (anim.isWorklet ? (anim.workletLocalTimes[anim.workletEffects.indexOf(effect)] ?? null) : currentTimeOf(anim))
+      : null;
     const rate = anim ? anim.rate : 1;
     let bounds = null;
     if (anim && progressBased(anim)) {
       const st = timelines.get(anim.timeline);
       const state = stateOf(st);
-      if (state) bounds = [state[0] <= 0 || (rate === -1 && state[0] >= state[2]), st.subject === null && state[0] >= state[2]];
+      if (state) {
+        const t = timingOn(effect);
+        const activeAfter = Math.max(Math.min(t.delay + activeDuration(t), endTime(t)), 0);
+        const tt = timelineTime(anim.timeline);
+        const unclamped = tt !== null && anim.startTime !== null ? (tt - anim.startTime) * rate : localTime;
+        const atStart = state[0] <= 0 || (rate === -1 && state[0] >= state[7]);
+        const atEnd = state[0] >= state[7] && (unclamped === null || unclamped <= activeAfter + 1e-5);
+        bounds = [atStart, atEnd];
+      }
     }
     const c = computeTiming(timingOn(effect), localTime, rate, bounds);
     c.localTime = localTime;
@@ -1192,7 +1416,7 @@
   }
 
   class KeyframeEffect extends AnimationEffect {
-    constructor(target, keyframes, options) {
+    constructor(target, keyframes = null, options = undefined) {
       const self = Reflect.construct(Object, [], new.target);
       let st;
       if (arguments.length === 1 && effects.has(target) && effects.get(target).keyframe) {
@@ -1250,6 +1474,7 @@
       const st = brand(effects, this, 'a KeyframeEffect');
       const c = String(value);
       if (COMPOSITES.includes(c)) st.composite = c;
+      if (st.animation) override(st.animation, 'composite');
       effectChanged(st);
     }
     get iterationComposite() { return brand(effects, this, 'a KeyframeEffect').iterationComposite; }
@@ -1279,6 +1504,9 @@
     }
     setKeyframes(keyframes) {
       const st = brand(effects, this, 'a KeyframeEffect');
+      if (arguments.length < 1) {
+        throw new TypeError("Failed to execute 'setKeyframes' on 'KeyframeEffect': 1 argument required, but only 0 present.");
+      }
       st.frames = processKeyframes(keyframes);
       st.cssFrames = null;
       st.cssFrameSource = null;
@@ -1290,6 +1518,7 @@
     if (!st.animation) return;
     st.animation.scripted = true;
     report(st.animation);
+    scheduleReplacementCheck(st.animation);
   }
   function pseudoElement(value) {
     const s = String(value);
@@ -1297,8 +1526,15 @@
       const normalized = native.validViewPseudo(s);
       if (normalized !== null) return normalized;
     }
-    if (/^::?(before|after|marker|first-line|first-letter|placeholder|selection|backdrop)$/i.test(s)) {
-      return s.startsWith('::') ? s.toLowerCase() : ':' + s.toLowerCase();
+    if (/^:(before|after|first-line|first-letter)$/i.test(s)) {
+      return '::' + s.slice(1).toLowerCase();
+    }
+    if (/^::(before|after|marker|first-line|first-letter|placeholder|selection|backdrop)$/i.test(s)) {
+      return s.toLowerCase();
+    }
+    if (/^::(part|highlight)\([a-zA-Z0-9_-]+\)$/i.test(s)) {
+      const idx = s.indexOf('(');
+      return s.slice(0, idx).toLowerCase() + s.slice(idx);
     }
     if (/^::(checkmark|picker-icon|picker\([a-z-]+\))$/i.test(s)) {
       return s.toLowerCase();
@@ -1313,11 +1549,13 @@
 
   const eventTimes = new WeakMap();
   class AnimationPlaybackEvent extends Ev {
-    constructor(type, init) {
+    constructor(type, init = {}) {
       if (arguments.length < 1) {
         throw new TypeError("Failed to construct 'AnimationPlaybackEvent': 1 argument required, but only 0 present.");
       }
       super(type, init);
+      const tag = new.target && new.target.prototype && new.target.prototype[Symbol.toStringTag];
+      if (tag) Object.defineProperty(this, Symbol.toStringTag, { value: tag, configurable: true });
       const nullable = v => (v === undefined || v === null ? null : (typeof CSSUnitValue === 'function' && v instanceof CSSUnitValue ? v : Number(v)));
       eventTimes.set(this, {
         currentTime: isObject(init) ? nullable(init.currentTime) : null,
@@ -1415,6 +1653,9 @@
           watchProgress(a);
           schedule(16, attempt);
         }
+        return;
+      }
+      if (a.effect && a.effect.target && !native.hasBrowsingContext(a.effect.target)) {
         return;
       }
       if (kind === 'play') runPendingPlay(a, generationTime); else runPendingPause(a);
@@ -1575,6 +1816,9 @@
   }
 
   function play(a, autoRewind) {
+    if (a.isWorklet && (!a.workletEffects || a.workletEffects.length === 0 || a.workletEffects.some(e => !e.frames || e.frames.length === 0))) {
+      throw invalidState('Cannot play WorkletAnimation without keyframes.');
+    }
     const abortedPause = a.pending === 'pause';
     let hasPendingReady = false;
     let seek = null;
@@ -1659,7 +1903,14 @@
     }
     a.previousTime = currentTimeOf(a);
     const finished = playStateOf(a) === 'finished';
-    if (finished && !a.finished.settled) {
+    const lockedCss = finished && !a.finished.settled && !didSeek && Boolean(a.cssOwner && a.effect && a.effect.target && native.inSkippedContents(a.effect.target));
+    if (lockedCss) {
+      const wasEmpty = lockedFinish.size === 0;
+      lockedFinish.add(a);
+      if (wasEmpty) {
+        schedule(16, flushLockedFinish);
+      }
+    } else if (finished && !a.finished.settled) {
       if (sync) {
         a.finishGen++;
         finishNotification(a, didSeek);
@@ -1694,16 +1945,15 @@
         if (e.workletKey === undefined) e.workletKey = reportKey();
         const lt = active ? a.workletLocalTimes[i] : null;
         const pseudo = e.pseudo === null ? 0
-          : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4, '::checkmark': 5, '::picker-icon': 6, '::picker(select)': 7 })[e.pseudo] || -1;
+          : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4, '::checkmark': 5, '::picker-icon': 6, '::picker(select)': 7, '::first-letter': 8, ':first-letter': 8, '::first-line': 9, ':first-line': 9 })[e.pseudo] || -1;
         const target = e.keyframe && pseudo >= 0 ? e.target : null;
         if (!target || lt === null || lt === undefined || !Number.isFinite(lt)) {
-          reportState(e.workletKey, null);
+          reportState(e.workletKey, null, e.target);
           continue;
         }
         const t = e.timing;
         const frames = sampledFrames(e).map(({ frame: f, offset }) => {
-          let text = '';
-          for (const { prop, value } of f.values.values()) text += `${prop}: ${value}; `;
+          const text = keyframeDeclarationText(f.values);
           return [offset, f.easing.text === 'linear' ? null : f.easing.text, f.composite === 'auto' ? null : f.composite, text];
         });
         reportState(e.workletKey, [
@@ -1737,7 +1987,7 @@
     // reported with the element and the pseudo-element (1, 2, 3): the engine samples it into the
     // pseudo-element's style. Other pseudo-elements' effects show nothing.)
     const pseudo = !e || e.pseudo === null ? 0
-      : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4, '::checkmark': 5, '::picker-icon': 6, '::picker(select)': 7 })[e.pseudo] || -1;
+      : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4, '::checkmark': 5, '::picker-icon': 6, '::picker(select)': 7, '::first-letter': 8, ':first-letter': 8, '::first-line': 9, ':first-line': 9 })[e.pseudo] || -1;
     const target = e && e.keyframe && pseudo >= 0 ? e.target : null;
     const timing = e && computedTimingOf(e);
     const inEffect = timing && timing.activeTime !== null;
@@ -1762,8 +2012,7 @@
     // A CSS animation's or transition's own effect has no keyframes (the
     // engine's are the CSS ones); one script gave it has.
     const frames = sampledFrames(e).map(({ frame: f, offset }) => {
-      let text = '';
-      for (const { prop, value } of f.values.values()) text += `${prop}: ${value}; `;
+      const text = keyframeDeclarationText(f.values);
       return [offset, f.easing.text === 'linear' ? null : f.easing.text, f.composite === 'auto' ? null : f.composite, text];
     });
     const origin = tst && !tst.scroll ? tst.origin : null;
@@ -1789,22 +2038,33 @@
   }
 
   const replaceTriggers = new Set();
+  function scheduleReplacementCheck(a) {
+    if (!a) return;
+    for (const anim of live) {
+      const st = animations.get(anim);
+      if (st && st.effect && playStateOf(st) === 'finished') replaceAtNextFrame(st);
+    }
+    if (a.effect && playStateOf(a) === 'finished') replaceAtNextFrame(a);
+  }
   function replaceAtNextFrame(a) {
     if (!a.effect) return;
-    if (replaceTriggers.size === 0) {
-      const run = () => {
+    if (replaceTriggers.size === 0 && !native.requestRenderingUpdate()) {
+      schedule(0, () => {
         const list = [...replaceTriggers];
         replaceTriggers.clear();
         for (const t of list) if (t.effect) removeReplaced(t);
-      };
-      if (requestFrame !== null) apply(requestFrame, globalThis, [run]); else schedule(16, run);
+      });
     }
     replaceTriggers.add(a);
   }
 
   // Events are dispatched as tasks of their own, after the promise
-  // reactions of the step that queued them.
-  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline)) {
+  // reactions of the step that queued them (or in a trailing microtask
+  // during HTML "update the rendering" Step 11).
+  let stepEvents = null;
+  let stepRemoves = null;
+  const pendingFrameEvents = [];
+  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline), targetQueue = stepEvents) {
     let tt = time;
     // (On a progress-based timeline the times are percentages: CSSNumberish.)
     if (progressBased(a)) {
@@ -1812,29 +2072,96 @@
       if (tt !== null) tt = percent(tt);
     }
     const event = new AnimationPlaybackEvent(type, { currentTime, timelineTime: tt });
-    schedule(0, () => { apply(dispatch, a.self, [event]); });
+    if (targetQueue !== null) {
+      targetQueue.push([a, event]);
+    } else if (type === 'cancel' && native.requestRenderingUpdate()) {
+      pendingFrameEvents.push([a, event]);
+    } else {
+      schedule(0, () => { apply(dispatch, a.self, [event]); });
+    }
   }
 
   const dueFinished = new Set();
-  function flushDueFinished() {
-    if (dueFinished.size === 0) return;
-    const list = Array.from(dueFinished);
-    dueFinished.clear();
+  const lockedFinish = new Set();
+  function flushLockedFinish() {
+    if (lockedFinish.size === 0) return;
+    const list = Array.from(lockedFinish);
+    lockedFinish.clear();
     for (let i = 0; i < list.length; i++) {
-      const entry = list[i];
-      if (entry.a.timerGen !== entry.gen) continue;
-      updateFinished(entry.a, false, false);
-      if (entry.a.timerGen === entry.gen + 1 && playStateOf(entry.a) === 'running') {
-        const left = (entry.target - currentTimeOf(entry.a)) / entry.a.rate;
-        if (left >= 0 && left < 1) {
-          schedule(1, () => {
-            if (entry.a.timerGen === entry.gen + 1) {
-              dueFinished.add({ a: entry.a, gen: entry.gen + 1, target: entry.target });
-              native.requestRenderingUpdate();
-            }
-          });
+      const a = list[i];
+      if (!a.finished.settled && playStateOf(a) === 'finished') {
+        updateFinished(a, false, true);
+      }
+    }
+  }
+  function collectReplacementCandidates() {
+    if (live.size < 2) return;
+    const byTarget = new Map();
+    for (const o of live) {
+      const a = animations.get(o);
+      if (!a || !a.effect || !a.effect.target || playStateOf(a) !== 'finished') continue;
+      if (computedTimingOf(a.effect).activeTime === null) continue;
+      if (a.replaceState !== 'active' && a.replaceState !== 'persisted' && !a.cssOwner) continue;
+      let byPseudo = byTarget.get(a.effect.target);
+      if (!byPseudo) { byPseudo = new Map(); byTarget.set(a.effect.target, byPseudo); }
+      const pseudo = a.effect.pseudo ?? null;
+      let entry = byPseudo.get(pseudo);
+      if (!entry) { entry = { count: 0, active: false, rep: a }; byPseudo.set(pseudo, entry); }
+      entry.count++;
+      if (!a.cssOwner && a.replaceState === 'active') entry.active = true;
+    }
+    for (const byPseudo of byTarget.values()) {
+      for (const entry of byPseudo.values()) {
+        if (entry.count >= 2 && entry.active) replaceTriggers.add(entry.rep);
+      }
+    }
+  }
+  function flushDueFinished() {
+    const hasDue = dueFinished.size > 0 || lockedFinish.size > 0;
+    const hasPendingEvents = pendingFrameEvents.length > 0;
+    const prevStep = stepEvents;
+    const prevRemoves = stepRemoves;
+    stepEvents = [];
+    stepRemoves = [];
+    if (hasPendingEvents) {
+      const queued = pendingFrameEvents.splice(0, pendingFrameEvents.length);
+      if (queued.length > 1) queued.sort((x, y) => compareComposite(x[0], y[0]));
+      for (const item of queued) stepEvents.push(item);
+    }
+    if (hasDue) {
+      flushLockedFinish();
+      const list = Array.from(dueFinished);
+      dueFinished.clear();
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        if (entry.a.timerGen !== entry.gen) continue;
+        updateFinished(entry.a, false, true);
+        if (entry.a.timerGen === entry.gen + 1 && playStateOf(entry.a) === 'running') {
+          const left = (entry.target - currentTimeOf(entry.a)) / entry.a.rate;
+          if (left >= 0 && left < 1) {
+            schedule(1, () => {
+              if (entry.a.timerGen === entry.gen + 1) {
+                dueFinished.add({ a: entry.a, gen: entry.gen + 1, target: entry.target });
+                native.requestRenderingUpdate();
+              }
+            });
+          }
         }
       }
+    }
+    collectReplacementCandidates();
+    if (replaceTriggers.size > 0) {
+      const list = [...replaceTriggers];
+      replaceTriggers.clear();
+      for (const t of list) if (t.effect) removeReplaced(t);
+    }
+    const batch = stepEvents.concat(stepRemoves);
+    stepEvents = prevStep;
+    stepRemoves = prevRemoves;
+    if (batch.length > 0) {
+      microtask(() => {
+        for (const [t, ev] of batch) apply(dispatch, t.self, [ev]);
+      });
     }
   }
 
@@ -1867,11 +2194,15 @@
 
   function timingChanged(a) {
     updateFinished(a, false, false);
-    if (a.effect && playStateOf(a) === 'finished') replaceAtNextFrame(a);
-
+    scheduleReplacementCheck(a);
   }
 
   function track(a) {
+    // Disowned CSS animations/transitions join the free-animation order when first played/started.
+    if (a.cssFreePending && playStateOf(a) !== 'idle') {
+      a.seq = ++sequence;
+      a.cssFreePending = false;
+    }
     live.add(a.self);
   }
 
@@ -1909,11 +2240,11 @@
     if (!a.effect || playStateOf(a) === 'idle' || a.replaceState === 'removed') return false;
     // (On a progress-based timeline it is current while not idle: the timeline moves either way
     // as the page scrolls; Web Animations 2, Chromium.)
-    if (progressBased(a)) return true;
+    if (progressBased(a) || (a.scrollDriven && a.pending === 'play')) return true;
     const c = computedTimingOf(a.effect);
     if (c.activeTime !== null) return true;
     const rate = a.rate;
-    return c.phase === 'active' || (c.phase === 'before' && rate >= 0) || (c.phase === 'after' && rate < 0);
+    return c.phase === 'active' || (c.phase === 'before' && rate > 0) || (c.phase === 'after' && rate < 0);
   }
 
   // Animations replaced by later finished, filling ones of the same target
@@ -1925,15 +2256,32 @@
     // (Of the same pseudo-element too: an effect on `::before` does not replace one on `::after`.)
     const pseudo = trigger.effect.pseudo ?? null;
     const list = [...live].map(o => animations.get(o)).filter(a =>
-      a.effect && a.effect.target === target && (a.effect.pseudo ?? null) === pseudo && a.replaceState === 'active' && playStateOf(a) === 'finished' &&
-      computedTimingOf(a.effect).activeTime !== null).sort((x, y) => x.seq - y.seq);
-    const propsOf = a => new Set(a.effect.frames.flatMap(f => [...f.values.values()].map(v => v.prop)));
+      a.effect && a.effect.target === target && (a.effect.pseudo ?? null) === pseudo &&
+      playStateOf(a) === 'finished' && computedTimingOf(a.effect).activeTime !== null &&
+      (a.replaceState === 'active' || a.replaceState === 'persisted' || a.cssOwner)).sort((x, y) => x.seq - y.seq);
+    let wm = 'horizontal-tb', dir = 'ltr';
+    try {
+      const cs = computedStyle(target);
+      if (cs) { wm = cs.writingMode || 'horizontal-tb'; dir = cs.direction || 'ltr'; }
+    } catch {}
+    const propsOf = a => {
+      const set = new Set();
+      const addProp = p => {
+        const listP = native.physicalProperties(p, wm, dir);
+        if (listP.length) { for (const ph of listP) set.add(ph); } else set.add(p);
+      };
+      for (const f of exposedFrames(a.effect)) {
+        for (const v of f.values.values()) addProp(v.prop);
+      }
+      if (set.size === 0 && a.css === CSS_TRANSITION && a.cssName) addProp(a.cssName);
+      return set;
+    };
     const covered = new Set();
     const removed = [];
     for (let i = list.length - 1; i >= 0; i--) {
       const a = list[i];
       const props = propsOf(a);
-      if (i < list.length - 1 && props.size && [...props].every(p => covered.has(p))) {
+      if (!a.cssOwner && a.replaceState === 'active' && i < list.length - 1 && props.size && [...props].every(p => covered.has(p))) {
         a.replaceState = 'removed';
         live.delete(a.self);
         report(a);
@@ -1941,12 +2289,11 @@
       }
       for (const p of props) covered.add(p);
     }
-    // The remove events go out in composite order, after the finish events of the same tick (one
-    // more task hop, so the finishes of animations ending together are dispatched first).
-    // (Their timeline time is the one of the update that removed them, as the finish events'.)
+    // The remove events go out in composite order, after the finish events of the same tick.
     for (let i = removed.length - 1; i >= 0; i--) {
       const a = removed[i], ct = currentTimeOf(a), tt = timelineTime(a.timeline);
-      schedule(0, () => queueEvent(a, 'remove', ct, tt));
+      if (stepRemoves !== null) queueEvent(a, 'remove', ct, tt, stepRemoves);
+      else schedule(0, () => queueEvent(a, 'remove', ct, tt));
     }
   }
 
@@ -1980,8 +2327,10 @@
   }
 
   class Animation extends ET {
-    constructor(effect, timeline) {
+    constructor(effect = null, timeline = undefined) {
       super();
+      const tag = new.target && new.target.prototype && new.target.prototype[Symbol.toStringTag];
+      if (tag) Object.defineProperty(this, Symbol.toStringTag, { value: tag, configurable: true });
       if (effect !== undefined && effect !== null && !(effects.has(effect))) {
         throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
       }
@@ -1992,7 +2341,7 @@
         self: this, id: '', effect: null, timeline: timeline === undefined ? documentTimeline : timeline,
         startTime: null, holdTime: null, rate: 1, pendingRate: null, pending: null, pendingGen: 0, timerGen: 0,
         finishGen: 0, finishQueued: false, previousTime: null, ready: deferred(), finished: deferred(),
-        replaceState: 'active', handlers: {}, seq: ++sequence,
+        replaceState: 'active', handlers: {}, triggerObj: null, seq: ++sequence,
       };
       settle(a.ready, this, false);
       animations.set(this, a);
@@ -2025,18 +2374,12 @@
         setTimelineOf(a, v);
         return;
       }
-      const previous = playStateOf(a);
-      const ct = currentTimeOf(a);
       a.timeline = v;
       if (a.startTime !== null) a.holdTime = null;
       // (A timeline cleared keeps the start time: the animation runs on with no current time until
       // a timeline gives it one; Chrome, WPT web-animations `setting-the-timeline-of-an-animation`.)
-      if ((previous === 'finished' || previous === 'running') && v !== null) {
-        if (ct !== null) silentlySetCurrentTime(a, ct);
-      }
       updateFinished(a, false, false);
-      // (A timeline that finishes it: replacement waits for the next update, as a seek's does.)
-      if (a.effect && playStateOf(a) === 'finished') replaceAtNextFrame(a);
+      scheduleReplacementCheck(a);
     }
     get startTime() {
       const a = brand(animations, this, 'an Animation');
@@ -2121,8 +2464,26 @@
     get playState() { return playStateOf(playbackState(this)); }
     get replaceState() { return brand(animations, this, 'an Animation').replaceState; }
     get pending() { return playbackState(this).pending !== null; }
-    get ready() { return playbackState(this).ready.promise; }
-    get finished() { return playbackState(this).finished.promise; }
+    get ready() {
+      const a = animations.get(this);
+      if (!a) return Promise.reject(new TypeError("Illegal invocation: not an Animation"));
+      if (a.cssOwner) native.flushPlayback();
+      return a.ready.promise;
+    }
+    get finished() {
+      const a = animations.get(this);
+      if (!a) return Promise.reject(new TypeError("Illegal invocation: not an Animation"));
+      if (a.cssOwner) native.flushPlayback();
+      return a.finished.promise;
+    }
+    get trigger() { return brand(animations, this, 'an Animation').triggerObj ?? null; }
+    set trigger(v) {
+      const a = brand(animations, this, 'an Animation');
+      if (v !== null && !triggers.has(v)) throw new TypeError("The provided value is not of type 'AnimationTrigger'.");
+      if (a.trigger) unbindTrigger(a);
+      a.triggerObj = v;
+      if (v !== null) v.addAnimation(this, 'play');
+    }
     get overallProgress() {
       const a = brand(animations, this, 'an Animation');
       const ct = currentTimeOf(a);
@@ -2180,7 +2541,7 @@
       const previous = playStateOf(a);
       a.pendingRate = rate;
       if (a.pending !== null) return;
-      if (previous === 'idle' || previous === 'paused') {
+      if (previous === 'idle' || previous === 'paused' || currentTimeOf(a) === null) {
         applyPendingRate(a);
         updateFinished(a, false, false);
       } else if (previous === 'finished') {
@@ -2204,46 +2565,136 @@
     commitStyles() {
       const a = brand(animations, this, 'an Animation');
       const effect = a.effect;
-      if (!effect || !effect.keyframe || effect.pseudo !== null) return;
+      if (!effect || !effect.keyframe) return;
+      if (effect.pseudo !== null) {
+        throw new DOMEx('Target pseudo-element is not writable.', 'NoModificationAllowedError');
+      }
       const target = effect.target;
       if (!target) return;
       if (!(target instanceof HTMLElement || (typeof SVGElement === 'function' && target instanceof SVGElement))) {
         throw new DOMEx('Target element does not have a style attribute.', 'NoModificationAllowedError');
       }
-      if (!isConnected(target) || underlying(target, 'display') === 'none') {
+      if (!isConnected(target)) {
         throw invalidState('Target element is not rendered.');
       }
-      const values = animatedValues(effect);
-      const style = inlineStyle(target);
-      const beforeAttr = target.getAttribute('style');
-      let wrote = false;
-      if (values.size === 0) {
-        const seen = new Set();
-        for (const f of effect.frames) {
-          for (const { prop } of f.values.values()) {
-            if (seen.has(prop)) continue;
-            seen.add(prop);
-            apply(setProperty, style, [prop, underlying(target, prop)]);
-            wrote = true;
-          }
+      for (let p = target; p && p.nodeType === 1; p = p.parentElement) {
+        if (underlying(p, 'display') === 'none') {
+          throw invalidState('Target element is not rendered.');
         }
       }
-      for (const [prop, value] of values) {
-        // A transform is what the engine interpolated (functions of different kinds meet in
-        // `translate()`, `rotate3d()`, `scale3d()`), not the keyframes' numbers.
-        const sampled = prop === 'transform' ? native.computedList(target, prop) : null;
-        apply(setProperty, style, [prop, sampled !== null && sampled !== 'none' ? sampled : value]);
-        wrote = true;
+      if (a.cssOwner || a.css !== undefined) native.flushPlayback();
+      // Flush any pending style changes before temporarily adjusting the animation stack, so
+      // style change events (transitions) observe the pre-commit styles cleanly.
+      const cs = computedStyle(target);
+      if (computedGetPropertyValue === undefined) computedGetPropertyValue = getProto(cs).getPropertyValue;
+      let wm = 'horizontal-tb', dir = 'ltr';
+      try {
+        wm = cs.writingMode || 'horizontal-tb';
+        dir = cs.direction || 'ltr';
+        apply(computedGetPropertyValue, cs, ['display']);
+      } catch {}
+      // Temporarily suppress animations higher in composite order than `a`, and allow endpoint
+      // fills at [beforeActive, activeAfter] boundaries on animations up to `a` so the engine's
+      // computed style gives the exact composited & resolved value up to `a`.
+      const saved = [];
+      const suppressed = [];
+      const candidates = new Set(live);
+      candidates.add(a.self);
+      for (const o of candidates) {
+        const st = animations.get(o);
+        if (!st || !st.effect || st.effect.target !== target || (st.effect.pseudo ?? null) !== null) continue;
+        if (compareComposite(st, a) > 0) {
+          if (st.key !== undefined) {
+            suppressed.push(st);
+            reportState(st.key, null);
+          }
+          continue;
+        }
+        const e = st.effect;
+        const lt = computedTimingOf(e).localTime;
+        if (lt === null) continue;
+        const t = timingOn(e);
+        const active = activeDuration(t);
+        const end = endTime(t);
+        const beforeActive = Math.max(Math.min(t.delay, end), 0);
+        const activeAfter = Math.max(Math.min(t.delay + active, end), 0);
+        const needFill = lt >= beforeActive && lt <= activeAfter && (e.timing.fill === 'none' || e.timing.fill === 'auto');
+        const needRevive = st === a && st.replaceState === 'removed';
+        if (needFill || needRevive) {
+          saved.push([st, e.timing.fill, st.replaceState]);
+          if (needFill) e.timing = { ...e.timing, fill: 'both' };
+          if (needRevive) st.replaceState = 'active';
+          report(st);
+        }
       }
-      if (wrote && beforeAttr !== null && target.getAttribute('style') === beforeAttr) {
-        target.setAttribute('style', beforeAttr);
+      const style = inlineStyle(target);
+      const writes = [];
+      try {
+        const physProps = new Set();
+        for (const f of effect.frames) {
+          for (const { prop } of f.values.values()) {
+            const listP = native.physicalProperties(prop, wm, dir);
+            if (listP.length) {
+              for (const ph of listP) physProps.add(ph);
+            } else {
+              physProps.add(prop);
+            }
+          }
+        }
+        for (const prop of physProps) {
+          const sampled = native.computedList(target, prop);
+          let committed;
+          if (prop === 'transform') {
+            if (sampled !== null && sampled !== 'none'
+                && !sampled.includes('interpolatematrix(')
+                && !sampled.includes('accumulatematrix(')) {
+              committed = sampled;
+            } else {
+              committed = apply(computedGetPropertyValue, cs, ['transform']) || 'none';
+            }
+          } else {
+            committed = (sampled !== null && sampled !== '') ? sampled : apply(computedGetPropertyValue, cs, [prop]);
+          }
+          writes.push([prop, committed]);
+        }
+      } finally {
+        for (const [st, fill, replaceState] of saved) {
+          st.effect.timing = { ...st.effect.timing, fill };
+          st.replaceState = replaceState;
+          report(st);
+        }
+        for (const st of suppressed) report(st);
+      }
+      const pending = [];
+      for (const [prop, val] of writes) {
+        if (apply(getPropertyValue, style, [prop]) === val && apply(getPropertyPriority, style, [prop]) === '') continue;
+        pending.push([prop, val]);
+      }
+      if (pending.length === 1) {
+        apply(setProperty, style, pending[0]);
+      } else if (pending.length > 1) {
+        const doc = ownerDocumentGetter(target);
+        let batched = false;
+        if (doc && cssTextDesc && createElementNS) {
+          try {
+            const scratch = htmlInlineStyle(apply(createElementNS, doc, ['http://www.w3.org/1999/xhtml', 'div']));
+            apply(cssTextDesc.set, scratch, [apply(cssTextDesc.get, style, [])]);
+            for (const [prop, val] of pending) apply(setProperty, scratch, [prop, val]);
+            apply(cssTextDesc.set, style, [apply(cssTextDesc.get, scratch, [])]);
+            batched = true;
+          } catch {}
+        }
+        if (!batched) {
+          for (const p of pending) apply(setProperty, style, p);
+        }
       }
     }
   }
   for (const type of HANDLERS) {
-    Object.defineProperty(Animation.prototype, 'on' + type, {
-      get() { const h = brand(animations, this, 'an Animation').handlers[type]; return h ? h.fn : null; },
-      set(v) {
+    const propName = 'on' + type;
+    const desc = Object.getOwnPropertyDescriptor({
+      get [propName]() { const h = brand(animations, this, 'an Animation').handlers[type]; return h ? h.fn : null; },
+      set [propName](v) {
         const a = brand(animations, this, 'an Animation');
         const fn = isObject(v) ? v : null;
         if (!a.handlers[type]) {
@@ -2256,9 +2707,10 @@
         }
         a.handlers[type].fn = fn;
       },
-      enumerable: true,
-      configurable: true,
-    });
+    }, propName);
+    desc.enumerable = true;
+    desc.configurable = true;
+    Object.defineProperty(Animation.prototype, propName, desc);
   }
   Object.defineProperty(Animation.prototype, Symbol.toStringTag, { value: 'Animation', configurable: true });
 
@@ -2276,8 +2728,17 @@
     return a;
   }
 
+  function cssPhaseForEvent(a) {
+    if (playStateOf(a) === 'idle') return 'idle';
+    if (!a.effect) return a.startTime !== null || a.holdTime !== null ? 'after' : 'idle';
+    const c = computedTimingOf(a.effect);
+    return c.phase === 'none' ? 'idle' : c.phase;
+  }
+
   function setEffect(a, effect) {
     if (a.effect === effect) return;
+    const trackCssEvents = a.css === CSS_ANIMATION && a.cssId != null && !a.scrollDriven;
+    const wasPhase = trackCssEvents ? cssPhaseForEvent(a) : null;
     if (effect && effect.animation && effect.animation !== a) {
       const other = effect.animation;
       other.effect = null;
@@ -2287,6 +2748,14 @@
     a.effect = effect;
     if (effect) effect.animation = a;
     updateFinished(a, false, false);
+    if (trackCssEvents) {
+      const newPhase = cssPhaseForEvent(a);
+      if (wasPhase === 'active' && newPhase !== 'active') {
+        native.fireCssEvent(a.cssId, 'animationend');
+      } else if (wasPhase !== 'active' && newPhase === 'active') {
+        native.fireCssEvent(a.cssId, 'animationstart');
+      }
+    }
     // A new effect that is finished and fills replaces what it covers, at the next "update
     // animations and send events" (and may itself be replaced by what already covers it).
     if (effect && playStateOf(a) === 'finished') replaceAtNextFrame(a);
@@ -2354,22 +2823,10 @@
       return timeline;
     }
     if (t.startsWith('--')) {
-      // The nearest ancestor-or-self declaring it (a scroll progress timeline before a view one on
-      // the same element); an ancestor's `timeline-scope` naming it (or `all`) makes the one
-      // element below it declaring it visible, none or several leave it unresolved (Scroll-driven
-      // Animations 1 § 4.5; the engine's `scroll_timeline.rs` `named`).
-      for (let el = target; el !== null; el = parentOf(el)) {
-        const found = declaredTimeline(el, null, t);
-        if (found) return timelineOf(found);
-        let scope = '';
-        try { scope = String(computedStyle(el).getPropertyValue('timeline-scope') || ''); } catch {}
-        const scoped = scope.split(',').map(x => x.trim());
-        if (scoped.some(n => n === t || n === 'all')) {
-          const all = [];
-          scopedDeclarations(el, t, all);
-          return all.length === 1 ? timelineOf(all[0]) : null;
-        }
-      }
+      const pcode = pseudo === '::before' || pseudo === ':before' ? 2 : pseudo === '::after' || pseudo === ':after' ? 3 : 0;
+      const d = namedTimeline(target, pcode, t);
+      if (d) return timelineOf({ el: d[0], pseudo: d[1], scroll: d[2], axis: d[3], inset: d[4] });
+      return null;
     }
     return null;
   }
@@ -2400,33 +2857,55 @@
     }
     return null;
   }
-  // The declarations of `name` below `scope` (its own pseudo-elements and those of the elements
-  // below it included, shadow trees too), stopping at a second.
-  function scopedDeclarations(scope, name, out) {
+  function hasTimelineScope(el, name) {
+    let scope = '';
+    try { scope = String(computedStyle(el).getPropertyValue('timeline-scope') || ''); } catch {}
+    return scope.split(',').some(x => { const s = x.trim(); return s === name || s === 'all'; });
+  }
+  function scopedLastDeclaration(scope, name) {
+    let last = null;
     const visit = el => {
-      if (out.length > 1) return;
-      if (el !== scope) { const d = declaredTimeline(el, null, name); if (d) out.push(d); }
-      for (const pseudo of ['::before', '::after']) { const d = declaredTimeline(el, pseudo, name); if (d) out.push(d); }
+      if (el !== scope) {
+        if (hasTimelineScope(el, name)) return;
+        const d = declaredTimeline(el, null, name);
+        if (d) last = d;
+      }
+      for (const pseudo of ['::before', '::after']) {
+        const d = declaredTimeline(el, pseudo, name);
+        if (d) last = d;
+      }
       if (el.shadowRoot) for (const c of el.shadowRoot.children) visit(c);
       for (const c of el.children) visit(c);
     };
     visit(scope);
+    return last;
   }
+  const namedTimelines = new WeakMap();
   // The timeline object of a declaration. (A pseudo-element's timeline reports its originating
   // element as the source or subject, as browsers do: the pseudo-element is never exposed.)
   function timelineOf(d) {
-    if (d.scroll) return new ScrollTimeline({ source: d.el, axis: d.axis });
-    const timeline = new ViewTimeline({ subject: d.el, axis: d.axis, inset: d.inset });
-    const code = ({ '::before': 2, '::after': 3 })[d.pseudo];
-    if (code) timelines.get(timeline).subjectPseudo = code;
+    let map = namedTimelines.get(d.el);
+    if (!map) { map = new Map(); namedTimelines.set(d.el, map); }
+    const key = `${d.pseudo || ''}|${d.scroll ? 's' : 'v'}|${d.axis}|${d.inset || ''}`;
+    const existing = map.get(key);
+    if (existing) return existing;
+    let timeline;
+    if (d.scroll) timeline = new ScrollTimeline({ source: d.el, axis: d.axis });
+    else {
+      timeline = new ViewTimeline({ subject: d.el, axis: d.axis, inset: d.inset });
+      const code = ({ '::before': 2, '::after': 3 })[d.pseudo];
+      if (code) timelines.get(timeline).subjectPseudo = code;
+    }
+    map.set(key, timeline);
     return timeline;
   }
-  function cssRun([id, target, transition, name, start, delay, duration, iterations, direction, fill, easing, held, pseudo, timelineText, trigger, keyframeEasing, generation]) {
+  function cssRun([id, target, transition, name, start, delay, duration, iterations, direction, fill, easing, held, pseudo, timelineText, trigger, keyframeEasing, generation, composition]) {
     // The engine hands over computed easings; one it could not compute is
     // the initial `ease`, as an easing invalid at computed-value time is.
     let parsed;
     try { parsed = parseEasing(easing); } catch { parsed = parseEasing('ease'); }
     const timing = { delay, duration, iterations, fill, direction, easing: parsed.text };
+    if (composition && COMPOSITES.includes(composition)) timing.composite = composition;
     // (A run on the target's `::before`/`::after`: its effect's pseudo-element.)
     if (pseudo !== null && pseudo !== undefined) timing.pseudoElement = pseudo;
     const scrollDriven = timelineText !== null && timelineText !== undefined;
@@ -2469,7 +2948,7 @@
       try { a.rangeEnd = parseRange(rangeEndText, true, 'rangeEnd'); } catch { a.rangeEnd = 'normal'; }
       const timelineNow = timeline !== null ? timelineTime(timeline) : null;
       a.startTime = timelineNow !== null ? (rangeOffsets(a) || [0, 100])[0] : null;
-      a.holdTime = held !== null && a.startTime !== null ? null : (a.startTime === null ? 0 : null);
+      a.holdTime = held !== null && a.startTime !== null ? null : (a.startTime === null && timelineValue === 'none' ? 0 : null);
       a.ready = deferred();
       if (held !== null) {
         // `animation-play-state: paused` from the start (CSS Animations 2 § 4.2): paused at the
@@ -2557,13 +3036,13 @@
     if (text === 'none') timeline = null;
     else if (text === 'auto') timeline = documentTimeline;
     else timeline = cssTimeline(text, source, null);
-    return triggerSpec(timeline, as, ae, vs, ve);
+    return { ...triggerSpec(timeline, as, ae, vs, ve), target: source };
   }
   function triggerWithin(spec, [rs, re]) {
     if (isTimeBased(spec.timeline)) return true;
     const now = timelineTime(spec.timeline);
     if (now === null) return false;
-    const r = rangeOffsets({ timeline: spec.timeline, rangeStart: rs, rangeEnd: re }) || [0, 100];
+    const r = rangeOffsets({ timeline: spec.timeline, rangeStart: rs, rangeEnd: re, rangeTarget: spec.target }) || [0, 100];
     return now >= r[0] && now <= r[1];
   }
   // Detaches `a` from its trigger, leaving it as it is.
@@ -2785,6 +3264,72 @@
   }
   Object.defineProperty(TimelineTrigger.prototype, Symbol.toStringTag, { value: 'TimelineTrigger', configurable: true });
 
+  const eventTriggers = new WeakMap();
+  class EventTrigger {
+    constructor(options) {
+      if (arguments.length < 1 || !isObject(options)) {
+        throw new TypeError("Failed to construct 'EventTrigger': 1 argument required and must be an EventTriggerInit dictionary.");
+      }
+      if (options.eventType === undefined) {
+        throw new TypeError("Failed to construct 'EventTrigger': Failed to read the 'eventType' property from 'EventTriggerInit': Required member is undefined.");
+      }
+      const eventType = String(options.eventType);
+      const eventTarget = options.eventTarget === undefined || options.eventTarget === null ? null : options.eventTarget;
+      if (eventTarget !== null && !(eventTarget instanceof ET)) {
+        throw new TypeError("Failed to construct 'EventTrigger': Failed to read the 'eventTarget' property from 'EventTriggerInit': The provided value is not of type 'EventTarget'.");
+      }
+      const unit = { members: [], state: 'idle' };
+      const data = { eventType, eventTarget, unit };
+      eventTriggers.set(this, data);
+      const listenTarget = eventTarget === null ? null : (typeof globalThis !== 'undefined' ? globalThis : eventTarget);
+      if (listenTarget !== null) {
+        apply(addListener, listenTarget, [eventType, (evt) => {
+          if (evt && evt.target === eventTarget) {
+            unit.state = 'active';
+            for (const a of [...unit.members]) fireTrigger(a, 'enter');
+          }
+        }, true]);
+      }
+    }
+    get eventType() { return brand(eventTriggers, this, 'an EventTrigger').eventType; }
+    get eventTarget() { return brand(eventTriggers, this, 'an EventTrigger').eventTarget; }
+    addAnimation(animation, activateBehavior, deactivateBehavior) {
+      const data = brand(eventTriggers, this, 'an EventTrigger');
+      const a = animations.get(animation);
+      if (!a) throw new TypeError("Failed to execute 'addAnimation' on 'EventTrigger': parameter 1 is not of type 'Animation'.");
+      if (activateBehavior === undefined) throw new TypeError("Failed to execute 'addAnimation' on 'EventTrigger': 2 arguments required, but only 1 present.");
+      const enterAction = triggerActionOf(activateBehavior, 'AnimationAction');
+      const exitAction = deactivateBehavior === undefined ? 'none' : triggerActionOf(deactivateBehavior, 'AnimationAction');
+      const unit = data.unit;
+      if (a.trigger && a.trigger.unit !== unit) {
+        throw new DOMEx('The animation is already attached to another trigger.', 'NotSupportedError');
+      }
+      if (a.trigger) {
+        a.trigger.enter = enterAction;
+        a.trigger.exit = exitAction;
+        return;
+      }
+      a.trigger = { unit, enter: enterAction, exit: exitAction, once: false, css: false };
+      unit.members.push(a);
+    }
+    removeAnimation(animation) {
+      const data = brand(eventTriggers, this, 'an EventTrigger');
+      const a = animations.get(animation);
+      if (!a) throw new TypeError("Failed to execute 'removeAnimation' on 'EventTrigger': parameter 1 is not of type 'Animation'.");
+      if (a.trigger && a.trigger.unit === data.unit) {
+        a.trigger = null;
+        const idx = data.unit.members.indexOf(a);
+        if (idx >= 0) data.unit.members.splice(idx, 1);
+      }
+    }
+    getAnimations() {
+      const data = brand(eventTriggers, this, 'an EventTrigger');
+      native.flushPlayback();
+      return data.unit.members.filter(a => a.trigger && a.trigger.unit === data.unit).map(a => a.self);
+    }
+  }
+  Object.defineProperty(EventTrigger.prototype, Symbol.toStringTag, { value: 'EventTrigger', configurable: true });
+
   // A frame of the engine's (animation_frame.rs, `FRAME_MS`).
   const FRAME_MS = 16;
   // The engine's runs now ([id, target, transition, name, start, delay,
@@ -2815,6 +3360,7 @@
       const gone = animations.get(object);
       if (gone) {
         gone.cssOwner = null;
+        gone.cssFreePending = true;
         unbindTrigger(gone);
         if (endedWhilePending(gone)) finishEndedCss(gone);
         else if (gone.css === CSS_ANIMATION || playStateOf(gone) !== 'finished') cancel(gone);
@@ -2994,7 +3540,7 @@
     const a = animations.get(object);
     if (a.css !== CSS_ANIMATION) return cssFollowPlayState(a, run);
     const ov = a.overrides || new Set();
-    const [, target, , , , delay, duration, iterations, direction, fill, , held, pseudo, timelineText, trigger] = run;
+    const [, target, , , , delay, duration, iterations, direction, fill, , held, pseudo, timelineText, trigger, , , composition] = run;
     // A new `animation-trigger` or timeline trigger (its text, or the element declaring it: the
     // trigger's timeline follows that element) binds the run to it anew; none, or a run that
     // became scroll-driven (no trigger applies to it), unbinds it.
@@ -3045,6 +3591,10 @@
       a.scrollDriven = scrollDriven;
       if (wasProgress || scrollDriven) setTimelineOf(a, next);
     } else if (scrollDriven && a.scrollDriven) {
+      if (key && key.startsWith('--') && !ov.has('timeline')) {
+        const next = cssTimeline(key, target, pseudo);
+        if (next !== a.timeline) setTimelineOf(a, next);
+      }
       // A new `animation-range`.
       let moved = false;
       for (const [k, i, isEnd] of [['rangeStart', 1, false], ['rangeEnd', 2, true]]) {
@@ -3065,6 +3615,10 @@
       for (const f of Object.keys(want)) {
         if (ov.has('timing:' + f) || a.effect.timing[f] === want[f]) continue;
         a.effect.timing = { ...a.effect.timing, [f]: want[f] };
+        changed = true;
+      }
+      if (composition && COMPOSITES.includes(composition) && !ov.has('composite') && a.effect.composite !== composition) {
+        a.effect.composite = composition;
         changed = true;
       }
       if (changed) timingChanged(a);
@@ -3156,18 +3710,28 @@
       a.autoAlign = true;
       a.startTime = null;
       a.holdTime = null;
+      const savedProgress = a.unresolvedProgress;
+      a.unresolvedProgress = null;
       if (previous === 'running' || previous === 'finished') {
         if (a.pending === null) a.ready = deferred();
         cancelPending(a);
         schedulePending(a, 'play');
-      } else if (previous === 'paused' && progress !== null) {
-        a.holdTime = progress * endOf(a);
+      } else if (previous === 'paused') {
+        const p = savedProgress !== null && savedProgress !== undefined ? savedProgress : progress;
+        if (p !== null) a.holdTime = p * endOf(a);
       }
     } else if (progress !== null) {
+      a.unresolvedProgress = next === null ? progress : null;
       a.autoAlign = false;
       a.alignedStart = false;
       if (a.startTime !== null) a.holdTime = null;
       silentlySetCurrentTime(a, progress * endOf(a));
+      if (a.pending === 'pause' && next !== null) {
+        a.holdTime = progress * endOf(a);
+        a.startTime = null;
+      }
+    } else {
+      a.unresolvedProgress = null;
     }
     track(a);
     updateFinished(a, false, false);
@@ -3211,7 +3775,7 @@
 
   function animate(target, keyframes, options) {
     const effect = new KeyframeEffect(target, keyframes, options);
-    let timeline = documentTimeline;
+    let timeline = target && target.ownerDocument ? target.ownerDocument.timeline : documentTimeline;
     let id = '';
     let rangeStart = 'normal';
     let rangeEnd = 'normal';
@@ -3229,6 +3793,18 @@
     return animation;
   }
 
+  const compositeRank = a => a.cssOwner ? a.css : a.viewRun ? 1.5 : 2;
+  function compareComposite(x, y) {
+    const type = compositeRank(x) - compositeRank(y);
+    if (type || !x.cssOwner) return type || x.seq - y.seq;
+    if (x.cssOwner !== y.cssOwner) {
+      const pos = apply(comparePosition, x.cssOwner, [y.cssOwner]);
+      return pos & 1 ? x.seq - y.seq : pos & 4 ? -1 : 1;
+    }
+    return x.cssPseudoOrder - y.cssPseudoOrder ||
+      (x.css === CSS_ANIMATION ? x.cssListOrder - y.cssListOrder :
+        (x.cssGeneration - y.cssGeneration) || (x.cssName < y.cssName ? -1 : x.cssName > y.cssName ? 1 : 0) || x.seq - y.seq);
+  }
   // In composite order.
   function relevant(filter) {
     const out = [];
@@ -3242,28 +3818,46 @@
       if (target && filter(target, a)) out.push(a);
     }
     // CSS transitions, then CSS animations, then script animations.
-    const rank = a => a.cssOwner ? a.css : a.viewRun ? 1.5 : 2;
-    out.sort((x, y) => {
-      const type = rank(x) - rank(y);
-      if (type || !x.cssOwner) return type || x.seq - y.seq;
-      if (x.cssOwner !== y.cssOwner) {
-        const pos = apply(comparePosition, x.cssOwner, [y.cssOwner]);
-        return pos & 1 ? x.seq - y.seq : pos & 4 ? -1 : 1;
-      }
-      // (Transitions: by generation, then by property name in code point order, as Chrome;
-      // WPT css-transitions Element-getAnimations 'sorts simultaneous transitions by name'.)
-      return x.cssPseudoOrder - y.cssPseudoOrder ||
-        (x.css === CSS_ANIMATION ? x.cssListOrder - y.cssListOrder :
-          (x.cssGeneration - y.cssGeneration) || (x.cssName < y.cssName ? -1 : x.cssName > y.cssName ? 1 : 0) || x.seq - y.seq);
-    });
+    out.sort(compareComposite);
     return out.map(a => a.self);
+  }
+
+  function viewPseudoMatch(effectPseudo, filterPseudo, subtree) {
+    if (effectPseudo === filterPseudo) return true;
+    if (!subtree || !effectPseudo || !filterPseudo) return false;
+    if (filterPseudo === '::view-transition') return /^::view-transition/.test(effectPseudo);
+    const gm = /^::view-transition-group\(([^)]+)\)$/.exec(filterPseudo);
+    if (gm) {
+      const name = gm[1];
+      return effectPseudo === `::view-transition-image-pair(${name})`
+        || effectPseudo === `::view-transition-old(${name})`
+        || effectPseudo === `::view-transition-new(${name})`
+        || effectPseudo === `::view-transition-group-children(${name})`;
+    }
+    const pm = /^::view-transition-image-pair\(([^)]+)\)$/.exec(filterPseudo);
+    if (pm) {
+      const name = pm[1];
+      return effectPseudo === `::view-transition-old(${name})`
+        || effectPseudo === `::view-transition-new(${name})`;
+    }
+    return false;
   }
 
   function elementAnimations(el, options) {
     let subtree = false;
-    if (isObject(options) && options.subtree !== undefined) subtree = !!options.subtree;
+    let pseudo = undefined;
+    if (isObject(options)) {
+      if (options.subtree !== undefined) subtree = !!options.subtree;
+      if (options.pseudoElement !== undefined && options.pseudoElement !== null) {
+        pseudo = pseudoElement(options.pseudoElement);
+      }
+    }
     if (!isConnected(el)) return [];
     return relevant((target, a) => {
+      if (pseudo !== undefined) {
+        if (!viewPseudoMatch(a.effect.pseudo ?? null, pseudo, subtree)) return false;
+        return target === el || (subtree && apply(contains, el, [target]));
+      }
       if (target === el) return a.effect.pseudo === null || subtree;
       return subtree && apply(contains, el, [target]);
     });
@@ -3275,14 +3869,14 @@
 
   const workletAnimations = new Set();
   class WorkletAnimation extends Animation {
-    constructor(animatorName, effectsArg, timeline, options) {
+    constructor(animatorName, effectsArg = null, timeline = documentTimeline, options = undefined) {
       if (arguments.length < 1) {
         throw new TypeError("Failed to construct 'WorkletAnimation': 1 argument required, but only 0 present.");
       }
       const name = String(animatorName);
       let effectList;
       if (effectsArg === undefined || effectsArg === null) {
-        throw new TypeError("Failed to construct 'WorkletAnimation': The provided value is not of type 'AnimationEffect'.");
+        effectList = [];
       } else if (effects.has(effectsArg)) {
         effectList = [effectsArg];
       } else if (isObject(effectsArg) && typeof effectsArg[Symbol.iterator] === 'function') {
@@ -3298,7 +3892,10 @@
       } else {
         throw new TypeError("Failed to construct 'WorkletAnimation': The provided value is not of type 'AnimationEffect'.");
       }
-      super(effectList[0], timeline);
+      if (!native.hasWorkletAnimator(name)) {
+        throw new DOMException(`Failed to construct 'WorkletAnimation': The animator '${name}' has not been registered.`, 'InvalidStateError');
+      }
+      super(effectList[0] ?? null, timeline);
       const a = animations.get(this);
       let optionsJson = '';
       if (options !== undefined) {
@@ -3376,9 +3973,32 @@
     }
   }
 
+  const shadowAnimations = new WeakMap();
+  class ShadowAnimation extends Animation {
+    constructor(source, newTarget) {
+      if (arguments.length < 2) {
+        throw new TypeError(`Failed to construct 'ShadowAnimation': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (!animations.has(source)) {
+        throw new TypeError("Failed to construct 'ShadowAnimation': parameter 1 is not of type 'Animation'.");
+      }
+      const isEl = isObject(newTarget) && (typeof Element === 'function' && newTarget instanceof Element);
+      const isPseudo = isObject(newTarget) && (typeof CSSPseudoElement === 'function' && newTarget instanceof CSSPseudoElement);
+      if (!isEl && !isPseudo) {
+        throw new TypeError("Failed to construct 'ShadowAnimation': parameter 2 is not of type '(Element or CSSPseudoElement)'.");
+      }
+      super();
+      shadowAnimations.set(this, { source });
+    }
+    get sourceAnimation() {
+      return brand(shadowAnimations, this, 'a ShadowAnimation').source;
+    }
+  }
+  Object.defineProperty(ShadowAnimation.prototype, Symbol.toStringTag, { value: 'ShadowAnimation', configurable: true });
+
   // WebIDL: the attributes and operations of an interface are enumerable properties of its prototype.
-  for (const C of [Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
-    ScrollTimeline, ViewTimeline, TimelineTrigger, CSSAnimation, CSSTransition, WorkletAnimation]) {
+  for (const C of [Animation, ShadowAnimation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
+    ScrollTimeline, ViewTimeline, TimelineTrigger, EventTrigger, CSSAnimation, CSSTransition, WorkletAnimation]) {
     for (const key of Reflect.ownKeys(C.prototype)) {
       if (key === 'constructor' || typeof key === 'symbol') continue;
       const d = Object.getOwnPropertyDescriptor(C.prototype, key);
@@ -3387,18 +4007,31 @@
   }
 
   return {
-    Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
-    ScrollTimeline, ViewTimeline, TimelineTrigger,
-    CSSAnimation, CSSTransition, WorkletAnimation,
+    Animation, AnimationEffect, GroupEffect, SequenceEffect, AnimationNodeList, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
+    ScrollTimeline, ViewTimeline, TimelineTrigger, EventTrigger,
+    CSSAnimation, CSSTransition, ShadowAnimation, WorkletAnimation,
+    _groupImpl,
     validateEventAnimation(value, transition) {
       if (animations.get(value)?.css !== (transition ? CSS_TRANSITION : CSS_ANIMATION))
         throw new TypeError(transition ? 'Expected a CSSTransition' : 'Expected a CSSAnimation');
     },
     cssObject: id => cssRuns.get(id) ?? null,
+    beforeCssEvent(id, ty) {
+      const o = cssRuns.get(id);
+      if (!o) return;
+      const a = animations.get(o);
+      if (!a) return;
+      if (a.pending === 'play') {
+        runPendingPlay(a, a.cssStart ?? timelineTime(a.timeline));
+      }
+      if (ty === 'animationend' || ty === 'transitionend') {
+        updateFinished(a, true, false);
+      }
+    },
     timelineInfo: tl => {
       const st = timelines.get(tl);
       return st === undefined ? null : st.scroll ? true : st.origin;
     },
-    animate, elementAnimations, rootAnimations, cssSync, viewRuns, flushDueFinished, tickWorkletAnimations, timeline: () => documentTimeline,
+    animate, elementAnimations, rootAnimations, cssSync, viewRuns, flushDueFinished, tickWorkletAnimations, timeline: () => documentTimeline, inactiveTimeline,
   };
 })

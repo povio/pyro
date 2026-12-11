@@ -92,6 +92,11 @@ where
             | CssRule::LayerStatement(_)
             | CssRule::FontFeatureValues(_)
             | CssRule::Function(_)
+            | CssRule::Mixin(_)
+            | CssRule::Result(_)
+            | CssRule::Apply(_)
+            | CssRule::Contents(_)
+            | CssRule::Private(_)
             | CssRule::FontPaletteValues(_)
             | CssRule::ColorProfile(_)
             | CssRule::NestedDeclarations(_)
@@ -128,6 +133,7 @@ where
             CssRule::Container(ref container_rule) => {
                 container_rule.rules.read_with(guard).0.as_slice()
             },
+            CssRule::Navigation(ref nav_rule) => nav_rule.rules.read_with(guard).0.as_slice(),
             CssRule::Media(ref media_rule) => {
                 if !C::process_media(guard, device, quirks_mode, custom_media_map, media_rule) {
                     *effective = false;

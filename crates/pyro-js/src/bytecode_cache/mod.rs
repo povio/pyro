@@ -38,7 +38,7 @@ pub(crate) mod store {
         String::new()
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Key([u8; 16]);
 
     impl Key {
@@ -116,7 +116,7 @@ pub(crate) mod store {
     pub struct Pending<'a>(PhantomData<&'a Store>);
 
     impl Pending<'_> {
-        pub fn finish(self, _parts: EntryParts<'_>) -> io::Result<()> {
+        pub fn commit(self, _kind: SourceKind, _parts: &EntryParts<'_>) -> io::Result<()> {
             Err(io::Error::new(io::ErrorKind::Unsupported, "bytecode cache is not supported on Windows"))
         }
     }
@@ -131,11 +131,11 @@ pub(crate) mod store {
         pub fn stats(&self) -> StoreStats {
             StoreStats::default()
         }
-        pub fn lookup(&self, _kind: SourceKind, _key: Key, _parts: &[&str]) -> Lookup {
+        pub fn lookup(&self, _key: &Key, _kind: SourceKind, _parts: &[&str]) -> Lookup {
             Lookup::Miss
         }
-        pub fn start_write(&self, _kind: SourceKind, _key: Key) -> io::Result<Option<Pending<'_>>> {
-            Ok(None)
+        pub fn begin(&self, _key: &Key) -> Option<Pending<'_>> {
+            None
         }
     }
 

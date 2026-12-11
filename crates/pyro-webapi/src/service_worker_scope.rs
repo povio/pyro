@@ -37,6 +37,7 @@ use crate::worker::{Shared, MAX_QUEUED_BYTES};
 pub(crate) struct ServiceStart {
     pub version: u64,
     pub registration: u64,
+    pub registry_id: u64,
     pub(crate) partition_key: Option<String>,
     pub(crate) cookie_site_context: pyro_net::cookies::SiteContext,
     pub(crate) cookies: Arc<crate::cookie_store::subscriptions::Subscriptions>,
@@ -61,6 +62,7 @@ pub(crate) struct RouterTiming {
     pub matched_source: Option<&'static str>,
     pub final_source: Option<&'static str>,
     pub suppress_worker_start: bool,
+    pub fetch_start: Option<std::time::Instant>,
 }
 
 /// A request a controlled client made, on its way through the worker.
@@ -88,6 +90,31 @@ pub(crate) struct FetchJob {
     pub preload: Option<String>,
     /// Static routing timing info shared with the response sink wrapper.
     pub router_timing: Arc<Mutex<RouterTiming>>,
+    /// Number of redirects already followed for this fetch.
+    pub redirect_count: u8,
+}
+
+fn record_buffer_event(buffer: &Arc<Mutex<PreloadBuffer>>, event: &ResponseEvent) -> bool {
+    let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+    match event {
+        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
+        ResponseEvent::Response(head) => {
+            buffer.head = Some(head.clone());
+            false
+        }
+        ResponseEvent::Data(bytes) => {
+            buffer.body.push(bytes.clone());
+            false
+        }
+        ResponseEvent::Finished { .. } => {
+            buffer.done = Some(Ok(()));
+            true
+        }
+        ResponseEvent::Failed(error) => {
+            buffer.done = Some(Err(error.to_string()));
+            true
+        }
+    }
 }
 
 /// What a navigation preload request has delivered so far; the net thread fills it, and the
@@ -123,38 +150,59 @@ struct RaceInner {
 /// the network, held events included.
 pub(crate) struct Race {
     inner: Mutex<RaceInner>,
+    tee: Arc<Mutex<PreloadBuffer>>,
+    notify: (u64, u64, RemotePoster),
 }
 
 impl Race {
-    fn new(sink: ResponseSink, router_timing: Arc<Mutex<RouterTiming>>) -> Arc<Race> {
-        Arc::new(Race { inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new(), router_timing }) })
+    fn new(
+        sink: ResponseSink,
+        router_timing: Arc<Mutex<RouterTiming>>,
+        version: u64,
+        key: u64,
+        poster: RemotePoster,
+    ) -> (Arc<Race>, Arc<Mutex<PreloadBuffer>>) {
+        let tee = Arc::new(Mutex::new(PreloadBuffer::default()));
+        let race = Arc::new(Race {
+            inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new(), router_timing }),
+            tee: tee.clone(),
+            notify: (version, key, poster),
+        });
+        (race, tee)
     }
 
     /// The sink of the network request.
     fn network_sink(self: &Arc<Self>) -> ResponseSink {
         let race = self.clone();
         Box::new(move |event| {
-            let mut guard = race.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let inner = &mut *guard;
-            match inner.winner {
-                Some(Side::Worker) => {}
-                Some(Side::Network) => (inner.sink)(event),
-                None => {
-                    if matches!(&event, ResponseEvent::Response(head) if head.status.is_success()) {
-                        inner.winner = Some(Side::Network);
-                        {
-                            let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
-                            rt.final_source = Some("network");
-                            rt.suppress_worker_start = true;
+            let finished = record_buffer_event(&race.tee, &event);
+            {
+                let mut guard = race.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let inner = &mut *guard;
+                match inner.winner {
+                    Some(Side::Worker) => {}
+                    Some(Side::Network) => (inner.sink)(event),
+                    None => {
+                        if matches!(&event, ResponseEvent::Response(head) if head.status.is_success()) {
+                            inner.winner = Some(Side::Network);
+                            {
+                                let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                                rt.final_source = Some("network");
+                                rt.suppress_worker_start = true;
+                            }
+                            for held in std::mem::take(&mut inner.held) {
+                                (inner.sink)(held);
+                            }
+                            (inner.sink)(event);
+                        } else {
+                            inner.held.push(event);
                         }
-                        for held in std::mem::take(&mut inner.held) {
-                            (inner.sink)(held);
-                        }
-                        (inner.sink)(event);
-                    } else {
-                        inner.held.push(event);
                     }
                 }
+            }
+            if finished {
+                let (version, key, poster) = (race.notify.0, race.notify.1, &race.notify.2);
+                poster(Box::new(move || deliver(version, SwUp::RaceDone(key))));
             }
         })
     }
@@ -215,6 +263,7 @@ impl Drop for FetchJob {
     fn drop(&mut self) {
         // Its answer ends here: a cancellation of the request is no longer news to the worker.
         self.net.forget_cancel(self.id);
+        FETCH_SIGNALS.with(|m| m.borrow_mut().remove(&self.id.0));
         if self.head_sent {
             if let Some(mut sink) = self.sink.take() {
                 sink(ResponseEvent::Failed(NetError::Other("The service worker stopped before it finished its response".into())));
@@ -242,9 +291,15 @@ thread_local! {
     static GLUE: RefCell<Option<Persistent>> = const { RefCell::new(None) };
     /// Fetch events waiting for their answer, by key.
     static PENDING: RefCell<FxHashMap<u64, FetchJob>> = RefCell::default();
+    /// Active `FetchEvent.request.signal` objects, keyed by `RequestId.0`.
+    static FETCH_SIGNALS: RefCell<FxHashMap<u64, Persistent>> = RefCell::default();
     static NEXT_KEY: Cell<u64> = const { Cell::new(1) };
     /// Navigation preload requests under way, by the key of the fetch job they belong to.
     static PRELOADS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
+    /// Race-network request buffers available to `fetch(event.request)` inside the handler.
+    static RACE_BUFFERS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
+    /// Keys of race buffers whose handler called `fetch(event.request)` before completion.
+    static RACE_WAITERS: RefCell<std::collections::HashSet<u64>> = RefCell::default();
     /// Queries sent to the browser thread and not answered yet.
     static QUERIES: Cell<usize> = const { Cell::new(0) };
     static UP: RefCell<Option<(u64, RemotePoster)>> = const { RefCell::new(None) };
@@ -255,6 +310,17 @@ pub(crate) fn record_imported_script(url: String, bytes: Bytes, is_module: bool)
         if let Some((version, poster)) = up.borrow().as_ref() {
             let version = *version;
             poster(Box::new(move || deliver(version, SwUp::ImportedScript { url, bytes, is_module })));
+        }
+    });
+}
+
+/// Balances the `active_events` hold taken when a message task is queued to a worker thread,
+/// emitted after `message()` has posted any synchronous client replies to the upward channel.
+pub(crate) fn finish_queued_message() {
+    UP.with(|up| {
+        if let Some((version, poster)) = up.borrow().as_ref() {
+            let version = *version;
+            poster(Box::new(move || deliver(version, SwUp::EventActivity(-1))));
         }
     });
 }
@@ -287,7 +353,10 @@ impl Drop for Queued {
 pub(crate) fn tear_down() {
     drop(GLUE.with(|g| g.take()));
     drop(PENDING.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(FETCH_SIGNALS.with(|m| std::mem::take(&mut *m.borrow_mut())));
     drop(PRELOADS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_BUFFERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_WAITERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
 }
 
 fn next_key() -> u64 {
@@ -385,13 +454,23 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             "unregister" => QueryKind::Unregister,
             "update" => QueryKind::Update,
             "preload" => QueryKind::Preload { op: a.get(1).to_string()?, value: a.get(2).to_string()? },
-            "showNotification" => QueryKind::ShowNotification {
-                title: a.get(1).to_string()?,
-                tag: a.get(2).to_string()?,
-                options_json: a.get(3).to_string()?,
-            },
+            "showNotification" => {
+                let data = match a.opt(4) {
+                    Some(v) if !v.is_undefined() => Some(crate::structured_clone::encode_for_storage(s, v)?),
+                    _ => None,
+                };
+                QueryKind::ShowNotification {
+                    title: a.get(1).to_string()?,
+                    tag: a.get(2).to_string()?,
+                    options_json: a.get(3).to_string()?,
+                    data,
+                }
+            }
             "getNotifications" => QueryKind::GetNotifications { tag: a.get(1).to_string()? },
             "closeNotification" => QueryKind::CloseNotification(a.get(1).to_number()? as u64),
+            "contentIndexAdd" => QueryKind::ContentIndexAdd { id: a.get(1).to_string()?, json: a.get(2).to_string()? },
+            "contentIndexDelete" => QueryKind::ContentIndexDelete { id: a.get(1).to_string()? },
+            "contentIndexGetAll" => QueryKind::ContentIndexGetAll,
             "navigate" => QueryKind::Navigate { client_id: a.get(1).to_string()?, url: a.get(2).to_string()? },
             other => return Err(JsError::Type(format!("unknown query {other}").into())),
         };
@@ -428,6 +507,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let post = s.function("postToClient", move |s, _, a| {
         let client = a.get(0).to_string()?;
         let options = crate::structured_clone::transfer_options(s, a.opt(2))?;
+        let reserved_only = a.opt(3).is_some_and(|v| v.to_bool());
         let message = crate::structured_clone::encode_message(s, a.get(1), options)?;
         // As a dedicated worker's postMessage: past the budget, wait for the
         // browser thread to take what is queued. One message may exceed it alone.
@@ -443,7 +523,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             std::thread::sleep(Duration::from_millis(1));
         }
         let queued = Queued::new(shared.clone(), size);
-        up(&p, SwUp::PostToClient { client, message, queued });
+        up(&p, SwUp::PostToClient { client, message, reserved_only, queued });
         Ok(s.undefined())
     })?;
     native.set_atom("postToClient", post.value())?;
@@ -458,6 +538,40 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("done", done.value())?;
+    let p_bg = poster.clone();
+    let bg_done = s.function("bgFetchDone", move |s, _, a| {
+        let reg_id = a.get(0).to_number()? as u64;
+        let id = a.get(1).to_string()?;
+        up(&p_bg, SwUp::BackgroundFetchDone { reg_id, id });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("bgFetchDone", bg_done.value())?;
+    native.set_atom(
+        "makeBackgroundFetchRegistration",
+        s.function("makeBackgroundFetchRegistration", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let ctor = crate::navigator_extras::member(s, &page, "makeBackgroundFetchRegistration")?;
+            ctor.as_object()
+                .ok_or(JsError::ContextDestroyed)?
+                .call(None, &[a.get(0)])
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "makeBackgroundFetchRecord",
+        s.function("makeBackgroundFetchRecord", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let ctor = crate::navigator_extras::member(s, &page, "makeBackgroundFetchRecord")?;
+            ctor.as_object()
+                .ok_or(JsError::ContextDestroyed)?
+                .call(None, &[a.get(0)])
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "makeBgResponse",
+        s.function("makeBgResponse", |s, _, a| crate::service_worker::make_bg_response(s, &a))?.value(),
+    )?;
     let observe = s.function("observeFetch", |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         PENDING.with(|pending| {
@@ -482,7 +596,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         let info = respond_state(s, a.get(1))?;
         let Some(mut job) = PENDING.with(|p| p.borrow_mut().remove(&key)) else { return Ok(s.undefined()) };
         // Kept for the chunks and the end when the head went out; a refused head dropped the job.
-        if respond_head(&mut job, &info, false) {
+        if respond_head(&mut job, &info, false, version, &p) {
             // The page cancelling the response (its body's `cancel()`, an abort) reaches the
             // worker, which cancels the body it streams.
             let poster = p.clone();
@@ -574,14 +688,16 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("setRouterTiming", router_fn.value())?;
-    let race_fn = s.function("startRace", |s, _, a| {
+    let p_race = poster.clone();
+    let race_fn = s.function("startRace", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         PENDING.with(|pending| {
             let mut pending = pending.borrow_mut();
             let Some(job) = pending.get_mut(&key).filter(|job| job.race.is_none()) else { return };
             let Some(request) = job.request.clone() else { return };
             let Some(sink) = job.sink.take() else { return };
-            let race = Race::new(sink, job.router_timing.clone());
+            let (race, tee) = Race::new(sink, job.router_timing.clone(), version, key, p_race.clone());
+            RACE_BUFFERS.with(|rb| rb.borrow_mut().insert(key, tee));
             job.net.fetch_with_id(job.id, request, race.network_sink());
             job.sink = Some(race.worker_sink());
             job.race = Some(race);
@@ -589,6 +705,51 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("startRace", race_fn.value())?;
+    let take_race_fn = s.function("takeRaceResponse", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let ready = RACE_BUFFERS.with(|rb| {
+            let mut rb = rb.borrow_mut();
+            let Some(buffer) = rb.get(&key) else {
+                return Some(Err("No pending race network request for fetch event".to_owned()));
+            };
+            if buffer.lock().unwrap_or_else(PoisonError::into_inner).done.is_some() {
+                let buf = rb.remove(&key).expect("checked");
+                Some(buffer_to_response(s, &buf, "race network"))
+            } else {
+                RACE_WAITERS.with(|rw| {
+                    rw.borrow_mut().insert(key);
+                });
+                None
+            }
+        });
+        match ready {
+            Some(Ok(response)) => {
+                let out = s.object();
+                out.set_atom("ready", s.boolean(true))?;
+                out.set_atom("ok", s.boolean(true))?;
+                out.set_atom("response", response)?;
+                Ok(out.value())
+            }
+            Some(Err(msg)) => {
+                let out = s.object();
+                out.set_atom("ready", s.boolean(true))?;
+                out.set_atom("ok", s.boolean(false))?;
+                out.set_atom("error", s.string(&msg))?;
+                Ok(out.value())
+            }
+            None => Ok(s.null()),
+        }
+    })?;
+    native.set_atom("takeRaceResponse", take_race_fn.value())?;
+    let drop_race_fn = s.function("dropRaceResponse", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let waiting = RACE_WAITERS.with(|rw| rw.borrow().contains(&key));
+        if !waiting {
+            RACE_BUFFERS.with(|rb| rb.borrow_mut().remove(&key));
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("dropRaceResponse", drop_race_fn.value())?;
     let p = poster.clone();
     let start_preload = s.function("startPreload", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
@@ -600,33 +761,21 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             let buffer = Arc::new(Mutex::new(PreloadBuffer::default()));
             let (sink_buffer, poster) = (buffer.clone(), p.clone());
             let sink: ResponseSink = Box::new(move |event| {
-                let finished = {
-                    let mut buffer = sink_buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                    match event {
-                        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
-                        ResponseEvent::Response(head) => {
-                            buffer.head = Some(head);
-                            false
-                        }
-                        ResponseEvent::Data(bytes) => {
-                            buffer.body.push(bytes);
-                            false
-                        }
-                        ResponseEvent::Finished { .. } => {
-                            buffer.done = Some(Ok(()));
-                            true
-                        }
-                        ResponseEvent::Failed(error) => {
-                            buffer.done = Some(Err(error.to_string()));
-                            true
-                        }
-                    }
-                };
-                if finished {
+                if record_buffer_event(&sink_buffer, &event) {
                     poster(Box::new(move || deliver(version, SwUp::PreloadDone(key))));
                 }
             });
             PRELOADS.with(|preloads| preloads.borrow_mut().insert(key, buffer));
+            let sink = match crate::target::page_of(s) {
+                Ok(page) => crate::resource_timing::timed_sink(
+                    &page,
+                    crate::resource_timing::Initiator::Navigation,
+                    &request.url,
+                    false,
+                    sink,
+                ),
+                Err(_) => sink,
+            };
             job.net.fetch_with_id(job.net.next_request_id(), request, sink);
             true
         });
@@ -673,6 +822,25 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("failFetch", fail.value())?;
+    let mark_fetch_start = s.function("markFetchStart", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        PENDING.with(|p| {
+            if let Some(job) = p.borrow().get(&key) {
+                let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                rt.fetch_start = Some(std::time::Instant::now());
+            }
+        });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("markFetchStart", mark_fetch_start.value())?;
+    native.set_atom(
+        "makeContentIndex",
+        crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makeContentIndex")?,
+    )?;
+    native.set_atom(
+        "makePushManager",
+        crate::navigator_extras::member(s, &crate::target::page_of(s)?, "makePushManager")?,
+    )?;
     let info = s.object();
     info.set_atom("scope", s.string(&start.scope))?;
     info.set_atom("scriptURL", s.string(&start.script_url))?;
@@ -712,24 +880,20 @@ fn preload_request(navigation: &Request, header: &str) -> Option<Request> {
     Some(request)
 }
 
-/// The navigation preload request of job `key` ended (the browser thread told the worker): its
-/// `Response` (a network error rejects `preloadResponse`) goes to the glue.
-pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
-    let Some(buffer) = PRELOADS.with(|p| p.borrow_mut().remove(&key)) else { return };
+fn buffer_to_response<'s>(
+    s: &Scope<'s>,
+    buffer: &Arc<Mutex<PreloadBuffer>>,
+    label: &str,
+) -> Result<Value<'s>, String> {
     let (head, body, done) = {
         let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
         (buffer.head.take(), std::mem::take(&mut buffer.body), buffer.done.take())
     };
-    let failure = |message: &str| call(s, "preloadFailed", &[s.number(key as f64), s.string(message)]);
-    // Service Worker "handle fetch": `preloadResponse` settles when the response's headers are in; a body
-    // that breaks afterwards (a chunked encoding cut short) fails the reading of the body, never the
-    // promise. The body kept is what arrived before the error.
     let (Some(head), Some(_)) = (head, done.clone()) else {
-        failure(&match done {
-            Some(Err(error)) => format!("The service worker navigation preload request failed with network error: {error}"),
-            _ => "The service worker navigation preload request failed with network error: no response".to_owned(),
+        return Err(match done {
+            Some(Err(error)) => format!("The service worker {label} request failed with network error: {error}"),
+            _ => format!("The service worker {label} request failed with network error: no response"),
         });
-        return;
     };
     let kind = match head.kind {
         ResponseKind::Basic => "basic",
@@ -738,21 +902,84 @@ pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
         ResponseKind::OpaqueRedirect => "opaqueredirect",
     };
     // What script sees of the response: no cookies, and nothing of an opaque one's headers.
+    let internal_headers: Vec<(String, String)> = head
+        .headers
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()))
+        .collect();
     let headers: Vec<(String, String)> = if matches!(head.kind, ResponseKind::Opaque | ResponseKind::OpaqueRedirect) {
         Vec::new()
     } else {
-        head.headers
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
-            .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()))
-            .collect()
+        internal_headers.clone()
     };
-    let body = (!matches!(head.kind, ResponseKind::OpaqueRedirect)).then_some(body);
-    // The preload response's own Cross-Origin-Resource-Policy travels with it (checked where it is used).
+    let body = (!matches!(head.kind, ResponseKind::OpaqueRedirect) || !body.is_empty()).then_some(body);
+    let internal_head = (head.kind == ResponseKind::OpaqueRedirect).then_some((head.status.as_u16(), internal_headers));
     let corp = head.headers.get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    match crate::response::stored(s, corp.as_deref(), kind, head.url.as_str(), head.status.as_u16(), head.status_text.clone(), headers, head.redirected, head.timing.timing_allow_failed, body) {
+    crate::response::stored_with_internal_head(
+        s,
+        corp.as_deref(),
+        kind,
+        head.url.as_str(),
+        head.status.as_u16(),
+        head.status_text.clone(),
+        headers,
+        head.redirected,
+        head.timing.timing_allow_failed,
+        body,
+        internal_head.as_ref(),
+        None,
+    )
+    .map_err(|_| format!("The service worker {label} response could not be made"))
+}
+
+/// The navigation preload request of job `key` ended (the browser thread told the worker): its
+/// `Response` (a network error rejects `preloadResponse`) goes to the glue.
+pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
+    let Some(buffer) = PRELOADS.with(|p| p.borrow_mut().remove(&key)) else { return };
+    match buffer_to_response(s, &buffer, "navigation preload") {
         Ok(response) => call(s, "preloadDone", &[s.number(key as f64), response]),
-        Err(_) => failure("The service worker navigation preload response could not be made"),
+        Err(message) => call(s, "preloadFailed", &[s.number(key as f64), s.string(&message)]),
+    }
+}
+
+/// The race network request of job `key` ended: if the handler called `fetch(event.request)`,
+/// settle its promise with the shared network response (otherwise clean up if not waiting).
+pub(crate) fn race_ready(s: &Scope<'_>, key: u64) {
+    let waiting = RACE_WAITERS.with(|rw| rw.borrow_mut().remove(&key));
+    if !waiting {
+        return;
+    }
+    let Some(buffer) = RACE_BUFFERS.with(|p| p.borrow_mut().remove(&key)) else {
+        call(s, "raceFailed", &[s.number(key as f64), s.string("The service worker race network request failed")]);
+        return;
+    };
+    match buffer_to_response(s, &buffer, "race network") {
+        Ok(response) => call(s, "raceDone", &[s.number(key as f64), response]),
+        Err(message) => call(s, "raceFailed", &[s.number(key as f64), s.string(&message)]),
+    }
+}
+
+/// The page aborted an intercepted `fetch()` whose `FetchEvent` may still be in flight:
+/// abort `FetchEvent.request.signal` with the serialized abort reason and cancel streaming if
+/// headers already went out.
+pub(crate) fn abort_fetch(s: &Scope<'_>, request_id: u64, reason: &crate::structured_clone::WireMessage) {
+    if let Some(sig) = FETCH_SIGNALS.with(|m| m.borrow_mut().remove(&request_id)) {
+        let reason_val = crate::structured_clone::decode_with_ports(s, reason)
+            .map(|(v, _)| v)
+            .unwrap_or_else(|_| JsError::dom("AbortError", "Fetch aborted").to_value(s));
+        if let Some(sig_data) = s.unwrap::<crate::abort::AbortSignal>(sig.get(s)) {
+            sig_data.abort(s, reason_val);
+        }
+    }
+    let cancel_key = PENDING.with(|p| {
+        p.borrow()
+            .iter()
+            .find(|(_, job)| job.id.0 == request_id && job.head_sent)
+            .map(|(k, _)| *k)
+    });
+    if let Some(key) = cancel_key {
+        fetch_cancelled(s, key);
     }
 }
 
@@ -802,7 +1029,7 @@ fn relay_opaque(
             return;
         }
     };
-    if !respond_head(&mut job, info, true) {
+    if !respond_head(&mut job, info, true, version, poster) {
         return;
     }
     let poster = poster.clone();
@@ -822,12 +1049,18 @@ fn relay_opaque(
 /// The head of the `respondWith` response, as the network would have given it (`info`: the
 /// Response's own type, status, status text, header list and URL). `true`: it went to the sink and
 /// the job awaits `respondChunk`/`respondEnd`; `false`: refused (the request failed) or no longer there.
-fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: bool) -> bool {
+fn respond_head(
+    job: &mut FetchJob,
+    info: &crate::response::RespondInfo,
+    relay: bool,
+    version: u64,
+    poster: &RemotePoster,
+) -> bool {
     let (Some(request), Some(mut sink)) = (job.request.take(), job.sink.take()) else { return false };
     let fail = |mut sink: ResponseSink, reason: &str| {
         sink(ResponseEvent::Failed(NetError::Other(format!("The service worker's response failed: {reason}"))));
     };
-    let kind = info.kind;
+    let mut kind = info.kind;
     // An opaque response's bytes only ever go on through the native relay, never with a head and a
     // body script streams.
     if info.opaque_with_bytes && !relay {
@@ -846,6 +1079,13 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
     };
     if unsuitable {
         fail(sink, "its type does not suit the request's mode");
+        return false;
+    }
+    if kind == ResponseKind::Opaque
+        && matches!(info.internal_status, 206 | 416)
+        && !request.headers.contains_key(pyro_net::http::header::RANGE)
+    {
+        fail(sink, "an opaque partial/416 response cannot answer a request without a Range header");
         return false;
     }
     let status = match (StatusCode::from_u16(info.status), kind) {
@@ -879,14 +1119,150 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         }
     }
     let mut url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
+    // Fetch "main fetch": a non-navigation redirect response returned by a service worker
+    // (such as `Response.redirect(...)` or a synthetic 301/302/303/307/308 + `Location`) must be
+    // handled according to `request.redirect` (error -> fail, manual -> opaqueredirect, follow -> hop).
+    let locations: Vec<&[u8]> = if !navigation
+        && kind != ResponseKind::OpaqueRedirect
+        && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+    {
+        headers.get_all(pyro_net::http::header::LOCATION).iter().map(|v| v.as_bytes()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut redirected = info.redirected;
+    if !locations.is_empty() {
+        match request.redirect {
+            pyro_net::RedirectMode::Error => {
+                fail(sink, "cannot follow redirect with redirect mode 'error'");
+                return false;
+            }
+            pyro_net::RedirectMode::Manual => {
+                kind = ResponseKind::OpaqueRedirect;
+                headers.clear();
+                redirected = false;
+            }
+            pyro_net::RedirectMode::Follow => {
+                if locations.len() != 1 {
+                    fail(sink, "redirect response has multiple Location headers");
+                    return false;
+                }
+                let Ok(loc_str) = std::str::from_utf8(locations[0]) else {
+                    fail(sink, "redirect response has non-UTF-8 Location header");
+                    return false;
+                };
+                let parsed = match url.as_ref() {
+                    Some(base) => base.join(loc_str.trim()),
+                    None => pyro_net::Url::parse(loc_str.trim()),
+                };
+                let Ok(mut next_url) = parsed else {
+                    fail(sink, "redirect response has an invalid Location header");
+                    return false;
+                };
+                if next_url.fragment().is_none() && request.url.fragment().is_some() {
+                    next_url.set_fragment(request.url.fragment());
+                }
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    fail(sink, "cannot redirect to non-HTTP(S) URL");
+                    return false;
+                }
+                if job.redirect_count >= 20 {
+                    fail(sink, "too many redirects");
+                    return false;
+                }
+                if request.csp.as_ref().is_some_and(|csp| !csp.allows_redirect(&next_url)) {
+                    sink(ResponseEvent::Failed(NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into())));
+                    return false;
+                }
+                let mut next_req = request.clone();
+                let downgrade_to_get = (matches!(status.as_u16(), 301 | 302)
+                    && next_req.method == pyro_net::http::Method::POST)
+                    || (status.as_u16() == 303
+                        && !matches!(
+                            next_req.method,
+                            pyro_net::http::Method::GET | pyro_net::http::Method::HEAD
+                        ));
+                if downgrade_to_get {
+                    next_req.method = pyro_net::http::Method::GET;
+                    next_req.body = None;
+                    next_req.blob = None;
+                    next_req.body_from_stream = false;
+                    for name in [
+                        pyro_net::http::header::CONTENT_TYPE,
+                        pyro_net::http::header::CONTENT_LENGTH,
+                        pyro_net::http::header::CONTENT_ENCODING,
+                        pyro_net::http::header::CONTENT_LANGUAGE,
+                        pyro_net::http::header::CONTENT_LOCATION,
+                    ] {
+                        next_req.headers.remove(name);
+                    }
+                } else if next_req.body_from_stream {
+                    fail(sink, "cannot redirect request with stream body");
+                    return false;
+                }
+                next_req.record_hop_site();
+                if next_url.origin() != request.url.origin() {
+                    if next_req.mode == pyro_net::RequestMode::SameOrigin {
+                        fail(sink, "cannot redirect same-origin request cross-origin");
+                        return false;
+                    }
+                    if next_req.mode == pyro_net::RequestMode::Cors
+                        || !matches!(next_req.method, pyro_net::http::Method::GET | pyro_net::http::Method::HEAD)
+                    {
+                        next_req.origin = Some("null".to_owned());
+                    }
+                    next_req.headers.remove(pyro_net::http::header::AUTHORIZATION);
+                    next_req.headers.remove(pyro_net::http::header::COOKIE);
+                }
+                next_req.url = next_url;
+                let wrapped_sink: ResponseSink = Box::new(move |event| match event {
+                    ResponseEvent::Response(mut head) => {
+                        head.redirected = true;
+                        sink(ResponseEvent::Response(head));
+                    }
+                    other => sink(other),
+                });
+                let client_id = job.client_id.clone();
+                let resulting_client_id = job.resulting_client_id.clone();
+                let net = job.net.clone();
+                let id = job.id;
+                let redirect_count = job.redirect_count + 1;
+                poster(Box::new(move || {
+                    deliver(
+                        version,
+                        SwUp::FollowRedirect {
+                            client_id,
+                            resulting_client_id,
+                            net,
+                            id,
+                            request: next_req,
+                            sink: wrapped_sink,
+                            redirect_count,
+                        },
+                    );
+                }));
+                return false;
+            }
+        }
+    }
     // An opaque response hides its headers and URL from script; the ones it came with decide the
     // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
-    if let Some((corp, source_url)) = info.source.as_ref().filter(|_| kind == ResponseKind::Opaque) {
+    let mut report_first_url: Option<pyro_net::Url> = None;
+    if let Some((corp, source_url, first_url)) = info.source.as_ref().filter(|_| kind == ResponseKind::Opaque) {
         if let Some(value) = corp.as_deref().and_then(|c| HeaderValue::from_str(c).ok()) {
             headers.insert(HeaderName::from_static("cross-origin-resource-policy"), value);
         }
         checked = pyro_net::Url::parse(source_url).ok();
+        report_first_url = first_url
+            .as_deref()
+            .and_then(|u| pyro_net::Url::parse(u).ok())
+            .or_else(|| checked.clone());
+    } else if let Some((_, source_url, first_url)) = info.source.as_ref() {
+        report_first_url = first_url
+            .as_deref()
+            .and_then(|u| pyro_net::Url::parse(u).ok())
+            .or_else(|| pyro_net::Url::parse(source_url).ok());
     }
     // Fetch "main fetch": a service worker response whose URL differs from the request's must pass
     // the request's CSP check (as a redirect, ignoring path components), and a no-cors request's
@@ -896,7 +1272,24 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
             sink(ResponseEvent::Failed(NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into())));
             return false;
         }
-        if let Err(error) = pyro_net::client::corp_check(&request, url, &headers) {
+        // HTML COEP/DIP `credentialless`: an opaque response loaded with credentials (e.g. by an
+        // `unsafe-none` service worker) must still satisfy `Cross-Origin-Resource-Policy`.
+        let credentialless_upgrade = kind == ResponseKind::Opaque
+            && !info.credentialless_opaque
+            && request.defaults.embedder_policy == pyro_net::EmbedderPolicy::Credentialless;
+        let corp_request = if credentialless_upgrade || (report_first_url.is_some() && request.defaults.corp_report.is_some()) {
+            let mut adjusted = request.clone();
+            if credentialless_upgrade {
+                adjusted.defaults.embedder_policy = pyro_net::EmbedderPolicy::RequireCorp;
+            }
+            if let (Some(first), Some(report)) = (report_first_url, adjusted.defaults.corp_report.as_mut()) {
+                report.first_url = Some(first);
+            }
+            Some(adjusted)
+        } else {
+            None
+        };
+        if let Err(error) = pyro_net::client::corp_check(corp_request.as_ref().unwrap_or(&request), url, &headers) {
             sink(ResponseEvent::Failed(error));
             return false;
         }
@@ -913,11 +1306,21 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         .and_then(|v| v.to_str().ok())
         .map(pyro_net::parse_content_type)
         .unwrap_or_default();
+    let mut multipart_boundary = pyro_net::extract_mime_boundary(&headers);
     // A navigation's document (and an opaque subresource's MIME check) uses the internal response's MIME.
     if navigation || kind == ResponseKind::Opaque {
         if let Some((internal_mime, internal_charset)) = &info.internal_mime {
             mime = internal_mime.clone();
             charset = internal_charset.clone();
+        }
+        if multipart_boundary.is_none() {
+            if let Some(internal) = &info.internal_headers {
+                multipart_boundary = internal
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    .filter_map(|(_, v)| pyro_net::parse_content_type_boundary(v))
+                    .last();
+            }
         }
     }
     // Timing-Allow-Origin check for filtered (opaque / CORS) responses returned by a service worker.
@@ -960,7 +1363,8 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         headers,
         mime,
         charset,
-        redirected: false,
+        multipart_boundary,
+        redirected,
         from_cache: false,
         from_prefetch_cache: false,
         kind,
@@ -1000,6 +1404,57 @@ pub(crate) fn lifecycle(s: &Scope<'_>, kind: Lifecycle) {
     call_event(s, if kind == Lifecycle::Install { "install" } else { "activate" }, &[]);
 }
 
+pub(crate) fn background_fetch_event(s: &Scope<'_>, payload: crate::service_worker::BgFetchEventPayload) {
+    let build = (|| -> JsResult<(Value<'_>, Value<'_>)> {
+        let meta = s.object();
+        meta.set_atom("regId", s.number(payload.reg_id as f64))?;
+        meta.set_atom("id", s.string(&payload.id))?;
+        meta.set_atom("eventType", s.string(&payload.event_type))?;
+        meta.set_atom("uploadTotal", s.number(payload.upload_total as f64))?;
+        meta.set_atom("uploaded", s.number(payload.uploaded as f64))?;
+        meta.set_atom("downloadTotal", s.number(payload.download_total as f64))?;
+        meta.set_atom("downloaded", s.number(payload.downloaded as f64))?;
+        meta.set_atom("result", s.string(&payload.result))?;
+        meta.set_atom("failureReason", s.string(&payload.failure_reason))?;
+
+        fn make_headers<'a>(s: &Scope<'a>, pairs: &[(String, String)]) -> JsResult<Value<'a>> {
+            let mut list = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let p = s.array(&[s.string(k), s.string(v)])?;
+                list.push(p.value());
+            }
+            Ok(s.array(&list)?.value())
+        }
+
+        let mut recs = Vec::with_capacity(payload.records.len());
+        for rec in &payload.records {
+            let item = s.object();
+            item.set_atom("reqUrl", s.string(&rec.req_url))?;
+            item.set_atom("reqMethod", s.string(&rec.req_method))?;
+            item.set_atom("reqHeaders", make_headers(s, &rec.req_headers)?)?;
+            let req_body = match &rec.req_body {
+                Some(bytes) => crate::encoding::uint8_array(s, bytes)?,
+                None => s.null(),
+            };
+            item.set_atom("reqBody", req_body)?;
+            item.set_atom("ok", s.boolean(rec.ok))?;
+            item.set_atom("aborted", s.boolean(rec.aborted))?;
+            item.set_atom("resUrl", s.string(&rec.res_url))?;
+            item.set_atom("resStatus", s.number(f64::from(rec.res_status)))?;
+            item.set_atom("resStatusText", s.string(&rec.res_status_text))?;
+            item.set_atom("resKind", s.string(&rec.res_kind))?;
+            item.set_atom("resHeaders", make_headers(s, &rec.res_headers)?)?;
+            item.set_atom("resBody", crate::encoding::uint8_array(s, &rec.res_body)?)?;
+            recs.push(item.value());
+        }
+        Ok((meta.value(), s.array(&recs)?.value()))
+    })();
+    match build {
+        Ok((meta, recs)) => call_event(s, "dispatchBackgroundFetch", &[meta, recs]),
+        Err(err) => s.report_exception(&err),
+    }
+}
+
 pub(crate) fn reply(s: &Scope<'_>, id: u64, result: Result<String, (String, String)>) {
     QUERIES.with(|q| q.set(q.get().saturating_sub(1)));
     match result {
@@ -1008,6 +1463,28 @@ pub(crate) fn reply(s: &Scope<'_>, id: u64, result: Result<String, (String, Stri
             s,
             "reply",
             &[s.number(id as f64), s.boolean(false), s.undefined(), s.string(&name), s.string(&message)],
+        ),
+    }
+}
+
+pub(crate) fn reply_notifications(
+    s: &Scope<'_>,
+    id: u64,
+    items: &[crate::service_worker::NotificationItem],
+) {
+    QUERIES.with(|q| q.set(q.get().saturating_sub(1)));
+    match crate::service_worker::notifications_to_js(s, items) {
+        Ok(arr) => call(s, "replyValue", &[s.number(id as f64), arr]),
+        Err(err) => call(
+            s,
+            "reply",
+            &[
+                s.number(id as f64),
+                s.boolean(false),
+                s.undefined(),
+                s.string("DataCloneError"),
+                s.string(&err.to_string()),
+            ],
         ),
     }
 }
@@ -1117,16 +1594,33 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         } else {
             destination_name(request.destination)
         },
+        origin: request.origin.clone(),
+        initiator_origin: request.initiator_origin.clone(),
+        initial_site: request.initial_site,
+        origin_tainted: request.origin_tainted,
         headers,
         body: request.body.clone(),
     };
+    let request_id = job.id.0;
     let value = match crate::request::intercepted(s, intercepted) {
         Ok(value) => value,
         // The job drops undispatched: the request goes to the network.
         Err(_) => return,
     };
+    if let Some(req_data) = s.unwrap::<crate::request::Request>(value) {
+        if let Some(sig) = req_data.signal(s) {
+            FETCH_SIGNALS.with(|m| m.borrow_mut().insert(request_id, Persistent::new(s, sig)));
+        }
+    }
     let is_navigation = request.mode == pyro_net::RequestMode::Navigate;
+    let body_from_stream = request.body_from_stream;
     let preload = job.preload.clone();
+    {
+        let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+        if rt.fetch_start.is_none() {
+            rt.fetch_start = Some(std::time::Instant::now());
+        }
+    }
     let key = next_key();
     let (client, resulting) = (job.client_id.clone(), job.resulting_client_id.clone());
     job.dispatched = true;
@@ -1136,6 +1630,7 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         let job = s.object();
         job.set_atom("id", s.number(key as f64))?;
         job.set_atom("request", value)?;
+        job.set_atom("bodyFromStream", s.boolean(body_from_stream))?;
         job.set_atom("clientId", s.string(&client))?;
         job.set_atom("resultingClientId", s.string(&resulting))?;
         job.set_atom("isNavigation", s.boolean(is_navigation))?;
@@ -1163,11 +1658,16 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     if PENDING.with(|p| !p.borrow().is_empty()) {
         return Some("service_worker_scope::PENDING");
     }
+    if FETCH_SIGNALS.with(|m| !m.borrow().is_empty()) {
+        return Some("service_worker_scope::FETCH_SIGNALS");
+    }
     if QUERIES.get() != 0 {
         return Some("service_worker_scope::QUERIES");
     }
     // Navigation preloads belong to a fetch job; `tear_down` drops them with the job table.
     drop(PRELOADS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_BUFFERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
+    drop(RACE_WAITERS.with(|p| std::mem::take(&mut *p.borrow_mut())));
     NEXT_KEY.set(1);
     None
 }

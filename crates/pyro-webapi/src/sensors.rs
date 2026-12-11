@@ -776,7 +776,9 @@ where
         "GravitySensor",
         "Gyroscope",
         "Magnetometer",
+        "UncalibratedMagnetometer",
         "AmbientLightSensor",
+        "ProximitySensor",
         "OrientationSensor",
         "AbsoluteOrientationSensor",
         "RelativeOrientationSensor",
@@ -819,6 +821,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("post", post.value())?;
+    let when_activated = s.function("whenActivated", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        crate::lifecycle::defer_js_until_activated(s, &page, a.get(0))
+    })?;
+    native.set_atom("whenActivated", when_activated.value())?;
     let watch = s.function("watch", |s, _, a| {
         let page = crate::target::page_of(s)?;
         let callback = Persistent::new(s, a.get(0));

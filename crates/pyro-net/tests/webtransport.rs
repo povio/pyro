@@ -87,6 +87,8 @@ fn session(client: &NetClient, port: u16) -> (WebTransportHandle, mpsc::Receiver
         headers: Vec::new(),
         certificate_hashes: Vec::new(),
         pin_certificates: false,
+        anticipated_bidi: None,
+        anticipated_uni: None,
         defaults: Default::default(),
     };
     (client.webtransport(request, Box::new(move |event| drop(tx.send(event)))), rx)
@@ -120,6 +122,19 @@ fn a_session_sends_packets_unless_the_context_refuses_it() {
     assert!(udp.packets() >= 1, "the control session sent no packet");
     assert_eq!(fetch_outcome(&client, &tcp.url).unwrap(), 200);
     assert_eq!(tcp.connections.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn a_session_nobody_answers_fails_when_the_handshake_times_out() {
+    // The port takes the Initial packets and never answers: the session fails in seconds, not after the idle timeout.
+    let udp = UdpSink::new();
+    let client = NetClient::new(Default::default()).unwrap();
+    let (_handle, events) = session(&client, udp.port);
+    match events.recv_timeout(Duration::from_secs(9)).unwrap() {
+        WtEvent::Failed(message) => assert!(message.contains("TIMED_OUT"), "{message}"),
+        other => panic!("expected a failed session, got {other:?}"),
+    }
+    assert!(udp.packets() >= 1);
 }
 
 #[test]
@@ -178,6 +193,8 @@ fn refused_destinations_send_nothing() {
             headers: Vec::new(),
             certificate_hashes: Vec::new(),
             pin_certificates: false,
+        anticipated_bidi: None,
+        anticipated_uni: None,
             defaults: Default::default(),
         };
         let _handle = client.webtransport(request, Box::new(move |event| drop(tx.send(event))));

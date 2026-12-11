@@ -12,7 +12,7 @@ import http2 from 'node:http2';
 import path from 'node:path';
 import { documentError } from './lib.mjs';
 import { refKey } from './reftest.mjs';
-import { listeningPorts, startProxy, startWptserve } from './wptserve.mjs';
+import { allocatePorts, listeningPorts, readLogTail, startProxy, startWptserve } from './wptserve.mjs';
 
 const WPT = process.env.WPT_DIR;
 const BIN = process.env.PYRO_BIN;
@@ -42,6 +42,33 @@ test('a reference render is cached per origin it loads from', () => {
 test('lsof -F pn output gives the listening ports', () => {
   expect([...listeningPorts('p123\nn127.0.0.1:8000\nn*:8443\np124\nn[::1]:9000\n')].sort()).toEqual([8000, 8443, 9000]);
   expect(listeningPorts('').size).toBe(0);
+});
+
+test('allocatePorts returns distinct valid ports and preserves explicit overrides', async () => {
+  const names = ['http', 'http2', 'https', 'https2', 'httpLocal', 'httpPublic', 'httpsLocal', 'httpsPublic', 'ws', 'wss', 'h2'];
+  const ports = await allocatePorts();
+  const tcp = names.map((k) => ports[k]);
+  expect(new Set(tcp).size).toBe(names.length);
+  for (const p of [...tcp, ports.wt]) expect(Number.isInteger(p) && p > 0 && p <= 65535).toBe(true);
+
+  const custom = await allocatePorts({ http: 18080, wt: 18443 });
+  expect(custom.http).toBe(18080);
+  expect(custom.wt).toBe(18443);
+  const customTcp = names.map((k) => custom[k]);
+  expect(new Set(customTcp).size).toBe(names.length);
+});
+
+test('readLogTail returns the last N non-empty lines and empty string when missing', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wptserve-log-test-'));
+  const file = path.join(dir, 'serve.log');
+  try {
+    fs.writeFileSync(file, '\nline1\n\nline2\nline3\nline4\n\n');
+    expect(readLogTail(file, 2)).toBe('line3\nline4');
+    expect(readLogTail(file, 10)).toBe('line1\nline2\nline3\nline4');
+    expect(readLogTail(path.join(dir, 'missing.log'))).toBe('');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const freePort = () => new Promise((r) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });

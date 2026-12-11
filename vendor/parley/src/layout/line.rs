@@ -323,6 +323,11 @@ pub struct LineMetrics {
     /// For horizontal text, this would be the bottom of the line's content.
     pub content_block_max_coord: f32,
 
+    /// pyro: baseline-aligned root subtree content extents (`over` and `under` relative to `baseline`),
+    /// excluding `vertical-align: top | bottom` subtrees.
+    pub baseline_content_over: f32,
+    pub baseline_content_under: f32,
+
     /// pyro: the line is an invisible line box (CSS Inline 3 § 4.1): it holds no text and no
     /// box with content, only empty inline boxes, so it has no height and they have none.
     pub invisible: bool,
@@ -399,6 +404,37 @@ pub struct PositionedInlineBox {
 enum SourceMapping {
     Fragment(usize),
     Replacement(Range<usize>),
+}
+
+/// One cluster of a [`GlyphRun`], with source byte ranges mapped back from any replacement
+/// fragment and trailing letter-spacing trimmed at the run's end.
+#[derive(Clone)]
+pub struct GlyphCluster<'a, B: Brush> {
+    cluster: crate::Cluster<'a, B>,
+    source: Option<SourceMapping>,
+    trim: f32,
+}
+
+impl<'a, B: Brush> core::ops::Deref for GlyphCluster<'a, B> {
+    type Target = crate::Cluster<'a, B>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cluster
+    }
+}
+
+impl<'a, B: Brush> GlyphCluster<'a, B> {
+    /// Returns the source byte range that defines this cluster in the layout's text.
+    pub fn text_range(&self) -> Range<usize> {
+        self.source
+            .as_ref()
+            .map_or_else(|| self.cluster.text_range(), |mapping| mapping.range(self.cluster.text_range()))
+    }
+
+    /// Returns the visual advance of this cluster within its positioned [`GlyphRun`].
+    pub fn advance(&self) -> f32 {
+        (self.cluster.advance() - self.trim).max(0.0)
+    }
 }
 
 impl SourceMapping {
@@ -591,6 +627,24 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
     /// pyro: letter-spacing trimmed from the last glyph of this run.
     pub fn trailing_letter_trim(&self) -> f32 {
         self.trailing_letter_trim
+    }
+
+    /// Returns an iterator over the clusters in this glyph run in visual order, scoped to its
+    /// own shaped clusters and mapped back to the layout's source text.
+    pub fn visual_clusters(&'a self) -> impl Iterator<Item = GlyphCluster<'a, B>> + Clone + 'a {
+        let clusters = self.run.visual_clusters_in(self.shaped_clusters.clone());
+        let trim = self.trailing_letter_trim;
+        let trim_index = if trim != 0.0 {
+            clusters.clone().enumerate().filter(|(_, c)| c.advance() > 0.0).last().map(|(i, _)| i)
+        } else {
+            None
+        };
+        let source = self.origin.as_ref().map(|(_, mapping)| mapping.clone());
+        clusters.enumerate().map(move |(i, cluster)| GlyphCluster {
+            cluster,
+            source: source.clone(),
+            trim: if trim_index == Some(i) { trim } else { 0.0 },
+        })
     }
 
     /// Returns an iterator over the glyphs in the run.

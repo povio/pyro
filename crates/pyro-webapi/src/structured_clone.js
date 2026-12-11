@@ -60,7 +60,7 @@
     // the buffer by up to 8 bytes and back (at its maximum, it counts as tracking).
     const abResize = AB.prototype.resize, typedByteLength = getter(typedProto, 'byteLength');
     function tracksLength(view, buffer, offset, viewBytes) {
-        if (!call(abResizable, buffer)) return false;
+        if (call(objectTag, buffer) !== '[object ArrayBuffer]' || !call(abResizable, buffer)) return false;
         const length = call(abLength, buffer), before = call(viewBytes, view);
         const room = call(abMax, buffer) - length;
         if (length - offset - before >= 8 || length - offset - before < 0) return false;
@@ -157,17 +157,19 @@
                     if (port === null) continue;
                     if (port === undefined) {
                         if (!ordinary) {
-                            const frame = host(entry, 12, clusterBound);
-                            if (frame === undefined) fail('Value is not transferable');
-                            call(mapSet, memory, [entry, frame]);
-                            if (!audio) audio = [];
-                            put(audio, audio.length, entry);
-                            put(audio, audio.length, frame);
-                            continue;
+                            const frame = later(() => host(entry, 12, clusterBound));
+                            if (frame === null) continue;
+                            if (frame !== undefined) {
+                                call(mapSet, memory, [entry, frame]);
+                                if (!audio) audio = [];
+                                put(audio, audio.length, entry);
+                                put(audio, audio.length, frame);
+                                continue;
+                            }
                         }
                         // A VideoFrame (video_frame.js): a frame sharing its resource, the
                         // original closed once the whole value cloned.
-                        if (call(objectTag, entry) === '[object VideoFrame]') {
+                        if (ordinary && call(objectTag, entry) === '[object VideoFrame]') {
                             const frame = later(() => videoFrameCopy(entry, clusterBound));
                             if (frame === null) continue;
                             call(mapSet, memory, [entry, frame]);
@@ -177,7 +179,7 @@
                         }
                         // An ImageBitmap or OffscreenCanvas: its copy, the
                         // original detached once the whole value cloned.
-                        const canvas = later(() => host(entry, 8));
+                        const canvas = later(() => host(entry, 8, clusterBound));
                         if (canvas === null) continue;
                         if (canvas !== undefined) {
                             call(mapSet, memory, [entry, canvas]);
@@ -188,13 +190,26 @@
                         }
                         // A stream: its new stream, over new ports that the
                         // original is piped into once the whole value cloned.
-                        const stream = host(entry, 5);
-                        if (stream === undefined) fail('Value is not transferable');
-                        call(mapSet, memory, [entry, stream[0]]);
-                        if (!piped) piped = [];
-                        put(piped, piped.length, entry);
-                        put(piped, piped.length, stream);
-                        continue;
+                        const stream = ordinary ? host(entry, 5) : undefined;
+                        if (stream !== undefined) {
+                            call(mapSet, memory, [entry, stream[0]]);
+                            if (!piped) piped = [];
+                            put(piped, piped.length, entry);
+                            put(piped, piped.length, stream);
+                            continue;
+                        }
+                        const dcCheck = later(() => host(entry, 26));
+                        if (dcCheck === null) continue;
+                        if (dcCheck === 'DC') {
+                            const prep = later(() => host(entry, 27));
+                            if (prep === null) continue;
+                            if (prep !== undefined) {
+                                const newDc = host([prep[0], prep[1]], 28);
+                                call(mapSet, memory, [entry, newDc]);
+                                continue;
+                            }
+                        }
+                        fail('Value is not transferable');
                     }
                     call(mapSet, memory, [entry, port]);
                     put(moved, moved.length, entry);
@@ -268,6 +283,17 @@
                 if (kind === '[object SharedArrayBuffer]') {
                     if (!globalThis.crossOriginIsolated)
                         fail('SharedArrayBuffer cannot be cloned without cross-origin isolation');
+                    if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 1, true);
+                    return remember(source, source);
+                }
+                if (kind === '[object WebAssembly.Memory]') {
+                    if (call(objectTag, source.buffer) !== '[object SharedArrayBuffer]')
+                        fail('Object type is not supported');
+                    if (forStorage)
+                        fail('Object cannot be serialized for storage');
+                    if (!globalThis.crossOriginIsolated)
+                        fail('Shared WebAssembly.Memory cannot be cloned without cross-origin isolation');
+                    if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 1, true);
                     return remember(source, source);
                 }
                 // A WebAssembly.Module is serializable within its agent cluster (HTML "serializable
@@ -314,12 +340,9 @@
                 // A QuotaExceededError (a DOMException subclass) is serializable with its message,
                 // quota and requested (HTML; WPT structuredclone_0).
                 if (kind === '[object QuotaExceededError]') {
-                    let message, quota, requested;
-                    try {
-                        message = call(domMessage, source);
-                        quota = call(qeeQuota, source);
-                        requested = call(qeeRequested, source);
-                    } catch (_) { fail('Object type is not supported'); }
+                    const parts = qeeParts(source) || host(source, 31);
+                    if (!parts) fail('Object type is not supported');
+                    const message = parts[0], quota = parts[1], requested = parts[2];
                     const options = {};
                     if (quota !== null) options.quota = quota;
                     if (requested !== null) options.requested = requested;
@@ -375,7 +398,14 @@
                         ? source.constructor
                         : globalThis[expectedName];
                     if (typeof Ctor !== 'function') fail('Object type is not supported');
-                    return remember(source, new Ctor(source));
+                    const d = source.data;
+                    try { call(abLength, d); new U8(d); } catch (_) { fail('Encoded frame data is detached'); }
+                    const copiedData = copy(d, depth + 1);
+                    const copiedMeta = copy(source.getMetadata(), depth + 1);
+                    const out = typeof Ctor.__fromWire === 'function'
+                        ? (expectedName === 'RTCEncodedVideoFrame' ? Ctor.__fromWire(source.type, copiedData, copiedMeta) : Ctor.__fromWire(copiedData, copiedMeta))
+                        : new Ctor(source);
+                    return remember(source, out);
                 }
                 if (kind === '[object ImageData]') {
                     // Serializable: width, height, color space and a copy of the pixels, read
@@ -401,6 +431,14 @@
                     bytes += data.length;
                     if (bytes > 64 * 1024 * 1024) fail('Clone buffer limit exceeded', true);
                     return remember(source, new IDC(copy(data, depth + 1), width, height, {colorSpace, pixelFormat}));
+                }
+                if (kind === '[object RTCCertificate]') {
+                    if (forStorage) fail('Object cannot be serialized for storage');
+                    const parts = host(source, 29);
+                    if (!parts) fail('Object type is not supported');
+                    const out = host(parts, 30);
+                    if (!out) fail('Object type is not supported');
+                    return remember(source, out);
                 }
                 const name = call(stringSlice, kind, [8, -1]);
                 if (descriptor(boxed, name)) return remember(source, O(call(boxed[name], source)));
@@ -456,6 +494,12 @@
         try { return [call(domName, source), call(domMessage, source)]; } catch (_) { return undefined; }
     }
     clone.domParts = domParts;
+    // [message, quota, requested] of a QuotaExceededError of this realm, else undefined.
+    function qeeParts(source) {
+        if (!QEEC) return undefined;
+        try { return [call(domMessage, source), call(qeeQuota, source), call(qeeRequested, source)]; } catch (_) { return undefined; }
+    }
+    clone.qeeParts = qeeParts;
     function structuredClone(value, options = undefined) {
         if (!arguments.length) throw new TE('structuredClone requires a value');
         // Called on another realm's window (`otherWindow.structuredClone.call(window, v)`), the value is

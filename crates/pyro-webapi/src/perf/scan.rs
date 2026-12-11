@@ -493,7 +493,18 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
     // Lay out now: what arrived for layout since the last walk is then seen by this one, and
     // `Layout::geometry_stale` is false until something else arrives.
     layout.synced_geometry_source(&dom);
-    let viewport = (f64::from(layout.inner_width()), f64::from(layout.inner_height()));
+    let viewport = dom
+        .document_element(page.document())
+        .ok()
+        .flatten()
+        .map(|root| {
+            (
+                layout.metric_css(&dom, root, pyro_dom::layout::Metric::ClientWidth),
+                layout.metric_css(&dom, root, pyro_dom::layout::Metric::ClientHeight),
+            )
+        })
+        .filter(|&(w, h)| w > 0.0 && h > 0.0)
+        .unwrap_or_else(|| (f64::from(layout.inner_width()), f64::from(layout.inner_height())));
     let view = Rect { x: 0.0, y: 0.0, width: viewport.0, height: viewport.1 };
     let shown = CheckVisibilityOptions { check_visibility: true, check_opacity: true };
     let visible_el = |el: NodeId| layout.check_visibility(&dom, el, shown);
@@ -593,17 +604,23 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                     None
                 };
                 let mask = first_url(&layout.computed_style_value(&dom, el, "mask-image"));
-                let mut styled_urls: Vec<(String, Kind)> = backgrounds.into_iter().map(|u| (u, Kind::BackgroundImage)).collect();
+                let mut styled_urls: Vec<(String, Kind, bool)> =
+                    backgrounds.into_iter().map(|u| (u, Kind::BackgroundImage, false)).collect();
                 if let Some(u) = first_url(&content) {
-                    styled_urls.push((u, Kind::Image));
+                    styled_urls.push((u, Kind::Image, false));
                 }
                 if let Some(u) = border {
-                    styled_urls.push((u, Kind::BackgroundImage));
+                    styled_urls.push((u, Kind::BackgroundImage, false));
                 }
                 if let Some(u) = mask {
-                    styled_urls.push((u, Kind::BackgroundImage));
+                    styled_urls.push((u, Kind::BackgroundImage, false));
                 }
-                for (url, kind) in styled_urls {
+                if layout.computed_style_value(&dom, el, "display") == "list-item" {
+                    if let Some(u) = first_url(&layout.computed_style_value(&dom, el, "list-style-image")) {
+                        styled_urls.push((u, Kind::Image, true));
+                    }
+                }
+                for (url, kind, is_list_image) in styled_urls {
                     if !visible_el(el) {
                         continue;
                     }
@@ -624,7 +641,12 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                     let canvas_bg = kind == Kind::BackgroundImage && paints_canvas(&dom, &layout, el);
                     let mut border_box = if canvas_bg { view } else { layout.laid_out_client_rect(&dom, el) };
                     let natural = page.css_image_dimensions(&url).map(|(w, h)| (w as f64, h as f64));
-                    if kind == Kind::BackgroundImage && !canvas_bg {
+                    if is_list_image {
+                        if let Some((nw, nh)) = natural {
+                            border_box.width = border_box.width.min(nw);
+                            border_box.height = border_box.height.min(nh);
+                        }
+                    } else if kind == Kind::BackgroundImage && !canvas_bg {
                         let bg_size = layout.computed_style_value(&dom, el, "background-size");
                         let bg_repeat = layout.computed_style_value(&dom, el, "background-repeat");
                         if let Some((bw, bh)) = no_repeat_bg_size(&bg_size, &bg_repeat) {
@@ -683,7 +705,20 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                         continue;
                     }
                     let natural = page.css_image_dimensions(&url);
-                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box: rect, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
+                    let (border_box, visible) = if kind == Kind::Image {
+                        if let Some((nw, nh)) = natural.filter(|&(w, h)| w > 0.0 && h > 0.0) {
+                            let img_rect = Rect { x: rect.x, y: rect.y, width: nw, height: nh };
+                            match visible_rect_from(&dom, &layout, clip_from, img_rect, view) {
+                                Some(vis) => (img_rect, vis),
+                                None => continue,
+                            }
+                        } else {
+                            (rect, visible)
+                        }
+                    } else {
+                        (rect, visible)
+                    };
+                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
                 }
             }
             Found::Svg(el) => {

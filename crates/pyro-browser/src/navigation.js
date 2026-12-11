@@ -50,8 +50,33 @@
   // `EventTarget.prototype.dispatchEvent`, which untrusts them.
   const dispatch = (target, event) => native.dispatchTrusted(target, event);
   const illegal = (name) => new TypeErrorC(`Failed to construct '${name}': Illegal constructor`);
-  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const getOwnPropertyNames = O.getOwnPropertyNames;
+  const getOwnPropertyDescriptor = O.getOwnPropertyDescriptor;
+  const tag = (C, name) => {
+    for (const key of getOwnPropertyNames(C.prototype)) {
+      if (key === 'constructor') continue;
+      const desc = getOwnPropertyDescriptor(C.prototype, key);
+      if (desc.get) defineProperty(desc.get, 'name', { value: `get ${key}`, configurable: true });
+      if (desc.set) defineProperty(desc.set, 'name', { value: `set ${key}`, configurable: true });
+      desc.enumerable = true;
+      defineProperty(C.prototype, key, desc);
+    }
+    defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  };
   const ownTag = (o, name) => defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
+  const webidl = (C, name) => {
+    for (const proto of [C.prototype, C]) {
+      for (const key of O.getOwnPropertyNames(proto)) {
+        if (key === 'constructor' || key === 'prototype' || key === 'length' || key === 'name') continue;
+        const desc = O.getOwnPropertyDescriptor(proto, key);
+        if (desc.get) defineProperty(desc.get, 'name', { value: `get ${key}`, configurable: true });
+        if (desc.set) defineProperty(desc.set, 'name', { value: `set ${key}`, configurable: true });
+        desc.enumerable = true;
+        defineProperty(proto, key, desc);
+      }
+    }
+    tag(C, name);
+  };
   const abortError = (message) => new DOMExceptionC(message, 'AbortError');
   const invalidState = (message) => new DOMExceptionC(message, 'InvalidStateError');
 
@@ -76,21 +101,29 @@
   // Event handler attributes (`onnavigate`, ...) over one listener each.
   const handlerAttributes = (C, types, store) => {
     for (const type of types) {
-      defineProperty(C.prototype, 'on' + type, {
-        get() {
-          return store(this).handlers[type] ?? null;
-        },
-        set(value) {
-          const d = store(this);
-          const had = d.handlers[type] !== undefined;
-          d.handlers[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
-          if (!had) {
-            addListener.call(this, type, (e) => {
-              const h = d.handlers[type];
-              if (typeof h === 'function') return h.call(this, e);
-            });
-          }
-        },
+      const prop = 'on' + type;
+      const get = function () {
+        const d = store(this);
+        if (d === undefined) throw new TypeErrorC('Illegal invocation');
+        return d.handlers[type] ?? null;
+      };
+      const set = function (value) {
+        const d = store(this);
+        if (d === undefined) throw new TypeErrorC('Illegal invocation');
+        const had = d.handlers[type] !== undefined;
+        d.handlers[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
+        if (!had) {
+          addListener.call(this, type, (e) => {
+            const h = d.handlers[type];
+            if (typeof h === 'function') return h.call(this, e);
+          });
+        }
+      };
+      defineProperty(get, 'name', { value: `get ${prop}`, configurable: true });
+      defineProperty(set, 'name', { value: `set ${prop}`, configurable: true });
+      defineProperty(C.prototype, prop, {
+        get,
+        set,
         enumerable: true,
         configurable: true,
       });
@@ -99,9 +132,15 @@
 
   // ----- entries -----------------------------------------------------------
   const entryData = new WeakMap();
+  const entryOf = (self) => {
+    const d = entryData.get(self);
+    if (d === undefined) throw new TypeErrorC('Illegal invocation');
+    return d;
+  };
   const entryObjects = new Map();
   class NavigationHistoryEntry extends EventTargetC {
-    constructor(t, row) {
+    constructor() {
+      const t = arguments[0], row = arguments[1];
       if (t !== token) throw illegal('NavigationHistoryEntry');
       super();
       ownTag(this, 'NavigationHistoryEntry');
@@ -110,26 +149,31 @@
     // HTML: an entry of a document that is not fully active reads as
     // "", "", null, -1 and false.
     get key() {
-      return native.active() ? entryData.get(this).row.key : '';
+      const d = entryOf(this);
+      return native.active() ? d.row.key : '';
     }
     get id() {
-      return native.active() ? entryData.get(this).row.id : '';
+      const d = entryOf(this);
+      return native.active() ? d.row.id : '';
     }
     get url() {
-      return native.active() ? entryData.get(this).row.url : '';
+      const d = entryOf(this);
+      return native.active() ? d.row.url : '';
     }
     get index() {
+      entryOf(this);
       return native.active() ? snapshot().list.indexOf(this) : -1;
     }
     get sameDocument() {
-      return native.active() && entryData.get(this).row.same;
+      const d = entryOf(this);
+      return native.active() && d.row.same;
     }
     getState() {
-      return deserialize(entryData.get(this).row.state);
+      return deserialize(entryOf(this).row.state);
     }
   }
   handlerAttributes(NavigationHistoryEntry, ['dispose'], (o) => entryData.get(o));
-  tag(NavigationHistoryEntry, 'NavigationHistoryEntry');
+  webidl(NavigationHistoryEntry, 'NavigationHistoryEntry');
 
   const removedEntries = [];
   const snapshot = () => {
@@ -172,37 +216,46 @@
 
   // ----- destination, events, transition -----------------------------------
   const destinationData = new WeakMap();
+  const destOf = (self) => {
+    const d = destinationData.get(self);
+    if (d === undefined) throw new TypeErrorC('Illegal invocation');
+    return d;
+  };
   class NavigationDestination {
-    constructor(t, d) {
+    constructor() {
+      const t = arguments[0], d = arguments[1];
       if (t !== token) throw illegal('NavigationDestination');
       destinationData.set(this, d);
     }
     get url() {
-      return destinationData.get(this).url;
+      return destOf(this).url;
     }
     // A destination entry of a document no longer fully active reads as
     // "", "" and -1 (HTML).
     get key() {
-      return native.active() ? destinationData.get(this).key : '';
+      const d = destOf(this);
+      return native.active() ? d.key : '';
     }
     get id() {
-      return native.active() ? destinationData.get(this).id : '';
+      const d = destOf(this);
+      return native.active() ? d.id : '';
     }
     // The index of the destination entry in the entries list, -1 once that entry is gone (a
     // replace or a push removed it): read when asked.
     get index() {
+      const d = destOf(this);
       if (!native.active()) return -1;
-      const { id } = destinationData.get(this);
+      const { id } = d;
       return id === '' ? -1 : snapshot().list.findIndex((e) => entryData.get(e).row.id === id);
     }
     get sameDocument() {
-      return destinationData.get(this).sameDocument;
+      return destOf(this).sameDocument;
     }
     getState() {
-      return deserialize(destinationData.get(this).state);
+      return deserialize(destOf(this).state);
     }
   }
-  tag(NavigationDestination, 'NavigationDestination');
+  webidl(NavigationDestination, 'NavigationDestination');
 
   const eventData = new WeakMap();
   const NAVIGATION_TYPES = ['push', 'replace', 'reload', 'traverse'];
@@ -248,6 +301,7 @@
         sourceElement: init.sourceElement ?? null,
         handlers: [],
         precommit: [],
+        deferHandlers: [],
         trusted: false,
         dispatching: false,
         // HTML NavigateEvent "interception state" and "scroll behavior".
@@ -256,7 +310,7 @@
         focusReset: null,
       });
     }
-    intercept(options) {
+    intercept(options = undefined) {
       const d = eventData.get(this);
       if (d === undefined) throw new TypeErrorC('Illegal invocation');
       if (!native.active()) {
@@ -328,6 +382,30 @@
       }
       processScroll(d);
     }
+    deferPageSwap(options = undefined) {
+      const d = eventData.get(this);
+      if (d === undefined) throw new TypeErrorC('Illegal invocation');
+      if (!native.active()) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': The document is not fully active.");
+      }
+      if (!d.trusted) {
+        throw new DOMExceptionC("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may only be called on a trusted event.", 'SecurityError');
+      }
+      if (!d.dispatching) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may only be called while the navigate event is being dispatched.");
+      }
+      if (d.navigationType === 'traverse') {
+        throw new DOMExceptionC("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may not be called on a traverse navigation.", 'SecurityError');
+      }
+      if (this.defaultPrevented) {
+        throw invalidState("Failed to execute 'deferPageSwap' on 'NavigateEvent': deferPageSwap() may not be called on a canceled event.");
+      }
+      const handler = options === undefined || options === null ? undefined : options.handler;
+      if (typeof handler !== 'function') {
+        throw new TypeErrorC("Failed to execute 'deferPageSwap' on 'NavigateEvent': Failed to read the 'handler' property: The provided value is not a function.");
+      }
+      d.deferHandlers.push(handler);
+    }
   }
   for (const key of ['navigationType', 'destination', 'canIntercept', 'userInitiated', 'hashChange', 'signal', 'formData', 'downloadRequest', 'info', 'hasUAVisualTransition', 'sourceElement']) {
     defineProperty(NavigateEvent.prototype, key, {
@@ -340,9 +418,14 @@
       configurable: true,
     });
   }
-  tag(NavigateEvent, 'NavigateEvent');
+  webidl(NavigateEvent, 'NavigateEvent');
 
   const changeData = new WeakMap();
+  const changeOf = (self) => {
+    const d = changeData.get(self);
+    if (d === undefined) throw new TypeErrorC('Illegal invocation');
+    return d;
+  };
   class NavigationCurrentEntryChangeEvent extends EventC {
     constructor(type, init) {
       if (arguments.length < 2) {
@@ -355,36 +438,49 @@
       changeData.set(this, { navigationType: init.navigationType ?? null, from: init.from });
     }
     get navigationType() {
-      return changeData.get(this).navigationType;
+      return changeOf(this).navigationType;
     }
     get from() {
-      return changeData.get(this).from;
+      return changeOf(this).from;
     }
   }
-  tag(NavigationCurrentEntryChangeEvent, 'NavigationCurrentEntryChangeEvent');
+  webidl(NavigationCurrentEntryChangeEvent, 'NavigationCurrentEntryChangeEvent');
 
   const transitionData = new WeakMap();
+  const transitionOf = (self) => {
+    const d = transitionData.get(self);
+    if (d === undefined) throw new TypeErrorC('Illegal invocation');
+    return d;
+  };
   class NavigationTransition {
-    constructor(t, d) {
+    constructor() {
+      const t = arguments[0], d = arguments[1];
       if (t !== token) throw illegal('NavigationTransition');
       transitionData.set(this, d);
     }
     get navigationType() {
-      return transitionData.get(this).navigationType;
+      return transitionOf(this).navigationType;
     }
     get from() {
-      return transitionData.get(this).from;
+      return transitionOf(this).from;
+    }
+    get to() {
+      return transitionOf(this).to;
     }
     // HTML NavigationTransition `committed`: fulfills once the navigation committed, rejects when it
     // was aborted before.
     get committed() {
-      return transitionData.get(this).committed;
+      const d = transitionData.get(this);
+      if (!d) return rejectedPromise(new TypeErrorC('Illegal invocation'));
+      return d.committed;
     }
     get finished() {
-      return transitionData.get(this).finished;
+      const d = transitionData.get(this);
+      if (!d) return rejectedPromise(new TypeErrorC('Illegal invocation'));
+      return d.finished;
     }
   }
-  tag(NavigationTransition, 'NavigationTransition');
+  webidl(NavigationTransition, 'NavigationTransition');
 
   // ----- the ongoing navigation --------------------------------------------
   // {committed, finished} of navigation.navigate() and friends; rejections
@@ -400,6 +496,11 @@
   };
   const newResult = () => ({ committed: deferred(), finished: deferred() });
   const apiResult = (r) => ({ committed: r.committed.promise, finished: r.finished.promise });
+  const rejectedPromise = (error) => {
+    const p = PromiseC.reject(error);
+    p.catch(() => {});
+    return p;
+  };
   const rejectedResult = (error) => {
     const r = newResult();
     r.committed.reject(error);
@@ -428,8 +529,9 @@
   // focus away and back still counts as having moved it: `focusEpoch` counts the focus changes.
   let focusEpoch = 0;
   const countFocus = (e) => {
-    // Disabling a focused control blurs it via focus fixup (not a script/user focus move).
-    if (e.type === 'focusout' && e.relatedTarget === null && e.target && e.target.disabled === true) return;
+    // Disabling a focused control or losing window focus to another frame blurs it without the
+    // page moving focus itself.
+    if (e.type === 'focusout' && e.relatedTarget === null && ((e.target && e.target.disabled === true) || !document.hasFocus())) return;
     focusEpoch++;
   };
   addListener.call(window, 'focusin', countFocus, true);
@@ -437,8 +539,10 @@
   const resetFocus = (o) => {
     if (o.handlers.length === 0 || o.event.focusReset === 'manual' || !native.active()) return;
     const active = document.activeElement;
-    const disabledBlur = o.focused && o.focused.disabled === true && (active === null || active === document.body || active === document.documentElement);
-    if (focusEpoch !== o.focusEpoch || (active !== o.focused && !disabledBlur)) return;
+    const bodyActive = active === null || active === document.body || active === document.documentElement;
+    const disabledBlur = o.focused && o.focused.disabled === true && bodyActive;
+    const windowBlur = !document.hasFocus() && bodyActive;
+    if (focusEpoch !== o.focusEpoch || (active !== o.focused && !disabledBlur && !windowBlur)) return;
     // HTML "potentially reset the focus": the document's first autofocus element that can take focus
     // (the autofocus candidates, whatever the document's autofocus processed flag says) gets it;
     // else the focus goes back to the document and the sequential focus navigation starting point
@@ -446,7 +550,8 @@
     for (const el of querySelectorAllF.call(document, '[autofocus]')) {
       if (el.closest('dialog') !== null) continue;
       try {
-        el.focus();
+        if (o.event.userInitiated) native.focusElement(el);
+        else el.focus();
       } catch (e) {
         continue;
       }
@@ -496,6 +601,7 @@
       o.transitionFinished.reject(error);
       if (transition === o.transition) transition = null;
     }
+    if (o.exposeCss && ongoing === null && transition === null) native.clearNavigation();
   };
 
   // The same-document commit of the ongoing navigation. The native side commits only a URL the
@@ -527,11 +633,12 @@
     return o;
   };
   class NavigationPrecommitController {
-    constructor(t, o) {
+    constructor() {
+      const t = arguments[0], o = arguments[1];
       if (t !== token) throw illegal('NavigationPrecommitController');
       controllerData.set(this, o);
     }
-    redirect(url, options) {
+    redirect(url, options = undefined) {
       if (arguments.length === 0) {
         throw new TypeErrorC("Failed to execute 'redirect' on 'NavigationPrecommitController': 1 argument required, but only 0 present.");
       }
@@ -568,6 +675,7 @@
         o.commitState = state;
         destination.state = state;
       }
+      if (o.exposeCss) native.setNavigation(o.fromUrl, o.fromUrl, o.url, o.sourceElement);
     }
     addHandler(handler) {
       if (arguments.length === 0) {
@@ -581,7 +689,7 @@
       o.handlers.push(handler);
     }
   }
-  tag(NavigationPrecommitController, 'NavigationPrecommitController');
+  webidl(NavigationPrecommitController, 'NavigationPrecommitController');
 
   // The traversal whose commit is queued again after its precommit handlers (see `commitDeferred`).
   let resume = null;
@@ -667,12 +775,16 @@
     });
     const d = eventData.get(event);
     d.trusted = true;
+    const fromUrl = from !== null ? from.url : location.href;
+    const exposeCss = sameDocument || native.canRewrite(url);
     const o = {
       type, from, result, controller, handlers: [], transition: null, transitionFinished: null, transitionCommitted: null, state, event: d, eventObject: event, href: location.href, focused: document.activeElement, focusEpoch,
       // A navigation with precommit handlers: not committed while `pending`; `url`, `type` and `commitState` can be redirected.
       precommit: [], pending: false, url, key, commitState: state, transitionData: null,
+      fromUrl, sourceElement: sourceElement || null, exposeCss,
     };
     ongoing = o;
+    if (exposeCss) native.setNavigation(fromUrl, fromUrl, url, o.sourceElement);
     d.dispatching = true;
     try {
       dispatch(navigation, event);
@@ -696,7 +808,7 @@
       o.handlers = d.handlers;
       o.transitionFinished = deferred();
       o.transitionCommitted = deferred();
-      o.transitionData = { navigationType: type, from, committed: o.transitionCommitted.promise, finished: o.transitionFinished.promise };
+      o.transitionData = { navigationType: type, from, to: destination, committed: o.transitionCommitted.promise, finished: o.transitionFinished.promise };
       o.transition = new NavigationTransition(token, o.transitionData);
       transition = o.transition;
       if (d.precommit.length > 0) {
@@ -706,9 +818,17 @@
       }
       return 'intercept';
     }
+    if (d.deferHandlers.length > 0) {
+      o.deferHandlers = d.deferHandlers;
+      return 'deferPageSwap';
+    }
     // A download (`<a download>`) is not a navigation that commits or fails: once its event was not
     // canceled or intercepted, nothing is ongoing, and neither `navigatesuccess` nor `navigateerror` follows.
-    if (downloadRequest !== null && ongoing === o) ongoing = null;
+    if (downloadRequest !== null && ongoing === o) {
+      ongoing = null;
+      if (o.exposeCss && transition === null) native.clearNavigation();
+    }
+    if (o.exposeCss && !sameDocument && transition === null) native.clearNavigation();
     return 'proceed';
   };
 
@@ -717,6 +837,9 @@
     const entry = current();
     const from = o !== null && o.from !== null ? o.from : lastEntry;
     lastEntry = entry;
+    if (o !== null && o.exposeCss) {
+      native.setNavigation(o.url, o.fromUrl, o.url, o.sourceElement);
+    }
     // The navigation committed: `committed` (and `transition.committed`) fulfill before any listener
     // runs, so a navigation a `currententrychange` or `dispose` listener starts aborts this one's
     // `finished` only (WPT intercept-and-navigate, dispose-same-document-navigate-during).
@@ -751,9 +874,9 @@
             processScroll(o.event);
           }
         }
-        resetFocus(o);
         o.event.interception = 'finished';
         ongoing = null;
+        resetFocus(o);
         // HTML: `navigatesuccess` fires with `navigation.transition` still
         // set; then the method's and the transition's `finished` resolve and
         // the transition is cleared.
@@ -761,6 +884,7 @@
         if (o.result !== null) o.result.finished.resolve(entry);
         if (o.transitionFinished !== null) o.transitionFinished.resolve();
         if (o.transition !== null && transition === o.transition) transition = null;
+        if (o.exposeCss && ongoing === null && transition === null) native.clearNavigation();
     };
     if (o.handlers.length === 0) {
       PromiseC.resolve().then(succeed);
@@ -857,6 +981,25 @@
       runPrecommit(ongoing);
       return apiResult(result);
     }
+    if (decision === 'deferPageSwap') {
+      const o = ongoing;
+      const resume = () => {
+        if (ongoing !== o || !native.active()) return;
+        if (type === 'reload') {
+          native.reload();
+        } else if (native.navigate(url, type === 'replace', state, explicitPush)) {
+          onCommit(type);
+        }
+      };
+      PromiseC.all(o.deferHandlers.map((h) => {
+        try {
+          return PromiseC.resolve(h());
+        } catch (e) {
+          return PromiseC.reject(e);
+        }
+      })).then(resume, resume);
+      return apiResult(result);
+    }
     if (decision === 'intercept') {
       // Native refuses a URL the document may not take (SecurityError): the navigation fails.
       if (!commitNative(url, type, state)) return apiResult(result);
@@ -925,35 +1068,46 @@
   };
 
   const navigationData = { handlers: {} };
+  const navOf = (self) => {
+    if (self !== navigation) throw new TypeErrorC('Illegal invocation');
+  };
   class Navigation extends EventTargetC {
-    constructor(t) {
+    constructor() {
+      const t = arguments[0];
       if (t !== token) throw illegal('Navigation');
       super();
       ownTag(this, 'Navigation');
     }
     entries() {
+      navOf(this);
       return native.active() ? snapshot().list : [];
     }
     get currentEntry() {
+      navOf(this);
       return native.active() ? current() : null;
     }
     get canGoBack() {
+      navOf(this);
       return native.active() && snapshot().index > 0;
     }
     get canGoForward() {
+      navOf(this);
       if (!native.active()) return false;
       const { index, list } = snapshot();
       return index >= 0 && index < list.length - 1;
     }
     get transition() {
+      navOf(this);
       return transition;
     }
     get activation() {
+      navOf(this);
       const live = native.activation();
       if (live !== null) activationInfo = live;
       return activationInfo === null ? null : (activationObject ??= makeActivation());
     }
     updateCurrentEntry(options) {
+      navOf(this);
       if (options === null || typeof options !== 'object' || !('state' in options)) {
         throw new TypeErrorC("Failed to execute 'updateCurrentEntry' on 'Navigation': Failed to read the 'state' property from 'NavigationUpdateCurrentEntryOptions': Required member is undefined.");
       }
@@ -968,14 +1122,15 @@
       lastEntry = current();
       dispatch(this, new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: null, from }));
     }
-    navigate(url, options) {
+    navigate(url, options = undefined) {
+      navOf(this);
       if (arguments.length === 0) {
-        throw new TypeErrorC("Failed to execute 'navigate' on 'Navigation': 1 argument required, but only 0 present.");
+        return rejectedResult(new TypeErrorC("Failed to execute 'navigate' on 'Navigation': 1 argument required, but only 0 present."));
       }
       options = options ?? {};
       const history = options.history === undefined ? 'auto' : String(options.history);
       if (!['auto', 'push', 'replace'].includes(history)) {
-        throw new TypeErrorC(`Failed to execute 'navigate' on 'Navigation': Failed to read the 'history' property from 'NavigationNavigateOptions': The provided value '${history}' is not a valid enum value of type NavigationHistoryBehavior.`);
+        return rejectedResult(new TypeErrorC(`Failed to execute 'navigate' on 'Navigation': Failed to read the 'history' property from 'NavigationNavigateOptions': The provided value '${history}' is not a valid enum value of type NavigationHistoryBehavior.`));
       }
       let target, state;
       try {
@@ -1000,7 +1155,8 @@
       }
       return start(replace ? 'replace' : 'push', target, options.info, state, history === 'push');
     }
-    reload(options) {
+    reload(options = undefined) {
+      navOf(this);
       options = options ?? {};
       let state;
       try {
@@ -1016,17 +1172,23 @@
       }
       return start('reload', location.href, options.info, state);
     }
-    traverseTo(key, options) {
+    traverseTo(key, options = undefined) {
+      navOf(this);
+      if (arguments.length === 0) {
+        return rejectedResult(new TypeErrorC("Failed to execute 'traverseTo' on 'Navigation': 1 argument required, but only 0 present."));
+      }
       return traverse(String(key), (options ?? {}).info);
     }
-    back(options) {
+    back(options = undefined) {
+      navOf(this);
       if (!native.active()) return rejectedResult(invalidState("Failed to execute 'back' on 'Navigation': The document is not fully active."));
       if (native.inUnload()) return unloading('back');
       const { index, list } = snapshot();
       if (index <= 0) return rejectedResult(invalidState("Failed to execute 'back' on 'Navigation': Cannot go back."));
       return traverse(list[index - 1].key, (options ?? {}).info);
     }
-    forward(options) {
+    forward(options = undefined) {
+      navOf(this);
       if (!native.active()) return rejectedResult(invalidState("Failed to execute 'forward' on 'Navigation': The document is not fully active."));
       if (native.inUnload()) return unloading('forward');
       const { index, list } = snapshot();
@@ -1036,28 +1198,34 @@
       return traverse(list[index + 1].key, (options ?? {}).info);
     }
   }
-  handlerAttributes(Navigation, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange'], () => navigationData);
-  tag(Navigation, 'Navigation');
+  handlerAttributes(Navigation, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange'], (o) => (o === navigation ? navigationData : undefined));
+  webidl(Navigation, 'Navigation');
 
   // HTML NavigationActivation: a cross-document navigation's entry, the entry it leaves
   // (`from`, the current one) and its type, as `pageswap` reports them.
   const activationData = new WeakMap();
+  const activationOf = (self) => {
+    const d = activationData.get(self);
+    if (d === undefined) throw new TypeErrorC('Illegal invocation');
+    return d;
+  };
   class NavigationActivation {
-    constructor(t, data) {
+    constructor() {
+      const t = arguments[0], data = arguments[1];
       if (t !== token) throw illegal('NavigationActivation');
       activationData.set(this, data);
     }
     get entry() {
-      return activationData.get(this).entry;
+      return activationOf(this).entry;
     }
     get from() {
-      return activationData.get(this).from;
+      return activationOf(this).from;
     }
     get navigationType() {
-      return activationData.get(this).type;
+      return activationOf(this).type;
     }
   }
-  tag(NavigationActivation, 'NavigationActivation');
+  webidl(NavigationActivation, 'NavigationActivation');
   // The activation of a cross-document navigation of this document to `url`: a reload's entry
   // is the current one, any other's a new entry of the document to come.
   const activation = (type, url) => {

@@ -698,6 +698,9 @@ impl<'a, 'p> Walk<'a, 'p> {
 /// `collapse`) with an area; a `display: contents` element through its
 /// children (an element child visible, or a text child with a box).
 pub(super) fn box_visible(dom: &Dom, layout: &Layout, id: NodeId) -> bool {
+    if layout.in_hidden_contents(dom, id) {
+        return false;
+    }
     if layout.style().computed(dom, id).is_some_and(|c| c.display_contents) {
         return dom.children(id).into_iter().flatten().any(|c| match dom.node(c).map(|n| &n.kind) {
             Ok(NodeKind::Element(_)) => box_visible(dom, layout, c),
@@ -722,6 +725,9 @@ pub(super) fn box_visible_with_rect(
     id: NodeId,
     rect: Option<pyro_dom::layout::Rect>,
 ) -> bool {
+    if layout.in_hidden_contents(dom, id) {
+        return false;
+    }
     if layout.style().computed(dom, id).is_some_and(|c| c.display_contents) {
         return box_visible(dom, layout, id);
     }

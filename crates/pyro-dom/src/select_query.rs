@@ -379,12 +379,19 @@ impl Dom {
         let Some(mut euler) = self.euler_cache.get_mut().take() else {
             return;
         };
+        if euler.tree_version != self.tree_version() {
+            // Stale walk from an earlier tree structure: drop it instead of
+            // walking live parent pointers against an outdated entries table.
+            return;
+        }
         if euler.entries.get(i as usize).is_some_and(|e| e.is_present()) {
             let own = compute_node_mask(self.n(i));
             let root = euler.root;
             let mut cur = i;
             while cur != NIL {
-                let entry = &mut euler.entries[cur as usize];
+                let Some(entry) = euler.entries.get_mut(cur as usize) else {
+                    break;
+                };
                 if (entry.subtree_mask & own) == own {
                     break;
                 }
@@ -2881,6 +2888,32 @@ mod tests {
             assert_eq!(dom.query_all(doc, &parse_query("#adj + div").unwrap()).unwrap(), vec![hit1]);
             assert_eq!(dom.query_all(doc, &parse_query("#adj + .c").unwrap()).unwrap(), vec![hit1]);
             assert_eq!(dom.query_all(doc, &parse_query("#adj ~ div").unwrap()).unwrap(), vec![hit1, hit2]);
+        }
+    }
+
+    #[test]
+    fn euler_after_attr_drops_stale_walk_without_oob_panic() {
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom_ref, "http://test/", r#"<!doctype html><html><body><div id="a"></div></body></html>"#);
+        let a = {
+            let dom = dom_ref.borrow();
+            // Build and cache EulerWalk when the DOM has a small number of slots.
+            let _ = dom.euler_walk(doc).unwrap();
+            dom.get_element_by_id(doc, "a").unwrap().unwrap()
+        };
+        {
+            let mut dom = dom_ref.borrow_mut();
+            let body = dom.body(doc).unwrap().unwrap();
+            // Allocate many new nodes so the new parent slot exceeds the stale EulerWalk::entries len.
+            let mut new_parent = body;
+            for _ in 0..64 {
+                new_parent = dom.create_element(doc, "div").unwrap();
+                dom.append_child(body, new_parent).unwrap();
+            }
+            // Reparent low-slot `a` under the high-slot `new_parent`, then edit an attribute on `a`.
+            dom.append_child(new_parent, a).unwrap();
+            dom.set_attribute(a, "aria-label", "updated").unwrap();
+            assert!(dom.euler_cache.borrow().is_none(), "stale EulerWalk should be dropped on attr edit");
         }
     }
 }

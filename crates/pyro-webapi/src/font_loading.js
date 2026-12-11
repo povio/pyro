@@ -31,6 +31,22 @@
     return { promise, resolve, reject };
   };
   const queueTask = (fn) => setTimer(fn, 0);
+  const inflightFetches = Object.create(null);
+  const fetchFontBuffer = (url) => {
+    if (url in inflightFetches) return inflightFetches[url];
+    let request;
+    // The engine's fetch of a "font" request (CSP: font-src), not the realm's `fetch`.
+    try { request = apply(fontFetch, globalThis, [url, { mode: 'cors', credentials: 'same-origin' }]); }
+    catch (e) { return PromiseCtor.resolve(null); }
+    const p = apply(then, request, [
+      (response) => (response.ok ? response.arrayBuffer() : null),
+      () => null,
+    ]);
+    const clear = () => { if (inflightFetches[url] === p) delete inflightFetches[url]; };
+    apply(then, p, [clear, clear]);
+    inflightFetches[url] = p;
+    return p;
+  };
 
   // The `FontFace` attributes and the descriptor each reflects (`stretch` and `width` both
   // reflect `font-width`), with their initial values; in the dictionary's member order.
@@ -114,6 +130,9 @@
     #data = null;      // the face's bytes once loaded (or given)
     #css = false;
     #started = false;
+    #features = null;
+    #variations = null;
+    #palettes = null;
 
     constructor(family, source, descriptors = undefined) {
       if (family === CSS_FACE) {
@@ -193,6 +212,18 @@
       this.#family = serializeFamily(this.#familyName);
       this.#changed();
     }
+    get features() {
+      FontFace.#check(this);
+      return this.#features ??= new FontFaceFeatures(INTERNAL);
+    }
+    get variations() {
+      FontFace.#check(this);
+      return this.#variations ??= new FontFaceVariations(INTERNAL);
+    }
+    get palettes() {
+      FontFace.#check(this);
+      return this.#palettes ??= new FontFacePalettes(INTERNAL);
+    }
 
     get status() {
       FontFace.#check(this);
@@ -253,25 +284,21 @@
         const [kind, url] = list[i];
         // `local()` fonts are not looked up: the next source is tried, as for a missing one.
         if (kind !== 'url') { next(i + 1); return; }
-        let request;
-        // The engine's fetch of a "font" request (CSP: font-src), not the realm's `fetch`.
-        try { request = apply(fontFetch, globalThis, [url, { mode: 'cors', credentials: 'same-origin' }]); }
-        catch (e) { next(i + 1); return; }
-        apply(then, request, [
-          (response) => (response.ok ? response.arrayBuffer() : null),
-          () => null,
-        ]).then((buffer) => {
-          if (buffer && isFont(buffer)) {
-            this.#data = buffer;
-            // A CSS-connected face is loaded once the layout engine has it too (its own fetch
-            // of the same font): measurements after `load()` see the face, as in Chromium,
-            // where there is only one load. (A script-added face goes to the engine as its
-            // bytes.)
-            if (inWindow && this.#css) engineSettled(this.#sources).then(() => this.#succeed());
-            else this.#succeed();
-          }
-          else next(i + 1);
-        }, () => next(i + 1));
+        apply(then, fetchFontBuffer(url), [
+          (buffer) => {
+            if (buffer && isFont(buffer)) {
+              this.#data = apply(sliceBuffer, buffer, [0]);
+              // A CSS-connected face is loaded once the layout engine has it too (its own fetch
+              // of the same font): measurements after `load()` see the face, as in Chromium,
+              // where there is only one load. (A script-added face goes to the engine as its
+              // bytes.)
+              if (inWindow && this.#css) engineSettled(this.#sources).then(() => this.#succeed());
+              else this.#succeed();
+            }
+            else next(i + 1);
+          },
+          () => next(i + 1),
+        ]);
       };
       next(0);
       return this.#loaded.promise;
@@ -310,6 +337,7 @@
     }
     static {
       FF_internal.css = (face) => face.#css;
+      FF_internal.hasData = (face) => face.#data !== null;
       // Only `local()` sources: no fetch to wait for, a set loads it when it is added.
       FF_internal.localOnly = (face) => face.#status === 'unloaded' && !!face.#sources && face.#sources.every(([kind]) => kind === 'local');
       FF_internal.key = (face) => familyKey(face.#familyName);
@@ -485,16 +513,31 @@
       else if (FF_internal.localOnly(face)) face.load();
     }
 
+    #syncCanvas() {
+      if (!canvasFaces) return;
+      const entries = [];
+      for (const face of this.#cssCache.values()) {
+        if (!FF_internal.hasData(face)) continue;
+        const entry = FF_internal.render(face);
+        if (entry) entries.push(entry);
+      }
+      for (const face of this.#faces) {
+        const entry = FF_internal.render(face);
+        if (entry) entries.push(entry);
+      }
+      // pyro: canvas text draws with the set's loaded faces (script-added and CSS-connected faces
+      // loaded via FontFace.load()), a worker's too.
+      try { canvasFaces(entries); } catch (e) {}
+    }
+
     #sync() {
-      if (!register && !canvasFaces) return;
+      this.#syncCanvas();
+      if (!this.#document || !register) return;
       const entries = [];
       for (const face of this.#faces) {
         const entry = FF_internal.render(face);
         if (entry) entries.push(entry);
       }
-      // pyro: canvas text draws with the set's loaded faces, a worker's too.
-      if (canvasFaces) { try { canvasFaces(entries); } catch (e) {} }
-      if (!this.#document || !register) return;
       try { register(entries); } catch (e) {}
     }
 
@@ -593,11 +636,14 @@
     }
     #faceDone(face, ok) {
       if (this.#loading.delete(face)) (ok ? this.#loadedFonts : this.#failedFonts).push(face);
-      if (ok && this.#faces.includes(face)) this.#sync();
+      if (ok) {
+        if (this.#faces.includes(face)) this.#sync();
+        else if (FF_internal.css(face)) this.#syncCanvas();
+      }
       this.#maybeLoaded();
     }
     #faceChanged(face) {
-      if (this.#faces.includes(face)) this.#sync();
+      if (this.#faces.includes(face) || FF_internal.css(face)) this.#sync();
     }
     static {
       setLoading = (set, face) => set.#faceLoading(face);
@@ -679,14 +725,134 @@
       Object.defineProperty(proto, name, desc);
     }
   };
-  enumerate(FontFace.prototype, ['family', 'status', 'loaded', 'load']);
+  const INTERNAL = Symbol('font-loading-internal');
+
+  class FontFaceFeatures {
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+    }
+  }
+
+  class FontFaceVariationAxis {
+    #name;
+    #axisTag;
+    #minimumValue;
+    #maximumValue;
+    #defaultValue;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#name = `${arguments[1] ?? ''}`;
+      this.#axisTag = `${arguments[2] ?? ''}`;
+      this.#minimumValue = +(arguments[3] ?? 0);
+      this.#maximumValue = +(arguments[4] ?? 0);
+      this.#defaultValue = +(arguments[5] ?? 0);
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #axisTag in o)) throw new TypeError('Illegal invocation');
+    }
+    get name() { FontFaceVariationAxis.#check(this); return this.#name; }
+    get axisTag() { FontFaceVariationAxis.#check(this); return this.#axisTag; }
+    get minimumValue() { FontFaceVariationAxis.#check(this); return this.#minimumValue; }
+    get maximumValue() { FontFaceVariationAxis.#check(this); return this.#maximumValue; }
+    get defaultValue() { FontFaceVariationAxis.#check(this); return this.#defaultValue; }
+  }
+
+  class FontFaceVariations {
+    #axes;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#axes = arguments[1] ? [...arguments[1]] : [];
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #axes in o)) throw new TypeError('Illegal invocation');
+    }
+    get size() { FontFaceVariations.#check(this); return this.#axes.length; }
+    has(axis) {
+      FontFaceVariations.#check(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'has' on 'FontFaceVariations': 1 argument required, but only 0 present.");
+      return this.#axes.includes(axis);
+    }
+    forEach(callback, thisArg = undefined) {
+      FontFaceVariations.#check(this);
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'FontFaceVariations': The callback provided as parameter 1 is not a function.");
+      for (const axis of this.#axes) apply(callback, thisArg, [axis, axis, this]);
+    }
+    values() { FontFaceVariations.#check(this); return this.#axes[Symbol.iterator](); }
+    keys() { FontFaceVariations.#check(this); return this.#axes[Symbol.iterator](); }
+    entries() { FontFaceVariations.#check(this); return this.#axes.map((a) => [a, a])[Symbol.iterator](); }
+  }
+  Object.defineProperty(FontFaceVariations.prototype, Symbol.iterator, {
+    value: FontFaceVariations.prototype.values, writable: true, configurable: true,
+  });
+
+  class FontFacePalette {
+    #colors;
+    #light;
+    #dark;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#colors = arguments[1] ? [...arguments[1]] : [];
+      this.#light = !!arguments[2];
+      this.#dark = !!arguments[3];
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #colors in o)) throw new TypeError('Illegal invocation');
+    }
+    get length() { FontFacePalette.#check(this); return this.#colors.length; }
+    get usableWithLightBackground() { FontFacePalette.#check(this); return this.#light; }
+    get usableWithDarkBackground() { FontFacePalette.#check(this); return this.#dark; }
+  }
+
+  class FontFacePalettes {
+    #palettes;
+    constructor() {
+      if (arguments[0] !== INTERNAL) throw new TypeError('Illegal constructor');
+      this.#palettes = arguments[1] ? [...arguments[1]] : [];
+    }
+    static #check(o) {
+      if (!(o !== null && typeof o === 'object' && #palettes in o)) throw new TypeError('Illegal invocation');
+    }
+    get length() { FontFacePalettes.#check(this); return this.#palettes.length; }
+  }
+
+  for (const proto of [FontFacePalette.prototype, FontFacePalettes.prototype]) {
+    for (const m of ['entries', 'keys', 'values', 'forEach']) {
+      Object.defineProperty(proto, m, { value: Array.prototype[m], enumerable: true, writable: true, configurable: true });
+    }
+    Object.defineProperty(proto, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  }
+
+  enumerate(FontFace.prototype, ['family', 'status', 'loaded', 'load', 'features', 'variations', 'palettes']);
+  enumerate(FontFaceVariationAxis.prototype, ['name', 'axisTag', 'minimumValue', 'maximumValue', 'defaultValue']);
+  enumerate(FontFaceVariations.prototype, ['size', 'has', 'forEach', 'values', 'keys', 'entries']);
+  enumerate(FontFacePalette.prototype, ['length', 'usableWithLightBackground', 'usableWithDarkBackground']);
+  enumerate(FontFacePalettes.prototype, ['length']);
   enumerate(FontFaceSet.prototype, ['size', 'has', 'add', 'delete', 'clear', 'forEach', 'values', 'keys', 'entries', 'status', 'ready', 'check', 'load', 'onloading', 'onloadingdone', 'onloadingerror']);
   enumerate(FontFaceSetLoadEvent.prototype, ['fontfaces']);
-  for (const [cls, name] of [[FontFace, 'FontFace'], [FontFaceSet, 'FontFaceSet'], [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent']]) {
+  for (const [cls, name] of [
+    [FontFace, 'FontFace'],
+    [FontFaceFeatures, 'FontFaceFeatures'],
+    [FontFaceVariationAxis, 'FontFaceVariationAxis'],
+    [FontFaceVariations, 'FontFaceVariations'],
+    [FontFacePalette, 'FontFacePalette'],
+    [FontFacePalettes, 'FontFacePalettes'],
+    [FontFaceSet, 'FontFaceSet'],
+    [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent'],
+  ]) {
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
 
   const fonts = new FontFaceSet(inWindow ? CSS_FACE : WORKER_SET);
   if (inWindow) documentSet = fonts;
-  return { FontFace, FontFaceSet, FontFaceSetLoadEvent, fonts };
+  return {
+    FontFace,
+    FontFaceFeatures,
+    FontFaceVariationAxis,
+    FontFaceVariations,
+    FontFacePalette,
+    FontFacePalettes,
+    FontFaceSet,
+    FontFaceSetLoadEvent,
+    fonts,
+  };
 });

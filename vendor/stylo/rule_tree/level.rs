@@ -368,6 +368,12 @@ impl ShadowCascadeOrder {
         self.0 > 0
     }
 
+    /// Number of shadow-host hops up from the styled element for `::part()` rules (`0` if not in a containing tree).
+    #[inline]
+    pub fn part_shadow_hops(self) -> u8 {
+        self.0.max(0) as u8
+    }
+
     /// Decrement the level, moving inwards. We should only move inwards if
     /// we're traversing slots.
     #[inline]

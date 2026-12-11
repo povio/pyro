@@ -266,6 +266,9 @@ const PRELUDE: &str = r#"(function (global) {
     destroyInstance(id) {
       instances.delete(id);
     },
+    hasAnimator(name) {
+      return definitions.has(String(name));
+    },
   };
 });"#;
 
@@ -465,4 +468,14 @@ pub(crate) fn destroy_instance(page: &Rc<PageDom>, id: u64) {
             let _ = destroy_fn.call(Some(helper), &[ws.number(id as f64)]);
         }
     }
+}
+
+/// Returns whether `name` has been registered via `registerAnimator` in `AnimationWorkletGlobalScope`.
+pub(crate) fn has_animator(page: &Rc<PageDom>, name: &str) -> bool {
+    let Some(realm) = page.animation_worklet.borrow().clone() else { return false };
+    let Ok(ws) = realm.scope() else { return false };
+    let Some(helper) = ws.kept_value(ANIMATION_HELPER_KEY).and_then(|v| v.as_object()) else { return false };
+    let Ok(has_fn) = helper.get_atom("hasAnimator") else { return false };
+    let Some(f) = has_fn.as_object() else { return false };
+    f.call(Some(helper), &[ws.string(name)]).is_ok_and(|v| v.to_bool())
 }

@@ -71,6 +71,37 @@ pub struct GenericSVGPaint<Color, Url> {
 
 pub use self::GenericSVGPaint as SVGPaint;
 
+/// A paint value for `text-decoration-fill` and `text-decoration-stroke`:
+/// `match-text | <paint>`.
+#[derive(
+    Animate,
+    Clone,
+    ComputeSquaredDistance,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    Parse,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToAnimatedZero,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(C, u8)]
+#[typed(todo_derive_fields)]
+pub enum GenericTextDecorationPaint<P> {
+    /// `match-text`
+    #[animation(error)]
+    MatchText,
+    /// `<paint>`
+    Paint(P),
+}
+
+pub use self::GenericTextDecorationPaint as TextDecorationPaint;
+
 impl<C, U> Default for SVGPaint<C, U> {
     fn default() -> Self {
         Self {

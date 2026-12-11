@@ -20,6 +20,7 @@ pub mod reach;
 mod render;
 mod sizing;
 mod text;
+pub use text::ruby_annotation_rects;
 pub use text::with_glyph_grid;
 pub use render::{HitShape, PaintWorkletBox, collect_paint_worklets};
 

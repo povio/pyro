@@ -823,12 +823,31 @@ where
     ) -> bool {
         let mut any_descendant = false;
 
+        let can_skip_unstyled = invalidations.iter().all(|inv| {
+            inv.dependency.next.is_none()
+                && matches!(
+                    inv.dependency.invalidation_kind(),
+                    DependencyInvalidationKind::Normal(
+                        NormalDependencyInvalidationKind::Element
+                            | NormalDependencyInvalidationKind::Descendants
+                    )
+                )
+        });
+
         let mut sibling_invalidations = InvalidationVector::new();
         for child in parent.dom_children() {
             let child = match child.as_element() {
                 Some(e) => e,
                 None => continue,
             };
+
+            if can_skip_unstyled
+                && sibling_invalidations.is_empty()
+                && child.borrow_data().is_none()
+                && !self.processor.should_process_descendants(child)
+            {
+                continue;
+            }
 
             any_descendant |= self.invalidate_child(
                 child,

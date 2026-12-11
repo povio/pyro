@@ -112,6 +112,76 @@ fn transform_to_srgb(icc: &[u8]) -> Option<Transform> {
     (!identity).then_some(transform)
 }
 
+/// Whether `icc` is an RGB ICC profile that differs from sRGB.
+pub fn is_non_srgb_rgb(icc: &[u8]) -> bool {
+    transform_to_srgb(icc).is_some()
+}
+
+/// Whether `icc` is a CMYK ICC profile `moxcms` reads.
+pub fn is_cmyk(icc: &[u8]) -> bool {
+    ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
+}
+
+fn cmyk_transform(icc: &[u8], dst_profile: &ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
+    let profile = ColorProfile::new_from_slice(icc).ok()?;
+    if profile.color_space != DataColorSpace::Cmyk {
+        return None;
+    }
+    let transform =
+        profile.create_transform_8bit(Layout::Rgba, dst_profile, Layout::Rgba, TransformOptions::default()).ok()?;
+    let mut out = vec![0u8; cmyk.len()];
+    let mut src = [0u8; 4096];
+    for (in_chunk, out_chunk) in cmyk.chunks(src.len()).zip(out.chunks_mut(src.len())) {
+        for (dst_b, &src_b) in src[..in_chunk.len()].iter_mut().zip(in_chunk) {
+            // JPEG/libjpeg stores CMYK channels inverted (255 = 0% ink, 0 = 100% ink);
+            // ICC CMYK expects 0 = 0% ink, 255 = 100% ink.
+            *dst_b = !src_b;
+        }
+        transform.transform(&src[..in_chunk.len()], out_chunk).ok()?;
+        for px in out_chunk.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+    Some(out)
+}
+
+/// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 sRGB using `icc`.
+pub fn cmyk_to_srgb(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
+    cmyk_transform(icc, &ColorProfile::new_srgb(), cmyk)
+}
+
+/// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 Display P3 using `icc`.
+pub fn cmyk_to_display_p3(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
+    cmyk_transform(icc, &ColorProfile::new_display_p3(), cmyk)
+}
+
+/// Converts `rgba` (RGBA8, unpremultiplied) from `icc`'s RGB colour space to Display P3.
+/// Returns `None` when `icc` is not a convertible non-sRGB RGB profile, `Some(false)` when
+/// `icc` is already Display P3 (pixels left untouched), or `Some(true)` after converting.
+pub fn to_display_p3(icc: &[u8], rgba: &mut [u8]) -> Option<bool> {
+    transform_to_srgb(icc)?;
+    let profile = ColorProfile::new_from_slice(icc).ok()?;
+    let p3 = ColorProfile::new_display_p3();
+    let transform =
+        profile.create_transform_8bit(Layout::Rgba, &p3, Layout::Rgba, TransformOptions::default()).ok()?;
+    let probe: Vec<u8> = (0..=255u8)
+        .step_by(5)
+        .flat_map(|v| [[v, 0, 0, 255], [0, v, 0, 255], [0, 0, v, 255], [v, v, v, 255]])
+        .flatten()
+        .collect();
+    let mut mapped = vec![0; probe.len()];
+    transform.transform(&probe, &mut mapped).ok()?;
+    if probe.iter().zip(&mapped).all(|(a, b)| a.abs_diff(*b) <= 1) {
+        return Some(false);
+    }
+    let mut source = [0; 4096];
+    for chunk in rgba.chunks_mut(source.len()) {
+        source[..chunk.len()].copy_from_slice(chunk);
+        let _ = transform.transform(&source[..chunk.len()], chunk);
+    }
+    Some(true)
+}
+
 /// The ICC profile standing for a PNG's `cICP` chunk (PNG 3rd ed. § 11.3.2.5), `None` when the file has none or
 /// its colour space is sRGB already or one this does not convert. cICP takes precedence over `iCCP`. Only the
 /// RGB, full-range forms are read (matrix coefficients 0, full range 1): Display P3 (primaries 12) and

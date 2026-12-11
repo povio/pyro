@@ -72,15 +72,24 @@ pub(crate) struct Timeline {
     /// 1 for a transition.
     pub(crate) iterations: f64,
     el: NodeId,
+    /// Connect generation of `el` when this run started; a disconnect/re-parenting bumps it.
+    connect_gen: u64,
     /// Its target's `::before`/`::after` (`None`: the element itself).
     pseudo: Option<PseudoElement>,
     /// A CSS animation driven by a scroll or view progress timeline: no time-based events, and the
     /// layout engine takes its progress from the scroll position.
     pub(crate) driven: bool,
+    pub(crate) timeline_none: bool,
     /// pyro: a newly created scroll/view-timeline CSS animation does not take effect until the
     /// next rendering update snapshots its timeline (WPT scroll-animations `scroll-timeline-inactive`,
     /// `view-timeline-used-values`).
     pub(crate) snapshotted: Cell<bool>,
+    /// Last known local time (ms) for computing `elapsedTime` on cancel events.
+    last_local_ms: Option<f64>,
+    /// Whether a cancel event has already been dispatched for the current idle transition.
+    canceled: bool,
+    /// Pending scripted state (`(start, hold, rate, origin)`) to flush at end of task.
+    pending_script: Option<(Option<f64>, Option<f64>, f64, Option<f64>)>,
     /// The animation's name, or the transitioning longhand.
     name: String,
     /// Cleared to cancel the events not fired yet.
@@ -196,6 +205,8 @@ pub(crate) struct State {
     /// verified there were no active animations/transitions.
     idle_layout_stamp: Cell<Option<Stamp>>,
     queued: Cell<bool>,
+    pending_script: RefCell<Vec<u64>>,
+    script_flush_queued: Cell<bool>,
     animations: RefCell<Vec<Timeline>>,
     transitions: RefCell<Vec<Timeline>>,
     /// Script called `getAnimations()`: timelines are kept without listeners.
@@ -247,6 +258,10 @@ pub(crate) struct State {
     marker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
     /// Last computed `::picker(select)` style of `<select>` elements matching animation/transition rules.
     picker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
+    /// Last computed `::backdrop` style of top-layer elements matching `::backdrop` rules.
+    backdrop_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
+    /// Last rendered `@position-try` fallback style of out-of-flow elements.
+    try_style_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
 }
 
 /// A CSS animation or transition `getAnimations()` lists.
@@ -273,6 +288,7 @@ pub(crate) struct Run {
     /// timing function applies per keyframe).
     pub easing: String,
     pub keyframe_easing: String,
+    pub composition: String,
     /// The local time an animation paused by its style holds.
     pub paused_at: Option<f64>,
     /// pyro: an animation's `animation-trigger` item (`<name> <action>...`), the element declaring
@@ -319,6 +335,8 @@ impl State {
             || dom.inline_transitions_seen()
             || self.rules(dom, style).animates()
             || self.inline_animations(dom, style, doc)
+            || self.transitions.try_borrow().map_or(true, |t| !t.is_empty())
+            || self.animations.try_borrow().map_or(true, |a| !a.is_empty())
     }
     /// Whether a `style` attribute asks for an animation of an existing
     /// `@keyframes` rule (no sheet rule declares one): the page times it too,
@@ -339,6 +357,7 @@ impl State {
             || self.listed.get()
             || dom.inline_transitions_seen()
             || self.rules(dom, style).animates()
+            || self.transitions.try_borrow().map_or(true, |t| !t.is_empty())
     }
     fn bump(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
@@ -371,6 +390,8 @@ impl State {
         self.hidden_content.borrow_mut().clear();
         self.marker_before.borrow_mut().clear();
         self.picker_before.borrow_mut().clear();
+        self.backdrop_before.borrow_mut().clear();
+        self.try_style_before.borrow_mut().clear();
         self.scripted.borrow_mut().clear();
         self.smil.clear();
         self.bump();
@@ -434,11 +455,12 @@ const ENDED: u32 = u32::MAX;
 /// (ms) on, replacing those planned before, as [`plan_animation`] does for an animation: one its
 /// time reached already fires now (a transition sought or finished by script, WPT
 /// `inherit-background-color-transition`), a later one when its time gets there at `rate`.
-fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: &mut Vec<Planned>) {
+fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted: bool, planned: &mut Vec<Planned>) {
+    t.last_local_ms = Some(local);
+    t.canceled = false;
     t.epoch.set(false);
     t.epoch = Rc::new(Cell::new(true));
-    let progress = t.progress.get();
-    if !t.live.get() || progress == ENDED {
+    if !t.live.get() {
         return;
     }
     let (delay, duration) = (t.delay_ms, t.duration_ms);
@@ -455,7 +477,7 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, planned:
     let event = |ty: &'static str, at_ms: f64, elapsed_ms: f64, step: u32| {
         let due = at_ms <= 0.0;
         if due {
-            t.progress.set(t.progress.get().max(step));
+            t.progress.set(if step == ENDED { ENDED } else { step });
             if step == ENDED {
                 t.ended.set(true);
             }
@@ -475,6 +497,57 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, planned:
             run: Some(t.id),
         }
     };
+    if scripted {
+        let end = delay + duration;
+        let phase = if local > end || (local == end && rate >= 0.0) {
+            2
+        } else if local < delay || (local == delay && rate < 0.0) {
+            0
+        } else {
+            1
+        };
+        let progress = t.progress.get();
+        let was = if progress == ENDED {
+            if t.ended_before.get() { 0 } else { 2 }
+        } else if progress >= 1 {
+            1
+        } else {
+            0
+        };
+        if was != phase {
+            let (start, finish) = match (was, phase) {
+                (0, 1) | (2, 1) => (true, false),
+                (0, 2) | (2, 0) => (true, true),
+                (1, 2) | (1, 0) => (false, true),
+                _ => (false, false),
+            };
+            if progress == ENDED {
+                t.progress.set(0);
+                t.ended.set(false);
+            }
+            if start {
+                let start_elapsed = if was == 2 { duration } else { (-delay).max(0.0) };
+                planned.push(event("transitionstart", 0.0, start_elapsed, 1));
+            }
+            if finish {
+                t.ended_before.set(phase == 0);
+                planned.push(event("transitionend", 0.0, if phase == 2 { duration } else { 0.0 }, ENDED));
+            }
+        }
+    }
+    let progress = t.progress.get();
+    if progress == ENDED {
+        return;
+    }
+    if scripted {
+        t.ended_before.set(rate < 0.0);
+        if rate < 0.0 {
+            if !held && local > delay {
+                planned.push(event("transitionend", (local - delay) / -rate, 0.0, ENDED));
+            }
+            return;
+        }
+    }
     if progress < 1 {
         if let Some(at_ms) = at(delay) {
             planned.push(event("transitionstart", at_ms, (-delay).max(0.0), 1));
@@ -491,18 +564,17 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, planned:
 /// them; `animationstart` before the rest), the later ones when it gets
 /// there, playing at `rate` (none while `held`). Iteration boundaries it
 /// passed without playing through fire nothing.
-fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: &mut Vec<Planned>) {
+fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted: bool, planned: &mut Vec<Planned>) {
+    t.last_local_ms = Some(local);
+    t.canceled = false;
     t.epoch.set(false);
     t.epoch = Rc::new(Cell::new(true));
     if !t.live.get() {
         return;
     }
     let (delay, duration, iterations) = (t.delay_ms, t.duration_ms, t.iterations);
-    // pyro: an animation attached to a trigger is sought, reversed and played again by its actions,
-    // so its events follow its phases (CSS Animations 2 § event dispatch: before to active
-    // `animationstart`, active to after or before `animationend`, after or before to the other
-    // phase both, after to active `animationstart`) and not only its forward time.
-    let tracked = t.timing.as_ref().is_some_and(|x| x.trigger.is_some());
+    let triggered = t.timing.as_ref().is_some_and(|x| x.trigger.is_some());
+    let tracked = scripted || triggered;
     let moving = !held && rate > 0.0;
     let at = |time: f64| {
         if time <= local {
@@ -513,12 +585,10 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
             None
         }
     };
-    // An event due now is the animation's already: it fires (in its task)
-    // whatever plan replaces this one in the meantime, and counts as fired.
     let event = |ty: &'static str, at_ms: f64, elapsed_ms: f64, step: u32| {
         let due = at_ms <= 0.0;
         if due {
-            t.progress.set(t.progress.get().max(step));
+            t.progress.set(if step == ENDED { ENDED } else { step });
             if step == ENDED {
                 t.ended.set(true);
             }
@@ -543,7 +613,7 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
         // (One held at its start is before it: a triggered animation waits there.)
         let phase = if local > end || (local == end && rate >= 0.0) {
             2
-        } else if local < delay || (local == delay && (rate < 0.0 || held)) {
+        } else if local < delay || (local == delay && (rate < 0.0 || (triggered && held))) {
             0
         } else {
             1
@@ -569,11 +639,25 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
                 t.ended.set(false);
             }
             if start {
-                planned.push(event("animationstart", 0.0, (-delay).max(0.0), 1));
+                let start_elapsed = if was == 2 { duration * iterations } else { (-delay).max(0.0) };
+                let step = if phase == 1 && duration > 0.0 && iterations > 1.0 {
+                    ((local - delay) / duration).floor().clamp(0.0, iterations - 1.0) as u32 + 1
+                } else {
+                    1
+                };
+                planned.push(event("animationstart", 0.0, start_elapsed, step));
             }
             if finish {
                 t.ended_before.set(phase == 0);
                 planned.push(event("animationend", 0.0, if phase == 2 { duration * iterations } else { 0.0 }, ENDED));
+            }
+        } else if scripted && was == 1 && phase == 1 && duration > 0.0 && iterations > 1.0 && progress >= 1 {
+            let cur_iter = ((local - delay) / duration).floor().clamp(0.0, iterations - 1.0) as u32;
+            let prev_iter = progress - 1;
+            if cur_iter > prev_iter {
+                planned.push(event("animationiteration", 0.0, cur_iter as f64 * duration, cur_iter + 1));
+            } else if cur_iter < prev_iter {
+                planned.push(event("animationiteration", 0.0, (cur_iter + 1) as f64 * duration, cur_iter + 1));
             }
         }
     }
@@ -584,8 +668,17 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
     if tracked {
         t.ended_before.set(rate < 0.0);
         if rate < 0.0 {
-            // Playing backwards: it ends where it gets to its start.
             if !held && local > delay {
+                if duration > 0.0 && iterations > 1.0 {
+                    let cur_iter = ((local - delay) / duration).floor().clamp(0.0, iterations - 1.0) as u32;
+                    for k in (1..=cur_iter).rev() {
+                        let boundary = delay + k as f64 * duration;
+                        if boundary < local {
+                            let at_ms = (local - boundary) / -rate;
+                            planned.push(event("animationiteration", at_ms, k as f64 * duration, k));
+                        }
+                    }
+                }
                 planned.push(event("animationend", (local - delay) / -rate, 0.0, ENDED));
             }
             return;
@@ -596,18 +689,25 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
             planned.push(event("animationstart", at_ms, (-delay).max(0.0), 1));
         }
     }
+    if duration > 0.0 {
+        if progress >= 1 && local < delay + duration * iterations && iterations > 1.0 {
+            let cur_iter = ((local - delay) / duration).floor().min(iterations - 1.0);
+            if cur_iter >= 1.0 && (cur_iter as u32 + 1) > progress {
+                planned.push(event("animationiteration", 0.0, cur_iter * duration, cur_iter as u32 + 1));
+            }
+        }
+        if moving {
+            let boundaries = (1..).map(|k| k as f64).take_while(|k| *k < iterations);
+            let ahead = boundaries.filter(|k| delay + k * duration > local && *k as u32 + 1 > progress);
+            let limit = if iterations.is_finite() { MAX_ITERATIONS } else { 32 };
+            for k in ahead.take(limit) {
+                let at_ms = (delay + k * duration - local) / rate;
+                planned.push(event("animationiteration", at_ms, k * duration, k as u32 + 1));
+            }
+        }
+    }
     if !iterations.is_finite() {
         return;
-    }
-    if duration > 0.0 && moving {
-        // Boundaries behind it fire nothing: a negative delay passed them,
-        // or it was resumed or sought past them.
-        let boundaries = (1..).map(|k| k as f64).take_while(|k| *k < iterations);
-        let ahead = boundaries.filter(|k| delay + k * duration > local && *k as u32 + 1 > progress);
-        for k in ahead.take(MAX_ITERATIONS) {
-            let at_ms = (delay + k * duration - local) / rate;
-            planned.push(event("animationiteration", at_ms, k * duration, k as u32 + 1));
-        }
     }
     let active = duration * iterations;
     if let Some(at_ms) = at(delay + active) {
@@ -682,19 +782,26 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     .map(|element| element.key).collect::<FxHashSet<_>>()
             }).contains(&pyro_dom::snapshot::render_key(target))
         };
+        let has_containers = rules.has_containers();
+        let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+        let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = has_containers.then_some(&ccheck);
         for el in rules.animation_candidates(&dom, page.document()) {
-            if dom.is_connected(el).unwrap_or(false) && !animation_display_suppressed(&dom, style, el, &may_sample_display) {
-                wanted.extend(rules.element(&dom, el, &style_of).animations.into_iter().map(|a| (el, None, a)));
+            if dom.is_connected(el).unwrap_or(false) && dom.in_flat_tree(el) && !animation_display_suppressed(&dom, style, el, &may_sample_display) {
+                wanted.extend(rules.element_in(&dom, el, &style_of, container_fn).animations.into_iter().map(|a| (el, None, a)));
                 // Its `::before`/`::after`/`::marker`/`::picker(select)`, while it generates a box.
                 if pseudo_rules {
                     for pseudo in [
+                        PseudoElement::Marker,
                         PseudoElement::Before,
                         PseudoElement::After,
-                        PseudoElement::Marker,
                         PseudoElement::PickerSelect,
+                        PseudoElement::Backdrop,
                     ] {
-                        let timing = rules.element_for(&dom, el, Some(pseudo), &style_of);
-                        if !timing.animations.is_empty() && style.pseudo_style(&dom, el, pseudo, false).is_some() {
+                        if pseudo == PseudoElement::Backdrop && !dom.in_top_layer(el) {
+                            continue;
+                        }
+                        let timing = rules.element_for_in(&dom, el, Some(pseudo), &style_of, container_fn);
+                        if !timing.animations.is_empty() && style.pseudo_style(&dom, el, pseudo, pseudo == PseudoElement::Backdrop).is_some() {
                             wanted.extend(timing.animations.into_iter().map(|a| (el, Some(pseudo), a)));
                         }
                     }
@@ -714,7 +821,9 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         let mut previous: Vec<_> = animations.drain(..).map(Some).collect();
         let mut occurrences = FxHashMap::default();
         for (index, run) in previous.iter().flatten().enumerate() {
-            occurrences.entry((run.el, run.pseudo, run.name.clone())).or_insert_with(Vec::new).push(index);
+            if dom.animated_connect_gen(run.el) == Some(run.connect_gen) {
+                occurrences.entry((run.el, run.pseudo, run.name.clone())).or_insert_with(Vec::new).push(index);
+            }
         }
         let matches: Vec<_> = wanted
             .into_iter()
@@ -731,6 +840,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         for known in previous.into_iter().flatten() {
             changed = true;
             known.live.set(false);
+            state.runs_canceled.set(true);
             // (An animation whose element was removed is canceled too: its `animationcancel` reaches the
             // element, as a `transitioncancel` does, in a task of its own; CSS Animations 2 "animation
             // events"; WPT css-animations `cancel-events-on-remove`.)
@@ -797,7 +907,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                             known.ended.set(false);
                         }
                         let (local, held) = (known.local_ms(now_ms), known.paused_at.is_some());
-                        plan_animation(&mut known, local, 1.0, held, &mut planned);
+                        plan_animation(&mut known, local, 1.0, held, false, &mut planned);
                     }
                 }
                 // A change of how it plays: paused holds its local time,
@@ -805,6 +915,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 // (unless script controls it: then its object's state does).
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
                 known.driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
+                known.timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
                 if scripted_ids.contains(&known.id) || state.listed.get() {
                     let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
                     if text != known.timeline_text {
@@ -832,7 +943,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     scripted_changed |= scripted_ids.contains(&known.id);
                     if replan && !scripted_ids.contains(&known.id) {
                         let (local, held) = (known.local_ms(now_ms), known.paused_at.is_some());
-                        plan_animation(&mut known, local, 1.0, held, &mut planned);
+                        plan_animation(&mut known, local, 1.0, held, false, &mut planned);
                     }
                 }
                 animations.push(known);
@@ -855,9 +966,14 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 duration_ms: animation.duration_ms,
                 iterations: animation.iterations,
                 el,
+                connect_gen: dom.track_animated_node(el),
                 pseudo,
                 driven: timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index),
+                timeline_none: timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index),
                 snapshotted: Cell::new(false),
+                last_local_ms: None,
+                canceled: false,
+                pending_script: None,
                 name: animation.name.clone(),
                 live: Rc::new(Cell::new(true)),
                 ended: Rc::new(Cell::new(false)),
@@ -878,7 +994,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
             // no time-based events.)
             if !timeline.driven {
                 // (A triggered one waits just before its start: no `animationstart` yet.)
-                plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, &mut planned);
+                plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, false, &mut planned);
             }
             animations.push(timeline);
         }
@@ -893,8 +1009,10 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         if state.transitions_tracked(&dom, style) {
             transitions_from_changes(state, &dom, style, now_ms, &mut planned);
         } else {
-            // Untracked: the used `anchor()` px changes are dropped, so the first tracked style
-            // change event does not transition from a long-stale value.
+            // Untracked: drop accumulated style changes and used `anchor()` px changes, so the
+            // first tracked style change event does not transition from a long-stale value.
+            style.set_track_style_changes(false);
+            let _ = style.take_style_changes(&dom);
             let _ = style.take_anchor_evals(&dom);
         }
         let mut transitions = state.transitions.borrow_mut();
@@ -950,56 +1068,137 @@ pub(crate) fn scripted_state(
     if page.is_disposed() || page.scripting_disabled() {
         return;
     }
-    let now_ms = page.animation_events.task_now(page);
-    let mut planned = Vec::new();
-    {
-        let local = match (hold, start, origin) {
-            (Some(hold), _, _) => Some(hold),
-            (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * rate),
-            _ => None,
-        };
-        // A CSS transition's object: its `transitionstart` and `transitionend` follow it.
-        if let Ok(mut transitions) = page.animation_events.transitions.try_borrow_mut() {
-            if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
-                if let Some(local) = local {
-                    plan_transition(t, local, rate, hold.is_some(), &mut planned);
+    let state = &page.animation_events;
+    let now_ms = state.task_now(page);
+    let local = match (hold, start, origin) {
+        (Some(hold), _, _) => Some(hold),
+        (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * rate),
+        _ => None,
+    };
+    if let Ok(mut transitions) = state.transitions.try_borrow_mut() {
+        if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
+            let mut planned = Vec::new();
+            match local {
+                Some(local) => plan_transition(t, local, rate, hold.is_some(), true, &mut planned),
+                None => {
+                    t.epoch.set(false);
+                    if !t.canceled && t.progress.get() != ENDED {
+                        let elapsed_ms = t.last_local_ms.map_or(0.0, |l| (l - t.delay_ms).clamp(0.0, t.duration_ms));
+                        t.progress.set(0);
+                        t.canceled = true;
+                        planned.push(Planned {
+                            el: t.el,
+                            pseudo: pseudo_name(t.pseudo),
+                            ty: "transitioncancel",
+                            transition: true,
+                            name: t.name.clone(),
+                            elapsed_s: elapsed_ms / 1000.0,
+                            after: Duration::ZERO,
+                            live: t.live.clone(),
+                            ends: None,
+                            epoch: None,
+                            step: None,
+                            run: Some(t.id),
+                        });
+                    }
                 }
-                drop(transitions);
-                schedule(page, planned, true);
-                return;
             }
-        }
-        let Ok(mut animations) = page.animation_events.animations.try_borrow_mut() else { return };
-        let Some(t) = animations.iter_mut().find(|t| t.id == id) else { return };
-        // A scroll-driven one has no time to plan by: its events follow its phases (`fire_driven_event`).
-        if t.driven {
+            drop(transitions);
+            schedule(page, planned, true);
             return;
         }
-        match local {
-            Some(local) => plan_animation(t, local, rate, hold.is_some(), &mut planned),
-            None => {
-                t.epoch.set(false);
-                if t.progress.get() != ENDED {
-                    t.progress.set(0);
-                    planned.push(Planned {
-                        el: t.el,
-                        pseudo: pseudo_name(t.pseudo),
-                        ty: "animationcancel",
-                        transition: false,
-                        name: t.name.clone(),
-                        elapsed_s: 0.0,
-                        after: Duration::ZERO,
-                        live: t.live.clone(),
-                        ends: None,
-                        epoch: None,
-                        step: None,
-                        run: Some(t.id),
-                    });
+    }
+    let mut queued_cancel = Vec::new();
+    let mut should_flush = false;
+    if let Ok(mut animations) = state.animations.try_borrow_mut() {
+        if let Some(t) = animations.iter_mut().find(|t| t.id == id) {
+            if !t.driven {
+                if local.is_none() {
+                    t.pending_script = None;
+                    t.epoch.set(false);
+                    if !t.canceled && t.progress.get() != ENDED {
+                        let elapsed_ms = t.last_local_ms.map_or(0.0, |l| {
+                            (l - t.delay_ms).clamp(0.0, t.duration_ms * t.iterations)
+                        });
+                        t.progress.set(0);
+                        t.canceled = true;
+                        queued_cancel.push(Planned {
+                            el: t.el,
+                            pseudo: pseudo_name(t.pseudo),
+                            ty: "animationcancel",
+                            transition: false,
+                            name: t.name.clone(),
+                            elapsed_s: elapsed_ms / 1000.0,
+                            after: Duration::ZERO,
+                            live: t.live.clone(),
+                            ends: None,
+                            epoch: None,
+                            step: None,
+                            run: Some(t.id),
+                        });
+                    }
+                } else {
+                    t.pending_script = Some((start, hold, rate, origin));
+                    should_flush = true;
                 }
             }
         }
     }
-    schedule(page, planned, true);
+    if !queued_cancel.is_empty() {
+        schedule(page, queued_cancel, true);
+    }
+    if !should_flush {
+        return;
+    }
+    {
+        let mut pending = state.pending_script.borrow_mut();
+        if !pending.contains(&id) {
+            pending.push(id);
+        }
+    }
+    if !state.script_flush_queued.replace(true) {
+        let weak = Rc::downgrade(page);
+        page.post_task(Box::new(move || {
+            if let Some(page) = weak.upgrade() {
+                flush_script_events(&page);
+            }
+        }));
+    }
+}
+
+fn flush_script_events(page: &Rc<PageDom>) {
+    let state = &page.animation_events;
+    state.script_flush_queued.set(false);
+    if page.is_disposed() || page.scripting_disabled() {
+        state.pending_script.borrow_mut().clear();
+        return;
+    }
+    let ids = std::mem::take(&mut *state.pending_script.borrow_mut());
+    if ids.is_empty() {
+        return;
+    }
+    let now_ms = state.task_now(page);
+    let mut planned = Vec::new();
+    for id in ids {
+        if let Ok(mut animations) = state.animations.try_borrow_mut() {
+            if let Some(t) = animations.iter_mut().find(|t| t.id == id) {
+                if t.driven {
+                    continue;
+                }
+                if let Some((start, hold, rate, origin)) = t.pending_script.take() {
+                    let local = match (hold, start, origin) {
+                        (Some(hold), _, _) => Some(hold),
+                        (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * rate),
+                        _ => None,
+                    };
+                    if let Some(local) = local {
+                        plan_animation(t, local, rate, hold.is_some(), true, &mut planned);
+                    }
+                }
+            }
+        }
+    }
+    schedule(page, planned, false);
 }
 
 /// pyro: the `ty` event (`animationstart`, `animationiteration`, `animationend`) of scroll-driven CSS
@@ -1012,7 +1211,7 @@ pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
     }
     let planned = {
         let Ok(animations) = page.animation_events.animations.try_borrow() else { return };
-        let Some(t) = animations.iter().find(|t| t.id == id && t.driven) else { return };
+        let Some(t) = animations.iter().find(|t| t.id == id) else { return };
         Planned {
             el: t.el,
             pseudo: pseudo_name(t.pseudo),
@@ -1035,22 +1234,48 @@ pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
 /// changes since the last frame start their transitions and animations now,
 /// as a frame would (events due now fire in a task of their own). One flag
 /// and stamp check when nothing changed.
+fn snapshot_driven(page: &Rc<PageDom>) {
+    let state = &page.animation_events;
+    let Ok(animations) = state.animations.try_borrow() else { return };
+    let mut newly_snapshotted = false;
+    let dom = page.dom.try_borrow().ok();
+    let layout = page.try_layout();
+    for t in animations.iter() {
+        if !t.driven || !t.live.get() {
+            continue;
+        }
+        let resolved = match t.timeline_text.as_ref() {
+            Some((name, _, _)) if name.starts_with("--") => {
+                let pcode = match t.pseudo {
+                    Some(PseudoElement::Before) => 2,
+                    Some(PseudoElement::After) => 3,
+                    _ => 0,
+                };
+                dom.as_ref().zip(layout.as_ref()).is_some_and(|(d, l)| {
+                    let _ = l.synced_geometry_source(d);
+                    l.style().named_timeline(t.el(), pcode, name).is_some()
+                })
+            }
+            _ => true,
+        };
+        if !resolved {
+            t.snapshotted.set(false);
+        } else if !t.snapshotted.replace(true) {
+            newly_snapshotted = true;
+        }
+    }
+    drop(animations);
+    if newly_snapshotted {
+        state.bump();
+    }
+}
+
 pub(crate) fn before_render(page: &Rc<PageDom>) {
     let state = &page.animation_events;
     if page.is_disposed() || page.scripting_disabled() {
         return;
     }
-    let mut newly_snapshotted = false;
-    if let Ok(animations) = state.animations.try_borrow() {
-        for t in animations.iter() {
-            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
-                newly_snapshotted = true;
-            }
-        }
-    }
-    if newly_snapshotted {
-        state.bump();
-    }
+    snapshot_driven(page);
     {
         let Ok(dom) = page.dom.try_borrow() else { return };
         let Some(layout) = page.try_layout() else { return };
@@ -1062,17 +1287,7 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
     update(page, true);
     // Any newly created scroll-driven animation discovered during this rendering frame's own
     // pre-rAF update is also snapshotted for this frame.
-    let mut post_snapshotted = false;
-    if let Ok(animations) = state.animations.try_borrow() {
-        for t in animations.iter() {
-            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
-                post_snapshotted = true;
-            }
-        }
-    }
-    if post_snapshotted {
-        state.bump();
-    }
+    snapshot_driven(page);
 }
 
 /// `getAnimations()`: the CSS animations and transitions of the document,
@@ -1089,6 +1304,9 @@ pub(crate) fn runs(page: &Rc<PageDom>) -> Vec<Run> {
         let Ok(dom) = page.dom.try_borrow() else { return Vec::new() };
         let Some(layout) = page.try_layout() else { return Vec::new() };
         let style = layout.style();
+        if state.rules(&dom, style).has_containers() {
+            layout.sync_before_rect_query(&dom);
+        }
         track_style_changes(state, &dom, style);
         style.engine_styled(&dom);
         state.stamp.get() == Some(style.observation_stamp(&dom))
@@ -1138,6 +1356,7 @@ pub(crate) fn runs(page: &Rc<PageDom>) -> Vec<Run> {
                     false => "linear".to_owned(),
                 },
                 keyframe_easing: style.and_then(|s| s.easing.as_deref()).map_or_else(|| "ease".into(), pyro_dom::timing::shown_easing),
+                composition: style.map_or("replace", |s| s.composition.as_str()).to_owned(),
                 paused_at: t.paused_at,
                 trigger: t.timing.as_ref().and_then(|timing| {
                     let item = timing.trigger.clone()?;
@@ -1179,28 +1398,39 @@ pub(crate) fn observe(page: &Rc<PageDom>, el: NodeId) {
 /// one flag check without a transition listener, and one stamp check while
 /// the style is unchanged.
 pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
+    crate::smil::sync_classes(page);
     let state = &page.animation_events;
     // Fast path: repeated style/layout reads (`getComputedStyle`, `getBoundingClientRect`)
     // within the same unchanged DOM/style stamp when no animations or transitions are
     // tracked skip double-borrowing `dom` and calling `take_anchor_evals`.
-    let current_stamp = {
+    let (stamp, pending, has_containers) = {
         let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else { return };
         if page.is_disposed() || page.scripting_disabled() {
             return;
         }
         let style = layout.style();
+        let has_containers = state.rules(&dom, style).has_containers();
+        if has_containers {
+            layout.sync_before_rect_query(&dom);
+        }
         let stamp = style.observation_stamp(&dom);
         if state.idle_flush_stamp.get() == Some(stamp) && !dom.smil_seen() && !state.listed.get() {
             return;
         }
         let pending = (dom.smil_seen() || state.tracking(&dom, style, page.document()))
-            && state.stamp.get() != Some(stamp);
-        (stamp, pending)
+            && (state.stamp.get() != Some(stamp) || has_containers);
+        (stamp, pending, has_containers)
     };
-    let (stamp, pending) = current_stamp;
     if pending {
         state.idle_flush_stamp.set(None);
         update(page, true);
+        if has_containers {
+            {
+                let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else { return };
+                layout.sync_before_rect_query(&dom);
+            }
+            update(page, true);
+        }
     }
     let mut planned = Vec::new();
     {
@@ -1211,7 +1441,9 @@ pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
         let Some(layout) = page.try_layout() else { return };
         let style = layout.style();
         if !state.transitions_tracked(&dom, style) {
-            // (As `update`: untracked used `anchor()` px changes are dropped.)
+            // (As `update`: untracked style changes and used `anchor()` px changes are dropped.)
+            style.set_track_style_changes(false);
+            let _ = style.take_style_changes(&dom);
             let _ = style.take_anchor_evals(&dom);
             if !dom.smil_seen() && !state.tracking(&dom, style, page.document()) {
                 state.idle_flush_stamp.set(Some(stamp));
@@ -1325,6 +1557,25 @@ fn finish_overlay_exits(page: &Rc<PageDom>) {
 /// sync right before the read's full one (two syncs per read of a changed
 /// document).
 pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
+    // Embedded `<object>` / `<embed>` documents contribute their SVG intrinsic size to the
+    // parent box; refresh their frame documents even when only the child DOM mutated.
+    if let (Ok(dom), Some(hooks)) = (page.dom.try_borrow(), page.hooks()) {
+        if dom.object_or_embed_seen() {
+            let owners: Vec<NodeId> = dom
+                .document_element(page.document())
+                .ok()
+                .flatten()
+                .and_then(|root| dom.descendants(root).ok())
+                .into_iter()
+                .flatten()
+                .filter(|&node| dom.is_document_object(node))
+                .collect();
+            drop(dom);
+            if !owners.is_empty() {
+                hooks.refresh_frame_documents(&owners);
+            }
+        }
+    }
     // Fast path: repeated layout reads (`getBoundingClientRect`, `offset*`,
     // `client*`) within the same unchanged DOM/style stamp when no animations
     // or transitions are tracked and layout is already synced.
@@ -1373,9 +1624,7 @@ pub(crate) fn track_before_layout(page: &PageDom) {
 }
 
 fn track_style_changes(state: &State, dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) {
-    if state.transitions_tracked(dom, style) {
-        style.set_track_style_changes(true);
-    }
+    style.set_track_style_changes(state.transitions_tracked(dom, style));
 }
 
 /// A style change event of the elements whose computed style the engine
@@ -1390,7 +1639,7 @@ fn transitions_from_changes(
 ) {
     drop_removed_hidden_roots(state, dom);
     cancel_orphaned_transitions(state, dom, style, now_ms, planned);
-    let changes = style.take_style_changes(dom);
+    let mut changes = style.take_style_changes(dom);
     // The elements whose used `anchor()`/`anchor-size()` px changed since the last style change
     // event, with their px then and now.
     let mut evals: FxHashMap<NodeId, ([Option<f32>; 10], [Option<f32>; 10])> =
@@ -1398,11 +1647,175 @@ fn transitions_from_changes(
     let rules = state.rules(dom, style);
     let has_marker_rules = rules.has_marker_rules();
     let has_picker_rules = rules.has_picker_rules();
-    if changes.is_empty() && evals.is_empty() && !has_marker_rules && !has_picker_rules {
+    let has_backdrop_rules = rules.has_backdrop_rules();
+    let try_nodes = style.position_try_nodes(dom);
+    let has_try = !try_nodes.is_empty() || !state.try_style_before.borrow().is_empty();
+    if changes.is_empty() && evals.is_empty() && !has_marker_rules && !has_picker_rules && !has_backdrop_rules && !has_try {
         return;
     }
+    // Process ancestors before descendants (and elements before their pseudo-elements) so a
+    // descendant's after-change style sees transitions that start on an ancestor in this pass.
+    let node_depth = |mut id: NodeId| {
+        let mut depth = 0usize;
+        while let Some(parent) = pyro_dom::style::flat_tree_parent_element_id(dom, id) {
+            depth += 1;
+            id = parent;
+        }
+        depth
+    };
+    changes.sort_by_key(|(el, pseudo, _, _)| (node_depth(*el), pseudo.is_some()));
+
     let mut starting = Starting::default();
     let mut hidden = FxHashSet::default();
+    let mut try_handled = FxHashSet::default();
+    let mut newly_shown = FxHashSet::default();
+    let mut active_nodes: FxHashSet<NodeId> = state
+        .transitions
+        .borrow()
+        .iter()
+        .filter(|t| t.live.get() && !t.ended.get() && t.pseudo.is_none())
+        .map(|t| t.el)
+        .collect();
+    let mut before_nodes: FxHashMap<NodeId, StyleSnapshot> = FxHashMap::default();
+    let root_el = dom.document_element(style.document()).ok().flatten();
+
+    // Returns the `before` style of a transitioning ancestor `anc` for `longhand` (used to check
+    // whether a descendant's font-relative change came solely from an ancestor's transitioning
+    // `font-size` / `line-height`).
+    let anc_before_style = |starting: &Starting,
+                            before_nodes: &FxHashMap<NodeId, StyleSnapshot>,
+                            anc: NodeId,
+                            longhand: &str|
+     -> Option<StyleSnapshot> {
+        for t in starting.timelines.iter().rev() {
+            if t.el == anc && t.pseudo.is_none() && t.name == longhand {
+                return t.styles.as_ref().map(|(b, _)| b.clone());
+            }
+        }
+        if starting
+            .keys
+            .get(&(anc, None))
+            .is_some_and(|keys| keys.iter().any(|(name, _)| name == longhand))
+        {
+            return None;
+        }
+        let running = state.transitions.borrow();
+        for t in running.iter().rev() {
+            if t.el == anc
+                && t.pseudo.is_none()
+                && t.live.get()
+                && !t.ended.get()
+                && !starting.ended.contains(&t.id)
+                && t.name == longhand
+            {
+                return before_nodes
+                    .get(&anc)
+                    .cloned()
+                    .or_else(|| t.styles.as_ref().map(|(b, _)| b.clone()));
+            }
+        }
+        None
+    };
+
+    let ancestor_suppression = |starting: &Starting,
+                                active_nodes: &FxHashSet<NodeId>,
+                                before_nodes: &FxHashMap<NodeId, StyleSnapshot>,
+                                el: NodeId,
+                                pseudo: Option<PseudoElement>,
+                                before: &StyleSnapshot,
+                                now: &StyleSnapshot|
+     -> (FxHashSet<String>, Option<StyleSnapshot>) {
+        if active_nodes.is_empty() {
+            return (FxHashSet::default(), None);
+        }
+        let mut has_anc = false;
+        let mut walk = if pseudo.is_some() {
+            Some(el)
+        } else {
+            pyro_dom::style::flat_tree_parent_element_id(dom, el)
+        };
+        while let Some(anc) = walk {
+            if active_nodes.contains(&anc) {
+                has_anc = true;
+                break;
+            }
+            walk = pyro_dom::style::flat_tree_parent_element_id(dom, anc);
+        }
+        if !has_anc && !root_el.is_some_and(|r| r != el && active_nodes.contains(&r)) {
+            return (FxHashSet::default(), None);
+        }
+        let inherits_both = |s_before: &StyleSnapshot, s_now: &StyleSnapshot, prop: &str| {
+            pyro_dom::animation::is_inherited_longhand(s_before, prop)
+                && pyro_dom::animation::is_inherited_longhand(s_now, prop)
+        };
+        let find_inherited_anc = |prop: &str| -> Option<NodeId> {
+            if !inherits_both(before, now, prop) {
+                return None;
+            }
+            let mut cur_el = el;
+            let mut cur_pseudo = pseudo;
+            loop {
+                let next_el = match cur_pseudo {
+                    Some(_) => cur_el,
+                    None => pyro_dom::style::flat_tree_parent_element_id(dom, cur_el)?,
+                };
+                if active_nodes.contains(&next_el) && anc_before_style(starting, before_nodes, next_el, prop).is_some() {
+                    return Some(next_el);
+                }
+                let next_now = style.stylo_style(dom, next_el)?;
+                let next_before = before_nodes.get(&next_el).unwrap_or(&next_now);
+                if !inherits_both(next_before, &next_now, prop) {
+                    return None;
+                }
+                cur_el = next_el;
+                cur_pseudo = None;
+            }
+        };
+        let mut suppressed = FxHashSet::default();
+        let mut anc_walk = if pseudo.is_some() {
+            Some(el)
+        } else {
+            pyro_dom::style::flat_tree_parent_element_id(dom, el)
+        };
+        while let Some(anc) = anc_walk {
+            if active_nodes.contains(&anc) {
+                for t in starting.timelines.iter() {
+                    if t.el == anc && t.pseudo.is_none() && !suppressed.contains(&t.name) && find_inherited_anc(&t.name).is_some() {
+                        suppressed.insert(t.name.clone());
+                    }
+                }
+                for t in state.transitions.borrow().iter() {
+                    if t.el == anc
+                        && t.pseudo.is_none()
+                        && t.live.get()
+                        && !t.ended.get()
+                        && !starting.ended.contains(&t.id)
+                        && !suppressed.contains(&t.name)
+                        && find_inherited_anc(&t.name).is_some()
+                    {
+                        suppressed.insert(t.name.clone());
+                    }
+                }
+            }
+            anc_walk = pyro_dom::style::flat_tree_parent_element_id(dom, anc);
+        }
+        let resampled = if pyro_dom::animation::uses_font_relative_units(now) {
+            let size = find_inherited_anc("font-size").and_then(|anc| anc_before_style(starting, before_nodes, anc, "font-size"));
+            let line = find_inherited_anc("line-height").and_then(|anc| anc_before_style(starting, before_nodes, anc, "line-height"));
+            let root_size = root_el
+                .filter(|r| *r != el && active_nodes.contains(r))
+                .and_then(|r| anc_before_style(starting, before_nodes, r, "font-size"));
+            if size.is_some() || line.is_some() || root_size.is_some() {
+                style.resampled_font_style(dom, el, pseudo, size.as_deref(), line.as_deref(), root_size.as_deref())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (suppressed, resampled)
+    };
+
     for (el, pseudo, before, now) in changes {
         // Connected elements only (includes shadow trees whose rules `TimingRules` indexes).
         if !dom.is_connected(el).unwrap_or(false) {
@@ -1414,61 +1827,133 @@ fn transitions_from_changes(
         if let Some(pseudo) = pseudo {
             let generates = pyro_dom::timing::generates_pseudo_box_for;
             if generates(pseudo, &before) && generates(pseudo, &now) && !displays_none_or_hidden(dom, style, el) {
-                start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &before, &now, now_ms, &mut starting);
+                let (suppressed, resampled) = ancestor_suppression(&starting, &active_nodes, &before_nodes, el, Some(pseudo), &before, &now);
+                start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &before, &now, now_ms, &suppressed, resampled.as_ref(), &mut starting);
             }
             continue;
         }
+        let (before, now) = if !displays_none(&now) {
+            if let Some(try_now) = style.rendered_try_style(el) {
+                try_handled.insert(el);
+                let prev_try = state.try_style_before.borrow_mut().insert(el, try_now.clone());
+                (prev_try.unwrap_or(before), try_now)
+            } else if let Some(prev_try) = state.try_style_before.borrow_mut().remove(&el) {
+                try_handled.insert(el);
+                (prev_try, now)
+            } else {
+                (before, now)
+            }
+        } else {
+            state.try_style_before.borrow_mut().remove(&el);
+            (before, now)
+        };
         let (before, now) = anchor_px_styles(style, el, before, now, evals.remove(&el));
-        let (was_none, is_none) = (displays_none(&before), displays_none(&now));
+        before_nodes.insert(el, before.clone());
+        let picker_hidden = enclosing_select_picker(dom, el).map(|select| {
+            let was = state
+                .picker_before
+                .borrow()
+                .get(&select)
+                .is_none_or(|p| !pyro_dom::timing::generates_pseudo_box_for(PseudoElement::PickerSelect, p));
+            let now_style = style.pseudo_style(dom, select, PseudoElement::PickerSelect, false);
+            let now = now_style.as_ref().is_none_or(|p| {
+                !pyro_dom::timing::generates_pseudo_box_for(PseudoElement::PickerSelect, p)
+                    && !transitions_display_for(dom, style, &rules, select, Some(PseudoElement::PickerSelect), p)
+            });
+            (was, now)
+        });
+        let (was_none, is_none) = (
+            displays_none(&before) || picker_hidden.is_some_and(|(w, _)| w),
+            displays_none(&now) || picker_hidden.is_some_and(|(_, n)| n),
+        );
+        let prev_len = starting.timelines.len();
         if !was_none && !is_none {
+            let (suppressed, resampled) = ancestor_suppression(&starting, &active_nodes, &before_nodes, el, None, &before, &now);
+            start_transitions_of(state, dom, style, &rules, el, None, &before, &now, now_ms, &suppressed, resampled.as_ref(), &mut starting);
+        } else if !was_none && is_none && transitions_display(dom, style, &rules, el, &now) {
+            // A box going `display: none` with a discrete `display` transition stays rendered while it
+            // runs (css-display-4 §2.1, `transition-behavior: allow-discrete`): its transitions start.
+            // (One without its own `display` change, inside such a box, has no rendered box to animate.)
             start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
-            continue;
-        }
-        // A box going `display: none` with a discrete `display` transition stays rendered while it
-        // runs (css-display-4 §2.1, `transition-behavior: allow-discrete`): its transitions start.
-        // (One without its own `display` change, inside such a box, has no rendered box to animate.)
-        if !was_none && is_none && transitions_display(dom, style, &rules, el, &now) {
-            start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
-            continue;
-        }
-        // `display: none` at either style change event: not rendered then, so
-        // no transitions (and no before-change style once shown), unless the
-        // engine's `display: none` is Chrome's `content-visibility: hidden`
-        // (a closed `<details>`'s content, `hidden=until-found`), which keeps
-        // the style.
-        let content = is_none && hides_content(dom, el);
-        let was_content = was_none && !is_none && state.hidden_roots.borrow_mut().remove(&el);
-        if content {
-            keep_hidden_content(state, dom, style, &rules, el);
-        } else if is_none {
-            drop_hidden_content(state, dom, el);
-            if !was_none {
-                hidden.insert(el);
+        } else {
+            // `display: none` at either style change event: not rendered then, so
+            // no transitions (and no before-change style once shown), unless the
+            // engine's `display: none` is Chrome's `content-visibility: hidden`
+            // (a closed `<details>`'s content, `hidden=until-found`), which keeps
+            // the style.
+            let content = is_none && hides_content(dom, el);
+            let was_content = was_none && !is_none && state.hidden_roots.borrow_mut().remove(&el);
+            if content {
+                keep_hidden_content(state, dom, style, &rules, el);
+            } else if is_none {
+                drop_hidden_content(state, dom, el);
+                if !was_none {
+                    hidden.insert(el);
+                }
             }
-        }
-        if was_content {
-            reveal_hidden_content(state, dom, style, &rules, el, now_ms, &mut starting);
-        }
-        if (content || !is_none) && (was_content || content || !was_none) {
-            start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
-        } else if was_none && !is_none && !was_content {
-            // Shown from `display: none`: no before-change style, but its starting style
-            // (`@starting-style`) stands for one (css-transitions-2 §3.2).
-            if let Some(start) = style.starting_style(dom, el) {
-                start_transitions(state, dom, style, &rules, el, &start, &now, now_ms, &mut starting);
+            if was_content {
+                reveal_hidden_content(state, dom, style, &rules, el, now_ms, &mut starting);
             }
-            // (Its `::before` and `::after` too: their own starting styles, as they come to
-            // generate a box with it.)
-            if !is_none {
-                for pseudo in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
-                    let (Some(start), Some(now)) = (style.pseudo_starting_style(dom, el, pseudo), style.pseudo_style(dom, el, pseudo, false)) else {
-                        continue;
-                    };
-                    let generates = pyro_dom::timing::generates_pseudo_box_for;
-                    if generates(pseudo, &start) && generates(pseudo, &now) && !displays_none_or_hidden(dom, style, el) {
-                        start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &start, &now, now_ms, &mut starting);
+            if (content || !is_none) && (was_content || content || !was_none) {
+                let (suppressed, resampled) = ancestor_suppression(&starting, &active_nodes, &before_nodes, el, None, &before, &now);
+                start_transitions_of(state, dom, style, &rules, el, None, &before, &now, now_ms, &suppressed, resampled.as_ref(), &mut starting);
+            } else if was_none && !is_none && !was_content {
+                newly_shown.insert(el);
+                // Shown from `display: none`: no before-change style, but its starting style
+                // (`@starting-style`) stands for one (css-transitions-2 §3.2).
+                if let Some(start) = style.starting_style(dom, el) {
+                    let (suppressed, resampled) = ancestor_suppression(&starting, &active_nodes, &before_nodes, el, None, &start, &now);
+                    start_transitions_of(state, dom, style, &rules, el, None, &start, &now, now_ms, &suppressed, resampled.as_ref(), &mut starting);
+                }
+                // (Its `::before` and `::after` too: their own starting styles, as they come to
+                // generate a box with it.)
+                if !is_none {
+                    for pseudo in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
+                        let (Some(start), Some(now)) = (style.pseudo_starting_style(dom, el, pseudo), style.pseudo_style(dom, el, pseudo, false)) else {
+                            continue;
+                        };
+                        let generates = pyro_dom::timing::generates_pseudo_box_for;
+                        if generates(pseudo, &start) && generates(pseudo, &now) && !displays_none_or_hidden(dom, style, el) {
+                            let (suppressed, resampled) = ancestor_suppression(&starting, &active_nodes, &before_nodes, el, Some(pseudo), &start, &now);
+                            start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &start, &now, now_ms, &suppressed, resampled.as_ref(), &mut starting);
+                        }
                     }
                 }
+            }
+        }
+        if starting.timelines.len() > prev_len {
+            active_nodes.insert(el);
+        }
+    }
+    if has_try {
+        let mut seen = FxHashSet::default();
+        let tracked: Vec<NodeId> = state.try_style_before.borrow().keys().copied().collect();
+        for el in try_nodes.into_iter().chain(tracked) {
+            if !seen.insert(el) || try_handled.contains(&el) {
+                continue;
+            }
+            if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
+                state.try_style_before.borrow_mut().remove(&el);
+                continue;
+            }
+            let Some(primary) = style.stylo_style(dom, el) else {
+                state.try_style_before.borrow_mut().remove(&el);
+                continue;
+            };
+            if let Some(try_now) = style.rendered_try_style(el) {
+                let prev = state.try_style_before.borrow_mut().insert(el, try_now.clone());
+                let eff_before = if let Some(p) = prev {
+                    p
+                } else if !newly_shown.contains(&el) {
+                    primary
+                } else {
+                    continue;
+                };
+                let (before, now) = anchor_px_styles(style, el, eff_before, try_now, evals.remove(&el));
+                start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
+            } else if let Some(prev) = state.try_style_before.borrow_mut().remove(&el) {
+                let (before, now) = anchor_px_styles(style, el, prev, primary, evals.remove(&el));
+                start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
             }
         }
     }
@@ -1488,7 +1973,17 @@ fn transitions_from_changes(
     }
     if has_marker_rules {
         let generates = pyro_dom::timing::generates_pseudo_box_for;
-        for el in rules.marker_candidates(dom, style.document()) {
+        let mut seen = FxHashSet::default();
+        let tracked: Vec<NodeId> = state.marker_before.borrow().keys().copied().collect();
+        for el in rules
+            .marker_candidates(dom, style.document())
+            .into_iter()
+            .chain(tracked)
+            .chain(before_nodes.keys().copied())
+        {
+            if !seen.insert(el) {
+                continue;
+            }
             if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
                 state.marker_before.borrow_mut().remove(&el);
                 continue;
@@ -1500,8 +1995,9 @@ fn transitions_from_changes(
             let prev = state.marker_before.borrow_mut().insert(el, m_now.clone());
             if let Some(m_before) = prev {
                 if generates(PseudoElement::Marker, &m_before) && generates(PseudoElement::Marker, &m_now) {
+                    let empty = FxHashSet::default();
                     start_transitions_of(
-                        state, dom, style, &rules, el, Some(PseudoElement::Marker), &m_before, &m_now, now_ms, &mut starting,
+                        state, dom, style, &rules, el, Some(PseudoElement::Marker), &m_before, &m_now, now_ms, &empty, None, &mut starting,
                     );
                 }
             }
@@ -1524,24 +2020,76 @@ fn transitions_from_changes(
                 continue;
             };
             let prev = state.picker_before.borrow_mut().insert(el, p_now.clone());
-            if let Some(p_before) = prev {
-                if generates(PseudoElement::PickerSelect, &p_before)
-                    && (generates(PseudoElement::PickerSelect, &p_now)
-                        || transitions_display_for(dom, style, &rules, el, Some(PseudoElement::PickerSelect), &p_now))
+            let now_shown = generates(PseudoElement::PickerSelect, &p_now);
+            let before = match prev {
+                Some(p_before)
+                    if generates(PseudoElement::PickerSelect, &p_before)
+                        && (now_shown
+                            || transitions_display_for(dom, style, &rules, el, Some(PseudoElement::PickerSelect), &p_now)) =>
                 {
-                    start_transitions_of(
-                        state,
-                        dom,
-                        style,
-                        &rules,
-                        el,
-                        Some(PseudoElement::PickerSelect),
-                        &p_before,
-                        &p_now,
-                        now_ms,
-                        &mut starting,
-                    );
+                    Some(p_before)
                 }
+                _ if now_shown => style
+                    .pseudo_starting_style(dom, el, PseudoElement::PickerSelect)
+                    .filter(|start| generates(PseudoElement::PickerSelect, start)),
+                _ => None,
+            };
+            if let Some(p_before) = before {
+                let empty = FxHashSet::default();
+                start_transitions_of(
+                    state,
+                    dom,
+                    style,
+                    &rules,
+                    el,
+                    Some(PseudoElement::PickerSelect),
+                    &p_before,
+                    &p_now,
+                    now_ms,
+                    &empty,
+                    None,
+                    &mut starting,
+                );
+            }
+        }
+    }
+    if has_backdrop_rules {
+        let mut seen = FxHashSet::default();
+        let tracked: Vec<NodeId> = state.backdrop_before.borrow().keys().copied().collect();
+        for el in dom.top_layer().iter().copied().chain(tracked) {
+            if !seen.insert(el) {
+                continue;
+            }
+            if !dom.is_connected(el).unwrap_or(false)
+                || !dom.in_top_layer(el)
+                || hidden.contains(&el)
+                || displays_none_or_hidden(dom, style, el)
+            {
+                state.backdrop_before.borrow_mut().remove(&el);
+                continue;
+            }
+            let Some(b_now) = style.pseudo_style(dom, el, PseudoElement::Backdrop, true) else {
+                state.backdrop_before.borrow_mut().remove(&el);
+                continue;
+            };
+            let prev = state.backdrop_before.borrow_mut().insert(el, b_now.clone());
+            let before = prev.or_else(|| style.pseudo_starting_style(dom, el, PseudoElement::Backdrop));
+            if let Some(b_before) = before {
+                let empty = FxHashSet::default();
+                start_transitions_of(
+                    state,
+                    dom,
+                    style,
+                    &rules,
+                    el,
+                    Some(PseudoElement::Backdrop),
+                    &b_before,
+                    &b_now,
+                    now_ms,
+                    &empty,
+                    None,
+                    &mut starting,
+                );
             }
         }
     }
@@ -1676,9 +2224,17 @@ fn cancel_orphaned_transitions(
                         return false;
                     }
                 }
+                if pseudo == PseudoElement::Backdrop
+                    && (!dom.is_alive(transition.el)
+                        || !dom.is_connected(transition.el).unwrap_or(false)
+                        || !dom.in_top_layer(transition.el)
+                        || displays_none_or_hidden(dom, style, transition.el))
+                {
+                    return true;
+                }
                 dom.is_alive(transition.el)
                     && style
-                        .pseudo_style(dom, transition.el, pseudo, false)
+                        .pseudo_style(dom, transition.el, pseudo, pseudo == PseudoElement::Backdrop)
                         .is_none_or(|s| !pyro_dom::timing::generates_pseudo_box_for(pseudo, &s))
             });
         if !gone && !pseudo_gone {
@@ -1787,9 +2343,11 @@ fn keep_hidden_content(
     state.hidden_roots.borrow_mut().insert(root);
     let Ok(descendants) = dom.descendants(root) else { return };
     let mut kept = state.hidden_content.borrow_mut();
+    let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+    let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = rules.has_containers().then_some(&ccheck);
     for d in descendants.filter(|d| *d != root) {
         let style_of = |e: NodeId| style.stylo_style(dom, e);
-        if kept.contains_key(&d) || dom.element(d).is_err() || rules.element(dom, d, &style_of).transitions.is_empty() {
+        if kept.contains_key(&d) || dom.element(d).is_err() || rules.element_in(dom, d, &style_of, container_fn).transitions.is_empty() {
             continue;
         }
         if let Some(snapshot) = style.stylo_style(dom, d) {
@@ -1831,9 +2389,11 @@ fn style_read_hidden_content(state: &State, dom: &pyro_dom::Dom, style: &pyro_do
         return;
     }
     let style_of = |e: NodeId| style.stylo_style(dom, e);
+    let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+    let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = rules.has_containers().then_some(&ccheck);
     if el == top
         || state.hidden_content.borrow().contains_key(&el)
-        || rules.element(dom, el, &style_of).transitions.is_empty()
+        || rules.element_in(dom, el, &style_of, container_fn).transitions.is_empty()
     {
         return;
     }
@@ -2046,7 +2606,8 @@ fn start_transitions(
     now_ms: f64,
     starting: &mut Starting,
 ) {
-    start_transitions_of(state, dom, style, rules, el, None, before, now, now_ms, starting);
+    let empty = FxHashSet::default();
+    start_transitions_of(state, dom, style, rules, el, None, before, now, now_ms, &empty, None, starting);
 }
 
 /// [`start_transitions`] of `el`'s `pseudo` (`None`: of `el`).
@@ -2061,6 +2622,8 @@ fn start_transitions_of(
     before: &StyleSnapshot,
     now: &StyleSnapshot,
     now_ms: f64,
+    suppressed: &FxHashSet<String>,
+    resampled: Option<&StyleSnapshot>,
     starting: &mut Starting,
 ) {
     if StyleSnapshot::ptr_eq(before, now) {
@@ -2069,8 +2632,10 @@ fn start_transitions_of(
     // The after-change style's custom properties resolve `var()` (a pseudo-element's: the
     // element's).
     let style_of = |e: NodeId| if e == el && pseudo.is_none() { Some(now.clone()) } else { style.stylo_style(dom, e) };
+    let ccheck = |id: NodeId, cond: &str| style.container_matches(id, cond);
+    let container_fn: Option<&dyn Fn(NodeId, &str) -> bool> = rules.has_containers().then_some(&ccheck);
     let ElementTiming { transitions, transition_properties, transition_claims, .. } =
-        rules.element_for(dom, el, pseudo, &style_of);
+        rules.element_for_in(dom, el, pseudo, &style_of, container_fn);
     if !state.transitions.borrow().is_empty() {
         if let Some(properties) = transition_properties {
             starting.changed.insert((el, pseudo), (now.clone(), properties));
@@ -2098,6 +2663,11 @@ fn start_transitions_of(
                 continue;
             }
             started.push(longhand.to_owned());
+            if suppressed.contains(longhand)
+                || resampled.is_some_and(|r| pyro_dom::animation::same_computed_value(longhand, before, r))
+            {
+                continue;
+            }
             // A property a CSS or script animation drives does not
             // transition: its value changes with the animation's.
             if crate::animation_frame::animates(state, rules, el, pseudo, longhand, now_ms) {
@@ -2107,9 +2677,11 @@ fn start_transitions_of(
             // current value, and none starts when that already is the after-change value (the
             // running one is canceled; css-transitions-1 §3).
             let mut from = before.clone();
-            if let Some((id, sample)) = interrupted_value(state, el, pseudo, longhand, now_ms, style.app_units_per_device_pixel()) {
+            if let Some((id, sample)) = interrupted_value(state, dom, style, el, pseudo, longhand, before, now, now_ms) {
                 if pyro_dom::animation::same_computed_value(longhand, &sample, now) {
-                    starting.ended.insert(id);
+                    if let Some(id) = id {
+                        starting.ended.insert(id);
+                    }
                     continue;
                 }
                 from = sample;
@@ -2146,9 +2718,14 @@ fn start_transitions_of(
                 duration_ms,
                 iterations: 1.0,
                 el,
+                connect_gen: dom.track_animated_node(el),
                 pseudo,
                 driven: false,
+                timeline_none: false,
                 snapshotted: Cell::new(true),
+                last_local_ms: Some(0.0),
+                canceled: false,
+                pending_script: None,
                 name: longhand.to_owned(),
                 live: Rc::new(Cell::new(true)),
                 ended: Rc::new(Cell::new(false)),
@@ -2180,7 +2757,7 @@ fn start_transitions_of(
                 step: step.map(|step| (timeline.progress.clone(), step)),
                 run: Some(timeline.id),
             };
-            starting.events.push(event("transitionrun", 0.0, 0.0, None));
+            starting.events.push(event("transitionrun", 0.0, (-delay).max(0.0), None));
             starting.events.push(event("transitionstart", delay, (-delay).max(0.0), Some(1)));
             starting.events.push(event("transitionend", delay + duration, duration, Some(ENDED)));
             starting.timelines.push(timeline);
@@ -2250,25 +2827,57 @@ fn reversed_portion(
 /// The running transition of `el`'s `pseudo`'s `longhand` that a new one interrupts and its
 /// current value (`au_per_dev_px`: the engine's device pixel), when that value is the transition's
 /// own ([`crate::animation_frame::interrupted_transition`]).
+#[allow(clippy::too_many_arguments)]
 fn interrupted_value(
     state: &State,
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
     el: NodeId,
     pseudo: Option<PseudoElement>,
     longhand: &str,
+    before: &StyleSnapshot,
+    now: &StyleSnapshot,
     now_ms: f64,
-    au_per_dev_px: i32,
-) -> Option<(u64, StyleSnapshot)> {
+) -> Option<(Option<u64>, StyleSnapshot)> {
     let running = state.transitions.try_borrow().ok()?;
     let known = running.iter().find(|t| {
         t.el == el && t.pseudo == pseudo && t.name == longhand && t.live.get() && !t.ended.get()
-    })?;
+    });
+    if let Some(effects) = crate::animation_frame::replaced_transition_effects(
+        state,
+        &running,
+        el,
+        pseudo,
+        now_ms,
+        None,
+        style,
+        dom,
+        false,
+    ) {
+        let cascaded = style.cascade_transition_effects(el, pseudo, before, &effects)?;
+        if pyro_dom::animation::same_computed_value(longhand, before, &cascaded) {
+            return None;
+        }
+        return Some((known.map(|t| t.id), cascaded));
+    }
+    let known = known?;
     let (from, to) = known.styles.as_ref()?;
+    if pyro_dom::animation::physical_property(longhand, to)
+        != pyro_dom::animation::physical_property(longhand, now)
+    {
+        return None;
+    }
     let (portion, original) = crate::animation_frame::interrupted_transition(state, known, now_ms)?;
     if !original {
         return None;
     }
+    let au_per_dev_px = style.app_units_per_device_pixel();
     match pyro_dom::animation::transition_value(longhand, from, to, portion, false, Some("linear"), au_per_dev_px)? {
-        pyro_dom::animation::TransitionValue::Style(sample) => Some((known.id, sample)),
+        pyro_dom::animation::TransitionValue::Style(sample) => Some((Some(known.id), sample)),
+        _ if longhand.starts_with("--") => {
+            pyro_dom::animation::custom_transition_sample(longhand, from, to, portion)
+                .map(|sample| (Some(known.id), sample))
+        },
         _ => None,
     }
 }
@@ -2283,9 +2892,10 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
         Ok(dom) => (dom.has_animation_listeners(), dom.has_transition_listeners()),
         Err(_) => (true, true),
     };
+    let listed = page.animation_events.listed.get();
     for event in planned {
         let heard = if event.transition { transition_heard } else { animation_heard };
-        if !heard && !(event.transition && !event.after.is_zero()) {
+        if !heard && !listed && !(event.transition && !event.after.is_zero()) {
             continue;
         }
         let delay = event.after;
@@ -2314,7 +2924,15 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
 /// transition's update callback is done (a transition ends its suppression at 4 s at the latest);
 /// events held back keep the order they were planned in (equal delays run in order).
 fn deliver(page: &Rc<PageDom>, event: Planned) {
-    if page.is_disposed() || !page.view_transition_suppressed() {
+    let skipped = !matches!(event.ty, "transitioncancel" | "animationcancel")
+        && event.live.get()
+        && !event.epoch.as_ref().is_some_and(|e| !e.get())
+        && page.dom.try_borrow().is_ok_and(|dom| {
+            dom.is_alive(event.el)
+                && dom.is_connected(event.el).unwrap_or(false)
+                && page.try_layout().is_some_and(|l| l.style().in_ancestors_skipped_contents(&dom, event.el))
+        });
+    if page.is_disposed() || (!page.view_transition_suppressed() && !skipped) {
         fire(page, &event);
         return;
     }
@@ -2368,6 +2986,9 @@ fn fire(page: &Rc<PageDom>, event: &Planned) {
         fields.pseudo_element = event.pseudo.to_owned();
         fields.css_run = event.run;
     }
+    if let Some(run_id) = event.run {
+        crate::animations::before_css_event(page, run_id, event.ty);
+    }
     crate::target::fire_at_node(page, event.el, &ev);
 }
 
@@ -2403,12 +3024,27 @@ fn pseudo_name(pseudo: Option<PseudoElement>) -> &'static str {
         Some(PseudoElement::After) => "::after",
         Some(PseudoElement::Marker) => "::marker",
         Some(PseudoElement::PickerSelect) => "::picker(select)",
+        Some(PseudoElement::Backdrop) => "::backdrop",
+        Some(PseudoElement::FirstLetter) => "::first-letter",
+        Some(PseudoElement::FirstLine) => "::first-line",
     }
 }
 
 /// Whether `el` is not rendered (`display: none` or no style): its pseudo-elements have no boxes.
 fn displays_none_or_hidden(dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine, el: NodeId) -> bool {
     style.stylo_style(dom, el).is_none_or(|s| displays_none(&s))
+}
+
+/// The enclosing `<select>` whose `::picker(select)` wraps `el` (a non-invoker descendant).
+fn enclosing_select_picker(dom: &pyro_dom::Dom, el: NodeId) -> Option<NodeId> {
+    let mut cur = pyro_dom::style::flat_tree_parent_element_id(dom, el);
+    while let Some(anc) = cur {
+        if dom.is_select_dropdown_box(anc) && !dom.is_select_invoker_descendant(anc, el) {
+            return Some(anc);
+        }
+        cur = pyro_dom::style::flat_tree_parent_element_id(dom, anc);
+    }
+    None
 }
 
 /// The style of an animation's target: the element's, or its `pseudo`'s.
@@ -2426,4 +3062,8 @@ fn style_of_target(
 
 fn timeline_driven_now(style: &Option<StyleSnapshot>, index: usize) -> bool {
     style.as_ref().is_some_and(|s| pyro_dom::timing::timeline_driven(s, index))
+}
+
+fn timeline_none_now(style: &Option<StyleSnapshot>, index: usize) -> bool {
+    style.as_ref().is_some_and(|s| pyro_dom::timing::timeline_text(s, index) == "none")
 }

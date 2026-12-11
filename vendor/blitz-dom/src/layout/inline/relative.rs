@@ -152,7 +152,12 @@ impl BaseDocument {
     }
 
     pub fn inline_span_offset(&self, node_id: NodeId, root_id: NodeId, include_sticky: bool) -> (f32, f32) {
-        let layout = self.nodes[root_id].unrounded_layout();
+        let mut cb_id = root_id;
+        while self.nodes[cb_id].is_anonymous() {
+            let Some(parent) = self.nodes[cb_id].parent else { break };
+            cb_id = parent;
+        }
+        let layout = self.nodes[cb_id].unrounded_layout();
         let cb = taffy::Size {
             width: layout.size.width - layout.border.left - layout.border.right - layout.padding.left - layout.padding.right,
             height: layout.size.height - layout.border.top - layout.border.bottom - layout.padding.top - layout.padding.bottom,

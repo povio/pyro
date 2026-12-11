@@ -80,10 +80,11 @@ impl Dom {
     }
 
     /// pyro: replaces the synced `:target-current` / `:target-before` / `:target-after` states of
-    /// `scroll-target-group: auto` links from the layout engine.
-    pub fn set_scroll_target_states(&self, states: impl IntoIterator<Item = (NodeId, u8)>) {
+    /// `scroll-target-group: auto` links in `doc` from the layout engine, leaving other documents on
+    /// this shared `Dom` untouched.
+    pub fn set_scroll_target_states(&self, doc: NodeId, states: impl IntoIterator<Item = (NodeId, u8)>) {
         let mut map = self.scroll_target_states.borrow_mut();
-        map.clear();
+        map.retain(|&id, _| self.node_document(id).ok().is_some_and(|d| d != doc));
         map.extend(states);
     }
 

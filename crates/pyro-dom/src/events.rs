@@ -387,6 +387,11 @@ impl Dom {
     }
 
     /// Records listener-bearing nodes in a newly connected subtree.
+    #[inline]
+    pub(crate) fn has_any_listeners(&self) -> bool {
+        !self.events.map.is_empty() || !self.events.pin_on_connect.is_empty()
+    }
+
     pub(crate) fn note_connected_listeners(&mut self, root: u32) {
         if self.events.map.is_empty() && self.events.pin_on_connect.is_empty() {
             return;

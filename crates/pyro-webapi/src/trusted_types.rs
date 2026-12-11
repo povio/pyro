@@ -168,12 +168,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     natives.set_atom("createParserOptions", create_options.value())?;
     // A violation's report delivery (csp_report), after its event: the violated policy's
     // `report-uri` (not a `<meta>` policy's) or `report-to`. Args: policy text, report-only,
-    // from a `<meta>`, directive, blocked, sample. Workers send none yet
-    // (their report delivery belongs with the worker CSP hooks).
+    // from a `<meta>`, directive, blocked, sample.
     let deliver = s.function("deliverReport", |s, _this, a| {
-        if crate::worker_scope::is_worker(s) {
-            return Ok(s.undefined());
-        }
         if let Ok(page) = crate::target::page_of(s) {
             let text = |i: usize| crate::util::dom_string(a.get(i));
             let violation = crate::csp_report::Violation {
@@ -203,6 +199,17 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&crate::csp_report::strip_url_for_report(&url)))
     })?;
     natives.set_atom("documentURI", document_uri.value())?;
+    let normalize_html = s.function("normalizeHtml", |s, _this, a| {
+        let input = crate::util::dom_string(a.get(0))?;
+        let mut dom = pyro_dom::Dom::new();
+        let doc = dom.create_document(pyro_dom::DocumentKind::Html, "about:blank");
+        let div = dom.create_element(doc, "div").map_err(crate::util::dom_err)?;
+        let frag = pyro_dom::parse::parse_setter_fragment(&mut dom, div, &input)
+            .map_err(crate::util::dom_err)?;
+        dom.append_child(div, frag).map_err(crate::util::dom_err)?;
+        Ok(s.string(&dom.inner_html(div).map_err(crate::util::dom_err)?))
+    })?;
+    natives.set_atom("normalizeHtml", normalize_html.value())?;
     // eval and Function through hooks made here (patched JSC 0035), and the document's enforcement for them: the
     // verdict is computed natively ([`can_compile`]), the engine calls these functions, no script is involved.
     let install = s.function("installCompileHooks", |s, _this, a| {
@@ -222,6 +229,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                             return Err(eval_refused(s, eval_error.as_ref()));
                         }
                     }
+                    crate::csp::note_eval_source_url(s, &text);
                     s.string(&text)
                 }
                 None => s.null(),
@@ -232,7 +240,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let code = crate::util::dom_string(a.get(1))?;
             let rest: Vec<Value<'_>> = a.iter().skip(2).collect();
             let Ok(page) = crate::target::page_of(s) else { return Ok(s.boolean(true)) };
-            Ok(s.boolean(can_compile(s, &page, &kind, &code, &rest)?))
+            let allowed = can_compile(s, &page, &kind, &code, &rest)?;
+            if allowed && (kind == "eval" || kind == "function") {
+                crate::csp::note_eval_source_url(s, &code);
+            }
+            Ok(s.boolean(allowed))
         })?;
         s.set_compile_strings_hooks(code_for_eval, can_compile_fn);
         if let Ok(page) = crate::target::page_of(s) {
@@ -404,11 +416,20 @@ pub fn javascript_url_script(s: &Scope<'_>, page: &Rc<PageDom>, source: &str) ->
             Some(script)
         }
         Err(e) => {
-            // A policy that throws reports its exception; a missing one is a violation only.
-            if !matches!(e, JsError::Type(_)) {
-                s.report_exception(&e);
+            if matches!(e, JsError::Type(_)) {
+                None
+            } else {
+                // Trusted Types pre-navigation check: a throwing default policy produces a violation
+                // without rethrowing; an enforced policy blocks, a report-only one runs the script.
+                match sink_violation(s, page, "Location href", source) {
+                    Ok(true) => None,
+                    Ok(false) => Some(source.to_owned()),
+                    Err(err) => {
+                        s.report_exception(&err);
+                        None
+                    }
+                }
             }
-            None
         }
     }
 }
@@ -432,7 +453,6 @@ pub fn script_source(s: &Scope<'_>, page: &Rc<PageDom>, el: pyro_dom::NodeId, te
     match compliant_string_in(s, page, doc, Kind::Script, s.string(text), sink, false) {
         Ok(script) => Some(script),
         Err(e) => {
-            // A policy that throws reports its exception; a missing one is a violation only.
             if !matches!(e, JsError::Type(_)) {
                 s.report_exception(&e);
             }

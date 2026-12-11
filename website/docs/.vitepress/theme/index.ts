@@ -4,12 +4,14 @@ import type { Theme } from 'vitepress';
 import { h } from 'vue';
 import PyroPanda from './PyroPanda.vue';
 import WptStatus from './WptStatus.vue';
+import BenchmarksDashboard from './BenchmarksDashboard.vue';
 import './custom.css';
 
 export default {
   extends: DefaultTheme,
   enhanceApp({ app }) {
     app.component('WptStatus', WptStatus);
+    app.component('BenchmarksDashboard', BenchmarksDashboard);
   },
   Layout: () => {
     const route = useRoute();

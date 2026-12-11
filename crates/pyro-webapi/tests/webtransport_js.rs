@@ -61,7 +61,7 @@ fn nothing_is_accepted_while_streams_wait_in_the_queue() {
 }
 
 #[test]
-fn the_datagram_buffer_options_are_limited_to_65536() {
+fn the_datagram_buffer_options_report_what_was_set_but_hold_65536_datagrams() {
     let env = connected();
     let shown = env.eval(
         r#"const d = t.datagrams; const out = [];
@@ -71,8 +71,9 @@ fn the_datagram_buffer_options_are_limited_to_65536() {
         }
         out.join(' ')"#,
     );
-    // 2^32 wraps to 0 (WebIDL unsigned long), and 0 is raised to 1; -1 wraps to 2^32 - 1.
-    assert_eq!(shown, "65536/65536 1/1 65536/65536 65536/65536 5/5 1/1 65536/65536");
+    // The getters report the value (an unsigned long of at least 1): 2^32 wraps to 0, which is raised to 1; -1 wraps to
+    // 2^32 - 1. The queues are what the engine bounds, below.
+    assert_eq!(shown, "4294967295/4294967295 1/1 65537/65537 65536/65536 5/5 1/1 4294967295/4294967295");
     // A flood of 70,000 datagrams with the largest value the page can ask for keeps 65,536 of them.
     env.eval(
         r#"t.datagrams.incomingMaxBufferedDatagrams = 4294967295;

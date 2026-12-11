@@ -148,7 +148,7 @@ fn eval_in_profile(port: u16, profile: usize, expression: &str) -> Value {
 
 #[test]
 fn connections_are_forks_of_the_booted_app() {
-    if !pyro_js::Capabilities::detect().fork {
+    if !pyro_cdp::fork::supported() {
         eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
         return;
     }
@@ -276,6 +276,7 @@ fn connections_are_forks_of_the_booted_app() {
 /// The template starts with fork mode's JavaScriptCore defaults (a 12 MB JIT
 /// pool, JavaScriptCore's own heap growth) in place of the server's own
 /// defaults, and a value the user set wins.
+#[cfg(unix)]
 #[test]
 fn the_template_takes_the_fork_defaults_unless_the_user_set_them() {
     if !pyro_js::Capabilities::detect().fork {
@@ -319,6 +320,7 @@ fn the_template_takes_the_fork_defaults_unless_the_user_set_them() {
 /// The root template parses and compiles the static roots' module scripts
 /// before its first page. Its forks load them without parsing: after a
 /// navigation of their own, and a module no process had loaded before.
+#[cfg(unix)]
 #[test]
 fn forks_load_the_modules_the_template_compiled() {
     if !pyro_js::Capabilities::detect().fork || !pyro_js::Engine::has_module_precompile() {
@@ -500,7 +502,7 @@ fn settled_status(s: &mut TcpStream, id: &mut u64, profile: u64) -> Value {
 /// requests and every fork's, and is part of its definition.
 #[test]
 fn setup_failures_reach_the_clients_and_profiles_send_their_user_agent() {
-    if !pyro_js::Capabilities::detect().fork {
+    if !pyro_cdp::fork::supported() {
         eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
         return;
     }
@@ -695,7 +697,7 @@ fn gated_site() -> (std::net::SocketAddr, std::sync::Arc<Gates>) {
 /// out its own. Each stopped profile goes on when its own page does.
 #[test]
 fn profiles_boot_side_by_side_and_do_not_wait_for_each_other() {
-    if !pyro_js::Capabilities::detect().fork {
+    if !pyro_cdp::fork::supported() {
         eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
         return;
     }
@@ -751,6 +753,7 @@ fn profiles_boot_side_by_side_and_do_not_wait_for_each_other() {
 }
 
 /// Whether process `pid` is gone (reaped, not merely exited).
+#[cfg(unix)]
 fn process_gone(pid: i64) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     let failed = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0;
@@ -762,6 +765,7 @@ fn process_gone(pid: i64) -> bool {
 /// (`PYRO_FORK_STATS`, `"e":"exit"`) and whether it tore its pages and engine
 /// down first; no template or spare is left. Returns each template's
 /// `teardown`.
+#[cfg(unix)]
 fn templates_end_with_their_server(fast_exit: Option<&str>) -> Vec<Value> {
     let (site, _) = recording_site();
     let tag = fast_exit.unwrap_or("default");
@@ -849,6 +853,7 @@ fn templates_end_with_their_server(fast_exit: Option<&str>) -> Vec<Value> {
 /// of a server that closed copied that memory first. Its spares and the
 /// templates forked from it end with it. `PYRO_FORK_FAST_EXIT=0` still tears
 /// down.
+#[cfg(unix)]
 #[test]
 fn templates_end_with_their_server_without_tearing_down() {
     if !pyro_js::Capabilities::detect().fork {
@@ -864,7 +869,7 @@ fn templates_end_with_their_server_without_tearing_down() {
 /// the frame's window and reads nothing of its document.
 #[test]
 fn a_prepared_page_with_a_shielded_frame_window_forks() {
-    if !pyro_js::Capabilities::detect().fork {
+    if !pyro_cdp::fork::supported() {
         eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
         return;
     }
@@ -922,7 +927,7 @@ fn eval_in_prepared_async(port: u16, url: &str, expression: &str) -> Value {
 /// without deadlocking.
 #[test]
 fn a_prepared_large_table_forks_and_screenshots_without_pre_fork_threads() {
-    if !pyro_js::Capabilities::detect().fork {
+    if !pyro_cdp::fork::supported() {
         eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
         return;
     }
@@ -978,4 +983,77 @@ fn a_prepared_large_table_forks_and_screenshots_without_pre_fork_threads() {
         !err_text.contains("threads alive at fork"),
         "unexpected pre-fork threads in template stderr:\n{err_text}"
     );
+}
+
+/// Once a template is booted (`ready == true`), it must stay frozen and never
+/// run page timers while sitting idle waiting for fork requests; otherwise
+/// long-lived SPA timers (like 5-minute query caches) fire inside the root
+/// template and stall fork dispatch.
+#[test]
+fn ready_template_does_not_fire_page_timers_while_idle() {
+    if !pyro_cdp::fork::supported() {
+        eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pyro-fork-idle-timers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Delay exceeds QUIET_WAIT (2s), so boot settles immediately and the timer
+    // remains pending when the template enters its ready state.
+    std::fs::write(
+        dir.join("index.html"),
+        "<!doctype html><title>timers</title><script>\
+         window.__firedAt = 0;\
+         setTimeout(() => { window.__firedAt = Date.now(); }, 2200);\
+         </script>",
+    )
+    .unwrap();
+
+    let port = free_port();
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_pyro"))
+            .args(["serve", "--port", &port.to_string(), "--fork", "--log-level", "warn"])
+            .arg("--static")
+            .arg(format!("http://app.test={}", dir.display()))
+            .args(["--prepare", "http://app.test/"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait for the template to finish booting.
+    assert_eq!(eval_in_prepared(port, "http://app.test/", "window.__firedAt"), json!(0));
+
+    // Wait past the 2200ms timer deadline while the ready template sits idle.
+    std::thread::sleep(Duration::from_millis(2500));
+    let before_fork_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // Acquire multiple forks so at least one is guaranteed to be forked after
+    // the timer deadline passed; none may observe the timer having fired inside
+    // the template during the idle window, while each child executes it once running.
+    for i in 0..3 {
+        let fired_at = eval_in_prepared(port, "http://app.test/", "window.__firedAt")
+            .as_f64()
+            .unwrap_or(-1.0) as i64;
+        assert!(
+            fired_at == 0 || fired_at >= before_fork_ms,
+            "fork {i}: template fired pending timer while idle (fired_at={fired_at}, before_fork_ms={before_fork_ms})"
+        );
+    }
+    let child_fired_at = eval_in_prepared_async(
+        port,
+        "http://app.test/",
+        "new Promise(r => setTimeout(() => r(window.__firedAt), 50))",
+    )
+    .as_f64()
+    .unwrap_or(-1.0) as i64;
+    assert!(
+        child_fired_at >= before_fork_ms,
+        "forked child should still execute the pending timer once running (fired_at={child_fired_at}, before_fork_ms={before_fork_ms})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -218,10 +218,11 @@ export default defineConfig({
       { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/' },
       {
         text: 'Docs',
-        activeMatch: '^/(guide|reference|status)/',
+        activeMatch: '^/(guide|reference|status|benchmarks)/',
         items: [
           { text: 'Guide', link: '/guide/introduction' },
           { text: 'Compare', link: '/guide/comparisons' },
+          { text: 'Benchmarks', link: '/benchmarks/overview' },
           { text: 'Reference', link: '/reference/cli' },
           { text: 'WPT Status', link: '/status/wpt.html' },
         ],

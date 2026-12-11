@@ -315,3 +315,54 @@ pub enum GenericContentItem<I> {
 }
 
 pub use self::GenericContentItem as ContentItem;
+
+/// A generic value for the `bookmark-level` property.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(C, u8)]
+pub enum GenericBookmarkLevel<Integer> {
+    /// `none`
+    None,
+    /// `<integer [1,∞]>`
+    Integer(Integer),
+}
+
+/// A value for the `bookmark-state` property.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BookmarkState {
+    /// `open`
+    Open,
+    /// `closed`
+    Closed,
+}

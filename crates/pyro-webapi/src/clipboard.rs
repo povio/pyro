@@ -32,17 +32,47 @@ pub(crate) enum Action {
 enum Source {
     Control(NodeId),
     Host(NodeId),
+    EditContext(NodeId),
     Document,
 }
 
-fn source(page: &PageDom) -> Source {
+fn source(page: &PageDom, allow_document_fallback: bool) -> Source {
     let dom = page.dom.borrow();
     let focused = dom.focused(page.document()).ok().flatten();
     if let Some(f) = focused {
         if editing::is_text_entry_control(&dom, f) {
+            let empty_control = dom.selection(f).is_ok_and(|(s, e)| s == e);
+            drop(dom);
+            if allow_document_fallback
+                && empty_control
+                && editing::selection_range(page).is_some_and(|(s, e)| s != e)
+            {
+                return match editing::selection_range(page) {
+                    Some((s, _)) => match editing::editing_host(&page.dom.borrow(), s.0) {
+                        Some(h) => Source::Host(h),
+                        None => Source::Document,
+                    },
+                    None => Source::Document,
+                };
+            }
             return Source::Control(f);
         }
+        if let Some(ec) = crate::edit_context::effective_host(&dom, f) {
+            return Source::EditContext(ec);
+        }
         if let Some(h) = editing::editing_host(&dom, f) {
+            drop(dom);
+            if let Some((start, end)) = editing::selection_range(page) {
+                let dom = page.dom.borrow();
+                if let Some(sel_host) = editing::editing_host(&dom, start.0) {
+                    if sel_host != h
+                        && dom.contains(h, sel_host).unwrap_or(false)
+                        && editing::editing_host(&dom, end.0) == Some(sel_host)
+                    {
+                        return Source::Host(sel_host);
+                    }
+                }
+            }
             return Source::Host(h);
         }
     }
@@ -63,6 +93,9 @@ fn event_target(page: &PageDom, source: &Source) -> Option<NodeId> {
         return Some(*c);
     }
     let dom = page.dom.borrow();
+    if let Source::EditContext(ec) = source {
+        return dom.focused(page.document()).ok().flatten().or(Some(*ec));
+    }
     if let Some((s, _)) = editing::selection_range(page) {
         let el = if editing::is_text(&dom, s.0) { dom.parent_element(s.0).ok().flatten() } else { Some(s.0) };
         if let Some(el) = el.filter(|&e| dom.node_type(e).ok() == Some(pyro_dom::NodeType::Element)) {
@@ -97,7 +130,7 @@ fn selected(page: &Rc<PageDom>, source: &Source) -> Option<(String, Option<Strin
     if start == end {
         return None;
     }
-    let text = crate::edit_commands::selection_text(page, start, end);
+    let text = crate::range::clipboard_text(page, start, end);
     let html = crate::range::html_between(page, start, end);
     Some((text, html))
 }
@@ -106,7 +139,7 @@ fn selected(page: &Rc<PageDom>, source: &Source) -> Option<(String, Option<Strin
 /// text in a control, whose selection the document's own selection does not hold); `None` when no control is focused or
 /// its selection is empty.
 pub(crate) fn focused_control_selection(page: &Rc<PageDom>) -> Option<String> {
-    let src = source(page);
+    let src = source(page, false);
     match src {
         Source::Control(_) => selected(page, &src).map(|(text, _)| text),
         _ => None,
@@ -137,7 +170,7 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
         }
     }
     let doc = page.document();
-    let src = source(page);
+    let src = source(page, action == Action::Copy);
     let Some(target) = event_target(page, &src) else { return false };
     let paste = matches!(action, Action::Paste | Action::PastePlain);
     let seq_before = clipboard_seq();
@@ -166,7 +199,8 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
         return true;
     }
     // The event's handlers may have moved focus or the selection.
-    let src = source(page);
+    let src = source(page, action == Action::Copy);
+    let mut acted = true;
     match action {
         Action::Copy | Action::Cut => {
             if !not_canceled {
@@ -178,6 +212,13 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                 }
             } else if action == Action::Cut && matches!(src, Source::Document) {
                 // Chromium cuts only editable content.
+                acted = false;
+            } else if action == Action::Copy && origin == EditSource::Script && !page.hooks().is_none_or(|h| h.is_focused()) {
+                // Scripted `execCommand("copy")` in an unfocused document fires `copy` but does not copy.
+                acted = false;
+            } else if action == Action::Cut && matches!(src, Source::EditContext(_)) {
+                // In EditContext, cut leaves DOM and clipboard unchanged and returns true.
+                acted = true;
             } else if let Some((text, html)) = selected(page, &src) {
                 let mut items = vec![("text/plain".to_owned(), text)];
                 if let Some(html) = html.filter(|h| !h.is_empty()) {
@@ -187,6 +228,20 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                 if action == Action::Cut {
                     cut_selection(page, &src, origin);
                 }
+            } else if let Source::Control(c) = src {
+                let dom = page.dom.borrow();
+                let has_pw_sel = dom.input_type(c).ok() == Some(pyro_dom::forms::InputType::Password)
+                    && dom.selection(c).is_ok_and(|(s, e)| s != e);
+                drop(dom);
+                if has_pw_sel {
+                    if action == Action::Cut {
+                        cut_selection(page, &src, origin);
+                    }
+                } else {
+                    acted = false;
+                }
+            } else {
+                acted = false;
             }
         }
         Action::Paste | Action::PastePlain => {
@@ -210,7 +265,12 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                             .flatten()
                             .is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"));
                         let html = html.filter(|_| !plaintext_only);
-                        editing::insert_pasted(page, h, text, html, transfer.as_ref(), seq_before);
+                        // InputEvent.dataTransfer stays readable after paste returns and retains text/html in plaintext-only hosts.
+                        let input_transfer = NativeTransfer::new(page, &clipboard, "uninitialized", Mode::ReadOnly);
+                        editing::insert_pasted(page, h, text, html, input_transfer.as_ref(), seq_before);
+                    }
+                    Source::EditContext(ec) if !text.is_empty() => {
+                        crate::edit_context::handle_paste(page, ec, text);
                     }
                     _ => {}
                 }
@@ -220,7 +280,7 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
     if let Some(t) = &transfer {
         t.set_mode(Mode::Disabled);
     }
-    true
+    acted
 }
 
 /// Cut's deletion: the selection of the control or editable content
@@ -247,6 +307,6 @@ fn cut_selection(page: &Rc<PageDom>, src: &Source, origin: EditSource) {
                 }
             }
         }
-        Source::Document => {}
+        Source::Document | Source::EditContext(_) => {}
     }
 }

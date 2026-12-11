@@ -51,7 +51,8 @@
 
   function illegal() { return new TypeErrorC('Illegal constructor'); }
   function invocation() { return new TypeErrorC('Illegal invocation'); }
-  function webidl(C, tag) {
+  function webidl(C, tag, len) {
+    if (len !== undefined) defineProperty(C, 'length', { value: len, configurable: true });
     for (const name of getOwnPropertyNames(C.prototype)) {
       if (name === 'constructor') continue;
       const desc = getOwnPropertyDescriptor(C.prototype, name);
@@ -70,21 +71,30 @@
   }
   function ulong(v) { return (+v) >>> 0; }
   // An event handler IDL attribute on the prototype of C.
-  function handler(C, type) {
+  function handler(C, type, check) {
     const key = Symbol(type);
-    defineProperty(C.prototype, 'on' + type, {
-      get() { return this[key] ? this[key].value : null; },
-      set(value) {
-        if (this[key]) apply(removeListener, this, [type, this[key].listener]);
-        this[key] = null;
-        if (typeof value === 'function' || (value !== null && typeof value === 'object')) {
-          const listener = function (event) {
-            return typeof value === 'function' ? apply(value, this, [event]) : undefined;
-          };
-          this[key] = { value, listener };
-          apply(addListener, this, [type, listener]);
-        }
-      },
+    const prop = 'on' + type;
+    const getter = function () {
+      if (check) check(this);
+      return this[key] ? this[key].value : null;
+    };
+    const setter = function (value) {
+      if (check) check(this);
+      if (this[key]) apply(removeListener, this, [type, this[key].listener]);
+      this[key] = null;
+      if (typeof value === 'function' || (value !== null && typeof value === 'object')) {
+        const listener = function (event) {
+          return typeof value === 'function' ? apply(value, this, [event]) : undefined;
+        };
+        this[key] = { value, listener };
+        apply(addListener, this, [type, listener]);
+      }
+    };
+    defineProperty(getter, 'name', { value: 'get ' + prop, configurable: true });
+    defineProperty(setter, 'name', { value: 'set ' + prop, configurable: true });
+    defineProperty(C.prototype, prop, {
+      get: getter,
+      set: setter,
       enumerable: true,
       configurable: true,
     });
@@ -198,7 +208,8 @@
   }
   const F32_MAX = 3.4028234663852886e38;
   class AudioParam {
-    constructor(token, ctx, value, minValue = -F32_MAX, maxValue = F32_MAX, rate = 'a-rate', fixedRate = false) {
+    constructor(...args) {
+      const [token, ctx, value, minValue = -F32_MAX, maxValue = F32_MAX, rate = 'a-rate', fixedRate = false] = args;
       if (token !== secret) throw illegal();
       params.set(this, {
         ctx, value: Math.fround(value), defaultValue: Math.fround(value), minValue, maxValue, rate, fixedRate,
@@ -483,25 +494,37 @@
   // The output of `node` (state) for quantum q at frame f0.
   function pull(n, q, f0, output = 0) {
     const bus = renderNode(n, q, f0);
+    if (n.zeroDelayCycle) return silentBus(n.blockSize);
     // A worklet node has a bus of its own per output port.
     if (n.outputPorts) return n.outputPorts[output] ?? silentBus(n.blockSize);
     // A splitter exposes each discrete input channel as its own mono output port.
     return n.splitChannels ? (bus[output] ? [bus[output]] : silentBus(n.blockSize)) : bus;
   }
+  const cycleStack = [];
   function renderNode(n, q, f0) {
     if (n.q === q) return n.out;
-    if (n.busy) return silentBus(n.blockSize);
+    if (n.busy) {
+      const idx = cycleStack.indexOf(n);
+      if (idx !== -1) {
+        for (let i = idx; i < cycleStack.length; i++) cycleStack[i].zeroDelayCycle = true;
+      }
+      return silentBus(n.blockSize);
+    }
     n.busy = true;
+    n.zeroDelayCycle = false;
+    cycleStack.push(n);
     try {
       const track = ctxOf(n.ctx).trackConvolverActivity;
       if (track) n.activeInput = false;
       n.out = n.process(f0, q);
+      if (n.zeroDelayCycle) n.out = silentBus(n.blockSize);
       if (track) {
         // A scheduled source can be active even when it outputs zero. A
         // processor may also be emitting its own tail after its inputs end.
         n.active = n.activeInput || n.processingFrame === f0 || n.out.some(ch => ch.some(v => v !== 0));
       }
     } finally {
+      cycleStack.pop();
       n.busy = false;
     }
     n.q = q;
@@ -524,7 +547,8 @@
     return out;
   }
   class AudioNode extends ET {
-    constructor(token, ctx, init) {
+    constructor(...args) {
+      const [token, ctx, init] = args;
       if (token !== secret) throw illegal();
       super();
       nodes.set(this, {
@@ -596,7 +620,8 @@
       }
       return destination;
     }
-    disconnect(destination, output, input) {
+    disconnect() {
+      const destination = arguments[0], output = arguments[1], input = arguments[2];
       const n = nodeOf(this);
       const drop = (o) => {
         if (o.param) o.param.inputs = o.param.inputs.filter((s) => s.node !== n || s.output !== o.output);
@@ -675,10 +700,11 @@
 
   // ---- AudioDestinationNode ------------------------------------------------------
   class AudioDestinationNode extends AudioNode {
-    constructor(token, ctx, channels, offline) {
+    constructor(...args) {
+      const [token, ctx, channels, offline] = args;
       if (token !== secret) throw illegal();
       super(secret, ctx, {
-        numberOfOutputs: 0, channelCount: channels, mode: 'explicit', maxChannelCount: offline ? channels : 2,
+        numberOfOutputs: offline ? 0 : 1, channelCount: channels, mode: 'explicit', maxChannelCount: offline ? channels : 2,
         checkCount(count) {
           if (offline) {
             if (count !== channels) {
@@ -708,7 +734,7 @@
 
   // ---- GainNode ----------------------------------------------------------------
   class GainNode extends AudioNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'GainNode');
       super(secret, context, {});
       const n = nodeOf(this);
@@ -778,7 +804,7 @@
     return output;
   }
   class DynamicsCompressorNode extends AudioNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'DynamicsCompressorNode');
       const settings = readNodeOptions(options, 'DynamicsCompressorNode');
       const values = {};
@@ -883,7 +909,7 @@
   }
   const oversamplingModes = ['none', '2x', '4x'];
   class WaveShaperNode extends AudioNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'WaveShaperNode');
       const inherited = readNodeOptions(options, 'WaveShaperNode');
       const supplied = options?.curve;
@@ -985,7 +1011,7 @@
     }
   }
   class AnalyserNode extends AudioNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'AnalyserNode');
       super(secret, context, {});
       const node = nodeOf(this), opts = nodeOptions(node, options, 'AnalyserNode');
@@ -1121,9 +1147,9 @@
   }
   function spatialAttributes(C, stateOf, names) {
     for (const name of names) {
-      defineProperty(C.prototype, name, {
-        configurable: true, get() { return stateOf(this).spatial[name]; },
-      });
+      const get = function () { return stateOf(this).spatial[name]; };
+      defineProperty(get, 'name', { value: 'get ' + name, configurable: true });
+      defineProperty(C.prototype, name, { configurable: true, get });
     }
   }
   function setCoordinates(state, names, args) {
@@ -1277,10 +1303,11 @@
   const pannerOptionNames = [...Object.keys(pannerDefaults), ...pannerNames, 'distanceModel', 'panningModel'].sort();
   spatialAttributes(PannerNode, pannerOf, pannerNames);
   for (const name of Object.keys(pannerDefaults)) {
-    defineProperty(PannerNode.prototype, name, {
-      configurable: true, get() { return pannerOf(this)[name]; },
-      set(v) { setPannerScalar(pannerOf(this), name, finite(v, 'set', name, 'double')); },
-    });
+    const get = function () { return pannerOf(this)[name]; };
+    const set = function (v) { setPannerScalar(pannerOf(this), name, finite(v, 'set', name, 'double')); };
+    defineProperty(get, 'name', { value: 'get ' + name, configurable: true });
+    defineProperty(set, 'name', { value: 'set ' + name, configurable: true });
+    defineProperty(PannerNode.prototype, name, { configurable: true, get, set });
   }
   webidl(PannerNode, 'PannerNode');
 
@@ -1614,7 +1641,7 @@
   }
 
   class BiquadFilterNode extends AudioNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'BiquadFilterNode');
       super(secret, context, {filterKind: 'biquad', type: 'lowpass', a: [1, 0, 0], b: [0, 0, 0], history: [], position: 0});
       const n = nodeOf(this);
@@ -1721,7 +1748,7 @@
   // Each connected input is down-mixed to mono; unconnected inputs still
   // occupy their channel in the output.
   class ChannelMergerNode extends AudioNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'ChannelMergerNode');
       const inherited = readNodeOptions(options, 'ChannelMergerNode');
       const suppliedCount = options?.numberOfInputs;
@@ -1742,7 +1769,8 @@
 
   // ---- Scheduled sources ------------------------------------------------------
   class AudioScheduledSourceNode extends AudioNode {
-    constructor(token, ctx, init) {
+    constructor(...args) {
+      const [token, ctx, init] = args;
       if (token !== secret) throw illegal();
       super(secret, ctx, { numberOfInputs: 0, start: -1, stop: Infinity, ended: false, ...init });
     }
@@ -1758,7 +1786,7 @@
       ctxOf(n.ctx).scheduleEnds();
     }
   }
-  handler(AudioScheduledSourceNode, 'ended');
+  handler(AudioScheduledSourceNode, 'ended', nodeOf);
   webidl(AudioScheduledSourceNode, 'AudioScheduledSourceNode');
   function startSource(self, iface, when) {
     const n = nodeOf(self);
@@ -1795,7 +1823,7 @@
   }
 
   class AudioBufferSourceNode extends AudioScheduledSourceNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'AudioBufferSourceNode');
       super(secret, context, { buffer: null, bufferSet: false, loop: false, loopStart: 0, loopEnd: 0, pos: undefined, played: 0 });
       const n = nodeOf(this);
@@ -1849,6 +1877,7 @@
   webidl(AudioBufferSourceNode, 'AudioBufferSourceNode');
   function acquire(buffer) {
     const b = buffers.get(buffer);
+    b.data = b.data.map((c) => c.slice());
     return { rate: b.rate, length: b.length, channels: b.data.map((c) => c.slice()) };
   }
   function processBufferSource(n, f0, q) {
@@ -1979,7 +2008,7 @@
   }
 
   class OscillatorNode extends AudioScheduledSourceNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'OscillatorNode');
       super(secret, context, { type: 'sine', phase: 0 });
       const n = nodeOf(this);
@@ -2018,11 +2047,12 @@
     }
     get type() { return nodeOf(this).type; }
     set type(v) {
+      const n = nodeOf(this);
       const t = `${v}`;
       if (t === 'custom') {
         throw new DE("Failed to set the 'type' property on 'OscillatorNode': 'type' cannot be set directly to 'custom'.  Use setPeriodicWave() to create a custom Oscillator type.", 'InvalidStateError');
       }
-      if (t === 'sine' || t === 'square' || t === 'sawtooth' || t === 'triangle') nodeOf(this).type = t;
+      if (t === 'sine' || t === 'square' || t === 'sawtooth' || t === 'triangle') n.type = t;
     }
     setPeriodicWave(periodicWave) {
       const node = nodeOf(this), state = periodicWaves.get(periodicWave);
@@ -2044,7 +2074,7 @@
   }
 
   class ConstantSourceNode extends AudioScheduledSourceNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       contextArg(context, 'ConstantSourceNode');
       super(secret, context, {});
       const n = nodeOf(this);
@@ -2069,13 +2099,51 @@
 
 
   // ---- MediaStreamAudioDestinationNode / MediaStreamAudioSourceNode -------------------------------
-  // The destination keeps what reaches it, one block per render quantum, in a bounded queue that its
-  // stream's audio track reads through the track source protocol (media_stream.js `pullAudio`). It is
-  // pulled by the render only while the context runs and its track is live (`stop()` below, called
-  // when the last track using the source has ended, drops it).
+  // The destination keeps its recent render quanta in a monotonic ring buffer so multiple downstream
+  // readers (including cloned tracks and different sample-rate AudioContexts) each read via their
+  // own cursor without stealing samples from one another.
   const MediaStreamC = typeof MediaStream === 'function' ? MediaStream : undefined;
+  function resampleAudioBus(bus, targetLen) {
+    if (!bus || !bus.length || bus[0].length === targetLen) return bus;
+    return bus.map((ch) => {
+      const out = new F32(targetLen);
+      const srcLen = ch.length;
+      if (srcLen === 0) return out;
+      if (srcLen === 1) { out.fill(ch[0]); return out; }
+      const step = (srcLen - 1) / max(1, targetLen - 1);
+      for (let i = 0; i < targetLen; i++) {
+        const at = i * step;
+        const j = floor(at);
+        const f = at - j;
+        out[i] = ch[j] * (1 - f) + ch[min(j + 1, srcLen - 1)] * f;
+      }
+      return out;
+    });
+  }
+  function makeStreamSourceProcess(n, context, track) {
+    const source = streamTrackSource(track);
+    const cursor = typeof source.cursor === 'function' ? source.cursor() : undefined;
+    const dstRate = ctxOf(context).rate;
+    let frac = 0;
+    return () => {
+      if (track.readyState !== 'live' || !track.enabled || typeof source.pullAudio !== 'function') {
+        frac = 0;
+        return silentBus(n.blockSize);
+      }
+      const srcRate = source.sampleRate || dstRate;
+      let need = n.blockSize;
+      if (srcRate !== dstRate) {
+        const exact = n.blockSize * srcRate / dstRate + frac;
+        need = max(1, floor(exact));
+        frac = exact - need;
+      }
+      const data = source.pullAudio(need, cursor);
+      if (!data || !data.length) return silentBus(n.blockSize);
+      return resampleAudioBus(data, n.blockSize);
+    };
+  }
   class MediaStreamAudioDestinationNode extends AudioNode {
-    constructor(context, options) {
+    constructor(context, options = {}) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamAudioDestinationNode': 1 argument required, but only 0 present.");
       contextArg(context, 'MediaStreamAudioDestinationNode');
       if (ctxOf(context).offline) throw new TypeErrorC("Failed to construct 'MediaStreamAudioDestinationNode': parameter 1 is not of type 'AudioContext'.");
@@ -2083,42 +2151,68 @@
       const n = nodeOf(this);
       applyNodeOptions(this, readNodeOptions(options, 'MediaStreamAudioDestinationNode'));
       const c = ctxOf(context);
-      const queue = [];
+      const chunks = [];
       const maxBlocks = max(8, ceil(c.rate / n.blockSize));
+      let head = 0;
+      let queued = 0;
       n.process = (f0, q) => {
         const bus = input(n, q, f0);
         const out = [];
         for (let ch = 0; ch < n.channelCount; ch++) out.push(new F32(n.blockSize));
         if (bus) mix(bus, out, n.interp);
-        queue.push(out.map(ch => ch.slice()));
-        if (queue.length > maxBlocks) queue.shift();
+        const block = out.map(ch => ch.slice());
+        chunks.push(block);
+        head += block[0].length;
+        queued += block[0].length;
+        while (chunks.length > maxBlocks) {
+          const dropped = chunks.shift();
+          queued -= dropped[0].length;
+        }
         return silentBus(n.blockSize);
       };
+      const defaultCursor = { pos: 0 };
       const source = {
         kind: 'audio', label: 'MediaStreamAudioDestinationNode', tracks: new Set(),
+        sampleRate: c.rate,
         capabilities: () => ({}),
         settings: () => ({ sampleRate: c.rate, channelCount: n.channelCount }),
-        // The next `count` samples of every channel (the destination's quanta are consumed whole; a
-        // short queue pads with silence), or null when nothing was produced since the last read.
-        pullAudio(count) {
-          if (!queue.length) return null;
+        cursor: () => ({ pos: head }),
+        pullAudio(count, cursor = defaultCursor) {
+          if (c.state !== 'running') return null;
+          if (c.catchUp) {
+            const target = c.currentFrames();
+            if (c.rendered <= target) c.catchUp(target, 16, 2 * c.rate);
+            if (head - cursor.pos < count && c.rendered <= target + c.quantum) {
+              c.catchUp(target + c.quantum, 2, 2 * c.rate);
+            }
+          }
+          if (!chunks.length) return null;
+          const oldest = head - queued;
+          if (cursor.pos < oldest) cursor.pos = oldest;
+          const have = min(count, head - cursor.pos);
+          if (have <= 0) return null;
           const channels = n.channelCount;
           const out = [];
-          for (let ch = 0; ch < channels; ch++) out.push(new F32(count));
-          let at = 0;
-          while (at < count && queue.length) {
-            const block = queue[0];
-            const take = min(count - at, block[0].length - (queue.offset || 0));
-            for (let ch = 0; ch < channels; ch++) out[ch].set((block[ch] || block[0]).subarray(queue.offset || 0, (queue.offset || 0) + take), at);
-            at += take;
-            queue.offset = (queue.offset || 0) + take;
-            if (queue.offset >= block[0].length) { queue.shift(); queue.offset = 0; }
+          for (let ch = 0; ch < channels; ch++) out.push(new F32(have));
+          let at = oldest;
+          for (const block of chunks) {
+            const len = block[0].length;
+            const from = max(cursor.pos, at);
+            const to = min(cursor.pos + have, at + len);
+            if (to > from) {
+              for (let ch = 0; ch < channels; ch++) {
+                out[ch].set((block[ch] || block[0]).subarray(from - at, to - at), from - cursor.pos);
+              }
+            }
+            at += len;
           }
+          cursor.pos += have;
           return out;
         },
         stop() {
           if (c.pulled) c.pulled.delete(n);
-          queue.length = 0;
+          chunks.length = 0;
+          queued = 0;
           if (c.syncPump) c.syncPump();
         },
       };
@@ -2150,17 +2244,32 @@
       const n = nodeOf(this);
       n.stream = stream;
       applyNodeOptions(this, readNodeOptions(options, 'MediaStreamAudioSourceNode'));
-      const source = streamTrackSource(track);
-      n.process = () => {
-        // A track that ended or is disabled outputs silence.
-        if (track.readyState !== 'live' || !track.enabled || typeof source.pullAudio !== 'function') return silentBus(n.blockSize);
-        const data = source.pullAudio(n.blockSize);
-        return data && data.length ? data : silentBus(n.blockSize);
-      };
+      n.process = makeStreamSourceProcess(n, context, track);
     }
     get mediaStream() { return nodeOf(this).stream; }
   }
   webidl(MediaStreamAudioSourceNode, 'MediaStreamAudioSourceNode');
+
+  const MediaStreamTrackC = typeof MediaStreamTrack === 'function' ? MediaStreamTrack : undefined;
+  class MediaStreamTrackAudioSourceNode extends AudioNode {
+    constructor(context, options) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'MediaStreamTrackAudioSourceNode': 2 arguments required, but only ${arguments.length} present.`);
+      contextArg(context, 'MediaStreamTrackAudioSourceNode');
+      if (ctxOf(context).offline) throw new TypeErrorC("Failed to construct 'MediaStreamTrackAudioSourceNode': parameter 1 is not of type 'AudioContext'.");
+      if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
+        throw new TypeErrorC("Failed to construct 'MediaStreamTrackAudioSourceNode': The provided value is not of type 'MediaStreamTrackAudioSourceOptions'.");
+      }
+      const track = options.mediaStreamTrack;
+      if (MediaStreamTrackC === undefined || !(track instanceof MediaStreamTrackC)) {
+        throw new TypeErrorC("Failed to construct 'MediaStreamTrackAudioSourceNode': Failed to read the 'mediaStreamTrack' property from 'MediaStreamTrackAudioSourceOptions': Required member is undefined.");
+      }
+      super(secret, context, { numberOfInputs: 0, channelCount: 2, mode: 'max' });
+      const n = nodeOf(this);
+      applyNodeOptions(this, readNodeOptions(options, 'MediaStreamTrackAudioSourceNode'));
+      n.process = makeStreamSourceProcess(n, context, track);
+    }
+  }
+  webidl(MediaStreamTrackAudioSourceNode, 'MediaStreamTrackAudioSourceNode');
 
   const boundMediaElements = new WeakSet();
   class MediaElementAudioSourceNode extends AudioNode {
@@ -2226,18 +2335,23 @@
         if (!n.pcm || !n.pcm.length || !n.pcm[0].length) return silentBus(n.blockSize);
         const len = n.pcm[0].length;
         if (!el.loop && n.pcmPos >= len) return silentBus(n.blockSize);
+        const step = el.preservesPitch === false && el.playbackRate > 0 ? el.playbackRate : 1;
         const out = [];
         for (let c = 0; c < n.pcm.length; c++) {
           const ch = n.pcm[c];
           const buf = new Float32Array(n.blockSize);
           for (let i = 0; i < n.blockSize; i++) {
-            const idx = n.pcmPos + i;
-            if (idx < len) buf[i] = ch[idx];
-            else if (el.loop) buf[i] = ch[idx % len];
+            const pos = n.pcmPos + i * step;
+            const j = Math.floor(pos);
+            const f = pos - j;
+            const s0 = j < len ? ch[j] : (el.loop ? ch[j % len] : 0);
+            const j1 = j + 1;
+            const s1 = j1 < len ? ch[j1] : (el.loop ? ch[j1 % len] : 0);
+            buf[i] = s0 + (s1 - s0) * f;
           }
           out.push(buf);
         }
-        n.pcmPos += n.blockSize;
+        n.pcmPos += n.blockSize * step;
         if (el.loop && len > 0) n.pcmPos %= len;
         return out;
       };
@@ -2258,9 +2372,9 @@
     return m;
   }
   class AudioParamMap {
-    constructor(token, entries) {
-      if (token !== secret) throw illegal();
-      paramMaps.set(this, new Map(entries));
+    constructor(...args) {
+      if (args[0] !== secret) throw illegal();
+      paramMaps.set(this, new Map(args[1]));
     }
     get size() { return paramMapOf(this).size; }
     get(key) {
@@ -2276,14 +2390,20 @@
     entries() { return paramMapOf(this).entries(); }
     keys() { return paramMapOf(this).keys(); }
     values() { return paramMapOf(this).values(); }
-    forEach(callback, thisArg) {
+    forEach(callback) {
+      const thisArg = arguments[1];
       const m = paramMapOf(this);
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'forEach' on 'AudioParamMap': 1 argument required, but only 0 present.");
       if (typeof callback !== 'function') throw new TypeErrorC("Failed to execute 'forEach' on 'AudioParamMap': parameter 1 is not of type 'Function'.");
       for (const [key, value] of m) apply(callback, thisArg, [value, key, this]);
     }
   }
-  AudioParamMap.prototype[Symbol.iterator] = AudioParamMap.prototype.entries;
+  defineProperty(AudioParamMap.prototype, Symbol.iterator, {
+    value: AudioParamMap.prototype.entries,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
   webidl(AudioParamMap, 'AudioParamMap');
 
   const ErrorEventC = typeof ErrorEvent === 'function' ? ErrorEvent : Ev;
@@ -2309,6 +2429,14 @@
         if (typeof error.sourceURL === 'string') filename = error.sourceURL;
         if (typeof error.line === 'number') lineno = error.line;
         if (typeof error.column === 'number') colno = error.column;
+        if (lineno === 0 && typeof error.stack === 'string') {
+          const m = /(?:^|\n|@)([^\s@]+):(\d+):(\d+)/.exec(error.stack);
+          if (m) {
+            if (!filename) filename = m[1];
+            lineno = +m[2];
+            colno = +m[3];
+          }
+        }
       }
     } catch {}
     if (message === '') message = 'The AudioWorkletProcessor failed.';
@@ -2459,9 +2587,30 @@
       n.port = channel.port1;
       const far = channel.port2;
       const send = (message, transfer) => { apply(portPost, far, transfer === undefined ? [message] : [message, transfer]); };
-      const created = host.construct(nodeName, serialized, send, () => { far.close(); });
+      let badClone = null;
+      if (serialized && serialized.processorOptions !== undefined) {
+        const seen = new WeakSet();
+        const checkWorkletClone = (v) => {
+          if (v === null || typeof v !== 'object') return;
+          if (seen.has(v)) return;
+          seen.add(v);
+          const tag = Object.prototype.toString.call(v);
+          if (tag === '[object Blob]' || tag === '[object File]' || tag === '[object FileList]') {
+            badClone = new DE(`Failed to deserialize ${tag} in AudioWorkletGlobalScope.`, 'DataCloneError');
+            return;
+          }
+          for (const k of Object.keys(v)) {
+            checkWorkletClone(v[k]);
+            if (badClone) return;
+          }
+        };
+        checkWorkletClone(serialized.processorOptions);
+      }
+      const created = badClone
+        ? { ok: false, handle: undefined, deliver: () => {}, error: badClone }
+        : host.construct(nodeName, serialized, send, () => { far.close(); });
       n.deliver = created.deliver;
-      far.onmessage = (event) => { n.deliver(event.data); };
+      far.onmessage = (event) => { n.deliver(host.cloneToGlobal ? host.cloneToGlobal(event.data) : event.data); };
       n.worklet = { host, handle: created.handle, processing: true, dead: false };
       // Outputs and inputs follow what the processor reports; its tail is its own business.
       c.trackConvolverActivity = true;
@@ -2472,7 +2621,7 @@
     get parameters() { return nodeOf(this).parameters; }
     get port() { return nodeOf(this).port; }
   }
-  handler(AudioWorkletNode, 'processorerror');
+  handler(AudioWorkletNode, 'processorerror', nodeOf);
   webidl(AudioWorkletNode, 'AudioWorkletNode');
 
   // ---- ScriptProcessorNode (deprecated) ---------------------------------------------------------------
@@ -2547,7 +2696,8 @@
     return s.outputChannels ? out : silentBus(size);
   }
   class ScriptProcessorNode extends AudioNode {
-    constructor(token, ctx, bufferSize, inputChannels, outputChannels) {
+    constructor(...args) {
+      const [token, ctx, bufferSize, inputChannels, outputChannels] = args;
       if (token !== secret) throw illegal();
       super(secret, ctx, {
         channelCount: inputChannels, mode: 'explicit', modeError: 'NotSupportedError', fixedMode: true,
@@ -2569,14 +2719,14 @@
     }
     get bufferSize() { return nodeOf(this).script.bufferSize; }
   }
-  handler(ScriptProcessorNode, 'audioprocess');
+  handler(ScriptProcessorNode, 'audioprocess', nodeOf);
   webidl(ScriptProcessorNode, 'ScriptProcessorNode');
   function createScriptProcessor(context, bufferSize, inputChannels, outputChannels) {
     const c = ctxOf(context);
     const method = "Failed to execute 'createScriptProcessor' on 'BaseAudioContext'";
     const inputs = ulong(inputChannels), outputs = ulong(outputChannels);
     let size = ulong(bufferSize);
-    if (size === 0) size = c.offline ? 16384 : 512;
+    if (size === 0) size = c.offline ? 16384 : 2048;
     else if (!SCRIPT_BUFFER_SIZES.includes(size)) {
       throw new DE(`${method}: buffer size (${size}) must be 0 or a power of two between 256 and 16384.`, 'IndexSizeError');
     }
@@ -2618,7 +2768,8 @@
     if (!quantum || quantum > 6 * rate) throw new DE('Render quantum size outside supported range.', 'NotSupportedError');
   }
   class BaseAudioContext extends ET {
-    constructor(token, rate, channels, offline, quantum = DEFAULT_QUANTUM) {
+    constructor(...args) {
+      const [token, rate, channels, offline, quantum = DEFAULT_QUANTUM] = args;
       if (token !== secret) throw illegal();
       super();
       const self = this;
@@ -2693,8 +2844,10 @@
     createScriptProcessor(bufferSize = 0, numberOfInputChannels = 2, numberOfOutputChannels = 2) {
       return createScriptProcessor(this, bufferSize, numberOfInputChannels, numberOfOutputChannels);
     }
-    decodeAudioData(audioData, successCallback, errorCallback) {
-      const c = ctxOf(this);
+    decodeAudioData(audioData) {
+      const successCallback = arguments[1], errorCallback = arguments[2];
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('decodeAudioData', 'BaseAudioContext');
       if (detached !== null) return detached;
       if (arguments.length < 1) {
@@ -2729,7 +2882,7 @@
       });
     }
   }
-  handler(BaseAudioContext, 'statechange');
+  handler(BaseAudioContext, 'statechange', ctxOf);
   webidl(BaseAudioContext, 'BaseAudioContext');
   if (!secureContext) delete BaseAudioContext.prototype.audioWorklet;
   // The state changes now; `statechange` is a task of its own, after the promise of the call that
@@ -2798,9 +2951,9 @@
   // AudioSinkInfo: what `sinkId` is for the silent sink.
   const sinkTypes = new WeakMap();
   class AudioSinkInfo {
-    constructor(token, type) {
-      if (token !== secret) throw illegal();
-      sinkTypes.set(this, type);
+    constructor(...args) {
+      if (args[0] !== secret) throw illegal();
+      sinkTypes.set(this, args[1]);
     }
     get type() {
       if (!sinkTypes.has(this)) throw invocation();
@@ -2823,7 +2976,7 @@
 
   // A real-time context: no output device, a clock while running.
   class AudioContext extends BaseAudioContext {
-    constructor(options) {
+    constructor(options = {}) {
       requireActive('AudioContext');
       const o = contextOptions(options, 'AudioContext');
       const latency = o.latencyHint;
@@ -2870,7 +3023,7 @@
         const floorFrame = floor((target - bound) / quantum) * quantum;
         if (c.rendered < floorFrame) c.rendered = floorFrame;
         c.graphEpoch = (c.graphEpoch ?? 0) + 1;
-        for (let done = 0; c.rendered <= target && done < limit; done++) {
+        for (let done = 0; c.rendered < target && done < limit; done++) {
           renderBlock(c, c.rendered);
           c.rendered += quantum;
         }
@@ -2947,6 +3100,10 @@
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'createMediaStreamSource' on 'AudioContext': 1 argument required, but only 0 present.");
       return new MediaStreamAudioSourceNode(this, { mediaStream });
     }
+    createMediaStreamTrackSource(mediaStreamTrack) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'createMediaStreamTrackSource' on 'AudioContext': 1 argument required, but only 0 present.");
+      return new MediaStreamTrackAudioSourceNode(this, { mediaStreamTrack });
+    }
     createMediaElementSource(mediaElement) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'createMediaElementSource' on 'AudioContext': 1 argument required, but only 0 present.");
       return new MediaElementAudioSourceNode(this, { mediaElement });
@@ -2954,7 +3111,8 @@
     // The output device: '' is the default one, a device id, or an AudioSinkInfo for `{type: 'none'}`.
     get sinkId() { return ctxOf(this).sink; }
     setSinkId(sinkId) {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('setSinkId', 'AudioContext');
       if (detached !== null) return detached;
       let value;
@@ -3003,7 +3161,8 @@
       return stamp;
     }
     resume() {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('resume', 'AudioContext');
       if (detached !== null) return detached;
       if (c.state === 'closed') return PromiseC.reject(new DE("Failed to execute 'resume' on 'AudioContext': Cannot resume a context that has been closed.", 'InvalidStateError'));
@@ -3028,14 +3187,16 @@
       });
     }
     suspend() {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('suspend', 'AudioContext');
       if (detached !== null) return detached;
       if (c.state === 'closed') return PromiseC.reject(new DE("Failed to execute 'suspend' on 'AudioContext': Cannot suspend a context that has been closed.", 'InvalidStateError'));
       return new PromiseC((resolve) => setTimer(() => { if (c.state !== 'closed') c.halt('suspended'); resolve(); }, 0));
     }
     close() {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('close', 'AudioContext');
       if (detached !== null) return detached;
       if (c.state === 'closed') return PromiseC.reject(new DE("Failed to execute 'close' on 'AudioContext': Cannot close a context that is being closed or has already been closed.", 'InvalidStateError'));
@@ -3049,8 +3210,8 @@
       }, 0));
     }
   }
-  handler(AudioContext, 'sinkchange');
-  handler(AudioContext, 'error');
+  handler(AudioContext, 'sinkchange', ctxOf);
+  handler(AudioContext, 'error', ctxOf);
   webidl(AudioContext, 'AudioContext');
   // [SecureContext] (Web Audio § AudioContext): not exposed to an insecure document.
   if (!secureContext) { delete AudioContext.prototype.sinkId; delete AudioContext.prototype.setSinkId; }
@@ -3091,7 +3252,8 @@
 
   // An offline context renders its graph into a buffer.
   class OfflineAudioContext extends BaseAudioContext {
-    constructor(numberOfChannels, length, sampleRate) {
+    constructor(numberOfChannels) {
+      const length = arguments[1], sampleRate = arguments[2];
       requireActive('OfflineAudioContext');
       let channels, frames, rate, quantum = DEFAULT_QUANTUM;
       if (arguments.length === 1 && numberOfChannels !== null && typeof numberOfChannels === 'object') {
@@ -3122,7 +3284,8 @@
     }
     get length() { return ctxOf(this).length; }
     startRendering(chunkSize = null) {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('startRendering', 'OfflineAudioContext');
       if (detached !== null) return detached;
       return new PromiseC((resolve, reject) => {
@@ -3143,7 +3306,8 @@
       });
     }
     close() {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('close', 'OfflineAudioContext');
       if (detached !== null) return detached;
       if (c.closing || c.state === 'closed') return PromiseC.reject(new DE('Context is already closed.', 'InvalidStateError'));
@@ -3163,7 +3327,8 @@
       });
     }
     resume() {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('resume', 'OfflineAudioContext');
       if (detached !== null) return detached;
       if (c.closing || c.state === 'closed') return PromiseC.reject(new DE("Failed to execute 'resume' on 'OfflineAudioContext': Cannot resume a context that has been closed.", 'InvalidStateError'));
@@ -3176,7 +3341,8 @@
       return PromiseC.resolve();
     }
     suspend(suspendTime) {
-      const c = ctxOf(this);
+      let c;
+      try { c = ctxOf(this); } catch (e) { return PromiseC.reject(e); }
       const detached = rejectInactive('suspend', 'OfflineAudioContext');
       if (detached !== null) return detached;
       if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'suspend' on 'OfflineAudioContext': 1 argument required, but only 0 present."));
@@ -3197,7 +3363,7 @@
       return new PromiseC((resolve, reject) => c.suspends.set(frame, {resolve, reject}));
     }
   }
-  handler(OfflineAudioContext, 'complete');
+  handler(OfflineAudioContext, 'complete', ctxOf);
   webidl(OfflineAudioContext, 'OfflineAudioContext');
 
   // One render quantum of the graph at frame f0: what reaches the destination (returned), and
@@ -3268,12 +3434,12 @@
     c.chunks.shift();
     if (c.chunks.length) setTimer(() => render(c), 0);
     flushEnded(c);
+    chunk.resolve(rendered);
     if (final) {
       c.state = 'closed';
       setTimer(() => fire(c.self, 'statechange'), 0);
+      apply(dispatch, c.self, [new OfflineAudioCompletionEvent('complete', { renderedBuffer: rendered })]);
     }
-    chunk.resolve(rendered);
-    if (final) apply(dispatch, c.self, [new OfflineAudioCompletionEvent('complete', { renderedBuffer: rendered })]);
   }
 
   class OfflineAudioCompletionEvent extends Ev {
@@ -3298,6 +3464,6 @@
     AudioDestinationNode, AudioScheduledSourceNode, AudioBufferSourceNode, OscillatorNode, PeriodicWave,
     ConstantSourceNode, GainNode, WaveShaperNode, AnalyserNode, DelayNode, ConvolverNode, DynamicsCompressorNode, AudioListener, PannerNode, StereoPannerNode, BiquadFilterNode, IIRFilterNode, ChannelMergerNode, ChannelSplitterNode, OfflineAudioCompletionEvent,
     AudioParamMap, AudioWorkletNode, AudioProcessingEvent, ScriptProcessorNode,
-    MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode, AudioSinkInfo,
+    MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, MediaStreamTrackAudioSourceNode, MediaElementAudioSourceNode, AudioSinkInfo,
   };
 })

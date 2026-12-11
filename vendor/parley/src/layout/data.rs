@@ -1091,6 +1091,7 @@ impl ContentWidthsMeasurer {
         // The spacing gap of the current atom.
         let mut gap = 0.;
         let mut atom_letter = 0.;
+        let mut atom_zero_width = false;
         let mut atom_cursive = false;
         let mut skip_atom = false;
         let mut first_atom_in_run = true;
@@ -1098,7 +1099,6 @@ impl ContentWidthsMeasurer {
             let whitespace = cluster.whitespace();
             let style = &styles[cluster.style_index as usize];
             let is_atom_start = i == 0 || cluster.is_grapheme_start();
-            let mut atom_zero_width = false;
             if is_atom_start {
                 skip_atom = false;
                 let prev_text_wrap_mode = self.text_wrap_mode;

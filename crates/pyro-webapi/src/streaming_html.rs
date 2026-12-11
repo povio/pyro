@@ -258,34 +258,8 @@ fn open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, position: Position, name: 
     if targets_script(&page.dom.borrow(), n.id, sibling) {
         return Err(JsError::dom("NotSupportedError", "Cannot stream HTML into a script element"));
     }
-    let receiver = if sibling {
-        "Node"
-    } else if page.dom.borrow().is_shadow_root(n.id).js()? {
-        "ShadowRoot"
-    } else {
-        "Element"
-    };
-    let sink_name = format!("{receiver} {name}");
-    let doc = page.dom.borrow().node_document(n.id).js()?;
-    let owner = crate::custom::document_page(page, doc);
-    let policy_page = owner.as_ref().unwrap_or(page);
-    let options = a.get(0);
-    let options = if safe {
-        crate::sanitizer_options::ParserOptions::convert_with(s, options, crate::sanitizer_options::ParseMode::Safe)?
-    } else if !Rc::ptr_eq(policy_page, page) {
-        let realm = policy_page
-            .main_world_realm()
-            .ok_or_else(|| JsError::Type("The target document realm is unavailable".into()))?;
-        let owner_scope = realm.scope()?;
-        crate::trusted_types::parser_options(&owner_scope, policy_page, options, &sink_name, true)?.0
-    } else {
-        if owner.is_none() && crate::trusted_types::requires_for_script_in(page, doc) {
-            return Err(JsError::Type("The target document parser policy is unavailable".into()));
-        }
-        crate::trusted_types::parser_options(s, policy_page, options, &sink_name, true)?.0
-    };
     let bad_target = || JsError::dom("HierarchyRequestError", "Invalid HTML stream target");
-    let (context, target, before) = {
+    let resolve_target = || -> JsResult<_> {
         let d = page.dom.borrow();
         let target = if sibling {
             let p = d.parent(n.id).js()?.ok_or_else(bad_target)?;
@@ -317,7 +291,44 @@ fn open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, position: Position, name: 
             Position::After | Position::Replace => d.next_sibling(n.id).js()?,
             _ => None,
         };
-        (context, target, before)
+        Ok((context, target, before))
+    };
+    let receiver = if sibling {
+        "Node"
+    } else if page.dom.borrow().is_shadow_root(n.id).js()? {
+        "ShadowRoot"
+    } else {
+        "Element"
+    };
+    let sink_name = format!("{receiver} {name}");
+    let doc = page.dom.borrow().node_document(n.id).js()?;
+    let owner = crate::custom::document_page(page, doc);
+    let policy_page = owner.as_ref().unwrap_or(page);
+    let options = a.get(0);
+    let convert_options = || -> JsResult<_> {
+        if safe {
+            crate::sanitizer_options::ParserOptions::convert_with(s, options, crate::sanitizer_options::ParseMode::Safe)
+        } else if !Rc::ptr_eq(policy_page, page) {
+            let realm = policy_page
+                .main_world_realm()
+                .ok_or_else(|| JsError::Type("The target document realm is unavailable".into()))?;
+            let owner_scope = realm.scope()?;
+            Ok(crate::trusted_types::parser_options(&owner_scope, policy_page, options, &sink_name, true)?.0)
+        } else {
+            if owner.is_none() && crate::trusted_types::requires_for_script_in(page, doc) {
+                return Err(JsError::Type("The target document parser policy is unavailable".into()));
+            }
+            Ok(crate::trusted_types::parser_options(s, policy_page, options, &sink_name, true)?.0)
+        }
+    };
+    let (context, target, before, options) = if !safe && crate::trusted_types::requires_for_script_in(policy_page, doc) {
+        let options = convert_options()?;
+        let (context, target, before) = resolve_target()?;
+        (context, target, before, options)
+    } else {
+        let (context, target, before) = resolve_target()?;
+        let options = convert_options()?;
+        (context, target, before, options)
     };
     let parser = StreamingFragmentParser::with_filter(page.dom.clone(), context, target, before, options.run_scripts, options.filter).js()?;
     let state = Rc::new(State {

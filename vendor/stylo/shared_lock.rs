@@ -160,6 +160,12 @@ impl<T> Locked<T> {
         unsafe { &*ptr }
     }
 
+    /// pyro: borrow the data using this object's own `SharedRwLock`.
+    pub fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let guard = self.shared_lock.read();
+        f(self.read_with(&guard))
+    }
+
     /// Access the data for reading without verifying the lock. Use with caution.
     pub unsafe fn read_unchecked(&self) -> &T {
         unsafe {

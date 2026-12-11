@@ -8,6 +8,7 @@ use crate::Zero;
 use crate::derives::*;
 use crate::properties::{LogicalGroupId, LonghandId};
 use crate::typed_om::{ToTyped, TypedValue};
+use crate::values::CSSFloat;
 use crate::values::animated::{Context as AnimatedContext, ToAnimatedValue};
 use crate::values::computed::length::{
     CSSPixelLength, NonNegativeLength, NonNegativeLengthPercentage,
@@ -15,8 +16,9 @@ use crate::values::computed::length::{
 use crate::values::computed::{NonNegativeNumber, NonNegativeNumberOrPercentage};
 use crate::values::generics::NonNegative;
 use crate::values::generics::border::{
-    GenericBorderCornerRadius, GenericBorderImageSideWidth, GenericBorderImageSlice,
-    GenericBorderRadius, GenericBorderSpacing,
+    GenericBorderClip, GenericBorderClipItem, GenericBorderCornerRadius,
+    GenericBorderImageSideWidth, GenericBorderImageSlice, GenericBorderRadius,
+    GenericBorderSpacing,
 };
 use crate::values::generics::rect::Rect;
 use crate::values::generics::size::Size2D;
@@ -235,3 +237,9 @@ impl BorderSpacing {
         Au::from(*self.0.height())
     }
 }
+
+/// Computed item for `border-clip`.
+pub type BorderClipItem = GenericBorderClipItem<NonNegativeLengthPercentage, NonNegative<CSSFloat>>;
+
+/// Computed value for `border-clip`.
+pub type BorderClip = GenericBorderClip<BorderClipItem>;

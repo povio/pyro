@@ -73,11 +73,9 @@ impl LayoutPassState<'_> {
                         style::values::computed::Continue::Collapse | style::values::computed::Continue::Discard
                     )
                 {
-                    let max_lines = match &box_style.max_lines {
-                        style::values::computed::MaxLinesProp::Lines(lines) => {
-                            u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?
-                        }
-                        style::values::computed::MaxLinesProp::None => u32::MAX,
+                    let max_lines = match box_style.max_lines.lines.clone().into_rust() {
+                        Some(lines) => u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?,
+                        None => u32::MAX,
                     };
                     return Some(ClampSpec { lines: max_lines, auto: true });
                 }
@@ -631,7 +629,7 @@ impl LayoutPassState<'_> {
                         parley::PositionedLayoutItem::GlyphRun(run) => {
                             let root = run.style_index() == root_style;
                             let mut x = run.offset();
-                            for cluster in run.run().visual_clusters() {
+                            for cluster in run.visual_clusters() {
                                 let advance = cluster.advance();
                                 let space = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || advance <= 0.0;
                                 atoms.push((x, x + advance, space, cluster.is_soft_wrap_opportunity(), root));
@@ -685,9 +683,9 @@ impl LayoutPassState<'_> {
             }
         } else {
             use style::values::computed::BlockEllipsisProp;
-            match &box_style.block_ellipsis {
-                BlockEllipsisProp::None => String::new(),
-                BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
+            match &style.get_inherited_box().block_ellipsis {
+                BlockEllipsisProp::NoEllipsis => String::new(),
+                BlockEllipsisProp::Ellipsis => "\u{2026}".to_owned(),
                 BlockEllipsisProp::String(text) => text.to_string(),
             }
         }
@@ -871,7 +869,7 @@ impl LayoutPassState<'_> {
             match item {
                 parley::PositionedLayoutItem::GlyphRun(run) => {
                     let mut x = run.offset();
-                    for cluster in run.run().visual_clusters() {
+                    for cluster in run.visual_clusters() {
                         let advance = cluster.advance();
                         let space = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || advance <= 0.0;
                         let opportunity = cluster.is_soft_wrap_opportunity().then_some(cluster.text_range().start);

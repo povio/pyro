@@ -27,6 +27,7 @@ pub enum EventInterface {
     InputEvent,
     CompositionEvent,
     TextEvent,
+    TimeEvent,
     BeforeUnloadEvent,
     DeviceMotionEvent,
     DeviceOrientationEvent,
@@ -58,6 +59,8 @@ pub enum EventInterface {
     ContentVisibilityAutoStateChangeEvent,
     /// HTML-in-Canvas `paint` (`crate::html_in_canvas`).
     CanvasPaintEvent,
+    /// HTML-in-Canvas `elementgeometryupdate` (`crate::html_in_canvas`).
+    ElementGeometryUpdateEvent,
     /// CSS Scroll Snap 2 `scrollsnapchange` / `scrollsnapchanging`.
     SnapEvent,
     /// Made in JS on first use (`crate::editing_globals`): natively an
@@ -116,6 +119,8 @@ pub struct EventFields {
     pub(crate) activation: Option<Persistent>,
     /// `UIEvent.view` given to a constructor or init method (a Window).
     pub view: Option<Persistent>,
+    /// `UIEvent.sourceCapabilities` given to a constructor (an InputDeviceCapabilities).
+    pub source_capabilities: Option<Persistent>,
     pub screen_x: f64,
     pub screen_y: f64,
     pub client_x: f64,
@@ -129,6 +134,8 @@ pub struct EventFields {
     pub button: i16,
     pub buttons: u16,
     pub related_target: Option<TargetKey>,
+    /// Related target in another same-origin document (cross-document pointer boundary events).
+    pub(crate) related_target_doc: Option<(std::rc::Weak<crate::PageDom>, TargetKey)>,
     pub(crate) pseudo_hit: Option<(TargetKey, pyro_dom::geometry::GeneratedHit)>,
     pub key: String,
     pub code: String,
@@ -182,6 +189,10 @@ pub struct EventFields {
     /// `SubmitEvent.submitter`, and the `source` of `ToggleEvent` and
     /// `CommandEvent` (one event never has both).
     pub submitter: Option<TargetKey>,
+    /// WebMCP: whether this submit event was invoked by an AI agent/tool, and its execution uuid.
+    pub agent_invoked: bool,
+    pub tool_exec_uuid: Option<u64>,
+    pub tool_responded: bool,
     pub state: Option<Persistent>,
     /// `PopStateEvent.hasUAVisualTransition` (false for every popstate the browser fires: it
     /// draws no visual transition).
@@ -446,6 +457,9 @@ impl EventCore {
         }
         let mut traced = true;
         for realm in realms {
+            if realm.is_deferred() {
+                continue;
+            }
             let Ok(s) = realm.scope() else { continue };
             if let Some(wrapper) = s.lookup_identity(self.page.event_identity(self.id)) {
                 if let Err(err) = self.trace_targets(&s, wrapper, &keys) {
@@ -497,6 +511,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         EventInterface::InputEvent => s.wrap::<InputEvent>(d, Some(key)),
         EventInterface::CompositionEvent => s.wrap::<CompositionEvent>(d, Some(key)),
         EventInterface::TextEvent => s.wrap::<TextEvent>(d, Some(key)),
+        EventInterface::TimeEvent => s.wrap::<TimeEvent>(d, Some(key)),
         EventInterface::BeforeUnloadEvent => s.wrap::<BeforeUnloadEvent>(d, Some(key)),
         EventInterface::DeviceMotionEvent => s.wrap::<DeviceMotionEvent>(d, Some(key)),
         EventInterface::DeviceOrientationEvent => s.wrap::<DeviceOrientationEvent>(d, Some(key)),
@@ -522,6 +537,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         EventInterface::CommandEvent => s.wrap::<CommandEvent>(d, Some(key)),
         EventInterface::InterestEvent => s.wrap::<InterestEvent>(d, Some(key)),
         EventInterface::CanvasPaintEvent => s.wrap::<CanvasPaintEvent>(d, Some(key)),
+        EventInterface::ElementGeometryUpdateEvent => s.wrap::<ElementGeometryUpdateEvent>(d, Some(key)),
         EventInterface::SnapEvent => s.wrap::<SnapEvent>(d, Some(key)),
         EventInterface::ContentVisibilityAutoStateChangeEvent => {
             s.wrap::<ContentVisibilityAutoStateChangeEvent>(d, Some(key))
@@ -713,8 +729,19 @@ fn fill_none<'s>(_: &Scope<'s>, _: &mut EventFields, _: Option<Object<'s>>) -> J
     Ok(())
 }
 
-fn fill_ui<'s>(_: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_ui<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
     f.detail = get_num(init, "detail", 0.0)?;
+    if let Some(o) = init {
+        let sc = o.get_atom("sourceCapabilities")?;
+        if !sc.is_nullish() {
+            if s.unwrap::<InputDeviceCapabilities>(sc).is_none() {
+                return Err(JsError::Type(
+                    "Failed to construct event: member sourceCapabilities is not of type InputDeviceCapabilities.".into(),
+                ));
+            }
+            f.source_capabilities = Some(Persistent::new(s, sc));
+        }
+    }
     Ok(())
 }
 
@@ -993,7 +1020,7 @@ fn fill_storage<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>
     f.storage_url = get_str(Some(o), "url")?;
     let area = o.get_atom("storageArea")?;
     if !area.is_undefined() && !area.is_null() {
-        if s.unwrap::<crate::storage::Storage>(area).is_none() {
+        if !crate::storage::is_storage(s, area) {
             return Err(JsError::Type("StorageEvent: storageArea is not a Storage".into()));
         }
         f.storage_area = Some(StorageAreaRef::Object(Persistent::new(s, area)));
@@ -1200,6 +1227,19 @@ fn fill_submit<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>)
     Ok(())
 }
 
+fn event_target_value<'s>(s: &Scope<'s>, e: &EventData, this: Object<'s>) -> JsResult<Value<'s>> {
+    let k = e.state.borrow().target;
+    let v = target_value(s, &e.page, k)?;
+    if v.is_null() && matches!(k, Some(TargetKey::Other(_))) {
+        if let Some(h) = s.get_hidden(this, "__lpEventTarget")? {
+            if !h.is_null() {
+                return Ok(h);
+            }
+        }
+    }
+    Ok(v)
+}
+
 pub struct Event;
 impl JsClass for Event {
     const NAME: &'static str = "Event";
@@ -1212,14 +1252,8 @@ impl JsClass for Event {
         def.constant("AT_TARGET", 2.0);
         def.constant("BUBBLING_PHASE", 3.0);
         def.getter("type", |s, e| Ok(s.string(&e.state.borrow().ty)));
-        def.getter("target", |s, e| {
-            let k = e.state.borrow().target;
-            target_value(s, &e.page, k)
-        });
-        def.getter("srcElement", |s, e| {
-            let k = e.state.borrow().target;
-            target_value(s, &e.page, k)
-        });
+        def.getter_this("target", |s, e, this| event_target_value(s, e, this));
+        def.getter_this("srcElement", |s, e, this| event_target_value(s, e, this));
         def.getter("currentTarget", |s, e| {
             let k = e.state.borrow().current_target;
             target_value(s, &e.page, k)
@@ -1318,6 +1352,41 @@ impl JsClass for CustomEvent {
     }
 }
 
+/// `InputDeviceCapabilities` (WICG Input Device Capabilities).
+#[derive(Clone, Copy, Default)]
+pub struct InputDeviceCapabilitiesData {
+    pub fires_touch_events: bool,
+    pub pointer_movement_scrolls: bool,
+}
+
+pub struct InputDeviceCapabilities;
+impl JsClass for InputDeviceCapabilities {
+    const NAME: &'static str = "InputDeviceCapabilities";
+    type Data = InputDeviceCapabilitiesData;
+    type Parent = pyro_js::NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |s, nt, a| {
+            let init = if a.is_empty() || a.get(0).is_undefined() || a.get(0).is_null() {
+                None
+            } else if let Some(o) = a.get(0).as_object() {
+                Some(o)
+            } else {
+                return Err(JsError::Type(
+                    "Failed to construct 'InputDeviceCapabilities': parameter 1 ('deviceInitDict') is not an object."
+                        .into(),
+                ));
+            };
+            let data = InputDeviceCapabilitiesData {
+                fires_touch_events: get_bool(init, "firesTouchEvents")?,
+                pointer_movement_scrolls: get_bool(init, "pointerMovementScrolls")?,
+            };
+            s.wrap_new::<Self>(data, nt, None)
+        });
+        def.getter("firesTouchEvents", |s, d| Ok(s.boolean(d.fires_touch_events)));
+        def.getter("pointerMovementScrolls", |s, d| Ok(s.boolean(d.pointer_movement_scrolls)));
+    }
+}
+
 pub struct UiEvent;
 impl JsClass for UiEvent {
     const NAME: &'static str = "UIEvent";
@@ -1333,6 +1402,9 @@ impl JsClass for UiEvent {
             // Trusted UI events carry the window; synthetic ones default to null.
             Ok(if e.state.borrow().is_trusted { s.global().value() } else { s.null() })
         });
+        def.getter("sourceCapabilities", |s, e| {
+            Ok(e.fields.borrow().source_capabilities.as_ref().map_or_else(|| s.null(), |p| p.get(s)))
+        });
         def.method("initUIEvent", 1, |s, e, a| {
             let ty = arg_string(&a, 0, "UIEvent.initUIEvent")?;
             if e.state.borrow().dispatching {
@@ -1343,7 +1415,7 @@ impl JsClass for UiEvent {
             Ok(s.undefined())
         });
         def.getter("pseudoTarget", |s, e| {
-            let Some((owner, hit)) = e.fields.borrow().pseudo_hit else { return Ok(s.null()) };
+            let Some((owner, hit)) = e.fields.borrow().pseudo_hit.clone() else { return Ok(s.null()) };
             let state = e.state.borrow();
             if !state.is_trusted || !state.dispatching || state.current_target.is_none() || state.target != Some(owner) {
                 return Ok(s.null());
@@ -1430,6 +1502,38 @@ impl JsClass for TextEvent {
             let mut f = e.fields.borrow_mut();
             f.view = view;
             f.data = Some(data);
+            drop(f);
+            e.refresh_wrappers();
+            Ok(s.undefined())
+        });
+    }
+}
+
+/// SMIL `TimeEvent`: no constructor, `view`, `detail`, and `initTimeEvent`.
+pub struct TimeEvent;
+impl JsClass for TimeEvent {
+    const NAME: &'static str = "TimeEvent";
+    type Data = EventData;
+    type Parent = Event;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("view", |s, e| {
+            if let Some(view) = &e.fields.borrow().view {
+                return Ok(view.get(s));
+            }
+            Ok(if e.state.borrow().is_trusted { s.global().value() } else { s.null() })
+        });
+        def.getter("detail", |s, e| Ok(s.number(e.fields.borrow().detail)));
+        def.method("initTimeEvent", 1, |s, e, a| {
+            let ty = arg_string(&a, 0, "TimeEvent.initTimeEvent")?;
+            if e.state.borrow().dispatching {
+                return Ok(s.undefined());
+            }
+            init_event_state(e, &ty, false, false);
+            let view = view_value(s, a.get(1))?;
+            let detail = if a.get(2).is_undefined() { 0.0 } else { f64::from(to_i32(a.get(2))?) };
+            let mut f = e.fields.borrow_mut();
+            f.view = view;
+            f.detail = detail;
             drop(f);
             e.refresh_wrappers();
             Ok(s.undefined())
@@ -1624,8 +1728,24 @@ impl JsClass for FocusEvent {
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(1, |s, nt, a| construct::<FocusEvent>(s, nt, a, EventInterface::FocusEvent, fill_focus));
         def.getter("relatedTarget", |s, e| {
-            let k = e.fields.borrow().related_target;
-            target_value(s, &e.page, k)
+            let (local, doc_ref) = {
+                let f = e.fields.borrow();
+                (f.related_target, f.related_target_doc.clone())
+            };
+            if let Some((doc_weak, rk)) = doc_ref {
+                if let Some(doc_page) = doc_weak.upgrade().filter(|p| !p.is_disposed()) {
+                    let connected = doc_page
+                        .dom
+                        .borrow()
+                        .key_node(rk)
+                        .is_some_and(|n| doc_page.dom.borrow().is_connected(n).unwrap_or(false));
+                    if connected {
+                        return target_value(s, &doc_page, Some(rk));
+                    }
+                }
+                return Ok(s.null());
+            }
+            target_value(s, &e.page, local)
         });
     }
 }
@@ -1644,18 +1764,29 @@ fn modifier_state(f: &EventFields, key: &str) -> bool {
 /// padding edge of its target (the retargeted one a listener sees), or its
 /// page position while it has no rendered target element.
 fn mouse_offset(e: &EventData) -> (f64, f64) {
-    let (x, y) = {
+    let (x, y, non_pointing_click) = {
         let f = e.fields.borrow();
-        (f.client_x, f.client_y)
+        let st = e.state.borrow();
+        let npc = st.is_trusted
+            && e.iface == EventInterface::PointerEvent
+            && f.pointer_id == -1
+            && f.pointer_type.is_empty()
+            && f.client_x == 0.0
+            && f.client_y == 0.0;
+        (f.client_x, f.client_y, npc)
     };
+    if non_pointing_click {
+        return (0.0, 0.0);
+    }
     let target = e.state.borrow().target;
     let layout = e.page.layout();
+    let (scroll_x, scroll_y) = (f64::from(layout.scroll_x()), f64::from(layout.scroll_y()));
     let dom = e.page.dom.borrow();
     let Some(el) = target.and_then(|key| dom.key_node(key)).filter(|&node| dom.element(node).is_ok()) else {
-        return (x, y);
+        return (x + scroll_x, y + scroll_y);
     };
     if !layout.is_visible(&dom, el) {
-        return (x, y);
+        return (x + scroll_x, y + scroll_y);
     }
     // CSSOM View: inside an `<svg>`, the position is relative to the outermost `<svg>` (a shape or
     // text has no CSS box of its own; a `<foreignObject>`'s HTML content begins again; WPT cssom-view
@@ -1669,9 +1800,40 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
             }
             el = parent;
         }
+    } else {
+        // Non-replaced inline elements have no block padding box of their own; offsetX/Y are
+        // relative to the nearest non-inline containing ancestor's padding edge.
+        let is_replaced = |node| {
+            dom.element(node).is_ok_and(|e| {
+                e.name.ns != markup5ever::ns!(html)
+                    || matches!(
+                        &*e.name.local,
+                        "img" | "input" | "textarea" | "select" | "button" | "canvas" | "video" | "audio" | "iframe" | "embed" | "object"
+                    )
+            })
+        };
+        while !is_replaced(el)
+            && layout.style().computed(&dom, el).is_some_and(|s| s.box_kind == pyro_dom::style::BoxKind::Inline)
+        {
+            let parent = dom
+                .parent_element(el)
+                .ok()
+                .flatten()
+                .or_else(|| dom.parent(el).ok().flatten().and_then(|p| dom.fragment_host(p).ok().flatten()));
+            let Some(p) = parent else { break };
+            el = p;
+        }
     }
     let rect = layout.bounding_client_rect(&dom, el);
     (x - rect.left() - layout.client_left(&dom, el), y - rect.top() - layout.client_top(&dom, el))
+}
+
+/// `pageX`/`pageY` (CSSOM View §10.1): `clientX`/`clientY` plus the initial containing block
+/// scroll offset (`scrollX`/`scrollY`).
+fn mouse_page(e: &EventData) -> (f64, f64) {
+    let f = e.fields.borrow();
+    let layout = e.page.layout();
+    (f.client_x + f64::from(layout.scroll_x()), f.client_y + f64::from(layout.scroll_y()))
 }
 
 /// Legacy `layerX`/`layerY` (Chrome, Firefox and Safari; UI Events issue 398): the event's position
@@ -1717,9 +1879,8 @@ impl JsClass for MouseEvent {
         def.getter("clientY", |s, e| Ok(s.number(e.fields.borrow().client_y)));
         def.getter("x", |s, e| Ok(s.number(e.fields.borrow().client_x)));
         def.getter("y", |s, e| Ok(s.number(e.fields.borrow().client_y)));
-        // No scrolling offset model beyond the viewport origin: page == client.
-        def.getter("pageX", |s, e| Ok(s.number(e.fields.borrow().client_x)));
-        def.getter("pageY", |s, e| Ok(s.number(e.fields.borrow().client_y)));
+        def.getter("pageX", |s, e| Ok(s.number(mouse_page(e).0)));
+        def.getter("pageY", |s, e| Ok(s.number(mouse_page(e).1)));
         def.getter("layerX", |s, e| Ok(s.number(mouse_layer(e).0)));
         def.getter("layerY", |s, e| Ok(s.number(mouse_layer(e).1)));
         def.getter("offsetX", |s, e| Ok(s.number(mouse_offset(e).0)));
@@ -1730,11 +1891,31 @@ impl JsClass for MouseEvent {
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));
         def.getter("altKey", |s, e| Ok(s.boolean(e.fields.borrow().alt_key)));
         def.getter("metaKey", |s, e| Ok(s.boolean(e.fields.borrow().meta_key)));
+        def.pure_method("getModifierState", 1, |s, e, a| {
+            let k = arg_string(&a, 0, "getModifierState")?;
+            Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
+        });
         def.getter("button", |s, e| Ok(s.number(e.fields.borrow().button as f64)));
         def.getter("buttons", |s, e| Ok(s.number(e.fields.borrow().buttons as f64)));
         def.getter("relatedTarget", |s, e| {
-            let k = e.fields.borrow().related_target;
-            target_value(s, &e.page, k)
+            let (local, doc_ref) = {
+                let f = e.fields.borrow();
+                (f.related_target, f.related_target_doc.clone())
+            };
+            if let Some((doc_weak, rk)) = doc_ref {
+                if let Some(doc_page) = doc_weak.upgrade().filter(|p| !p.is_disposed()) {
+                    let connected = doc_page
+                        .dom
+                        .borrow()
+                        .key_node(rk)
+                        .is_some_and(|n| doc_page.dom.borrow().is_connected(n).unwrap_or(false));
+                    if connected {
+                        return target_value(s, &doc_page, Some(rk));
+                    }
+                }
+                return Ok(s.null());
+            }
+            target_value(s, &e.page, local)
         });
         def.getter("fromElement", |s, e| {
             if e.iface == EventInterface::PointerEvent {
@@ -1870,6 +2051,7 @@ fn coalesced_entry(e: &EventData) -> EventData {
         f.button = o.button;
         f.buttons = o.buttons;
         f.related_target = o.related_target;
+        f.related_target_doc = o.related_target_doc.clone();
         f.pointer_id = o.pointer_id;
         f.pointer_type = o.pointer_type.clone();
         f.is_primary = o.is_primary;
@@ -1976,6 +2158,10 @@ impl JsClass for KeyboardEvent {
             let k = arg_string(&a, 0, "getModifierState")?;
             Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
         });
+        def.pure_method("getModifierState", 1, |s, e, a| {
+            let k = arg_string(&a, 0, "getModifierState")?;
+            Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
+        });
         // https://w3c.github.io/uievents/#idl-keyboardevent-initializers
         def.method("initKeyboardEvent", 1, |s, e, a| {
             let ty = arg_string(&a, 0, "KeyboardEvent.initKeyboardEvent")?;
@@ -2026,7 +2212,7 @@ impl JsClass for InputEvent {
                 // Later DOM mutations must not hide the snapshot from a listener
                 // on the original path or expose it to a retargeted ancestor.
                 let state = e.state.borrow();
-                if state.current_target.is_some() && state.target == Some(*host) {
+                if state.target == Some(*host) {
                     let (start, end) = range.points();
                     let data = crate::range::StaticRangeData::from_points(&e.page, start, end)?;
                     let range = s.wrap::<crate::range::StaticRange>(data, None)?;
@@ -2075,9 +2261,10 @@ impl JsClass for GamepadEvent {
     }
 }
 
-fn fill_gamepad<'s>(_: &Scope<'s>, _: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_gamepad<'s>(s: &Scope<'s>, _: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
     if let Some(o) = init {
-        if !o.get_atom("gamepad")?.is_nullish() {
+        let gp = o.get_atom("gamepad")?;
+        if !gp.is_nullish() && s.unwrap::<crate::gamepad::Gamepad>(gp).is_none() {
             return Err(JsError::Type(
                 "Failed to construct 'GamepadEvent': Failed to read the 'gamepad' property from 'GamepadEventInit': Failed to convert value to 'Gamepad'."
                     .into(),
@@ -2143,7 +2330,7 @@ impl JsClass for ErrorEvent {
         def.getter("filename", |s, e| Ok(s.string(&e.fields.borrow().filename)));
         def.getter("lineno", |s, e| Ok(s.number(e.fields.borrow().lineno as f64)));
         def.getter("colno", |s, e| Ok(s.number(e.fields.borrow().colno as f64)));
-        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.undefined(), |p| p.get(s))));
+        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.null(), |p| p.get(s))));
     }
 }
 
@@ -2281,6 +2468,29 @@ impl JsClass for SubmitEvent {
         def.getter("submitter", |s, e| {
             let k = e.fields.borrow().submitter;
             target_value(s, &e.page, k)
+        });
+        def.getter("agentInvoked", |s, e| Ok(s.boolean(e.fields.borrow().agent_invoked)));
+        def.method("respondWith", 1, |s, e, a| {
+            a.require(1, "SubmitEvent.respondWith")?;
+            let (agent_invoked, already_responded, uuid) = {
+                let f = e.fields.borrow();
+                (f.agent_invoked, f.tool_responded, f.tool_exec_uuid)
+            };
+            let (dispatching, canceled) = {
+                let st = e.state.borrow();
+                (st.phase as u16 != 0, st.canceled)
+            };
+            if !agent_invoked || !dispatching || !canceled || already_responded {
+                return Err(JsError::dom(
+                    "InvalidStateError",
+                    "Failed to execute 'respondWith' on 'SubmitEvent': respondWith() can only be called during a canceled agent-invoked submit event.",
+                ));
+            }
+            e.fields.borrow_mut().tool_responded = true;
+            if let Some(uuid) = uuid {
+                crate::webmcp::declarative_respond_with(s, &e.page, uuid, a.get(0))?;
+            }
+            Ok(s.undefined())
         });
     }
 }
@@ -2431,6 +2641,23 @@ impl JsClass for InterestEvent {
     }
 }
 
+fn frozen_elements_array<'s>(s: &Scope<'s>, e: &EventData) -> JsResult<Value<'s>> {
+    if let Some(array) = e.fields.borrow().changed_elements_array.as_ref() {
+        return Ok(array.get(s));
+    }
+    let nodes = e.fields.borrow().changed_elements.clone();
+    let mut values = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        // A changed element can be gone by the time the array is read.
+        if let Ok(o) = crate::node::wrap_node(s, &e.page, node) {
+            values.push(o.value());
+        }
+    }
+    let array = s.frozen_array(&values)?;
+    e.fields.borrow_mut().changed_elements_array = Some(Persistent::new(s, array));
+    Ok(array)
+}
+
 /// HTML-in-Canvas `CanvasPaintEvent`: the `paint` event of a
 /// `<canvas content=drawable>`, with the drawable elements that changed.
 pub struct CanvasPaintEvent;
@@ -2443,22 +2670,30 @@ impl JsClass for CanvasPaintEvent {
             construct::<CanvasPaintEvent>(s, nt, a, EventInterface::CanvasPaintEvent, fill_canvas_paint)
         });
         // [SameObject] FrozenArray<Element>.
-        def.getter("changedElements", |s, e| {
-            if let Some(array) = e.fields.borrow().changed_elements_array.as_ref() {
-                return Ok(array.get(s));
-            }
-            let nodes = e.fields.borrow().changed_elements.clone();
-            let mut values = Vec::with_capacity(nodes.len());
-            for node in nodes {
-                // A changed element can be gone by the time the array is read.
-                if let Ok(o) = crate::node::wrap_node(s, &e.page, node) {
-                    values.push(o.value());
-                }
-            }
-            let array = s.frozen_array(&values)?;
-            e.fields.borrow_mut().changed_elements_array = Some(Persistent::new(s, array));
-            Ok(array)
+        def.getter("changedElements", |s, e| frozen_elements_array(s, e));
+    }
+}
+
+/// HTML-in-Canvas `ElementGeometryUpdateEvent`: the `elementgeometryupdate`
+/// event of a placeholder `<canvas>` when its `OffscreenCanvas` updates or clears
+/// element geometry.
+pub struct ElementGeometryUpdateEvent;
+impl JsClass for ElementGeometryUpdateEvent {
+    const NAME: &'static str = "ElementGeometryUpdateEvent";
+    type Data = EventData;
+    type Parent = Event;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(1, |s, nt, a| {
+            construct::<ElementGeometryUpdateEvent>(
+                s,
+                nt,
+                a,
+                EventInterface::ElementGeometryUpdateEvent,
+                fill_element_geometry_update,
+            )
         });
+        // [SameObject] FrozenArray<Element>.
+        def.getter("elements", |s, e| frozen_elements_array(s, e));
     }
 }
 
@@ -2517,15 +2752,20 @@ fn fill_snap<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -
     Ok(())
 }
 
-/// `changedElements` of a CanvasPaintEventInit: a sequence of Elements.
-fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+fn fill_elements_list<'s>(
+    s: &Scope<'s>,
+    f: &mut EventFields,
+    init: Option<Object<'s>>,
+    event_name: &str,
+    prop_name: &'static str,
+) -> JsResult<()> {
     let Some(o) = init else { return Ok(()) };
-    let v = o.get_atom("changedElements")?;
+    let v = o.get_atom(prop_name)?;
     if v.is_undefined() {
         return Ok(());
     }
-    let what = "Failed to construct 'CanvasPaintEvent': The provided value cannot be converted to a sequence.";
-    let seq = s.sequence(v, what)?;
+    let what = format!("Failed to construct '{event_name}': The provided value cannot be converted to a sequence.");
+    let seq = s.sequence(v, &what)?;
     let len = seq.get_atom("length")?.to_number()? as u32;
     let page = page_of(s)?;
     for i in 0..len {
@@ -2537,13 +2777,25 @@ fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object
             Some(n) => f.changed_elements.push(n.id),
             None => {
                 return Err(JsError::Type(
-                    "Failed to construct 'CanvasPaintEvent': Failed to read the 'changedElements' property from 'CanvasPaintEventInit': Failed to convert value to 'Element'."
-                        .into(),
+                    format!(
+                        "Failed to construct '{event_name}': Failed to read the '{prop_name}' property from '{event_name}Init': Failed to convert value to 'Element'."
+                    )
+                    .into(),
                 ))
             }
         }
     }
     Ok(())
+}
+
+/// `changedElements` of a CanvasPaintEventInit: a sequence of Elements.
+fn fill_canvas_paint<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+    fill_elements_list(s, f, init, "CanvasPaintEvent", "changedElements")
+}
+
+/// `elements` of an ElementGeometryUpdateEventInit: a sequence of Elements.
+fn fill_element_geometry_update<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+    fill_elements_list(s, f, init, "ElementGeometryUpdateEvent", "elements")
 }
 
 pub struct PopStateEvent;
@@ -2593,7 +2845,7 @@ impl JsClass for StorageEvent {
             let area = a.get(7);
             let area = if area.is_undefined() || area.is_null() {
                 None
-            } else if s.unwrap::<crate::storage::Storage>(area).is_some() {
+            } else if crate::storage::is_storage(s, area) {
                 Some(StorageAreaRef::Object(Persistent::new(s, area)))
             } else {
                 return Err(JsError::Type("parameter 8 is not of type 'Storage'.".into()));
@@ -2843,6 +3095,7 @@ impl JsClass for MessageEvent {
 /// The events a worker's realm exposes.
 pub(crate) fn register_for_worker(engine: &pyro_js::Engine) {
     engine.register::<Event>();
+    engine.register::<InputDeviceCapabilities>();
     engine.register::<CustomEvent>();
     engine.register::<ProgressEvent>();
     engine.register::<ErrorEvent>();
@@ -2852,6 +3105,7 @@ pub(crate) fn register_for_worker(engine: &pyro_js::Engine) {
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Event>();
+    engine.register::<InputDeviceCapabilities>();
     engine.register::<CustomEvent>();
     engine.register::<UiEvent>();
     engine.register::<FocusEvent>();
@@ -2864,6 +3118,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<CompositionEvent>();
     engine.register::<GamepadEvent>();
     engine.register::<TextEvent>();
+    engine.register::<TimeEvent>();
     engine.register::<BeforeUnloadEvent>();
     engine.register::<DeviceMotionEvent>();
     engine.register::<DeviceMotionEventAcceleration>();
@@ -2890,6 +3145,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<TransitionEvent>();
     engine.register::<ToggleEvent>();
     engine.register::<CanvasPaintEvent>();
+    engine.register::<ElementGeometryUpdateEvent>();
     engine.register::<SnapEvent>();
     engine.register::<ContentVisibilityAutoStateChangeEvent>();
     engine.register::<CommandEvent>();
@@ -2958,7 +3214,7 @@ impl JsClass for Touch {
         def.getter("radiusY", |s, t| Ok(s.number(t.point.radius_y)));
         def.getter("rotationAngle", |s, t| Ok(s.number(t.point.rotation_angle)));
         def.getter("force", |s, t| Ok(s.number(t.point.force)));
-        def.getter("altitudeAngle", |s, _t| Ok(s.number(std::f64::consts::FRAC_PI_2)));
+        def.getter("altitudeAngle", |s, _t| Ok(s.number(f64::from(std::f32::consts::FRAC_PI_2))));
         def.getter("azimuthAngle", |s, _t| Ok(s.number(0.0)));
         def.getter("touchType", |s, _t| Ok(s.string("direct")));
     }
@@ -3113,5 +3369,9 @@ impl JsClass for TouchEvent {
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));
         def.getter("altKey", |s, e| Ok(s.boolean(e.fields.borrow().alt_key)));
         def.getter("metaKey", |s, e| Ok(s.boolean(e.fields.borrow().meta_key)));
+        def.pure_method("getModifierState", 1, |s, e, a| {
+            let k = arg_string(&a, 0, "getModifierState")?;
+            Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
+        });
     }
 }

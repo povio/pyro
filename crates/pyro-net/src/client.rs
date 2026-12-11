@@ -311,6 +311,7 @@ enum Cmd {
     /// The request, its sink, when the caller started it, and what the
     /// caller's thread already did of its first hop ([`Staged`]).
     Fetch(RequestId, Box<Request>, ResponseSink, Instant, Option<Staged>),
+    Preconnect(Box<Request>),
     Cancel(RequestId),
     WebSocket(Box<websocket::Start>),
     WebTransport(Box<webtransport::Start>),
@@ -336,7 +337,8 @@ impl IoChannel {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let (s2, c2) = (self.shared.clone(), self.cookies.clone());
-        let thread = std::thread::Builder::new().name("pyro-net-io".into()).spawn(move || io_main(rx, s2, c2))?;
+        let live = LiveIoThread::enter();
+        let thread = std::thread::Builder::new().name("pyro-net-io".into()).spawn(move || io_main(rx, s2, c2, live))?;
         self.sender = tx;
         self.thread = Some(thread);
         self.can_spawn = false;
@@ -464,13 +466,20 @@ struct Shared {
     /// `Clear-Site-Data` that named the prefetch cache (`"prefetchCache"`, `"cache"`, `"*"`): the
     /// serialized origin of the response and when it arrived (the newest 64).
     prefetch_clears: Mutex<Vec<(String, Instant)>>,
+    /// `Clear-Site-Data` that named `"cache"` or `"*"`: `(origin, top_level_site, timestamp)` for
+    /// partitioning-aware BFCache eviction.
+    bfcache_clears: Mutex<Vec<(String, Option<String>, Instant)>>,
     /// Where `Clear-Site-Data: "storage"` goes (called on the network thread with the serialized origin of the
     /// response; the embedder posts the clearing to wherever the storage lives).
     clear_storage: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
+    clear_storage_partition: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Device Bound Session Credentials: this context's sessions and the key maker.
     dbsc: Mutex<crate::dbsc::State>,
     /// Whether `dbsc` holds a session: until then no request looks at it.
     dbsc_active: std::sync::atomic::AtomicBool,
+    /// Called when a DBSC registration stores a session (`DeviceBoundSessionRegistrationObserver`).
+    dbsc_observer: Mutex<Option<Arc<dyn Fn(crate::dbsc::DbscObservedSession) + Send + Sync>>>,
     epoch: Instant,
     /// `Security.setIgnoreCertificateErrors`: HTTPS requests skip certificate
     /// verification (handshake signatures are still checked).
@@ -566,6 +575,7 @@ impl Shared {
         // pyro: the hop is same-origin and the response's tainting is "basic" (no hop of a no-cors
         // request went to another origin): Fetch includes credentials for "same-origin" then only.
         same_origin: bool,
+        origin_tainted: bool,
     ) -> HeaderMap {
         // Read under the lock: the settings are a header map and strings a
         // request would otherwise copy to read them once.
@@ -628,8 +638,13 @@ impl Shared {
             // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
             // header delegates to it (a document that names no `ch-*` feature delegates nothing).
             if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
-                if (!same_origin || framed) && req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
-                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+                let target_origin = req.url.origin().ascii_serialization();
+                if (!same_origin || framed || delegation.top_origin != target_origin)
+                    && req.destination != Destination::Document
+                    && !req.cross_site_prefetch
+                    && !req.defaults.no_accept_ch
+                {
+                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, same_origin && !framed, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
                 }
             }
             // The document's own `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements: its requests, not a
@@ -680,12 +695,22 @@ impl Shared {
             "gzip, deflate, br, zstd"
         };
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(encodings));
-        if req.body.is_none() && matches!(req.method, Method::POST | Method::PUT) {
+        if req.body.as_ref().is_none_or(Bytes::is_empty) && matches!(req.method, Method::POST | Method::PUT) {
             h.entry(header::CONTENT_LENGTH).or_insert(HeaderValue::from_static("0"));
         }
         if let Some(origin) = &req.origin {
             if cors_cross || !matches!(req.method, Method::GET | Method::HEAD) {
-                if let Ok(v) = HeaderValue::from_str(origin) {
+                let value = if origin_tainted
+                    || (req.mode != RequestMode::Cors
+                        && (req.referrer_policy == crate::referrer::ReferrerPolicy::NoReferrer
+                            || (req.referrer_policy == crate::referrer::ReferrerPolicy::SameOrigin
+                                && !same_origin)))
+                {
+                    "null"
+                } else {
+                    origin.as_str()
+                };
+                if let Ok(v) = HeaderValue::from_str(value) {
                     h.insert(header::ORIGIN, v);
                 }
             }
@@ -702,25 +727,35 @@ impl Shared {
         if crate::cookies::is_trustworthy(&req.url) {
             h.insert(SEC_FETCH_SITE, HeaderValue::from_static(site.as_str()));
             h.insert(SEC_FETCH_MODE, HeaderValue::from_static(crate::referrer::fetch_mode(req.mode, req.destination)));
-            let dest = if req.destination == Destination::Iframe && req.is_frame_element {
+            let dest = if req.is_prefetch_as_fetch {
+                "fetch"
+            } else if req.destination == Destination::Iframe && req.is_frame_element {
                 "frame"
             } else {
                 crate::referrer::fetch_dest(req.destination)
             };
             h.insert(SEC_FETCH_DEST, HeaderValue::from_static(dest));
             // (A prefetch is not a user's navigation: no `Sec-Fetch-User`.)
-            if (req.user_activated || (site == FetchSite::None && !req.is_history_navigation))
-                && req.destination == Destination::Document
+            if ((req.user_activated && matches!(req.destination, Destination::Document | Destination::Iframe))
+                || (site == FetchSite::None && !req.is_history_navigation && req.destination == Destination::Document))
                 && !h.contains_key(SEC_PURPOSE)
             {
                 h.insert(SEC_FETCH_USER, HeaderValue::from_static("?1"));
+            }
+            // Storage Access API: a cross-site request (not a top-level navigation) that carries credentials says whether its
+            // document has storage access for the target's site.
+            if site == FetchSite::CrossSite
+                && req.destination != Destination::Document
+                && includes_credentials(req.hop_credentials(same_origin), same_origin) {
+                let access = req.defaults.cookie_blocking.as_ref().map_or("none", |b| b.storage_access(&req.url));
+                h.insert(SEC_FETCH_STORAGE_ACCESS, HeaderValue::from_static(access));
             }
         }
         // Cookies.
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
         let send_cookies = includes_credentials(req.hop_credentials(same_origin), same_origin);
         if send_cookies && !req.cross_site_prefetch && !h.contains_key(header::COOKIE) && !cookies_blocked(req, &req.url) {
-            let (ctx, ancestor) = cookie_site_context(req, origin_url);
+            let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
             let cookie = {
                 let mut jar = jar_of(req, cookies).lock().unwrap();
                 if jar.is_empty() {
@@ -772,7 +807,7 @@ impl Shared {
 // Each top-level navigation hop selects the destination's partition. An
 // iframe or subresource retains the outermost document's site on redirects.
 fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'a, str>> {
-    if request.destination == Destination::Document {
+    if is_top_level_cookie_request(request) {
         crate::cookies::partition_key(url).map(Cow::Owned)
     } else {
         request.top_level_site.as_deref().map(Cow::Borrowed)
@@ -793,7 +828,8 @@ fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -
         Destination::Document | Destination::Iframe => crate::cookies::partition_key(url)?,
         _ => initiator_site?.to_owned(),
     };
-    Some(format!("{top}\n{frame}"))
+    let cross_ancestor = request.cross_site_ancestor || (request.destination != Destination::Document && top != frame);
+    Some(if cross_ancestor { format!("{top}\n{frame}\nx") } else { format!("{top}\n{frame}") })
 }
 
 /// The jar a request reads its cookies from and stores them in: the ephemeral one of a credentialless
@@ -812,14 +848,22 @@ fn cookies_blocked(request: &Request, url: &Url) -> bool {
 /// The SameSite context a request's cookies are chosen in, and whether it runs below a cross-site
 /// ancestor (the partition test): shared by the `Cookie` header and Device Bound Session
 /// Credentials' "is a bound cookie missing from this request".
-fn cookie_site_context(req: &Request, origin_url: Option<&Url>) -> (SiteContext, bool) {
-    let top = matches!(req.destination, Destination::Document);
+fn is_top_level_cookie_request(req: &Request) -> bool {
+    req.destination == Destination::Document || req.is_top_level_navigation
+}
+
+fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (SiteContext, bool) {
+    let top = is_top_level_cookie_request(req);
     let safe = matches!(req.method, Method::GET | Method::HEAD);
     let ancestor = cookie_partition_cross_site(req, &req.url);
     let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
         SiteContext::CrossSite
-    } else if req.mode == RequestMode::Navigate && req.origin.is_none() {
-        SiteContext::SameSite
+    } else if site == FetchSite::CrossSite {
+        if top && safe {
+            SiteContext::CrossSiteTopLevelSafe
+        } else {
+            SiteContext::CrossSite
+        }
     } else if req.origin.is_some() && origin_url.is_none() {
         if top && safe {
             SiteContext::CrossSiteTopLevelSafe
@@ -833,7 +877,7 @@ fn cookie_site_context(req: &Request, origin_url: Option<&Url>) -> (SiteContext,
 }
 
 fn cookie_partition_cross_site(request: &Request, url: &Url) -> bool {
-    request.destination != Destination::Document
+    !is_top_level_cookie_request(request)
         && (request.cross_site_ancestor || request.top_level_site.as_deref().is_some_and(|top| {
             crate::cookies::partition_key(url).as_deref() != Some(top)
         }))
@@ -843,13 +887,13 @@ fn cookie_partition_cross_site(request: &Request, url: &Url) -> bool {
 /// even when initiated cross-site and using an unsafe method. Subresource
 /// responses remain subject to the request's site-for-cookies.
 fn response_cookie_site(request: &Request, url: &Url) -> SiteContext {
-    if request.destination == Destination::Document {
+    if is_top_level_cookie_request(request) {
         return SiteContext::SameSite;
     }
     if cookie_partition_cross_site(request, url) {
         return SiteContext::CrossSite;
     }
-    match request.origin.as_deref() {
+    match request.origin.as_deref().or(request.initiator_origin.as_deref()) {
         Some(origin) => Url::parse(origin).map_or(SiteContext::CrossSite, |origin| site_context(Some(&origin), url, false, false)),
         None => SiteContext::SameSite,
     }
@@ -894,6 +938,7 @@ fn response_head(
 ) -> ResponseHead {
     // Fetch "extract a MIME type" over every Content-Type value, not just the first line.
     let (mime, charset) = extract_mime_type(&headers);
+    let multipart_boundary = crate::request::extract_mime_boundary(&headers);
     ResponseHead {
         url: url.clone(),
         status,
@@ -901,6 +946,7 @@ fn response_head(
         headers,
         mime,
         charset,
+        multipart_boundary,
         redirected,
         from_cache: false,
         from_prefetch_cache: false,
@@ -928,9 +974,14 @@ impl Drop for Inner {
         if let Some(t) = thread {
             // The last handle may go on the I/O thread itself (a sink or an
             // upgraded `RequestCanceller` there owned it). A thread cannot
-            // join itself: its loop ends once it is back at the closed channel.
+            // join itself: record it so `suspend_for_fork` still waits for it
+            // to exit before `fork()`.
             if t.thread().id() != std::thread::current().id() {
                 let _ = t.join();
+            } else {
+                let mut detached = DETACHED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+                detached.retain(|h| !h.is_finished());
+                detached.push(t);
             }
         } else {
             // No live I/O thread ran `CloseObservers`, so close observers now.
@@ -956,6 +1007,12 @@ pub struct RequestCanceller {
 }
 
 impl RequestCanceller {
+    /// Upgrades to a [`NetClient`] if the client is still alive (do not store the returned
+    /// handle inside a request sink closure).
+    pub fn upgrade(&self) -> Option<NetClient> {
+        self.inner.upgrade().map(|inner| NetClient { inner })
+    }
+
     /// [`NetClient::cancel`]. Nothing once the client is gone: its requests
     /// failed with `Aborted` then.
     pub fn cancel(&self, id: RequestId) {
@@ -984,9 +1041,12 @@ impl NetClient {
             basic_auth_stored: std::sync::atomic::AtomicBool::new(false),
             client_hints: Mutex::default(),
             prefetch_clears: Mutex::default(),
+            bfcache_clears: Mutex::default(),
             clear_storage: Mutex::default(),
+            clear_storage_partition: Mutex::default(),
             dbsc: Mutex::default(),
             dbsc_active: std::sync::atomic::AtomicBool::new(false),
+            dbsc_observer: Mutex::default(),
             epoch: Instant::now(),
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
             network_changed: tokio::sync::Notify::new(),
@@ -1027,6 +1087,16 @@ impl NetClient {
     pub fn prefetch_cache_cleared_since(&self, origin: &str, since: Instant) -> bool {
         self.inner.shared.prefetch_clears.lock().unwrap().iter().any(|(o, at)| o == origin && *at >= since)
     }
+    /// Whether `Clear-Site-Data: "cache"` cleared `origin` under `top_level_site` after `since`.
+    pub fn bfcache_cleared_since(&self, origin: &str, top_level_site: Option<&str>, since: Instant) -> bool {
+        self.inner
+            .shared
+            .bfcache_clears
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(o, top, at)| o == origin && top.as_deref() == top_level_site && *at >= since)
+    }
     /// Whether the jar holds a cookie that a navigation to `url` could send, whatever its
     /// `SameSite` (an inclusive check: Chrome refuses a cross-site speculation-rules prefetch of a
     /// URL the user has any cookie for, as its credential-less response would stand in for the
@@ -1053,6 +1123,12 @@ impl NetClient {
         let mut jar = self.inner.cookies.lock().unwrap();
         let partition = crate::cookies::partition_key(url);
         jar.header_for_context(url, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false)
+    }
+    /// Snapshots the cookie values for `names` that a same-site navigation to `url` would send now.
+    pub fn cookie_indices_values(&self, url: &Url, names: &[String]) -> Vec<(String, Option<String>)> {
+        let mut jar = self.inner.cookies.lock().unwrap();
+        let partition = crate::cookies::partition_key(url);
+        jar.cookie_values_for(url, names, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false)
     }
     /// Stores the cookies a cross-site prefetch's responses carried (`Request::deferred_cookies`),
     /// as the responses' own hops would have: a navigation uses the prefetch.
@@ -1148,10 +1224,28 @@ impl NetClient {
     pub fn set_clear_storage_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
         *self.inner.shared.clear_storage.lock().unwrap() = sink;
     }
+    /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
+    pub fn set_clear_storage_partition_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.inner.shared.clear_storage_partition.lock().unwrap() = sink;
+    }
     /// Where the key pairs of Device Bound Session Credentials come from; `None` (the default):
     /// `Secure-Session-Registration` is ignored.
     pub fn set_dbsc_keys(&self, keys: Option<Arc<dyn crate::dbsc::KeyFactory>>) {
         self.inner.shared.dbsc.lock().unwrap_or_else(|e| e.into_inner()).keys = keys;
+    }
+    /// Sets the callback invoked when a new DBSC session is registered.
+    pub fn set_dbsc_observer_sink(&self, sink: Option<Arc<dyn Fn(crate::dbsc::DbscObservedSession) + Send + Sync>>) {
+        *self.inner.shared.dbsc_observer.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+    /// Existing DBSC sessions visible to a document at `doc_url`.
+    pub fn dbsc_sessions_for(&self, doc_url: &Url) -> Vec<crate::dbsc::DbscObservedSession> {
+        let state = self.inner.shared.dbsc.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sessions
+            .iter()
+            .map(|s| s.observed(self.inner.shared.epoch))
+            .filter(|s| s.visible_to(doc_url))
+            .collect()
     }
     /// Network.clearBrowserCache: drops every HTTP cache entry of this context.
     pub fn clear_http_cache(&self) {
@@ -1189,6 +1283,14 @@ impl NetClient {
         let id = self.next_request_id();
         self.fetch_with_id(id, req, sink);
         id
+    }
+
+    /// Initiates an HTTP/TLS preconnect for `req` (when allowed by policy and scheme).
+    pub fn preconnect(&self, req: Request) {
+        if req.csp.as_ref().is_some_and(|csp| csp.blocks_request()) {
+            return;
+        }
+        let _ = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Preconnect(Box::new(req)));
     }
 
     pub fn fetch_with_id(&self, id: RequestId, req: Request, sink: ResponseSink) {
@@ -1459,6 +1561,7 @@ impl LocalPause {
             cors_cross,
             site,
             same_origin,
+            req.origin_tainted,
         );
         shared.cache_mode(&req, &mut headers);
         let info = || RequestInfo {
@@ -1571,7 +1674,9 @@ fn fail_local(shared: &Shared, id: RequestId, req: &Request, sink: &mut Response
 // ---------------------------------------------------------------------------
 // I/O thread
 
-type HttpClient = Client<ProbeConnector<hyper_rustls::HttpsConnector<ProxyConnector>>, Full<Bytes>>;
+type BaseConnector = hyper_rustls::HttpsConnector<ProxyConnector>;
+type HttpClient = Client<ProbeConnector<BaseConnector>, Full<Bytes>>;
+type PoolEntry = (HttpClient, Arc<H2Sessions>, ProbeConnector<BaseConnector>);
 
 /// How many server names one TLS session store remembers (rustls' own default).
 const TLS_SESSION_SERVERS: usize = 256;
@@ -1689,7 +1794,7 @@ fn http_client(
     tls: &rustls::ClientConfig,
     proxy: Option<Arc<ProxyState>>,
     sessions: Arc<H2Sessions>,
-) -> HttpClient {
+) -> (HttpClient, ProbeConnector<BaseConnector>) {
     let mut connector = HttpConnector::new_with_resolver(crate::timing::TimedResolver::new());
     connector.set_connect_timeout(Some(config.connect_timeout));
     connector.set_nodelay(true);
@@ -1707,11 +1812,12 @@ fn http_client(
     // lowercases every `HeaderName`, so without this hyper writes `origin:`; HTTP/2 lowercases on the wire anyway.
     // hyper stops at 100 response headers ("message head is too large"); Chrome limits the head's bytes only, and WPT
     // fetch/api/headers/header-values reads 254 echoed headers back. The head is still capped by the 400 KB buffer.
-    Client::builder(TokioExecutor::new())
+    let client = Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .http1_title_case_headers(true)
         .http1_max_headers(1024)
-        .build(connector)
+        .build(connector.clone());
+    (client, connector)
 }
 
 /// Whether a header value holds NUL, CR or LF, the bytes that end or corrupt a header line. A caller that
@@ -1737,6 +1843,36 @@ fn header_case_map(headers: &HeaderMap, spelled: &[(http::HeaderName, Bytes)]) -
 
 /// Every client of the process, for [`suspend_for_fork`].
 static CLIENTS: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
+
+/// I/O thread handles whose last [`Inner`] was dropped on the I/O thread
+/// itself (cannot join themselves), so [`suspend_for_fork`] still joins them.
+static DETACHED_THREADS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Count of live `pyro-net-io` threads (incremented before spawn, decremented
+/// as the very last action of `io_main`), so [`suspend_for_fork`] cannot miss
+/// a thread in the window between `Arc<Inner>` refcount hitting zero and
+/// `DETACHED_THREADS` receiving its handle.
+static LIVE_IO_THREADS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+struct LiveIoThread;
+
+impl LiveIoThread {
+    fn enter() -> Self {
+        let mut count = LIVE_IO_THREADS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        LiveIoThread
+    }
+}
+
+impl Drop for LiveIoThread {
+    fn drop(&mut self) {
+        let mut count = LIVE_IO_THREADS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            LIVE_IO_THREADS.1.notify_all();
+        }
+    }
+}
 
 /// Run on an I/O thread once it has been quiet for [`IO_IDLE_RELEASE`]
 /// ([`set_idle_release`]).
@@ -1808,22 +1944,48 @@ impl IdleRelease {
 /// flight fail with `Aborted`; cookies, cache and observers are kept. Call
 /// [`resume_after_fork`] afterwards, in the parent and in the child.
 pub fn suspend_for_fork() {
-    let clients: Vec<Arc<Inner>> =
-        CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|c| c.upgrade()).collect();
-    for inner in clients {
-        inner.shared.suspending.store(true, Ordering::Release);
-        inner.abort_local();
-        let thread = {
-            let mut io = inner.tx.lock().unwrap_or_else(|e| e.into_inner());
-            io.can_spawn = false;
-            if !io.sender.is_closed() {
-                let (dead, _) = mpsc::unbounded_channel();
-                io.sender = dead;
-            }
-            io.thread.take()
+    loop {
+        let clients: Vec<Arc<Inner>> = {
+            let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+            clients.retain(|c| c.strong_count() > 0);
+            clients.iter().filter_map(|c| c.upgrade()).collect()
         };
-        if let Some(t) = thread {
-            let _ = t.join();
+        let mut threads = Vec::new();
+        for inner in clients {
+            inner.shared.suspending.store(true, Ordering::Release);
+            inner.abort_local();
+            let thread = {
+                let mut io = inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+                io.can_spawn = false;
+                if !io.sender.is_closed() {
+                    let (dead, _) = mpsc::unbounded_channel();
+                    io.sender = dead;
+                }
+                io.thread.take()
+            };
+            if let Some(t) = thread {
+                threads.push(t);
+            }
+        }
+        {
+            let mut detached = DETACHED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            threads.append(&mut detached);
+        }
+        if threads.is_empty() {
+            let mut count = LIVE_IO_THREADS.0.lock().unwrap_or_else(|e| e.into_inner());
+            while *count > 0 {
+                count = LIVE_IO_THREADS.1.wait(count).unwrap_or_else(|e| e.into_inner());
+            }
+            let mut detached = DETACHED_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            threads.append(&mut detached);
+            if threads.is_empty() {
+                break;
+            }
+        }
+        for t in threads {
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -1843,12 +2005,36 @@ pub fn resume_after_fork() -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    insecure: bool,
+    partition: Option<String>,
+    cross_site_ancestor: bool,
+    credentialed: bool,
+}
+
+impl PoolKey {
+    fn from_request(req: &Request, insecure: bool) -> Option<Self> {
+        let partition = req.pool_partition.clone().or_else(|| req.top_level_site.clone())?;
+        let credentialed = !matches!(req.credentials, Credentials::Omit);
+        Some(PoolKey {
+            insecure,
+            partition: Some(partition),
+            cross_site_ancestor: req.cross_site_ancestor,
+            credentialed,
+        })
+    }
+}
+
 struct Io {
     shared: Arc<Shared>,
     cookies: Arc<Mutex<CookieJar>>,
     client: HttpClient,
+    connector: ProbeConnector<BaseConnector>,
     /// Built at the first request made while certificate errors are ignored.
-    insecure: std::cell::OnceCell<HttpClient>,
+    insecure: std::cell::OnceCell<(HttpClient, ProbeConnector<BaseConnector>)>,
+    /// Partitioned connection pools keyed by Fetch network partition key + credentials mode.
+    partitions: std::cell::RefCell<HashMap<PoolKey, PoolEntry>>,
     /// The HTTP/2 connections of `client` and of `insecure`.
     sessions: Arc<H2Sessions>,
     insecure_sessions: Arc<H2Sessions>,
@@ -1863,7 +2049,13 @@ struct Io {
     background_revalidations: Mutex<HashSet<String>>,
 }
 
-fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: Arc<Mutex<CookieJar>>) {
+fn io_main(
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    shared: Arc<Shared>,
+    cookies: Arc<Mutex<CookieJar>>,
+    live: LiveIoThread,
+) {
+    let _live = live;
     struct CloseObservers(Arc<Shared>);
     impl Drop for CloseObservers {
         fn drop(&mut self) {
@@ -1886,14 +2078,16 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let sessions = Arc::new(H2Sessions::default());
-        let client = http_client(&shared.config, &shared.tls.verified(), shared.proxy.clone(), sessions.clone());
+        let (client, connector) = http_client(&shared.config, &shared.tls.verified(), shared.proxy.clone(), sessions.clone());
         let io = std::rc::Rc::new_cyclic(|me| Io {
             me: me.clone(),
             background_revalidations: Mutex::new(HashSet::new()),
             shared,
             cookies,
             client,
+            connector,
             insecure: std::cell::OnceCell::new(),
+            partitions: std::cell::RefCell::new(HashMap::new()),
             sessions,
             insecure_sessions: Arc::new(H2Sessions::default()),
             preflight: Mutex::new(PreflightCache::default()),
@@ -1954,6 +2148,9 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
                         }
                     });
                     tasks.borrow_mut().insert(id, Task { handle, sink, destination });
+                }
+                Cmd::Preconnect(req) => {
+                    tokio::task::spawn_local(io.clone().run_preconnect(*req));
                 }
                 Cmd::WebSocket(start) => {
                     tokio::task::spawn_local(io.clone().websocket(*start));
@@ -2550,6 +2747,7 @@ impl Decoder {
 const SEC_FETCH_SITE: header::HeaderName = header::HeaderName::from_static("sec-fetch-site");
 const SEC_FETCH_MODE: header::HeaderName = header::HeaderName::from_static("sec-fetch-mode");
 const SEC_FETCH_DEST: header::HeaderName = header::HeaderName::from_static("sec-fetch-dest");
+const SEC_FETCH_STORAGE_ACCESS: header::HeaderName = header::HeaderName::from_static("sec-fetch-storage-access");
 const SEC_FETCH_USER: header::HeaderName = header::HeaderName::from_static("sec-fetch-user");
 const SEC_PURPOSE: header::HeaderName = header::HeaderName::from_static("sec-purpose");
 const SEC_SPECULATION_TAGS: header::HeaderName = header::HeaderName::from_static("sec-speculation-tags");
@@ -2586,16 +2784,16 @@ fn hop_site(req: &Request, origin_url: Option<&Url>) -> FetchSite {
     // whatever its origin is (the ID assertion POST names the relying party's origin in `Origin`, which can be
     // the IdP's own): it carries no `SameSite=Lax` cookie either (fedcm.rs `fetch`), and `Sec-Fetch-Site` must not
     // tell the IdP it is a same-origin request when the cookies were kept back as for a cross-site one.
-    if req.destination == Destination::WebIdentity && req.cross_site_ancestor {
+    if (req.destination == Destination::WebIdentity && req.cross_site_ancestor) || req.cross_site_redirect {
         return FetchSite::CrossSite;
     }
     match (&req.origin, &req.referrer, &req.initiator_origin) {
         (Some(_), _, _) => FetchSite::of(origin_url, &req.url),
-        (None, Some(referrer), _) => FetchSite::of(Some(referrer), &req.url),
-        (None, None, Some(init)) => {
+        (None, _, Some(init)) => {
             let init_url = Url::parse(init).ok();
             FetchSite::of(init_url.as_ref(), &req.url)
         }
+        (None, Some(referrer), None) => FetchSite::of(Some(referrer), &req.url),
         (None, None, None) => FetchSite::None,
     }
 }
@@ -2642,13 +2840,7 @@ fn nel_failure(e: &SendError) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Whether `e` is a connection that ended: the peer reset it or closed it, or hyper found it closed before the
-/// message was complete. A connect failure and a malformed response are not.
-fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
-    if e.is_connect() {
-        return false;
-    }
-    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+fn is_eof_error(mut src: Option<&(dyn std::error::Error + 'static)>) -> bool {
     while let Some(s) = src {
         if s.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message()) {
             return true;
@@ -2662,6 +2854,12 @@ fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
         src = s.source();
     }
     false
+}
+
+/// Whether `e` is a connection that ended: the peer reset it or closed it, or hyper found it closed before the
+/// message was complete. A connect failure and a malformed response are not.
+fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
+    !e.is_connect() && is_eof_error(std::error::Error::source(e))
 }
 
 /// A response head arrived: its connection has served a request (see `ConnState`).
@@ -2777,9 +2975,10 @@ impl Io {
         spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
-        self.send_with_hints(method, url, headers, spelled, body, None).await
+        self.send_with_hints(method, url, headers, spelled, body, None, None, true).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_with_hints(
         &self,
         method: Method,
@@ -2790,12 +2989,17 @@ impl Io {
         spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
         mut on_early_hints: Option<&mut (dyn FnMut(HeaderMap) + '_)>,
+        pool_key: Option<&PoolKey>,
+        allow_421_retry: bool,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
         // On a tunnel the proxy sees this header at CONNECT, and it must not
         // reach the target. An absolute-form request carries it itself.
         if url.scheme() == "http" {
             if let Some(value) = self.proxy_for(url).and_then(|p| p.authorization()) {
                 headers.insert(header::PROXY_AUTHORIZATION, value);
+            }
+            if !headers.contains_key(header::CONNECTION) {
+                headers.insert(header::CONNECTION, http::HeaderValue::from_static("keep-alive"));
             }
         }
         // User information is never part of the request target.
@@ -2826,7 +3030,7 @@ impl Io {
             }
             b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))
         };
-        let (client, _) = self.pooled();
+        let (client, _) = self.pooled_for(pool_key);
         // A server may close an idle keep-alive connection while the client writes its next request to it, and
         // the request is then reset, or the connection ends before any byte of an answer. Chrome sends such a
         // request again on a new connection, once (HttpNetworkTransaction::ShouldResendRequest: the connection
@@ -2868,7 +3072,7 @@ impl Io {
             }
         }
         note_served(&result);
-        let resend_421 = matches!(&result, Ok(resp) if resp.status() == StatusCode::MISDIRECTED_REQUEST);
+        let resend_421 = allow_421_retry && matches!(&result, Ok(resp) if resp.status() == StatusCode::MISDIRECTED_REQUEST);
         let resend = resend_421
             || (matches!(&result, Err(e) if connection_ended(e))
                 && connection_of(&captured).is_some_and(|state| state.responses() > 0 && state.since_write() == 0));
@@ -2893,9 +3097,9 @@ impl Io {
             } else {
                 self.sessions.clone()
             };
-            http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions)
+            http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions).0
         });
-        let retry_client = fresh_421.as_ref().unwrap_or(client);
+        let retry_client = fresh_421.as_ref().unwrap_or(&client);
         let mut retry = build(again.0, again.1)?;
         let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
         hyper::ext::on_informational(&mut retry, move |resp| {
@@ -2933,11 +3137,9 @@ impl Io {
         Ok(resp)
     }
 
-    /// The pooled client for the context's current certificate mode, and the
-    /// registry of its HTTP/2 connections.
-    fn pooled(&self) -> (&HttpClient, &Arc<H2Sessions>) {
+    fn pooled_entry(&self) -> (&HttpClient, &Arc<H2Sessions>, &ProbeConnector<BaseConnector>) {
         if self.shared.ignore_certificate_errors.load(Ordering::Relaxed) {
-            let client = self.insecure.get_or_init(|| {
+            let (client, connector) = self.insecure.get_or_init(|| {
                 http_client(
                     &self.shared.config,
                     &self.shared.tls.insecure(),
@@ -2945,10 +3147,59 @@ impl Io {
                     self.insecure_sessions.clone(),
                 )
             });
-            (client, &self.insecure_sessions)
+            (client, &self.insecure_sessions, connector)
         } else {
-            (&self.client, &self.sessions)
+            (&self.client, &self.sessions, &self.connector)
         }
+    }
+
+    /// The pooled client for the context's current certificate mode, and the
+    /// registry of its HTTP/2 connections.
+    fn pooled(&self) -> (&HttpClient, &Arc<H2Sessions>) {
+        let (client, sessions, _) = self.pooled_entry();
+        (client, sessions)
+    }
+
+    fn pooled_for(&self, key: Option<&PoolKey>) -> (HttpClient, Arc<H2Sessions>) {
+        let (client, sessions, _) = self.pooled_entry_for(key);
+        (client, sessions)
+    }
+
+    fn pooled_entry_for(&self, key: Option<&PoolKey>) -> PoolEntry {
+        let Some(key) = key else {
+            let (c, s, conn) = self.pooled_entry();
+            return (c.clone(), s.clone(), conn.clone());
+        };
+        let mut partitions = self.partitions.borrow_mut();
+        if let Some(existing) = partitions.get(key) {
+            return existing.clone();
+        }
+        if partitions.len() >= 64 {
+            partitions.clear();
+        }
+        let sessions = Arc::new(H2Sessions::default());
+        let tls = if key.insecure { self.shared.tls.insecure() } else { self.shared.tls.verified() };
+        let (client, connector) = http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions.clone());
+        let entry = (client, sessions, connector);
+        partitions.insert(key.clone(), entry.clone());
+        entry
+    }
+
+    async fn run_preconnect(self: std::rc::Rc<Self>, mut req: Request) {
+        if !matches!(req.url.scheme(), "http" | "https") || self.shared.settings.lock().unwrap().offline {
+            return;
+        }
+        match crate::secure_context::insecure_step(req.defaults.insecure, req.destination, req.is_imageset, &req.url) {
+            crate::secure_context::InsecureStep::Allow => {}
+            crate::secure_context::InsecureStep::Upgrade => {
+                let _ = req.url.set_scheme("https");
+            }
+            crate::secure_context::InsecureStep::Block => return,
+        }
+        let Ok(uri) = req.url.as_str().parse::<http::Uri>() else { return };
+        let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+        let (_, _, connector) = self.pooled_entry_for(pool_key.as_ref());
+        connector.preconnect(uri).await;
     }
 
     async fn run(
@@ -2970,9 +3221,9 @@ impl Io {
         // request's initiator (Fetch Metadata, the `file:` check).
         let mut referrer = crate::referrer::ReferrerChain::new(req.referrer.clone(), req.referrer_policy);
         // `Sec-Fetch-Site`: the most cross-site relation of the chain so far.
-        let mut site = FetchSite::None;
+        let mut site = req.initial_site;
         let mut redirect_response: Option<ResponseHead> = None;
-        let mut tainted = false; // cross-origin redirect in cors mode => Origin "null"
+        let mut tainted = req.origin_tainted; // cross-origin redirect in cors or non-safe mode => Origin "null"
         // pyro: Fetch "response tainting" of a no-cors request: "opaque" from the first hop to
         // another origin on, a later same-origin hop included (a redirect back does not clear it).
         let mut no_cors_opaque = false;
@@ -3007,9 +3258,6 @@ impl Io {
                 t.first_interim_response_start = None;
                 t.response_start = None;
             });
-            if tainted {
-                req.origin = Some("null".into());
-            }
             // Upgrade Insecure Requests / Mixed Content autoupgrade, on the first hop and on every
             // redirect target: before anything below derives from the URL (origin, site, cookies, cache).
             if crate::secure_context::insecure_step(req.defaults.insecure, req.destination, req.is_imageset, &req.url)
@@ -3041,6 +3289,7 @@ impl Io {
                         cors_cross,
                         site,
                         basic_tainting,
+                        tainted,
                     ),
                     None,
                 ),
@@ -3055,24 +3304,30 @@ impl Io {
                 && req.defaults.ephemeral_cookies.is_none()
                 && !req.headers.contains_key(header::COOKIE)
                 && !cookies_blocked(&req, &req.url)
-                && self.dbsc_refresh_hop(&req, origin_url.as_ref()).await
             {
-                let fresh = self.shared.build_headers(
-                    &self.cookies,
-                    &req,
-                    referrer.referrer.as_ref(),
-                    origin_url.as_ref(),
-                    cors_cross,
-                    site,
-                    basic_tainting,
-                );
-                match fresh.get(header::COOKIE) {
-                    Some(v) => {
-                        headers.insert(header::COOKIE, v.clone());
+                let (refreshed, skipped) = self.dbsc_refresh_hop(&req, origin_url.as_ref(), site).await;
+                if refreshed {
+                    let fresh = self.shared.build_headers(
+                        &self.cookies,
+                        &req,
+                        referrer.referrer.as_ref(),
+                        origin_url.as_ref(),
+                        cors_cross,
+                        site,
+                        basic_tainting,
+                        tainted,
+                    );
+                    match fresh.get(header::COOKIE) {
+                        Some(v) => {
+                            headers.insert(header::COOKIE, v.clone());
+                        }
+                        None => {
+                            headers.remove(header::COOKIE);
+                        }
                     }
-                    None => {
-                        headers.remove(header::COOKIE);
-                    }
+                }
+                if let Some(val) = skipped.and_then(|s| HeaderValue::from_str(&s).ok()) {
+                    headers.insert(http::HeaderName::from_static("secure-session-skipped"), val);
                 }
             }
             let cache_mode = self.shared.cache_mode(&req, &mut headers);
@@ -3101,7 +3356,7 @@ impl Io {
             // including local data URLs and requests rejected before I/O.
             if req.destination != Destination::WebBundle {
                 if let Some(store) = req.defaults.web_bundles.clone() {
-                    if let Some(res) = store.resolve(&req.url).await {
+                    if let Some(res) = store.resolve_pinned(&req.url, req.web_bundle_pin).await {
                         return self.serve_webbundle(id, &req, sink, same_origin, res);
                     }
                 }
@@ -3245,7 +3500,8 @@ impl Io {
                         }
                     }
                     let _permit = self.origin_semaphore(&url).acquire_owned().await;
-                    let resp = self.send(Method::OPTIONS, &url, ph, &[], None).await?;
+                    let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+                    let resp = self.send_with_hints(Method::OPTIONS, &url, ph, &[], None, None, pool_key.as_ref(), true).await?;
                     let status = resp.status().as_u16();
                     let rh = resp.headers().clone();
                     // Only the head counts: a preflight body is not waited for (one that never
@@ -3268,13 +3524,19 @@ impl Io {
                 && partition.is_some()
                 && !req.cross_site_prefetch
                 && body.is_none()
-                && !headers.contains_key(header::RANGE)
                 && pause_response.is_none()
                 // pyro: a credentialless context's responses (made with its own, empty cookie jar and
                 // authentication) neither come from nor go into the caches the normal partition shares.
                 && req.defaults.ephemeral_cookies.is_none();
+            // RFC 9111 §3 allows caching responses to POST/PATCH when they carry explicit
+            // freshness information and a `Content-Location` matching the effective request URI.
+            let storable_unsafe = matches!(method, Method::POST | Method::PATCH)
+                && partition.is_some()
+                && !req.cross_site_prefetch
+                && pause_response.is_none()
+                && req.defaults.ephemeral_cookies.is_none();
             let request_time = wall_time();
-            let sent = if cacheable { Some(headers.clone()) } else { None };
+            let sent = if cacheable || storable_unsafe { Some(headers.clone()) } else { None };
             // The dictionary this hop offered, which `dcb` and `dcz` decode with.
             let offered = headers
                 .get(crate::dictionary::AVAILABLE_DICTIONARY)
@@ -3284,6 +3546,7 @@ impl Io {
             let credentialed = !req.cross_site_prefetch
                 && (includes_credentials(req.hop_credentials(basic_tainting), basic_tainting) || headers.contains_key(header::AUTHORIZATION));
             let mut revalidating = None;
+            let mut completing_partial: Option<(crate::cache::Cached, u64)> = None;
             // A stored redirect: followed below as a network one would be.
             let mut cached_redirect = None;
             if cacheable {
@@ -3383,6 +3646,12 @@ impl Io {
                         }
                         revalidating = Some(cached);
                     }
+                    crate::cache::Lookup::CompletePartial { cached, from } if !unconditional => {
+                        if let Ok(v) = HeaderValue::from_str(&format!("bytes={from}-")) {
+                            headers.insert(header::RANGE, v);
+                            completing_partial = Some((cached, from));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3453,6 +3722,14 @@ impl Io {
                     req.headers.remove(header::COOKIE);
                     if cors_cross {
                         tainted = true;
+                        // Fetch §4.4 "HTTP-redirect fetch" step 15: only replace request's origin
+                        // with an opaque origin when both locationURL and actualResponse's URL are
+                        // cross-origin to request's origin (a cross-origin redirect back to the
+                        // requester's origin taints `Origin` on the wire to "null" while keeping
+                        // request's origin for the CORS check).
+                        if origin_url.as_ref().is_some_and(|o| !cors::same_origin(o, &target) && !cors::same_origin(o, &url)) {
+                            req.origin = Some("null".into());
+                        }
                     }
                 }
                 referrer.redirect(&url, &head.headers);
@@ -3518,10 +3795,12 @@ impl Io {
                 let mut deliver_hints = |hdrs: HeaderMap| {
                     deliver(sink, ResponseEvent::EarlyHints { url: url.clone(), headers: hdrs });
                 };
+                let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+                let allow_421 = !(req.body_from_stream && req.body.is_some());
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints)).await
+                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
                 } else {
-                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints)).await
+                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {
@@ -3578,6 +3857,10 @@ impl Io {
                         (None, true, scheme, realm)
                     }
                     Err(e) => {
+                        if cors_cross && cors::needs_preflight(&req) {
+                            let origin = req.origin.as_deref().unwrap_or("null");
+                            self.preflight.lock().unwrap().clear(&req, origin);
+                        }
                         // Network Error Logging: a failure to get a response (a report upload has no policy).
                         if let (Some((phase, kind)), true) = (nel_failure(&e), req.destination != Destination::Report) {
                             self.shared.nel.record(
@@ -3688,13 +3971,16 @@ impl Io {
             let protocol = resp.version();
             // A connection opened for this request reports its phases; the
             // request went out once it was ready.
-            let connection = resp
-                .extensions()
-                .get::<crate::timing::ConnInfo>()
+            let conn_info = resp.extensions().get::<crate::timing::ConnInfo>();
+            let connection = conn_info
                 .map(crate::timing::ConnInfo::timing)
                 .filter(|c| c.start >= request_start);
+            let mut first_byte = None;
             crate::timing::note(|t| {
-                t.response_start = Some(Instant::now());
+                if protocol != Version::HTTP_2 && t.first_interim_response_start.is_none() {
+                    first_byte = conn_info.and_then(|c| c.0.take_response_byte()).filter(|&b| b >= request_start);
+                }
+                t.response_start = Some(first_byte.unwrap_or_else(Instant::now));
                 t.connection = connection;
                 t.request_start = Some(connection.map_or(request_start, |c| c.end.max(request_start)));
             });
@@ -3805,6 +4091,7 @@ impl Io {
             corp_check(&req, &url, &resp_headers)?;
             // Redirects.
             // Fetch's redirect statuses: 300, 304, 305 and 306 are ordinary responses.
+            let mut manual_opaque_redirect = false;
             if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 // Fetch "HTTP fetch": the CORS check covers a redirect response too, and runs
                 // before the redirect mode is looked at (a manual redirect is checked as well).
@@ -3812,27 +4099,37 @@ impl Io {
                     cors::cors_check(&resp_headers, req.origin.as_deref().unwrap_or("null"), req.credentials)
                         .map_err(NetError::Cors)?;
                 }
-                // A redirect with an explicit lifetime is stored (its body is not).
-                if let Some(sent) = sent.as_ref() {
-                    let mut cache = self.shared.cache.lock().unwrap();
-                    if cache.storable(status, &resp_headers, sent, cache_mode) {
-                        cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol, 0);
+                // The redirect mode decides with a `Location`, or for `manual` without one delivers an
+                // opaqueredirect with its body kept internally (unavailable to script, usable by SW).
+                if resp_headers.contains_key(header::LOCATION) {
+                    // A redirect with an explicit lifetime is stored (its body is not).
+                    if let Some(sent) = sent.as_ref() {
+                        let mut cache = self.shared.cache.lock().unwrap();
+                        if cache.storable_request(&method, &url, status, &resp_headers, sent, cache_mode) {
+                            cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol, 0);
+                        }
+                    }
+                    match req.redirect {
+                        RedirectMode::Error => return Err(NetError::RedirectNotAllowed),
+                        RedirectMode::Manual => {
+                            crate::timing::note_timing_allow(&url, &resp_headers, timing_origin.as_deref());
+                            drop(resp.into_body().collect().await);
+                            drop(permit);
+                            let head = self
+                                .head(&url, status, resp_headers, ResponseKind::OpaqueRedirect, redirects > 0)
+                                .over(protocol);
+                            return self.finish_empty(id, &req, sink, head);
+                        }
+                        RedirectMode::Follow => {}
+                    }
+                } else {
+                    match req.redirect {
+                        RedirectMode::Error => return Err(NetError::RedirectNotAllowed),
+                        RedirectMode::Manual => manual_opaque_redirect = true,
+                        RedirectMode::Follow => {}
                     }
                 }
-                // The redirect mode decides with or without a `Location`: only "follow" needs one.
-                match req.redirect {
-                    RedirectMode::Error => return Err(NetError::RedirectNotAllowed),
-                    RedirectMode::Manual => {
-                        crate::timing::note_timing_allow(&url, &resp_headers, timing_origin.as_deref());
-                        drop(resp.into_body().collect().await);
-                        drop(permit);
-                        let head = self
-                            .head(&url, status, resp_headers, ResponseKind::OpaqueRedirect, redirects > 0)
-                            .over(protocol);
-                        return self.finish_empty(id, &req, sink, head);
-                    }
-                    RedirectMode::Follow => {}
-                }
+                if !manual_opaque_redirect {
                 if let Some(loc) = resp_headers.get(header::LOCATION).map(|v| location_text(v.as_bytes())) {
                     let mut target = url.join(&loc).map_err(|_| NetError::InvalidUrl)?;
                     // Fetch "HTTP-redirect fetch": a Location without a fragment keeps the
@@ -3953,8 +4250,11 @@ impl Io {
                         }
                         req.headers.remove(header::AUTHORIZATION);
                         req.headers.remove(header::COOKIE);
-                        if cors_cross {
+                        if cors_cross || (!same_origin && !matches!(req.method, Method::GET | Method::HEAD)) {
                             tainted = true;
+                            if origin_url.as_ref().is_some_and(|o| !cors::same_origin(o, &url)) {
+                                req.origin = Some("null".into());
+                            }
                         }
                     }
                     // Referrer Policy: the next hop's referrer is the one this
@@ -3965,11 +4265,19 @@ impl Io {
                     redirect_response = Some(head);
                     continue;
                 }
+                }
             }
 
-            let kind = if cors_cross {
-                cors::cors_check(&resp_headers, req.origin.as_deref().unwrap_or("null"), req.credentials)
-                    .map_err(NetError::Cors)?;
+            let kind = if manual_opaque_redirect {
+                ResponseKind::OpaqueRedirect
+            } else if cors_cross {
+                let origin = req.origin.as_deref().unwrap_or("null");
+                if let Err(err) = cors::cors_check(&resp_headers, origin, req.credentials) {
+                    if cors::needs_preflight(&req) {
+                        self.preflight.lock().unwrap().clear(&req, origin);
+                    }
+                    return Err(NetError::Cors(err));
+                }
                 ResponseKind::Cors
             } else if req.mode == RequestMode::NoCors && !basic_tainting {
                 ResponseKind::Opaque
@@ -3987,9 +4295,14 @@ impl Io {
             if (clear.cache || clear.cookies) && !speculative {
                 self.shared.dictionaries.lock().unwrap().clear_origin(&url);
             }
-            // Clear-Site-Data "cache": the origin's responses in the HTTP cache go too.
+            // Clear-Site-Data "cache": the origin's responses in the HTTP cache (of this partition) go too.
             if clear.cache && !speculative {
-                self.shared.cache.lock().unwrap().clear_origin(&url);
+                self.shared.cache.lock().unwrap().clear_origin_in_partition(&url, partition.as_deref());
+                let mut bf_clears = self.shared.bfcache_clears.lock().unwrap();
+                if bf_clears.len() >= 64 {
+                    bf_clears.remove(0);
+                }
+                bf_clears.push((url.origin().ascii_serialization(), req.top_level_site.clone(), Instant::now()));
             }
             // Clear-Site-Data "cookies" and "storage" (https://w3c.github.io/webappsec-clear-site-data/): only for a
             // response from a potentially trustworthy URL, and only to a request that carries credentials, as the
@@ -4031,10 +4344,18 @@ impl Io {
                 if !cross_site && req.defaults.ephemeral_cookies.is_none() && self.shared.dbsc_active.load(Ordering::Relaxed) {
                     self.dbsc_end_sessions(&url, clear.cookies, clear.storage);
                 }
-                if clear.storage && !cross_site && req.defaults.ephemeral_cookies.is_none() {
-                    let sink = self.shared.clear_storage.lock().unwrap().clone();
-                    if let Some(sink) = sink {
-                        sink(&url.origin().ascii_serialization());
+                if clear.storage && req.defaults.ephemeral_cookies.is_none() {
+                    let origin = url.origin().ascii_serialization();
+                    if !cross_site {
+                        let sink = self.shared.clear_storage.lock().unwrap().clone();
+                        if let Some(sink) = sink {
+                            sink(&origin);
+                        }
+                    } else if let Some(top) = req.top_level_site.as_deref() {
+                        let sink = self.shared.clear_storage_partition.lock().unwrap().clone();
+                        if let Some(sink) = sink {
+                            sink(&format!("{origin}^{top}"));
+                        }
                     }
                 }
             }
@@ -4045,7 +4366,7 @@ impl Io {
                 }
                 clears.push((url.origin().ascii_serialization(), Instant::now()));
             }
-            let registration = (!matches!(kind, ResponseKind::Opaque)
+            let registration = (!matches!(kind, ResponseKind::Opaque | ResponseKind::OpaqueRedirect)
                 && status == StatusCode::OK
                 && method == Method::GET
                 && !req.headers.contains_key(header::RANGE)
@@ -4100,25 +4421,27 @@ impl Io {
                 drop(permit);
                 // Store the outer SXG response in the HTTP cache if storable (e.g. for
                 // `<link rel="prefetch">` followed by navigation).
-                if let Some(sent_hdrs) = sent.as_ref() {
-                    let mut cache = self.shared.cache.lock().unwrap();
-                    if cache.storable(status, &resp_headers, sent_hdrs, cache_mode)
-                        && outer_body.len() <= cache.max_entry_bytes()
-                    {
-                        let enc_len = outer_body.len() as u64;
-                        cache.insert(
-                            partition.as_deref(),
-                            &url,
-                            sent_hdrs,
-                            credentialed,
-                            status,
-                            &resp_headers,
-                            outer_body.clone(),
-                            request_time,
-                            response_time,
-                            protocol,
-                            enc_len,
-                        );
+                if !clear.cache {
+                    if let Some(sent_hdrs) = sent.as_ref() {
+                        let mut cache = self.shared.cache.lock().unwrap();
+                        if cache.storable(status, &resp_headers, sent_hdrs, cache_mode)
+                            && outer_body.len() <= cache.max_entry_bytes()
+                        {
+                            let enc_len = outer_body.len() as u64;
+                            cache.insert(
+                                partition.as_deref(),
+                                &url,
+                                sent_hdrs,
+                                credentialed,
+                                status,
+                                &resp_headers,
+                                outer_body.clone(),
+                                request_time,
+                                response_time,
+                                protocol,
+                                enc_len,
+                            );
+                        }
                     }
                 }
                 let nel_ref = referrer.header(&url).and_then(|s| Url::parse(&s).ok());
@@ -4221,17 +4544,74 @@ impl Io {
                     }
                 }
             }
+            if status == StatusCode::PARTIAL_CONTENT {
+                if let Some((prefix, from)) = completing_partial.take() {
+                    if crate::cache::parse_content_range(&resp_headers).is_some_and(|p| p.start == from) {
+                        let tail = read_whole_body(resp, encoding.as_deref(), offered.as_ref(), max_body).await?;
+                        drop(permit);
+                        let mut full = Vec::with_capacity(prefix.body.len() + tail.len());
+                        full.extend_from_slice(&prefix.body);
+                        full.extend_from_slice(&tail);
+                        let full_body = Bytes::from(full);
+                        let mut merged_headers = prefix.headers.clone();
+                        for (k, v) in &resp_headers {
+                            if !matches!(k, &header::CONTENT_RANGE | &header::CONTENT_LENGTH) {
+                                merged_headers.insert(k.clone(), v.clone());
+                            }
+                        }
+                        merged_headers.remove(header::CONTENT_RANGE);
+                        if let Ok(cl) = HeaderValue::from_str(&full_body.len().to_string()) {
+                            merged_headers.insert(header::CONTENT_LENGTH, cl);
+                        }
+                        if let Some(sent_hdrs) = sent.as_ref() {
+                            let mut cache = self.shared.cache.lock().unwrap();
+                            if cache.storable(StatusCode::OK, &merged_headers, sent_hdrs, cache_mode) {
+                                cache.insert(
+                                    partition.as_deref(),
+                                    &url,
+                                    sent_hdrs,
+                                    credentialed,
+                                    StatusCode::OK,
+                                    &merged_headers,
+                                    full_body.clone(),
+                                    request_time,
+                                    response_time,
+                                    protocol,
+                                    prefix.encoded_len + tail.len() as u64,
+                                );
+                            }
+                        }
+                        let combined = crate::cache::Cached {
+                            id: prefix.id,
+                            status: StatusCode::OK,
+                            headers: merged_headers,
+                            body: full_body,
+                            protocol,
+                            encoded_len: prefix.encoded_len + tail.len() as u64,
+                        };
+                        crate::timing::note_timing_allow(&url, &combined.headers, timing_origin.as_deref());
+                        let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
+                        return self.serve_cached(id, &req, sink, &url, combined, hop, false, tail.len() as u64);
+                    }
+                }
+            }
             // Before the head takes the headers: the coding borrows them.
             let mut decoder = Decoder::for_encoding(encoding.as_deref(), offered.as_ref());
             let mut dictionary_body: Option<Vec<u8>> = registration.as_ref().map(|_| Vec::new());
-            let (store, mut max_entry) = {
+            let (store, mut max_entry) = if clear.cache && !speculative {
+                (None, 0)
+            } else {
                 let cache = self.shared.cache.lock().unwrap();
-                let store = sent.as_ref().is_some_and(|s| cache.storable(status, &resp_headers, s, cache_mode));
+                let store = sent.as_ref().is_some_and(|s| cache.storable_request(&method, &url, status, &resp_headers, s, cache_mode));
                 (store.then(|| resp_headers.clone()), if store { cache.max_entry_bytes() } else { 0 })
             };
-            let shared_store = shared_assets.filter(|s| {
-                sent.as_ref().is_some_and(|sent| s.with(|c| c.storable(status, &resp_headers, sent, cache_mode)))
-            });
+            let shared_store = if clear.cache && !speculative {
+                None
+            } else {
+                shared_assets.filter(|s| {
+                    sent.as_ref().is_some_and(|sent| s.with(|c| c.storable(status, &resp_headers, sent, cache_mode)))
+                })
+            };
             if let Some(s) = shared_store {
                 max_entry = max_entry.max(s.with(|c| c.max_entry_bytes()));
             }
@@ -4280,7 +4660,13 @@ impl Io {
             let (mut encoded, mut decoded) = (0u64, 0u64);
             let observed = self.shared.observed();
             while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|e| NetError::Other(e.to_string()))?;
+                let frame = frame.map_err(|e| {
+                    if is_eof_error(Some(&e)) {
+                        NetError::Incomplete { encoded, decoded, message: e.to_string() }
+                    } else {
+                        NetError::Other(e.to_string())
+                    }
+                })?;
                 let Ok(data) = frame.into_data() else { continue };
                 encoded += data.len() as u64;
                 let out = decoder.push(&data)?;
@@ -4838,7 +5224,11 @@ impl Io {
         sink: &SharedSink,
         _redirect: Option<ResponseHead>,
     ) -> Result<(), NetError> {
-        let (mime, body) = crate::data_url::parse(&req.url).ok_or(NetError::InvalidUrl)?;
+        let (mime, body) = match req.raw_data_url.as_deref() {
+            Some(raw) => crate::data_url::parse_raw_str(raw),
+            None => crate::data_url::parse(&req.url),
+        }
+        .ok_or(NetError::InvalidUrl)?;
         let mut headers = HeaderMap::new();
         if let Ok(v) = HeaderValue::from_str(&mime) {
             headers.insert(header::CONTENT_TYPE, v);
@@ -4912,7 +5302,12 @@ impl Io {
         let blob = req.blob.as_ref().ok_or_else(|| NetError::Other("unknown or revoked blob: URL".into()))?;
         let len = blob.bytes.len() as u64;
         let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(&blob.mime).unwrap_or(HeaderValue::from_static("")));
+        let content_type = if crate::request::parse_mime_type(&blob.mime).is_some() {
+            HeaderValue::from_str(&blob.mime).unwrap_or(HeaderValue::from_static(""))
+        } else {
+            HeaderValue::from_static("")
+        };
+        headers.insert(header::CONTENT_TYPE, content_type);
         let (status, body) = match req.headers.get(header::RANGE) {
             None => (StatusCode::OK, blob.bytes.clone()),
             Some(value) => {
@@ -5006,7 +5401,7 @@ struct Hop {
 /// blocks is reported and fails the request.
 pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), NetError> {
     let report = req.defaults.corp_report.as_ref();
-    let violation = |report: &CorpReport, report_only| CorpViolation {
+    let violation = |report: &CorpReport, report_only, dip| CorpViolation {
         kind: "corp",
         blocked_url: report.first_url.as_ref().unwrap_or(&req.url).as_str().to_owned(),
         // The report body carries the Fetch request destination (HTML § 7.1.4), where a fetch(),
@@ -5016,15 +5411,37 @@ pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), N
             destination => destination,
         }),
         report_only,
+        dip,
     };
-    if let Some(report) = report.filter(|r| r.report_only != EmbedderPolicy::UnsafeNone) {
-        if cors::corp_blocks_under(req, url, headers, report.report_only) {
-            (report.sink)(violation(report, true));
+    let blocked_without_coep = cors::corp_blocks_under(req, url, headers, EmbedderPolicy::UnsafeNone);
+    if !blocked_without_coep {
+        if let Some(report) = report {
+            if report.report_only != EmbedderPolicy::UnsafeNone
+                && cors::corp_blocks_under(req, url, headers, report.report_only)
+            {
+                (report.sink)(violation(report, true, report.report_only_dip));
+            }
+            if let Some((_, dip_ro)) = report.secondary_dip {
+                if dip_ro != EmbedderPolicy::UnsafeNone && cors::corp_blocks_under(req, url, headers, dip_ro) {
+                    (report.sink)(violation(report, true, true));
+                }
+            }
         }
     }
-    if cors::corp_blocks(req, url, headers) {
-        if let Some(report) = report {
-            (report.sink)(violation(report, false));
+    let primary_blocked = cors::corp_blocks(req, url, headers);
+    let secondary_blocked = report.and_then(|r| r.secondary_dip).is_some_and(|(dip_enforced, _)| {
+        dip_enforced != EmbedderPolicy::UnsafeNone && cors::corp_blocks_under(req, url, headers, dip_enforced)
+    });
+    if primary_blocked || secondary_blocked {
+        if !blocked_without_coep {
+            if let Some(report) = report {
+                if primary_blocked {
+                    (report.sink)(violation(report, false, report.dip));
+                }
+                if secondary_blocked {
+                    (report.sink)(violation(report, false, true));
+                }
+            }
         }
         return Err(corp_blocked());
     }
@@ -5167,7 +5584,7 @@ impl NetClient {
         }
         let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
         let site = hop_site(req, origin_url.as_ref());
-        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true);
+        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true, req.origin_tainted);
         let now = shared.now();
         shared.emit(NetEvent::RequestWillBeSent {
             id,
@@ -5228,6 +5645,7 @@ impl NetClient {
             headers,
             mime,
             charset,
+            multipart_boundary: crate::request::parse_content_type_boundary(hit.file.content_type),
             redirected: false,
             from_cache: false,
             from_prefetch_cache: false,
@@ -5632,5 +6050,77 @@ mod fork_tests {
                 other => panic!("observers did not close: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn suspend_for_fork_joins_io_thread_detached_by_self_drop() {
+        const CHILD: &str = "PYRO_NET_DETACHED_FORK_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "client::fork_tests::suspend_for_fork_joins_io_thread_detached_by_self_drop", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = finish_rx.recv();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        });
+
+        let client = NetClient::new(NetConfig::default()).unwrap();
+        let sub = client.subscribe();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        struct DropOnIo {
+            _client: NetClient,
+            tx: std::sync::mpsc::Sender<Option<String>>,
+        }
+        impl Drop for DropOnIo {
+            fn drop(&mut self) {
+                let _ = self.tx.send(std::thread::current().name().map(str::to_owned));
+            }
+        }
+        let guard = DropOnIo { _client: client.clone(), tx: dropped_tx };
+        client.fetch(
+            Request::get(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(), Destination::Fetch),
+            Box::new(move |_ev| {
+                let _keep = &guard;
+            }),
+        );
+        accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Drop the caller's handle while the request is in flight so the sink on
+        // pyro-net-io owns the sole remaining Arc<Inner>.
+        drop(client);
+        let _ = finish_tx.send(());
+        let drop_thread = dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(drop_thread.as_deref(), Some("pyro-net-io"));
+
+        // suspend_for_fork must join the detached pyro-net-io handle and wait
+        // for io_main to exit before returning.
+        suspend_for_fork();
+        assert!(DETACHED_THREADS.lock().unwrap().is_empty());
+        assert_eq!(*LIVE_IO_THREADS.0.lock().unwrap(), 0);
+        loop {
+            match sub.try_recv() {
+                Ok(_) => continue,
+                Err(crate::SubscriptionError::Closed) => break,
+                Err(other) => panic!("observers did not close before suspend_for_fork returned: {other:?}"),
+            }
+        }
+        let _ = server.join();
     }
 }

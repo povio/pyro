@@ -65,6 +65,7 @@ jobs:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
           SH: C:\Program Files\Git\bin\sh.exe
+          OPENH264_NO_ASM: '1'
         run: |
           $env:PATH = "C:\Program Files\NASM;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\bin;$env:PATH"
           cargo build --locked --release --package pyro --package pyro-render --features render --target x86_64-pc-windows-msvc
@@ -72,8 +73,9 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         shell: pwsh
         run: |
-          sccache --show-stats
-          sccache --stop-server
+          sccache --show-stats 2>$null
+          sccache --stop-server 2>$null
+          exit 0
       - name: Verify and stage Windows binaries
         shell: pwsh
         env:

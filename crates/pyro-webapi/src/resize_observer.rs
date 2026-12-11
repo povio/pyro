@@ -759,14 +759,14 @@ fn after_task_inner(page: &PageDom) {
                 }
             });
             // Animation frame callbacks run before the observers' step of the update (HTML "update
-            // the rendering"): when one waits for the next frame, that frame delivers (its step runs
-            // `notify`), and this task is only the fallback for a frame that never comes (WPT
-            // css-sizing contain-intrinsic-size/auto-008).
-            if hooks.animation_frame_pending() {
-                hooks.post_delayed_task(Duration::from_millis(50), deliver);
-            } else {
-                hooks.post_task(deliver);
+            // the rendering"): ask for a rendering update when none is waiting so ResizeObserver
+            // callbacks run inside the rendering step (`styleAndLayoutStart..paintTime`), with the
+            // delayed task only as fallback for headless/non-window hosts that tick no frames (WPT
+            // css-sizing contain-intrinsic-size/auto-008, long-animation-frame).
+            if !hooks.animation_frame_pending() {
+                hooks.request_rendering_frame();
             }
+            hooks.post_delayed_task(Duration::from_millis(50), deliver);
         }
     }
 }
@@ -837,6 +837,12 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
 /// than every target of the round, so a callback that resizes its own target cannot loop (WPT
 /// `eventloop`). What is left active is skipped: the `error` event reports it and the next
 /// rendering update delivers it (`change-layout-in-error`).
+pub(crate) fn deliver_if_queued(page: &Rc<PageDom>) {
+    if page.resizes.queued.get() {
+        notify(page);
+    }
+}
+
 fn notify(page: &Rc<PageDom>) {
     page.resizes.queued.set(false);
     if page.is_disposed() {
@@ -930,6 +936,13 @@ fn broadcast(page: &Rc<PageDom>) -> Option<usize> {
                 s.get_hidden(wrapper, CALLBACK)?.and_then(|v| v.as_object()).ok_or(JsError::ContextDestroyed)?;
             let list = entries(&s, page, records)?;
             callback_realm = s.object_realm(callback).filter(|r| r.id() != s.realm_id());
+            let _span = crate::perf::script::ScriptSpan::begin(
+                page,
+                &s,
+                crate::perf::script::ScriptKind::UserCallback,
+                crate::perf::script::Invoker::Fixed("ResizeObserverCallback"),
+                Some(callback),
+            );
             callback.call(Some(wrapper), &[list, wrapper.value()])?;
             Ok(())
         })();

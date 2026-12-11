@@ -35,7 +35,7 @@ pub(crate) struct EditContextState {
     pub selection_end: u32,
     pub character_bounds_range_start: u32,
     pub character_bounds: Vec<(f64, f64, f64, f64)>,
-    pub attached: Option<NodeId>,
+    pub attached: Option<(Rc<PageDom>, NodeId)>,
     pub target_key: TargetKey,
     pub owner_page: Rc<PageDom>,
 }
@@ -45,13 +45,46 @@ pub struct EditContextData {
     pub state: Rc<RefCell<EditContextState>>,
 }
 
+type AttachKey = (usize, NodeId);
+
+#[inline]
+fn dom_key(dom: &pyro_dom::Dom) -> usize {
+    dom as *const pyro_dom::Dom as usize
+}
+
+#[inline]
+fn page_key(page: &PageDom) -> usize {
+    page.dom.as_ptr() as usize
+}
+
 thread_local! {
-    /// Active `HTMLElement -> (EditContextState, JS EditContext wrapper)` associations
-    /// on the browser thread. Shared across same-thread frames so an `EditContext`
-    /// created in one realm can be attached to an element in another frame or moved
-    /// across frames.
-    static ATTACHED: RefCell<FxHashMap<NodeId, (Rc<RefCell<EditContextState>>, Persistent)>> =
+    /// Active `(Dom ptr, HTMLElement) -> (EditContextState, JS EditContext wrapper)`
+    /// associations on the browser thread. Keyed by `(Dom ptr, NodeId)` so `NodeId`
+    /// arena indices from separate documents never collide, and cleaned up on
+    /// [`release_document`] when a `PageDom` is disposed.
+    static ATTACHED: RefCell<FxHashMap<AttachKey, (Rc<RefCell<EditContextState>>, Persistent)>> =
         RefCell::new(FxHashMap::default());
+}
+
+pub(crate) fn release_document(page: &PageDom) {
+    let dk = page_key(page);
+    let drop_all = Rc::strong_count(&page.dom) <= 1;
+    let pid = page.id();
+    ATTACHED.with(|m| {
+        m.borrow_mut().retain(|&(k, _), (st, _)| {
+            if k != dk {
+                return true;
+            }
+            let same_page = drop_all
+                || st.borrow().attached.as_ref().is_some_and(|(p, _)| p.id() == pid);
+            if same_page {
+                st.borrow_mut().attached = None;
+                false
+            } else {
+                true
+            }
+        });
+    });
 }
 
 pub(crate) fn thread_leftover() -> Option<&'static str> {
@@ -59,9 +92,49 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     None
 }
 
-/// Whether `el` currently has an attached `EditContext`.
-pub(crate) fn has_edit_context(el: NodeId) -> bool {
-    ATTACHED.with(|m| m.borrow().contains_key(&el))
+/// Whether `el` in `dom` currently has an attached `EditContext`.
+pub(crate) fn has_edit_context(dom: &pyro_dom::Dom, el: NodeId) -> bool {
+    let key = (dom_key(dom), el);
+    ATTACHED.with(|m| m.borrow().contains_key(&key))
+}
+
+/// Returns the active `EditContext` host governing `node` per EditContext
+/// inheritability rules (outermost editable host wins unless `contenteditable="false"`
+/// resets inheritance; text-entry controls never inherit a parent `EditContext`).
+pub(crate) fn effective_host(dom: &pyro_dom::Dom, node: NodeId) -> Option<NodeId> {
+    let start = if dom.node_type(node).ok() == Some(pyro_dom::NodeType::Element) {
+        node
+    } else {
+        dom.parent_element(node).ok().flatten()?
+    };
+    if crate::editing::is_text_entry_control(dom, start) {
+        return None;
+    }
+    enum Winner {
+        EditContext(NodeId),
+        ContentEditable,
+    }
+    let mut winner = None;
+    let mut cur = Some(start);
+    while let Some(c) = cur {
+        let ed = crate::editing::editable_attr(dom, c);
+        if c != start && ed == Some(false) {
+            break;
+        }
+        if has_edit_context(dom, c) {
+            winner = Some(Winner::EditContext(c));
+        } else if ed == Some(true) {
+            winner = Some(Winner::ContentEditable);
+        }
+        if ed == Some(false) {
+            break;
+        }
+        cur = dom.parent_element(c).ok().flatten();
+    }
+    match winner {
+        Some(Winner::EditContext(ec)) => Some(ec),
+        _ => None,
+    }
 }
 
 /// HTML elements permitted to have an `editContext` (EditContext §5: same set as
@@ -99,10 +172,11 @@ fn allows_edit_context(page: &PageDom, el: NodeId) -> bool {
 }
 
 /// `HTMLElement.prototype.editContext` getter.
-pub(crate) fn get_element_edit_context<'s>(s: &Scope<'s>, el: NodeId) -> JsResult<Value<'s>> {
+pub(crate) fn get_element_edit_context<'s>(s: &Scope<'s>, page: &PageDom, el: NodeId) -> JsResult<Value<'s>> {
+    let key = (page_key(page), el);
     ATTACHED.with(|m| {
         let map = m.borrow();
-        match map.get(&el) {
+        match map.get(&key) {
             Some((_, obj)) => Ok(obj.get(s)),
             None => Ok(s.null()),
         }
@@ -116,6 +190,7 @@ pub(crate) fn set_element_edit_context<'s>(
     el: NodeId,
     val: Value<'s>,
 ) -> JsResult<()> {
+    let key = (page_key(page), el);
     if val.is_null() || val.is_undefined() {
         if val.is_undefined() {
             return Err(JsError::Type(
@@ -124,7 +199,7 @@ pub(crate) fn set_element_edit_context<'s>(
             ));
         }
         ATTACHED.with(|m| {
-            if let Some((old_state, _)) = m.borrow_mut().remove(&el) {
+            if let Some((old_state, _)) = m.borrow_mut().remove(&key) {
                 old_state.borrow_mut().attached = None;
             }
         });
@@ -144,8 +219,8 @@ pub(crate) fn set_element_edit_context<'s>(
     }
     {
         let st = ec.state.borrow();
-        if let Some(prev) = st.attached {
-            if prev == el {
+        if let Some((prev_page, prev_el)) = &st.attached {
+            if page_key(prev_page) == key.0 && *prev_el == el {
                 return Ok(());
             }
             return Err(JsError::dom(
@@ -158,11 +233,11 @@ pub(crate) fn set_element_edit_context<'s>(
     let persisted = Persistent::new(s, val);
     ATTACHED.with(|m| {
         let mut map = m.borrow_mut();
-        if let Some((old_state, _)) = map.remove(&el) {
+        if let Some((old_state, _)) = map.remove(&key) {
             old_state.borrow_mut().attached = None;
         }
-        state.borrow_mut().attached = Some(el);
-        map.insert(el, (state, persisted));
+        state.borrow_mut().attached = Some((page.clone(), el));
+        map.insert(key, (state, persisted));
     });
     Ok(())
 }
@@ -228,16 +303,19 @@ fn dispatch_text_update(state: &EditContextState, fields: TextUpdateFields) {
     crate::target::fire(&state.owner_page, state.target_key, &ev);
 }
 
-/// Handles text insertion (typing / `Input.insertText`) on a focused element with an `EditContext`.
-pub(crate) fn handle_text_input(page: &Rc<PageDom>, el: NodeId, text: &str) -> bool {
-    let Some(state_rc) = ATTACHED.with(|m| m.borrow().get(&el).map(|(st, _)| st.clone())) else {
+fn insert_with_input_type(page: &Rc<PageDom>, el: NodeId, text: &str, input_type: &str) -> bool {
+    let Some(ec) = effective_host(&page.dom.borrow(), el) else {
         return false;
     };
-    if !fire_edit_context_beforeinput(page, el, "insertText", Some(text), true) {
+    let key = (page_key(page), ec);
+    let Some(state_rc) = ATTACHED.with(|m| m.borrow().get(&key).map(|(st, _)| st.clone())) else {
+        return false;
+    };
+    if !fire_edit_context_beforeinput(page, ec, input_type, Some(text), true) {
         return true;
     }
     // Re-check attachment after beforeinput handler ran.
-    if !has_edit_context(el) {
+    if !has_edit_context(&page.dom.borrow(), ec) {
         return true;
     }
     let fields = {
@@ -260,17 +338,42 @@ pub(crate) fn handle_text_input(page: &Rc<PageDom>, el: NodeId, text: &str) -> b
     true
 }
 
+/// Handles text insertion (typing / `Input.insertText`) on a focused element with an `EditContext`.
+pub(crate) fn handle_text_input(page: &Rc<PageDom>, el: NodeId, text: &str) -> bool {
+    insert_with_input_type(page, el, text, "insertText")
+}
+
+/// Handles pasting plain text into an element governed by an `EditContext`.
+pub(crate) fn handle_paste(page: &Rc<PageDom>, el: NodeId, text: &str) -> bool {
+    insert_with_input_type(page, el, text, "insertFromPaste")
+}
+
+/// Handles user undo (`backward = true`) or redo (`backward = false`) in an `EditContext`:
+/// fires `beforeinput` without mutating `EditContext` text.
+pub(crate) fn handle_history(page: &Rc<PageDom>, el: NodeId, backward: bool) -> bool {
+    let Some(ec) = effective_host(&page.dom.borrow(), el) else {
+        return false;
+    };
+    let input_type = if backward { "historyUndo" } else { "historyRedo" };
+    fire_edit_context_beforeinput(page, ec, input_type, None, false);
+    true
+}
+
 /// Handles `Backspace` (`backward = true`) or `Delete` (`backward = false`) on a focused
 /// element with an `EditContext`.
 pub(crate) fn handle_delete(page: &Rc<PageDom>, el: NodeId, backward: bool) -> bool {
-    let Some(state_rc) = ATTACHED.with(|m| m.borrow().get(&el).map(|(st, _)| st.clone())) else {
+    let Some(ec) = effective_host(&page.dom.borrow(), el) else {
+        return false;
+    };
+    let key = (page_key(page), ec);
+    let Some(state_rc) = ATTACHED.with(|m| m.borrow().get(&key).map(|(st, _)| st.clone())) else {
         return false;
     };
     let input_type = if backward { "deleteContentBackward" } else { "deleteContentForward" };
-    if !fire_edit_context_beforeinput(page, el, input_type, None, false) {
+    if !fire_edit_context_beforeinput(page, ec, input_type, None, false) {
         return true;
     }
-    if !has_edit_context(el) {
+    if !has_edit_context(&page.dom.borrow(), ec) {
         return true;
     }
     let fields = {
@@ -467,9 +570,9 @@ impl JsClass for EditContext {
         });
         def.method("attachedElements", 0, |s, d, _a| {
             let st = d.state.borrow();
-            match st.attached {
-                Some(el) => {
-                    let wrapped = wrap_node(s, &st.owner_page, el)?.value();
+            match &st.attached {
+                Some((attached_page, el)) => {
+                    let wrapped = wrap_node(s, attached_page, *el)?.value();
                     Ok(s.array(&[wrapped])?.value())
                 }
                 None => Ok(s.array(&[])?.value()),

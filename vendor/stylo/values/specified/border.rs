@@ -8,20 +8,23 @@ use crate::Zero;
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
 use crate::typed_om::{ToTyped, TypedValue};
+use crate::values::CSSFloat;
 use crate::values::computed::border::BorderSideWidth as ComputedBorderSideWidth;
 use crate::values::computed::{Context, ToComputedValue};
+use crate::values::generics::NonNegative;
 use crate::values::generics::border::{
-    GenericBorderCornerRadius, GenericBorderImageSideWidth, GenericBorderImageSlice,
-    GenericBorderRadius, GenericBorderSpacing,
+    GenericBorderClip, GenericBorderClipItem, GenericBorderCornerRadius,
+    GenericBorderImageSideWidth, GenericBorderImageSlice, GenericBorderRadius,
+    GenericBorderSpacing,
 };
 use crate::values::generics::rect::Rect;
 use crate::values::generics::size::Size2D;
 use crate::values::specified::length::{Length, NonNegativeLength, NonNegativeLengthPercentage};
 use crate::values::specified::{AllowQuirks, NonNegativeNumber, NonNegativeNumberOrPercentage};
 use app_units::Au;
-use cssparser::Parser;
+use cssparser::{Parser, Token};
 use std::fmt::{self, Write};
-use style_traits::{CssWriter, ParseError, ToCss};
+use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
 use thin_vec::ThinVec;
 
 /// A specified value for a single side of a `border-style` property.
@@ -144,6 +147,8 @@ pub enum LineWidth {
     Medium,
     /// `thick`
     Thick,
+    /// `hairline` (CSS Borders 4)
+    Hairline,
     /// `<length>`
     Length(NonNegativeLength),
 }
@@ -169,6 +174,7 @@ impl LineWidth {
             "thin" => Self::Thin,
             "medium" => Self::Medium,
             "thick" => Self::Thick,
+            "hairline" => Self::Hairline,
         })
     }
 }
@@ -189,6 +195,7 @@ impl ToComputedValue for LineWidth {
             Self::Thin => Au::from_f32_px(context.builder.effective_zoom.zoom(1.0)),
             Self::Medium => Au::from_f32_px(context.builder.effective_zoom.zoom(3.0)),
             Self::Thick => Au::from_f32_px(context.builder.effective_zoom.zoom(5.0)),
+            Self::Hairline => Au(context.device().app_units_per_device_pixel().max(1).min(app_units::AU_PER_PX)),
             Self::Length(ref length) => Au::from_f32_px(length.to_computed_value(context).px()),
         }
     }
@@ -532,4 +539,42 @@ pub enum BoxDecorationBreak {
 pub enum FloatEdge {
     ContentBox,
     MarginBox,
+}
+
+/// Specified item for `border-clip`.
+pub type BorderClipItem = GenericBorderClipItem<NonNegativeLengthPercentage, NonNegative<CSSFloat>>;
+
+impl Parse for BorderClipItem {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if let Ok(lp) = input.try_parse(|i| NonNegativeLengthPercentage::parse(context, i)) {
+            return Ok(Self::LengthPercentage(lp));
+        }
+        match *input.next()? {
+            Token::Dimension {
+                value, ref unit, ..
+            } if value >= 0.0 && unit.eq_ignore_ascii_case("fr") => {
+                Ok(Self::Flex(NonNegative(value)))
+            },
+            _ => Err(ParseError::unexpected_token()),
+        }
+    }
+}
+
+/// Specified value for `border-clip`.
+pub type BorderClip = GenericBorderClip<BorderClipItem>;
+
+impl Parse for BorderClip {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
+            return Ok(Self::Normal);
+        }
+        let mut items = Vec::new();
+        while let Ok(item) = input.try_parse(|i| BorderClipItem::parse(context, i)) {
+            items.push(item);
+        }
+        if items.is_empty() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok(Self::Sizes(items.into()))
+    }
 }

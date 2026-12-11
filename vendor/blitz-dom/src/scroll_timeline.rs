@@ -69,7 +69,9 @@ impl Attachment {
     /// container scrolled to the end of its range), where an animation's active end is inclusive
     /// (Web Animations 2, the "at progress timeline boundary" of the after phase).
     pub(crate) fn progress(&self) -> (f64, bool) {
-        ((self.scroll.offset - self.start) / (self.end - self.start), self.scroll.offset >= self.scroll.max)
+        let p = (self.scroll.offset - self.start) / (self.end - self.start);
+        let p = if self.scroll.offset <= 0.0 && p < 0.0 && p > -1e-5 { 0.0 } else { p };
+        (p, self.scroll.offset >= self.scroll.max && p <= 1.0 + 1e-5)
     }
 }
 
@@ -141,6 +143,7 @@ pub struct TimelineRanges {
     pub source: Option<NodeId>,
     pub contain: (f64, f64),
     pub subject_size: f64,
+    pub scroll_max: f64,
 }
 
 pub fn timeline_ranges(
@@ -181,6 +184,7 @@ pub fn timeline_ranges(
                 source,
                 contain: (0.0, scroll.max),
                 subject_size: 0.0,
+                scroll_max: scroll.max,
             })
         }
         Some(subject) => {
@@ -218,6 +222,7 @@ pub fn timeline_ranges(
                 source,
                 contain: ranges.contain,
                 subject_size,
+                scroll_max: scroll.max,
             })
         }
     }
@@ -232,7 +237,15 @@ pub fn nearest_timeline_ranges(doc: &BaseDocument, target: NodeId, axis: ScrollA
     let n = doc.get_node(target)?;
     let (source, vertical) = scroller_on_axis(doc, n, axis);
     let scroll = scroll_of(doc, source, vertical)?;
-    Some(TimelineRanges { offset: scroll.offset, start: 0.0, end: scroll.max, source, contain: (0.0, scroll.max), subject_size: 0.0 })
+    Some(TimelineRanges {
+        offset: scroll.offset,
+        start: 0.0,
+        end: scroll.max,
+        source,
+        contain: (0.0, scroll.max),
+        subject_size: 0.0,
+        scroll_max: scroll.max,
+    })
 }
 
 /// Whether the animation at `index` of `style` is driven by a scroll or view progress timeline.
@@ -311,30 +324,38 @@ fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll:
         .or_else(|| doc.try_root_element())
         .and_then(|n| n.primary_styles())
         .is_some_and(|s| s.writing_mode.is_vertical());
-    let size = if is_vertical_wm { subject_node.final_layout().size } else { subject_node.unrounded_layout().size };
-    let subject_size = if resolved.vertical { size.height } else { size.width } as f64;
-    // The subject's start edge in the scroll container's content coordinates (at scroll offset 0).
-    // `absolute_position` takes off the scroll offsets on the way up, the subject's own included
-    // (added back); the scroll container's and its ancestors' cancel out against its own position.
-    let own_scroll = subject_node.scroll_offset();
-    let subject_start = if is_vertical_wm {
-        let subject_pos = subject_node.absolute_position(0.0, 0.0);
-        if resolved.vertical { subject_pos.y as f64 + own_scroll.y } else { subject_pos.x as f64 + own_scroll.x }
+    let (subject_start, subject_size) = if let Some((sx, sy, sw, sh)) =
+        svg_subject_rect(doc, subject_node, is_vertical_wm).or_else(|| inline_subject_rect(doc, subject_node, is_vertical_wm))
+    {
+        if resolved.vertical { (sy, sh) } else { (sx, sw) }
     } else {
-        let (sx, sy) = unrounded_absolute_position(subject_node, 0.0, 0.0);
-        if resolved.vertical { sy + own_scroll.y } else { sx + own_scroll.x }
+        let size = if is_vertical_wm { subject_node.final_layout().size } else { subject_node.unrounded_layout().size };
+        let subject_size = if resolved.vertical { size.height } else { size.width } as f64;
+        // The subject's start edge in the scroll container's content coordinates (at scroll offset 0).
+        // `absolute_position` takes off the scroll offsets on the way up, the subject's own included
+        // (added back); the scroll container's and its ancestors' cancel out against its own position.
+        let own_scroll = subject_node.scroll_offset();
+        let subject_start = if is_vertical_wm {
+            let subject_pos = subject_node.absolute_position(0.0, 0.0);
+            if resolved.vertical { subject_pos.y as f64 + own_scroll.y } else { subject_pos.x as f64 + own_scroll.x }
+        } else {
+            let (sx, sy) = unrounded_absolute_position(subject_node, 0.0, 0.0);
+            if resolved.vertical { sy + own_scroll.y } else { sx + own_scroll.x }
+        };
+        (subject_start, subject_size)
     };
     let port_start = match resolved.source {
         Some(source) => {
             let source = doc.get_node(source)?;
+            let legend_extra = if resolved.vertical { fieldset_legend_extra(doc, source, !is_vertical_wm) } else { 0.0 };
             if is_vertical_wm {
                 let p = source.absolute_position(0.0, 0.0);
                 let border = source.final_layout().border;
-                (if resolved.vertical { p.y + border.top } else { p.x + border.left }) as f64
+                (if resolved.vertical { p.y + border.top } else { p.x + border.left }) as f64 + legend_extra
             } else {
                 let (px, py) = unrounded_absolute_position(source, 0.0, 0.0);
                 let border = source.unrounded_layout().border;
-                if resolved.vertical { py + border.top as f64 } else { px + border.left as f64 }
+                if resolved.vertical { py + border.top as f64 + legend_extra } else { px + border.left as f64 }
             }
         }
         None => 0.0,
@@ -606,86 +627,199 @@ fn resolve(doc: &BaseDocument, node: NodeId, timeline: &AnimationTimeline) -> Op
             Some(Resolved { kind: Kind::View { subject: node }, source, vertical, inset: Some(v.inset.clone()) })
         }
         AnimationTimeline::Timeline(name) => {
+            let target_scope = name.scope.get_shadow_root_for_scoped(n).map(|r| r.id);
             let name = name.to_css_string();
             if name == "none" || name.is_empty() {
                 return None;
             }
-            named(doc, n, &name)
+            named(doc, n, &name, target_scope)
         }
     }
+}
+
+fn scope_visible(doc: &BaseDocument, mut target_scope: Option<NodeId>, decl_scope: Option<NodeId>) -> bool {
+    let Some(decl_host) = decl_scope else {
+        return true;
+    };
+    while let Some(sr_host) = target_scope {
+        if sr_host == decl_host {
+            return true;
+        }
+        let Some(host_node) = doc.get_node(sr_host) else { break };
+        target_scope = host_node.containing_shadow_host_id();
+    }
+    false
+}
+
+fn has_timeline_scope(doc: &BaseDocument, el: &Node, name: &str, target_scope: Option<NodeId>) -> bool {
+    let Some(style) = el.primary_styles() else { return false };
+    let ts = &style.get_ui().timeline_scope;
+    if ts.value.is_none() {
+        return false;
+    }
+    let decl_scope = ts.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
+    if !scope_visible(doc, target_scope, decl_scope) {
+        return false;
+    }
+    let css = ts.value.to_css_string();
+    css.split(',').map(str::trim).any(|scoped| scoped == name || scoped == "all")
+}
+
+#[derive(Clone)]
+struct DeclaredTimeline {
+    node: NodeId,
+    is_scroll: bool,
+    axis: String,
+    inset: String,
+    resolved: Option<Resolved>,
+}
+
+fn scoped_last(
+    doc: &BaseDocument,
+    scope_id: NodeId,
+    name: &str,
+    target_scope: Option<NodeId>,
+    require_scroll_container: bool,
+) -> Option<DeclaredTimeline> {
+    let mut last: Option<DeclaredTimeline> = None;
+    let mut stack = vec![scope_id];
+    while let Some(id) = stack.pop() {
+        let Some(n) = doc.get_node(id) else { continue };
+        if id != scope_id {
+            if has_timeline_scope(doc, n, name, None) {
+                continue;
+            }
+            if let Some(decl) = declared(doc, n, name, target_scope, require_scroll_container) {
+                last = Some(decl);
+            }
+        }
+        stack.extend(n.after());
+        stack.extend(n.children.iter().rev().copied().filter(|&c| doc.get_node(c).is_some_and(Node::is_element)));
+        stack.extend(n.before());
+    }
+    last
 }
 
 /// The nearest ancestor-or-self of `node` declaring timeline `name`: a scroll progress timeline
 /// before a view progress timeline on the same element (Scroll-driven Animations 1 §4.4.1).
-/// pyro: an ancestor whose `timeline-scope` names it (or is `all`) makes the timeline of the one
-/// element in its subtree declaring it visible (§4.5; pseudo-elements count). With none, or more
-/// than one, the name is inactive.
-fn named(doc: &BaseDocument, node: &Node, name: &str) -> Option<Resolved> {
+/// pyro: an ancestor whose `timeline-scope` names it (or is `all`) scopes the lookup to its
+/// subtree (or the document root acts as an implicit `timeline-scope: all`); naming conflicts
+/// resolve to the last declaration in tree order.
+fn named(doc: &BaseDocument, node: &Node, name: &str, target_scope: Option<NodeId>) -> Option<Resolved> {
+    named_decl(doc, node, name, target_scope, true)?.resolved
+}
+
+fn named_decl(
+    doc: &BaseDocument,
+    node: &Node,
+    name: &str,
+    target_scope: Option<NodeId>,
+    require_scroll_container: bool,
+) -> Option<DeclaredTimeline> {
     let mut current = Some(node.id);
     while let Some(id) = current {
         let el = doc.get_node(id)?;
-        if let Some(found) = declared(doc, el, name) {
-            return found;
+        if let Some(found) = declared(doc, el, name, target_scope, require_scroll_container) {
+            return Some(found);
         }
-        if let Some(style) = el.primary_styles() {
-            let scope = &style.get_ui().timeline_scope.value;
-            let css = scope.to_css_string();
-            let names = css.split(',').map(str::trim).collect::<Vec<_>>();
-            if !scope.is_none() && names.iter().any(|&scoped| scoped == name || scoped == "all") {
-                let mut found = Vec::new();
-                let mut stack = vec![id];
-                while let Some(id) = stack.pop() {
-                    let Some(n) = doc.get_node(id) else { continue };
-                    if found.len() > 1 {
-                        break;
-                    }
-                    if n.id != el.id {
-                        if let Some(resolved) = declared(doc, n, name) {
-                            found.push(resolved);
-                        }
-                    }
-                    stack.extend(n.before());
-                    stack.extend(n.after());
-                    stack.extend(n.children.iter().rev().copied().filter(|&c| doc.get_node(c).is_some_and(Node::is_element)));
-                }
-                return match found.len() {
-                    1 => found.pop().flatten(),
-                    _ => None,
-                };
-            }
+        if has_timeline_scope(doc, el, name, target_scope) {
+            return scoped_last(doc, id, name, None, require_scroll_container);
         }
         current = el.parent.filter(|&p| doc.get_node(p).is_some_and(Node::is_element));
     }
-    None
+    scoped_last(doc, doc.root_element().id, name, target_scope, require_scroll_container)
 }
 
-/// The timeline `name` that `el` declares itself (`Some(None)`: declared, but inactive; `None`:
-/// not declared).
-fn declared(doc: &BaseDocument, el: &Node, name: &str) -> Option<Option<Resolved>> {
+/// Resolve a named CSS `animation-timeline` for the Web Animations JS API, respecting
+/// `TreeScoped` shadow-tree visibility and `timeline-scope`.
+pub fn named_declaration(doc: &BaseDocument, node: &Node, name: &str) -> Option<(NodeId, u8, bool, String, String)> {
+    let target_scope = node
+        .primary_styles()
+        .and_then(|s| {
+            let ui = s.get_ui();
+            (0..ui.animation_timeline_count())
+                .map(|i| ui.animation_timeline_at(i))
+                .find_map(|tl| match tl {
+                    AnimationTimeline::Timeline(t) if t.to_css_string() == name => {
+                        Some(t.scope.get_shadow_root_for_scoped(node).map(|r| r.id))
+                    }
+                    _ => None,
+                })
+        })
+        .unwrap_or_else(|| node.containing_shadow_host_id());
+    let decl = named_decl(doc, node, name, target_scope, false)?;
+    let n = doc.get_node(decl.node)?;
+    if let Some(parent_id) = n.parent {
+        if let Some(parent) = doc.get_node(parent_id) {
+            if parent.before() == Some(decl.node) {
+                return Some((parent_id, 2, decl.is_scroll, decl.axis, decl.inset));
+            }
+            if parent.after() == Some(decl.node) {
+                return Some((parent_id, 3, decl.is_scroll, decl.axis, decl.inset));
+            }
+        }
+    }
+    Some((decl.node, 0, decl.is_scroll, decl.axis, decl.inset))
+}
+
+/// The timeline `name` that `el` declares itself (`None`: not declared or not visible in `target_scope`).
+fn declared(
+    doc: &BaseDocument,
+    el: &Node,
+    name: &str,
+    target_scope: Option<NodeId>,
+    require_scroll_container: bool,
+) -> Option<DeclaredTimeline> {
     let style = el.primary_styles()?;
     let ui = style.get_ui();
     let axes = ui.scroll_timeline_axis_count().max(1);
     for i in (0..ui.scroll_timeline_name_count()).rev() {
-        if ui.scroll_timeline_name_at(i).to_css_string() == name {
-            let axis = ui.scroll_timeline_axis_at(i % axes);
-            // The element itself is the scroll container (none: inactive).
-            if !is_scroll_container(el) {
-                return Some(None);
+        let decl = ui.scroll_timeline_name_at(i);
+        if decl.to_css_string() == name {
+            let decl_scope = decl.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
+            if !scope_visible(doc, target_scope, decl_scope) {
+                continue;
             }
-            return Some(Some(Resolved { kind: Kind::Scroll, source: Some(el.id), vertical: vertical(el, axis), inset: None }));
+            let axis = ui.scroll_timeline_axis_at(i % axes);
+            let axis_css = axis.to_css_string();
+            let resolved = if !require_scroll_container || is_scroll_container(el) {
+                Some(Resolved { kind: Kind::Scroll, source: Some(el.id), vertical: vertical(el, axis), inset: None })
+            } else {
+                None
+            };
+            return Some(DeclaredTimeline {
+                node: el.id,
+                is_scroll: true,
+                axis: axis_css,
+                inset: String::new(),
+                resolved,
+            });
         }
     }
     let axes = ui.view_timeline_axis_count().max(1);
     let insets = ui.view_timeline_inset_count().max(1);
     for i in (0..ui.view_timeline_name_count()).rev() {
-        if ui.view_timeline_name_at(i).to_css_string() == name {
-            let (source, vertical) = scroller_on_axis(doc, el, ui.view_timeline_axis_at(i % axes));
-            return Some(Some(Resolved {
-                kind: Kind::View { subject: el.id },
-                source,
-                vertical,
-                inset: Some(ui.view_timeline_inset_at(i % insets)),
-            }));
+        let decl = ui.view_timeline_name_at(i);
+        if decl.to_css_string() == name {
+            let decl_scope = decl.scope.get_shadow_root_for_scoped(el).map(|r| r.id);
+            if !scope_visible(doc, target_scope, decl_scope) {
+                continue;
+            }
+            let axis = ui.view_timeline_axis_at(i % axes);
+            let inset = ui.view_timeline_inset_at(i % insets);
+            let (source, vert) = scroller_on_axis(doc, el, axis);
+            return Some(DeclaredTimeline {
+                node: el.id,
+                is_scroll: false,
+                axis: axis.to_css_string(),
+                inset: inset.to_css_string(),
+                resolved: Some(Resolved {
+                    kind: Kind::View { subject: el.id },
+                    source,
+                    vertical: vert,
+                    inset: Some(inset),
+                }),
+            });
         }
     }
     None
@@ -753,10 +887,17 @@ fn scroller_on_axis(doc: &BaseDocument, node: &Node, axis: ScrollAxis) -> (Optio
     (None, vertical)
 }
 
+fn is_svg_element(node: &Node) -> bool {
+    node.element_data().is_some_and(|e| e.name.ns == markup5ever::ns!(svg))
+}
+
 /// Whether `node` is a scroll container along the (vertical or horizontal) axis: its overflow in
 /// that axis is `auto`, `scroll` or `hidden` (not `visible` or `clip`).
 fn scrolls_along(node: &Node, vertical: bool) -> bool {
     use style::values::computed::Overflow;
+    if is_svg_element(node) {
+        return false;
+    }
     let Some(style) = node.primary_styles() else { return false };
     let b = style.get_box();
     matches!(if vertical { b.overflow_y } else { b.overflow_x }, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
@@ -764,6 +905,9 @@ fn scrolls_along(node: &Node, vertical: bool) -> bool {
 
 fn is_scroll_container(node: &Node) -> bool {
     use style::values::computed::Overflow;
+    if is_svg_element(node) {
+        return false;
+    }
     let Some(style) = node.primary_styles() else { return false };
     let b = style.get_box();
     let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
@@ -837,16 +981,19 @@ fn scroll_of(doc: &BaseDocument, source: Option<NodeId>, vertical: bool) -> Opti
             } else {
                 page.0
             };
+            let legend_extra = if vertical { fieldset_legend_extra(doc, n, false) } else { 0.0 };
             let (client, size) = if vertical {
-                (n.client_height() as f64, n.scroll_height() as f64)
+                ((n.client_height() as f64 - legend_extra).max(0.0), (n.scroll_height() as f64 - legend_extra).max(0.0))
             } else {
                 (n.client_width() as f64, n.scroll_width() as f64)
             };
             // pyro: the scroll range `scrollWidth`/`scrollHeight` give (the scrollable overflow
             // resolved after layout: in-flow children's end margins too), as a scroll timeline's
             // (WPT scroll-animations `css/scroll-timeline-update-reversed-animation`).
-            let size = size.max(resolved_scroll_size(doc, n, vertical));
-            Some(Scroll { offset, max: (size - client).max(0.0), port: client })
+            let size = size.max((resolved_scroll_size(doc, n, vertical) - legend_extra).max(0.0));
+            let max = size - client;
+            let max = if max > 1e-3 { max } else { 0.0 };
+            Some(Scroll { offset, max, port: client })
         }
         None => {
             let root = doc.root_element();
@@ -898,5 +1045,364 @@ fn resolved_scroll_size(doc: &BaseDocument, n: &Node, vertical: bool) -> f64 {
         (l.size.width - l.border.right) as f64 - o.x0
     } else {
         o.x1 - l.border.left as f64
+    }
+}
+
+/// pyro: HTML § 15.3.13: height a scrolling `<fieldset>`'s rendered `<legend>` adds above its
+/// anonymous scrollable content box.
+fn fieldset_legend_extra(doc: &BaseDocument, source: &Node, unrounded: bool) -> f64 {
+    doc.fieldset_rendered_legend(source.id)
+        .and_then(|lid| doc.get_node(lid))
+        .map_or(0.0, |legend| {
+            let (l, ll) = if unrounded {
+                (source.unrounded_layout(), legend.unrounded_layout())
+            } else {
+                (source.final_layout(), legend.final_layout())
+            };
+            ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
+        })
+}
+
+/// pyro: document-space bounding box `(x, y, width, height)` of a non-atomic inline subject
+/// (including empty inline `::before`/`::after` pseudo-elements).
+fn inline_subject_rect(doc: &BaseDocument, subject: &Node, is_vertical_wm: bool) -> Option<(f64, f64, f64, f64)> {
+    if !subject.is_non_atomic_inline() {
+        return None;
+    }
+    let abs = |n: &Node| -> (f64, f64) {
+        if is_vertical_wm {
+            let p = n.absolute_position(0.0, 0.0);
+            (p.x as f64, p.y as f64)
+        } else {
+            unrounded_absolute_position(n, 0.0, 0.0)
+        }
+    };
+    if let Some(inline_root) = subject.inline_root_ancestor() {
+        let (rx, ry) = abs(inline_root);
+        let mut rect: Option<(f64, f64, f64, f64)> = None;
+        if let Some(fragments) = subject.inline_fragment_boxes() {
+            for f in fragments {
+                let (x0, y0, x1, y1) = (rx + f.left as f64, ry + f.top as f64, rx + f.right as f64, ry + f.bottom as f64);
+                rect = Some(match rect {
+                    Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+                    None => (x0, y0, x1, y1),
+                });
+            }
+        }
+        if let Some((x0, y0, x1, y1)) = rect {
+            return Some((x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)));
+        }
+        let l = if is_vertical_wm { inline_root.final_layout() } else { inline_root.unrounded_layout() };
+        return Some((rx + (l.border.left + l.padding.left) as f64, ry + (l.border.top + l.padding.top) as f64, 0.0, 0.0));
+    }
+    let mut cur = subject.containing_block().or(subject.parent);
+    while let Some(pid) = cur {
+        let p = doc.get_node(pid)?;
+        if p.has_boxes() && !p.is_non_atomic_inline() {
+            let (px, py) = abs(p);
+            let l = if is_vertical_wm { p.final_layout() } else { p.unrounded_layout() };
+            return Some((px + (l.border.left + l.padding.left) as f64, py + (l.border.top + l.padding.top) as f64, 0.0, 0.0));
+        }
+        cur = p.containing_block().or(p.parent);
+    }
+    None
+}
+
+/// pyro: document-space bounding box `(x, y, width, height)` of an SVG descendant subject inside
+/// its outermost `<svg>` ancestor CSS box. Returns `None` if `subject` is not an SVG descendant.
+fn svg_subject_rect(doc: &BaseDocument, subject: &Node, is_vertical_wm: bool) -> Option<(f64, f64, f64, f64)> {
+    use kurbo::{Affine, Rect};
+    if !is_svg_element(subject) {
+        return None;
+    }
+    let mut chain = Vec::new();
+    let mut cur = Some(subject.id);
+    while let Some(id) = cur {
+        let n = doc.get_node(id)?;
+        if !is_svg_element(n) {
+            break;
+        }
+        chain.push(id);
+        cur = n.parent;
+    }
+    if chain.len() <= 1 {
+        return None;
+    }
+    chain.reverse();
+    let outer_svg = doc.get_node(*chain.first()?)?;
+    let (ox, oy, ow, oh) = if is_vertical_wm {
+        let p = outer_svg.absolute_position(0.0, 0.0);
+        let l = outer_svg.final_layout();
+        (
+            (p.x + l.border.left + l.padding.left) as f64,
+            (p.y + l.border.top + l.padding.top) as f64,
+            (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right).max(0.0) as f64,
+            (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom).max(0.0) as f64,
+        )
+    } else {
+        let (px, py) = unrounded_absolute_position(outer_svg, 0.0, 0.0);
+        let l = outer_svg.unrounded_layout();
+        (
+            px + (l.border.left + l.padding.left) as f64,
+            py + (l.border.top + l.padding.top) as f64,
+            (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right).max(0.0) as f64,
+            (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom).max(0.0) as f64,
+        )
+    };
+    let mut vp = (ow, oh);
+    let mut ctm = Affine::translate((ox, oy));
+    let mut pre_vb_box = None;
+    for (idx, &id) in chain.iter().enumerate() {
+        let n = doc.get_node(id)?;
+        let el = n.element_data()?;
+        let tag: &str = el.name.local.as_ref();
+        if idx > 0 {
+            if let Some(t) = el.attr(markup5ever::local_name!("transform")).and_then(|v| v.parse::<svgtypes::Transform>().ok()) {
+                ctm *= Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
+            }
+        }
+        if tag == "svg" {
+            if idx > 0 {
+                let x = svg_attr_len(el, "x", vp.0, 0.0);
+                let y = svg_attr_len(el, "y", vp.1, 0.0);
+                let w = svg_attr_len(el, "width", vp.0, vp.0);
+                let h = svg_attr_len(el, "height", vp.1, vp.1);
+                if idx + 1 == chain.len() {
+                    pre_vb_box = Some((ctm, Rect::new(x, y, x + w, y + h)));
+                }
+                ctm *= Affine::translate((x, y));
+                vp = (w, h);
+            }
+            if let Some(vb) = el.attr(markup5ever::local_name!("viewBox")).and_then(|s| s.parse::<svgtypes::ViewBox>().ok()).filter(|vb| vb.w > 0.0 && vb.h > 0.0) {
+                let par = el
+                    .attr(markup5ever::local_name!("preserveAspectRatio"))
+                    .and_then(|s| s.parse::<svgtypes::AspectRatio>().ok())
+                    .unwrap_or(svgtypes::AspectRatio { defer: false, align: svgtypes::Align::XMidYMid, slice: false });
+                ctm *= svg_view_box_affine(vb, par, vp.0, vp.1);
+                vp = (vb.w, vb.h);
+            }
+        }
+    }
+    let bbox = if let Some((ctm_before, rect)) = pre_vb_box {
+        svg_transform_rect(ctm_before, rect)
+    } else {
+        svg_node_bbox(doc, subject, ctm, vp, true)?
+    };
+    Some((bbox.x0, bbox.y0, bbox.width(), bbox.height()))
+}
+
+fn svg_attr_len(el: &crate::ElementData, name: &str, basis: f64, default: f64) -> f64 {
+    match el.attr(markup5ever::LocalName::from(name)).and_then(|v| v.trim().parse::<svgtypes::Length>().ok()) {
+        Some(len) if len.unit == svgtypes::LengthUnit::Percent => basis * len.number / 100.0,
+        Some(len) => len.number,
+        None => default,
+    }
+}
+
+fn svg_view_box_affine(vb: svgtypes::ViewBox, par: svgtypes::AspectRatio, vp_w: f64, vp_h: f64) -> kurbo::Affine {
+    let (sx, sy) = (vp_w / vb.w, vp_h / vb.h);
+    if matches!(par.align, svgtypes::Align::None) {
+        return kurbo::Affine::new([sx, 0.0, 0.0, sy, -vb.x * sx, -vb.y * sy]);
+    }
+    let s = if par.slice { sx.max(sy) } else { sx.min(sy) };
+    let (ew, eh) = (vb.w * s, vb.h * s);
+    use svgtypes::Align::*;
+    let ax = match par.align {
+        XMinYMin | XMinYMid | XMinYMax => 0.0,
+        XMidYMin | XMidYMid | XMidYMax => (vp_w - ew) * 0.5,
+        XMaxYMin | XMaxYMid | XMaxYMax => vp_w - ew,
+        None => 0.0,
+    };
+    let ay = match par.align {
+        XMinYMin | XMidYMin | XMaxYMin => 0.0,
+        XMinYMid | XMidYMid | XMaxYMid => (vp_h - eh) * 0.5,
+        XMinYMax | XMidYMax | XMaxYMax => vp_h - eh,
+        None => 0.0,
+    };
+    kurbo::Affine::translate((ax - vb.x * s, ay - vb.y * s)) * kurbo::Affine::scale(s)
+}
+
+impl crate::BaseDocument {
+    /// pyro: transform from an inline `<svg>`'s border box to a descendant `<foreignObject>`'s
+    /// user coordinate space (including `<svg>` border/padding, `viewBox`, and any intermediate
+    /// `<g>` / `<a>` / nested `<svg>` transforms).
+    pub fn foreign_object_svg_transform(&self, fo_id: NodeId) -> kurbo::Affine {
+        let Some(fo) = self.get_node(fo_id) else {
+            return kurbo::Affine::IDENTITY;
+        };
+        let Some(outer_svg_id) = fo.layout_parent.get() else {
+            return kurbo::Affine::IDENTITY;
+        };
+        let mut chain = Vec::new();
+        let mut cur = fo.parent;
+        let mut reached = false;
+        while let Some(id) = cur {
+            let Some(n) = self.get_node(id) else { break };
+            if !is_svg_element(n) {
+                break;
+            }
+            chain.push(id);
+            if id == outer_svg_id {
+                reached = true;
+                break;
+            }
+            cur = n.parent;
+        }
+        if !reached || chain.is_empty() {
+            return kurbo::Affine::IDENTITY;
+        }
+        chain.reverse();
+        let Some(outer) = self.get_node(outer_svg_id) else {
+            return kurbo::Affine::IDENTITY;
+        };
+        let l = self.physical_unrounded_layout(outer.id);
+        let ox = (l.border.left + l.padding.left) as f64;
+        let oy = (l.border.top + l.padding.top) as f64;
+        let ow = (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right).max(0.0) as f64;
+        let oh = (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom).max(0.0) as f64;
+        let mut vp = (ow, oh);
+        let mut ctm = kurbo::Affine::translate((ox, oy));
+        for (idx, &id) in chain.iter().enumerate() {
+            let Some(n) = self.get_node(id) else { break };
+            let Some(el) = n.element_data() else { continue };
+            let tag: &str = el.name.local.as_ref();
+            if idx > 0 {
+                if let Some(t) = el
+                    .attr(markup5ever::local_name!("transform"))
+                    .and_then(|v| v.parse::<svgtypes::Transform>().ok())
+                {
+                    ctm *= kurbo::Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
+                }
+            }
+            if tag == "svg" {
+                if idx > 0 {
+                    let x = svg_attr_len(el, "x", vp.0, 0.0);
+                    let y = svg_attr_len(el, "y", vp.1, 0.0);
+                    let w = svg_attr_len(el, "width", vp.0, vp.0);
+                    let h = svg_attr_len(el, "height", vp.1, vp.1);
+                    ctm *= kurbo::Affine::translate((x, y));
+                    vp = (w, h);
+                }
+                if vp.0 > 0.0 && vp.1 > 0.0 {
+                    if let Some(vb) = el
+                        .attr(markup5ever::local_name!("viewBox"))
+                        .and_then(|s| s.parse::<svgtypes::ViewBox>().ok())
+                        .filter(|vb| vb.w > 0.0 && vb.h > 0.0)
+                    {
+                        let par = el
+                            .attr(markup5ever::local_name!("preserveAspectRatio"))
+                            .and_then(|s| s.parse::<svgtypes::AspectRatio>().ok())
+                            .unwrap_or(svgtypes::AspectRatio {
+                                defer: false,
+                                align: svgtypes::Align::XMidYMid,
+                                slice: false,
+                            });
+                        ctm *= svg_view_box_affine(vb, par, vp.0, vp.1);
+                        vp = (vb.w, vb.h);
+                    }
+                }
+            }
+        }
+        ctm
+    }
+}
+
+fn svg_transform_rect(ctm: kurbo::Affine, rect: kurbo::Rect) -> kurbo::Rect {
+    let corners = [
+        kurbo::Point::new(rect.x0, rect.y0),
+        kurbo::Point::new(rect.x1, rect.y0),
+        kurbo::Point::new(rect.x1, rect.y1),
+        kurbo::Point::new(rect.x0, rect.y1),
+    ];
+    let mut out = kurbo::Rect::from_points(ctm * corners[0], ctm * corners[2]);
+    out = out.union_pt(ctm * corners[1]);
+    out.union_pt(ctm * corners[3])
+}
+
+fn svg_node_bbox(doc: &BaseDocument, node: &Node, ctm: kurbo::Affine, vp: (f64, f64), is_subject: bool) -> Option<kurbo::Rect> {
+    use kurbo::{BezPath, Circle, Ellipse, Rect, Shape};
+    let el = node.element_data()?;
+    let ctm = if is_subject {
+        ctm
+    } else if let Some(t) = el.attr(markup5ever::local_name!("transform")).and_then(|v| v.parse::<svgtypes::Transform>().ok()) {
+        ctm * kurbo::Affine::new([t.a, t.b, t.c, t.d, t.e, t.f])
+    } else {
+        ctm
+    };
+    let tag: &str = el.name.local.as_ref();
+    match tag {
+        "rect" | "foreignObject" | "image" => {
+            let x = svg_attr_len(el, "x", vp.0, 0.0);
+            let y = svg_attr_len(el, "y", vp.1, 0.0);
+            let w = svg_attr_len(el, "width", vp.0, 0.0);
+            let h = svg_attr_len(el, "height", vp.1, 0.0);
+            Some(svg_transform_rect(ctm, Rect::new(x, y, x + w, y + h)))
+        }
+        "circle" => {
+            let cx = svg_attr_len(el, "cx", vp.0, 0.0);
+            let cy = svg_attr_len(el, "cy", vp.1, 0.0);
+            let r = svg_attr_len(el, "r", ((vp.0 * vp.0 + vp.1 * vp.1) / 2.0).sqrt(), 0.0);
+            let mut path = Circle::new((cx, cy), r).into_path(0.1);
+            path.apply_affine(ctm);
+            Some(path.bounding_box())
+        }
+        "ellipse" => {
+            let cx = svg_attr_len(el, "cx", vp.0, 0.0);
+            let cy = svg_attr_len(el, "cy", vp.1, 0.0);
+            let rx = svg_attr_len(el, "rx", vp.0, 0.0);
+            let ry = svg_attr_len(el, "ry", vp.1, 0.0);
+            let mut path = Ellipse::new((cx, cy), (rx, ry), 0.0).into_path(0.1);
+            path.apply_affine(ctm);
+            Some(path.bounding_box())
+        }
+        "line" => {
+            let p1 = ctm * kurbo::Point::new(svg_attr_len(el, "x1", vp.0, 0.0), svg_attr_len(el, "y1", vp.1, 0.0));
+            let p2 = ctm * kurbo::Point::new(svg_attr_len(el, "x2", vp.0, 0.0), svg_attr_len(el, "y2", vp.1, 0.0));
+            Some(Rect::from_points(p1, p2))
+        }
+        "polyline" | "polygon" => {
+            let pts_str = el.attr(markup5ever::local_name!("points"))?;
+            let mut iter = svgtypes::PointsParser::from(pts_str);
+            let first = ctm * kurbo::Point::from(iter.next()?);
+            let mut bbox = Rect::from_points(first, first);
+            for pt in iter {
+                bbox = bbox.union_pt(ctm * kurbo::Point::from(pt));
+            }
+            Some(bbox)
+        }
+        "path" => {
+            let d = el.attr(markup5ever::local_name!("d"))?;
+            let mut path = BezPath::new();
+            for seg in svgtypes::SimplifyingPathParser::from(d) {
+                match seg.ok()? {
+                    svgtypes::SimplePathSegment::MoveTo { x, y } => path.move_to((x, y)),
+                    svgtypes::SimplePathSegment::LineTo { x, y } => path.line_to((x, y)),
+                    svgtypes::SimplePathSegment::CurveTo { x1, y1, x2, y2, x, y } => path.curve_to((x1, y1), (x2, y2), (x, y)),
+                    svgtypes::SimplePathSegment::Quadratic { x1, y1, x, y } => path.quad_to((x1, y1), (x, y)),
+                    svgtypes::SimplePathSegment::ClosePath => path.close_path(),
+                }
+            }
+            path.apply_affine(ctm);
+            Some(path.bounding_box())
+        }
+        "g" | "a" | "switch" => {
+            let mut union: Option<Rect> = None;
+            for &cid in &node.children {
+                if let Some(child) = doc.get_node(cid) {
+                    if let Some(r) = svg_node_bbox(doc, child, ctm, vp, false) {
+                        union = Some(union.map_or(r, |u| u.union(r)));
+                    }
+                }
+            }
+            union
+        }
+        "svg" if !is_subject => {
+            let x = svg_attr_len(el, "x", vp.0, 0.0);
+            let y = svg_attr_len(el, "y", vp.1, 0.0);
+            let w = svg_attr_len(el, "width", vp.0, vp.0);
+            let h = svg_attr_len(el, "height", vp.1, vp.1);
+            Some(svg_transform_rect(ctm, Rect::new(x, y, x + w, y + h)))
+        }
+        _ => None,
     }
 }

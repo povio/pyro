@@ -52,6 +52,21 @@ pub(crate) fn is_replaced(element: &ElementData) -> bool {
         || is_content_image(element)
 }
 
+/// Whether `element` is treated as a replaced element for CSS display-type fixup
+/// (CSS Display 3 §2.7, CSS Tables 3 §2.1: form controls like `<input>`, `<textarea>`, `<select>`,
+/// `<progress>`, `<meter>`, plus replaced media/embedded elements).
+pub(crate) fn is_replaced_for_display_fixup(element: &ElementData) -> bool {
+    is_replaced(element)
+        || matches!(
+            element.name.local,
+            local_name!("input")
+                | local_name!("textarea")
+                | local_name!("select")
+                | local_name!("progress")
+                | local_name!("meter")
+        )
+}
+
 /// HTML "the embed element": an `<embed>` with neither a non-empty `src` nor a non-empty `type`
 /// (and no loaded subdocument/image) represents nothing.
 pub(crate) fn embed_represents_content(element: &ElementData) -> bool {
@@ -92,8 +107,10 @@ pub(crate) fn is_content_image(element: &ElementData) -> bool {
 /// render instead (HTML "the object element": its fallback content).
 pub(crate) fn is_image_object(element: &ElementData) -> bool {
     element.name.local == local_name!("object")
-        && matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
+        && !is_document_object(element)
+        && (matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
             if !matches!(**image, crate::node::ImageData::None))
+            || crate::layout::pyro_natural_size(element).is_some())
 }
 
 /// pyro: whether an `<object>` loads its `data` as an image: its `type` says
@@ -102,9 +119,13 @@ pub(crate) fn is_image_object(element: &ElementData) -> bool {
 /// document (pyro-dom `object_hosts_document`), whose frame document the render
 /// snapshot gives as `srcdoc` ([`is_document_object`]).
 pub(crate) fn object_loads_image(element: &ElementData) -> bool {
+    if is_document_object(element) {
+        return false;
+    }
     match element.attr(local_name!("type")).map(str::trim) {
         Some(mime) if !mime.is_empty() => mime.get(..6).is_some_and(|m| m.eq_ignore_ascii_case("image/")),
-        _ => element.attr(local_name!("data")).is_some_and(|data| {
+        _ => crate::layout::pyro_natural_size(element).is_some()
+            || element.attr(local_name!("data")).is_some_and(|data| {
             // pyro: a `data:` URL says its type (HTML "the object element" takes the resource's
             // type): `data:image/...` is an image (WPT css-contain `contain-size-replaced-001`).
             let trimmed = data.trim_start();
@@ -240,6 +261,9 @@ pub(crate) fn natural_ratio(element: &ElementData) -> Option<f32> {
             subdoc_svg_ratio(sub_doc.as_ref()).and_then(usable)
         }
         _ if element.name.local == local_name!("canvas") => {
+            if let Some((w, h)) = element.canvas_data().and_then(|c| c.placeholder_size) {
+                return usable(w as f32 / h as f32);
+            }
             let attr = |name| element.attr(name).and_then(|value| value.trim().parse::<f32>().ok());
             usable(attr(local_name!("width")).unwrap_or(300.0) / attr(local_name!("height")).unwrap_or(150.0))
         }
@@ -452,7 +476,11 @@ pub fn compute_replaced_layout(
     let inherent_size = match (intrinsic.width, intrinsic.height) {
         (Some(w), Some(h)) => Size {
             width: w,
-            height: h,
+            height: if h == 0.0 {
+                intrinsic_ratio.map_or(0.0, |r| w / r)
+            } else {
+                h
+            },
         },
         (Some(w), None) => Size {
             width: w,
@@ -493,12 +521,7 @@ pub fn compute_replaced_layout(
                         height: width / ratio,
                     }
                 } else {
-                    // Contain within the default object size
-                    let scale = (default_size.width / ratio).min(default_size.height);
-                    Size {
-                        width: scale * ratio,
-                        height: scale,
-                    }
+                    Size::ZERO
                 }
             }
             None => default_size,
@@ -530,9 +553,9 @@ pub fn compute_replaced_layout(
         // Only a container's intrinsic sizing (no known containing block width) leaves it out; flex
         // items measured in a known container are sized as before (WPT css-flexbox
         // `svg-root-as-flex-item-002`, `flex-aspect-ratio-img-row-015`).
-        Some(ratio) if context.svg_root && intrinsic.width.is_none() && intrinsic.height.is_none() => {
+        Some(ratio) if (context.svg_root || intrinsic_ratio.is_some()) && intrinsic.width.is_none() && intrinsic.height.is_none() => {
             match available_space.width {
-                AvailableSpace::Definite(width) if intrinsic_ratio.is_none() => {
+                AvailableSpace::Definite(width) if context.svg_root && intrinsic_ratio.is_none() => {
                     let width = (width - pb_sum.width).max(0.0);
                     Size { width, height: width / ratio }
                 }

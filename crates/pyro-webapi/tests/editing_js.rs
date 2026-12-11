@@ -663,7 +663,7 @@ fn paragraph_insertion_in_a_phrasing_host_uses_the_caret_style() {
     assert_eq!(eval(r, "ed.innerHTML"), "a\nb");
     assert_eq!(eval(r, "[ed.childNodes.length,ed.childNodes[1].data,getSelection().focusNode===ed.lastChild,getSelection().focusOffset].join('|')"), "3|\n|true|0");
     eval(r, "ed.innerHTML='<span style=\"display:block\">ab</span>'; getSelection().collapse(ed.firstChild.firstChild,1); document.execCommand('insertParagraph')");
-    assert_eq!(eval(r, "ed.innerHTML"), "<span style=\"display:block\">a\nb</span>");
+    assert_eq!(eval(r, "ed.innerHTML"), "<span style=\"display:block\">a</span><span style=\"display:block\">b</span>");
     eval(r, "const blockHost=document.createElement('div'); document.body.append(blockHost); blockHost.contentEditable='true'; blockHost.innerHTML='<span style=\"display:block\">ab</span>'; blockHost.focus(); getSelection().collapse(blockHost.firstChild.firstChild,1); document.execCommand('insertParagraph')");
     assert_eq!(eval(r, "blockHost.innerHTML"), r#"<span style="display:block">a</span><span style="display:block">b</span>"#);
     eval(r, "ed.focus()");

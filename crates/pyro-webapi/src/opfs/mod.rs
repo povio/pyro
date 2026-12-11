@@ -349,7 +349,8 @@ fn natives<'s>(s: &Scope<'s>, page: &PageDom) -> JsResult<Object<'s>> {
             "exclusive" => true,
             _ => return Err(JsError::Type("Unknown writable file stream mode.".into())),
         };
-        let lease = entry(s, &a, 0)?.writable(a.get(1).to_bool(), exclusive).map_err(js_error)?;
+        let owner = crate::target::page_of(s)?.bfcache_owner();
+        let lease = entry(s, &a, 0)?.writable_with_owner(a.get(1).to_bool(), exclusive, owner).map_err(js_error)?;
         Ok(s.wrap::<Access>(RefCell::new(lease), None)?.value())
     });
     operation!("openSync", |s, _, a| {
@@ -359,7 +360,8 @@ fn natives<'s>(s: &Scope<'s>, page: &PageDom) -> JsResult<Object<'s>> {
             "readwrite-unsafe" => Mode::ReadWriteUnsafe,
             _ => return Err(JsError::Type("Unknown synchronous file access mode.".into())),
         };
-        let lease = entry(s, &a, 0)?.sync(mode).map_err(js_error)?;
+        let owner = crate::target::page_of(s)?.bfcache_owner();
+        let lease = entry(s, &a, 0)?.sync_with_owner(mode, owner).map_err(js_error)?;
         Ok(s.wrap::<Access>(RefCell::new(lease), None)?.value())
     });
     operation!("write", |s, _, a| {

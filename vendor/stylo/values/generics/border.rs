@@ -301,3 +301,89 @@ impl<S: Clone> CornerShapeRect<S> {
         }
     }
 }
+
+/// An item in the `border-clip` property (`<length-percentage [0,∞]> | <flex>`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    MallocSizeOf,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(C, u8)]
+pub enum GenericBorderClipItem<LP, Flex> {
+    /// `<length-percentage [0,∞]>`
+    LengthPercentage(LP),
+    /// `<flex>` (`fr` unit, non-negative)
+    Flex(Flex),
+}
+
+impl<LP: ToCss, Flex: ToCss> ToCss for GenericBorderClipItem<LP, Flex> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        match self {
+            Self::LengthPercentage(lp) => lp.to_css(dest),
+            Self::Flex(f) => {
+                f.to_css(dest)?;
+                dest.write_str("fr")
+            },
+        }
+    }
+}
+
+/// A generic value for the `border-clip` property:
+/// `normal | [ <length-percentage [0,∞]> | <flex> ]+`.
+///
+/// <https://drafts.csswg.org/css-borders-4/#border-clip>
+#[derive(
+    Clone,
+    Debug,
+    Deserialize,
+    MallocSizeOf,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[typed(todo_derive_fields)]
+#[repr(C, u8)]
+pub enum GenericBorderClip<Item> {
+    /// `normal`
+    Normal,
+    /// `[ <length-percentage [0,∞]> | <flex> ]+`
+    Sizes(crate::OwnedSlice<Item>),
+}
+
+impl<Item: ToCss> ToCss for GenericBorderClip<Item> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        match self {
+            Self::Normal => dest.write_str("normal"),
+            Self::Sizes(items) => {
+                let mut first = true;
+                for item in items.iter() {
+                    if !first {
+                        dest.write_char(' ')?;
+                    }
+                    first = false;
+                    item.to_css(dest)?;
+                }
+                Ok(())
+            },
+        }
+    }
+}

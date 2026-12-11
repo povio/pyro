@@ -14,6 +14,24 @@ use crate::values::{
 use std::fmt::{self, Write};
 use style_traits::{CssWriter, ToCss, owned_slice::OwnedSlice};
 
+/// Layers and blend mode for CSS Color 6 `color-layers()`.
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
+#[repr(C)]
+pub struct GenericColorLayers<Color> {
+    /// Blend mode applied when compositing layers.
+    pub blend_mode: crate::values::specified::color::ColorBlendMode,
+    /// Color layers from top-most to bottom-most.
+    pub layers: OwnedSlice<Color>,
+}
+
+impl<Color> GenericColorLayers<Color> {
+    /// Iterate over color layers from top-most to bottom-most.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, Color> {
+        self.layers.iter()
+    }
+}
+
 /// This struct represents a combined color from a numeric color and
 /// the current foreground color (currentcolor keyword).
 #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
@@ -30,7 +48,7 @@ pub enum GenericColor<Percentage> {
     /// The contrast-color() function.
     ContrastColor(Box<Self>),
     /// The color-layers() function (CSS Color 6).
-    ColorLayers(Box<OwnedSlice<Self>>),
+    ColorLayers(Box<GenericColorLayers<Self>>),
 }
 
 /// Flags used to modify the calculation of a color mix result.
@@ -155,7 +173,7 @@ impl<Color, Percentage> ColorMix<Color, Percentage> {
             }
         }
         Some(if omitted > 0 {
-            (1.0 - specified_sum) / omitted as f32
+            ((1.0 - specified_sum) / omitted as f32).max(0.0)
         } else {
             0.0
         })

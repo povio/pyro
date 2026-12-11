@@ -474,7 +474,10 @@ impl ToCss for FontStyleRange {
             Self::Oblique(ref first, ref second) => {
                 // Not first.is_zero() because we don't want to serialize
                 // `oblique calc(0deg)` as `normal`.
-                if *first == Angle::zero() && first == second {
+                // pyro: a literal zero in any unit (`0rad`) is `normal` too, not a `calc()`
+                // (`as_no_calc()` is `None` for it): WPT css-fonts `variations/at-font-face-descriptors`.
+                let literal = |a: &Angle| a.as_no_calc().map(|a| a.degrees());
+                if literal(first) == Some(0.0) && literal(first) == literal(second) {
                     return dest.write_str("normal");
                 }
                 dest.write_str("oblique")?;

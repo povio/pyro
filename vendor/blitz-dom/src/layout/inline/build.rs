@@ -37,6 +37,7 @@ fn contents_style(
 ) -> parley::TextStyle<'static, 'static, TextBrush> {
     let mut text_style = stylo_to_parley::style(id, style);
     text_style.vertical_align = Default::default();
+    text_style.is_contents = true;
     let mut parent = nodes[id].parent;
     while let Some(pid) = parent {
         if let Some(pstyle) = nodes[pid].primary_styles()
@@ -1001,9 +1002,17 @@ fn push_inside_marker(
             clone: false,
         });
     }
+    let empty_after_marker = node.before().is_none()
+        && node.after().is_none()
+        && node.children.iter().all(|&id| match &nodes[id].data {
+            crate::node::NodeData::Comment { .. } => true,
+            crate::node::NodeData::Text(t) => t.content.bytes().all(|b| b.is_ascii_whitespace()),
+            _ => nodes[id].primary_styles().is_some_and(|s| s.get_box().display.is_none()),
+        });
     let inline_item = node
         .primary_styles()
-        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline);
+        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline)
+        || empty_after_marker;
     let space = if inline_item { '\u{a0}' } else { ' ' };
     match marker {
         _ if combined.is_some() => {}
@@ -1012,6 +1021,13 @@ fn push_inside_marker(
         // disclosure-closed (U+25B8) falls back to the element's own font and
         // renders as a missing glyph.
         Marker::Char(char) => {
+            // pyro: a symbol and its space are not spaced by `letter-spacing` or
+            // `word-spacing`, and share one zero-spacing LCA so spacing between them is 0 too
+            // (Blink; WPT css-pseudo `marker-word-spacing`, `marker-letter-spacing`).
+            builder.push_style_modification_span(&[
+                parley::StyleProperty::LetterSpacing(0.0),
+                parley::StyleProperty::WordSpacing(0.0),
+            ]);
             let mut marker_style = parley_style.clone();
             marker_style.font_family = BULLET_FONT_FAMILY.into();
             // pyro: without a `::marker` line-height override, keep the item's own font strut
@@ -1020,12 +1036,21 @@ fn push_inside_marker(
             if marker_style.line_height == root_line_height {
                 marker_style.line_height = parley::LineHeight::Absolute(0.0);
             }
-            // pyro: a symbol and its space are not spaced by `letter-spacing` or
-            // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
             marker_style.letter_spacing = 0.0;
             marker_style.word_spacing = 0.0;
             builder.push_style_span(marker_style);
-            builder.push_text(&format!("{char}{space}"));
+            let mut buf = [0u8; 4];
+            builder.push_text(char.encode_utf8(&mut buf));
+            builder.pop_style_span();
+            // pyro: keep the trailing space in the marker's own font rather than `BULLET_FONT_FAMILY`
+            // so `' '` and `'\u{a0}'` (used for inline list items) have identical advance
+            // (WPT css-lists `inline-list`).
+            let mut space_style = parley_style.clone();
+            space_style.letter_spacing = 0.0;
+            space_style.word_spacing = 0.0;
+            builder.push_style_span(space_style);
+            builder.push_text(space.encode_utf8(&mut buf));
+            builder.pop_style_span();
             builder.pop_style_span();
         }
         // pyro: with or without UA tabular digits (`ListItemLayout::tabular_nums`).
@@ -1957,6 +1982,9 @@ fn build_inline_layout_with(
         };
         let tag_name = &element_data.name.local;
         let style = node.primary_styles();
+        bidi_scan.relative |= style
+            .as_deref()
+            .is_some_and(|s| matches!(s.clone_position(), PositionProperty::Relative | PositionProperty::Sticky));
         if annotations.ruby_state.ruby.is_none() {
             annotations.ruby_state.ruby = Some(node.parent.unwrap_or(node_id));
             annotations.ruby_state.anon_ruby = true;
@@ -2574,13 +2602,14 @@ fn build_inline_layout_with(
                                 annotations.ruby_state = RubySegmentState::default();
                             }
                             if let Some((base_idx, start, pending)) = explicit_rb_start {
+                                let direct_text_tail = node.children.last().is_some_and(|&c| nodes[c].text_data().is_some());
                                 annotations.push_explicit_base(
                                     base_idx,
                                     node_id,
                                     start,
                                     builder.text(),
                                     pending,
-                                    builder.has_pending_whitespace(),
+                                    builder.has_pending_whitespace() && direct_text_tail,
                                 );
                             }
                             if !is_ruby
@@ -2769,7 +2798,9 @@ fn build_inline_layout_with(
                         let scale = builder.scale();
                         // pyro: a table part in an inline box is in an anonymous inline table: the
                         // table is the box, at its first part (`table_fixup::wrap_inline_table_parts`).
-                        let (node_id, node) = match (display.outside() == style::values::specified::box_::DisplayOutside::InternalTable)
+                        let is_table_part = display.outside() == style::values::specified::box_::DisplayOutside::InternalTable
+                            && !node.element_data().is_some_and(crate::layout::replaced::is_replaced_for_display_fixup);
+                        let (node_id, node) = match is_table_part
                             .then(|| crate::layout::table_fixup::inline_table_of(nodes, node_id))
                             .flatten()
                         {
@@ -3181,11 +3212,13 @@ fn build_inline_layout_with(
                         builder.push_style_span(stylo_to_parley::style(split.style_node, &letter_style));
                         let letter = &content[split.range.clone()];
                         let text = text_transformer.transform(letter, &CaseTransform::from_style(&letter_style), builder);
-                        builder.push_text(text);
+                        push_text_with_post_tab(builder, &text, &annotations.post_tab_trail);
                         builder.pop_style_span();
                         let tail = &content[split.range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
-                        { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
+                        let before = word_before(builder.text());
+                        let tail_text = hyphenate(&before, text);
+                        push_text_with_post_tab(builder, &tail_text, &annotations.post_tab_trail);
                     }
                     None => {
                         let text =
@@ -3292,20 +3325,36 @@ fn push_text_with_post_tab(
     text: &str,
     post_tab_trail: &[(usize, f32)],
 ) {
-    if post_tab_trail.is_empty() || !text.contains('\t') {
+    if post_tab_trail.is_empty() {
         builder.push_text(text);
         return;
     }
     let scale = builder.scale();
-    let mut last = 0;
-    for (idx, ch) in text.char_indices() {
-        if ch != '\t' {
-            continue;
-        }
-        let byte_pos = builder.text().len() + (idx - last);
-        if let Some(&(_, trail)) = post_tab_trail.iter().find(|(pos, _)| *pos == byte_pos) {
-            let end = idx + 1;
-            builder.push_text(&text[last..end]);
+    let base_len = builder.text().len();
+    // Fast path when no recorded offset can fall within this text slice (even accounting for a
+    // pending collapsed space at `base_len`).
+    let max_len = base_len + text.len() + 1;
+    if !post_tab_trail.iter().any(|&(pos, _)| pos > base_len && pos <= max_len) {
+        builder.push_text(text);
+        return;
+    }
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let was_pending = builder.has_pending_whitespace();
+        let prev_len = builder.text().len();
+        builder.push_text(ch.encode_utf8(&mut buf));
+        let cur_len = builder.text().len();
+        let is_pending = builder.has_pending_whitespace();
+        let end_pos = if cur_len > prev_len {
+            Some(cur_len)
+        } else if !was_pending && is_pending {
+            Some(cur_len + 1)
+        } else {
+            None
+        };
+        if let Some(pos) = end_pos
+            && let Some(&(_, trail)) = post_tab_trail.iter().find(|(p, _)| *p == pos)
+        {
             builder.push_inline_box(InlineBox {
                 id: u64::MAX,
                 kind: InlineBoxKind::SpanEnd,
@@ -3319,11 +3368,7 @@ fn push_text_with_post_tab(
                 glue: false,
                 clone: false,
             });
-            last = end;
         }
-    }
-    if last < text.len() {
-        builder.push_text(&text[last..]);
     }
 }
 
@@ -3655,13 +3700,7 @@ impl FoundAnnotations {
         style: Option<&style::properties::ComputedValues>,
     ) -> bool {
         self.is_ruby_annotation(tag_name, style)
-            || (self.ruby_state.ruby.is_none()
-                && (*tag_name == local_name!("rt")
-                    || *tag_name == local_name!("rtc")
-                    || style.is_some_and(|s| {
-                        let d = s.clone_display();
-                        d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                    })))
+            || (self.ruby_state.ruby.is_none() && is_ruby_annotation_style(tag_name, style))
     }
 
     /// Whether an element of this name or display is a ruby annotation here: an `<rt>` (or an
@@ -3671,13 +3710,7 @@ impl FoundAnnotations {
         tag_name: &markup5ever::LocalName,
         style: Option<&style::properties::ComputedValues>,
     ) -> bool {
-        self.ruby_state.ruby.is_some()
-            && (*tag_name == local_name!("rt")
-                || *tag_name == local_name!("rtc")
-                || style.is_some_and(|s| {
-                    let d = s.clone_display();
-                    d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                }))
+        self.ruby_state.ruby.is_some() && is_ruby_annotation_style(tag_name, style)
     }
 
     /// The annotation `node_id` paired with its corresponding base in the current segment.
@@ -3685,11 +3718,20 @@ impl FoundAnnotations {
     fn annotate_ruby_base(&mut self, node_id: NodeId, builder: &mut TreeBuilder<TextBrush>, is_rtc: bool) -> bool {
         self.ruby_state.in_annotations = true;
         let resolve_range = |text: &str, r: &std::ops::Range<usize>, trailing: bool| {
-            if trailing && text.as_bytes().get(r.end) == Some(&b' ') {
-                r.start..(r.end + 1)
-            } else {
-                r.clone()
+            if trailing {
+                let mut ws = r.end;
+                while let Some(c) = text[ws..].chars().next() {
+                    if c == '\u{2061}' || is_bidi_control(c) {
+                        ws += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if text.as_bytes().get(ws) == Some(&b' ') {
+                    return r.start..(ws + 1);
+                }
             }
+            r.clone()
         };
         let mut pushed_strut = false;
         let mut push_empty_base = |this: &mut Self, builder: &mut TreeBuilder<TextBrush>| {
@@ -3828,25 +3870,44 @@ enum RubySiblingKind {
     TextContainer,
 }
 
+fn is_ruby_annotation_style(
+    tag_name: &markup5ever::LocalName,
+    style: Option<&style::properties::ComputedValues>,
+) -> bool {
+    match style {
+        Some(s) => {
+            let d = s.clone_display();
+            d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
+        }
+        None => *tag_name == local_name!("rt") || *tag_name == local_name!("rtc"),
+    }
+}
+
 fn ruby_sibling_kind(sib: &crate::Node) -> Option<RubySiblingKind> {
     if let Some(el) = sib.element_data() {
-        if sib.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
-            return None;
-        }
-        if *el.name.local == local_name!("rt")
-            || sib.display_style().is_some_and(|d| d == Display::PyroRubyText)
-        {
-            return Some(RubySiblingKind::DirectAnnotation);
-        }
-        if *el.name.local == local_name!("rtc")
-            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_text_container())
-        {
-            return Some(RubySiblingKind::TextContainer);
-        }
-        if *el.name.local == local_name!("rb")
-            || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base())
-        {
-            return Some(RubySiblingKind::ExplicitBase);
+        if let Some(d) = sib.display_style() {
+            if d.is_none() {
+                return None;
+            }
+            if d == Display::PyroRubyText {
+                return Some(RubySiblingKind::DirectAnnotation);
+            }
+            if d.is_pyro_ruby_text_container() {
+                return Some(RubySiblingKind::TextContainer);
+            }
+            if d.is_pyro_ruby_base() {
+                return Some(RubySiblingKind::ExplicitBase);
+            }
+        } else {
+            if *el.name.local == local_name!("rt") {
+                return Some(RubySiblingKind::DirectAnnotation);
+            }
+            if *el.name.local == local_name!("rtc") {
+                return Some(RubySiblingKind::TextContainer);
+            }
+            if *el.name.local == local_name!("rb") {
+                return Some(RubySiblingKind::ExplicitBase);
+            }
         }
         if &*el.name.local == "rbc"
             || sib.display_style().is_some_and(|d| d.is_pyro_ruby_base_container())
@@ -4013,6 +4074,7 @@ fn ruby_inline_room(
     let mut out: Vec<(usize, f32, f32, f32)> = Vec::new();
     let mut empty_lead: Vec<(usize, f32)> = Vec::new();
     let mut post_tab_trail: Vec<(usize, f32)> = Vec::new();
+    let mut atom_used: Vec<f32> = vec![0.0; atoms.len()];
     for (annotation, holder, base_idx, base_node) in built {
         let TextAnnotationKind::Ruby { base } = &annotation.kind else {
             continue;
@@ -4040,6 +4102,7 @@ fn ruby_inline_room(
         let mut base_width = 0.0f32;
         let mut first_atom_idx: Option<usize> = None;
         let mut last_atom_idx: Option<usize> = None;
+        let mut base_atoms: Vec<usize> = Vec::new();
         if base.is_empty()
             && let Some(rb_id) = *base_node
         {
@@ -4071,6 +4134,11 @@ fn ruby_inline_room(
                         first_atom_idx = Some(i);
                     }
                     last_atom_idx = Some(i);
+                    if !text.get(range.clone()).is_some_and(|s| {
+                        s.chars().all(|c| matches!(c, '\u{2060}' | '\u{2061}'))
+                    }) {
+                        base_atoms.push(i);
+                    }
                 }
             }
         }
@@ -4122,10 +4190,8 @@ fn ruby_inline_room(
             .primary_styles()
             .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
 
-        let opp = text
-            .get(base.clone())
-            .map_or(0.0, |s| s.trim_matches(' ').bytes().filter(|&b| b == b' ').count() as f32);
-        let (mut lead, mut trail, extra_ws) = match ruby_align {
+        let opp = base_atoms.len().saturating_sub(1) as f32;
+        let (mut lead, mut trail, extra_gap) = match ruby_align {
             RubyAlign::Start => (0.0, excess, 0.0),
             RubyAlign::SpaceBetween if opp > 0.0 => (0.0, 0.0, excess / opp),
             RubyAlign::SpaceAround if opp > 0.0 => {
@@ -4134,6 +4200,17 @@ fn ruby_inline_room(
             }
             _ => (excess / 2.0, excess / 2.0, 0.0),
         };
+        if extra_gap > 0.0 {
+            for &i in &base_atoms[..base_atoms.len() - 1] {
+                let pos = atoms[i].0.end;
+                if let Some(entry) = post_tab_trail.iter_mut().find(|(p, _)| *p == pos) {
+                    entry.1 = entry.1.max(extra_gap);
+                } else {
+                    post_tab_trail.push((pos, extra_gap));
+                }
+            }
+        }
+        let extra_ws = 0.0;
 
         // Measure overhang before the ruby base (unless this is an empty-base placeholder).
         let is_empty_base = text.get(base.clone()) == Some("\u{200B}");
@@ -4149,20 +4226,23 @@ fn ruby_inline_room(
                 if matches!(ch, '\u{2060}' | '\u{2061}') {
                     continue;
                 }
+                let avail = (*adv - atom_used[i]).max(0.0);
                 if is_ruby_overhang_space(ch) {
-                    overhang += *adv;
+                    overhang += avail;
                     continue;
                 }
                 if is_fullwidth_closing_punct(ch) {
-                    overhang += if base_font_size > 0.0 {
+                    let step = if base_font_size > 0.0 {
                         if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
                     } else {
                         *adv * 0.5
                     };
+                    overhang += step.min(avail);
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    let step = if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    overhang += step.min(avail);
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-                    overhang += (0.5 * rt_font_size).min(*adv);
+                    overhang += (0.5 * rt_font_size).min(*adv).min(avail);
                 }
                 break;
             }
@@ -4198,25 +4278,31 @@ fn ruby_inline_room(
                     } else {
                         *adv
                     };
+                    let used = eff_adv.min((trail - overhang).max(0.0));
+                    atom_used[i] += used;
                     overhang += eff_adv;
                     x_pos += eff_adv;
                     if ch == '\t' {
-                        last_tab = Some((range.start, overhang));
+                        last_tab = Some((range.end, overhang));
                     }
                     i += 1;
                     continue;
                 }
-                if is_fullwidth_opening_punct(ch) {
-                    overhang += if base_font_size > 0.0 {
+                let step = if is_fullwidth_opening_punct(ch) {
+                    if base_font_size > 0.0 {
                         if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
                     } else {
                         *adv * 0.5
-                    };
+                    }
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                    if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 }
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
-                    overhang += (0.5 * rt_font_size).min(*adv);
-                }
+                    (0.5 * rt_font_size).min(*adv)
+                } else {
+                    0.0
+                };
+                atom_used[i] += step.min((trail - overhang).max(0.0));
+                overhang += step;
                 break;
             }
             if overhang < trail && let Some((tab_byte, _)) = last_tab {
@@ -4365,7 +4451,11 @@ fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId, Op
 fn bases_overlap(a: &TextAnnotationKind, b: &TextAnnotationKind) -> bool {
     match (a, b) {
         (TextAnnotationKind::Ruby { base: a }, TextAnnotationKind::Ruby { base: b }) => {
-            a.start < b.end && b.start < a.end
+            if a.is_empty() || b.is_empty() {
+                a == b
+            } else {
+                a.start < b.end && b.start < a.end
+            }
         }
         _ => false,
     }

@@ -17,6 +17,13 @@ pub(crate) fn compute_object_fit(
                 _ => contain_size,
             }
         }
+        ObjectFit::CoverScaleDown => {
+            let cover_size = compute_object_fit_cover(container_size, object_size);
+            match object_size {
+                Some(object_size) if object_size.width < cover_size.width => object_size,
+                _ => cover_size,
+            }
+        }
     }
 }
 

@@ -222,6 +222,17 @@ where
                 }
             }
             if ready!(self.poll_read_from_io(cx)).map_err(crate::Error::new_io)? == 0 {
+                // Chromium parses a client response whose status line and headers
+                // already ended with `\n` when the server closes before emitting the
+                // blank terminator line (e.g., WPT `.asis` fixtures over HTTPS).
+                if S::is_client()
+                    && self.read_buf.ends_with(b"\n")
+                    && self.read_buf[..self.read_buf.len() - 1].contains(&b'\n')
+                {
+                    let suffix: &[u8] = if self.read_buf.ends_with(b"\r\n") { b"\r\n" } else { b"\n" };
+                    self.read_buf.extend_from_slice(suffix);
+                    continue;
+                }
                 trace!("parse eof");
                 return Poll::Ready(Err(crate::Error::new_incomplete()));
             }

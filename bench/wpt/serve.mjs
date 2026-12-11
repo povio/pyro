@@ -44,6 +44,18 @@ const HANDLERS = {
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end(`<!doctype html><meta charset="${label}">`);
   },
+  'navigation-timing/resources/navigation_type_post_back.py': (_u, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<!DOCTYPE html><html><body><a href="blank_page_green.html">navigate away</a>.</body></html>');
+  },
+  'FileAPI/file/resources/echo-content-escaped.py': (_u, res, req) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=UTF-8' });
+      res.end(Buffer.concat(chunks));
+    });
+  },
 };
 
 // Paths wptserve routes to another file (tools/serve/serve.py): the idlharness pages load the WebIDL parser by this
@@ -67,7 +79,7 @@ const server = http.createServer((req, res) => {
   let rel; try { rel = decodeURIComponent(u.pathname).replace(/^\/+/, ''); } catch { res.writeHead(400); res.end(); return; }
   if (LOG) res.on('finish', () => LOG.write(`${res.statusCode} /${rel}\n`));
   if (rel === 'resources/testharnessreport.js') { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(REPORT); return; }
-  if (Object.hasOwn(HANDLERS, rel)) { HANDLERS[rel](u, res); return; }
+  if (Object.hasOwn(HANDLERS, rel)) { HANDLERS[rel](u, res, req); return; }
   const m = rel.match(/^(.*)\.(any|window)\.html$/);
   if (m) {
     const js = path.join(ROOT, `${m[1]}.${m[2]}.js`);
@@ -83,20 +95,30 @@ const server = http.createServer((req, res) => {
   fs.readFile(file, (err, buf) => {
     if (err) { res.writeHead(404, { 'content-type': 'text/plain' }); res.end('not found'); return; }
     const type = TYPES[path.extname(file)] ?? 'application/octet-stream';
-    // .headers sidecar files (static header overrides wptserve applies)
     const headers = { 'content-type': type };
-    try {
-      for (const line of fs.readFileSync(file + '.headers', 'utf8').split('\n')) {
-        const i = line.indexOf(':');
-        if (i <= 0) continue;
-        // A repeated header (several Content-Security-Policy lines) is one list, as wptserve sends
-        // them all: joined with commas. Set-Cookie lines (each its own cookie) keep the last, as
-        // before; Content-Type replaces the default.
-        const name = line.slice(0, i).trim().toLowerCase(), value = line.slice(i + 1).trim();
-        const list = name in headers && name !== 'content-type' && name !== 'set-cookie';
-        headers[name] = list ? `${headers[name]}, ${value}` : value;
-      }
-    } catch {}
+    const applyHeaders = (headerFile) => {
+      try {
+        for (const line of fs.readFileSync(headerFile, 'utf8').split('\n')) {
+          const i = line.indexOf(':');
+          if (i <= 0) continue;
+          // A repeated header (several Content-Security-Policy lines) is one list, as wptserve sends
+          // them all: joined with commas. Set-Cookie lines (each its own cookie) keep the last, as
+          // before; Content-Type replaces the default.
+          const name = line.slice(0, i).trim().toLowerCase(), value = line.slice(i + 1).trim();
+          const list = name in headers && name !== 'content-type' && name !== 'set-cookie';
+          headers[name] = list ? `${headers[name]}, ${value}` : value;
+        }
+      } catch {}
+    };
+    const relDir = path.relative(ROOT, path.dirname(file));
+    const dirs = relDir && relDir !== '.' ? relDir.split(path.sep) : [];
+    applyHeaders(path.join(ROOT, '__dir__.headers'));
+    let curDir = ROOT;
+    for (const part of dirs) {
+      curDir = path.join(curDir, part);
+      applyHeaders(path.join(curDir, '__dir__.headers'));
+    }
+    applyHeaders(file + '.headers');
     let r;
     try { r = pipeline(u, { status: 200, headers, body: buf }); } catch (e) {
       res.writeHead(500, { 'content-type': 'text/plain' }); res.end(`pipe: ${e.message}`); return;

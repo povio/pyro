@@ -57,5 +57,13 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
+    n.set(
+        "makeCryptoKey",
+        s.function("makeCryptoKey", |s, _this, a| crate::crypto::make_crypto_key(s, a.get(0)))?.value(),
+    )?;
+    n.set(
+        "cryptoKeySlots",
+        s.function("cryptoKeySlots", |s, _this, a| crate::crypto::crypto_key_slots(s, a.get(0)))?.value(),
+    )?;
     Ok(n)
 }

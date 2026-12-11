@@ -98,7 +98,7 @@ impl HeadersData {
         }
         match value {
             Some(value) => no_cors_safelisted(name, value),
-            None => matches!(name, "accept" | "accept-language" | "content-language" | "content-type"),
+            None => matches!(name, "accept" | "accept-language" | "content-language" | "content-type" | "range"),
         }
     }
     pub(crate) fn pairs(&self) -> Vec<(String, String)> {
@@ -129,13 +129,27 @@ impl HeadersData {
             _ => crate::fetch::extract_mime(&values.join(", ")),
         }
     }
-    /// The `Content-Type` value as Chrome (157-159) gives a Body's Blob its type, for a
-    /// response from the network and a script's Request or Response alike: the combined value,
-    /// ASCII-lowercased and unparsed; "" with a byte outside 0x20..0x7E (as a Blob's type).
-    pub(crate) fn content_type_lowercase(&self) -> Option<String> {
-        let list = self.0.borrow();
-        let values = list.values.get("content-type")?;
-        let value = values.join(", ").to_ascii_lowercase();
+    /// The type of the Blob Fetch's "package data" makes of a body, for a response from the network and a
+    /// script's Request or Response alike: the serialization of the MIME type "extract a MIME type" finds
+    /// in the `Content-Type` values (the last one that parses and is not `*/*`, inheriting the charset of
+    /// an earlier value of the same essence); "" when there is none, or for a byte outside 0x20..0x7E.
+    /// A value that is one MIME type already, and differs from its serialization only in the case of
+    /// its parameter values and the blanks after `;` (a FormData body's `multipart/form-data; boundary=`, a
+    /// URLSearchParams body's `;charset=UTF-8`), is given as written, ASCII-lowercased, as Chrome and WPT's
+    /// fetch/api/response/response-consume have it.
+    pub(crate) fn content_type_serialized(&self) -> Option<String> {
+        let single = {
+            let list = self.0.borrow();
+            match list.values.get("content-type")?.as_slice() {
+                [value] => Some(value.clone()),
+                _ => None,
+            }
+        };
+        let serialized = self.mime_type().map(|m| m.to_string()).unwrap_or_default();
+        let value = match single {
+            Some(raw) if raw.replace("; ", ";").eq_ignore_ascii_case(&serialized) => raw.to_ascii_lowercase(),
+            _ => serialized,
+        };
         Some(if value.bytes().all(|b| (0x20..=0x7e).contains(&b)) { value } else { String::new() })
     }
     /// Whether a (lowercase) header name is present.
@@ -209,6 +223,11 @@ impl JsClass for Headers {
             if data.guard_allows(&name, Some(&combined)) {
                 let mut list = data.0.borrow_mut();
                 list.spell(&spelling, &name);
+                if list.request_guard == Some(true) && name != "range" {
+                    list.values.remove("range");
+                    list.spelled.remove("range");
+                    list.sorted = None;
+                }
                 list.append(name, value);
             }
             Ok(s.undefined())
@@ -226,6 +245,10 @@ impl JsClass for Headers {
             }
             let mut list = data.0.borrow_mut();
             list.spell(&spelling, &name);
+            if list.request_guard == Some(true) && name != "range" {
+                list.values.remove("range");
+                list.spelled.remove("range");
+            }
             list.values.insert(name, vec![value]);
             list.sorted = None;
             Ok(s.undefined())
@@ -238,9 +261,14 @@ impl JsClass for Headers {
                 return Ok(s.undefined());
             }
             let mut list = data.0.borrow_mut();
-            list.values.remove(&name);
-            list.spelled.remove(&name);
-            list.sorted = None;
+            if list.values.remove(&name).is_some() {
+                list.spelled.remove(&name);
+                if list.request_guard == Some(true) && name != "range" {
+                    list.values.remove("range");
+                    list.spelled.remove("range");
+                }
+                list.sorted = None;
+            }
             Ok(s.undefined())
         });
         def.pure_method("has", 1, |s, data, args| {

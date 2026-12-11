@@ -30,7 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_DIRS, REFTEST_DIRS, allDirs, discover, discoverReftests, plan, shard, readBaselineAt, readJson } from './lib.mjs';
 import { REFTEST_CONTEXT, reftestEnv, runReftest, testharnessEnv } from './reftest.mjs';
 import { CRASHTEST_DIRS, discoverCrashtests, runCrashtest } from './crashtest.mjs';
-import { BROWSER_HOST, startProxy, startWptserve } from './wptserve.mjs';
+import { BROWSER_HOST, readLogTail, startProxy, startWptserve } from './wptserve.mjs';
 import { installTestdriver } from './testdriver.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(HERE, '..', 'package.json'));
@@ -107,8 +107,12 @@ let server, wptserve, proxy;
 // must not be judged, and the gate must not record a baseline from it. (Each page's own main document response is
 // checked as well: lib.mjs documentError.)
 const SERVER_LOST = 3;
-function serverLost(why) {
+function serverLost(why, logFile = null) {
   console.error(`${LABEL}: the WPT server ${why}; the run fails`);
+  if (logFile) {
+    const tail = readLogTail(logFile);
+    if (tail) console.error(`--- wptserve log tail (${logFile}) ---\n${tail}\n--- end wptserve log tail ---`);
+  }
   process.exit(SERVER_LOST);
 }
 // Ended by a signal or an uncaught error: the servers and the browser go with the runner (the 'exit' handlers).
@@ -119,7 +123,7 @@ if (!BASE && WPTSERVE) {
   wptserve = await startWptserve(WPT);
   proxy = await startProxy({ defaultHttps: wptserve.ports.https, https2: wptserve.ports.https2 });
   BASE = wptserve.base;
-  wptserve.onExit((code) => serverLost(`(wptserve) exited (${code}); log: ${wptserve.logFile}`));
+  wptserve.onExit((code) => serverLost(`(wptserve) exited (${code}); log: ${wptserve.logFile}`, wptserve.logFile));
   // Liveness: this run's token over http every 10 s; three misses in a row (about 30 s and more) end the run.
   let misses = 0, probing = false;
   setInterval(async () => {
@@ -127,7 +131,7 @@ if (!BASE && WPTSERVE) {
     probing = true;
     misses = (await wptserve.alive()) ? 0 : misses + 1;
     probing = false;
-    if (misses >= 3) serverLost(`(wptserve) stopped answering; log: ${wptserve.logFile}`);
+    if (misses >= 3) serverLost(`(wptserve) stopped answering; log: ${wptserve.logFile}`, wptserve.logFile);
   }, 10000).unref();
 } else if (!BASE) {
   server = spawn(process.execPath, [path.join(HERE, 'serve.mjs'), WPT, '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
@@ -275,23 +279,33 @@ async function runOne(slot, t, gen) {
   const page = await openPage(slot, t);
   if (KIND === 'reftest') return runReftest(page, t, baseFor(t.url), t.limit);
   if (KIND === 'crashtest') return runCrashtest(page, t, baseFor(t.url), t.limit);
+  const forcedColors = t.url.startsWith('forced-colors-mode/');
+  const fcCdp = forcedColors ? await page.context().newCDPSession(page) : null;
+  if (fcCdp) await fcCdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
   const t0 = Date.now();
-  await page.goto(`${baseFor(t.url)}/${t.url}`, { waitUntil: 'commit', timeout: t.limit });
-  // The wait also fails when the browser is gone, replaced because another slot's page hung it. It would fail until
-  // the timeout and record a page that was about to complete as timed out with no result: the worker runs it again.
-  const replaced = () => { if (gen !== generation) throw new Error('the browser was replaced under this page'); };
-  for (;;) {
-    const left = t.limit - (Date.now() - t0);
-    // A navigation inside the test destroys the context the wait runs in: wait again in the new one.
-    const r = left > 0 ? await page.evaluate(waitForReport, left).catch(() => null) : null;
-    if (r?.complete) return { status: 'complete', log: r.log, harnessStatus: r.harnessStatus, ms: Date.now() - t0 };
-    if (!r) replaced();
-    if (Date.now() - t0 >= t.limit) {
-      const partial = r?.log ?? (await page.evaluate(() => (typeof __pyroWptReport === 'object' && __pyroWptReport ? __pyroWptReport.log : null)).catch(() => null));
-      if (partial == null) replaced();
-      return { status: 'timeout', log: partial, ms: Date.now() - t0 };
+  try {
+    await page.goto(`${baseFor(t.url)}/${t.url}`, { waitUntil: 'commit', timeout: t.limit });
+    // The wait also fails when the browser is gone, replaced because another slot's page hung it. It would fail until
+    // the timeout and record a page that was about to complete as timed out with no result: the worker runs it again.
+    const replaced = () => { if (gen !== generation) throw new Error('the browser was replaced under this page'); };
+    for (;;) {
+      const left = t.limit - (Date.now() - t0);
+      // A navigation inside the test destroys the context the wait runs in: wait again in the new one.
+      const r = left > 0 ? await page.evaluate(waitForReport, left).catch(() => null) : null;
+      if (r?.complete) return { status: 'complete', log: r.log, harnessStatus: r.harnessStatus, ms: Date.now() - t0 };
+      if (!r) replaced();
+      if (Date.now() - t0 >= t.limit) {
+        const partial = r?.log ?? (await page.evaluate(() => (typeof __pyroWptReport === 'object' && __pyroWptReport ? __pyroWptReport.log : null)).catch(() => null));
+        if (partial == null) replaced();
+        return { status: 'timeout', log: partial, ms: Date.now() - t0 };
+      }
+      await sleep(20);
     }
-    await sleep(20);
+  } finally {
+    if (fcCdp) {
+      await fcCdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+      await fcCdp.detach().catch(() => {});
+    }
   }
 }
 // A page that spins the browser's main thread never answers `evaluate`, and closing its connection

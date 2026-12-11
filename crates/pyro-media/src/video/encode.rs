@@ -101,6 +101,7 @@ impl PacketEncoder {
         quantizer: Option<u16>,
         pixels: &[u8],
     ) -> Result<EncodedPacket, String> {
+        #[cfg(any(feature = "h264", feature = "vpx"))]
         match &mut self.inner {
             #[cfg(feature = "h264")]
             Inner::Avc(enc) => {
@@ -109,6 +110,11 @@ impl PacketEncoder {
             }
             #[cfg(feature = "vpx")]
             Inner::Vpx(enc) => enc.encode(timestamp, duration, key, quantizer, pixels),
+        }
+        #[cfg(not(any(feature = "h264", feature = "vpx")))]
+        {
+            let _ = (&self.inner, timestamp, duration, key, quantizer, pixels);
+            Err("unsupported video encoder configuration".into())
         }
     }
 }

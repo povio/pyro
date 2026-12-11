@@ -222,10 +222,16 @@ pub struct FontFaceOverrides {
     /// composite font, such as the per-subset faces of a Google Fonts family)
     /// last rule first, whichever face finished loading first.
     pub precedence: u64,
+    /// pyro: owner `<style>`/`<link>` `NodeId` (`0` for non-sheet fonts).
+    pub sheet_id: u64,
+    /// pyro: active `@font-face` rule pointer key (`0` when not tracked by layer order).
+    pub rule_key: u64,
     /// pyro: `font-display: optional` / `fallback`: a font arriving after the face's swap
     /// deadline (100 ms for `optional`, 3100 ms for `fallback`) is not swapped in
     /// (CSS Fonts 4 § 4.10, `NetHandler::block_period`).
     pub swap_deadline: Option<std::time::Duration>,
+    /// Opaque shadow-host identifier for tree-scoped `@font-face` (`0` = document).
+    pub shadow_scope: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -446,6 +452,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
         media: ServoArc<Locked<MediaList>>,
         supports: Option<ImportSupportsCondition>,
         layer: ImportLayer,
+        scope: Option<style::stylesheets::scope_rule::ScopeBounds>,
     ) -> ServoArc<Locked<ImportRule>> {
         if self.import_depth >= MAX_IMPORT_DEPTH || !supports.as_ref().is_none_or(|s| s.enabled) {
             return ServoArc::new(lock.wrap(ImportRule {
@@ -453,6 +460,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
                 stylesheet: ImportSheet::new_refused(),
                 supports,
                 layer,
+                scope,
                 source_location: location,
             }));
         }
@@ -462,6 +470,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
             stylesheet: ImportSheet::new_pending(),
             supports,
             layer,
+            scope,
             source_location: location,
         };
 
@@ -571,6 +580,7 @@ impl ResourceHandler<NestedStylesheetHandler> {
                 inline: self.data.loader.inline.clone(),
                 policies: self.data.loader.policies.clone(),
                 client: self.data.loader.client.clone(),
+                shadow_scope: 0,
             },
         );
 
@@ -715,6 +725,8 @@ pub(crate) struct FontOrigin {
     pub(crate) policies: SheetPolicies,
     /// The client of a frame document's requests (`BaseDocument::request_client`).
     pub(crate) client: Option<String>,
+    /// Opaque shadow-host identifier (`0` = document).
+    pub(crate) shadow_scope: usize,
 }
 
 impl FontOrigin {
@@ -845,6 +857,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                     flatten(supports.rules.read_with(guard).0.iter(), guard, device, out)
                 }
                 CssRule::LayerBlock(layer) => flatten(layer.rules.read_with(guard).0.iter(), guard, device, out),
+                CssRule::Navigation(nav) => flatten(nav.rules.read_with(guard).0.iter(), guard, device, out),
                 // pyro: `@font-face` defines a name globally wherever it is nested, in `@starting-style` too
                 // (css-transitions-2 § 3.2; WPT css-transitions starting-style-name-defining-rules).
                 CssRule::StartingStyle(starting) => flatten(starting.rules.read_with(guard).0.iter(), guard, device, out),
@@ -913,6 +926,8 @@ pub(crate) fn fetch_font_face_rules<'a>(
                     }),
                     unicode_range: descriptor.unicode_range.as_deref().map(unicode_range),
                     precedence: RULE_ORDER.fetch_add(1, Ao::Relaxed),
+                    sheet_id: node_id.map_or(0, |id| id.as_u64()),
+                    rule_key: font_face.raw_ptr().as_ptr() as u64,
                     swap_deadline: match descriptor.font_display {
                         Some(style::font_face::FontDisplay::Optional) => {
                             Some(std::time::Duration::from_millis(100))
@@ -954,6 +969,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                         let id = parley::fontique::FaceSettings { features, variations }.intern();
                         (id != 0).then_some(id)
                     },
+                    shadow_scope: origin.shadow_scope,
                 };
                 Some((src, overrides))
             }

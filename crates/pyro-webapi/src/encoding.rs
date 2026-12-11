@@ -50,6 +50,16 @@ fn check_exc(s: &Scope<'_>, exc: sys::JSValueRef) -> JsResult<()> {
 
 /// Copies the bytes viewed by an ArrayBuffer, TypedArray or DataView.
 /// Returns `None` when `v` is not a BufferSource.
+/// Rejects resizable `ArrayBuffer` and growable `SharedArrayBuffer` per WebIDL when `[AllowResizable]` is absent.
+pub fn fixed_buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u8>>> {
+    if v.is_object() && !encoding_helper(s, "checkFixedBufferSource")?.call(None, &[v])?.to_bool() {
+        return Ok(None);
+    }
+    buffer_source_bytes(s, v)
+}
+
+/// Copies the bytes viewed by an ArrayBuffer, TypedArray or DataView.
+/// Returns `None` when `v` is not a BufferSource.
 pub fn buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u8>>> {
     let Some(obj) = v.as_object() else { return Ok(None) };
     let ctx = s.ctx();
@@ -207,12 +217,19 @@ impl JsClass for TextEncoder {
     }
 }
 
+#[derive(Default)]
+struct DecoderState {
+    /// Held between `decode(..., {stream: true})` calls; None starts afresh.
+    decoder: Option<encoding_rs::Decoder>,
+    /// Unconsumed bytes (e.g. an ASCII byte restored to the I/O queue) after a fatal streaming error.
+    pending: Vec<u8>,
+}
+
 pub struct DecoderData {
     encoding: &'static encoding_rs::Encoding,
     fatal: bool,
     ignore_bom: bool,
-    /// Held between `decode(..., {stream: true})` calls; None starts afresh.
-    decoder: std::cell::RefCell<Option<encoding_rs::Decoder>>,
+    state: std::cell::RefCell<DecoderState>,
 }
 
 pub struct TextDecoder;
@@ -230,7 +247,7 @@ impl JsClass for TextDecoder {
                 None => (false, false),
             };
             s.wrap_new::<TextDecoder>(
-                DecoderData { encoding, fatal, ignore_bom, decoder: Default::default() },
+                DecoderData { encoding, fatal, ignore_bom, state: Default::default() },
                 nt,
                 None,
             )
@@ -258,8 +275,15 @@ impl JsClass for TextDecoder {
                 }
                 None => Vec::new(),
             };
-            let mut slot = d.decoder.borrow_mut();
-            let decoder = slot.get_or_insert_with(|| {
+            let mut state = d.state.borrow_mut();
+            let input = if state.pending.is_empty() {
+                bytes
+            } else {
+                let mut combined = std::mem::take(&mut state.pending);
+                combined.extend_from_slice(&bytes);
+                combined
+            };
+            let decoder = state.decoder.get_or_insert_with(|| {
                 if d.ignore_bom {
                     d.encoding.new_decoder_without_bom_handling()
                 } else {
@@ -267,19 +291,27 @@ impl JsClass for TextDecoder {
                     d.encoding.new_decoder_with_bom_removal()
                 }
             });
-            let capacity = decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len());
+            let capacity = decoder.max_utf8_buffer_length(input.len()).unwrap_or(input.len());
             let mut text = String::with_capacity(capacity);
             let malformed = if d.fatal {
-                let (result, _) = decoder.decode_to_string_without_replacement(&bytes, &mut text, last);
-                matches!(result, encoding_rs::DecoderResult::Malformed(..))
+                let (result, read) = decoder.decode_to_string_without_replacement(&input, &mut text, last);
+                if matches!(result, encoding_rs::DecoderResult::Malformed(..)) {
+                    if !last && read < input.len() && input[read] < 0x80 {
+                        state.pending.push(input[read]);
+                    }
+                    true
+                } else {
+                    false
+                }
             } else {
-                let _ = decoder.decode_to_string(&bytes, &mut text, last);
+                let _ = decoder.decode_to_string(&input, &mut text, last);
                 false
             };
             // A streaming error can leave the decoder in a valid shifted state
             // (such as ISO-2022-JP Roman). A final call starts the next stream afresh.
             if last {
-                *slot = None;
+                state.decoder = None;
+                state.pending.clear();
             }
             if malformed {
                 return Err(JsError::Type("The encoded data was not valid.".into()));

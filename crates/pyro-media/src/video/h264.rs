@@ -28,6 +28,9 @@ pub(super) struct H264 {
     /// The stream's SPS signals limited-range BT.709 (video_signal_type): its pictures keep their native
     /// planes and the frame reports that colour space, as Chrome does.
     vui_native: bool,
+    /// The stream's SPS colour description (matrix, full range), as H.264 Annex E gives it: element
+    /// playback converts a picture with them (Chrome), not with the size-based guess.
+    vui_colour: Option<(Matrix, bool)>,
     parameter_sets: Vec<u8>,
     /// Annex B scratch.
     unit: Vec<u8>,
@@ -40,7 +43,8 @@ pub(super) struct H264 {
 impl H264 {
     pub(super) fn new(length_size: usize, parameter_sets: Vec<u8>) -> Option<H264> {
         let decoder = OpenH264::new().ok()?;
-        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, low_latency: false, no_reorder: false, follow_sps: false, vui_native: false, parameter_sets, unit: Vec::new(), started: false, concealing: false })
+        let vui_colour = sps_colour(&parameter_sets);
+        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, low_latency: false, no_reorder: false, follow_sps: false, vui_native: false, vui_colour, parameter_sets, unit: Vec::new(), started: false, concealing: false })
     }
 
     pub(super) fn packets(length_size: usize, parameter_sets: Vec<u8>, native_planes: bool, webcodecs: bool, low_latency: bool) -> Option<Self> {
@@ -67,7 +71,7 @@ impl H264 {
         let buf = unsafe { info.UsrData.sSystemBuffer };
         let native = self.native_i420();
         let image =
-            if want(tag, buf.iWidth as u32, buf.iHeight as u32) { convert(info, dst, self.packet_mode, native) } else { None };
+            if want(tag, buf.iWidth as u32, buf.iHeight as u32) { convert(info, dst, self.packet_mode, native, self.vui_colour) } else { None };
         out.push(Decoded { tag, image, native_yuv: None });
     }
 
@@ -80,8 +84,13 @@ impl H264 {
             if nal.first().is_some_and(|b| b & 0x1f == 7) {
                 // Trailing zero bytes belong to the next start code, not the SPS.
                 let info = super::sps::parse(trim_zeros(nal));
-                self.vui_native = info.is_some_and(|i| i.bt709_limited);
-                self.no_reorder = info.is_some_and(|i| i.reorder.map_or(i.profile == 66, |n| n == 0));
+                if let Some(colour) = info.and_then(sps_colour_of) {
+                    self.vui_colour = Some(colour);
+                }
+                if self.follow_sps {
+                    self.vui_native = info.is_some_and(|i| i.bt709_limited);
+                    self.no_reorder = info.is_some_and(|i| i.reorder.map_or(i.profile == 66, |n| n == 0));
+                }
             }
             at = end;
         }
@@ -122,6 +131,32 @@ fn annex_b_random_access(unit: &[u8]) -> (bool, bool) {
     (idr, recovery)
 }
 
+/// The matrix and range of an SPS, when its VUI names a matrix this converter
+/// knows (1: BT.709, 5/6: BT.601, 9: BT.2020).
+fn sps_colour_of(info: super::sps::SpsInfo) -> Option<(Matrix, bool)> {
+    let matrix = match info.matrix? {
+        1 => Matrix::Bt709,
+        5 | 6 => Matrix::Bt601,
+        9 => Matrix::Bt2020,
+        _ => return None,
+    };
+    Some((matrix, info.full_range))
+}
+
+/// The matrix and range of the first SPS of an Annex B parameter-set blob.
+fn sps_colour(annex_b: &[u8]) -> Option<(Matrix, bool)> {
+    let mut at = 0;
+    while let Some(start) = annex_b[at..].windows(3).position(|w| w == [0, 0, 1]).map(|p| at + p + 3) {
+        let end = annex_b[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(annex_b.len(), |p| start + p);
+        let nal = trim_zeros(&annex_b[start..end]);
+        if nal.first().is_some_and(|b| b & 0x1f == 7) {
+            return super::sps::parse(nal).and_then(sps_colour_of);
+        }
+        at = end;
+    }
+    None
+}
+
 fn trim_zeros(mut nal: &[u8]) -> &[u8] {
     while let [rest @ .., 0] = nal {
         nal = rest;
@@ -129,7 +164,7 @@ fn trim_zeros(mut nal: &[u8]) -> &[u8] {
     nal
 }
 
-fn convert(info: &SBufferInfo, dst: &[*mut u8; 3], packet_output: bool, native_planes: bool) -> Option<(u32, u32, Vec<u8>)> {
+fn convert(info: &SBufferInfo, dst: &[*mut u8; 3], packet_output: bool, native_planes: bool, vui_colour: Option<(Matrix, bool)>) -> Option<(u32, u32, Vec<u8>)> {
     // SAFETY: a ready buffer describes its system-memory planes.
     let buf = unsafe { info.UsrData.sSystemBuffer };
     if buf.iFormat != videoFormatI420 {
@@ -164,8 +199,9 @@ fn convert(info: &SBufferInfo, dst: &[*mut u8; 3], packet_output: bool, native_p
         uv: Some((plane(dst[1], cs, ch), plane(dst[2], cs, ch))),
         ss: (1, 1),
         depth: 8,
-        full_range: false,
-        matrix: Matrix::untagged(h as u32),
+        // Follow the SPS's colour description when it has one, else the height-based guess.
+        full_range: vui_colour.is_some_and(|(_, full)| full),
+        matrix: vui_colour.map_or_else(|| Matrix::untagged(h as u32), |(matrix, _)| matrix),
     };
     // OpenH264's I420 output here exposes no frame VUI. Infer limited
     // range, BT.601 for SD / BT.709 for HD, and a BT.709 video transfer.
@@ -222,7 +258,7 @@ impl Decoder for H264 {
         }
         let mut dst = [null_mut::<u8>(); 3];
         let mut info = SBufferInfo { uiInBsTimeStamp: tag, ..Default::default() };
-        if self.follow_sps {
+        if self.follow_sps || self.vui_colour.is_none() {
             // Detach the scratch so `scan_sps` can borrow `self`.
             let unit = std::mem::take(&mut self.unit);
             self.scan_sps(if self.length_size == 0 { sample } else { &unit });

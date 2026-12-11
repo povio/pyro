@@ -20,7 +20,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps, MallocUnconditionalShallowSi
 use servo_arc::Arc;
 use smallvec::SmallVec;
 use std::fmt::{self, Write};
-use style_traits::{CssStringWriter, CssWriter, ParseError, ToCss};
+use style_traits::{CssStringWriter, CssWriter, ParseError, StyleParseErrorKind, ToCss};
 
 macro_rules! page_pseudo_classes {
     ($($(#[$($meta:tt)+])* $id:ident => $val:literal,)+) => {
@@ -222,6 +222,9 @@ impl ToCss for PageSelector {
 
 fn parse_page_name(input: &mut Parser) -> Result<AtomIdent, ParseError> {
     let s = input.expect_ident()?;
+    if s.starts_with("--") {
+        return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+    }
     Ok(AtomIdent::from(&**s))
 }
 

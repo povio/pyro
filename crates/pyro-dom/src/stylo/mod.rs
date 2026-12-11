@@ -119,6 +119,8 @@ pub(crate) fn enable_features() {
         style_config::set_pref!("layout.css.color-mix-multi-color.enabled", true);
         style_config::set_pref!("layout.css.cross-fade.enabled", true);
         style_config::set_pref!("layout.css.background-clip.border-area.enabled", true);
+        style_config::set_pref!("layout.css.revert-rule.enabled", true);
+        style_config::set_pref!("layout.css.white-space-collapse.preserve-spaces.enabled", true);
     });
 }
 
@@ -134,7 +136,11 @@ pub(crate) fn property_id(name: &str) -> Option<style::properties::PropertyId> {
             return id.clone();
         }
         enable_features();
-        let id = PropertyId::parse_enabled_for_all_content(name).ok();
+        let id = if name.starts_with("--") && name.bytes().any(|b| b.is_ascii_whitespace()) {
+            None
+        } else {
+            PropertyId::parse_enabled_for_all_content(name).ok()
+        };
         let mut ids = ids.borrow_mut();
         if ids.len() < 4096 {
             ids.insert(name.into(), id.clone());
@@ -147,6 +153,16 @@ pub(crate) fn property_id(name: &str) -> Option<style::properties::PropertyId> {
 /// longhand directly, a shorthand from its resolved longhands, a
 /// custom property as specified. `None` for unknown properties.
 pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
+    serialize_inner(style, name, true)
+}
+
+/// Serializes `name` for CSS Typed OM `computedStyleMap()`, keeping `currentcolor` and
+/// border/outline widths uncollapsed when `border-style` / `outline-style` is `none`.
+pub fn serialize_typed_computed(style: &ComputedValues, name: &str) -> Option<String> {
+    serialize_inner(style, name, false)
+}
+
+fn serialize_inner(style: &ComputedValues, name: &str, resolve_used: bool) -> Option<String> {
     let id = property_id(name)?;
     match id.as_shorthand() {
         Ok(shorthand) => {
@@ -158,16 +174,67 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
                 for_property: id.clone(),
                 current_longhand: None,
             };
-            let declarations: Vec<_> = shorthand
-                .longhands()
-                .map(|longhand| style.computed_or_resolved_declaration(longhand, Some(&mut context)))
-                .collect();
+            let mut has_ctx = resolve_used.then_some(&mut context);
+            if shorthand == style::properties::ShorthandId::Outline {
+                use style::properties::LonghandId;
+                let mut out = String::new();
+                for (i, longhand) in [
+                    LonghandId::OutlineWidth,
+                    LonghandId::OutlineStyle,
+                    LonghandId::OutlineColor,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let decl = style.computed_or_resolved_declaration(longhand, has_ctx.as_deref_mut());
+                    decl.to_css(&mut out).ok()?;
+                }
+                return Some(out);
+            }
+            let mut declarations = Vec::new();
+            for longhand in shorthand.longhands() {
+                declarations.push(style.computed_or_resolved_declaration(
+                    longhand,
+                    has_ctx.as_deref_mut(),
+                ));
+            }
             let mut out = String::new();
             let declarations: Vec<_> = declarations.iter().collect();
             shorthand.longhands_to_css(&declarations, &mut out).ok()?;
+            if shorthand == style::properties::ShorthandId::ListStyle && has_ctx.is_some() && out == "outside" {
+                return Some("outside none disc".to_owned());
+            }
             Some(resolved_alignment(shorthand.name(), out))
         }
         Err(declaration) => {
+            if !resolve_used {
+                if let style::properties::PropertyDeclarationId::Longhand(longhand) = declaration {
+                    if name.ends_with("-color")
+                        || matches!(
+                            longhand,
+                            style::properties::LonghandId::Color
+                                | style::properties::LonghandId::BorderTopWidth
+                                | style::properties::LonghandId::BorderRightWidth
+                                | style::properties::LonghandId::BorderBottomWidth
+                                | style::properties::LonghandId::BorderLeftWidth
+                                | style::properties::LonghandId::BorderBlockStartWidth
+                                | style::properties::LonghandId::BorderBlockEndWidth
+                                | style::properties::LonghandId::BorderInlineStartWidth
+                                | style::properties::LonghandId::BorderInlineEndWidth
+                                | style::properties::LonghandId::OutlineWidth
+                                | style::properties::LonghandId::ColumnRuleWidth
+                        )
+                    {
+                        let mut out = String::new();
+                        if style.computed_or_resolved_value(longhand, None, &mut out).is_ok() && !out.is_empty() {
+                            return Some(out);
+                        }
+                    }
+                }
+            }
             // The computed `d` has absolute commands (SVG 2 "The d property": relative ones are
             // converted, `H`, `V`, `S`, `T`, `A` and `Z` stay what they are), as Chrome serializes it.
             if name.eq_ignore_ascii_case("d") {
@@ -384,6 +451,12 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     use style::properties::{parse_one_declaration_into, SourcePropertyDeclaration};
     use style::stylesheets::{CssRuleType, Origin};
     ensure_parse_prefs();
+    if property.starts_with("--") && property.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if property.len() >= 5 && property[..5].eq_ignore_ascii_case("-moz-") {
+        return false;
+    }
     let Ok(id) = style::properties::PropertyId::parse_enabled_for_all_content(property) else {
         let lower = property.to_ascii_lowercase();
         return crate::gecko_only::handles(&lower) && !value.trim().is_empty();
@@ -449,6 +522,30 @@ pub fn supports_condition(text: &str) -> bool {
         Some(condition) => condition.eval(&mut context),
         None => parse(&format!("({text})")).is_some_and(|condition| condition.eval(&mut context)),
     }
+}
+
+/// Parses an `@navigation` prelude using Stylo and returns its canonical serialization.
+pub fn navigation_condition(text: &str) -> Option<String> {
+    use style::stylesheets::{CssRuleType, NavigationCondition, Origin};
+    use style_traits::ToCss;
+    ensure_parse_prefs();
+    let url = url_data();
+    let context = style::parser::ParserContext::new(
+        Origin::Author,
+        &url,
+        Some(CssRuleType::Navigation),
+        style_traits::ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    let mut parser = cssparser::Parser::new(text);
+    let cond = parser
+        .parse_entirely(|p| NavigationCondition::parse_prelude(&context, p))
+        .ok()?;
+    Some(cond.to_css_string())
 }
 
 /// A lone `selector(<selector>)` that names WebVTT's `::cue` or `::cue(...)`: Stylo's selector parser does

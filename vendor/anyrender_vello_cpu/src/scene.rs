@@ -1089,6 +1089,13 @@ impl VelloCpuScenePainter {
                 self.clip_paths.push(Pushed::Layer);
             }
             RenderCommand::PopLayer => self.pop_layer(),
+            RenderCommand::Stroke(c) if glyph_edge => self.fill_aliased_stroke(
+                &c.style,
+                transform * c.transform,
+                paint(&c.brush),
+                c.brush_transform,
+                &c.shape,
+            ),
             RenderCommand::Stroke(c) => self.stroke(
                 &c.style,
                 transform * c.transform,
@@ -1517,20 +1524,47 @@ fn content_bounds(commands: &[RenderCommand], transform: Affine) -> Option<Rect>
 
 /// The one solid colour `commands` paint in, if they are plain fills, strokes and glyph runs of
 /// one colour: their pixels are then that colour times their alpha. `glyphs_only` asks for glyph
-/// runs alone (a text shadow's).
+/// runs (and SVG text outlines inside `TEXT_OUTLINE_GROUP`, as a text shadow's).
 fn uniform_color(commands: &[RenderCommand], glyphs_only: bool) -> Option<peniko::Color> {
+    uniform_color_in(commands, glyphs_only, false)
+}
+
+fn uniform_color_in(
+    commands: &[RenderCommand],
+    glyphs_only: bool,
+    in_text_outlines: bool,
+) -> Option<peniko::Color> {
     let mut color = None;
-    for command in commands {
-        let paint = match command {
-            RenderCommand::GlyphRun(c) => &c.brush,
-            RenderCommand::Fill(c) if !glyphs_only => &c.brush,
-            RenderCommand::Stroke(c) if !glyphs_only => &c.brush,
+    let mut i = 0;
+    while i < commands.len() {
+        let c = match &commands[i] {
+            RenderCommand::PushLayer(layer)
+                if glyphs_only
+                    && !in_text_outlines
+                    && layer.filter.as_ref().is_some_and(|filter| Arc::ptr_eq(filter, &crate::TEXT_OUTLINE_GROUP)) =>
+            {
+                let end = matching_pop(commands, i);
+                let inner = uniform_color_in(&commands[i + 1..end], glyphs_only, true)?;
+                i = end + 1;
+                inner
+            }
+            RenderCommand::GlyphRun(c) => match c.brush {
+                Paint::Solid(c) => { i += 1; c }
+                _ => return None,
+            },
+            RenderCommand::Fill(c) if !glyphs_only || in_text_outlines => match c.brush {
+                Paint::Solid(c) => { i += 1; c }
+                _ => return None,
+            },
+            RenderCommand::Stroke(c) if !glyphs_only || in_text_outlines => match c.brush {
+                Paint::Solid(c) => { i += 1; c }
+                _ => return None,
+            },
             _ => return None,
         };
-        let Paint::Solid(c) = paint else { return None };
         match color {
-            None => color = Some(*c),
-            Some(seen) if seen == *c => {}
+            None => color = Some(c),
+            Some(seen) if seen == c => {}
             Some(_) => return None,
         }
     }
@@ -1683,6 +1717,121 @@ impl VelloCpuScenePainter {
         // (Counted as what vello_cpu expands: both sides at its quarter-pixel tolerance.)
         count_segments(flattened_segments(&(transform * path.clone()), 0.25).saturating_mul(2));
         self.render_ctx.stroke_path(&path);
+    }
+
+    /// pyro: strokes `shape` aliased by pixel-center containment (matching Skia's
+    /// `NoFontAntialiasing`, where a 1px axis-aligned stroke's 25%-area outer miter corner still
+    /// contains its pixel center).
+    fn fill_aliased_stroke<'a>(
+        &mut self,
+        style: &Stroke,
+        transform: Affine,
+        paint: impl Into<PaintRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &BezPath,
+    ) {
+        if style.width <= 0.0 {
+            return;
+        }
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let scale = (a * a + b * b).sqrt().max((c * c + d * d).sqrt());
+        if !scale.is_finite() || scale <= 1e-9 {
+            return;
+        }
+        let reach = (style.width * scale * style.miter_limit.max(1.0)).max(style.width * scale);
+        let bounds = self.raster_bounds();
+        if !near_raster(transform.transform_rect_bbox(curves_bbox(shape)).inflate(reach, reach), bounds) {
+            return;
+        }
+        let mut outline = kurbo::stroke(
+            shape.elements().iter().copied(),
+            style,
+            &kurbo::StrokeOpts::default(),
+            FINE / scale,
+        );
+        outline.apply_affine(transform);
+        let bbox = outline.bounding_box();
+        let y0 = (bbox.y0 - 0.5).ceil().max(bounds.y0) as i32;
+        let y1 = (bbox.y1 - 0.5).ceil().min(bounds.y1) as i32;
+        if y0 >= y1 {
+            return;
+        }
+        let mut edges: Vec<(f64, f64, f64, f64, i8)> = Vec::new();
+        let mut start = kurbo::Point::ZERO;
+        let mut prev = kurbo::Point::ZERO;
+        kurbo::flatten(outline.elements().iter().copied(), FINE, |el| match el {
+            kurbo::PathEl::MoveTo(p) => {
+                start = p;
+                prev = p;
+            }
+            kurbo::PathEl::LineTo(p) => {
+                if p.y != prev.y {
+                    let (lo, hi, dir) = if p.y > prev.y { (prev, p, 1) } else { (p, prev, -1) };
+                    edges.push((lo.y, hi.y, lo.x, (hi.x - lo.x) / (hi.y - lo.y), dir));
+                }
+                prev = p;
+            }
+            kurbo::PathEl::ClosePath => {
+                if start.y != prev.y {
+                    let (lo, hi, dir) = if start.y > prev.y { (prev, start, 1) } else { (start, prev, -1) };
+                    edges.push((lo.y, hi.y, lo.x, (hi.x - lo.x) / (hi.y - lo.y), dir));
+                }
+                prev = start;
+            }
+            _ => {}
+        });
+        if edges.is_empty() {
+            return;
+        }
+        self.render_ctx.set_aliasing_threshold(None);
+        self.render_ctx.set_transform(Affine::IDENTITY);
+        self.render_ctx.set_fill_rule(Fill::NonZero);
+        let paint = self.convert_paint(paint.into());
+        let is_solid = matches!(paint, PaintType::Solid(_));
+        self.render_ctx.set_paint(paint);
+        if !is_solid {
+            self.render_ctx
+                .set_paint_transform(transform * brush_transform.unwrap_or(Affine::IDENTITY));
+        }
+        let mut crossings: Vec<(f64, i8)> = Vec::new();
+        for y in y0..y1 {
+            let sy = f64::from(y) + 0.5;
+            crossings.clear();
+            for &(ey0, ey1, ex0, dxdy, dir) in &edges {
+                if ey0 <= sy && sy < ey1 {
+                    crossings.push((ex0 + (sy - ey0) * dxdy, dir));
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding: i32 = 0;
+            let mut span_start: Option<f64> = None;
+            for &(cx, dir) in &crossings {
+                let prev_w = winding;
+                winding += i32::from(dir);
+                if prev_w == 0 && winding != 0 {
+                    span_start = Some(cx);
+                } else if prev_w != 0 && winding == 0 {
+                    if let Some(sx0) = span_start.take() {
+                        let px0 = (sx0 - 0.5).ceil().max(bounds.x0) as i32;
+                        let px1 = (cx - 0.5).ceil().min(bounds.x1) as i32;
+                        if px0 < px1 {
+                            self.render_ctx.fill_rect(&Rect::new(
+                                f64::from(px0),
+                                f64::from(y),
+                                f64::from(px1),
+                                f64::from(y + 1),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !is_solid {
+            self.render_ctx.reset_paint_transform();
+        }
     }
 }
 
@@ -2092,5 +2241,49 @@ mod stroke_cull_tests {
         let at = |buffer: &[u8], x: usize, y: usize| buffer[(y * 160 + x) * 4 + 3];
         assert!(at(&b, 17, 17) > 200, "the reference's corner");
         assert!(at(&a, 17, 17).abs_diff(at(&b, 17, 17)) <= 40, "the join at the start corner: {} against {}", at(&a, 17, 17), at(&b, 17, 17));
+    }
+}
+
+#[cfg(test)]
+mod text_stroke_and_blur_tests {
+    use std::sync::Arc;
+
+    use anyrender::{ImageRenderer, PaintScene, recording::Scene};
+    use kurbo::{Affine, Rect, Stroke};
+    use peniko::{Fill, Mix, color::palette::css::DARK_GREEN};
+
+    use crate::{TEXT_OUTLINE_GROUP, VelloCpuImageRenderer};
+
+    #[test]
+    fn aliased_text_stroke_covers_pixel_center_corner() {
+        let mut recording = Scene::new();
+        recording.push_layer(
+            Fill::NonZero,
+            Mix::Normal,
+            1.0,
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 40.0, 40.0),
+            Some(Arc::clone(&TEXT_OUTLINE_GROUP)),
+            None,
+        );
+        let stroke = Stroke::new(1.2).with_join(kurbo::Join::Miter);
+        recording.stroke(
+            &stroke,
+            Affine::IDENTITY,
+            DARK_GREEN,
+            None,
+            &Rect::new(10.0, 10.0, 24.0, 24.0),
+        );
+        recording.pop_layer();
+
+        let mut renderer = VelloCpuImageRenderer::new(40, 40);
+        renderer.set_text_aliasing_threshold(Some(128));
+        let mut out = vec![0u8; 40 * 40 * 4];
+        renderer.render(|painter| painter.append_scene(recording, Affine::IDENTITY), &mut out);
+
+        // Pixel (24, 24) has center (24.5, 24.5), inside outer miter edge at 24.6 (area 36% < 50%).
+        assert_eq!(out[(24 * 40 + 24) * 4 + 3], 255, "outer corner pixel center is inside stroke");
+        // Pixel (25, 25) has center (25.5, 25.5), outside outer miter edge at 24.6.
+        assert_eq!(out[(25 * 40 + 25) * 4 + 3], 0, "pixel outside stroke stays uncovered");
     }
 }

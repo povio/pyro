@@ -88,12 +88,28 @@ pub trait FontMetricsProvider: Debug + Sync {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, MallocSizeOf, PartialEq)]
+/// Active navigation transition URLs used by `@navigation` and `if(navigation(...))`.
+pub struct NavigationUrls {
+    /// Current active document URL during an active navigation transition.
+    #[ignore_malloc_size_of = "Arc"]
+    pub at: Option<Arc<url::Url>>,
+    /// Origin/source URL of the active navigation transition.
+    #[ignore_malloc_size_of = "Arc"]
+    pub from: Option<Arc<url::Url>>,
+    /// Destination URL of the active navigation transition.
+    #[ignore_malloc_size_of = "Arc"]
+    pub to: Option<Arc<url::Url>>,
+}
+
 #[derive(Debug, MallocSizeOf)]
 pub(super) struct ExtraDeviceData {
     style_uses_font_metrics: AtomicBool,
     style_uses_media_conditions: AtomicBool,
     #[ignore_malloc_size_of = "Shared document URL"]
     document_url: Option<Arc<url::Url>>,
+    /// Active navigation transition URLs (`@navigation` / `if(navigation(...))`).
+    navigation_urls: NavigationUrls,
     #[ignore_malloc_size_of = "Inline hash keys"]
     random_state: RandomState,
     /// Data which Stylo uses to evaluate media queries
@@ -130,6 +146,13 @@ pub struct MediaData {
     pub prefers_color_scheme: PrefersColorScheme,
     /// Whether motion reduction is requested by the emulated device.
     pub prefers_reduced_motion: bool,
+    /// pyro: whether reduced transparency is requested (`prefers-reduced-transparency`).
+    pub prefers_reduced_transparency: bool,
+    /// pyro: whether reduced data is requested (`prefers-reduced-data`).
+    pub prefers_reduced_data: bool,
+    /// pyro: preferred contrast level (`prefers-contrast`).
+    #[ignore_malloc_size_of = "Pure stack type"]
+    pub prefers_contrast: crate::servo::media_features::PrefersContrast,
     /// pyro: whether the emulated device is folded (`device-posture: folded`; `continuous` otherwise), as set by
     /// the Device Posture automation.
     pub device_posture_folded: bool,
@@ -174,6 +197,16 @@ impl Device {
         self.extra.document_url.as_deref()
     }
 
+    /// Updates the active `@navigation` transition URLs (`None`s when no navigation is active).
+    pub fn set_navigation_urls(&mut self, urls: NavigationUrls) {
+        self.extra.navigation_urls = urls;
+    }
+
+    /// Returns the active `@navigation` transition URLs.
+    pub fn navigation_urls(&self) -> &NavigationUrls {
+        &self.extra.navigation_urls
+    }
+
     /// Trivially construct a new `Device`.
     pub fn new(
         default_values: Arc<ComputedValues>,
@@ -204,6 +237,7 @@ impl Device {
                 style_uses_font_metrics: AtomicBool::new(false),
                 style_uses_media_conditions: AtomicBool::new(false),
                 document_url: None,
+                navigation_urls: NavigationUrls::default(),
                 random_state: RandomState::new(),
                 media_data,
                 font_metrics_provider,

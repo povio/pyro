@@ -96,6 +96,7 @@ pub(crate) fn subresource_kind(options: &SubresourceOptions, destination: pyro_r
     match destination {
         pyro_render::Destination::Font => SubresourceKind::Font,
         pyro_render::Destination::Style => SubresourceKind::Style,
+        pyro_render::Destination::Document => SubresourceKind::Document,
         _ if plain_cors => SubresourceKind::CorsImage,
         _ => SubresourceKind::Image,
     }
@@ -149,7 +150,7 @@ impl LocalFiles {
             SubresourceKind::Font => loader.font_asked(&key),
             // pyro: a CSS image this document's layout asked for: its `load` waits for it.
             SubresourceKind::Image | SubresourceKind::CorsImage => loader.image_asked(&key),
-            SubresourceKind::Style => {}
+            SubresourceKind::Style | SubresourceKind::Document => {}
         }
         let Some(generation) = bodies.start_request(&key) else {
             // In flight already (this document asked before).
@@ -246,6 +247,29 @@ impl LocalFiles {
 
 impl Fetcher for LocalFiles {
     fn manages_image_bodies(&self) -> bool { self.loader.is_some() }
+    fn defers(&self, url: &str, options: &pyro_render::FetchOptions) -> bool {
+        if options.destination != pyro_render::Destination::Image {
+            return false;
+        }
+        let Some(loader) = self.loader.as_ref() else { return false };
+        let Ok(u) = pyro_net::Url::parse(url) else { return false };
+        if !matches!(u.scheme(), "http" | "https") {
+            return false;
+        }
+        if self.statics.lookup(&u, false).is_some() || self.statics.resolve(&u, false).is_some() {
+            return false;
+        }
+        let document = options.client.as_deref().map_or_else(|| loader.document(), str::to_owned);
+        let layout = layout_options(options);
+        let bodies = loader.bodies();
+        let key = bodies.effective_key(LayoutBodyKey::new(
+            &document,
+            u.as_str(),
+            &layout,
+            subresource_kind(&layout, options.destination),
+        ));
+        !bodies.has_failed(&key) && !bodies.has_blocked(&key) && bodies.get(&key).is_none()
+    }
     /// pyro: by the document's timeline in its bodies.
     fn late(&self, url: &str, options: &pyro_render::FetchOptions, period: std::time::Duration) -> Option<bool> {
         let loader = self.loader.as_ref()?;
@@ -351,8 +375,9 @@ pub(crate) fn paint_viewport_capture(
     page_dom: &pyro_webapi::PageDom,
     background: Option<[u8; 4]>,
     visited_urls: &[String],
+    image_time_ms: f64,
 ) -> Option<Result<pyro_render::LiveCapturePaint, String>> {
-    pyro_layout::paint_viewport_capture(&page_dom.dom.borrow(), &page_dom.layout(), background, visited_urls)
+    pyro_layout::paint_viewport_capture(&page_dom.dom.borrow(), &page_dom.layout(), background, visited_urls, image_time_ms)
 }
 
 /// Paints the page document's live Blitz document on this thread into a `Send`
@@ -363,8 +388,9 @@ pub(crate) fn cached_page_scene_hash(
     background: Option<[u8; 4]>,
     clip: Option<u64>,
     visited_urls: &[String],
+    image_time_ms: f64,
 ) -> Option<(u64, u32, u32)> {
-    pyro_layout::cached_live_scene_hash(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip, visited_urls)
+    pyro_layout::cached_live_scene_hash(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip, visited_urls, image_time_ms)
 }
 
 pub(crate) fn paint_page(
@@ -373,8 +399,9 @@ pub(crate) fn paint_page(
     background: Option<[u8; 4]>,
     clip: Option<u64>,
     visited_urls: &[String],
+    image_time_ms: f64,
 ) -> Option<Result<pyro_render::Painted, String>> {
-    pyro_layout::paint_page(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip, visited_urls)
+    pyro_layout::paint_page(&page_dom.dom.borrow(), &page_dom.layout(), area, background, clip, visited_urls, image_time_ms)
 }
 
 /// The PDF pages of the page document's Blitz document, painted on this

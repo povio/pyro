@@ -27,11 +27,15 @@ fn parse_color(raw: &str, hashless: bool) -> Option<AbsoluteColor> {
         None,
         Default::default(),
     );
-    let mut parser = cssparser::Parser::new(raw.trim_matches(|c: char| c.is_ascii_whitespace()));
+    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+    let mut parser = cssparser::Parser::new(trimmed);
     use style::values::specified::{AllowQuirks, Color};
     let computed = if hashless {
-        // The editing command accepts numeric CSS tokens as quirky colors in
-        // both document modes. Keep CSS-wide keywords on the ordinary path.
+        // The editing command accepts 3- or 6-digit quirky hashless hex colors
+        // in both document modes. Reject over-long numeric dimensions (e.g. `000000fff`).
+        if !matches!(trimmed.len(), 3 | 6) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let start = parser.state();
         match parser.next().ok()? {
             cssparser::Token::Number { .. } | cssparser::Token::Dimension { .. } => {}

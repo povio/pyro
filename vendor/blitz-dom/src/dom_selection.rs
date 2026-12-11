@@ -307,6 +307,24 @@ impl BaseDocument {
         style: &style::properties::ComputedValues,
         longhands: &[style::properties::LonghandId],
     ) -> bool {
+        self.style_declares_with_pres_hints(style, longhands, true)
+    }
+
+    /// Like [`Self::style_declares`], ignoring presentational hints (`CascadeOrigin::PresHints`).
+    pub(crate) fn author_style_declares(
+        &self,
+        style: &style::properties::ComputedValues,
+        longhands: &[style::properties::LonghandId],
+    ) -> bool {
+        self.style_declares_with_pres_hints(style, longhands, false)
+    }
+
+    fn style_declares_with_pres_hints(
+        &self,
+        style: &style::properties::ComputedValues,
+        longhands: &[style::properties::LonghandId],
+        include_pres_hints: bool,
+    ) -> bool {
         use style::computed_value_flags::ComputedValueFlags;
         use style::properties::LonghandId as L;
         let guard = self.guard.read();
@@ -322,7 +340,9 @@ impl BaseDocument {
                     | L::CaretColor | L::Fill | L::Stroke
             );
             let rule_sets = std::iter::once(style).chain(visited.filter(|_| dependent));
-            rule_sets.into_iter().any(|style| self.rules_declare(&guard, style, longhand))
+            rule_sets
+                .into_iter()
+                .any(|style| self.rules_declare(&guard, style, longhand, include_pres_hints))
         })
     }
 
@@ -331,12 +351,17 @@ impl BaseDocument {
         guard: &style::shared_lock::SharedRwLockReadGuard,
         style: &style::properties::ComputedValues,
         longhand: style::properties::LonghandId,
+        include_pres_hints: bool,
     ) -> bool {
         use style::properties::{CSSWideKeyword, PropertyDeclaration, PropertyDeclarationId};
+        use style::rule_tree::CascadeOrigin;
         use style::stylesheets::Origin;
         {
             for node in style.rules().self_and_ancestors() {
                 if node.cascade_level().origin().origin() == Origin::UserAgent {
+                    continue;
+                }
+                if !include_pres_hints && node.cascade_level().origin() == CascadeOrigin::PresHints {
                     continue;
                 }
                 let Some(source) = node.style_source() else { continue };

@@ -93,10 +93,8 @@ fn with_non_scaling_stroke<R>(value: bool, f: impl FnOnce() -> R) -> R {
 /// gets; a larger one is rendered at a lower resolution and scaled up.
 const MAX_RASTER_PIXELS: f64 = 4096.0 * 4096.0;
 
-/// Renders `group`'s children. `transform` maps the space their
-/// `abs_transform`s are in (the root's, or a clip path's, mask's or pattern's
-/// own root) to the tree's user space, and `global_transform` that to the
-/// scene's.
+/// Renders `group`'s children. `transform` maps `group`'s user space to
+/// the tree's user space, and `global_transform` that to the scene's.
 pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     scene: &mut S,
     group: &usvg::Group,
@@ -105,17 +103,47 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     error_handler: &mut F,
     ctx: &Ctx,
 ) {
-    let base = transform;
+    render_group_space(
+        scene,
+        group,
+        transform,
+        transform,
+        false,
+        global_transform,
+        error_handler,
+        ctx,
+    );
+}
+
+fn render_group_space<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+    scene: &mut S,
+    group: &usvg::Group,
+    subtree_base: Affine,
+    base: Affine,
+    use_abs: bool,
+    global_transform: Affine,
+    error_handler: &mut F,
+    ctx: &Ctx,
+) {
     if !pyro_raster::capture::charge(group.children().len()) { return; }
     for node in group.children() {
-        let transform = base * util::to_affine(&node.abs_transform());
         match node {
             usvg::Node::Group(g) => {
+                // pyro: accumulate Group::transform() in f64 instead of reading usvg's
+                // f32-concatenated abs_transform(), avoiding 1-ULP drift across `<use>`,
+                // except inside flattened text subtrees where usvg writes transforms on nodes.
+                let transform = if use_abs {
+                    subtree_base * util::to_affine(&g.abs_transform())
+                } else {
+                    base * util::to_affine(&g.transform())
+                };
                 render_group_node(
                     scene,
                     g,
-                    base,
+                    subtree_base,
                     transform,
+                    transform,
+                    use_abs,
                     global_transform,
                     error_handler,
                     ctx,
@@ -128,7 +156,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 if !pyro_raster::capture::charge(path.data().len()) { return; }
                 let local_path = util::to_bez_path(path);
 
-                let local_transform = transform;
+                let local_transform = if use_abs {
+                    subtree_base * util::to_affine(&path.abs_transform())
+                } else {
+                    base
+                };
                 let transform = global_transform * local_transform;
                 let backdrop = backdrop_marker(path.id()).map(|(f, ea)| (std::sync::Arc::new(f), ea));
                 if let Some((backdrop, elem_alpha)) = &backdrop {
@@ -211,6 +243,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 }
             }
             usvg::Node::Image(img) => {
+                let transform = subtree_base * util::to_affine(&img.abs_transform());
                 // pyro: a `<foreignObject>`'s stand-in (blitz-dom `svg_css`): its painter draws
                 // its content in the image's place, through the error handler. Even when the
                 // `<foreignObject>` itself has `visibility: hidden`, descendants with
@@ -272,10 +305,12 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
                             scene.push_clip_layer(Fill::NonZero, global_transform * transform, &clip);
                         }
-                        render_group(
+                        render_group_space(
                             scene,
                             svg.root(),
                             transform,
+                            transform,
+                            false,
                             global_transform,
                             error_handler,
                             ctx,
@@ -291,11 +326,13 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                     &ctx.cull, Some(anyrender_vello_cpu::TEXT_OUTLINE_GROUP.clone()), None);
                 // The children of the flattened text group already carry the
                 // text node's absolute transform (in this subtree's space), so
-                // recurse with this subtree's base transform, as for a group.
-                render_group(
+                // recurse with `use_abs = true` from `subtree_base`.
+                render_group_space(
                     scene,
                     text.flattened(),
-                    base,
+                    subtree_base,
+                    subtree_base,
+                    true,
                     global_transform,
                     error_handler,
                     ctx,
@@ -366,20 +403,22 @@ pub(crate) fn backdrop_marker(id: &str) -> Option<(anyrender::filters::Filter, f
 fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     scene: &mut S,
     g: &usvg::Group,
+    subtree_base: Affine,
     base: Affine,
     transform: Affine,
+    use_abs: bool,
     global_transform: Affine,
     error_handler: &mut F,
     ctx: &Ctx,
 ) {
     if g.id() == BOX_REFERENCE && !IN_BOX_REFERENCE.with(|flag| flag.get()) {
         return with_box_reference(true, || {
-            render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
+            render_group_node(scene, g, subtree_base, base, transform, use_abs, global_transform, error_handler, ctx)
         });
     }
     if g.id().starts_with("__pyro_nss_") && !NON_SCALING_STROKE.with(|flag| flag.get()) {
         return with_non_scaling_stroke(true, || {
-            render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
+            render_group_node(scene, g, subtree_base, base, transform, use_abs, global_transform, error_handler, ctx)
         });
     }
     if let Some((backdrop, elem_alpha)) = backdrop_marker(g.id()) {
@@ -398,12 +437,18 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
             scene.pop_layer();
             let draw = (ts, clip, backdrop, elem_alpha);
             if let [usvg::Node::Group(inner)] = g.children() {
-                let inner_transform = transform * util::to_affine(&inner.abs_transform());
+                let inner_transform = if use_abs {
+                    subtree_base * util::to_affine(&inner.abs_transform())
+                } else {
+                    transform * util::to_affine(&inner.transform())
+                };
                 render_group_node_inner(
                     scene,
                     inner,
-                    transform,
+                    subtree_base,
                     inner_transform,
+                    inner_transform,
+                    use_abs,
                     global_transform,
                     error_handler,
                     ctx,
@@ -420,11 +465,11 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                     None,
                 );
                 emit_backdrop_draw(scene, &(draw.0, draw.1, draw.2));
-                render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
+                render_group_node_inner(scene, g, subtree_base, base, transform, use_abs, global_transform, error_handler, ctx, None);
                 scene.pop_layer();
             }
         } else {
-            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
+            render_group_node_inner(scene, g, subtree_base, base, transform, use_abs, global_transform, error_handler, ctx, None);
         }
         return;
     }
@@ -439,10 +484,10 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 None,
                 None,
             );
-            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
+            render_group_node_inner(scene, g, subtree_base, base, transform, use_abs, global_transform, error_handler, ctx, None);
             scene.pop_layer();
         }
-        _ => render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None),
+        _ => render_group_node_inner(scene, g, subtree_base, base, transform, use_abs, global_transform, error_handler, ctx, None),
     }
 }
 
@@ -462,8 +507,10 @@ fn emit_backdrop_draw<S: PaintScene>(scene: &mut S, draw: &(Affine, Rect, std::s
 fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     scene: &mut S,
     g: &usvg::Group,
+    subtree_base: Affine,
     base: Affine,
     transform: Affine,
+    use_abs: bool,
     global_transform: Affine,
     error_handler: &mut F,
     ctx: &Ctx,
@@ -483,12 +530,19 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     let filters = filter_layers(g, ts);
 
     let clip_shapes = g.clip_path().and_then(|clip| clip_shapes(clip, ts));
-    let simple_clip = clip_shapes
+    let mut simple_clip = clip_shapes
         .as_ref()
         .filter(|shapes| shapes.len() == 1)
         .map(|shapes| shapes[0].clone());
     let complex_clip = g.clip_path().filter(|_| simple_clip.is_none());
     let mask = g.mask();
+    if filters.is_empty()
+        && let Some((_, clip_ts, clip_path)) = &simple_clip
+        && let Some(clip_rect) = path_rect(clip_path)
+        && clip_is_redundant(g, base, global_transform, *clip_ts, clip_rect)
+    {
+        simple_clip = None;
+    }
 
     #[allow(deprecated)]
     let blends = mix != Mix::Normal || alpha < 1.0 || g.isolate();
@@ -566,7 +620,7 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
             None,
             None,
         );
-        render_filtered(scene, g, base, ts, &filters, global_transform, error_handler, ctx, backdrop_draw);
+        render_filtered(scene, g, subtree_base, base, use_abs, ts, &filters, global_transform, error_handler, ctx, backdrop_draw);
         scene.pop_layer();
         return;
     }
@@ -597,7 +651,7 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
         );
     }
 
-    render_filtered(scene, g, base, ts, &filters, global_transform, error_handler, ctx, backdrop_draw);
+    render_filtered(scene, g, subtree_base, base, use_abs, ts, &filters, global_transform, error_handler, ctx, backdrop_draw);
 
     if let Some(clip) = complex_clip {
         apply_clip(scene, clip, ts, layer_rect);
@@ -829,7 +883,9 @@ fn holds_foreign_object(g: &usvg::Group) -> bool {
 fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     scene: &mut S,
     g: &usvg::Group,
+    subtree_base: Affine,
     base: Affine,
+    use_abs: bool,
     ts: Affine,
     filters: &[crate::filter::FilterGraph],
     global_transform: Affine,
@@ -856,7 +912,7 @@ fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     if let Some(draw) = backdrop_draw {
         emit_backdrop_draw(scene, &(draw.0, draw.1, draw.2.clone()));
     }
-    render_group(scene, g, base, global_transform, error_handler, ctx);
+    render_group_space(scene, g, subtree_base, base, use_abs, global_transform, error_handler, ctx);
     if clip.is_some() {
         scene.pop_layer();
     }
@@ -869,6 +925,82 @@ fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
 /// of its clip path's shapes, drawn as the shapes filled with the rectangle's
 /// paint, in order (several only with an opaque colour, whose overlaps then
 /// look as the union's). `false` (nothing drawn) for any other group.
+/// pyro: unwraps single-child plain group wrappers to find a single path (e.g. a `<marker>`'s
+/// viewBox transform group inside its clip group).
+fn single_clippable_path(g: &usvg::Group) -> Option<(Affine, &Path)> {
+    let mut cur = g;
+    let mut ts = Affine::IDENTITY;
+    loop {
+        match cur.children() {
+            [Node::Path(path)] => return Some((ts, path)),
+            [Node::Group(child)]
+                if child.clip_path().is_none()
+                    && child.mask().is_none()
+                    && child.filters().is_empty()
+                    && child.opacity().get() == 1.0
+                    && child.blend_mode() == usvg::BlendMode::Normal
+                    && !child.isolate() =>
+            {
+                ts *= util::to_affine(&child.transform());
+                cur = child;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// pyro: whether every visible leaf path inside `g` has no stroke and lies completely within
+/// `clip_rect` in `clip_ts` space, making the clip layer a geometric no-op (avoids double-AA).
+fn clip_is_redundant(
+    g: &usvg::Group,
+    base: Affine,
+    global_transform: Affine,
+    clip_ts: Affine,
+    clip_rect: Rect,
+) -> bool {
+    if clip_ts.determinant().abs() < 1e-12 {
+        return false;
+    }
+    let to_clip = clip_ts.inverse() * global_transform * base;
+    fn check(group: &usvg::Group, to_clip: Affine, clip_rect: Rect) -> bool {
+        for node in group.children() {
+            match node {
+                Node::Path(path) => {
+                    if !path.is_visible() {
+                        continue;
+                    }
+                    if path.stroke().is_some() {
+                        return false;
+                    }
+                    let bb = path.bounding_box();
+                    let r = Rect::new(bb.left() as f64, bb.top() as f64, bb.right() as f64, bb.bottom() as f64);
+                    let mapped = to_clip.transform_rect_bbox(r);
+                    if mapped.x0 < clip_rect.x0 - 1e-4
+                        || mapped.y0 < clip_rect.y0 - 1e-4
+                        || mapped.x1 > clip_rect.x1 + 1e-4
+                        || mapped.y1 > clip_rect.y1 + 1e-4
+                    {
+                        return false;
+                    }
+                }
+                Node::Group(sub) => {
+                    if !sub.filters().is_empty()
+                        || sub.mask().is_some()
+                        || sub.clip_path().is_some()
+                        || holds_foreign_object(sub)
+                        || !check(sub, to_clip * util::to_affine(&sub.transform()), clip_rect)
+                    {
+                        return false;
+                    }
+                }
+                Node::Text(_) | Node::Image(_) => return false,
+            }
+        }
+        true
+    }
+    check(g, to_clip, clip_rect)
+}
+
 fn fill_clip_shapes<S: PaintScene>(
     scene: &mut S,
     g: &usvg::Group,
@@ -877,7 +1009,7 @@ fn fill_clip_shapes<S: PaintScene>(
     shapes: &[(Fill, Affine, BezPath)],
     ctx: &Ctx,
 ) -> bool {
-    let [Node::Path(path)] = g.children() else {
+    let Some((sub_ts, path)) = single_clippable_path(g) else {
         return false;
     };
     let Some(fill) = path.fill() else {
@@ -900,7 +1032,7 @@ fn fill_clip_shapes<S: PaintScene>(
     {
         return false;
     }
-    let content_ts = global_transform * base * util::to_affine(&path.abs_transform());
+    let content_ts = global_transform * base * sub_ts;
     let [_, b, c, _, _, _] = content_ts.as_coeffs();
     let content = util::to_bez_path(path);
     let Some(rect) = (b == 0.0 && c == 0.0)

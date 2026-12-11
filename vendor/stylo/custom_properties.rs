@@ -77,6 +77,10 @@ pub struct VariableValue {
     /// information when uncomputing a style that needs to be put back into the
     /// cascade.
     pub explicitly_attr_tainted: bool,
+
+    /// Whether this value was authored as whitespace-only without substitutions
+    /// (`--var: ;`), whose computed value serializes as `" "` rather than `""`.
+    pub preserve_whitespace: bool,
 }
 
 trivial_to_computed_value!(VariableValue);
@@ -326,6 +330,8 @@ impl ReferenceFlags {
                 Self::FONT_UNITS => SingleNonCustomReference::FontUnits,
                 Self::LH_UNITS => SingleNonCustomReference::LhUnits,
                 Self::COLOR_SCHEME => SingleNonCustomReference::ColorScheme,
+                Self::ACCENT_COLOR => SingleNonCustomReference::AccentColor,
+                Self::ZOOM => SingleNonCustomReference::Zoom,
                 Self::ROOT_FONT_UNITS
                 | Self::ROOT_LH_UNITS
                 | Self::VAR
@@ -346,6 +352,8 @@ pub enum SingleNonCustomReference {
     FontUnits = 0,
     LhUnits,
     ColorScheme,
+    AccentColor,
+    Zoom,
 }
 
 impl SingleNonCustomReference {
@@ -355,12 +363,14 @@ impl SingleNonCustomReference {
             Self::FontUnits => PrioritaryPropertyId::FontSize,
             Self::LhUnits => PrioritaryPropertyId::LineHeight,
             Self::ColorScheme => PrioritaryPropertyId::ColorScheme,
+            Self::AccentColor => PrioritaryPropertyId::AccentColor,
+            Self::Zoom => PrioritaryPropertyId::Zoom,
         }
     }
 }
 
 /// A map from NonCustomReferenceMap to a T.
-pub struct NonCustomReferenceMap<T>([Option<T>; 3]);
+pub struct NonCustomReferenceMap<T>([Option<T>; 5]);
 
 impl<T> Default for NonCustomReferenceMap<T> {
     fn default() -> Self {
@@ -457,6 +467,7 @@ impl VariableValue {
             url_data: url_data.clone(),
             references: Default::default(),
             explicitly_attr_tainted: false,
+            preserve_whitespace: false,
         }
     }
 
@@ -475,6 +486,7 @@ impl VariableValue {
             last_token_type,
             references: References::default(),
             explicitly_attr_tainted: false,
+            preserve_whitespace: false,
         }
     }
 
@@ -556,6 +568,7 @@ impl VariableValue {
         css.truncate(css.trim_ascii_end().len());
         css.shrink_to_fit();
         references.refs.shrink_to_fit();
+        let preserve_whitespace = css.is_empty() && references.refs.is_empty();
 
         Ok(Self {
             css,
@@ -564,6 +577,7 @@ impl VariableValue {
             last_token_type,
             references,
             explicitly_attr_tainted: false,
+            preserve_whitespace,
         })
     }
 
@@ -647,6 +661,7 @@ impl VariableValue {
             last_token_type: token_type,
             references: Default::default(),
             explicitly_attr_tainted: false,
+            preserve_whitespace: false,
         }
     }
 
@@ -866,7 +881,11 @@ pub fn substitute_references_if_needed_and_apply(
                 .substitution_functions
                 .insert_attr(name, value);
         },
-        SubstitutionFunctionKind::Env | SubstitutionFunctionKind::If | SubstitutionFunctionKind::Inherit => unreachable!("Only var and attr populate the substitution map."),
+        SubstitutionFunctionKind::Env
+        | SubstitutionFunctionKind::If
+        | SubstitutionFunctionKind::Ident
+        | SubstitutionFunctionKind::RandomItem
+        | SubstitutionFunctionKind::Inherit => unreachable!("Only var and attr populate the substitution map."),
     }
     None
 }
