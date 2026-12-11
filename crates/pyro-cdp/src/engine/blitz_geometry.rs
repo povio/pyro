@@ -380,6 +380,11 @@ pub(crate) fn paint_viewport_capture(
     pyro_layout::paint_viewport_capture(&page_dom.dom.borrow(), &page_dom.layout(), background, visited_urls, image_time_ms)
 }
 
+/// The render thread no longer holds the viewport as last painted live: the next one is whole.
+pub(crate) fn forget_live_viewport(page_dom: &pyro_webapi::PageDom) {
+    pyro_layout::forget_live_viewport(&page_dom.layout());
+}
+
 /// Paints the page document's live Blitz document on this thread into a `Send`
 /// display list so `RenderWorker` only rasterizes and encodes it.
 pub(crate) fn cached_page_scene_hash(

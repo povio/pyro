@@ -10013,6 +10013,77 @@ mod screenshot {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A style edit of a small element is a dirty tile of the shared-memory screencast also when
+    /// the page's task end syncs its layout before the frame is painted (a stylesheet with a
+    /// `transition` does: the sync asks for the resources its styles name), and the file then
+    /// holds what a fresh whole frame of the page does.
+    #[test]
+    fn screencast_rgba_style_edit_after_a_task_sync_is_a_dirty_tile() {
+        fn shm_event(h: &mut Harness, method: &str, params: Value, event: &str) -> Value {
+            let seen = h.page_with_events(method, params);
+            match seen.into_iter().find(|m| m["method"] == event) {
+                Some(frame) => frame,
+                None => h.until_event(|m| m["method"] == event),
+            }
+        }
+        let mut h = Harness::new();
+        h.page(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": 300, "height": 200, "deviceScaleFactor": 2, "mobile": false}),
+        );
+        load_html(
+            &mut h,
+            "<!doctype html><style>body{margin:0;background:#fff;font:14px sans-serif}.card{transition:opacity .2s}</style>\
+             <h2 id=t class=card style='margin:10px;width:80px;height:20px;background:#00f'>Title</h2>\
+             <p class=card style='margin:10px'>Some text below the heading that does not change.</p>\
+             <div class=card style='margin:10px;width:200px;height:90px;background:#0a0'></div>",
+        );
+        let dir = std::env::temp_dir().join(format!("pyro-cast-tile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, ht) = (600usize, 400usize);
+        let file = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![0x55u8; 64 + w * ht * 4]).unwrap();
+            path
+        };
+        let path = file("live");
+        let started = |path: &std::path::Path| json!({"format": "rgba", "shm": path.to_str().unwrap(), "minInterval": 0});
+        let first = shm_event(&mut h, "Page.startScreencast", started(&path), "Pyro.screencastFrame");
+        assert_eq!(first["params"]["full"], json!(true), "{first}");
+        let id = first["params"]["sessionId"].as_u64().expect("sessionId");
+        let colors = ["#f00", "#ff0", "#0ff", "#f0f"];
+        // (The restyle count a tile is judged by is the process's: another test's styling at the
+        // same moment makes one frame whole. Edits go on until three were tiles.)
+        let mut tiles = 0;
+        let mut seen_frames = Vec::new();
+        for round in 0..24 {
+            if tiles == 3 {
+                break;
+            }
+            let set = format!("document.getElementById('t').style.background = '{}'", colors[round % colors.len()]);
+            h.page_with_events("Runtime.evaluate", eval_params(&set));
+            let frame = shm_event(&mut h, "Page.screencastFrameAck", json!({"sessionId": id}), "Pyro.screencastFrame");
+            seen_frames.push(frame["params"].to_string());
+            if frame["params"]["full"] == json!(false) {
+                let d: Vec<u64> = frame["params"]["damage"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+                assert!(d[2] * d[3] * 10 < (w * ht) as u64, "round {round}: damage {d:?} is not small");
+                tiles += 1;
+            }
+        }
+        assert_eq!(tiles, 3, "three style edits were dirty tiles: {seen_frames:#?}");
+        // What the file holds equals a fresh whole frame of the same page.
+        let live = std::fs::read(&path).unwrap();
+        h.page("Page.screencastFrameAck", json!({"sessionId": id}));
+        h.page("Page.stopScreencast", json!({}));
+        let fresh_path = file("fresh");
+        let again = shm_event(&mut h, "Page.startScreencast", started(&fresh_path), "Pyro.screencastFrame");
+        assert_eq!(again["params"]["full"], json!(true), "{again}");
+        let fresh = std::fs::read(&fresh_path).unwrap();
+        assert_eq!(live[64..64 + w * ht * 4], fresh[64..64 + w * ht * 4], "the tiles' file and a whole frame differ");
+        h.page("Page.stopScreencast", json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// pyro's `yuv420p` screencast (wright's `recordVideo`): frames of exactly maxWidth x
     /// maxHeight go raw to the client's Unix socket, the page scaled down to fit at the top
     /// left and gray around it; the next frame waits for the client's one-byte ack; no

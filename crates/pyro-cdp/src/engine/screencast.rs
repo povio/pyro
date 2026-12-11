@@ -706,6 +706,16 @@ impl EngineHost {
         let Some(r) = s.rendering.take() else { return };
         s.seen = Some((r.look, r.background));
         let (session, id) = (s.session.clone(), s.id);
+        // A dirty tile with no framebuffer under it (the render thread dropped it when idle, or
+        // another job replaced it): the next frame is painted whole, at once.
+        if matches!(&result, Err(m) if m.contains("live framebuffer cache miss")) {
+            s.seen = None;
+            let pid = s.pid;
+            if let Some(dom) = self.thread.browser.page(pid).and_then(|p| p.main_frame.page_dom.clone()) {
+                super::blitz_geometry::forget_live_viewport(&dom);
+            }
+            return;
+        }
         let (method, params) = match result {
             Ok(ShmWritten::Same) => return,
             Ok(ShmWritten::Frame(f)) => {
