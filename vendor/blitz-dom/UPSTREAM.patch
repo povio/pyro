@@ -90148,7 +90148,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +451,4479 @@
+@@ -143,326 +451,4483 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -90939,11 +90939,55 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
 -    pub fn resolve_deferred_tasks(&mut self) {
 -        let mut deferred_construction_nodes = std::mem::take(&mut self.deferred_construction_nodes);
--
++    /// pyro: whether some element may remember a size (`contain-intrinsic-size: auto` in an axis,
++    /// or `content-visibility: auto`), as of the last style traversal.
++    pub fn has_remembered_size_candidates(&self) -> bool {
++        if !self.cis_auto.is_empty() {
++            return true;
++        }
++        self.nodes.iter().any(|(_, node)| {
++            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
++        })
++    }
+ 
 -        // Deduplicate deferred tasks by node_id to avoid redundant work
 -        deferred_construction_nodes.sort_unstable_by_key(|task| task.node_id);
 -        deferred_construction_nodes.dedup_by_key(|task| task.node_id);
--
++    /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
++    /// it in each logical axis whose `contain-intrinsic-size` lost `auto`, at once (WPT css-sizing
++    /// `contain-intrinsic-size/auto-006`, "Losing cis:auto removes last remembered size
++    /// immediately"); one with `auto` in neither axis, or removed, leaves the set. One not styled
++    /// (in a `display: none` subtree) keeps its sizes: they survive its box (`auto-006`).
++    pub(crate) fn retain_contain_intrinsic_auto(&mut self) {
++        if self.cis_auto.is_empty() {
++            return;
++        }
++        // (As `sticky_nodes`: one lookup per element of the set.)
++        let nodes = &mut self.nodes;
++        self.cis_auto.retain(|&id| {
++            let Some(node) = nodes.get_mut(id) else { return false };
++            // pyro: a disconnected element keeps its sizes until the next rendering update, which
++            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
++            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
++            if !node.flags.is_in_document() {
++                return true;
++            }
++            let Some(styles) = node.primary_styles() else { return true };
++            let (width, height) = contain_intrinsic_auto(&styles);
++            let vertical = styles.writing_mode.is_vertical();
++            drop(styles);
++            let (inline, block) = if vertical { (height, width) } else { (width, height) };
++            let remembered = &mut node.layout_data_mut().remembered_size;
++            if !inline {
++                remembered[0] = None;
++            }
++            if !block {
++                remembered[1] = None;
++            }
++            inline || block
++        });
++    }
+ 
 -        #[cfg(feature = "parallel-construct")]
 -        let iter = deferred_construction_nodes.into_par_iter();
 -        #[cfg(not(feature = "parallel-construct"))]
@@ -90981,61 +91025,6 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 -                        self.viewport.scale(),
 -                        task.node_id,
 -                    );
-+    /// pyro: whether some element may remember a size (`contain-intrinsic-size: auto` in an axis,
-+    /// or `content-visibility: auto`), as of the last style traversal.
-+    pub fn has_remembered_size_candidates(&self) -> bool {
-+        if !self.cis_auto.is_empty() {
-+            return true;
-+        }
-+        self.nodes.iter().any(|(_, node)| {
-+            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
-+        })
-+    }
- 
--                    #[cfg(feature = "parallel-construct")]
--                    {
--                        LAYOUT_CTX.set(Some(layout_ctx));
--                    }
-+    /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
-+    /// it in each logical axis whose `contain-intrinsic-size` lost `auto`, at once (WPT css-sizing
-+    /// `contain-intrinsic-size/auto-006`, "Losing cis:auto removes last remembered size
-+    /// immediately"); one with `auto` in neither axis, or removed, leaves the set. One not styled
-+    /// (in a `display: none` subtree) keeps its sizes: they survive its box (`auto-006`).
-+    pub(crate) fn retain_contain_intrinsic_auto(&mut self) {
-+        if self.cis_auto.is_empty() {
-+            return;
-+        }
-+        // (As `sticky_nodes`: one lookup per element of the set.)
-+        let nodes = &mut self.nodes;
-+        self.cis_auto.retain(|&id| {
-+            let Some(node) = nodes.get_mut(id) else { return false };
-+            // pyro: a disconnected element keeps its sizes until the next rendering update, which
-+            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
-+            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
-+            if !node.flags.is_in_document() {
-+                return true;
-+            }
-+            let Some(styles) = node.primary_styles() else { return true };
-+            let (width, height) = contain_intrinsic_auto(&styles);
-+            let vertical = styles.writing_mode.is_vertical();
-+            drop(styles);
-+            let (inline, block) = if vertical { (height, width) } else { (width, height) };
-+            let remembered = &mut node.layout_data_mut().remembered_size;
-+            if !inline {
-+                remembered[0] = None;
-+            }
-+            if !block {
-+                remembered[1] = None;
-+            }
-+            inline || block
-+        });
-+    }
- 
--                    // If layout doesn't contain any inline boxes, then it is safe to populate the content_widths
--                    // cache during this parallelized stage.
--                    // if layout.layout.inline_boxes().is_empty() {
--                    //     layout.content_widths();
--                    // }
 +    /// pyro: the last remembered sizes (CSS Sizing 4 § 5.1), at a rendering update, after its
 +    /// animation frame callbacks and immediately before its ResizeObserver callbacks (WPT
 +    /// css-sizing `contain-intrinsic-size/auto-008`), never at a layout alone (`auto-006`: sized
@@ -91063,7 +91052,10 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            }
 +        }
 +    }
-+
+ 
+-                    #[cfg(feature = "parallel-construct")]
+-                    {
+-                        LAYOUT_CTX.set(Some(layout_ctx));
 +    /// pyro: the rendering update's ResizeObserver step found this document's layout stale: the
 +    /// sizes are remembered at the end of its next layout (`resolve`), not by laying it out now
 +    /// (an idle page lays nothing out for them).
@@ -91129,7 +91121,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                        .is_some_and(|el| crate::layout::replaced::is_replaced(el) || crate::layout::replaced::is_inline_box(el));
 +                    if display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow && !atomic {
 +                        return work;
-+                    }
+                     }
 +                }
 +            }
 +            at = node.parent;
@@ -91239,7 +91231,12 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        }
 +        forced
 +    }
-+
+ 
+-                    // If layout doesn't contain any inline boxes, then it is safe to populate the content_widths
+-                    // cache during this parallelized stage.
+-                    // if layout.layout.inline_boxes().is_empty() {
+-                    //     layout.content_widths();
+-                    // }
 +    /// pyro: the contents of `hidden` elements a geometry query forced (`force_hidden_contents`)
 +    /// are skipped again before a hit test, which must not find them. Returns whether any were
 +    /// (the caller resolves again). `content-visibility: auto` forcing is kept.
@@ -91521,10 +91518,10 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            for id in &dropped {
 +                queries.remove(id);
 +            }
-         }
++        }
 +        for id in &changed {
 +            self.nodes[*id].set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree());
-+        }
+         }
 +        !changed.is_empty()
 +    }
 +
@@ -91814,13 +91811,13 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            }
 +            let ux = if reversed_scroll.x {
 +                r.x0 >= scrollport.x1 && r.x1 > scrollport.x1
-+            } else {
+             } else {
+-                available_space
 +                r.x1 <= scrollport.x0 && r.x0 < scrollport.x0
 +            };
 +            let uy = if reversed_scroll.y {
 +                r.y0 >= scrollport.y1 && r.y1 > scrollport.y1
-             } else {
--                available_space
++            } else {
 +                r.y1 <= scrollport.y0 && r.y0 < scrollport.y0
 +            };
 +            ux || uy
@@ -91831,7 +91828,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        if let Some(cells_overflow) = self.table_cells_overflow(node_id, scale, resolve_all, contents) {
 +            if let Some(cells_overflow) = cells_overflow {
 +                overflow = overflow.union(cells_overflow);
-             }
++            }
 +        } else if let Some(ref children) = layout_children {
 +            // pyro: a `line-clamp` container clips its floats at its block-end content edge: they
 +            // overflow no further (CSS Overflow 4 § 5.2; WPT css-overflow `line-clamp-with-floats-010`).
@@ -92007,7 +92004,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                if in_columns { self.columns_rect(node_id, child_rect_in_self, scale) } else { child_rect_in_self };
 +            if !is_wholly_unreachable(child_rect_in_self) {
 +                overflow = unite_overflow(overflow, child_rect_in_self);
-+            }
+             }
 +        }
 +        *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
 +        for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {
@@ -92418,7 +92415,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        self.nodes[node_id]
 +            .primary_styles()
 +            .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed)
-     }
++    }
 +
 +    /// pyro: the box of the lines of `node_id`'s inline formatting
 +    /// context or text control (its own coordinates, device px; a scroll
@@ -92610,7 +92607,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            }
 +        };
 +        Some((lines, width > 0.0 || height > 0.0))
-+    }
+     }
 +
 +    /// pyro: brings every box's hit bound (`LayoutData::hit_overflow`)
 +    /// up to date with the last resolve: the boxes the transform passes since
@@ -93056,7 +93053,11 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                return;
 +            }
 +
-+            if damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
++            let never_built = doc.nodes[node_id].layout_children.borrow().is_none();
++            if never_built || damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
++                if never_built {
++                    doc.nodes[node_id].clear_layout_cache();
++                }
 +                //} || flags.contains(NodeFlags::IS_INLINE_ROOT) {
 +
 +                // Deallocate the anonymous blocks created for this node in the
