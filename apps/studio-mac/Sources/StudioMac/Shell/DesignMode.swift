@@ -6,9 +6,11 @@ struct DesignMode: View {
     let studio: StudioModel
     var body: some View {
         HStack(spacing: 0) {
+            LayersView(model: studio).frame(width: 240)
+            Divider().overlay(T.line)
             CanvasView(model: studio)
             Divider().overlay(T.line)
-            Panel(model: studio).frame(width: 300).background(Color(nsColor: .windowBackgroundColor))
+            InspectorPanel(model: studio).frame(width: 330)
         }
     }
 }

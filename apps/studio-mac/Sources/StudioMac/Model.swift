@@ -40,10 +40,30 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     @Published var hoverUs: Double?
 
     private(set) var slots: [FrameSlot] = []
-    private var studio: Studio?
+    private(set) var studio: Studio?
     weak var canvas: CanvasNSView?
     /// Calls into the core block until its browser thread answers: keep them off the main thread.
-    private let commands = DispatchQueue(label: "studio.commands")
+    let commands = DispatchQueue(label: "studio.commands")
+    /// The workspace folder, to show paths short.
+    var rootPath: String?
+    // Inspector state (see Inspector/InspectorModel.swift).
+    /// Everything selected, as paths; the last is the primary one (`selection`).
+    @Published var selectedPaths: [[UInt32]] = []
+    /// The frame the primary selection was made in: the one inspected.
+    @Published var selectionFrame: UInt32?
+    @Published var layers: [LayerInfo] = []
+    @Published var inspection: InspectInfo?
+    @Published var inspectError: String?
+    @Published var layerHover: [UInt32]?
+    @Published var inspectMs: Double?
+    @Published var hoverGuideInfo: String?
+    var layersGeneration: UInt64?
+    var layersBusy = false
+    var inspectBusy = false
+    var inspectAgain = false
+    var optionHeld = false
+    var frameTick = 0
+    let inspecttest: Bool
     private var editStart: CFTimeInterval?
     private var editPending: Set<UInt32> = []
     private var hoverBusy = false
@@ -57,13 +77,14 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     convenience init(arguments: [String]) {
         let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }
-        self.init(url: rest.first ?? "http://127.0.0.1:5301/", selftest: arguments.contains("--selftest"))
+        self.init(url: rest.first ?? "http://127.0.0.1:5301/", selftest: arguments.contains("--selftest"), inspecttest: arguments.contains("--inspecttest"))
     }
 
     /// The shell's canvas: the frames open on `url` and `reload(url:)` points them elsewhere later.
-    init(url: String, selftest: Bool = false) {
+    init(url: String, selftest: Bool = false, inspecttest: Bool = false) {
         self.url = url
         self.selftest = selftest
+        self.inspecttest = inspecttest
         do {
             let studio = try Studio(listener: self)
             self.studio = studio
@@ -86,6 +107,10 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         loadedCount = 0
         status = "Loading \(url)"
         selection = nil
+        selectedPaths = []
+        inspection = nil
+        layers = []
+        layersGeneration = nil
         refreshSelection()
         let ids = slots.map(\.id)
         commands.async { for id in ids { studio.navigate(frame: id, url: url) } }
@@ -115,7 +140,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 editSamples.append(ms)
                 if editSamples.count > 200 { editSamples.removeFirst() }
             }
-            if selection != nil { refreshSelection() }
+            if !selectedPaths.isEmpty { refreshSelection() }
+            frameChanged(info.frame)
         }
     }
 
@@ -126,6 +152,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             if loadedCount == slots.count {
                 status = url
                 if selftest { runSelftest() }
+                if inspecttest { runInspectTest() }
+                refreshLayers(force: true)
             }
         }
     }
@@ -165,6 +193,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             DispatchQueue.main.async { [self] in
                 hoverUs = us
                 canvas?.showHover(frame: frame, hit: hit)
+                updateGuides(frame: frame, hit: hit)
                 hoverBusy = false
                 if let (f, p) = hoverNext {
                     hoverNext = nil
@@ -174,30 +203,30 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         }
     }
 
-    func select(frame: UInt32, at p: CGPoint) {
+    func select(frame: UInt32, at p: CGPoint, extend: Bool = false) {
         guard let studio else { return }
         commands.async { [self] in
             let hit = studio.hitTest(frame: frame, x: p.x, y: p.y)
             DispatchQueue.main.async { [self] in
-                selection = hit
-                refreshSelection()
+                guard let hit else { if !extend { clearSelection() }; return }
+                choose(path: hit.path, frame: frame, extend: extend, hit: hit)
             }
         }
     }
 
-    /// Where the selected element is in every frame (the same element, by its path).
+    /// Where the selected elements are in every frame (the same elements, by their paths).
     func refreshSelection() {
-        guard let studio, let path = selection?.path else {
+        guard let studio, !selectedPaths.isEmpty else {
             canvas?.showSelection([:])
             return
         }
         let ids = slots.map(\.id)
+        let paths = selectedPaths
         commands.async { [self] in
-            var rects: [UInt32: CGRect] = [:]
+            var rects: [UInt32: [CGRect]] = [:]
             for id in ids {
-                if let r = studio.rect(frame: id, path: path) {
-                    rects[id] = CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
-                }
+                let r = studio.rects(frame: id, paths: paths)
+                rects[id] = r.compactMap { $0.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) } }
             }
             DispatchQueue.main.async { [self] in canvas?.showSelection(rects) }
         }
@@ -205,12 +234,13 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     /// Sets a style on the selected element in every frame.
     func setStyle(_ property: String, _ value: String, done: (() -> Void)? = nil) {
-        guard let studio, let path = selection?.path else { return }
+        guard let studio, !selectedPaths.isEmpty else { return }
         let ids = slots.map(\.id)
+        let paths = selectedPaths
         editStart = CACurrentMediaTime()
         editPending = Set(ids)
         commands.async {
-            _ = studio.setStyle(frames: ids, path: path, property: property, value: value)
+            for path in paths { _ = studio.setStyle(frames: ids, path: path, property: property, value: value) }
             if let done { DispatchQueue.main.async(execute: done) }
         }
     }
@@ -237,6 +267,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                         exit(1)
                     }
                     selection = hit
+                    selectedPaths = [hit.path]
                     refreshSelection()
                     print("selftest: editing <\(hit.tag)> class=\"\(hit.classes)\"")
                     editSamples = []

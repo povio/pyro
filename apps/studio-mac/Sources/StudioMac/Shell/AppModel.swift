@@ -441,6 +441,7 @@ final class AppModel: ObservableObject {
         guard k != designKey else { return }
         designKey = k
         if let design { design.reload(url: url) } else { design = StudioModel(url: url) }
+        design?.rootPath = w.path
     }
 
     // MARK: Listener (main actor)

@@ -24,7 +24,7 @@ struct Launch {
         while i < args.count {
             let a = args[i]
             switch a {
-            case "--selftest": spike = true
+            case "--selftest", "--inspecttest": spike = true
             case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--screenshot": screenshot = i + 1 < args.count ? args[i + 1] : nil; i += 1
@@ -53,11 +53,13 @@ struct SpikeRoot: View {
     @StateObject private var model = StudioModel(arguments: CommandLine.arguments)
     var body: some View {
         HStack(spacing: 0) {
+            LayersView(model: model).frame(width: 240)
+            Divider()
             CanvasView(model: model)
             Divider()
-            Panel(model: model).frame(width: 300)
+            InspectorPanel(model: model).frame(width: 330)
         }
-        .frame(minWidth: 1100, minHeight: 700)
+        .frame(minWidth: 1300, minHeight: 760)
     }
 }
 
