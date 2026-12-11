@@ -29,6 +29,8 @@ mod bench {
         updates: Vec<(Instant, FrameUpdate)>,
         /// A checksum of each frame's pixels as read from the mapping (the read is part of the cost).
         sums: Vec<u64>,
+        /// The fork's copy of each frame into the file (inside `FrameUpdate::raster_ms`).
+        copy_ms: Vec<f64>,
     }
 
     #[derive(Clone, Default)]
@@ -49,6 +51,7 @@ mod bench {
             let mut s = self.0 .0.lock().unwrap();
             s.updates.push((Instant::now(), update.clone()));
             s.sums.push(sum);
+            s.copy_ms.push(pyro_studio::remote::last_copy_ms(update.frame));
             self.0 .1.notify_all();
         }
         fn loaded(&self, _frame: FrameId, _ok: bool) {}
@@ -83,8 +86,33 @@ mod bench {
             self.0 .0.lock().unwrap().updates.len()
         }
         /// When `frame`'s first update from `from` on arrived, and the update.
-        fn first(&self, from: usize, frame: FrameId) -> Option<(Instant, FrameUpdate)> {
-            self.0 .0.lock().unwrap().updates[from..].iter().find(|(_, u)| u.frame == frame).cloned()
+        /// (and the fork's copy time of that update, which `raster_ms` has folded in).
+        fn first(&self, from: usize, frame: FrameId) -> Option<(Instant, FrameUpdate, f64)> {
+            let s = self.0 .0.lock().unwrap();
+            let at = s.updates[from..].iter().position(|(_, u)| u.frame == frame)? + from;
+            Some((s.updates[at].0, s.updates[at].1.clone(), s.copy_ms[at]))
+        }
+    }
+
+    /// What the fork spent on each frame, apart: its paint (the browser thread), its raster (the
+    /// render thread) and its copy into the shared file.
+    #[derive(Default)]
+    struct Parts {
+        paint: Vec<f64>,
+        raster: Vec<f64>,
+        copy: Vec<f64>,
+    }
+
+    impl Parts {
+        fn push(&mut self, u: &FrameUpdate, copy: f64) {
+            self.paint.push(u.paint_ms);
+            self.raster.push((u.raster_ms - copy).max(0.0));
+            self.copy.push(copy);
+        }
+        fn print(self) {
+            stats("      in the fork: paint (browser thread)", "ms", self.paint);
+            stats("      in the fork: raster (render thread)", "ms", self.raster);
+            stats("      in the fork: copy into the file", "ms", self.copy);
         }
     }
 
@@ -153,21 +181,21 @@ mod bench {
             println!("\n{state_name}: first open {:.1} ms", ms(t.elapsed()));
             drop(frame);
             for (i, size) in SIZES.iter().enumerate() {
-                let (mut open, mut engine) = (Vec::new(), Vec::new());
+                let (mut open, mut engine) = (Vec::new(), Parts::default());
                 let mut shape = (0, 0);
                 for _ in 0..n {
                     let (f, before, t) = (id(), sink.count(), Instant::now());
                     let frame = server.open(state, f, &spec(&url, i), 0.0, dyn_sink()).expect("open");
                     if sink.wait(Duration::from_secs(20), |s| s.updates[before..].iter().any(|(_, u)| u.frame == f)) {
-                        let (at, u) = sink.first(before, f).unwrap();
+                        let (at, u, copy) = sink.first(before, f).unwrap();
                         open.push(ms(at.duration_since(t)));
-                        engine.push(u.paint_ms + u.raster_ms);
+                        engine.push(&u, copy);
                         shape = (u.width, u.height);
                     }
                     drop(frame);
                 }
                 stats(&format!("  {state_name}: open -> pixels, {} {}x{}", size.0, shape.0, shape.1), "ms", open);
-                stats("      of it paint + raster + copy in the fork", "ms", engine);
+                engine.print();
             }
             // The canvas's case: one State opened in three frames at once.
             let mut all = Vec::new();
@@ -203,8 +231,17 @@ mod bench {
         let frames: Vec<RemoteFrame> =
             (0..3).map(|i| server.open(edit_state, ids[i], &spec(&url, i), 0.0, dyn_sink()).expect("open")).collect();
         sink.settle(Duration::from_millis(300), Duration::from_secs(10));
+        // PAUSE=1: the app's infinite animations (the overview's pulsing status icons) off, as in a
+        // design tool's idle page; a page with an animation running is painted whole every frame.
+        if std::env::var_os("PAUSE").is_some() {
+            let off = "document.head.appendChild(Object.assign(document.createElement('style'), { textContent: '*, *::before, *::after { animation: none !important }' })); document.getAnimations().length";
+            for (i, frame) in frames.iter().enumerate() {
+                println!("{}animations left after PAUSE, {}: {:?}", if i == 0 { "\n" } else { "" }, SIZES[i].0, frame.eval(off));
+            }
+            sink.settle(Duration::from_millis(300), Duration::from_secs(5));
+        }
         // The edit's target: the first heading in view (an <h1> when the State has one).
-        let pick = "(() => { const h = [...document.querySelectorAll('h1,h2,h3,[role=heading]')].find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.bottom > 0 && r.top < innerHeight; }); window.__edit = h; return h ? `<${h.localName}> \"${h.textContent.slice(0, 40)}\" ${JSON.stringify(h.getBoundingClientRect())}` : null })()";
+        let pick = "(() => { const h = [...document.querySelectorAll('h1,h2,h3,[role=heading]')].find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.bottom > 0 && r.top < innerHeight; }); window.__edit = h; return h ? `<${h.localName}> \"${h.textContent.slice(0, 40)}\" ${JSON.stringify(h.getBoundingClientRect())} page ${innerWidth}x${document.documentElement.scrollHeight}, ${document.getElementsByTagName('*').length} elements` : null })()";
         for (i, frame) in frames.iter().enumerate() {
             println!("{}style edit target, {}: {:?}", if i == 0 { "\n" } else { "" }, SIZES[i].0, frame.eval(pick));
         }
@@ -221,7 +258,7 @@ mod bench {
             }
         };
         for (i, size) in SIZES.iter().enumerate() {
-            let (mut to_pixels, mut engine, mut area) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut to_pixels, mut engine, mut area) = (Vec::new(), Parts::default(), Vec::new());
             let (mut tiles, mut fulls) = (0, 0);
             for round in 0..n.max(40) {
                 let (before, t) = (sink.count(), Instant::now());
@@ -230,9 +267,9 @@ mod bench {
                     println!("round {round}: no pixels in 5 s");
                     continue;
                 }
-                let (at, u) = sink.first(before, ids[i]).unwrap();
+                let (at, u, copy) = sink.first(before, ids[i]).unwrap();
                 to_pixels.push(ms(at.duration_since(t)));
-                engine.push(u.paint_ms + u.raster_ms);
+                engine.push(&u, copy);
                 area.push(f64::from(u.damage.2) * f64::from(u.damage.3) * 100.0 / (f64::from(u.width) * f64::from(u.height)));
                 if u.full {
                     fulls += 1;
@@ -242,7 +279,7 @@ mod bench {
                 sink.settle(Duration::from_millis(15), Duration::from_millis(200));
             }
             stats(&format!("  edit -> pixels, {} ({tiles} dirty tiles, {fulls} full)", size.0), "ms", to_pixels);
-            stats("      of it paint + raster + copy in the fork", "ms", engine);
+            engine.print();
             stats("      damage, share of the frame", "% ", area);
         }
         let (mut all3, mut tiles, mut fulls) = (Vec::new(), 0, 0);
@@ -262,20 +299,22 @@ mod bench {
                 continue;
             }
             let firsts: Vec<_> = ids.iter().map(|f| sink.first(before, *f).unwrap()).collect();
-            all3.push(ms(firsts.iter().map(|(at, _)| *at).max().unwrap().duration_since(t)));
-            fulls += firsts.iter().filter(|(_, u)| u.full).count();
-            tiles += firsts.iter().filter(|(_, u)| !u.full).count();
+            all3.push(ms(firsts.iter().map(|(at, _, _)| *at).max().unwrap().duration_since(t)));
+            fulls += firsts.iter().filter(|(_, u, _)| u.full).count();
+            tiles += firsts.iter().filter(|(_, u, _)| !u.full).count();
             sink.settle(Duration::from_millis(15), Duration::from_millis(200));
         }
         stats(&format!("  edit -> pixels on all 3 frames ({tiles} dirty tiles, {fulls} full)"), "ms", all3);
 
         // 3. Frames per second while the page changes every frame (desktop, 2560x1800).
+        // (The colours are rgb(): a CSSOM write of hsl() keeps the specified value apart from the
+        // `style` attribute, which is not a change a dirty tile applies: that frame is whole.)
         // (a) The client changes the page, waits for the pixels, changes it again.
         for (what, script) in [
-            ("a heading's background", "window.__edit.style.backgroundColor = `hsl(${N} 80% 50%)`; 1"),
-            ("the whole viewport (root background)", "document.documentElement.style.backgroundColor = `hsl(${N} 80% 50%)`; document.body.style.backgroundColor = 'transparent'; 1"),
+            ("a heading's background", "window.__edit.style.backgroundColor = `rgb(${N % 256}, 120, 200)`; 1"),
+            ("the whole viewport (root background)", "document.documentElement.style.backgroundColor = `rgb(${N % 256}, 120, 200)`; document.body.style.backgroundColor = 'transparent'; 1"),
         ] {
-            let (mut per_frame, mut engine) = (Vec::new(), Vec::new());
+            let (mut per_frame, mut engine) = (Vec::new(), Parts::default());
             let (mut tiles, mut fulls) = (0, 0);
             let started = Instant::now();
             let mut round = 0;
@@ -286,9 +325,9 @@ mod bench {
                 if !sink.wait(Duration::from_secs(5), |s| s.updates[before..].iter().any(|(_, u)| u.frame == ids[2])) {
                     continue;
                 }
-                let (at, u) = sink.first(before, ids[2]).unwrap();
+                let (at, u, copy) = sink.first(before, ids[2]).unwrap();
                 per_frame.push(ms(at.duration_since(t)));
-                engine.push(u.paint_ms + u.raster_ms);
+                engine.push(&u, copy);
                 if u.full {
                     fulls += 1;
                 } else {
@@ -298,13 +337,13 @@ mod bench {
             let fps = per_frame.len() as f64 / started.elapsed().as_secs_f64();
             println!("\nchanging {what} every frame, client-driven: {fps:.0} frames/s ({tiles} dirty tiles, {fulls} full)");
             stats("  change -> pixels", "ms", per_frame);
-            stats("      of it paint + raster + copy in the fork", "ms", engine);
+            engine.print();
             sink.settle(Duration::from_millis(50), Duration::from_millis(500));
         }
         // (b) The page changes itself on a timer; frames come as fast as they are acked.
         for (what, target) in [("a heading's background", "window.__edit"), ("the whole viewport", "document.documentElement")] {
             let start = format!(
-                "window.__n = 0; window.__t = setInterval(() => {{ {target}.style.backgroundColor = `hsl(${{++window.__n * 7 % 360}} 80% 50%)` }}, 1); 1"
+                "window.__n = 0; window.__t = setInterval(() => {{ {target}.style.backgroundColor = `rgb(${{++window.__n * 7 % 256}}, 120, 200)` }}, 1); 1"
             );
             frames[2].eval(&start).expect("start");
             std::thread::sleep(Duration::from_millis(200));
@@ -314,7 +353,16 @@ mod bench {
             let (count, engine, tiles) = {
                 let s = sink.0 .0.lock().unwrap();
                 let mine: Vec<&FrameUpdate> = s.updates[before..].iter().map(|(_, u)| u).filter(|u| u.frame == ids[2]).collect();
-                let engine: Vec<f64> = mine.iter().map(|u| u.paint_ms + u.raster_ms).collect();
+                let mut engine = Parts::default();
+                let copies: Vec<f64> = s.updates[before..]
+                    .iter()
+                    .zip(&s.copy_ms[before..])
+                    .filter(|((_, u), _)| u.frame == ids[2])
+                    .map(|(_, c)| *c)
+                    .collect();
+                for (u, c) in mine.iter().zip(copies) {
+                    engine.push(u, c);
+                }
                 (mine.len(), engine, mine.iter().filter(|u| !u.full).count())
             };
             let ticks = frames[2].eval("clearInterval(window.__t); window.__n").ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -323,7 +371,7 @@ mod bench {
                 count as f64 / took,
                 ticks / (took + 0.2)
             );
-            stats("      paint + raster + copy in the fork", "ms", engine);
+            engine.print();
             sink.settle(Duration::from_millis(50), Duration::from_millis(500));
         }
         drop(frames);

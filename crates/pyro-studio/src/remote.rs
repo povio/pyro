@@ -26,6 +26,15 @@ use serde_json::{json, Value};
 
 use crate::engine::{FrameId, FrameSpec, FrameUpdate, Mouse, Sink};
 
+/// The fork's `copyMs` of each frame's latest event (`FrameUpdate::raster_ms` has it folded in).
+static LAST_COPY_MS: std::sync::LazyLock<Mutex<HashMap<FrameId, f64>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// The time the fork spent copying `frame`'s latest update into the shared file; call it from
+/// `Sink::frame`, which runs right after it is recorded.
+pub fn last_copy_ms(frame: FrameId) -> f64 {
+    LAST_COPY_MS.lock().unwrap().get(&frame).copied().unwrap_or(0.0)
+}
+
 /// The shared file's header (`crates/pyro-cdp/src/engine/screencast.rs`, `SHM_MAGIC`).
 const SHM_MAGIC: &[u8; 4] = b"PYSF";
 const SHM_HEADER: usize = 64;
@@ -299,6 +308,7 @@ impl Server {
             match message["method"].as_str() {
                 Some("Pyro.screencastFrame") => {
                     if let Some((update, pixels)) = reader_map.frame(frame, p) {
+                        LAST_COPY_MS.lock().unwrap().insert(frame, p["copyMs"].as_f64().unwrap_or(0.0));
                         let since = reader_cause.lock().unwrap().take().map(|t| t.elapsed());
                         let since_cause_ms = since.filter(|d| *d <= CAUSE_EXPIRES).map(|d| d.as_secs_f64() * 1000.0);
                         sink.frame(&FrameUpdate { since_cause_ms, ..update }, pixels);
