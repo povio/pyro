@@ -288,6 +288,7 @@
         else d[f] = i[f] === undefined ? '' : String_(i[f]);
       }
       weakMapSet(violationData, this, d);
+      defineProperty(this, symbolToStringTag, { __proto__: null, value: 'SecurityPolicyViolationEvent', configurable: true });
     }
   }
   for (let n = 0; n < violationFields.length; n++) {
