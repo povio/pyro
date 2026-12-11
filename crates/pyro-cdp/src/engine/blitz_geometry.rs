@@ -26,8 +26,16 @@ use pyro_render::Fetcher;
 pub(crate) use pyro_layout::{set_fork_template, take_stats};
 
 /// Network fetches for layouts still in flight, by the document whose geometry made them (its
-/// client): a PDF waits for its own document's, never another page's.
-static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> = std::sync::Mutex::new(None);
+/// client): a PDF waits for its own document's, never another page's. A client is
+/// `frame#loader`, unique within one browser's page and not within the process (every browser
+/// of a process counts its frames from the same start), so it is scoped by the page's bodies.
+type FlightKey = (usize, String);
+static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashMap<FlightKey, usize>>> = std::sync::Mutex::new(None);
+
+/// The store a page's layout fetches go to, as the scope of its clients in [`IN_FLIGHT`].
+fn flight_scope(bodies: &Arc<SubresourceBodies>) -> usize {
+    Arc::as_ptr(bodies) as usize
+}
 
 /// A `printToPDF` waits for its document's fetches in flight: the last one to finish calls the
 /// wakers waiting for that document (from the network thread). Every waiting PDF keeps its own.
@@ -58,8 +66,8 @@ struct InFlight {
     generation: u64,
     bodies: Arc<SubresourceBodies>,
     key: LayoutBodyKey,
-    /// The document whose geometry made it (counted under it).
-    owner: String,
+    /// The document whose geometry made it (counted under it), in its page's scope.
+    owner: FlightKey,
 }
 
 impl Drop for InFlight {
@@ -157,6 +165,7 @@ impl LocalFiles {
             return None;
         };
         let owner = loader.document();
+        let owner = (flight_scope(&bodies), owner);
         {
             let mut counts = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *counts.get_or_insert_with(Default::default).entry(owner.clone()).or_insert(0) += 1;
@@ -345,8 +354,9 @@ fn wake_pdfs(document: &str) {
 
 /// Whether `document`'s layout sub-resources are still being fetched (a PDF of it printed now
 /// would lack them).
-pub(crate) fn fetching(document: &str) -> bool {
-    IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|c| c.contains_key(document))
+pub(crate) fn fetching(bodies: &Arc<SubresourceBodies>, document: &str) -> bool {
+    let key = (flight_scope(bodies), document.to_owned());
+    IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|c| c.contains_key(&key))
 }
 
 /// pyro: parks `wake` (a PDF of `document`) until a layout fetch ends (any: one of a frame's

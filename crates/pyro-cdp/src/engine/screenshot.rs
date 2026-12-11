@@ -1546,11 +1546,14 @@ impl EngineHost {
     /// fetch of the page's documents (a frame's too) pending in their layout bodies, whichever
     /// geometry made it (a frame's own one may have, and the page's then only waits on it).
     fn pdf_fetching(&self, pid: PageId) -> bool {
-        if super::blitz_geometry::fetching(&self.pdf_document(pid)) || self.thread.browser.content_loading(pid) {
+        let browser = &self.thread.browser;
+        let bodies = browser.layout_bodies(pid);
+        if bodies.as_ref().is_some_and(|b| super::blitz_geometry::fetching(b, &self.pdf_document(pid)))
+            || browser.content_loading(pid)
+        {
             return true;
         }
-        let browser = &self.thread.browser;
-        let Some(bodies) = browser.layout_bodies(pid) else { return false };
+        let Some(bodies) = bodies else { return false };
         browser.document_images(pid).keys().any(|client| bodies.any_pending(client, |_| true))
     }
 
