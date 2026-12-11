@@ -198,8 +198,10 @@ mod bench {
 
         // 2. A style edit -> pixels: three frames of the derived State, kept open.
         let ids = [id(), id(), id()];
+        // EDIT_STATE=base: the edits on the base State (nothing clicked, so nothing hovered).
+        let edit_state = if std::env::var("EDIT_STATE").as_deref() == Ok("base") { base } else { derived };
         let frames: Vec<RemoteFrame> =
-            (0..3).map(|i| server.open(derived, ids[i], &spec(&url, i), 0.0, dyn_sink()).expect("open")).collect();
+            (0..3).map(|i| server.open(edit_state, ids[i], &spec(&url, i), 0.0, dyn_sink()).expect("open")).collect();
         sink.settle(Duration::from_millis(300), Duration::from_secs(10));
         // The edit's target: the first heading in view (an <h1> when the State has one).
         let pick = "(() => { const h = [...document.querySelectorAll('h1,h2,h3,[role=heading]')].find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.bottom > 0 && r.top < innerHeight; }); window.__edit = h; return h ? `<${h.localName}> \"${h.textContent.slice(0, 40)}\" ${JSON.stringify(h.getBoundingClientRect())}` : null })()";
