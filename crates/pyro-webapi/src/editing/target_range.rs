@@ -493,21 +493,48 @@ pub(super) fn deletion_plan(
                     || in_text_only_element(dom, to.0)
                     || cell(dom, host, from.0) != cell(dom, host, to.0)))
         {
-            let br_target = if backward && cell(dom, host, from.0) != cell(dom, host, to.0) && cell(dom, host, to.0).is_some() {
-                if local(dom, from.0) == "br" && editing_host(dom, from.0) == Some(host) {
-                    dom.parent(from.0).ok().flatten().zip(dom.index_in_parent(from.0).ok()).map(|(bp, bi)| (bp, bi, from.0))
-                } else if !is_text(dom, from.0) && from.1 > 0 {
-                    dom.child_at(from.0, from.1 - 1).ok().flatten()
-                        .filter(|&c| local(dom, c) == "br" && editing_host(dom, c) == Some(host))
-                        .map(|c| (from.0, from.1 - 1, c))
+            let br_target = if cell(dom, host, from.0) != cell(dom, host, to.0) {
+                if backward && cell(dom, host, to.0).is_some() {
+                    if local(dom, from.0) == "br" && editing_host(dom, from.0) == Some(host) {
+                        dom.parent(from.0).ok().flatten().zip(dom.index_in_parent(from.0).ok()).map(|(bp, bi)| (bp, bi, from.0))
+                    } else if !is_text(dom, from.0) && from.1 > 0 {
+                        dom.child_at(from.0, from.1 - 1).ok().flatten()
+                            .filter(|&c| local(dom, c) == "br" && editing_host(dom, c) == Some(host))
+                            .map(|c| (from.0, from.1 - 1, c))
+                    } else {
+                        None
+                    }
+                } else if !backward {
+                    let next_br = if !is_text(dom, p.0) {
+                        dom.child_at(p.0, p.1).ok().flatten()
+                    } else if p.1 == len(dom, p.0) {
+                        let mut cur = p.0;
+                        loop {
+                            if let Ok(Some(sib)) = dom.next_sibling(cur) {
+                                break Some(sib);
+                            }
+                            let Some(par) = dom.parent(cur).ok().flatten() else { break None };
+                            if par == host || is_block(dom, par) { break None; }
+                            cur = par;
+                        }
+                    } else {
+                        None
+                    };
+                    next_br
+                        .filter(|&c| {
+                            local(dom, c) == "br"
+                                && editing_host(dom, c) == Some(host)
+                                && dom.next_sibling(c).ok().flatten().is_none_or(|n| is_layout_block(page, dom, n))
+                        })
+                        .and_then(|c| dom.parent(c).ok().flatten().zip(dom.index_in_parent(c).ok()).map(|(bp, bi)| (bp, bi, c)))
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if let Some((bp, bi, br)) = br_target.filter(|&(bp, _, br)| {
-                (bp == host || matches!(local(dom, bp).as_str(), "td" | "th"))
+            if let Some((bp, bi, _br)) = br_target.filter(|&(bp, _, br)| {
+                (bp == host || matches!(local(dom, bp).as_str(), "td" | "th") || (!backward && is_block(dom, bp)))
                     && dom
                         .prev_sibling(br)
                         .ok()

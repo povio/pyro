@@ -967,6 +967,8 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, increase: bool) {
             }
         }
         editing::input_event(page, host, "input", input_type, None, false);
+    } else {
+        editing::input_event(page, host, "input", input_type, None, false);
     }
 }
 

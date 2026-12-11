@@ -1737,6 +1737,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
         "inserthtml" => editing::insert_html(page, host, value, "insertHTML"),
         "insertimage" | "inserthorizontalrule" => {
             if cmd == "insertimage" && value.is_empty() {
+                editing::input_event(page, host, "input", "", None, false);
                 return false;
             }
             // Record the original selection and content only if insertion
@@ -1757,6 +1758,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
         }
         "createlink" => {
             if value.is_empty() {
+                editing::input_event(page, host, "input", "insertLink", None, false);
                 return false;
             }
             format_inline(page, host, "a", &[], "insertLink", Some(value));
@@ -1777,6 +1779,7 @@ fn exec_host_command_inner(page: &Rc<PageDom>, host: NodeId, cmd: String, value:
         "formatblock" => {
             let tag = value.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
             if tag == "dl" || !FORMAT_BLOCKS.contains(&tag.as_str()) {
+                editing::input_event(page, host, "input", "formatBlock", None, false);
                 return false;
             }
             return format_block(page, host, &tag);

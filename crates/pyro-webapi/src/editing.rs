@@ -1166,6 +1166,17 @@ fn delete_range_with_merging_in(
                     branch = parent;
                 }
                 let mut next = dom.next_sibling(branch).ok().flatten();
+                if orig_start != orig_end
+                    && next.is_some_and(|n| {
+                        !page.map_or_else(|| is_block(dom, n), |p| is_layout_block(p, dom, n)) && is_editable(dom, n)
+                    })
+                {
+                    if let Some(br) = dom.last_child(start_block).ok().flatten().filter(|&b| {
+                        local(dom, b) == "br" && dom.prev_sibling(b).ok().flatten().is_some()
+                    }) {
+                        let _ = dom.remove_child(start_block, br);
+                    }
+                }
                 while let Some(child) = next {
                     let is_blk = page.map_or_else(|| is_block(dom, child), |p| is_layout_block(p, dom, child));
                     if is_blk || !is_editable(dom, child) { break; }
@@ -1282,6 +1293,13 @@ fn delete_range_with_merging_in(
                                 !blk && (dom.node_type(next).ok() == Some(NodeType::Element)
                                     || (is_text(dom, next) && len(dom, next) > 0))
                             });
+                    if orig_start != orig_end && before.is_none() && !kids.is_empty() {
+                        if let Some(br) = dom.last_child(start_block).ok().flatten().filter(|&b| {
+                            local(dom, b) == "br" && dom.prev_sibling(b).ok().flatten().is_some()
+                        }) {
+                            let _ = dom.remove_child(start_block, br);
+                        }
+                    }
                     for k in kids {
                         let _ = dom.insert_before(start_block, k, before);
                     }
@@ -2552,9 +2570,79 @@ fn delete_content(
         start
     } else if layout_block_of(page, dom, from.0, host) == layout_block_of(page, dom, to.0, host) {
         delete_range_in(page, dom, host, from, to, true)
+    } else if backward {
+        backward_join_list_items(page, dom, host, from, to)
+            .or_else(|| merge_blocks(page, dom, host, from, to))
+            .unwrap_or(start)
     } else {
         merge_blocks(page, dom, host, from, to).unwrap_or(start)
     }
+}
+
+fn backward_join_list_items(
+    page: &PageDom,
+    dom: &mut Dom,
+    host: NodeId,
+    from: Point,
+    to: Point,
+) -> Option<Point> {
+    let from_block = block_of(dom, from.0, host);
+    let to_block = block_of(dom, to.0, host);
+    let is_item = |n| matches!(local(dom, n).as_str(), "li" | "dt" | "dd");
+    // e.g. <ol><li>foo<li><p>[]bar</ol> or <ol><li><p>foo<li><p>[]bar</ol>
+    if !is_item(to_block) {
+        let to_item = dom.parent_element(to_block).ok()??;
+        if is_item(to_item)
+            && dom.first_child(to_item).ok()? == Some(to_block)
+            && dom.prev_sibling(to_item).ok()? == Some(
+                if is_item(from_block) { from_block } else { dom.parent_element(from_block).ok()?? },
+            )
+        {
+            let prev_item = dom.prev_sibling(to_item).ok()??;
+            let kids: Vec<NodeId> = dom.children(to_item).map(|c| c.collect()).unwrap_or_default();
+            for k in kids {
+                let _ = dom.append_child(prev_item, k);
+            }
+            let _ = dom.remove_node(to_item);
+            return Some(deep_forward(dom, (to_block, 0)));
+        }
+        return None;
+    }
+    // e.g. <ol><li>foo<li>[]bar</ol> or <dl><dt>foo<dd>[]bar</dl>
+    if !is_item(from_block) || dom.next_sibling(from_block).ok()? != Some(to_block) {
+        return None;
+    }
+    let parent = dom.parent_element(from_block).ok()??;
+    if dom.parent_element(to_block).ok()? != Some(parent)
+        || !matches!(local(dom, parent).as_str(), "ol" | "ul" | "menu" | "dl")
+    {
+        return None;
+    }
+    let last_rendered = dom
+        .children(from_block)
+        .ok()?
+        .filter(|&n| !(is_text(dom, n) && len(dom, n) == 0))
+        .last();
+    let first_rendered = dom
+        .children(to_block)
+        .ok()?
+        .find(|&n| !(is_text(dom, n) && len(dom, n) == 0));
+    if last_rendered.is_some_and(|n| local(dom, n) == "br" || is_block(dom, n))
+        || first_rendered.is_none()
+        || first_rendered.is_some_and(|n| is_block(dom, n))
+    {
+        return None;
+    }
+    let old_count = dom.child_count(from_block).ok()?;
+    merge_blocks(page, dom, host, from, to)?;
+    if let Ok(doc) = dom.node_document(from_block) {
+        if let Ok(br) = dom.create_element(doc, "br") {
+            let ref_child = dom.child_at(from_block, old_count).ok().flatten();
+            let _ = dom.insert_before(from_block, br, ref_child);
+            return Some(deep_forward(dom, (from_block, old_count + 1)));
+        }
+    }
+    None
 }
 
 /// If a range deletion leaves a list item containing only collapsible
@@ -3451,6 +3539,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         && first != host
         && (dom.parent(first).ok()? == dom.parent(second).ok()?
             || (!matches!(local(dom, first).as_str(), "li" | "dt" | "dd" | "td" | "th")
+                && !matches!(local(dom, second).as_str(), "li" | "dt" | "dd")
                 && !dom.contains(first, second).unwrap_or(false)))
         && editable_edge(dom, (second, 0), true) == editable_edge(dom, to, true)
     {
@@ -3584,7 +3673,7 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                     .zip(dom.index_in_parent(n).ok())
                     .is_some_and(|(parent, idx)| {
                         crate::range::compare_boundary_points_dom(dom, from, (parent, idx)) <= 0
-                            || (local(dom, first) != "li"
+                            || ((local(dom, first) != "li" || local(dom, second) != "li")
                                 && crate::range::compare_boundary_points_dom(dom, from, (parent, idx + 1)) == 0)
                     }))
     });

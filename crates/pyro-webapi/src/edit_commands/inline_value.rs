@@ -773,7 +773,10 @@ fn reapply_highlight(page: &Rc<PageDom>, host: NodeId, start: Point, end: Point,
 pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -> bool {
     let Some((start, end)) = editing::selection_range(page) else { return false };
     let Some(fmt) = Format::parse(kind, value) else {
-        if !matches!(kind, Kind::Foreground | Kind::Background) { return false; }
+        if !matches!(kind, Kind::Foreground | Kind::Background) {
+            editing::input_event(page, host, "input", kind.input_type(), Some(value), false);
+            return false;
+        }
         let lower = value.trim().to_ascii_lowercase();
         if lower == "currentcolor" {
             if start != end {
