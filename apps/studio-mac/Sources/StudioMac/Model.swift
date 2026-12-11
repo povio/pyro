@@ -50,6 +50,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     private var hoverNext: (UInt32, CGPoint)?
     private var loadedCount = 0
     private let selftest: Bool
+    /// Self-test: each frame's updates in order, F a full repaint and t a dirty tile.
+    private var seq: [UInt32: String] = [:]
     let url: String
 
     init(arguments: [String]) {
@@ -82,6 +84,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             var s = stats[info.frame] ?? FrameStats()
             s.frames += 1
             s.full += info.full ? 1 : 0
+            if selftest { seq[info.frame, default: ""] += info.full ? "F" : "t" }
             s.paintMs = info.paintMs
             s.rasterMs = info.rasterMs
             s.copyMs = info.copyMs
@@ -236,6 +239,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             print(String(format: "selftest: style edit -> all %d frames on the main thread: n=%d p50 %.1f ms  p95 %.1f ms  max %.1f ms", slots.count, v.count, v[v.count / 2], v[min(v.count - 1, v.count * 95 / 100)], v[v.count - 1]))
             for s in slots {
                 if let st = stats[s.id] {
+                    print("selftest:   \(s.name) updates: \(seq[s.id] ?? "")")
                     print(String(format: "selftest:   %@: %d frames (%d full), last paint %.1f ms, raster %.1f ms, copy to surface %.1f ms", s.name, st.frames, st.full, st.paintMs, st.rasterMs, st.copyMs))
                 }
             }

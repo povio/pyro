@@ -196,6 +196,16 @@ fn main() {
         all3.push(last.duration_since(t).as_secs_f64() * 1000.0);
         drop(s);
         sink.settle(Duration::from_millis(30), Duration::from_millis(300));
+        // As the app does for its selection outline: where the element is now, in every frame.
+        if std::env::var_os("RECT").is_some() {
+            for &f in &frames {
+                let _ = engine.rect(f, target.path.clone());
+            }
+        }
+        // As a person edits: with a pause between two edits (`GAP_MS`).
+        if let Some(gap) = std::env::var("GAP_MS").ok().and_then(|s| s.parse().ok()) {
+            std::thread::sleep(Duration::from_millis(gap));
+        }
     }
     println!("style edit: {tiles} dirty-tile frames, {fulls} full frames");
     // Dirty tiles against a full repaint of the same state (a resize by a pixel and back).
