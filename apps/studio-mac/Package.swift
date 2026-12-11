@@ -7,6 +7,10 @@ let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let lib = ProcessInfo.processInfo.environment["PYRO_STUDIO_LIB"]
     ?? here.appendingPathComponent("../../target/test-fast").standardized.path
 
+// SwiftUI's @State is a macro. The command line tools do not carry its plugin; Xcode does, so point there when it is installed.
+let swiftUIPlugins = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+let pluginFlags: [String] = FileManager.default.fileExists(atPath: swiftUIPlugins + "/libSwiftUIMacros.dylib") ? ["-plugin-path", swiftUIPlugins] : []
+
 let package = Package(
     name: "StudioMac",
     platforms: [.macOS(.v14)],
@@ -17,6 +21,7 @@ let package = Package(
             name: "StudioMac",
             dependencies: ["pyro_studioFFI"],
             path: "Sources/StudioMac",
+            swiftSettings: pluginFlags.isEmpty ? [] : [.unsafeFlags(pluginFlags)],
             linkerSettings: [.unsafeFlags(["-L", lib, "-lpyro_studio", "-Xlinker", "-rpath", "-Xlinker", lib])]
         ),
     ]

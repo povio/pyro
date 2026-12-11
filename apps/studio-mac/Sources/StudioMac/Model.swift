@@ -50,14 +50,20 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     private var hoverNext: (UInt32, CGPoint)?
     private var loadedCount = 0
     private let selftest: Bool
+    @Published var needsInput = false
     /// Self-test: each frame's updates in order, F a full repaint and t a dirty tile.
     private var seq: [UInt32: String] = [:]
-    let url: String
+    private(set) var url: String
 
-    init(arguments: [String]) {
+    convenience init(arguments: [String]) {
         let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }
-        url = rest.first ?? "http://127.0.0.1:5301/"
-        selftest = arguments.contains("--selftest")
+        self.init(url: rest.first ?? "http://127.0.0.1:5301/", selftest: arguments.contains("--selftest"))
+    }
+
+    /// The shell's canvas: the frames open on `url` and `reload(url:)` points them elsewhere later.
+    init(url: String, selftest: Bool = false) {
+        self.url = url
+        self.selftest = selftest
         do {
             let studio = try Studio(listener: self)
             self.studio = studio
@@ -71,6 +77,18 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         } catch {
             status = "The engine did not start: \(error)"
         }
+    }
+
+    /// The frames load another page (another workspace, or the same one's dev server on a new port).
+    func reload(url: String) {
+        guard let studio else { return }
+        self.url = url
+        loadedCount = 0
+        status = "Loading \(url)"
+        selection = nil
+        refreshSelection()
+        let ids = slots.map(\.id)
+        commands.async { for id in ids { studio.navigate(frame: id, url: url) } }
     }
 
     // MARK: FrameListener (browser thread)

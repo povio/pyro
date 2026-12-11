@@ -10,19 +10,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
+/// What the command line asks for. `StudioMac <url>` and `--selftest` are the phase-1 spike (one canvas on one
+/// URL); `--shelltest <repo>` drives the shell without clicks; no arguments is the app.
+struct Launch {
+    var spike = false
+    var shelltest: String?
+    var dataDir: String?
+    var screenshot: String?
+
+    init(_ args: [String]) {
+        var positional = false
+        var i = 1
+        while i < args.count {
+            let a = args[i]
+            switch a {
+            case "--selftest": spike = true
+            case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
+            case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
+            case "--screenshot": screenshot = i + 1 < args.count ? args[i + 1] : nil; i += 1
+            default: if !a.hasPrefix("-") { positional = true }
+            }
+            i += 1
+        }
+        if positional { spike = true }
+    }
+}
+
 @main
 struct StudioApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject private var model = StudioModel(arguments: CommandLine.arguments)
+    private let launch = Launch(CommandLine.arguments)
 
     var body: some Scene {
-        WindowGroup("Pyro Studio: engine spike") {
-            HStack(spacing: 0) {
-                CanvasView(model: model)
-                Divider()
-                Panel(model: model).frame(width: 300)
-            }
-            .frame(minWidth: 1100, minHeight: 700)
+        WindowGroup(launch.spike ? "Pyro Studio: engine spike" : "Pyro Studio") {
+            if launch.spike { SpikeRoot() } else { ShellHost(launch: launch) }
         }
+    }
+}
+
+/// The phase-1 window, as it was.
+struct SpikeRoot: View {
+    @StateObject private var model = StudioModel(arguments: CommandLine.arguments)
+    var body: some View {
+        HStack(spacing: 0) {
+            CanvasView(model: model)
+            Divider()
+            Panel(model: model).frame(width: 300)
+        }
+        .frame(minWidth: 1100, minHeight: 700)
+    }
+}
+
+struct ShellHost: View {
+    let launch: Launch
+    @StateObject private var model: AppModel
+
+    init(launch: Launch) {
+        self.launch = launch
+        _model = StateObject(wrappedValue: AppModel(dataDir: launch.dataDir))
+    }
+
+    var body: some View {
+        ShellRoot(model: model)
+            .task {
+                if let repo = launch.shelltest { await ShellTest(model: model, repo: repo, screenshot: launch.screenshot).run() }
+            }
     }
 }

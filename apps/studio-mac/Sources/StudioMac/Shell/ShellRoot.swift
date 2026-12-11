@@ -1,0 +1,79 @@
+import SwiftUI
+
+/// The window: Projects home, or an open project (top bar, sync strip, mode area).
+struct ShellRoot: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            T.bg
+            if model.projectId == nil || model.project == nil {
+                ProjectsHome(model: model)
+            } else {
+                ProjectWindow(model: model)
+            }
+            if let t = model.toast {
+                Text(t).font(T.sm).padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Capsule().fill(T.panel3)).overlay(Capsule().stroke(T.lineStrong))
+                    .padding(.bottom, 16).transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: model.toast)
+        .foregroundStyle(T.ink)
+        .preferredColorScheme(.dark)
+        .frame(minWidth: 1100, minHeight: 700)
+        .sheet(item: $model.dialog) { d in DialogHost(model: model, dialog: d) }
+        .alert(item: $model.alert) { a in Alert(title: Text(a.title), message: Text(a.message), dismissButton: .default(Text("OK"))) }
+        .onAppear { model.startTimers() }
+    }
+}
+
+struct ProjectWindow: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TopBar(model: model)
+            if let w = model.current { SyncStrip(model: model, ws: w) }
+            HStack(spacing: 0) {
+                ModeArea(model: model)
+                if model.drawerOpen, let w = model.current {
+                    Divider().overlay(T.line)
+                    ChangesDrawer(model: model, ws: w).frame(width: 330)
+                }
+            }
+        }
+    }
+}
+
+struct ModeArea: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        ZStack {
+            // Kept alive once made, so the canvas does not lose its frames when you look at another mode.
+            if let design = model.design {
+                DesignMode(model: model, studio: design).opacity(model.tab == .design ? 1 : 0).allowsHitTesting(model.tab == .design)
+            }
+            if model.tab == .design {
+                if model.design == nil || model.current?.devServer.status != .running {
+                    DesignPrompt(model: model)
+                }
+            } else {
+                NotBuilt(tab: model.tab)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(T.canvas)
+    }
+}
+
+struct NotBuilt: View {
+    let tab: StudioTab
+    var body: some View {
+        VStack(spacing: 6) {
+            Text(tab.rawValue).font(.system(size: 16, weight: .semibold))
+            Text("Not built yet in the Mac app. Design is the mode that works today.").font(T.sm).foregroundStyle(T.muted)
+        }
+    }
+}
