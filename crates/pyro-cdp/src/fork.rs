@@ -1034,7 +1034,12 @@ fn run_template_with_ready(
         t.watch_listener();
         let watch = &t.watch;
         let _ = watch.take_ready();
-        let outcome = if !ready && !pyro_browser::clock::virtual_time() {
+        let outcome = if ready {
+            // Once booted, the root template must remain frozen: pumping its
+            // page event loop while waiting for fork requests would fire live
+            // page timers (e.g. 5-minute SPA GC timers) and stall forks.
+            pyro_runtime::RunOutcome::Idle
+        } else if !pyro_browser::clock::virtual_time() {
             let booting = collect_boot_watches(&t.snapshot);
             let host = t.snapshot.browser.host_mut();
             host.thread.event_loop.run_until(&mut host.thread.browser, deadline, false, |b| {
@@ -1047,8 +1052,10 @@ fn run_template_with_ready(
         } else {
             t.snapshot.browser.host_mut().run_until_work(deadline, || watch.take_ready())
         };
-        t.snapshot.browser.host_mut().flush();
-        t.snapshot.drain();
+        if !ready {
+            t.snapshot.browser.host_mut().flush();
+            t.snapshot.drain();
+        }
         if matches!(outcome, pyro_runtime::RunOutcome::Idle) {
             let mut fds = vec![t.listener.as_raw_fd(), 0];
             if t.spares.is_empty() {

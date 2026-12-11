@@ -330,6 +330,14 @@ impl ViewportMetrics {
     }
 }
 
+#[derive(Clone)]
+struct ScrollAnchorState {
+    sync: u64,
+    layout: Rc<LayoutResult>,
+    captured: Option<(NodeId, String)>,
+    viewport: (f64, f64),
+}
+
 /// Layout state of one document: its style engine (which owns the
 /// viewport), its geometry source, the window scroll offset and
 /// per-element scroll offsets.
@@ -395,7 +403,7 @@ pub struct Layout {
     /// changes.
     /// pyro: with the anchor selected in it and the suppression-trigger values of the anchor and
     /// its ancestors then (`anchor_fingerprint`).
-    scroll_anchors: FxHashMap<Option<NodeId>, (Rc<LayoutResult>, Option<(NodeId, String)>, (f64, f64))>,
+    scroll_anchors: FxHashMap<Option<NodeId>, ScrollAnchorState>,
     /// pyro: the part of an anchoring adjustment each scroller (`None`: the viewport) has not
     /// applied yet, as scroll offsets are whole CSS px here (Chromium keeps them fractional: WPT
     /// `device-pixel-adjustment` adds 0.5px twice and reads 1px more). Dropped by a script's write.
@@ -2474,9 +2482,6 @@ impl Layout {
         let mut cur = crate::style::flat_tree_parent_element(dom, idx);
         while let Some(node) = cur {
             let id = dom.id_of(node);
-            if self.position_of(dom, id) == Position::Fixed && !self.has_fixed_containing_block(dom, node) {
-                return None;
-            }
             if dom.shadow_including_contains(id, el) {
                 let tag = self.html_local(dom, node);
                 if tag == Some("body") {
@@ -2502,6 +2507,8 @@ impl Layout {
                 if self_static && matches!(tag, Some("td" | "th" | "table")) {
                     return Some(id);
                 }
+            } else if self.position_of(dom, id) == Position::Fixed && !self.has_fixed_containing_block(dom, node) {
+                return None;
             }
             cur = crate::style::flat_tree_parent_element(dom, node);
         }
@@ -5484,7 +5491,7 @@ impl Layout {
         // anchor again below, whether or not the offset moves (WPT `position-change-heuristic`
         // writes the same `scrollTop` after changing the content).
         if top.is_some_and(|t| t != 0) || left.is_some_and(|l| l != 0) || dir.is_some() {
-            self.apply_scroll_anchors(dom, &mut Vec::new());
+            let _ = self.apply_scroll_anchors(dom, &mut Vec::new());
         }
         // pyro: the viewport's snap positions (CSS Scroll Snap 1 § 6.2).
         let current = self.window_scroll;
@@ -5869,7 +5876,7 @@ impl Layout {
         // (As `window_scroll_write`: what changed since the anchor was selected is adjusted for
         // before the offset is compared and the anchor selected again.)
         if !matches!(write, ScrollWrite::To { left: None | Some(0), top: None | Some(0) }) {
-            self.apply_scroll_anchors(dom, &mut Vec::new());
+            let _ = self.apply_scroll_anchors(dom, &mut Vec::new());
         }
         let current = self.element_scroll.get(&el).copied().unwrap_or((0, 0));
         let mut x = current.0;
@@ -7009,12 +7016,13 @@ impl Layout {
             self.scroll_anchors.remove(&scroller);
             return;
         }
+        let sync = self.syncs.get();
         let result = self.layout_result(dom);
         let anchor = self
             .scroll_anchor(dom, &result, scroller, &|_| true, None)
             .map(|anchor| (anchor, self.anchor_fingerprint(dom, scroller, anchor)));
         let viewport = self.without_scrollbars(dom, self.window_size());
-        self.scroll_anchors.insert(scroller, (result, anchor, viewport));
+        self.scroll_anchors.insert(scroller, ScrollAnchorState { sync, layout: result, captured: anchor, viewport });
     }
 
     /// pyro: the computed values of the properties whose change is a suppression trigger (CSS
@@ -7120,15 +7128,48 @@ impl Layout {
             .or_else(|| self.anchor_in(dom, flow, scroller, port, positioned, keep))
     }
 
+    fn is_editable_anchor(&self, dom: &Dom, el: NodeId) -> bool {
+        dom.element(el).is_ok_and(|e| matches!(&*e.name.local, "input" | "textarea"))
+            || dom.get_attribute(el, "contenteditable").ok().flatten().is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+    }
+
+    /// Whether `overflow-anchor: none` is unset on `anchor` and every ancestor up to `scroller`
+    /// (inclusive of `scroller`, or the root / viewport style element when `scroller` is `None`).
+    fn anchor_chain_allows(&self, dom: &Dom, scroller: Option<NodeId>, anchor: NodeId) -> bool {
+        match scroller {
+            None => {
+                let Some(root) = dom.document_element(self.document()).ok().flatten() else {
+                    return false;
+                };
+                if self.overflow_anchor_none(dom, root)
+                    || self.viewport_style_element(dom).is_some_and(|el| self.overflow_anchor_none(dom, el))
+                {
+                    return false;
+                }
+            }
+            Some(sc) => {
+                if self.overflow_anchor_none(dom, sc) {
+                    return false;
+                }
+            }
+        }
+        let mut cur = Some(anchor);
+        while let Some(el) = cur.filter(|&el| Some(el) != scroller) {
+            if self.overflow_anchor_none(dom, el) {
+                return false;
+            }
+            cur = dom.parent_element(el).ok().flatten();
+        }
+        scroller.is_none() || cur == scroller
+    }
+
     /// The focused element when it is editable (a text control or an element with
     /// `contenteditable`), inside `scroller` (`None`: the document) and in `port`: it is chosen
     /// before the tree order's first candidate, so the caret stays where it is (CSS Scroll
     /// Anchoring 1 § 2.2: "priority candidate"; WPT `focus-prioritized`).
     fn focused_anchor(&self, dom: &Dom, flow: &LayoutResult, scroller: Option<NodeId>, port: [f64; 4], keep: &dyn Fn(NodeId) -> bool) -> Option<NodeId> {
         let focused = dom.focused(self.document()).ok().flatten()?;
-        let editable = dom.element(focused).is_ok_and(|e| matches!(&*e.name.local, "input" | "textarea"))
-            || dom.get_attribute(focused, "contenteditable").ok().flatten().is_some_and(|v| !v.eq_ignore_ascii_case("false"));
-        if !editable || self.overflow_anchor_none(dom, focused) {
+        if !self.is_editable_anchor(dom, focused) || self.overflow_anchor_none(dom, focused) {
             return None;
         }
         if let Some(scroller) = scroller {
@@ -7322,11 +7363,11 @@ impl Layout {
     /// pyro: whether a scroller's anchor was selected in a layout that is not the current one: a
     /// geometry read then owes the adjustment (Chromium adjusts during layout, before the read).
     pub fn scroll_anchors_owed(&self, dom: &Dom) -> bool {
-        if self.scroll_anchors.is_empty() {
+        if self.scroll_anchors.is_empty() || self.synced_geometry_source(dom).is_none() {
             return false;
         }
-        let flow = self.layout_result(dom);
-        self.scroll_anchors.values().any(|(old, _, _)| !Rc::ptr_eq(old, &flow))
+        let cur = self.syncs.get();
+        self.scroll_anchors.values().any(|s| s.sync != cur)
     }
 
     /// `contain: paint` (also `strict`, `content`): the box clips its descendants' overflow.
@@ -7343,18 +7384,28 @@ impl Layout {
     /// Scroll anchoring after a layout change: each scroller selects its
     /// anchor in the layout it was settled in and moves by however far that
     /// anchor moved within it, as Chromium adjusts before painting (and
-    /// fires `scroll`).
-    fn apply_scroll_anchors(&mut self, dom: &Dom, moved: &mut Vec<ScrollTarget>) {
-        if self.scroll_anchors.is_empty() {
-            return;
+    /// fires `scroll`). Returns scrollers whose anchor was confirmed unchanged
+    /// (`delta == 0`) or whose `sync` is already current.
+    fn apply_scroll_anchors(&mut self, dom: &Dom, moved: &mut Vec<ScrollTarget>) -> Vec<Option<NodeId>> {
+        if self.scroll_anchors.is_empty() || self.synced_geometry_source(dom).is_none() {
+            return Vec::new();
         }
-        let flow = self.layout_result(dom);
+        let cur_sync = self.syncs.get();
         let new_vp = self.without_scrollbars(dom, self.window_size());
-        let mut anchors: Vec<(Option<NodeId>, Rc<LayoutResult>, Option<(NodeId, String)>, (f64, f64))> =
-            self.scroll_anchors.iter().map(|(&k, (v, a, vp))| (k, v.clone(), a.clone(), *vp)).collect();
-        anchors.sort_by_key(|(k, _, _, _)| k.map(|k| (k.idx, k.gen)));
-        for (scroller, old, captured, old_vp) in anchors {
-            if Rc::ptr_eq(&old, &flow) {
+        let focused_editable = dom
+            .focused(self.document())
+            .ok()
+            .flatten()
+            .is_some_and(|f| self.is_editable_anchor(dom, f));
+        let mut anchors: Vec<(Option<NodeId>, ScrollAnchorState)> =
+            self.scroll_anchors.iter().map(|(&k, s)| (k, s.clone())).collect();
+        anchors.sort_by_key(|(k, _)| k.map(|k| (k.idx, k.gen)));
+        let mut flow_cache: Option<Rc<LayoutResult>> = None;
+        let mut unchanged: Vec<Option<NodeId>> = Vec::new();
+        for (scroller, state) in anchors {
+            let ScrollAnchorState { sync, layout: old, captured, viewport: old_vp } = state;
+            if sync == cur_sync {
+                unchanged.push(scroller);
                 continue;
             }
             let (x, y) = match scroller {
@@ -7371,16 +7422,6 @@ impl Layout {
                 continue;
             }
             let el = scroller;
-            let keep = |n: NodeId| flow.get(n).is_some();
-            let Some(anchor) = self.scroll_anchor(dom, &old, el, &keep, Some(old_vp.0)) else { continue };
-            // A suppression trigger on the anchor or an ancestor since: no adjustment.
-            let suppressed = captured.as_ref().is_some_and(|(captured, fingerprint)| {
-                *captured == anchor && self.anchor_fingerprint(dom, el, anchor) != *fingerprint
-            });
-            if suppressed || self.out_of_flow_changed(dom, &old, &flow, el) {
-                continue;
-            }
-            let (Some(ab), Some(oab)) = (flow.get(anchor), old.get(anchor)) else { continue };
             use style::logical_geometry::PhysicalSide;
             let block_side = self.anchor_block_side(dom, el);
             let (horizontal, reversed) = match block_side {
@@ -7394,6 +7435,60 @@ impl Layout {
                 let size = if horizontal { b.rect.width } else { b.rect.height };
                 if reversed { pos + size } else { pos }
             };
+            // Fast path: when no carry is pending, the viewport size matches, focus cannot change
+            // the priority candidate, and the previously selected anchor still exists at the exact
+            // same relative block-start offset (delta == 0.0), avoid building a full-document LayoutResult.
+            if !focused_editable && !self.scroll_anchor_carry.contains_key(&el) && new_vp == old_vp {
+                if let Some((anchor, _)) = &captured {
+                    if !self.is_editable_anchor(dom, *anchor)
+                        && dom.is_connected(*anchor).unwrap_or(false)
+                        && !self.contents_skipped(dom, *anchor)
+                        && !self.is_display_contents(dom, *anchor)
+                        && self.is_visible(dom, *anchor)
+                        && self.anchor_chain_allows(dom, el, *anchor)
+                    {
+                        if let (Some(ab), Some(oab)) = (self.layout_box(dom, *anchor), old.get(*anchor)) {
+                            let fast_delta = match el {
+                                Some(el) => {
+                                    match (self.layout_box(dom, el), old.get(el)) {
+                                        (Some(sb), Some(osb)) => Some((edge(&ab) - edge(&sb)) - (edge(oab) - edge(osb))),
+                                        _ => None,
+                                    }
+                                }
+                                None => {
+                                    let origin = |vp: (f64, f64)| if !reversed { 0.0 } else if horizontal { vp.0 } else { vp.1 };
+                                    Some((edge(&ab) - origin(new_vp)) - (edge(oab) - origin(old_vp)))
+                                }
+                            };
+                            if fast_delta == Some(0.0) {
+                                if let Some(slot) = self.scroll_anchors.get_mut(&el) {
+                                    slot.sync = cur_sync;
+                                }
+                                unchanged.push(el);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let flow = flow_cache.get_or_insert_with(|| self.layout_result(dom)).clone();
+            if Rc::ptr_eq(&old, &flow) {
+                if let Some(slot) = self.scroll_anchors.get_mut(&el) {
+                    slot.sync = cur_sync;
+                }
+                unchanged.push(el);
+                continue;
+            }
+            let keep = |n: NodeId| flow.get(n).is_some();
+            let Some(anchor) = self.scroll_anchor(dom, &old, el, &keep, Some(old_vp.0)) else { continue };
+            // A suppression trigger on the anchor or an ancestor since: no adjustment.
+            let suppressed = captured.as_ref().is_some_and(|(captured, fingerprint)| {
+                *captured == anchor && self.anchor_fingerprint(dom, el, anchor) != *fingerprint
+            });
+            if suppressed || self.out_of_flow_changed(dom, &old, &flow, el) {
+                continue;
+            }
+            let (Some(ab), Some(oab)) = (flow.get(anchor), old.get(anchor)) else { continue };
             let delta = match el {
                 Some(el) => {
                     let (Some(sb), Some(osb)) = (flow.get(el), old.get(el)) else { continue };
@@ -7437,6 +7532,7 @@ impl Layout {
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
             }
         }
+        unchanged
     }
 
     /// Elements scrolled away from their origin, by render key
@@ -7706,7 +7802,7 @@ impl Layout {
         if !self.has_scroll_offsets() {
             return moved;
         }
-        self.apply_scroll_anchors(dom, &mut moved);
+        let unchanged = self.apply_scroll_anchors(dom, &mut moved);
         // Restore saved scroll offsets for elements that became scrollable again.
         if !self.saved_element_scroll.is_empty() {
             let saved: Vec<(NodeId, (i32, i32))> = self.saved_element_scroll.iter().map(|(&k, &v)| (k, v)).collect();
@@ -7777,6 +7873,9 @@ impl Layout {
         self.scroll_anchors.retain(|k, _| anchored.contains(k));
         self.scroll_anchor_carry.retain(|k, _| anchored.contains(k));
         for el in anchored.iter().copied().filter(Option::is_some) {
+            if unchanged.contains(&el) && !moved.contains(&ScrollTarget::Container(el.unwrap())) {
+                continue;
+            }
             self.capture_scroll_anchor(dom, el);
         }
         if self.window_scroll != (0, 0) {
@@ -7788,7 +7887,7 @@ impl Layout {
                 moved.push(ScrollTarget::Viewport);
             }
         }
-        if anchored.contains(&None) {
+        if anchored.contains(&None) && (!unchanged.contains(&None) || moved.contains(&ScrollTarget::Viewport)) {
             self.capture_scroll_anchor(dom, None);
         }
         moved

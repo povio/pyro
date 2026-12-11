@@ -1398,7 +1398,7 @@ pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
     // Embedded `<object>` / `<embed>` documents contribute their SVG intrinsic size to the
     // parent box; refresh their frame documents even when only the child DOM mutated.
     if let (Ok(dom), Some(hooks)) = (page.dom.try_borrow(), page.hooks()) {
-        if dom.iframe_seen() {
+        if dom.object_or_embed_seen() {
             let owners: Vec<NodeId> = dom
                 .document_element(page.document())
                 .ok()

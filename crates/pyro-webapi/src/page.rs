@@ -696,6 +696,9 @@ pub struct PageDom {
     /// The last input that can move focus was a pointer press (a key press
     /// clears it): Chrome's `:focus-visible` modality.
     pub(crate) pointer_modality: Cell<bool>,
+    /// Set when script `element.focus()` was called and has not yet dispatched a `"focus"` event
+    /// (for example on a `display: none` or already-focused element).
+    pub(crate) failed_script_focus: Cell<bool>,
     /// Pointer capture of the mouse (pointerId 1), see `crate::input`.
     pub(crate) mouse_capture: Cell<crate::pointer_capture::MouseCapture>,
     /// `<object>` element implicitly capturing a mouse drag while a button is down.
@@ -2028,6 +2031,7 @@ impl PageDom {
             space_target: Cell::new(None),
             option_typeahead: RefCell::new((None, String::new(), 0.0)),
             pointer_modality: Cell::new(false),
+            failed_script_focus: Cell::new(false),
             mouse_capture: Cell::new(Default::default()),
             mouse_object_target: Cell::new(None),
             compat_mouse_hovered: Cell::new(None),

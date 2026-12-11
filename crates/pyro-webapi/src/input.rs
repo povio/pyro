@@ -317,6 +317,7 @@ pub(crate) fn focus_element_from_script(
     prevent_scroll: bool,
     focus_visible: Option<bool>,
 ) {
+    page.failed_script_focus.set(true);
     let entry_caller = pyro_js::entry_realm()
         .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()));
     let caller = entry_caller.as_deref().unwrap_or(page.as_ref());
@@ -483,6 +484,7 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
     if is_text_control(&page.dom.borrow(), el) {
         crate::editing::queue_control_selectionchange(page, el);
     }
+    page.failed_script_focus.set(false);
     fire_focus_event(page, el, "focus", false, focus_related);
     if !live_document(page, doc, token) || !live_element(page, doc, el) {
         return;
@@ -984,6 +986,14 @@ pub fn driver_focus(page: &Rc<PageDom>, el: NodeId) {
         if !scrolled.is_empty() {
             queue_scroll_targets(page, scrolled);
             crate::layout_api::flush_pending_scrolls(page);
+        }
+    }
+    if page.failed_script_focus.replace(false) && should_reveal {
+        let root = page.dom.borrow().document_element(doc).ok().flatten();
+        if let Some(root) = root {
+            as_script(page, "focus", move |page| {
+                fire_focus_event(page, root, "focus", false, None);
+            });
         }
     }
     script_focus(page, el);

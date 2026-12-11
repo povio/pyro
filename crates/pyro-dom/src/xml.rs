@@ -1168,6 +1168,9 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
                     "select" => dom.select_seen = true,
                     "iframe" | "frame" | "object" | "embed" => {
                         dom.iframe_seen = true;
+                        if matches!(&*e.name.local, "object" | "embed") {
+                            dom.object_or_embed_seen = true;
+                        }
                         track_iframe = true;
                     }
                     "script" => {
