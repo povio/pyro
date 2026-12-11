@@ -989,10 +989,13 @@ pub fn driver_focus(page: &Rc<PageDom>, el: NodeId) {
         }
     }
     if page.failed_script_focus.replace(false) && should_reveal {
-        let root = page.dom.borrow().document_element(doc).ok().flatten();
-        if let Some(root) = root {
+        let target = {
+            let dom = page.dom.borrow();
+            dom.parent_element(el).ok().flatten().or_else(|| dom.document_element(doc).ok().flatten())
+        };
+        if let Some(target) = target {
             as_script(page, "focus", move |page| {
-                fire_focus_event(page, root, "focus", false, None);
+                fire_focus_event(page, target, "focus", false, None);
             });
         }
     }

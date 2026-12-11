@@ -7576,6 +7576,74 @@ fn driver_focus_clears_stale_focus_tracker_after_hidden_script_focus() {
     assert_eq!(r["result"]["reads"]["state"]["count"], 1, "{r}");
 }
 
+#[test]
+fn driver_focus_flush_stays_inside_focus_scope() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body>
+          <div id="wrap"><input id="cb" type="checkbox"></div>
+          <div id="menu"><button id="item" type="button">Item</button></div>
+          <script>
+            window.__armed = false;
+            window.__outsideFocus = 0;
+            window.__menuRemoved = false;
+            window.addEventListener('focus', (e) => {
+              if (!window.__armed || e.target === window || e.target === document || !e.isTrusted) return;
+              const menu = document.getElementById('menu');
+              if (menu && !menu.contains(e.target)) {
+                window.__outsideFocus++;
+                window.__menuRemoved = true;
+                menu.remove();
+              }
+            }, true);
+          </script>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"idle": {}},
+            {"act": {"locator": {"css": "#cb"}, "action": "click"}},
+            {"eval": {"expression": "document.getElementById('wrap').style.display = 'none'; document.getElementById('cb').focus(); window.__armed = true;"}},
+            {"act": {"locator": {"css": "#item"}, "action": "focus"}},
+            {"check": {"locator": {"css": "#item"}, "assert": "focused"}},
+            {"eval": {"expression": "({ outsideFocus: window.__outsideFocus, menuRemoved: window.__menuRemoved, focusedId: document.activeElement?.id ?? null })", "as": "state"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(
+        r["result"]["reads"]["state"],
+        json!({"outsideFocus": 0, "menuRemoved": false, "focusedId": "item"}),
+        "{r}"
+    );
+}
+
+#[test]
+fn closed_details_children_are_hidden_and_become_visible_when_opened() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body>
+          <details>
+            <summary>Toggle</summary>
+            <p>Hidden body</p>
+          </details>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"check": {"locator": {"text": "Hidden body"}, "assert": "hidden"}},
+            {"act": {"locator": {"css": "summary"}, "action": "click"}},
+            {"check": {"locator": {"text": "Hidden body"}, "assert": "visible"}},
+            {"act": {"locator": {"css": "summary"}, "action": "click"}},
+            {"check": {"locator": {"text": "Hidden body"}, "assert": "hidden"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+}
+
 /// A settle waits for the requests its own action started, not for as many
 /// requests as were in flight before it: a click made while an earlier
 /// request (100 ms) is half-way does not settle when that one ends but when

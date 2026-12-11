@@ -6316,7 +6316,11 @@ fn contains(dom: &Dom, ancestor: NodeId, mut node: NodeId) -> bool {
 /// Visible box with area, in viewport coordinates.
 fn visible_box(page: &PageDom, id: NodeId) -> Option<pyro_dom::layout::Rect> {
     let dom = page.dom.borrow();
-    page.layout().client_rect(&dom, id).filter(|r| r.width > 0.0 && r.height > 0.0)
+    let layout = page.layout();
+    if layout.in_hidden_contents(&dom, id) {
+        return None;
+    }
+    layout.client_rect(&dom, id).filter(|r| r.width > 0.0 && r.height > 0.0)
 }
 
 /// Playwright's `isVisible` semantics (`isElementVisible`): a box with an
