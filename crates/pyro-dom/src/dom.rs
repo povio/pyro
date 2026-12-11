@@ -277,6 +277,8 @@ pub struct Dom {
     free_texts: Vec<String>,
     /// True once any `<iframe>`, `<frame>`, `<object>`, or `<embed>` was created.
     pub(crate) iframe_seen: bool,
+    /// True once any `<object>` or `<embed>` was created.
+    pub(crate) object_or_embed_seen: bool,
     /// True once any `elementtiming` or `containertiming` attribute was set.
     pub(crate) timing_attr_seen: bool,
     /// True once any `<style>`, `<link>`, or `<script>` was created.
@@ -570,6 +572,7 @@ impl Dom {
             free_elements: Vec::new(),
             free_texts: Vec::new(),
             iframe_seen: false,
+            object_or_embed_seen: false,
             timing_attr_seen: false,
             removal_resource_seen: false,
             tracked_iframes: Vec::new(),
@@ -834,6 +837,11 @@ impl Dom {
     /// Whether a frame-embedding element (`<iframe>`, `<object>`, `<embed>`) was ever created.
     pub fn iframe_seen(&self) -> bool {
         self.iframe_seen
+    }
+
+    /// Whether an `<object>` or `<embed>` element was ever created.
+    pub fn object_or_embed_seen(&self) -> bool {
+        self.object_or_embed_seen
     }
 
     /// Whether a `style` attribute that mentions `transition` was ever set or parsed in this
@@ -2603,6 +2611,9 @@ impl Dom {
             _ if matches!(&*name.local, "menuitemcheckbox" | "menuitemradio") => self.input_seen = true,
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 self.iframe_seen = true;
+                if matches!(name.local, local_name!("object") | local_name!("embed")) {
+                    self.object_or_embed_seen = true;
+                }
                 track_iframe = true;
             }
             local_name!("script") => {

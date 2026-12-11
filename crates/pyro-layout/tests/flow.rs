@@ -5593,3 +5593,39 @@ fn overflow_auto_table_in_flex_does_not_blow_up_min_content_width() {
     let w = p.layout.bounding_client_rect(&p.dom, p.id("wrap")).width;
     assert!(w < 10.0, "overflow-x:auto container in flex min-content should not blow up to table width: {w}");
 }
+
+#[test]
+fn overflow_hidden_min_width_zero_flex_child_does_not_blow_up_to_table_max_width() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div style="width:1908px">
+          <div id="outer" style="display:flex;width:fit-content;min-width:100%">
+            <div id="wrap" style="display:flex;flex:1 1 0%;min-width:0;flex-direction:column;overflow:hidden">
+              <div style="display:flex;flex:1 1 0%;min-height:0;flex-direction:column;overflow:auto">
+                <table style="table-layout:fixed;width:100%">
+                  <tr><td id="cell">Charge/Fee</td></tr>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+        </body>"#,
+    );
+    let outer_w = p.layout.bounding_client_rect(&p.dom, p.id("outer")).width;
+    let wrap_w = p.layout.bounding_client_rect(&p.dom, p.id("wrap")).width;
+    assert_eq!(outer_w, 1908.0, "outer flex container should stay 1908px, got {outer_w}");
+    assert_eq!(wrap_w, 1908.0, "overflow:hidden + min-width:0 flex item should stay 1908px, got {wrap_w}");
+}
+
+#[test]
+fn offset_parent_of_child_inside_fixed_ancestor_returns_fixed_element() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <div id="fixed" style="position:fixed;top:0;right:0;width:400px;height:900px">
+          <div id="abs" style="position:absolute;left:10px;top:20px;width:50px;height:50px"></div>
+        </div>
+        </body>"#,
+    );
+    assert_eq!(p.layout.offset_parent(&p.dom, p.id("abs")), Some(p.id("fixed")));
+    assert_eq!(p.layout.offset_parent(&p.dom, p.id("fixed")), None);
+}

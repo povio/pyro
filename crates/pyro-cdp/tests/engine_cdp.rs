@@ -7527,6 +7527,55 @@ fn driver_focus_tooltip_survives_scroll_reveal_close_on_scroll() {
     assert_eq!(r["result"]["reads"]["text"], "Hint text", "{r}");
 }
 
+#[test]
+fn driver_focus_clears_stale_focus_tracker_after_hidden_script_focus() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body>
+          <div id="wrap"><input id="cb" type="checkbox"></div>
+          <button id="tip" type="button">Hint</button>
+          <script>
+            window.__modality = null;
+            window.__hasEventBeforeFocus = false;
+            window.__tipFocusCount = 0;
+            const origFocus = HTMLElement.prototype.focus;
+            HTMLElement.prototype.focus = function() {
+              window.__hasEventBeforeFocus = true;
+              return origFocus.apply(this, arguments);
+            };
+            document.addEventListener('pointerdown', () => {
+              window.__modality = 'pointer';
+              window.__hasEventBeforeFocus = true;
+            }, true);
+            window.addEventListener('focus', (e) => {
+              if (e.target === window || e.target === document || !e.isTrusted) return;
+              if (!window.__hasEventBeforeFocus) {
+                window.__modality = 'virtual';
+              }
+              window.__hasEventBeforeFocus = false;
+            }, true);
+            document.getElementById('tip').addEventListener('focus', () => {
+              window.__tipFocusCount++;
+            });
+          </script>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"idle": {}},
+            {"act": {"locator": {"css": "#cb"}, "action": "click"}},
+            {"eval": {"expression": "document.getElementById('wrap').style.display = 'none'; document.getElementById('cb').focus(); window.__hasEventBeforeFocus"}},
+            {"act": {"locator": {"css": "#tip"}, "action": "focus"}},
+            {"eval": {"expression": "({ modality: window.__modality, count: window.__tipFocusCount })", "as": "state"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["state"]["modality"], "virtual", "{r}");
+    assert_eq!(r["result"]["reads"]["state"]["count"], 1, "{r}");
+}
+
 /// A settle waits for the requests its own action started, not for as many
 /// requests as were in flight before it: a click made while an earlier
 /// request (100 ms) is half-way does not settle when that one ends but when

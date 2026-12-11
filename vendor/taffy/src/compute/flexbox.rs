@@ -2421,7 +2421,9 @@ fn compute_row_min_content_main_size(
             .map(|child| {
                 let padding_border_sum = (child.padding + child.border).main_axis_sum(dir);
                 let measured = if child.is_scroll_container() {
-                    if child.is_scrollable_container() && child.flex_shrink > 0.0 {
+                    if (child.is_scrollable_container() || child.min_size.main(dir).is_some())
+                        && child.flex_shrink > 0.0
+                    {
                         child.size.main(dir).unwrap_or(0.0)
                     } else {
                         child.flex_basis
@@ -2555,7 +2557,7 @@ fn compute_intrinsic_main_size(
                             // min- or max- content contribution
                             _ if item.is_scroll_container() => {
                                 if available_space.main(dir) == AvailableSpace::MinContent
-                                    && item.is_scrollable_container()
+                                    && (item.is_scrollable_container() || item.min_size.main(dir).is_some())
                                     && item.flex_shrink > 0.0
                                 {
                                     let item_pb_main = item.padding.main_axis_sum(constants.dir)
@@ -2803,7 +2805,10 @@ fn measure_row_item_intrinsic_inner_size(
     let item_pb_main = (item.padding + item.border).main_axis_sum(dir);
     let style_preferred = item.size.main(dir);
     if item.is_scroll_container() {
-        if constraint == AvailableSpace::MinContent && item.is_scrollable_container() && item.flex_shrink > 0.0 {
+        if constraint == AvailableSpace::MinContent
+            && (item.is_scrollable_container() || item.min_size.main(dir).is_some())
+            && item.flex_shrink > 0.0
+        {
             return style_preferred.unwrap_or(0.0).max(item_pb_main);
         }
         return style_preferred.map_or(item.flex_basis, |pref| pref.max(item_pb_main));
