@@ -4471,8 +4471,31 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
     }
     // Chromium continues an h6 for ordinary heading-end carets. Keep the
     // established separator handling for a DOM caret inside a terminal void.
-    // Splitting at the end of a `<dt>`/`<dd>` inside a `<dl>` switches to the
-    // complementary term/description element.
+    // Splitting at the end of a `<dt>`/`<dd>` (or its trailing `<p>`/`<div>`
+    // child) inside a `<dl>` switches to the complementary term/description element.
+    if matches!(tag.as_str(), "p" | "div") && heading_end(dom, block, caret).is_some() {
+        if let Some(dl_item) = dom.parent_element(block).ok().flatten().filter(|&p| {
+            p != host
+                && matches!(local(dom, p).as_str(), "dt" | "dd")
+                && dom.next_sibling(block).ok().flatten().is_none()
+        }) {
+            if let Some(dl) = dom.parent_element(dl_item).ok().flatten().filter(|&d| local(dom, d) == "dl") {
+                if let (Ok(new_item), Ok(new_inner), Ok(br)) = (
+                    dom.create_element(doc, if local(dom, dl_item) == "dt" { "dd" } else { "dt" }),
+                    dom.clone_node(block, false, None),
+                    dom.create_element(doc, "br"),
+                ) {
+                    let _ = dom.remove_attribute(new_inner, "id");
+                    if dom.append_child(new_inner, br).is_ok()
+                        && dom.append_child(new_item, new_inner).is_ok()
+                        && dom.insert_before(dl, new_item, dom.next_sibling(dl_item).ok().flatten()).is_ok()
+                    {
+                        return (new_inner, 0);
+                    }
+                }
+            }
+        }
+    }
     let at_dl_item_end = matches!(tag.as_str(), "dt" | "dd")
         && dom.parent_element(block).ok().flatten().is_some_and(|p| local(dom, p) == "dl")
         && heading_end(dom, block, caret).is_some();
