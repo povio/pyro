@@ -5629,3 +5629,47 @@ fn offset_parent_of_child_inside_fixed_ancestor_returns_fixed_element() {
     assert_eq!(p.layout.offset_parent(&p.dom, p.id("abs")), Some(p.id("fixed")));
     assert_eq!(p.layout.offset_parent(&p.dom, p.id("fixed")), None);
 }
+
+#[test]
+fn fieldset_legend_table_display_recalculates_style_without_refcell_panic() {
+    let p = page(
+        r#"<!doctype html><body style="margin:0">
+        <fieldset style="width:300px">
+          <legend id="first" style="display:table-cell;height:40px">First</legend>
+          <legend id="second" style="display:table-cell;height:20px">Second</legend>
+          <input type="text">
+        </fieldset>
+        </body>"#,
+    );
+    let first = p.layout.bounding_client_rect(&p.dom, p.id("first"));
+    let second = p.layout.bounding_client_rect(&p.dom, p.id("second"));
+    assert!(first.height >= 40.0, "rendered legend keeps its height: {first:?}");
+    assert!(second.width > 0.0, "second legend lays out cleanly: {second:?}");
+}
+
+#[test]
+fn details_and_until_found_children_lay_out_after_unskipping() {
+    let mut p = page(
+        r#"<!doctype html><body style="margin:0">
+        <details id="d">
+          <summary>Status history</summary>
+          <ul><li><span id="s1">Authorization card (Rule 7.1(b))</span></li></ul>
+        </details>
+        <div id="p" hidden="until-found">
+          <ul><li><span id="s2">decision-123</span></li></ul>
+        </div>
+        </body>"#,
+    );
+    assert_eq!(p.layout.laid_out_client_rect(&p.dom, p.id("s1")), pyro_dom::layout::Rect::default());
+    assert_eq!(p.layout.laid_out_client_rect(&p.dom, p.id("s2")), pyro_dom::layout::Rect::default());
+
+    let d = p.id("d");
+    let panel = p.id("p");
+    p.dom.set_attribute(d, "open", "").unwrap();
+    p.dom.remove_attribute(panel, "hidden").unwrap();
+
+    let r1 = p.layout.laid_out_client_rect(&p.dom, p.id("s1"));
+    let r2 = p.layout.laid_out_client_rect(&p.dom, p.id("s2"));
+    assert!(r1.width > 0.0 && r1.height > 0.0, "s1 should have non-zero box: {r1:?}");
+    assert!(r2.width > 0.0 && r2.height > 0.0, "s2 should have non-zero box: {r2:?}");
+}

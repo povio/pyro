@@ -3117,7 +3117,11 @@ impl BaseDocument {
                 return;
             }
 
-            if damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
+            let never_built = doc.nodes[node_id].layout_children.borrow().is_none();
+            if never_built || damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
+                if never_built {
+                    doc.nodes[node_id].clear_layout_cache();
+                }
                 //} || flags.contains(NodeFlags::IS_INLINE_ROOT) {
 
                 // Deallocate the anonymous blocks created for this node in the

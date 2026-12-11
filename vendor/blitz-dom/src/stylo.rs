@@ -125,18 +125,24 @@ use style_dom::ElementState;
 
 use style::values::computed::text::TextAlign as StyloTextAlign;
 
-pub(crate) struct LayoutThreadScope;
+pub(crate) struct LayoutThreadScope(bool);
 
 impl LayoutThreadScope {
     pub(crate) fn enter() -> Self {
-        style::thread_state::enter(ThreadState::LAYOUT);
-        Self
+        if style::thread_state::get().contains(ThreadState::LAYOUT) {
+            Self(false)
+        } else {
+            style::thread_state::enter(ThreadState::LAYOUT);
+            Self(true)
+        }
     }
 }
 
 impl Drop for LayoutThreadScope {
     fn drop(&mut self) {
-        style::thread_state::exit(ThreadState::LAYOUT);
+        if self.0 {
+            style::thread_state::exit(ThreadState::LAYOUT);
+        }
     }
 }
 
@@ -1970,6 +1976,9 @@ impl selectors::Element for BlitzNode<'_> {
                 return crate::layout::scroll_markers::scroll_button_matches(pe, direction, wm);
             }
             return *pe == pseudo;
+        }
+        if !matches!(self.data, NodeData::AnonymousBlock(_)) {
+            return false;
         }
         let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
             Some(el) => el
@@ -4577,7 +4586,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 let derived = match new_primary {
                     Some(style) => {
                         let collapsed = el.collapsed_border();
-                        let fieldset = el.skips_table_layout_styles();
+                        let fieldset = el.skips_table_layout_styles_with_style(Some(style));
                         let key = (
                             (&**style) as *const ComputedValues as usize,
                             collapsed.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),
@@ -4601,7 +4610,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 if let (Some(style), Some(stylo)) = (new_primary, el.try_stylo_element_data()) {
                     stylo
                         .layout_styles()
-                        .assert_current(style, el.collapsed_border(), el.skips_table_layout_styles(), el.id);
+                        .assert_current(style, el.collapsed_border(), el.skips_table_layout_styles_with_style(Some(style)), el.id);
                 }
             }
             if collapsed_edges_changed {

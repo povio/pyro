@@ -9125,11 +9125,13 @@ impl Layout {
             let clip_box = intersect_clip_nodes(self, &clip_nodes);
             let target = rect_override.unwrap_or_else(|| {
                 let mut r = self.scroll_margin_rect_clipped(dom, el, clip_box);
-                let sticky = self.sticky_map(dom);
-                if !sticky.is_empty() {
-                    let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
-                    r.x -= kx;
-                    r.y -= ky;
+                if script {
+                    let sticky = self.sticky_map(dom);
+                    if !sticky.is_empty() {
+                        let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
+                        r.x -= kx;
+                        r.y -= ky;
+                    }
                 }
                 r
             });
@@ -9187,11 +9189,13 @@ impl Layout {
         let clip_box = intersect_clip_nodes(self, &clip_nodes);
         let target = rect_override.unwrap_or_else(|| {
             let mut r = self.scroll_margin_rect_clipped(dom, el, clip_box);
-            let sticky = self.sticky_map(dom);
-            if !sticky.is_empty() {
-                let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
-                r.x -= kx;
-                r.y -= ky;
+            if script {
+                let sticky = self.sticky_map(dom);
+                if !sticky.is_empty() {
+                    let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
+                    r.x -= kx;
+                    r.y -= ky;
+                }
             }
             r
         });

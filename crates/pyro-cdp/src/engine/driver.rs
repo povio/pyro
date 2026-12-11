@@ -1750,6 +1750,17 @@ const URL_POLL: Duration = Duration::from_millis(25);
 /// nothing in the DOM changes (see [`EngineHost::park_retry`]).
 const ACT_POLL: Duration = Duration::from_millis(100);
 
+/// A parked run's deadline published to [`RunningCommand`] for the watchdog.
+struct PublishedDeadline {
+    session: String,
+    id: u64,
+    at: Instant,
+    message: String,
+    /// For `Phase::Await`: once settled, the watchdog must not fail the step
+    /// even if the remainder of the current JS turn runs past `at`.
+    settled: Option<Settlement>,
+}
+
 /// The command running on the browser thread now (a page command, or a
 /// `Pyro.run` driven between commands), shared with the connection's
 /// watchdog check (conn.rs `check_during_script`): a `Pyro.cancelRun` for
@@ -1765,7 +1776,7 @@ pub(crate) struct RunningCommand {
     stopped: RefCell<Option<(String, u64)>>,
     /// Parked runs: session, command id, when the current step times out,
     /// and the error it then fails with ([`EngineHost::publish_deadlines`]).
-    deadlines: RefCell<Vec<(String, u64, Instant, String)>>,
+    deadlines: RefCell<Vec<PublishedDeadline>>,
     /// Runs answered with their step's timeout while page JavaScript held
     /// the thread ([`RunningCommand::expired`]): dropped, unanswered again,
     /// once the engine gets to them.
@@ -1826,15 +1837,18 @@ impl RunningCommand {
     /// it next serves its waiters.
     pub(crate) fn expired(&self, now: Instant) -> Vec<(String, u64, String)> {
         let mut deadlines = self.deadlines.borrow_mut();
-        if deadlines.iter().all(|(_, _, at, _)| now < *at + BUSY_DEADLINE_GRACE) {
+        let should_expire = |d: &PublishedDeadline| {
+            now >= d.at + BUSY_DEADLINE_GRACE && !d.settled.as_ref().is_some_and(|s| s.borrow().is_some())
+        };
+        if !deadlines.iter().any(should_expire) {
             return Vec::new();
         }
         let mut out = Vec::new();
-        deadlines.retain(|(session, id, at, message)| {
-            if now < *at + BUSY_DEADLINE_GRACE {
+        deadlines.retain(|d| {
+            if !should_expire(d) {
                 return true;
             }
-            out.push((session.clone(), *id, message.clone()));
+            out.push((d.session.clone(), d.id, d.message.clone()));
             false
         });
         self.answered.borrow_mut().extend(out.iter().map(|(s, id, _)| (s.clone(), *id)));
@@ -2672,6 +2686,9 @@ fn extract_regex_literals(pattern: &str, flags: &str) -> Option<RegexPrefilter> 
             continue;
         }
         match b[i] {
+            b'\\' if depth > 0 => {
+                i += if i + 1 < b.len() { 2 } else { 1 };
+            }
             b'\\' => {
                 if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() {
                     let ch = b[i + 1];
@@ -6299,7 +6316,11 @@ fn contains(dom: &Dom, ancestor: NodeId, mut node: NodeId) -> bool {
 /// Visible box with area, in viewport coordinates.
 fn visible_box(page: &PageDom, id: NodeId) -> Option<pyro_dom::layout::Rect> {
     let dom = page.dom.borrow();
-    page.layout().client_rect(&dom, id).filter(|r| r.width > 0.0 && r.height > 0.0)
+    let layout = page.layout();
+    if layout.in_hidden_contents(&dom, id) {
+        return None;
+    }
+    layout.client_rect(&dom, id).filter(|r| r.width > 0.0 && r.height > 0.0)
 }
 
 /// Playwright's `isVisible` semantics (`isElementVisible`): a box with an
@@ -9720,6 +9741,9 @@ impl EngineHost {
             .into_iter()
             .partition(|w| w.ready(browser, now) || (log_changed && w.waits_on_log()));
         self.waiters.list = waiting;
+        // Clear ready waiters from `running.deadlines` before driving them so
+        // an actively running step cannot be expired by its stale parked deadline.
+        self.publish_deadlines();
         for w in ready {
             let (id, session) = (w.job.id, w.job.session.clone());
             let _running = self.running.enter(&session, id);
@@ -9728,6 +9752,7 @@ impl EngineHost {
                 Ok(Drive::Park(w)) => {
                     w.trace_wait(&self.thread.browser, Instant::now());
                     self.waiters.list.push(*w);
+                    self.publish_deadlines();
                     continue;
                 }
                 Ok(Drive::Done(value)) => msg::result_frame(id, &value, Some(&session)),
@@ -9753,6 +9778,17 @@ impl EngineHost {
             .iter()
             .filter_map(|w| {
                 let (step, timeout) = w.job.steps.get(w.job.index)?;
+                // Only phases that actually fail on `step_deadline` may be
+                // failed by the watchdog: post-step turns (`Phase::Act`),
+                // bounded settle/deliver waits, and `Step::Idle` advance or
+                // return `{ settled: false }` instead of timing out.
+                if matches!(
+                    w.phase,
+                    Phase::Act { .. } | Phase::Settle { navigating: false, .. } | Phase::Deliver { .. }
+                ) || matches!(step, Step::Idle)
+                {
+                    return None;
+                }
                 let what = step.describe();
                 let message = if w.job.single {
                     format!("timed out after {} ms: {what}: page JavaScript kept the browser busy", timeout.as_millis())
@@ -9763,7 +9799,17 @@ impl EngineHost {
                         timeout.as_millis()
                     )
                 };
-                Some((w.job.session.clone(), w.job.id, w.step_deadline, message))
+                let settled = match &w.phase {
+                    Phase::Await(settled) => Some(settled.clone()),
+                    _ => None,
+                };
+                Some(PublishedDeadline {
+                    session: w.job.session.clone(),
+                    id: w.job.id,
+                    at: w.step_deadline,
+                    message,
+                    settled,
+                })
             })
             .collect();
         *self.running.deadlines.borrow_mut() = deadlines;
@@ -9865,5 +9911,62 @@ mod tests {
         assert!(pf.passes("Position Closed · 2026-01-01 · Manual · Closed by: Admin"));
         let pf_brace = extract_regex_literals(r"foo\u{B7}bar\x20baz\p{L}qux", "").expect("prefilter");
         assert_eq!(pf_brace.literals, vec!["foo", "bar", "baz", "qux"]);
+
+        let pf_group_escaped = extract_regex_literals(
+            r"/checklist\?.*(filter\[searchQuery\]|filter%5BsearchQuery%5D)=TP-3490",
+            "",
+        )
+        .expect("prefilter");
+        assert_eq!(pf_group_escaped.literals, vec!["/checklist?", "=TP-3490"]);
+        let pat_group_escaped = Pattern {
+            text: r"/checklist\?.*(filter\[searchQuery\]|filter%5BsearchQuery%5D)=TP-3490".into(),
+            compiled: Some(
+                compile_regex_cached(
+                    r"/checklist\?.*(filter\[searchQuery\]|filter%5BsearchQuery%5D)=TP-3490",
+                    "",
+                )
+                .unwrap(),
+            ),
+        };
+        assert!(pat_group_escaped.matches("https://app.test/checklist?page=1&filter[searchQuery]=TP-3490", false));
+        assert!(pat_group_escaped.matches("https://app.test/checklist?page=1&filter%5BsearchQuery%5D=TP-3490", false));
+
+        let pf_dot_group = extract_regex_literals(r"foo(a\.b\.c|d)bar", "").expect("prefilter");
+        assert_eq!(pf_dot_group.literals, vec!["foo", "bar"]);
+        assert!(pf_dot_group.passes_raw("foodbar"));
+
+        let pf_paren_group = extract_regex_literals(r"foo(\(a\)|b)bar", "").expect("prefilter");
+        assert_eq!(pf_paren_group.literals, vec!["foo", "bar"]);
+        assert!(pf_paren_group.passes_raw("foobbar"));
+        assert!(pf_paren_group.passes_raw("foo(a)bar"));
+    }
+
+    #[test]
+    fn settled_await_deadline_is_not_expired_by_watchdog() {
+        let running = RunningCommand::default();
+        let past = Instant::now() - Duration::from_secs(1);
+        let settled: Settlement = Rc::new(RefCell::new(Some(Ok(json!(42)))));
+        let unsettled: Settlement = Rc::new(RefCell::new(None));
+        *running.deadlines.borrow_mut() = vec![
+            PublishedDeadline {
+                session: "s1".into(),
+                id: 1,
+                at: past,
+                message: "eval settled".into(),
+                settled: Some(settled),
+            },
+            PublishedDeadline {
+                session: "s1".into(),
+                id: 2,
+                at: past,
+                message: "eval pending".into(),
+                settled: Some(unsettled),
+            },
+        ];
+        let expired = running.expired(Instant::now());
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].1, 2);
+        assert!(!running.was_answered("s1", 1));
+        assert!(running.was_answered("s1", 2));
     }
 }

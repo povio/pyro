@@ -1986,10 +1986,23 @@ impl ForkSession {
         // survivor: JSPrepareForFork holds it where it has no lock (patch 0026),
         // and JSDidFork starts a new one in the child. On Linux `/proc/.../comm`
         // truncates thread names to 15 bytes ("JSC VMTraps Signal Sender" -> "s Signal Sender").
-        let others: Vec<String> = other_threads()
-            .into_iter()
-            .filter(|n| n != "JSC VMTraps Signal Sender" && n != "s Signal Sender")
-            .collect();
+        let unexpected_threads = || -> Vec<String> {
+            other_threads()
+                .into_iter()
+                .filter(|n| n != "JSC VMTraps Signal Sender" && n != "s Signal Sender")
+                .collect()
+        };
+        let mut others = unexpected_threads();
+        if !others.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !others.is_empty() && Instant::now() < deadline {
+                if others.iter().any(|n| n == "pyro-net-io") {
+                    pyro_net::client::suspend_for_fork();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                others = unexpected_threads();
+            }
+        }
         if !others.is_empty() {
             eprintln!("pyro: template: threads alive at fork: {others:?}");
         }

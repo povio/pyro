@@ -7576,6 +7576,74 @@ fn driver_focus_clears_stale_focus_tracker_after_hidden_script_focus() {
     assert_eq!(r["result"]["reads"]["state"]["count"], 1, "{r}");
 }
 
+#[test]
+fn driver_focus_flush_stays_inside_focus_scope() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body>
+          <div id="wrap"><input id="cb" type="checkbox"></div>
+          <div id="menu"><button id="item" type="button">Item</button></div>
+          <script>
+            window.__armed = false;
+            window.__outsideFocus = 0;
+            window.__menuRemoved = false;
+            window.addEventListener('focus', (e) => {
+              if (!window.__armed || e.target === window || e.target === document || !e.isTrusted) return;
+              const menu = document.getElementById('menu');
+              if (menu && !menu.contains(e.target)) {
+                window.__outsideFocus++;
+                window.__menuRemoved = true;
+                menu.remove();
+              }
+            }, true);
+          </script>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"idle": {}},
+            {"act": {"locator": {"css": "#cb"}, "action": "click"}},
+            {"eval": {"expression": "document.getElementById('wrap').style.display = 'none'; document.getElementById('cb').focus(); window.__armed = true;"}},
+            {"act": {"locator": {"css": "#item"}, "action": "focus"}},
+            {"check": {"locator": {"css": "#item"}, "assert": "focused"}},
+            {"eval": {"expression": "({ outsideFocus: window.__outsideFocus, menuRemoved: window.__menuRemoved, focusedId: document.activeElement?.id ?? null })", "as": "state"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(
+        r["result"]["reads"]["state"],
+        json!({"outsideFocus": 0, "menuRemoved": false, "focusedId": "item"}),
+        "{r}"
+    );
+}
+
+#[test]
+fn closed_details_children_are_hidden_and_become_visible_when_opened() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body>
+          <details>
+            <summary>Toggle</summary>
+            <p>Hidden body</p>
+          </details>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"check": {"locator": {"text": "Hidden body"}, "assert": "hidden"}},
+            {"act": {"locator": {"css": "summary"}, "action": "click"}},
+            {"check": {"locator": {"text": "Hidden body"}, "assert": "visible"}},
+            {"act": {"locator": {"css": "summary"}, "action": "click"}},
+            {"check": {"locator": {"text": "Hidden body"}, "assert": "hidden"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+}
+
 /// A settle waits for the requests its own action started, not for as many
 /// requests as were in flight before it: a click made while an earlier
 /// request (100 ms) is half-way does not settle when that one ends but when
@@ -13414,4 +13482,41 @@ fn driver_table_role_row_name_dynamic_and_svg() {
     assert_eq!(reads["byRoleTable"], 1, "{r}");
     assert_eq!(reads["byRegex"], 1, "{r}");
     assert_eq!(reads["byRoleTableNth"], 1, "{r}");
+}
+
+#[test]
+fn click_and_hover_on_sticky_table_cells_do_not_scroll_container() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body style="margin:0">
+          <div id="port" style="width:400px;overflow-x:auto">
+            <table style="border-collapse:separate;border-spacing:0;table-layout:fixed;width:2000px">
+              <tbody>
+                <tr>
+                  <td id="left" style="position:sticky;left:0;width:100px;background:#fff">Left</td>
+                  <td style="width:1800px">Middle</td>
+                  <td id="right" style="position:sticky;right:0;width:100px;background:#fff">
+                    <button id="act" type="button" onclick="window.__acts++">Act</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <script>window.__acts = 0;</script>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"act": {"locator": {"css": "#act"}, "action": "click"}},
+            {"eval": {"expression": "({ acts: window.__acts, scroll: document.getElementById('port').scrollLeft })", "as": "afterClick"}},
+            {"eval": {"expression": "document.getElementById('port').scrollLeft = 200"}},
+            {"act": {"locator": {"css": "#left"}, "action": "hover"}},
+            {"eval": {"expression": "document.getElementById('port').scrollLeft", "as": "afterHover"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["afterClick"], json!({"acts": 1, "scroll": 0}), "{r}");
+    assert_eq!(r["result"]["reads"]["afterHover"], json!(200), "{r}");
 }
