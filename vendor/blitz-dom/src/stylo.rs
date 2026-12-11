@@ -125,18 +125,24 @@ use style_dom::ElementState;
 
 use style::values::computed::text::TextAlign as StyloTextAlign;
 
-pub(crate) struct LayoutThreadScope;
+pub(crate) struct LayoutThreadScope(bool);
 
 impl LayoutThreadScope {
     pub(crate) fn enter() -> Self {
-        style::thread_state::enter(ThreadState::LAYOUT);
-        Self
+        if style::thread_state::get().contains(ThreadState::LAYOUT) {
+            Self(false)
+        } else {
+            style::thread_state::enter(ThreadState::LAYOUT);
+            Self(true)
+        }
     }
 }
 
 impl Drop for LayoutThreadScope {
     fn drop(&mut self) {
-        style::thread_state::exit(ThreadState::LAYOUT);
+        if self.0 {
+            style::thread_state::exit(ThreadState::LAYOUT);
+        }
     }
 }
 
@@ -1970,6 +1976,9 @@ impl selectors::Element for BlitzNode<'_> {
                 return crate::layout::scroll_markers::scroll_button_matches(pe, direction, wm);
             }
             return *pe == pseudo;
+        }
+        if !matches!(self.data, NodeData::AnonymousBlock(_)) {
+            return false;
         }
         let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
             Some(el) => el

@@ -13483,3 +13483,40 @@ fn driver_table_role_row_name_dynamic_and_svg() {
     assert_eq!(reads["byRegex"], 1, "{r}");
     assert_eq!(reads["byRoleTableNth"], 1, "{r}");
 }
+
+#[test]
+fn click_and_hover_on_sticky_table_cells_do_not_scroll_container() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><body style="margin:0">
+          <div id="port" style="width:400px;overflow-x:auto">
+            <table style="border-collapse:separate;border-spacing:0;table-layout:fixed;width:2000px">
+              <tbody>
+                <tr>
+                  <td id="left" style="position:sticky;left:0;width:100px;background:#fff">Left</td>
+                  <td style="width:1800px">Middle</td>
+                  <td id="right" style="position:sticky;right:0;width:100px;background:#fff">
+                    <button id="act" type="button" onclick="window.__acts++">Act</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <script>window.__acts = 0;</script>
+        </body>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 2000, "steps": [
+            {"act": {"locator": {"css": "#act"}, "action": "click"}},
+            {"eval": {"expression": "({ acts: window.__acts, scroll: document.getElementById('port').scrollLeft })", "as": "afterClick"}},
+            {"eval": {"expression": "document.getElementById('port').scrollLeft = 200"}},
+            {"act": {"locator": {"css": "#left"}, "action": "hover"}},
+            {"eval": {"expression": "document.getElementById('port').scrollLeft", "as": "afterHover"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["afterClick"], json!({"acts": 1, "scroll": 0}), "{r}");
+    assert_eq!(r["result"]["reads"]["afterHover"], json!(200), "{r}");
+}

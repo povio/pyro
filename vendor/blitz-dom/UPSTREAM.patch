@@ -97927,22 +97927,28 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  use style::selector_parser::PseudoElement;
  use style::selector_parser::RestyleDamage;
  use style::stylesheets::layer_rule::LayerOrder;
-@@ -66,15 +125,54 @@
+@@ -66,15 +125,60 @@
  
  use style::values::computed::text::TextAlign as StyloTextAlign;
  
-+pub(crate) struct LayoutThreadScope;
++pub(crate) struct LayoutThreadScope(bool);
 +
 +impl LayoutThreadScope {
 +    pub(crate) fn enter() -> Self {
-+        style::thread_state::enter(ThreadState::LAYOUT);
-+        Self
++        if style::thread_state::get().contains(ThreadState::LAYOUT) {
++            Self(false)
++        } else {
++            style::thread_state::enter(ThreadState::LAYOUT);
++            Self(true)
++        }
 +    }
 +}
 +
 +impl Drop for LayoutThreadScope {
 +    fn drop(&mut self) {
-+        style::thread_state::exit(ThreadState::LAYOUT);
++        if self.0 {
++            style::thread_state::exit(ThreadState::LAYOUT);
++        }
 +    }
 +}
 +
@@ -97984,7 +97990,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          let root = TDocument::as_node(&&self.nodes[self.root_node_id])
              .first_element_child()
-@@ -82,9 +180,13 @@
+@@ -82,9 +186,13 @@
              .as_element()
              .unwrap();
  
@@ -98001,7 +98007,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          // Mark actively animating nodes as dirty
          let mut sets = self.animations.sets.write();
-@@ -137,7 +239,7 @@
+@@ -137,7 +245,7 @@
              stylist: &self.stylist,
              options: GLOBAL_STYLE_DATA.options.clone(),
              guards,
@@ -98010,7 +98016,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              animations: self.animations.clone(),
              current_time_for_animations: now,
              snapshot_map: &self.snapshots,
-@@ -150,24 +252,163 @@
+@@ -150,24 +258,163 @@
          let token = RecalcStyle::pre_traverse(root, &context);
  
          let mut nodes_needing_style_image_flush = Vec::new();
@@ -98181,7 +98187,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          for opaque in self.snapshots.keys() {
              let id = NodeId::from_u64(opaque.id() as u64);
-@@ -210,8 +451,263 @@
+@@ -210,8 +457,263 @@
  
          // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
          self.stylist.rule_tree().maybe_gc();
@@ -98446,7 +98452,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      /// Compute the style of an element which the regular style traversal
-@@ -223,12 +719,670 @@
+@@ -223,12 +725,670 @@
      /// (styling any unstyled ancestors along the way) without storing it on the
      /// node. Returns `None` for non-elements and elements outside the document.
      pub fn resolve_undisplayed_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
@@ -98473,15 +98479,14 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let node = self.nodes.get(node_id)?;
 -        if !node.is_element() || !node.flags.is_in_document() {
 +        if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
-             return None;
-         }
++            return None;
++        }
 +        if let Some(style) = caches.styles.get(&selectors::OpaqueElement::new(node)) {
 +            return Some(style.clone());
 +        }
 +        Some(self.resolve_undisplayed_styles(node_id, Some(caches))?.primary().clone())
 +    }
- 
--        style::thread_state::enter(ThreadState::LAYOUT);
++
 +    /// pyro: `false` while no style traversal has kept a
 +    /// `::before` / `::after` style for any element, so
 +    /// [`Self::pseudo_element_style`] with `generated_only` answers `None`
@@ -98625,8 +98630,8 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +    ) -> Option<Arc<ComputedValues>> {
 +        let node = self.nodes.get(node_id)?;
 +        if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
-+            return None;
-+        }
+             return None;
+         }
 +        let stored = node.try_stylo_element_data().and_then(|d| d.get()).and_then(|d| {
 +            let primary = d.styles.get_primary()?.clone();
 +            let eager = if pseudo.is_eager() { d.styles.pseudos.get(pseudo).cloned() } else { None };
@@ -98874,7 +98879,8 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +    fn inherited_highlight_style(&self, node_id: NodeId, pseudo: &style::selector_parser::PseudoElement) -> Option<Arc<ComputedValues>> {
 +        self.inherited_highlight_entry(node_id, pseudo).0
 +    }
-+
+ 
+-        style::thread_state::enter(ThreadState::LAYOUT);
 +    /// [`Self::inherited_highlight_style`] and whether a highlight rule of this element or of an
 +    /// ancestor sets `color` (so a child highlight inherits that value; without one the colour is
 +    /// the initial `currentcolor` of highlights, which each element resolves against its own colour:
@@ -99119,7 +99125,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          let guard = &self.guard;
          let guards = StylesheetGuards {
-@@ -240,25 +1394,49 @@
+@@ -240,25 +1400,49 @@
              stylist: &self.stylist,
              options: GLOBAL_STYLE_DATA.options.clone(),
              guards,
@@ -99158,8 +99164,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +        Some(styles)
 +    }
 +}
- 
--        Some(styles.primary().clone())
++
 +/// pyro: what [`BaseDocument::resolve_undisplayed_style_cached`] keeps
 +/// between reads while the document stays the same.
 +#[derive(Default)]
@@ -99167,7 +99172,8 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +    styles: style::traversal::UndisplayedStyleCache,
 +    selectors: Option<selectors::context::SelectorCaches>,
 +}
-+
+ 
+-        Some(styles.primary().clone())
 +impl UndisplayedCaches {
 +    /// Forgets everything: the document changed.
 +    pub fn clear(&mut self) {
@@ -99176,7 +99182,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  }
  
-@@ -276,11 +1454,13 @@
+@@ -276,11 +1460,13 @@
      }
  
      fn is_html_document(&self) -> bool {
@@ -99192,7 +99198,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn shared_lock(&self) -> &SharedRwLock {
-@@ -305,15 +1485,18 @@
+@@ -305,15 +1491,18 @@
          self
      }
  
@@ -99213,7 +99219,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  }
  
-@@ -408,25 +1591,56 @@
+@@ -408,25 +1597,56 @@
          OpaqueElement::from_ptr(non_null)
      }
  
@@ -99274,7 +99280,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.backward(n) {
              if node.is_element() {
-@@ -439,6 +1653,9 @@
+@@ -439,6 +1659,9 @@
      }
  
      fn next_sibling_element(&self) -> Option<Self> {
@@ -99284,7 +99290,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.forward(n) {
              if node.is_element() {
-@@ -456,7 +1673,11 @@
+@@ -456,7 +1679,11 @@
      }
  
      fn is_html_element_in_html_document(&self) -> bool {
@@ -99297,7 +99303,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_local_name(&self, local_name: &LocalName) -> bool {
-@@ -493,7 +1714,7 @@
+@@ -493,7 +1720,7 @@
      fn match_non_ts_pseudo_class(
          &self,
          pseudo_class: &<Self::Impl as selectors::SelectorImpl>::NonTSPseudoClass,
@@ -99306,7 +99312,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      ) -> bool {
          match *pseudo_class {
              NonTSPseudoClass::Active => self.element_state().contains(ElementState::ACTIVE),
-@@ -501,44 +1722,230 @@
+@@ -501,44 +1728,230 @@
                  .element_state()
                  .intersects(ElementState::VISITED_OR_UNVISITED),
              NonTSPseudoClass::Checked => self.element_state().contains(ElementState::CHECKED),
@@ -99566,7 +99572,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          }
      }
  
-@@ -547,6 +1954,23 @@
+@@ -547,6 +1960,26 @@
          pe: &PseudoElement,
          _context: &mut MatchingContext<Self::Impl>,
      ) -> bool {
@@ -99587,10 +99593,13 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            }
 +            return *pe == pseudo;
 +        }
++        if !matches!(self.data, NodeData::AnonymousBlock(_)) {
++            return false;
++        }
          let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
              Some(el) => el
                  .styles
-@@ -581,12 +2005,15 @@
+@@ -581,12 +2014,15 @@
          }
      }
  
@@ -99607,7 +99616,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_id(
-@@ -600,6 +2027,10 @@
+@@ -600,6 +2036,10 @@
              .unwrap_or(false)
      }
  
@@ -99618,7 +99627,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      fn has_class(
          &self,
          search_name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
-@@ -612,19 +2043,32 @@
+@@ -612,19 +2052,32 @@
          })
      }
  
@@ -99656,7 +99665,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_root(&self) -> bool {
-@@ -641,6 +2085,16 @@
+@@ -641,6 +2094,16 @@
      }
  
      fn add_element_unique_hashes(&self, filter: &mut selectors::bloom::BloomFilter) -> bool {
@@ -99673,7 +99682,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
          true
      }
-@@ -651,19 +2105,100 @@
+@@ -651,19 +2114,100 @@
  
      type TraversalChildrenIterator = Traverser<'a>;
  
@@ -99778,7 +99787,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
-@@ -674,25 +2209,28 @@
+@@ -674,25 +2218,28 @@
          })
      }
  
@@ -99814,7 +99823,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              .map(|f| f.borrow_arc())
      }
  
-@@ -701,11 +2239,35 @@
+@@ -701,11 +2248,35 @@
      }
  
      fn has_part_attr(&self) -> bool {
@@ -99852,7 +99861,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn id(&self) -> Option<&style::Atom> {
-@@ -803,9 +2365,15 @@
+@@ -803,9 +2374,15 @@
          false
      }
  
@@ -99868,7 +99877,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn set_may_have_animations(&self) {
-@@ -818,6 +2386,10 @@
+@@ -818,6 +2395,10 @@
          if !self.may_have_animations() {
              return false;
          }
@@ -99879,7 +99888,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let key = AnimationSetKey::new_for_non_pseudo(TNode::opaque(&TElement::as_node(self)));
          context
              .animations
-@@ -852,6 +2424,10 @@
+@@ -852,6 +2433,10 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -99890,7 +99899,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_animation_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -864,6 +2440,9 @@
+@@ -864,6 +2449,9 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -99900,7 +99909,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_transition_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -873,31 +2452,96 @@
+@@ -873,31 +2461,96 @@
      }
  
      fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
@@ -100005,7 +100014,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_html_document_body_element(&self) -> bool {
-@@ -909,35 +2553,298 @@
+@@ -909,35 +2562,298 @@
              return false;
          }
  
@@ -100316,7 +100325,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              ));
          };
  
-@@ -1083,6 +2990,75 @@
+@@ -1083,6 +2999,75 @@
                  .find(|declaration| matches!(declaration, PropertyDeclaration::FontFamily(_)))
          }
  
@@ -100392,7 +100401,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          // `<input type=image>` is the only input type that is replaced
          // content, and it is the only one that takes the embedded-content
          // presentational attributes. The type attribute is matched ASCII
-@@ -1092,14 +3068,435 @@
+@@ -1092,14 +3077,435 @@
                  attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
              });
  
@@ -100829,7 +100838,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              if *name == local_name!("lang") {
                  if attr.name.ns == ns!(xml) {
                      lang = Some(value);
-@@ -1125,12 +3522,56 @@
+@@ -1125,12 +3531,56 @@
                  }
              }
  
@@ -100890,7 +100899,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                      _ => None,
                  };
  
-@@ -1139,6 +3580,90 @@
+@@ -1139,6 +3589,90 @@
                  }
              }
  
@@ -100981,7 +100990,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // `valign` on HTML table row groups, rows and cells maps to
              // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
              // is a shorthand in Stylo, so push the three longhands each keyword
-@@ -1164,7 +3689,7 @@
+@@ -1164,7 +3698,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -100990,7 +100999,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1220,7 +3745,7 @@
+@@ -1220,7 +3754,7 @@
              } else {
                  false
              };
@@ -100999,7 +101008,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  // Three of these use the "(ignoring zero)" variant of the
                  // mapping, where a zero is dropped instead of honoured:
                  // `table width`, and `td`/`th` in both axes.
-@@ -1270,7 +3795,13 @@
+@@ -1270,7 +3804,13 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -101014,7 +101023,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +3838,54 @@
+@@ -1307,45 +3847,54 @@
                  }
              }
  
@@ -101105,7 +101114,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,163 +3898,230 @@
+@@ -1358,163 +3907,230 @@
                  }
              }
  
@@ -101472,7 +101481,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          None
      }
  }
-@@ -1527,6 +4134,65 @@
+@@ -1527,6 +4143,65 @@
      /// dedicated storage on the node (see `flush_image_layers_from_style`)
      /// because their style changed during this traversal.
      nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
@@ -101538,7 +101547,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  }
  
  impl<'a> RecalcStyle<'a> {
-@@ -1534,11 +4200,228 @@
+@@ -1534,11 +4209,228 @@
          RecalcStyle {
              context,
              nodes_needing_style_image_flush: Mutex::new(Vec::new()),
@@ -101767,7 +101776,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +4429,326 @@
+@@ -1546,14 +4438,326 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -102096,7 +102105,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4792,28 @@
+@@ -1597,6 +4801,28 @@
      }
  }
  
@@ -102125,7 +102134,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4840,9 @@
+@@ -1623,6 +4849,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -102135,7 +102144,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4889,50 @@
+@@ -1669,12 +4898,50 @@
                      .push(pe_node_id);
              }
          }
@@ -102186,7 +102195,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +4947,51 @@
+@@ -1689,24 +4956,51 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -102246,7 +102255,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +5022,842 @@
+@@ -1737,3 +5031,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }
