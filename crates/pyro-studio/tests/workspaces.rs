@@ -665,3 +665,25 @@ fn a_dev_server_that_exits_is_failed() {
     assert_eq!(f.manager.start_dev_server(f.project.clone(), "main".into()).unwrap().status, DevServerStatus::Starting);
     assert_eq!(f.manager.stop_dev_server(f.project.clone(), "main".into()).unwrap().status, DevServerStatus::Stopped);
 }
+
+/// A host app may block or ignore SIGTERM (the Swift app does); git then never sees its own helpers
+/// end. The first push of a new branch is where that showed: Save hung for good.
+#[test]
+fn save_finishes_when_the_host_ignores_sigterm() {
+    // Process-wide, so the other tests in this binary run under it too. That is the point.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    // Leaked, so a hang fails the test instead of hanging it on the fixture's drop.
+    let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
+    let (id, dir) = f.start("Signals", Some("ACME-900"));
+    write(&dir, "pricing.txt", "title: Pricing\npadding: 20\n");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f.manager.save(f.project.clone(), id, None)).ok());
+    let saved = rx.recv_timeout(Duration::from_secs(30)).expect("save did not finish").unwrap();
+    assert_eq!(saved.push, PushOutcome::Pushed);
+}

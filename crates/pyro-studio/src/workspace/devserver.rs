@@ -253,6 +253,7 @@ fn supervise(server: &Arc<Server>, launch: &Launch, command: &str, port: Option<
     if let Some(port) = port {
         cmd.env("PORT", port.to_string());
     }
+    super::git::default_signals(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return End::NotStarted(e.to_string()),

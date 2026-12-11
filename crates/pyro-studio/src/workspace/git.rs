@@ -58,6 +58,25 @@ pub(crate) fn on_path(path: &OsString, program: &str) -> bool {
     std::env::split_paths(path).any(|dir| dir.join(program).is_file())
 }
 
+/// Gives a child an empty signal mask and the default action for the signals a host app may
+/// block or ignore. Both are inherited across exec, and git ends its own helpers with SIGTERM:
+/// with it blocked, `git fetch` waits for ever on a `git-upload-pack` that never exits.
+pub(crate) fn default_signals(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `sigprocmask` and `signal` are async-signal-safe; the closure touches nothing else.
+    unsafe {
+        command.pre_exec(|| {
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+}
+
 impl Tools {
     fn command(&self, program: &str, dir: &Path) -> Command {
         let mut c = Command::new(program);
@@ -70,6 +89,7 @@ impl Tools {
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
+        default_signals(&mut c);
         c
     }
 
