@@ -59,7 +59,17 @@ fn install_with_global(
                             s.wrap_fresh::<crate::dom_rect::DomRectReadOnly>(data, None)?.value()
                         });
                     }
-                    Ok(crate::file::clone_host(s, value)?.unwrap_or_else(|| s.undefined()))
+                    if let Some(file_copy) = crate::file::clone_host(s, value)? {
+                        return Ok(file_copy);
+                    }
+                    let copy = crate::crypto::clone_platform_object(s, value)?;
+                    if !copy.is_undefined() {
+                        if let Some(marker) = args.get(3).as_object() {
+                            marker.set_index(0, s.boolean(true))?;
+                        }
+                        return Ok(copy);
+                    }
+                    Ok(s.undefined())
                 }
                 1 => Ok(crate::message_channel::prepare_transfer(s, value)?.unwrap_or_else(|| s.undefined())),
                 // A platform object the script does not know (CryptoKey,

@@ -350,39 +350,7 @@
 
   // ----- CryptoKey ---------------------------------------------------------
 
-  let slotsOf;
-  class CryptoKey {
-    #k;
-    // A rest parameter keeps the interface object's length at 0.
-    constructor(...a) {
-      if (a[0] !== token) throw new TypeErrorC('Illegal constructor');
-      this.#k = a[1];
-    }
-    get type() {
-      return this.#k.type;
-    }
-    get extractable() {
-      return this.#k.extractable;
-    }
-    get algorithm() {
-      return this.#k.algorithm;
-    }
-    get usages() {
-      return this.#k.usagesObject;
-    }
-    static {
-      slotsOf = (v) => (isObject(v) && #k in v ? v.#k : undefined);
-    }
-  }
-  const keyProperties = getOwnPropertyNames(CryptoKey.prototype);
-  for (let n = 0; n < keyProperties.length; n++) {
-    const key = keyProperties[n];
-    if (key === 'constructor') continue;
-    const desc = ownDescriptor(CryptoKey.prototype, key);
-    desc.enumerable = true;
-    defineProperty(CryptoKey.prototype, key, desc);
-  }
-  defineProperty(CryptoKey.prototype, symbolToStringTag, { value: 'CryptoKey', configurable: true });
+  const slotsOf = (v) => N.cryptoKeySlots(v);
 
   // The `algorithm` attribute's object, made once per key.
   const algorithmObject = (alg) => {
@@ -403,7 +371,7 @@
   };
   const makeKey = (type, extractable, alg, usages, material) => {
     const ordered = canonicalUsages(usages);
-    return new CryptoKey(token, {
+    return N.makeCryptoKey({
       type, extractable, alg, usages: ordered, material,
       algorithm: algorithmObject(alg), usagesObject: copyList(ordered),
     });
@@ -1176,7 +1144,6 @@
   };
 
   return {
-    CryptoKey,
     supports,
     // SubtleCrypto.<name>(...args) as a promise; argument errors reject it.
     call: (name, args) => run(() => methods[name](args)),
