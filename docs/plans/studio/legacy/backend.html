@@ -1,0 +1,1143 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Pyro Studio Backend</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE backend: the same desktop tool for the Robodev side of the app; calm, plain, safe by default
+   IDEA one environment scopes the whole page; writes only on local dev and previews
+   PICTURE sections left, the work centre, context right
+   COLOUR graphite/paper chrome; Pyro orange accent; env colours green local, violet preview, amber staging, red production
+   TYPE Inter for UI, JetBrains Mono for SQL, URLs, logs
+   LAYOUT laptop: nav 216, centre flexible, context 340; panes scroll on their own */
+:root{color-scheme:light dark;--bg:light-dark(#eceef1,#121316);--panel:light-dark(#ffffff,#1b1c20);--panel2:light-dark(#f5f6f8,#232429);--line:light-dark(#dfe2e7,#2e3036);--ink:light-dark(#16181d,#e9eaee);--mute:light-dark(#646a75,#9a9fab);--acc:#ff5a1f;--accs:light-dark(#fff0e9,#3a2116);--ok:#1f9d55;--oks:light-dark(#e6f6ec,#15301f);--bad:#d8432f;--bads:light-dark(#fdecea,#3a1a16);--warn:#b7791f;--warns:light-dark(#fdf3e1,#33270f);--mrg:#7c5cff;--mrgs:light-dark(#f0ecff,#251f3d);--canvas:light-dark(#e3e6ea,#0d0e10);--blue:#2f6bff;--blues:light-dark(#eaf0ff,#17213d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 Inter,system-ui,sans-serif;overflow:hidden}
+button{font:inherit;color:inherit;cursor:pointer}
+a{color:inherit}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+svg.i{width:14px;height:14px;flex:none;vertical-align:-2px}
+.app{height:100%;display:grid;grid-template-rows:48px minmax(0,1fr);grid-template-columns:216px minmax(0,1fr) 340px}
+.app.nolink{grid-template-columns:216px minmax(0,1fr)}
+.top{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:0 max(14px,env(safe-area-inset-left,0px));background:var(--panel);border-bottom:1px solid var(--line)}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;text-decoration:none;color:inherit}.logo svg{width:24px;height:24px}
+.sp{flex:1}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.pill .dot,.edot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none;display:inline-block}
+button.pill:hover{border-color:var(--mute)}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:6px 11px;font-weight:500;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
+.btn:hover{background:var(--panel2)}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.ok{background:var(--ok);border-color:var(--ok);color:#fff}
+.btn.danger{color:var(--bad)}
+.btn.dangerf{background:var(--bad);border-color:var(--bad);color:#fff}
+.btn.sm{padding:3px 8px;font-size:12px}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.proj{font-weight:600}
+.btn.icon{padding:5px;width:28px;height:28px;justify-content:center}
+.mode{display:flex;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:2px}
+.mode a,.mode b{padding:3px 10px;border-radius:6px;font-weight:500;text-decoration:none;color:var(--mute)}
+.mode b{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--line)}
+.mode a:hover{color:var(--ink)}
+.menuwrap{position:relative}
+.menu{position:absolute;left:0;top:calc(100% + 6px);z-index:40;min-width:190px;background:var(--panel);border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 24px rgb(0 0 0/.18);padding:4px;display:grid}
+.menu.r{left:auto;right:0}
+.menu.fl{position:fixed}
+.menu button{border:0;background:none;text-align:left;padding:7px 10px;border-radius:6px;white-space:nowrap;display:flex;gap:8px;align-items:flex-start}
+.menu button>span{display:grid}
+.menu button:hover{background:var(--panel2)}
+.menu button.on{font-weight:600;color:var(--acc)}
+.menu button:disabled{opacity:.5;cursor:default}
+.menu button small{display:block;color:var(--mute);font-weight:400}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px 0;width:100%}
+.menu .edot{margin-top:5px}
+.seg{display:inline-flex;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:2px}
+.seg button{border:0;background:none;padding:3px 10px;border-radius:6px;font-weight:500;color:var(--mute);display:inline-flex;align-items:center;gap:5px}
+.seg button.on{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--line),inset 0 -2px 0 var(--acc)}
+.seg button:hover{color:var(--ink)}
+.n{font-size:10.5px;background:var(--panel2);border:1px solid var(--line);border-radius:99px;padding:0 6px;color:var(--mute);font-weight:600}
+.n.w{background:var(--warns);color:var(--warn);border-color:transparent}
+.n.b{background:var(--bads);color:var(--bad);border-color:transparent}
+
+/* left nav */
+.left{background:var(--panel);border-right:1px solid var(--line);display:grid;grid-template-rows:minmax(0,1fr) auto;overflow:hidden}
+.nav{padding:10px 8px;display:grid;gap:2px;align-content:start;overflow:auto}
+.nav .h{font-size:11px;font-weight:600;color:var(--mute);margin:4px 8px 6px;text-transform:uppercase;letter-spacing:.04em}
+.nv{display:flex;align-items:center;gap:9px;border:1px solid transparent;background:none;border-radius:8px;padding:7px 9px;text-align:left;font-weight:500;width:100%}
+.nv:hover{background:var(--panel2)}
+.nv.on{background:var(--accs);border-color:var(--acc);color:var(--ink)}
+.nv svg{width:16px;height:16px;color:var(--mute)}
+.nv.on svg{color:var(--acc)}
+.nv span.l{flex:1}
+.nv:disabled{opacity:.45;cursor:default}
+.envbox{margin:12px 4px 0;border:1px solid var(--line);border-radius:9px;padding:9px 10px;display:grid;gap:4px;font-size:12px;background:var(--panel2)}
+.envbox b{display:flex;align-items:center;gap:6px}
+.envbox small{color:var(--mute)}
+.lfoot{border-top:1px solid var(--line);padding:8px 10px;display:flex;gap:8px;align-items:center;color:var(--mute);font-size:11.5px}
+.lnk{border:0;background:none;color:var(--mute);text-decoration:underline;padding:0;font-size:12px}
+.lnk:hover{color:var(--ink)}
+
+/* centre */
+.center{display:grid;grid-template-rows:auto minmax(0,1fr);background:var(--bg);overflow:hidden;position:relative}
+.chead{background:var(--panel);border-bottom:1px solid var(--line);padding:9px 16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:50px}
+.chead h1{font-size:15px;margin:0;font-weight:600}
+.chead .sub{color:var(--mute);font-size:12px}
+.cbody{overflow:auto;position:relative}
+.pad{padding:14px 16px;display:grid;gap:12px;align-content:start}
+.banner{display:flex;align-items:center;gap:10px;border-radius:9px;padding:8px 12px;font-size:12.5px;border:1px solid}
+.banner.ro{background:var(--warns);border-color:color-mix(in srgb,var(--warn) 40%,var(--line));color:light-dark(#7a4f10,#e8c27a)}
+.banner.rw{background:var(--oks);border-color:color-mix(in srgb,var(--ok) 35%,var(--line));color:light-dark(#145c33,#8fe0b0)}
+.banner.pv{background:var(--mrgs);border-color:color-mix(in srgb,var(--mrg) 35%,var(--line));color:light-dark(#4b35b8,#c3b5ff)}
+.banner .mono{font-size:11.5px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.card>header{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--panel2);font-weight:600;font-size:12px}
+.info{font-size:12px;color:var(--mute);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.empty{color:var(--mute);text-align:center;padding:40px 20px;display:grid;gap:10px;justify-items:center}
+.search{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:7px;padding:4px 8px;color:var(--mute);background:var(--panel)}
+.search input{border:0;outline:0;background:none;font:inherit;color:var(--ink);width:100%}
+.search input::placeholder{color:var(--mute)}
+.chip{font-size:10.5px;font-weight:600;border-radius:4px;padding:1px 5px;background:var(--panel2);border:1px solid var(--line);color:var(--mute);white-space:nowrap}
+.chip.pk{color:#a16207;background:light-dark(#fef6dc,#33290f);border-color:transparent}
+.chip.fk{color:var(--blue);background:var(--blues);border-color:transparent}
+.chip.uq{color:var(--mrg);background:var(--mrgs);border-color:transparent}
+.chip.pend{color:var(--warn);background:var(--warns);border-color:transparent}
+.chip.new{color:var(--ok);background:var(--oks);border-color:transparent}
+.m{font:700 10.5px "JetBrains Mono",monospace;border-radius:4px;padding:1px 5px;color:#fff;flex:none;display:inline-block;min-width:40px;text-align:center}
+.m.GET{background:var(--blue)}.m.POST{background:var(--ok)}.m.PATCH{background:var(--warn)}.m.DELETE{background:var(--bad)}
+.sc{font:600 11.5px "JetBrains Mono",monospace}
+.sc.s2{color:var(--ok)}.sc.s4{color:var(--warn)}.sc.s5{color:var(--bad)}
+.fchip{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:3px 10px;font-size:12px;font-weight:500;display:inline-flex;gap:6px;align-items:center}
+.fchip.on{border-color:var(--acc);background:var(--accs);color:var(--ink)}
+.sw{width:34px;height:20px;border-radius:99px;border:0;background:light-dark(#cfd3da,#3a3c43);position:relative;padding:0;flex:none}
+.sw::after{content:"";position:absolute;left:2px;top:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgb(0 0 0/.25);transition:left .15s}
+.sw[aria-checked=true]{background:var(--acc)}
+.sw[aria-checked=true]::after{left:16px}
+.sw:disabled{opacity:.5;cursor:default}
+.swl{display:flex;align-items:center;gap:8px;font-size:12.5px}
+.kv{display:grid;grid-template-columns:110px 1fr;gap:4px 10px;font-size:12px}
+.kv dt{color:var(--mute)}.kv dd{margin:0;overflow-wrap:anywhere}
+.rp{padding:12px;display:grid;gap:12px;align-content:start}
+.rp h2{font-size:14px;margin:0;display:flex;align-items:center;gap:8px}
+.rp h3{font-size:11px;font-weight:600;color:var(--mute);margin:4px 0 0;text-transform:uppercase;letter-spacing:.04em}
+.cli{font:11.5px/1.55 "JetBrains Mono",monospace;background:#16181d;color:#d7dae0;border-radius:8px;padding:8px 10px;white-space:pre-wrap;word-break:break-word}
+.cli .c::before{content:"$ ";color:#ff8a5c}
+.cli .ok{color:#5fd38d}.cli .bad{color:#ff7a66}.cli .dim{color:#7d828d}.cli .wn{color:#f0c674}
+.list{border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--panel)}
+.li{display:flex;align-items:center;gap:8px;padding:7px 10px;border:0;border-bottom:1px solid var(--line);background:var(--panel);width:100%;text-align:left}
+.li:last-child{border-bottom:0}
+button.li:hover,a.li:hover{background:var(--panel2)}
+.li.on{background:var(--accs)}
+.li .grow{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.li small{color:var(--mute)}
+a.li{text-decoration:none}
+
+/* ER diagram */
+.er{position:absolute;inset:0;background:var(--canvas);background-image:radial-gradient(light-dark(#c9cdd4,#2a2c31) 1px,transparent 1px);background-size:18px 18px;overflow:hidden;cursor:grab;touch-action:none}
+.er.drag{cursor:grabbing}
+.world{position:absolute;left:0;top:0;transform-origin:0 0}
+.world svg{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+.rel{fill:none;stroke:light-dark(#9aa0ab,#5d626d);stroke-width:1.5}
+.rel.hi{stroke:var(--acc);stroke-width:2}
+.relc{fill:light-dark(#9aa0ab,#5d626d)}.relc.hi{fill:var(--acc)}
+.tb{position:absolute;width:230px;background:var(--panel);border:1px solid var(--line);border-radius:9px;box-shadow:0 1px 2px rgb(0 0 0/.06);cursor:pointer;overflow:hidden;text-align:left;padding:0}
+.tb:hover{border-color:var(--mute)}
+.tb.on{border-color:var(--acc);box-shadow:0 0 0 2px color-mix(in srgb,var(--acc) 30%,transparent)}
+.tb header{height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;background:var(--panel2);border-bottom:1px solid var(--line);font-weight:600}
+.tb header small{margin-left:auto;color:var(--mute);font-weight:500;font-size:11px}
+.tb .cr{height:22px;display:flex;align-items:center;gap:6px;padding:0 10px;font-size:12px}
+.tb .cr .cn{flex:1;font-family:"JetBrains Mono",monospace;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tb .cr .ct{color:var(--mute);font-family:"JetBrains Mono",monospace;font-size:10.5px}
+.tb .cr.pend{background:var(--warns)}
+.tb .cr .k{font:700 9px Inter,sans-serif;border-radius:3px;padding:0 3px;width:20px;text-align:center}
+.tb .cr .k.pk{background:light-dark(#fef6dc,#33290f);color:#a16207}.tb .cr .k.fk{background:var(--blues);color:var(--blue)}.tb .cr .k.e{visibility:hidden}
+.ertools{position:absolute;right:12px;bottom:12px;display:flex;gap:4px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:3px;box-shadow:0 2px 8px rgb(0 0 0/.08);cursor:default}
+.ertools .z{font:500 11.5px "JetBrains Mono",monospace;width:44px;text-align:center;color:var(--mute)}
+.erbadge{position:absolute;left:12px;top:12px;cursor:default}
+.erleg{position:absolute;left:12px;bottom:12px;display:flex;gap:8px;align-items:center;font-size:11.5px;color:var(--mute);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:4px 8px;cursor:default}
+
+/* data grid */
+.dlay{display:grid;grid-template-columns:190px minmax(0,1fr);height:100%}
+.dtables{border-right:1px solid var(--line);background:var(--panel);overflow:auto;padding:8px}
+.dt{display:flex;align-items:center;gap:8px;width:100%;border:1px solid transparent;background:none;border-radius:7px;padding:6px 8px;text-align:left;font-family:"JetBrains Mono",monospace;font-size:12px}
+.dt:hover{background:var(--panel2)}
+.dt.on{background:var(--accs);border-color:var(--acc)}
+.dt span{flex:1}.dt small{color:var(--mute);font-family:Inter,sans-serif}
+.dmain{display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;overflow:hidden}
+.dbar{display:flex;gap:8px;align-items:center;padding:10px 14px 8px;flex-wrap:wrap}
+.dbn{padding:0 14px 8px}
+.gridw{overflow:auto;margin:0 14px;border:1px solid var(--line);border-radius:9px;background:var(--panel)}
+table.g{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}
+.g th{position:sticky;top:0;background:var(--panel2);text-align:left;font-weight:600;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;font-family:"JetBrains Mono",monospace;font-size:11.5px;z-index:1}
+.g th small{color:var(--mute);font-weight:400;margin-left:4px}
+.g td{padding:5px 10px;border-bottom:1px solid var(--line);white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;font-family:"JetBrains Mono",monospace;font-size:11.5px}
+.g tr:last-child td{border-bottom:0}
+.g tr:hover td{background:var(--panel2)}
+.g tr.sel td{background:var(--accs)}
+.g td.ed{cursor:text}
+.g td.ed:hover{box-shadow:inset 0 0 0 1px var(--line)}
+.g td.editing{padding:2px 4px;overflow:visible}
+.g td.editing input{width:100%;min-width:120px;font:11.5px "JetBrains Mono",monospace;border:1px solid var(--acc);border-radius:5px;padding:3px 5px;outline:0;background:var(--panel);color:var(--ink)}
+.g td.act{width:34px;padding:2px 6px}
+.g .null{color:var(--mute);font-style:italic}
+.g td.flash{animation:fl 1.2s}@keyframes fl{0%{background:var(--oks)}}
+.ib{width:24px;height:24px;border-radius:6px;border:1px solid transparent;background:none;display:grid;place-items:center;padding:0;color:var(--mute)}
+.ib:hover{color:var(--bad);border-color:var(--line);background:var(--panel)}
+.pager{display:flex;align-items:center;gap:8px;padding:8px 14px 12px;font-size:12px;color:var(--mute)}
+
+/* migrations */
+.mlay{display:grid;grid-template-columns:300px minmax(0,1fr);height:100%}
+.mlist{border-right:1px solid var(--line);background:var(--panel);overflow:auto;padding:10px;display:grid;gap:4px;align-content:start}
+.mi{display:grid;gap:2px;border:1px solid transparent;background:none;border-radius:8px;padding:7px 9px;text-align:left;width:100%}
+.mi:hover{background:var(--panel2)}
+.mi.on{border-color:var(--acc);background:var(--accs)}
+.mi .r1{display:flex;gap:6px;align-items:center}
+.mi .r1 .mono{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.mi small{color:var(--mute);font-size:11.5px}
+.mview{overflow:auto;padding:14px 16px;display:grid;gap:12px;align-content:start}
+.dl{font:11.5px/1.6 "JetBrains Mono",monospace;overflow:auto}
+.dl div{white-space:pre;padding:0 12px 0 0;display:grid;grid-template-columns:22px 1fr}
+.dl div::before{content:attr(data-s);text-align:center;color:var(--mute)}
+.dl .a{background:light-dark(#e9f7ee,#14301f)}.dl .a::before{color:var(--ok)}
+.dl .d{background:light-dark(#fdeeec,#3a1a16)}.dl .d::before{color:var(--bad)}
+.dl div.hh{color:var(--mute);background:var(--panel2)}
+
+/* apis */
+.alay{display:grid;grid-template-columns:320px minmax(0,1fr);height:100%}
+.alist{border-right:1px solid var(--line);background:var(--panel);overflow:auto;padding:8px;display:grid;gap:2px;align-content:start}
+.ae{display:grid;gap:3px;border:1px solid transparent;background:none;border-radius:8px;padding:7px 9px;text-align:left;width:100%}
+.ae:hover{background:var(--panel2)}
+.ae.on{border-color:var(--acc);background:var(--accs)}
+.ae .r1{display:flex;align-items:center;gap:8px}
+.ae .r1 .mono{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.ae small{color:var(--mute);font-size:11.5px;padding-left:48px}
+.aview{overflow:auto;padding:14px 16px;display:grid;gap:12px;align-content:start}
+pre.code{margin:0;font:11.5px/1.55 "JetBrains Mono",monospace;padding:8px 12px;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
+.try{display:grid;gap:8px;padding:10px 12px}
+.tryrow{display:flex;gap:8px;align-items:center}
+.tryrow .host{color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
+.tryrow .path{white-space:nowrap;flex:none}
+.fld{width:100%;font:12px "JetBrains Mono",monospace;border:1px solid var(--line);border-radius:7px;padding:7px 8px;background:var(--panel2);color:var(--ink);outline:0}
+.fld:focus{border-color:var(--acc)}
+textarea.fld{resize:vertical;min-height:70px}
+.resp{border-top:1px solid var(--line)}
+.resp header{display:flex;gap:10px;align-items:center;padding:6px 12px;font-size:12px;background:var(--panel2);border-bottom:1px solid var(--line)}
+
+/* environments */
+.egrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.ecard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:grid;gap:9px;align-content:start;cursor:pointer;text-align:left}
+.ecard:hover{border-color:var(--mute)}
+.ecard.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.ecard .r1{display:flex;align-items:center;gap:8px}
+.ecard .r1 b{font-size:14px}
+.ecard .acts{display:flex;gap:6px;flex-wrap:wrap}
+.stt{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600}
+.stt i{width:8px;height:8px;border-radius:50%;background:var(--c)}
+.stt.busy i{animation:pl 1s infinite}@keyframes pl{50%{opacity:.25}}
+.urlb{border:0;background:none;padding:0;font:12px "JetBrains Mono",monospace;color:var(--blue);text-align:left;text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--blue) 35%,transparent);overflow-wrap:anywhere}
+
+/* logs */
+.lbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+table.lg{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}
+.lg th{position:sticky;top:0;background:var(--panel2);text-align:left;font-weight:600;padding:6px 10px;border-bottom:1px solid var(--line);font-size:11.5px;color:var(--mute);z-index:1}
+.lg td{padding:5px 10px;border-bottom:1px solid var(--line);white-space:nowrap;font-family:"JetBrains Mono",monospace;font-size:11.5px;cursor:pointer}
+.lg tr:hover td{background:var(--panel2)}
+.lg tr.sel td{background:var(--accs)}
+.lg tr.fresh td{animation:fl 1.4s}
+.lg td.pathc{max-width:300px;overflow:hidden;text-overflow:ellipsis}
+.lg .src{font-family:Inter,sans-serif;font-size:11px;color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 30%,var(--line));background:var(--bads);border-radius:4px;padding:0 5px;text-decoration:none}
+.logw{border:1px solid var(--line);border-radius:9px;overflow:auto;background:var(--panel);max-height:100%}
+
+/* settings */
+.srow{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line)}
+.srow:last-child{border-bottom:0}
+.srow .grow{flex:1;display:grid}
+.srow small{color:var(--mute)}
+.av{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:11px;font-weight:700;color:#fff;background:#5b616d;flex:none}
+.rolebtn{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:3px 8px;font-size:12px;display:inline-flex;gap:4px;align-items:center}
+.rolebtn:hover{background:var(--panel2)}
+.setstat{font-size:11.5px;font-weight:600;border-radius:5px;padding:1px 7px}
+.setstat.y{background:var(--oks);color:var(--ok)}.setstat.nn{background:var(--panel2);color:var(--mute);border:1px solid var(--line)}
+
+/* drawer */
+.drawer{position:absolute;left:0;right:0;bottom:0;height:46%;background:#121316;color:#d7dae0;display:grid;grid-template-rows:auto minmax(0,1fr);z-index:20;box-shadow:0 -10px 30px rgb(0 0 0/.25);border-top:1px solid #2e3036}
+.drawer header{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid #2e3036;font-weight:600;font-size:12px}
+.drawer header .btn{background:#1f2126;border-color:#34363d;color:#d7dae0}
+.drawer .tlog{overflow:auto;padding:10px 14px;font:11.5px/1.6 "JetBrains Mono",monospace;white-space:pre-wrap;word-break:break-word}
+.tlog .c::before{content:"$ ";color:#ff8a5c}.tlog .c{color:#fff}
+.tlog .ok{color:#5fd38d}.tlog .bad{color:#ff7a66}.tlog .dim{color:#7d828d}.tlog .wn{color:#f0c674}
+
+/* ask */
+.ask{position:absolute;right:12px;top:62px;bottom:12px;width:min(360px,calc(100% - 24px));background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 48px rgb(0 0 0/.22);z-index:30;padding:12px;display:flex;flex-direction:column;gap:8px}
+.ask .hd{display:flex;align-items:center;gap:8px}
+.ask .tag{font-size:11px;color:var(--mute);border:1px solid var(--line);border-radius:99px;padding:0 7px}
+.ask .log{flex:1;overflow:auto;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:8px 0;display:grid;gap:8px;align-content:start}
+.ask .log div{display:grid;grid-template-columns:52px 1fr;gap:8px;font-size:12.5px}
+.ask .log .who{color:var(--acc);font-weight:600}.ask .log .who.u{color:var(--mute)}
+.ask textarea{width:100%;border:1px solid var(--line);border-radius:9px;padding:9px 10px;background:var(--panel2);font:inherit;font-size:13px;color:inherit;resize:none;outline:0}
+.ask textarea:focus{border-color:var(--acc)}
+.ask .sug{display:flex;gap:4px;flex-wrap:wrap}
+.ask .sug button{border:1px solid var(--line);background:var(--panel2);border-radius:99px;padding:2px 9px;font-size:11.5px;color:var(--mute)}
+.ask .sug button:hover{color:var(--ink);border-color:var(--mute)}
+
+.right{background:var(--panel);border-left:1px solid var(--line);overflow:auto}
+.toast{position:fixed;left:50%;top:60px;transform:translateX(-50%);background:var(--ink);color:var(--panel);border-radius:9px;padding:9px 14px;z-index:80;font-weight:500;box-shadow:0 10px 30px rgb(0 0 0/.25);max-width:min(600px,calc(100vw - 32px))}
+.toast a{color:#ffb38f}
+.modal{position:fixed;inset:0;background:rgb(10 11 14/.42);display:grid;place-items:center;z-index:70;padding:16px}
+.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(480px,100%);box-shadow:0 24px 64px rgb(0 0 0/.3);overflow:hidden}
+.modal header{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.modal .bd{padding:14px 16px;display:grid;gap:10px}
+.modal .bd ul{margin:0;padding-left:18px}
+.modal footer{display:flex;gap:8px;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel2)}
+.modal label{display:grid;gap:4px;font-size:12px;color:var(--mute)}
+.pick{display:grid;gap:4px}
+.pick button{display:flex;gap:10px;align-items:center;text-align:left;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:8px 10px}
+.pick button:hover{border-color:var(--mute)}
+.pick button.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc) inset}
+.pick button small{display:block;color:var(--mute)}
+.pick .rd{width:14px;height:14px;border-radius:50%;border:1.5px solid var(--line);flex:none}
+.pick button.on .rd{border:4px solid var(--acc)}
+.warnbox{background:var(--warns);border:1px solid color-mix(in srgb,var(--warn) 40%,var(--line));border-radius:8px;padding:8px 10px;font-size:12.5px}
+.badbox{background:var(--bads);border:1px solid color-mix(in srgb,var(--bad) 40%,var(--line));border-radius:8px;padding:8px 10px;font-size:12.5px}
+.spin{width:13px;height:13px;border-radius:50%;border:2px solid var(--acc);border-top-color:transparent;animation:spn .9s linear infinite;display:inline-block;flex:none}
+@keyframes spn{to{transform:rotate(360deg)}}
+
+/* not linked */
+.nl{display:grid;place-items:center;height:100%;padding:24px}
+.nlc{max-width:520px;text-align:center;display:grid;gap:12px;justify-items:center;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:32px 28px}
+.nlc .ic{width:56px;height:56px;border-radius:16px;background:var(--accs);display:grid;place-items:center;color:var(--acc)}
+.nlc h1{font-size:20px;margin:0}
+.nlc p{margin:0;color:var(--mute)}
+.nlc ul{text-align:left;margin:0;padding-left:18px;color:var(--mute);display:grid;gap:4px}
+
+@media(max-width:1200px){.app{grid-template-columns:200px minmax(0,1fr) 300px}}
+@media(max-width:980px){.app{grid-template-columns:190px minmax(0,1fr)}.right{display:none}}
+@media(max-width:760px){body{overflow:auto}.app{height:auto;min-height:100%;grid-template-columns:1fr;grid-template-rows:auto auto auto}.top{flex-wrap:wrap;padding:8px 16px;gap:8px;height:auto}.hide-s{display:none}.center{min-height:80vh}.egrid{grid-template-columns:1fr}.dlay,.mlay,.alay{grid-template-columns:1fr}}
+</style>
+</head><body>
+<div class="app" id="app">
+  <header class="top">
+    <a class="logo" id="logo" href="home.html" aria-label="Pyro Studio home"></a>
+    <div class="menuwrap"><button class="btn proj" id="projBtn" aria-haspopup="true" aria-expanded="false"></button><div class="menu" id="projMenu" hidden></div></div>
+    <nav class="mode" aria-label="Studio modes"><a id="mOverview" href="overview.html">Overview</a><a id="mBuild" href="build.html">Build</a><a id="mDesign" href="studio.html">Design</a><a id="mTest" href="e2e.html">Test</a><b aria-current="page">Backend</b></nav>
+    <span class="pill hide-s" id="branchPill" title="Your work branch"></span>
+    <div class="menuwrap" id="envWrap"><button class="pill" id="envBtn" aria-haspopup="true" aria-expanded="false" title="Environment for this page"></button><div class="menu" id="envMenu" hidden></div></div>
+    <span class="sp"></span>
+    <div class="menuwrap"><button class="pill" id="rdBtn" aria-haspopup="true" aria-expanded="false"></button><div class="menu r" id="rdMenu" hidden></div></div>
+    <button class="btn" id="askBtn"></button>
+  </header>
+  <aside class="left" aria-label="Backend sections"><nav class="nav" id="nav"></nav><div class="lfoot"><span style="flex:1" id="lfootTxt"></span><button class="lnk" id="resetBtn">Reset demo</button></div></aside>
+  <main class="center" id="center">
+    <div class="chead" id="chead"></div>
+    <div class="cbody" id="cbody"></div>
+    <div class="drawer" id="drawer" hidden></div>
+  </main>
+  <aside class="right" id="right" aria-label="Details"></aside>
+</div>
+<div class="menu fl" id="fmenu" hidden></div>
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="modal" id="modal" hidden></div>
+<script>
+{
+const LOGO=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M32 3c5 6 7 11 3 16-1-3-2-4-3-5-1 1-2 2-3 5-4-5-2-10 3-16z" fill="#dc1f26"/><path d="M5 28 7 4q15 2 22 15z" fill="#fff4ec"/><path d="M10 23l1.5-13q9 2 13 9z" fill="#341109"/><path d="M59 28 57 4q-15 2-22 15z" fill="#fff4ec"/><path d="M54 23l-1.5-13q-9 2-13 9z" fill="#341109"/><ellipse cx="32" cy="38" rx="29" ry="24" fill="#d9441f"/><ellipse cx="13" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="51" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="32" cy="48" rx="12.5" ry="9.5" fill="#fff4ec"/><ellipse cx="22" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><ellipse cx="42" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><circle cx="23" cy="36" r="4.3" fill="#1a0b08"/><circle cx="41" cy="36" r="4.3" fill="#1a0b08"/><path d="M27.5 43q4.5-2.8 9 0-1.5 4-4.5 4.4-3-.4-4.5-4.4z" fill="#1a0b08"/></svg>`;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const slug=s=>String(s).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,40).replace(/-+$/,'');
+const sv=(p,w)=>`<svg class="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${w||1.6}" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+const IC={
+ db:sv('<ellipse cx="8" cy="3.8" rx="5.5" ry="2"/><path d="M2.5 3.8v8.4c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V3.8M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/>'),
+ api:sv('<path d="M5.5 4 2 8l3.5 4M10.5 4 14 8l-3.5 4M9 3 7 13"/>'),
+ env:sv('<rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><path d="M4.5 4.7h.01M4.5 11.2h.01"/>',2),
+ logs:sv('<path d="M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01"/>',1.8),
+ gear:sv('<circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/>'),
+ box:sv('<path d="M2 4.5h12v2H2zM3 6.5v7h10v-7M6.5 9h3"/>'),
+ plus:sv('<path d="M8 3v10M3 8h10"/>',2),
+ trash:sv('<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 9h5.8l.6-9"/>'),
+ search:sv('<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/>',1.8),
+ play:sv('<path d="M5 3.5v9l7-4.5z"/>'),
+ redo:sv('<path d="M13 3.5v3.5H9.5"/><path d="M12.6 7A5 5 0 1 0 13 10"/>'),
+ x:sv('<path d="M4 4l8 8M12 4l-8 8"/>',1.8),
+ spark:sv('<path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3M3.4 3.4l2 2M10.6 10.6l2 2M3.4 12.6l2-2M10.6 5.4l2-2"/>'),
+ copy:sv('<rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M11 5V3.5A1 1 0 0 0 10 2.5H3.5a1 1 0 0 0-1 1V10a1 1 0 0 0 1 1H5"/>'),
+ ext:sv('<path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5V13a.8.8 0 0 1-.8.8H3a.8.8 0 0 1-.8-.8V4.8A.8.8 0 0 1 3 4h3.5"/>',1.7),
+ down:'<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" style="margin-left:2px"><path d="M2 4l4 4 4-4"/></svg>',
+ branch:sv('<circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="5.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 7.1c0 2.6-3 2.4-6.2 4"/>'),
+ key:sv('<circle cx="5" cy="10.5" r="2.8"/><path d="M7 8.5 13.5 2M11 4.5l1.8 1.8M9.5 6l1.3 1.3"/>'),
+ user:sv('<circle cx="8" cy="5.5" r="2.8"/><path d="M2.8 14c.6-2.8 2.6-4.3 5.2-4.3s4.6 1.5 5.2 4.3"/>'),
+ zin:sv('<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14M5 7h4M7 5v4"/>'),
+ zout:sv('<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14M5 7h4"/>'),
+ fit:sv('<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>'),
+ lock:sv('<rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>'),
+ check:sv('<path d="M3.5 8.5 6.5 11.5 12.5 4.5"/>',2),
+ link:sv('<path d="M6.5 9.5 9.5 6.5M7 4.5l1.2-1.2a2.6 2.6 0 0 1 3.7 3.7L10.7 8.2M9 11.5l-1.2 1.2a2.6 2.6 0 0 1-3.7-3.7l1.2-1.2"/>'),
+ log:sv('<rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M5 6l2 2-2 2M8.5 10.5H11"/>'),
+ seed:sv('<path d="M8 14V7M8 7C8 4.5 6 3 3 3c0 2.5 2 4 5 4zM8 9c0-2.5 2-4 5-4 0 2.5-2 4-5 4z"/>')
+};
+
+/* ---------- project + storage ---------- */
+const QS=(()=>{try{return new URLSearchParams(location.search)}catch(e){return new URLSearchParams('')}})();
+const PROJECT=(()=>{try{return QS.get('project')||localStorage.getItem('pyro-studio-current')||'acme-web'}catch(e){return 'acme-web'}})();
+try{localStorage.setItem('pyro-studio-current',PROJECT)}catch(e){}
+const KEY='pyro-studio-backend:'+PROJECT;
+const PSLUG=slug(PROJECT)||'project';
+const BASE=PROJECT==='acme-web'?'design/pricing-polish':'studio/'+PSLUG;
+const P=encodeURIComponent(PROJECT);
+const BUILTIN=['acme-web','acme-dashboard'];
+function lsGet(k){try{return localStorage.getItem(k)}catch(e){return null}}
+function lsSet(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+function lsDel(k){try{localStorage.removeItem(k)}catch(e){}}
+
+/* ---------- deterministic data ---------- */
+function hsh(s){let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
+const hex=(s,n)=>{let o='';let k=0;while(o.length<n)o+=hsh(s+'#'+(k++)).toString(16).padStart(8,'0');return o.slice(0,n)};
+const uuid=s=>hex(s,8)+'-'+hex(s+'b',4)+'-4'+hex(s+'c',3)+'-'+hex(s+'d',4);
+const pick=(arr,s)=>arr[hsh(s)%arr.length];
+const FN=['Maja','Luka','Ana','Nik','Eva','Jan','Sara','Tim','Lea','Rok','Zala','Miha','Nina','Jakob','Ema','David','Hana','Marko','Iza','Oskar','Priya','Wei','Diego','Amara','Jonas','Sofia','Kenji','Leila','Tomas','Fatima'];
+const LN=['Kos','Novak','Horvat','Kranjc','Zupan','Mlakar','Vidmar','Golob','Turk','Bizjak','Hribar','Chen','Garcia','Okafor','Silva','Muller','Rossi','Tanaka','Haddad','Larsen'];
+const CO=['Northwind','Bluebird','Kestrel Labs','Orbit Foods','Pine & Co','Lumen Health','Fjord Studio','Copperleaf','Tidewater','Brightline','Atlas Freight','Mossy Games','Quarry Legal','Helix Bio','Sable Coffee'];
+const pad=n=>String(n).padStart(2,'0');
+const NOW=new Date(2026,11,3,11,24,0);
+function dt(minsAgo){const d=new Date(NOW.getTime()-minsAgo*60000);return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`}
+const PLANS=[{id:'starter',name:'Starter',monthly_cents:0,yearly_cents:0,seat_limit:3},{id:'pro',name:'Pro',monthly_cents:2900,yearly_cents:29000,seat_limit:10},{id:'team',name:'Team',monthly_cents:7900,yearly_cents:79000,seat_limit:50}];
+const STATIC_COUNTS={staging:{users:214,teams:61,team_members:388,plans:3,subscriptions:58,invoices:702},production:{users:12840,teams:3112,team_members:20457,plans:3,subscriptions:2987,invoices:41206}};
+const LOCAL_COUNTS={users:24,teams:6,team_members:18,plans:3,subscriptions:6,invoices:22};
+function gen(t,i,env,cnt){
+  const s=env+':'+t+':'+i;
+  const C=n=>Math.max(1,(cnt&&cnt[n])||LOCAL_COUNTS[n]);
+  const tid=k=>uuid(env+':teams:'+(k%C('teams'))),uid=k=>uuid(env+':users:'+(k%C('users')));
+  if(t==='users'){const f=FN[(i*7+3)%FN.length],l=LN[(i*11+env.length)%LN.length];const dom=env==='local'||env==='pr128'?'acme.test':pick(['gmail.com','outlook.com','northwind.io','kestrel.dev','lumen.health','fjord.studio'],s);return{id:uuid(s),email:(f+'.'+l).toLowerCase().replace(/[^a-z.]/g,'')+(i>=FN.length?i:'')+'@'+dom,name:f+' '+l,auth_provider:pick(['magic_link','magic_link','google','password'],s),created_at:dt(60*24*(i*1.7+2)+hsh(s)%900)}}
+  if(t==='teams'){const n=CO[i%CO.length]+(i>=CO.length?' '+(Math.floor(i/CO.length)+1):'');return{id:uuid(s),name:n,slug:slug(n),owner_id:uid(i*3),created_at:dt(60*24*(i*4+3)+hsh(s)%600)}}
+  if(t==='team_members')return{team_id:tid(Math.floor(i/3)),user_id:uid(i),role:i%3===0?'owner':pick(['admin','member','member'],s),invited_at:dt(60*24*(i*1.3+1)+hsh(s)%500)};
+  if(t==='plans')return{...PLANS[i%3]};
+  if(t==='subscriptions'){const p=['pro','team','starter','pro','team','pro'][i%6];return{id:uuid(s),team_id:tid(i),plan_id:p,status:i===3?'past_due':i===5?'trialing':pick(['active','active','active','canceled'],s),interval:i%2?'year':'month',current_period_end:dt(-60*24*(5+hsh(s)%25))}}
+  if(t==='invoices'){const sub=uuid(env+':subscriptions:'+(i%C('subscriptions')));const amt=[2900,7900,29000,79000,0][hsh(s)%5];return{id:uuid(s),subscription_id:sub,amount_cents:amt,status:i===2?'open':i===7?'uncollectible':pick(['paid','paid','paid','paid','void'],s),issued_at:dt(60*24*(i*9+1))}}
+  return{};
+}
+const pkOf=(t,r)=>t==='team_members'?r.team_id+'/'+r.user_id:String(r.id);
+
+/* ---------- schema ---------- */
+const W=230;
+const TABLES=[
+ {n:'users',x:40,y:170,cols:[{n:'id',t:'uuid',pk:1},{n:'email',t:'text',uq:1},{n:'name',t:'text'},{n:'auth_provider',t:'text'},{n:'created_at',t:'timestamptz'}],idx:['users_pkey on (id)','users_email_key on (email), unique']},
+ {n:'team_members',x:330,y:10,cols:[{n:'team_id',t:'uuid',pk:1,fk:'teams.id'},{n:'user_id',t:'uuid',pk:1,fk:'users.id'},{n:'role',t:'text'},{n:'invited_at',t:'timestamptz'}],idx:['team_members_pkey on (team_id, user_id)','team_members_user_idx on (user_id)']},
+ {n:'teams',x:330,y:190,cols:[{n:'id',t:'uuid',pk:1},{n:'name',t:'text'},{n:'slug',t:'text',uq:1},{n:'owner_id',t:'uuid',fk:'users.id'},{n:'created_at',t:'timestamptz'}],idx:['teams_pkey on (id)','teams_slug_key on (slug), unique']},
+ {n:'plans',x:640,y:10,cols:[{n:'id',t:'text',pk:1},{n:'name',t:'text'},{n:'monthly_cents',t:'integer'},{n:'yearly_cents',t:'integer'},{n:'seat_limit',t:'integer'}],idx:['plans_pkey on (id)']},
+ {n:'subscriptions',x:640,y:210,cols:[{n:'id',t:'uuid',pk:1},{n:'team_id',t:'uuid',fk:'teams.id'},{n:'plan_id',t:'text',fk:'plans.id'},{n:'status',t:'text'},{n:'interval',t:'text'},{n:'current_period_end',t:'timestamptz'}],idx:['subscriptions_pkey on (id)','subscriptions_team_idx on (team_id)']},
+ {n:'invoices',x:950,y:240,cols:[{n:'id',t:'uuid',pk:1},{n:'subscription_id',t:'uuid',fk:'subscriptions.id'},{n:'amount_cents',t:'integer'},{n:'status',t:'text'},{n:'issued_at',t:'timestamptz'}],idx:['invoices_pkey on (id)','invoices_subscription_idx on (subscription_id)']}
+];
+const T=n=>TABLES.find(t=>t.n===n);
+
+/* ---------- environments ---------- */
+const ENVS=['local','pr128','staging','production'];
+const ENVN={local:'Local dev',pr128:'pr-128 preview',staging:'Staging',production:'Production'};
+const ENVC={local:'var(--ok)',pr128:'var(--mrg)',staging:'var(--warn)',production:'var(--bad)'};
+const ENVCLI={local:'',pr128:' --env pr-128',staging:' --env staging',production:' --env production'};
+const writable=e=>e==='local'||e==='pr128';
+
+/* ---------- state ---------- */
+function seedMigs(){return[
+ {id:'0001',name:'init_users_and_teams',by:'Initial schema',when:'Sep 2',applied:{local:1,pr128:1,staging:1,production:1},sql:['CREATE TABLE users (','  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),','  email text NOT NULL UNIQUE,','  name text,','  auth_provider text NOT NULL,','  created_at timestamptz NOT NULL DEFAULT now()',');','CREATE TABLE teams ( ... );','CREATE TABLE team_members ( ... );']},
+ {id:'0002',name:'plans_and_subscriptions',by:'Billing thread',when:'Oct 14',applied:{local:1,pr128:1,staging:1,production:1},sql:['CREATE TABLE plans (','  id text PRIMARY KEY,','  name text NOT NULL,','  monthly_cents integer NOT NULL,','  yearly_cents integer NOT NULL,','  seat_limit integer NOT NULL',');','CREATE TABLE subscriptions ( ... );']},
+ {id:'0003',name:'invoices',by:'Billing thread',when:'Nov 20',applied:{local:1,pr128:1,staging:1,production:1},sql:['CREATE TABLE invoices (','  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),','  subscription_id uuid NOT NULL REFERENCES subscriptions(id),','  amount_cents integer NOT NULL,','  status text NOT NULL,','  issued_at timestamptz NOT NULL DEFAULT now()',');','CREATE INDEX invoices_subscription_idx ON invoices (subscription_id);']},
+ {id:'0004',name:'add_seats_used_to_subscriptions',by:'Build thread: Usage page',thread:'t-usage',when:'today',applied:{local:0,pr128:0,staging:0,production:0},col:{table:'subscriptions',n:'seats_used',t:'integer',def:0},sql:['ALTER TABLE subscriptions','  ADD COLUMN seats_used integer NOT NULL DEFAULT 0;'],ts:['   status: text().notNull(),','   interval: text().notNull(),','   currentPeriodEnd: timestamptz().notNull(),','+  seatsUsed: integer().notNull().default(0),',' });']}
+]}
+function seedData(env){const o={};TABLES.forEach(t=>{const c=env==='pr128'?(t.n==='users'?LOCAL_COUNTS.users:0):LOCAL_COUNTS[t.n];const src=env==='pr128'?'local':env;o[t.n]=Array.from({length:c},(_,i)=>gen(t.n,i,src))});return o}
+function seedSecrets(){const base=[['STRIPE_SECRET_KEY',1],['STRIPE_WEBHOOK_SECRET',1],['RESEND_API_KEY',1],['GOOGLE_CLIENT_ID',0],['GOOGLE_CLIENT_SECRET',0],['SENTRY_DSN',1]];const o={};ENVS.forEach(e=>{o[e]=base.map(([n,s])=>({n,set:e==='local'&&n.startsWith('SENTRY')?0:(e==='production'&&n.startsWith('GOOGLE'))?1:s,upd:s?pick(['Nov 28','Nov 12','Oct 30','Sep 18'],e+n):''}))});o.production.forEach(x=>{if(x.n.startsWith('GOOGLE'))x.upd='Nov 2'});return o}
+function seedAuth(){return{local:{magic:true,google:false,password:true},pr128:{magic:true,google:false,password:true},staging:{magic:true,google:false,password:true},production:{magic:true,google:true,password:false}}}
+function seedMembers(){return[{e:'maja@povio.com',n:'Maja Kos',r:'admin',you:1},{e:'luka@povio.com',n:'Luka Novak',r:'developer'},{e:'ana@povio.com',n:'Ana Horvat',r:'developer'},{e:'tim@povio.com',n:'Tim Zupan',r:'viewer'}]}
+function seedEnvState(){return{local:{status:'running',last:'Started from your worktree',commit:'9a37cff',by:''},pr128:{status:'healthy',last:'Today 10:48',commit:'9a37cff',by:'Share for review'},staging:{status:'healthy',last:'Today 09:12',commit:'4e29e13',by:'Luka Novak'},production:{status:'healthy',last:'Yesterday 16:40',commit:'c09ee04',by:'Maja Kos'}}}
+function seed(){return{sec:'db',dbv:'schema',env:'local',selTable:'subscriptions',dataTable:'users',page:0,q:'',qcol:'all',selRow:null,data:{local:seedData('local'),pr128:seedData('pr128')},migs:seedMigs(),selMig:'0004',api:'plans',apiCalls:[],preview:{alive:true,days:5},envs:seedEnvState(),envSel:'local',logKind:'req',logF:'all',selLog:null,setTab:'secrets',secrets:seedSecrets(),auth:seedAuth(),members:seedMembers(),backupSel:null,restored:[],linked:null,deploys:[],magic:null}}
+let S=seed();
+try{const j=JSON.parse(lsGet(KEY)||'null');if(j&&typeof j==='object'){S=Object.assign(seed(),j);if(!S.data||!S.data.local)S.data={local:seedData('local'),pr128:seedData('pr128')}}}catch(e){}
+const save=()=>lsSet(KEY,JSON.stringify(Object.assign({},S,{selLog:null})));
+const LINKED=()=>BUILTIN.includes(PROJECT)||!!S.linked;
+const RDP=()=>S.linked||PROJECT;
+const LOCALURL=()=>'https://'+BASE.replace(/\//g,'-')+'.localhost';
+const envUrl=e=>e==='local'?LOCALURL():e==='pr128'?`https://${slug(RDP())}-pr-128.robodev.povio.dev`:e==='staging'?`https://${slug(RDP())}-staging.robodev.povio.dev`:`https://${slug(RDP())}.robodev.povio.dev`;
+const envBranch=e=>e==='local'||e==='pr128'?BASE:'main';
+if(!S.preview.alive&&S.env==='pr128')S.env='local';
+const V={view:null,drawer:null,ask:false,log:[],follow:false,fol:null,check:null,apply:null,tryRes:null,tryBusy:false,logs:{},editing:null};
+
+/* ---------- counts ---------- */
+const appliedCols=(tn,env)=>S.migs.filter(m=>m.col&&m.col.table===tn&&m.applied[env]).map(m=>m.col);
+const allCols=tn=>T(tn).cols.concat(S.migs.filter(m=>m.col&&m.col.table===tn).map(m=>Object.assign({ex:m.id},m.col)));
+const gridCols=(tn,env)=>T(tn).cols.concat(appliedCols(tn,env));
+function count(tn,env){if(writable(env))return(S.data[env][tn]||[]).length;return STATIC_COUNTS[env][tn]}
+const fmtN=n=>n.toLocaleString('en-US');
+function rowsFor(tn,env){
+  if(writable(env)){const cols=appliedCols(tn,env);return(S.data[env][tn]||[]).map(r=>{const o=Object.assign({},r);cols.forEach(c=>{if(!(c.n in o))o[c.n]=c.def==null?null:c.def});return o})}
+  return null;
+}
+function roRow(tn,env,i){const r=gen(tn,i,env,STATIC_COUNTS[env]);appliedCols(tn,env).forEach(c=>{r[c.n]=c.def});return r}
+
+/* ---------- toast + modal + menus ---------- */
+function toast(html){const t=$('toast');t.innerHTML=html;t.hidden=false;clearTimeout(toast.h);toast.h=setTimeout(()=>{t.hidden=true},4600)}
+function modal(html,wire){
+  const M=$('modal');
+  if(!html){M.hidden=true;M.innerHTML='';return}
+  M.innerHTML=`<div class="box" role="dialog" aria-modal="true">${html}</div>`;M.hidden=false;
+  M.querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>modal(null));
+  M.onclick=e=>{if(e.target===M)modal(null)};
+  if(wire)wire(M);
+  const f=M.querySelector('input:not([readonly]),.btn.p,.btn.dangerf');if(f)f.focus();
+}
+function confirmBox(title,body,okLabel,fn,danger){modal(`<header><b>${title}</b></header><div class="bd">${body}</div><footer><button class="btn" data-x>Cancel</button><button class="btn ${danger?'dangerf':'p'}" id="cfOk">${okLabel}</button></footer>`,M=>{M.querySelector('#cfOk').onclick=()=>{modal(null);fn()}})}
+const MENUS=[['projBtn','projMenu'],['envBtn','envMenu'],['rdBtn','rdMenu']];
+function closeAll(){MENUS.forEach(([b,m])=>{$(m).hidden=true;$(b).setAttribute('aria-expanded','false')});$('fmenu').hidden=true}
+function toggleMenu(btn,menu,e){e.stopPropagation();const m=$(menu),o=m.hidden;closeAll();m.hidden=!o;$(btn).setAttribute('aria-expanded',String(o))}
+function popMenu(anchor,items){
+  closeAll();const F=$('fmenu');
+  F.innerHTML=items.map((it,i)=>it==='-'?'<hr>':`<button data-fm="${i}" class="${it.on?'on':''}" ${it.dis?'disabled':''}><span>${esc(it.l)}${it.s?`<small>${esc(it.s)}</small>`:''}</span></button>`).join('');
+  F.hidden=false;const r=anchor.getBoundingClientRect();const w=F.offsetWidth,h=F.offsetHeight;
+  F.style.left=Math.max(8,Math.min(innerWidth-w-8,r.left))+'px';F.style.top=(r.bottom+h+8>innerHeight?Math.max(8,r.top-h-6):r.bottom+6)+'px';
+  F.onclick=e=>{e.stopPropagation();const b=e.target.closest('[data-fm]');if(!b)return;F.hidden=true;items[+b.dataset.fm].fn()};
+}
+
+/* ---------- top bar ---------- */
+function envDot(e){return`<span class="edot" style="background:${ENVC[e]}"></span>`}
+function renderTop(){
+  $('logo').innerHTML=LOGO+'Pyro Studio';
+  $('mOverview').href='overview.html?project='+P;$('mDesign').href='studio.html?project='+P;$('mBuild').href='build.html?project='+P;$('mTest').href='e2e.html?project='+P;
+  $('branchPill').innerHTML=IC.branch+'<span class="mono" style="font-size:11.5px">'+esc(BASE)+'</span>';
+  document.title=PROJECT+' · Backend · Pyro Studio';
+  let names=[];
+  try{const j=JSON.parse(lsGet('pyro-studio-home-v1')||'null');if(j&&Array.isArray(j.projects))names=j.projects.map(x=>x&&x.n).filter(n=>typeof n==='string'&&n)}catch(e){}
+  if(!names.length)names=['acme-web','acme-dashboard','design-system'];
+  if(!names.includes(PROJECT))names.unshift(PROJECT);
+  $('projBtn').innerHTML=esc(PROJECT)+IC.down;
+  $('projMenu').innerHTML=names.map(n=>`<button data-pn="${esc(n)}" class="${n===PROJECT?'on':''}">${esc(n)}</button>`).join('')+'<hr><button data-all="1">All projects</button>';
+  const L=LINKED();
+  $('envWrap').hidden=!L;
+  $('envBtn').innerHTML=envDot(S.env)+esc(ENVN[S.env])+(writable(S.env)?'':' <span style="color:var(--mute)">· read-only</span>')+IC.down;
+  $('envMenu').innerHTML=ENVS.map(e=>{const dis=e==='pr128'&&!S.preview.alive;return`<button data-env="${e}" class="${e===S.env?'on':''}" ${dis?'disabled':''}>${envDot(e)}<span>${ENVN[e]}<small>${dis?'No preview for this branch':writable(e)?'Writes allowed':'Read-only data'} · ${esc(envUrl(e).replace('https://',''))}</small></span></button>`}).join('');
+  $('rdBtn').innerHTML=L?'<span class="dot"></span>Robodev · Povio org':'<span class="dot" style="background:var(--mute)"></span>Robodev · not linked';
+  $('rdMenu').innerHTML=L?`<button data-rd="who"><span>Signed in to Povio org<small>robodev auth · maja@povio.com</small></span></button><button data-rd="proj"><span>Linked project: ${esc(RDP())}<small>robodev/.robodev in this repo</small></span></button><button data-rd="console"><span>Open Robodev console</span></button>${S.linked?'<hr><button data-rd="unlink"><span>Unlink this project<small>Removes robodev/.robodev</small></span></button>':''}`:`<button data-rd="connect"><span>Connect Robodev<small>Runs robodev link</small></span></button>`;
+  $('askBtn').innerHTML=IC.spark+'Ask AI';$('askBtn').hidden=!L;
+}
+function setEnv(e){if(e==='pr128'&&!S.preview.alive){toast('There is no preview for this branch. Create one in Environments.');return}S.env=e;S.page=0;S.selRow=null;S.selLog=null;V.tryRes=null;V.editing=null;save();render();toast(`Now showing <b>${ENVN[e]}</b>.`+(writable(e)?' Edits are allowed here.':' Data is read-only here.'))}
+
+/* ---------- nav ---------- */
+const SECS=[['db','Database',IC.db],['api','APIs',IC.api],['env','Environments',IC.env],['logs','Logs',IC.logs],['set','Settings',IC.gear],['bk','Backups',IC.box]];
+function renderNav(){
+  const L=LINKED();
+  const pend=S.migs.filter(m=>!m.applied[S.env]).length;
+  const e5=logsFor(S.env,'req').filter(r=>r.st>=500).length;
+  const badge={db:pend?`<span class="n w" title="Pending migrations">${pend}</span>`:'',logs:e5?`<span class="n b" title="5xx errors">${e5}</span>`:'',env:S.preview.alive?'<span class="n">4</span>':'<span class="n">3</span>'};
+  $('nav').innerHTML=`<div class="h">Backend</div>`+SECS.map(([k,l,i])=>`<button class="nv ${L&&S.sec===k?'on':''}" data-sec="${k}" aria-current="${L&&S.sec===k?'page':'false'}" ${L?'':'title="Connect Robodev first" style="opacity:.5"'}>${i}<span class="l">${l}</span>${L?(badge[k]||''):''}</button>`).join('')+
+   (L?`<div class="envbox"><b>${envDot(S.env)}${ENVN[S.env]}</b><span class="mono" style="font-size:11px;overflow-wrap:anywhere">${esc(envUrl(S.env))}</span><small>${writable(S.env)?'Writes allowed (local and previews only)':'Read-only connection'}</small><button class="lnk" data-a="envMenuOpen" style="justify-self:start">Change environment</button></div>`:'');
+  $('lfootTxt').textContent=L?'robodev/.robodev · '+RDP():'Not linked to Robodev';
+}
+
+/* ---------- logs data ---------- */
+const PATHS=[['GET','/api/plans','plans'],['POST','/api/checkout','checkout'],['GET','/api/teams/:id','team'],['POST','/api/invites','invites'],['GET','/api/subscriptions/current','sub'],['GET','/api/invoices','invoices'],['POST','/api/auth/magic-link','magic']];
+function mkReq(env,i,t){
+  const s=env+':log:'+i;const h=hsh(s);const p=PATHS[h%PATHS.length];
+  let st=200;const r=h%100;
+  if(r<6)st=401;else if(r<10)st=404;else if(r<13)st=422;
+  if(p[0]==='POST'&&st===200)st=p[2]==='invites'?201:p[2]==='magic'?202:200;
+  const path=p[1].replace(':id',uuid(env+':teams:'+(h%6)).slice(0,8));
+  return{t,m:p[0],p:path,ep:p[2],st,ms:12+(h>>>8)%180,u:st===401?'anonymous':pick(['maja.kos@acme.test','luka.novak@acme.test','ana.horvat@acme.test','eva.vidmar@acme.test'],s),id:'req_'+hex(s,10)}
+}
+function fmtT(d){return pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds())}
+function logsFor(env,kind){
+  const k=env+':'+kind;if(V.logs[k])return V.logs[k];
+  let out=[];let d=new Date(NOW.getTime());
+  if(kind==='req'){
+    for(let i=0;i<46;i++){d=new Date(d.getTime()-(3+hsh(env+i)%40)*1000);out.push(mkReq(env,i,fmtT(d)))}
+    const errs={local:[[3,{m:'POST',p:'/api/checkout',ep:'checkout',st:500,ms:241,err:"TypeError: Cannot read properties of undefined (reading 'last4')",at:'apps/robodev-be/src/checkout.ts:48',screen:'/checkout',state:'card-declined',stateN:'Card declined'}],[17,{m:'GET',p:'/api/subscriptions/current',ep:'sub',st:500,ms:88,err:'column "seats_used" does not exist',at:'apps/robodev-be/src/subscriptions.ts:22',screen:'/usage',state:'team-near-limit',stateN:'Team near seat limit',hint:'Pending migration 0004 is not applied to the local database yet.'}]],
+      pr128:[[6,{m:'GET',p:'/api/plans',ep:'plans',st:500,ms:64,err:'plans table is empty; expected at least one row',at:'apps/robodev-be/src/plans.ts:15',screen:'/pricing',state:'default',stateN:'Default',hint:'Previews copy tables and sign-in users, not app rows. Seed plans or apply a State.'}]],
+      staging:[[9,{m:'POST',p:'/api/invites',ep:'invites',st:502,ms:3012,err:'Upstream timeout: Resend API did not respond in 3 s',at:'apps/robodev-be/src/invites.ts:61',screen:'/team',state:'invite-sent',stateN:'Invite sent'}]],
+      production:[[12,{m:'POST',p:'/api/checkout',ep:'checkout',st:503,ms:1504,err:'Stripe rate limit (429) while creating session',at:'apps/robodev-be/src/checkout.ts:31',screen:'/pricing',state:'yearly',stateN:'Yearly billing'}],[30,{m:'GET',p:'/api/invoices',ep:'invoices',st:500,ms:402,err:'statement timeout',at:'apps/robodev-be/src/invoices.ts:19',screen:'/billing',state:'many-invoices',stateN:'Many invoices'}]]}[env]||[];
+    errs.forEach(([i,o])=>{out[i]=Object.assign({},out[i],o,{u:out[i].u==='anonymous'?'maja.kos@acme.test':out[i].u})});
+  }else if(kind==='job'){
+    const J=[['send-invite-email','ok','Sent invite to a teammate'],['sync-stripe-webhook','ok','invoice.paid handled'],['nightly-invoices','ok','Issued invoices for renewing teams'],['send-receipt','ok','Receipt emailed'],['sync-stripe-webhook','failed','customer.subscription.updated: signature check failed, retry 2 of 5'],['cleanup-magic-links','ok','Removed expired sign-in links']];
+    for(let i=0;i<24;i++){d=new Date(d.getTime()-(20+hsh(env+'j'+i)%300)*1000);const j=J[(hsh(env+'jj'+i))%J.length];out.push({t:fmtT(d),job:j[0],res:j[1],msg:j[2],ms:40+hsh(env+'jm'+i)%900,id:'job_'+hex(env+'j'+i,10)})}
+  }else{
+    out=deploysFor(env);
+  }
+  V.logs[k]=out;return out;
+}
+function deploysFor(env){
+  const base={local:[],pr128:[{t:'Today 10:48',c:'9a37cff',by:'Share for review',res:'ok',dur:'1m 52s'}],staging:[{t:'Today 09:12',c:'4e29e13',by:'Luka Novak',res:'ok',dur:'2m 10s'},{t:'Yesterday 15:02',c:'c09ee04',by:'Maja Kos',res:'ok',dur:'2m 04s'},{t:'Dec 1, 17:30',c:'8b2f1a0',by:'Luka Novak',res:'failed',dur:'0m 48s'},{t:'Dec 1, 11:05',c:'71c3d9e',by:'Ana Horvat',res:'ok',dur:'2m 21s'}],production:[{t:'Yesterday 16:40',c:'c09ee04',by:'Maja Kos',res:'ok',dur:'2m 33s'},{t:'Nov 27, 10:12',c:'71c3d9e',by:'Maja Kos',res:'ok',dur:'2m 18s'},{t:'Nov 20, 14:45',c:'3d0e9b2',by:'Luka Novak',res:'ok',dur:'2m 40s'}]}[env];
+  return S.deploys.filter(d=>d.env===env).concat(base);
+}
+
+/* ---------- render shell ---------- */
+function render(){
+  renderTop();renderNav();
+  const L=LINKED();
+  $('app').classList.toggle('nolink',!L);$('right').hidden=!L;
+  if(!L){renderNotLinked();return}
+  const fn={db:renderDb,api:renderApi,env:renderEnvs,logs:renderLogs,set:renderSettings,bk:renderBackups}[S.sec]||renderDb;
+  fn();renderRight();
+}
+function chead(title,sub,rest){$('chead').innerHTML=`<h1>${title}</h1>${sub?`<span class="sub">${sub}</span>`:''}<span class="sp"></span>${rest||''}`}
+function roBanner(){
+  if(S.env==='local')return`<div class="banner rw">${IC.check}<span>Local dev database (embedded Postgres via <span class="mono">robodev dev</span>). Edits are saved to your local data only.</span></div>`;
+  if(S.env==='pr128')return`<div class="banner pv">${IC.branch}<span>pr-128 preview. Writes allowed. Previews copy tables and sign-in users, not app rows.</span></div>`;
+  return`<div class="banner ro">${IC.lock}<span><b>Read-only connection</b> to ${ENVN[S.env]} · <span class="mono">robodev db url${ENVCLI[S.env]} --read-only</span>. Edits are turned off here.</span></div>`;
+}
+
+/* ---------- not linked ---------- */
+function renderNotLinked(){
+  $('chead').innerHTML=`<h1>Backend</h1><span class="sub">${esc(PROJECT)} is not linked to Robodev</span>`;
+  $('cbody').innerHTML=`<div class="nl"><div class="nlc"><div class="ic">${IC.db.replace('class="i"','width="28" height="28"')}</div><h1>Connect Robodev to see the backend</h1><p>Link <b>${esc(PROJECT)}</b> to a Robodev project in the Povio org. Studio then shows its database, APIs, environments, logs, settings and backups here.</p><ul><li>Adds <span class="mono">robodev/.robodev</span> to the repo, nothing else</li><li>Local dev runs on an embedded Postgres, so you can edit data safely</li><li>Staging and production stay read-only from Studio</li></ul><button class="btn p" data-a="connect">${IC.link}Connect Robodev</button><small style="color:var(--mute)">Same as running <span class="mono">robodev link</span> in the project folder.</small></div></div>`;
+  $('right').innerHTML='';
+}
+function connectFlow(){
+  const opts=[[PSLUG+'-api','Robodev Lite · created Nov 30'],['acme-web','Robodev · 3 environments'],['acme-dashboard','Robodev · 2 environments'],['tiny-template-demo','Robodev Lite · demo data'],['pyro-docs','Robodev Lite']];
+  let sel=null;
+  const draw=M=>{M.querySelector('#rdList').innerHTML=opts.map(([n,s])=>`<button data-pk="${esc(n)}" class="${sel===n?'on':''}"><span class="rd"></span><span><b class="mono">${esc(n)}</b><small>${esc(s)}</small></span></button>`).join('');M.querySelector('#rdGo').disabled=!sel};
+  modal(`<header><b>Link a Robodev project</b><span class="sp"></span><span class="pill"><span class="dot"></span>Povio org</span></header><div class="bd"><div>Pick the Robodev project that backs <b>${esc(PROJECT)}</b>.</div><div class="pick" id="rdList"></div><div class="cli" id="rdOut" hidden></div></div><footer><button class="btn" data-x>Cancel</button><button class="btn p" id="rdGo" disabled>Link project</button></footer>`,M=>{
+    draw(M);
+    M.querySelector('#rdList').onclick=e=>{const b=e.target.closest('[data-pk]');if(!b)return;sel=b.dataset.pk;draw(M)};
+    M.querySelector('#rdGo').onclick=async()=>{
+      const go=M.querySelector('#rdGo');go.disabled=true;M.querySelector('#rdList').hidden=true;const O=M.querySelector('#rdOut');O.hidden=false;
+      const lines=[`<span class="c">robodev link ${esc(sel)}</span>`,'<span class="dim">Checking access in Povio org...</span>',`Found ${esc(sel)} (production, staging)`,'Wrote robodev/.robodev','<span class="ok">Linked.</span>'];
+      for(const l of lines){O.innerHTML+=l+'\n';await sleep(320)}
+      S.linked=sel;save();await sleep(300);modal(null);render();toast(`Linked to <b>${esc(sel)}</b>. Backend mode is ready.`)};
+  });
+}
+
+/* ---------- DATABASE ---------- */
+function renderDb(){
+  const seg=`<div class="seg" role="group" aria-label="Database view">${[['schema','Schema'],['data','Data'],['mig','Migrations']].map(([k,l])=>`<button data-dbv="${k}" class="${S.dbv===k?'on':''}">${l}${k==='mig'&&S.migs.some(m=>!m.applied[S.env])?' <span class="n w">'+S.migs.filter(m=>!m.applied[S.env]).length+'</span>':''}</button>`).join('')}</div>`;
+  if(S.dbv==='data')return renderData(seg);
+  if(S.dbv==='mig')return renderMigs(seg);
+  chead('Database',seg,`<span class="sub">${ENVN[S.env]}</span>`);
+  renderSchema();
+}
+function relPaths(){
+  let out='';
+  TABLES.forEach(t=>{allCols(t.n).forEach((c,i)=>{if(!c.fk)return;const [tt,tc]=c.fk.split('.');const B=T(tt);const j=allCols(tt).findIndex(x=>x.n===tc);
+    const ay=t.y+30+i*22+11,by=B.y+30+j*22+11;let ax,bx,d;
+    if(Math.abs(t.x-B.x)<W){ax=t.x;bx=B.x;const lx=Math.min(ax,bx)-36;d=`M${ax} ${ay} C${lx} ${ay} ${lx} ${by} ${bx} ${by}`}
+    else if(B.x>t.x){ax=t.x+W;bx=B.x;const mx=(ax+bx)/2;d=`M${ax} ${ay} C${mx} ${ay} ${mx} ${by} ${bx} ${by}`}
+    else{ax=t.x;bx=B.x+W;const mx=(ax+bx)/2;d=`M${ax} ${ay} C${mx} ${ay} ${mx} ${by} ${bx} ${by}`}
+    const hi=S.selTable===t.n||S.selTable===tt?' hi':'';
+    out+=`<path class="rel${hi}" d="${d}"/><circle class="relc${hi}" cx="${bx}" cy="${by}" r="3.2"/><circle class="relc${hi}" cx="${ax}" cy="${ay}" r="2"/>`})});
+  return out;
+}
+function renderSchema(){
+  const boxes=TABLES.map(t=>{const cs=allCols(t.n);return`<button class="tb ${S.selTable===t.n?'on':''}" data-tbl="${t.n}" style="left:${t.x}px;top:${t.y}px" aria-label="Table ${t.n}"><header><span class="mono" style="font-size:12px">${t.n}</span><small>${fmtN(count(t.n,S.env))} rows</small></header>${cs.map(c=>{const pend=c.ex&&!S.migs.find(m=>m.id===c.ex).applied[S.env];return`<div class="cr ${pend?'pend':''}" title="${pend?'In database.ts, migration '+c.ex+' not applied on '+ENVN[S.env]:''}"><span class="k ${c.pk?'pk':c.fk?'fk':'e'}">${c.pk?'PK':c.fk?'FK':'-'}</span><span class="cn">${c.n}</span><span class="ct">${c.t}</span></div>`}).join('')}<div style="height:8px"></div></button>`}).join('');
+  $('cbody').innerHTML=`<div class="er" id="er"><div class="world" id="world"><svg width="1" height="1">${relPaths()}</svg>${boxes}</div>
+   <span class="pill erbadge">${IC.check}from <span class="mono">robodev/database.ts</span> · always current</span>
+   <div class="erleg"><span class="k" style="font:700 9px Inter;background:light-dark(#fef6dc,#33290f);color:#a16207;border-radius:3px;padding:0 3px">PK</span>primary key<span style="font:700 9px Inter;background:var(--blues);color:var(--blue);border-radius:3px;padding:0 3px">FK</span>foreign key<span style="width:12px;height:10px;background:var(--warns);border-radius:2px;display:inline-block"></span>migration pending on ${ENVN[S.env]}</div>
+   <div class="ertools"><button class="btn icon" data-a="zout" title="Zoom out" aria-label="Zoom out">${IC.zout}</button><span class="z" id="zl"></span><button class="btn icon" data-a="zin" title="Zoom in" aria-label="Zoom in">${IC.zin}</button><button class="btn sm" data-a="fit">${IC.fit}Fit</button></div></div>`;
+  if(!V.view)fitView();applyView();wireEr();
+}
+function worldBox(){let x1=1e9,y1=1e9,x2=-1e9,y2=-1e9;TABLES.forEach(t=>{const h=30+allCols(t.n).length*22+8;x1=Math.min(x1,t.x-40);y1=Math.min(y1,t.y);x2=Math.max(x2,t.x+W);y2=Math.max(y2,t.y+h)});return{x1,y1,x2,y2}}
+function fitView(){const E=$('er');const w=E?E.clientWidth:900,h=E?E.clientHeight:700;const b=worldBox();const k=Math.max(.3,Math.min(1.4,Math.min((w-60)/(b.x2-b.x1),(h-110)/(b.y2-b.y1))));V.view={k,x:(w-(b.x2-b.x1)*k)/2-b.x1*k,y:(h-(b.y2-b.y1)*k)/2-b.y1*k+8}}
+function applyView(){const Wd=$('world');if(!Wd||!V.view)return;Wd.style.transform=`translate(${V.view.x}px,${V.view.y}px) scale(${V.view.k})`;const z=$('zl');if(z)z.textContent=Math.round(V.view.k*100)+'%'}
+function zoomAt(f,cx,cy){const E=$('er');if(!E)return;const v=V.view;if(cx==null){cx=E.clientWidth/2;cy=E.clientHeight/2}const k=Math.max(.3,Math.min(2.5,v.k*f));v.x=cx-(cx-v.x)*(k/v.k);v.y=cy-(cy-v.y)*(k/v.k);v.k=k;applyView()}
+function wireEr(){
+  const E=$('er');let drag=null,moved=false;
+  E.addEventListener('pointerdown',e=>{if(e.target.closest('.ertools,.erleg,.erbadge'))return;drag={x:e.clientX,y:e.clientY,vx:V.view.x,vy:V.view.y};moved=false});
+  E.addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(Math.abs(dx)+Math.abs(dy)>3){moved=true;E.classList.add('drag')}if(moved){V.view.x=drag.vx+dx;V.view.y=drag.vy+dy;applyView()}});
+  const end=()=>{drag=null;E.classList.remove('drag')};
+  E.addEventListener('pointerup',end);E.addEventListener('pointerleave',end);
+  E.addEventListener('click',e=>{if(moved){e.stopPropagation();e.preventDefault();moved=false;return}const b=e.target.closest('[data-tbl]');if(b){S.selTable=b.dataset.tbl;save();renderSchema();renderRight()}else if(!e.target.closest('.ertools,.erleg,.erbadge')&&S.selTable){S.selTable=null;save();renderSchema();renderRight()}},true);
+  E.addEventListener('wheel',e=>{e.preventDefault();const r=E.getBoundingClientRect();zoomAt(e.deltaY<0?1.1:1/1.1,e.clientX-r.left,e.clientY-r.top)},{passive:false});
+}
+
+/* data view */
+const PAGE=12;
+function filteredRows(){
+  const tn=S.dataTable,env=S.env;const cols=gridCols(tn,env);
+  if(writable(env)){
+    let rows=rowsFor(tn,env);const q=S.q.trim().toLowerCase();
+    if(q)rows=rows.filter(r=>(S.qcol==='all'?cols.map(c=>c.n):[S.qcol]).some(k=>String(r[k]==null?'':r[k]).toLowerCase().includes(q)));
+    return{total:rows.length,rows:rows.slice(S.page*PAGE,S.page*PAGE+PAGE),cols};
+  }
+  const total=STATIC_COUNTS[env][tn];const q=S.q.trim().toLowerCase();
+  if(q){const rows=[];for(let i=0;i<Math.min(total,400);i++){const r=roRow(tn,env,i);if((S.qcol==='all'?cols.map(c=>c.n):[S.qcol]).some(k=>String(r[k]==null?'':r[k]).toLowerCase().includes(q)))rows.push(r)}return{total:rows.length,rows:rows.slice(S.page*PAGE,S.page*PAGE+PAGE),cols,scanned:Math.min(total,400)}}
+  const rows=[];for(let i=S.page*PAGE;i<Math.min(total,S.page*PAGE+PAGE);i++)rows.push(roRow(tn,env,i));
+  return{total,rows,cols};
+}
+function cellTxt(v){if(v==null)return'<span class="null">null</span>';return esc(v)}
+function renderData(seg){
+  chead('Database',seg,`<button class="btn sm" data-a="seed">${IC.seed}Use as State seed</button>`);
+  const tn=S.dataTable,W_=writable(S.env);const f=filteredRows();const pages=Math.max(1,Math.ceil(f.total/PAGE));if(S.page>=pages)S.page=pages-1;
+  const tl=TABLES.map(t=>`<button class="dt ${t.n===tn?'on':''}" data-dt="${t.n}"><span>${t.n}</span><small>${fmtN(count(t.n,S.env))}</small></button>`).join('');
+  const head=f.cols.map(c=>`<th>${c.n}<small>${c.t}</small></th>`).join('')+(W_?'<th></th>':'');
+  const body=f.rows.length?f.rows.map(r=>{const id=pkOf(tn,r);return`<tr data-row="${esc(id)}" class="${S.selRow===id?'sel':''}">${f.cols.map(c=>{const ed=W_&&!c.pk;return`<td class="${ed?'ed':''}" data-c="${c.n}" ${ed?'data-a="cell" title="Click to edit"':'data-a="rowsel"'}>${cellTxt(r[c.n])}</td>`}).join('')}${W_?`<td class="act"><button class="ib" data-a="delrow" title="Delete this row" aria-label="Delete this row">${IC.trash}</button></td>`:''}</tr>`}).join(''):`<tr><td colspan="${f.cols.length+1}" style="text-align:center;color:var(--mute);padding:28px;font-family:Inter">${S.q?'No rows match your search.':S.env==='pr128'?'No rows yet. Previews copy tables and sign-in users, not app rows. Add a row or apply a State seed.':'No rows yet.'}</td></tr>`;
+  const from=f.total?S.page*PAGE+1:0,to=Math.min(f.total,S.page*PAGE+PAGE);
+  $('cbody').innerHTML=`<div class="dlay"><div class="dtables"><div class="nav" style="padding:0"><div class="h" style="margin:4px 4px 6px">Tables · ${ENVN[S.env]}</div></div>${tl}</div><div class="dmain">
+    <div class="dbar"><label class="search" style="width:260px">${IC.search}<input id="dq" type="search" placeholder="Search ${esc(tn)}" aria-label="Search rows" value="${esc(S.q)}"></label><button class="btn sm" data-a="qcol">${S.qcol==='all'?'All columns':'Column: '+esc(S.qcol)}${IC.down}</button><span class="sp"></span>${W_?`<button class="btn sm p" data-a="addrow">${IC.plus}Add row</button>`:`<button class="btn sm" disabled title="Read-only connection">${IC.lock}Edits off</button>`}</div>
+    <div class="dbn">${roBanner()}</div>
+    <div class="gridw"><table class="g" id="grid"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>
+    <div class="pager"><span>${f.total?`${fmtN(from)}-${fmtN(to)} of ${fmtN(f.total)}`:'0 rows'}${f.scanned?` · searched first ${f.scanned} rows`:''}</span><span class="sp"></span><button class="btn sm" data-a="pfirst" ${S.page===0?'disabled':''}>First</button><button class="btn sm" data-a="pprev" ${S.page===0?'disabled':''}>Previous</button><span>Page ${S.page+1} of ${fmtN(pages)}</span><button class="btn sm" data-a="pnext" ${S.page>=pages-1?'disabled':''}>Next</button></div>
+  </div></div>`;
+  const q=$('dq');q.oninput=()=>{S.q=q.value;S.page=0;const pos=q.selectionStart;renderData(seg);const n=$('dq');n.focus();try{n.setSelectionRange(pos,pos)}catch(e){}};
+}
+function startEdit(td){
+  if(!writable(S.env))return;
+  const tr=td.closest('tr'),id=tr.dataset.row,col=td.dataset.c,tn=S.dataTable;
+  const arr=S.data[S.env][tn];const r=arr.find(x=>pkOf(tn,x)===id);if(!r)return;
+  const c=gridCols(tn,S.env).find(x=>x.n===col);
+  S.selRow=id;tr.parentNode.querySelectorAll('tr.sel').forEach(x=>x.classList.remove('sel'));tr.classList.add('sel');
+  const cur=r[col]==null?(c.def!=null?c.def:''):r[col];
+  td.classList.add('editing');td.innerHTML=`<input value="${esc(cur)}" aria-label="Edit ${esc(col)}">`;
+  const I=td.querySelector('input');I.focus();I.select();let done=false;
+  const commit=ok=>{if(done)return;done=true;
+    if(ok){let v=I.value;if(c.t==='integer'){if(v.trim()===''){v=null}else if(!/^-?\d+$/.test(v.trim())){toast(`<b>${esc(col)}</b> needs a whole number.`);done=false;I.focus();return}else v=parseInt(v,10)}
+      if(v!==r[col]){r[col]=v;save();toast(`Saved <b>${esc(tn)}.${esc(col)}</b> on ${ENVN[S.env]}.`)}}
+    renderData(segHtml());renderRight();const ntd=document.querySelector(`#grid tr[data-row="${CSS.escape(id)}"] td[data-c="${CSS.escape(col)}"]`);if(ntd&&ok)ntd.classList.add('flash')};
+  I.onkeydown=e=>{e.stopPropagation();if(e.key==='Enter'){e.preventDefault();commit(true)}else if(e.key==='Escape'){e.preventDefault();commit(false)}else if(e.key==='Tab'){e.preventDefault();commit(true);const tds=[...document.querySelectorAll(`#grid tr[data-row="${CSS.escape(id)}"] td.ed`)];const i=tds.findIndex(x=>x.dataset.c===col);const nx=tds[i+(e.shiftKey?-1:1)];if(nx)startEdit(nx)}};
+  I.onblur=()=>commit(true);
+}
+const segHtml=()=>`<div class="seg" role="group" aria-label="Database view">${[['schema','Schema'],['data','Data'],['mig','Migrations']].map(([k,l])=>`<button data-dbv="${k}" class="${S.dbv===k?'on':''}">${l}${k==='mig'&&S.migs.some(m=>!m.applied[S.env])?' <span class="n w">'+S.migs.filter(m=>!m.applied[S.env]).length+'</span>':''}</button>`).join('')}</div>`;
+function addRow(){
+  const tn=S.dataTable,env=S.env;const arr=S.data[env][tn];const n=arr.length+Date.now()%100000;
+  const r=gen(tn,n,'new'+Date.now());
+  if(tn==='plans'){r.id='plan_'+hex('p'+Date.now(),4);r.name='New plan';r.monthly_cents=0;r.yearly_cents=0;r.seat_limit=5}
+  if(tn==='users'){r.created_at=dt(0);r.email='new.user'+(arr.length+1)+'@acme.test';r.name='New User'}
+  if(tn==='team_members'){r.user_id=uuid('new-user:'+Date.now())}
+  appliedCols(tn,env).forEach(c=>r[c.n]=c.def);
+  arr.unshift(r);S.page=0;S.q='';S.selRow=pkOf(tn,r);save();renderData(segHtml());renderRight();renderNav();
+  const td=document.querySelector('#grid tbody tr td.ed');if(td)startEdit(td);
+  toast(`Added a row to <b>${esc(tn)}</b> on ${ENVN[env]}.`);
+}
+function delRow(id){
+  const tn=S.dataTable;confirmBox('Delete this row?',`<div>Deletes one row from <span class="mono">${esc(tn)}</span> on <b>${ENVN[S.env]}</b>.</div><div class="mono" style="font-size:11.5px;color:var(--mute)">${esc(id)}</div><div style="color:var(--mute);font-size:12px">Only this environment's data changes. Staging and production are never touched from here.</div>`,'Delete row',()=>{const arr=S.data[S.env][tn];const i=arr.findIndex(x=>pkOf(tn,x)===id);if(i>=0)arr.splice(i,1);if(S.selRow===id)S.selRow=null;save();renderData(segHtml());renderRight();renderNav();toast(`Deleted a row from <b>${esc(tn)}</b>.`)},true);
+}
+function useSeed(){
+  const tn=S.dataTable;const name=`${tn}-${slug(ENVN[S.env])}`;const n=count(tn,S.env);
+  toast(`Added a seed with ${fmtN(Math.min(n,writable(S.env)?n:50))} ${esc(tn)} rows to <span class="mono">.pyro-studio/states/${esc(name)}.state.ts</span>. <a href="studio.html?project=${P}">Open in Design</a>`);
+}
+
+/* migrations */
+function renderMigs(seg){
+  const pendL=S.migs.filter(m=>!m.applied.local);
+  chead('Database',seg,`<button class="btn sm" data-a="mcheck">${IC.check}Check</button><button class="btn sm p" data-a="mapply" ${pendL.length?'':'disabled'}>${IC.play}Apply to local</button>`);
+  const m=S.migs.find(x=>x.id===S.selMig)||S.migs[S.migs.length-1];
+  const list=S.migs.slice().reverse().map(x=>{const ap=x.applied[S.env];return`<button class="mi ${x.id===m.id?'on':''}" data-mig="${x.id}"><span class="r1"><span class="mono">${x.id}_${esc(x.name)}.sql</span><span class="chip ${ap?'new':'pend'}">${ap?'applied':'pending'}</span></span><small>${esc(x.by)} · ${esc(x.when)}</small></button>`}).join('');
+  const st=ENVS.filter(e=>e!=='pr128'||S.preview.alive).map(e=>`<div class="li"><span class="edot" style="background:${ENVC[e]}"></span><span class="grow">${ENVN[e]}</span>${m.applied[e]?'<span class="chip new">applied</span>':'<span class="chip pend">pending</span>'}<small>${m.applied[e]?'':e==='local'?'Apply to local':e==='pr128'?'next preview deploy':'ships with the next deploy'}</small></div>`).join('');
+  const sql=m.sql.map(l=>`<div class="${m.applied.local?'':'a'}" data-s="${m.applied.local?'':'+'}">${esc(l)}</div>`).join('');
+  const ts=m.ts?`<div class="card"><header><span class="mono" style="flex:1">robodev/database.ts</span><span style="color:var(--mute);font-weight:500">schema change that generated it</span></header><div class="dl"><div class="hh" data-s="">@@ ${m.col?m.col.table:'schema'} @@</div>${m.ts.map(l=>{const a=l.startsWith('+');return`<div class="${a?'a':''}" data-s="${a?'+':''}">${esc(a?l.slice(1):l)}</div>`}).join('')}</div></div>`:'';
+  const total=S.migs.length,pc=S.migs.filter(x=>!x.applied[S.env]).length;
+  $('cbody').innerHTML=`<div class="mlay"><div class="mlist"><div class="info" style="margin-bottom:6px"><span class="mono" style="color:var(--ink)">robodev migrations status${ENVCLI[S.env]}</span><br>${ENVN[S.env]}: ${total-pc} applied, ${pc} pending</div>${list}<button class="btn sm" data-a="mgen" style="margin-top:8px;justify-content:center">${IC.plus}Generate from database.ts</button></div>
+   <div class="mview"><div style="display:flex;align-items:center;gap:8px"><b class="mono" style="font-size:13px">robodev/migrations/${m.id}_${esc(m.name)}.sql</b><span class="sp"></span>${m.thread?`<a class="btn sm" href="build.html?project=${P}&from=thread-${esc(m.thread)}">Open thread in Build</a>`:''}</div>
+   <div style="color:var(--mute);font-size:12px">${m.applied.local?'Applied to your local database.':'Pending. Generated by '+esc(m.by)+'. Review the SQL, then apply it to your local database. Staging and production get it with the next deploy.'}</div>
+   <div class="card"><header><span class="mono" style="flex:1">${m.id}_${esc(m.name)}.sql</span>${m.applied.local?'<span class="chip new">applied locally</span>':'<span class="chip pend">new file</span>'}</header><div class="dl">${sql}</div></div>${ts}
+   <div class="card"><header>Status by environment</header><div>${st}</div></div>
+   ${V.check?`<div class="card"><header>Check output<span class="sp"></span><button class="btn sm" data-a="mclr">Clear</button></header><div class="cli" style="border-radius:0">${V.check}</div></div>`:''}</div></div>`;
+}
+async function migCheck(){
+  V.check='<span class="c">robodev migrations check</span>\n<span class="dim">Comparing robodev/database.ts with robodev/migrations/ ...</span>';renderMigs(segHtml());
+  await sleep(500);
+  const pend=S.migs.filter(m=>!m.applied.local);
+  V.check+=`\n${S.migs.length} migration files, schema matches database.ts\n`+(pend.length?pend.map(m=>`<span class="wn">pending locally: ${m.id}_${esc(m.name)}.sql</span>`).join('\n')+'\n<span class="ok">ok</span> no drift. Apply pending migrations to local to test them.':'<span class="ok">ok</span> no drift, nothing pending locally.');
+  if(S.sec==='db'&&S.dbv==='mig')renderMigs(segHtml());
+}
+async function migApply(){
+  const pend=S.migs.filter(m=>!m.applied.local);if(!pend.length)return;
+  V.check='<span class="c">robodev migrations status</span>\n<span class="dim">Applying to the local database (embedded Postgres)...</span>';renderMigs(segHtml());
+  for(const m of pend){await sleep(450);V.check+=`\napplying ${m.id}_${esc(m.name)}.sql\n<span class="dim">${esc(m.sql.join(' ').replace(/\s+/g,' ').slice(0,90))}</span>\n<span class="ok">ok</span>`;m.applied.local=1;if(S.sec==='db'&&S.dbv==='mig')renderMigs(segHtml())}
+  V.check+='\n<span class="ok">Local database matches robodev/database.ts.</span>';
+  save();render();toast(`Applied ${pend.length} migration${pend.length>1?'s':''} to your local database.`);
+}
+function addMigration(table,col,type,by){
+  const n=String(Math.max(...S.migs.map(m=>+m.id))+1).padStart(4,'0');
+  const camel=col.replace(/_([a-z])/g,(_,c)=>c.toUpperCase());
+  const tsT={integer:'integer()',text:'text()',boolean:'boolean()',timestamptz:'timestamptz()',uuid:'uuid()'}[type]||'text()';
+  const m={id:n,name:`add_${col}_to_${table}`,by,when:'just now',applied:{local:0,pr128:0,staging:0,production:0},col:{table,n:col,t:type,def:null},sql:[`ALTER TABLE ${table}`,`  ADD COLUMN ${col} ${type};`],ts:[`   // ${table}`,`+  ${camel}: ${tsT},`,' });']};
+  S.migs.push(m);S.selMig=n;save();return m;
+}
+
+/* ---------- APIS ---------- */
+const APIS=[
+ {id:'plans',m:'GET',p:'/api/plans',auth:'Public',desc:'Lists the plans shown on the pricing page.',screens:[['/pricing','Pricing','default']],tests:['pricing.spec.ts · shows three plans','pricing.spec.ts · yearly toggle shows savings'],req:'none',res:'{\n  plans: Array<{\n    id: string\n    name: string\n    monthlyCents: number\n    yearlyCents: number\n    seatLimit: number\n  }>\n}'},
+ {id:'checkout',m:'POST',p:'/api/checkout',auth:'Signed in',desc:'Starts a Stripe checkout for a plan and returns the redirect URL.',screens:[['/pricing','Pricing','yearly'],['/checkout','Checkout','card-declined']],tests:['checkout.spec.ts · upgrade to Pro','checkout.spec.ts · card declined shows message'],req:'{\n  planId: "starter" | "pro" | "team"\n  interval: "month" | "year"\n}',res:'{\n  checkoutUrl: string\n}',body:'{\n  "planId": "pro",\n  "interval": "year"\n}'},
+ {id:'team',m:'GET',p:'/api/teams/:id',auth:'Team member',desc:'Returns a team with its members and current plan.',screens:[['/team','Team','default'],['/settings','Settings','default']],tests:['team.spec.ts · lists members'],req:'path: id (uuid)',res:'{\n  id: string\n  name: string\n  slug: string\n  members: Array<{ userId: string, role: string }>\n}',param:true},
+ {id:'invites',m:'POST',p:'/api/invites',auth:'Team admin',desc:'Invites someone to a team by email.',screens:[['/team','Team','invite-sent']],tests:['invites.spec.ts · invite a teammate','invites.spec.ts · rejects a bad email'],req:'{\n  teamId: string\n  email: string\n  role: "admin" | "member"\n}',res:'{\n  inviteId: string\n  status: "sent"\n}',body:'{\n  "teamId": "TEAM",\n  "email": "new.teammate@acme.test",\n  "role": "member"\n}'},
+ {id:'sub',m:'GET',p:'/api/subscriptions/current',auth:'Signed in',desc:'The signed-in team\'s subscription, used by the usage and billing pages.',screens:[['/usage','Usage','team-near-limit'],['/billing','Billing','default']],tests:['usage.spec.ts · shows seat meter'],req:'none',res:'{\n  id: string\n  planId: string\n  status: string\n  interval: string\n  currentPeriodEnd: string\n  seatsUsed?: number\n}'},
+ {id:'invoices',m:'GET',p:'/api/invoices',auth:'Team admin',desc:'Recent invoices for the signed-in team.',screens:[['/billing','Billing','many-invoices']],tests:['billing.spec.ts · lists invoices'],req:'query: limit (default 20)',res:'{\n  invoices: Array<{ id, amountCents, status, issuedAt }>\n}'},
+ {id:'magic',m:'POST',p:'/api/auth/magic-link',auth:'Public',desc:'Emails a sign-in link.',screens:[['/sign-in','Sign in','default']],tests:['auth.spec.ts · magic link sign in'],req:'{\n  email: string\n}',res:'{\n  status: "sent"\n}',body:'{\n  "email": "maja.kos@acme.test"\n}'}
+];
+const API=id=>APIS.find(a=>a.id===id)||APIS[0];
+function renderApi(){
+  const a=API(S.api);
+  chead('APIs',`${APIS.length} endpoints from <span class="mono">apps/robodev-be</span> API definitions`,`<span class="sub">Requests go to ${ENVN[S.env]}</span>`);
+  const list=APIS.map(x=>`<button class="ae ${x.id===a.id?'on':''}" data-api="${x.id}"><span class="r1"><span class="m ${x.m}">${x.m}</span><span class="mono">${esc(x.p)}</span></span><small>${esc(x.auth)} · ${x.screens.map(s=>s[0]).join(', ')}</small></button>`).join('');
+  const blocked=a.m!=='GET'&&!writable(S.env);
+  const firstTeam=writable(S.env)?(S.data[S.env].teams[0]||{}).id||'':uuid(S.env+':teams:0');
+  const body=(a.body||'').replace('TEAM',firstTeam||'');
+  const R=V.tryRes&&V.tryRes.api===a.id&&V.tryRes.env===S.env?V.tryRes:null;
+  $('cbody').innerHTML=`<div class="alay"><div class="alist">${list}</div><div class="aview">
+   <div style="display:flex;align-items:center;gap:10px"><span class="m ${a.m}">${a.m}</span><b class="mono" style="font-size:14px">${esc(a.p)}</b><span class="chip">${IC.lock} ${esc(a.auth)}</span></div>
+   <div style="color:var(--mute)">${esc(a.desc)}</div>
+   <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><div class="card"><header>Request</header><pre class="code">${esc(a.req)}</pre></div><div class="card"><header>Response 2xx</header><pre class="code">${esc(a.res)}</pre></div></div>
+   <div class="card"><header>Try it<span class="sp"></span><span style="font-weight:500;color:var(--mute)">${envDot(S.env)} ${ENVN[S.env]} · ${a.auth==='Public'?'no sign-in':writable(S.env)?'signed in as maja.kos@acme.test':'read-only service token'}</span></header>
+    <div class="try"><div class="tryrow"><span class="m ${a.m}">${a.m}</span><span class="mono host" title="${esc(envUrl(S.env))}">${esc(envUrl(S.env).replace('https://',''))}</span><span class="mono path">${esc(a.p.replace(':id',''))}</span>${a.param?`<input class="fld" id="tryId" value="${esc(firstTeam)}" aria-label="Team id" style="flex:1">`:'<span class="sp"></span>'}<button class="btn p" data-a="send" ${blocked||V.tryBusy?'disabled':''}>${V.tryBusy?'<span class="spin" style="border-color:#fff;border-top-color:transparent"></span>':IC.play}Send</button></div>
+    ${a.body?`<textarea class="fld" id="tryBody" rows="4" aria-label="Request body" ${blocked?'disabled':''}>${esc(body)}</textarea>`:''}
+    ${blocked?`<div class="warnbox">${ENVN[S.env]} is read-only from Studio. ${a.m} requests are sent only to Local dev and previews.</div>`:''}</div>
+    ${R?`<div class="resp"><header><span class="sc s${String(R.st)[0]}">${R.st} ${esc(R.txt)}</span><span style="color:var(--mute)">${R.ms} ms</span><span class="sp"></span><span class="mono" style="color:var(--mute);font-size:11px">${esc(R.id)}</span></header><pre class="code">${esc(R.body)}</pre></div>`:''}
+   </div></div></div>`;
+}
+async function sendTry(){
+  const a=API(S.api);if(V.tryBusy)return;const env=S.env;
+  if(a.m!=='GET'&&!writable(env))return;
+  let bodyTxt=$('tryBody')?$('tryBody').value:'';let idv=$('tryId')?$('tryId').value.trim():'';
+  V.tryBusy=true;V.tryBodyKeep=bodyTxt;V.tryIdKeep=idv;renderApi();if($('tryBody'))$('tryBody').value=bodyTxt;if($('tryId'))$('tryId').value=idv;
+  await sleep(350+Math.random()*350);
+  let st=200,res={};const ms=Math.round(18+Math.random()*120);
+  let parsed=null;if(bodyTxt){try{parsed=JSON.parse(bodyTxt)}catch(e){st=400;res={error:'Body is not valid JSON',detail:String(e.message||e)}}}
+  const D=writable(env)?S.data[env]:null;
+  const rows=tn=>D?rowsFor(tn,env):Array.from({length:Math.min(STATIC_COUNTS[env][tn],20)},(_,i)=>roRow(tn,env,i));
+  if(st===200){
+    if(a.id==='plans'){const p=rows('plans');if(!p.length){st=500;res={error:'plans table is empty; expected at least one row',hint:'Previews copy tables and sign-in users, not app rows.'}}else res={plans:p.map(x=>({id:x.id,name:x.name,monthlyCents:x.monthly_cents,yearlyCents:x.yearly_cents,seatLimit:x.seat_limit}))}}
+    else if(a.id==='checkout'){const ok=rows('plans').some(p=>p.id===(parsed&&parsed.planId));if(!ok){st=422;res={error:'Unknown planId',planId:parsed&&parsed.planId}}else res={checkoutUrl:'https://checkout.stripe.com/c/pay/cs_test_'+hex('co'+Date.now(),24)}}
+    else if(a.id==='team'){const t=rows('teams').find(x=>x.id===idv||String(x.id).startsWith(idv)&&idv.length>=8);if(!idv){st=400;res={error:'Missing team id'}}else if(!t){st=404;res={error:'Team not found',id:idv}}else{const mem=rows('team_members').filter(m=>m.team_id===t.id);res={id:t.id,name:t.name,slug:t.slug,members:mem.map(m=>({userId:m.user_id,role:m.role}))}}}
+    else if(a.id==='invites'){const em=parsed&&parsed.email;if(!em||!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)){st=422;res={error:'email must be a valid email address'}}else{st=201;res={inviteId:'inv_'+hex(em+Date.now(),10),status:'sent'}}}
+    else if(a.id==='sub'){const sb=rows('subscriptions')[0];if(!sb){st=404;res={error:'No subscription for this team'}}else{const mig=S.migs.find(m=>m.id==='0004');if(mig&&!mig.applied[env]&&env==='local'){st=500;res={error:'column "seats_used" does not exist',hint:'Apply pending migration 0004 to local.'}}else{res={id:sb.id,planId:sb.plan_id,status:sb.status,interval:sb.interval,currentPeriodEnd:sb.current_period_end};if('seats_used' in sb)res.seatsUsed=sb.seats_used}}}
+    else if(a.id==='invoices'){res={invoices:rows('invoices').slice(0,5).map(i=>({id:i.id,amountCents:i.amount_cents,status:i.status,issuedAt:i.issued_at}))}}
+    else if(a.id==='magic'){st=202;res={status:'sent'}}
+  }
+  const TXT={200:'OK',201:'Created',202:'Accepted',400:'Bad Request',404:'Not Found',422:'Unprocessable',500:'Internal Server Error'};
+  const id='req_'+hex('try'+Date.now(),10);
+  V.tryRes={api:a.id,env,st,txt:TXT[st]||'',ms,body:JSON.stringify(res,null,2),id};V.tryBusy=false;
+  const d=new Date();const path=a.p.replace(':id',(idv||'').slice(0,8));
+  S.apiCalls.unshift({api:a.id,env,st,ms,t:fmtT(d),you:1});S.apiCalls=S.apiCalls.slice(0,30);save();
+  logsFor(env,'req').unshift({t:fmtT(d),m:a.m,p:path,ep:a.id,st,ms,u:'you (Try it)',you:1,id,fresh:1,err:st>=500?res.error:undefined});
+  if(S.sec==='api'){renderApi();if($('tryBody'))$('tryBody').value=bodyTxt;if($('tryId'))$('tryId').value=idv;renderRight();renderNav()}
+}
+
+/* ---------- ENVIRONMENTS ---------- */
+const STC={running:['Running','var(--ok)'],healthy:['Healthy','var(--ok)'],deploying:['Deploying','var(--acc)'],restarting:['Restarting','var(--acc)'],creating:['Creating','var(--acc)']};
+const BUSY=['deploying','restarting','creating'];
+function stt(s){const x=STC[s]||[s,'var(--mute)'];return`<span class="stt ${BUSY.includes(s)?'busy':''}" style="--c:${x[1]}"><i></i>${x[0]}</span>`}
+function envCard(e){
+  if(e==='pr128'&&!S.preview.alive)return`<div class="ecard" data-envc="pr128"><div class="r1">${envDot('pr128')}<b>Preview for ${esc(BASE)}</b></div><div style="color:var(--mute)">No preview for this branch. Previews copy settings, tables and sign-in users from staging, not app rows, and expire on their own.</div><div class="acts"><button class="btn sm p" data-a="mkprev">${IC.plus}Create preview for this branch</button></div></div>`;
+  const E=S.envs[e];const busy=BUSY.includes(E.status);
+  const rows=[['URL',`<button class="urlb" data-a="copyurl" data-env="${e}" title="Copy URL">${esc(envUrl(e))}</button>`],['Branch',`<span class="mono">${esc(envBranch(e))}</span>`+(e==='production'?' <small style="color:var(--mute)">release v1.8.0</small>':'')],[e==='local'?'Server':'Last deploy',e==='local'?'robodev dev · embedded Postgres':`${esc(E.last)} · <span class="mono">${esc(E.commit)}</span>${E.by?' · '+esc(E.by):''}`]];
+  if(e==='pr128')rows.push(['Pull request',`<a href="https://github.com/povio/${esc(PSLUG)}/pull/128" target="_blank" rel="noopener">#128 ${esc(BASE)}</a>`],['Expires',`in ${S.preview.days} days (TTL)`]);
+  const acts=e==='local'?`<button class="btn sm" data-a="restart" ${busy?'disabled':''}>${IC.redo}Restart</button><button class="btn sm" data-a="dlog" data-env="local">${IC.log}View log</button>`
+   :`<button class="btn sm ${e==='production'?'':'p'}" data-a="deploy" data-env="${e}" ${busy?'disabled':''}>${IC.play}Deploy</button><button class="btn sm" data-a="dlog" data-env="${e}">${IC.log}View deploy log</button>${e==='pr128'?`<button class="btn sm danger" data-a="delprev">${IC.trash}Delete preview</button>`:''}`;
+  return`<div class="ecard ${S.envSel===e?'on':''}" data-envc="${e}"><div class="r1">${envDot(e)}<b>${ENVN[e]}</b>${S.env===e?'<span class="chip">this page</span>':''}<span class="sp"></span>${stt(E.status)}</div><dl class="kv">${rows.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl><div class="acts">${acts}${S.env!==e?`<button class="btn sm" data-a="useenv" data-env="${e}">Show this environment</button>`:''}</div></div>`;
+}
+function renderEnvs(){
+  chead('Environments',`${S.preview.alive?4:3} environments for ${esc(RDP())}`,`<button class="btn sm" data-a="mkprev" ${S.preview.alive?'disabled title="This branch already has a preview"':''}>${IC.plus}Create preview for this branch</button>`);
+  $('cbody').innerHTML=`<div class="pad"><div class="info">${IC.link} <b style="color:var(--ink)">Share for review creates a preview automatically.</b> Writes are allowed on Local dev and previews only. Production deploys need a project admin and the project name typed out.</div><div class="egrid">${ENVS.map(envCard).join('')}</div></div>`;
+}
+function openDrawer(title,lines,streaming){V.drawer={title,lines:lines||[],streaming};drawDrawer()}
+function drawDrawer(){
+  const D=$('drawer');if(!V.drawer){D.hidden=true;return}
+  D.hidden=false;D.innerHTML=`<header>${IC.log}<span>${esc(V.drawer.title)}</span>${V.drawer.streaming?'<span class="spin"></span>':''}<span class="sp"></span><button class="btn sm" data-a="dcopy">${IC.copy}Copy</button><button class="btn sm" data-a="dclose" aria-label="Close log">${IC.x}Close</button></header><div class="tlog" id="dlog">${V.drawer.lines.join('\n')}</div>`;
+  const L=$('dlog');L.scrollTop=L.scrollHeight;
+}
+function devLog(){return['<span class="c">robodev dev</span>','<span class="dim">Starting embedded Postgres on port 54329...</span>','Postgres ready (16.4)','<span class="dim">Applying migrations from robodev/migrations/</span>',...S.migs.filter(m=>m.applied.local).map(m=>`  ${m.id}_${esc(m.name)}.sql <span class="ok">ok</span>`),...S.migs.filter(m=>!m.applied.local).map(m=>`  <span class="wn">${m.id}_${esc(m.name)}.sql pending (not applied)</span>`),'Seeding demo user maja.kos@acme.test','<span class="ok">APIs ready</span> at '+esc(LOCALURL()),'<span class="dim">Watching apps/robodev-be for changes</span>']}
+function deployLines(e,c){return[`<span class="c">robodev deploy --env ${e==='pr128'?'pr-128':e}</span>`,`<span class="dim">Building ${esc(envBranch(e))} at ${c}...</span>`,'Bundled 42 API handlers, 6 job handlers','Uploading build (3.1 MB)','<span class="dim">Running migrations</span>',...S.migs.map(m=>`  ${m.id}_${esc(m.name)}.sql ${m.applied[e]?'<span class="dim">already applied</span>':'<span class="ok">applied</span>'}`),'Health check /api/health <span class="ok">200</span>','Switching traffic to the new version',`<span class="ok">Deployed</span> to ${esc(envUrl(e))}`]}
+function viewDeployLog(e){
+  if(e==='local'){openDrawer('Local dev · robodev dev',devLog());return}
+  const d=deploysFor(e)[0];if(!d){openDrawer(ENVN[e]+' · deploy log',['<span class="dim">No deploys yet.</span>']);return}
+  const lines=d.res==='failed'?[`<span class="c">robodev deploy --env ${e}</span>`,`<span class="dim">Building main at ${d.c}...</span>`,'<span class="bad">Type error in apps/robodev-be/src/invoices.ts:19</span>','<span class="bad">Deploy failed. The previous version keeps serving traffic.</span>']:deployLines(e,d.c).map(l=>l.replace('<span class="ok">applied</span>','<span class="dim">already applied</span>'));
+  openDrawer(`${ENVN[e]} · deploy ${d.c} · ${d.t}`,lines);
+}
+function deployFlow(e){
+  const go=async()=>{
+    const E=S.envs[e];E.status='deploying';const c=e==='pr128'||e==='local'?'9a37cff':'9a37cff';render();
+    openDrawer(`${ENVN[e]} · deploying ${c}`,[],true);
+    for(const l of deployLines(e,c)){await sleep(260);if(V.drawer&&V.drawer.streaming){V.drawer.lines.push(l);drawDrawer()}}
+    if(V.drawer){V.drawer.streaming=false;drawDrawer()}
+    E.status='healthy';E.last='Just now';E.commit=c;E.by='You';
+    S.migs.forEach(m=>m.applied[e]=1);
+    S.deploys.unshift({env:e,t:'Just now',c,by:'You',res:'ok',dur:'2m 02s'});delete V.logs[e+':dep'];
+    save();render();toast(`Deployed <b>${c}</b> to ${ENVN[e]}.`);
+  };
+  if(e==='production'){
+    modal(`<header><b>Deploy to Production</b></header><div class="bd"><div class="badbox"><b>Project admin required.</b> You are an admin of ${esc(RDP())}. This deploys <span class="mono">main</span> to real users.</div><dl class="kv"><dt>URL</dt><dd class="mono">${esc(envUrl('production'))}</dd><dt>From</dt><dd class="mono">main · 9a37cff</dd><dt>Migrations</dt><dd>${S.migs.filter(m=>!m.applied.production).length||'none'} pending will run</dd></dl><label><span>Type <b class="mono" style="color:var(--ink)">${esc(RDP())}</b> to confirm</span><input class="fld" id="pName" autocomplete="off" aria-label="Project name"></label></div><footer><button class="btn" data-x>Cancel</button><button class="btn dangerf" id="pGo" disabled>Deploy to Production</button></footer>`,M=>{const I=M.querySelector('#pName'),B=M.querySelector('#pGo');I.oninput=()=>{B.disabled=I.value.trim()!==RDP()};I.onkeydown=e2=>{if(e2.key==='Enter'&&!B.disabled)B.click()};B.onclick=()=>{modal(null);go()}});
+    return;
+  }
+  confirmBox(`Deploy to ${ENVN[e]}?`,`<div>Deploys <span class="mono">${esc(envBranch(e))}</span> at <span class="mono">9a37cff</span> to <span class="mono">${esc(envUrl(e))}</span>.</div><div style="color:var(--mute);font-size:12px">Runs <span class="mono">robodev deploy${ENVCLI[e]}</span>. Pending migrations run first. The current version keeps serving until the new one is healthy.</div>`,'Deploy',go);
+}
+async function restartLocal(){S.envs.local.status='restarting';render();openDrawer('Local dev · robodev dev',['<span class="dim">Restarting local APIs...</span>'],true);await sleep(700);V.drawer={title:'Local dev · robodev dev',lines:devLog(),streaming:false};drawDrawer();S.envs.local.status='running';save();render();toast('Local dev restarted.')}
+function createPreview(){
+  if(S.preview.alive){toast('This branch already has a preview: pr-128.');return}
+  confirmBox('Create a preview for this branch?',`<div>Creates <b>pr-128</b> from <span class="mono">${esc(BASE)}</span>.</div><ul><li>Copies settings, tables and sign-in users from staging</li><li>Does not copy app rows</li><li>Expires on its own after 7 days</li></ul><div class="mono" style="font-size:11.5px;color:var(--mute)">robodev env preview create --from staging --pr 128</div>`,'Create preview',async()=>{
+    S.preview.alive=true;S.preview.days=7;S.envs.pr128={status:'creating',last:'Just now',commit:'9a37cff',by:'You'};S.data.pr128=seedData('pr128');S.migs.forEach(m=>m.applied.pr128=m.applied.staging);render();
+    openDrawer('pr-128 preview · creating',[],true);
+    const L=['<span class="c">robodev env preview create --from staging --pr 128</span>','Copying settings from staging','Copying tables (schema only) and sign-in users','<span class="dim">App rows are not copied</span>',...deployLines('pr128','9a37cff').slice(1)];
+    for(const l of L){await sleep(240);if(V.drawer){V.drawer.lines.push(l);drawDrawer()}}
+    if(V.drawer){V.drawer.streaming=false;drawDrawer()}
+    S.envs.pr128.status='healthy';S.deploys.unshift({env:'pr128',t:'Just now',c:'9a37cff',by:'You',res:'ok',dur:'1m 48s'});delete V.logs['pr128:dep'];save();render();toast('Preview pr-128 is ready.');
+  });
+}
+function deletePreview(){
+  confirmBox('Delete the pr-128 preview?',`<div>Removes <span class="mono">${esc(envUrl('pr128'))}</span> and its data.</div><div style="color:var(--mute);font-size:12px">Runs <span class="mono">robodev env delete pr-128</span>. You can create a new preview for this branch any time.</div>`,'Delete preview',()=>{S.preview.alive=false;if(S.env==='pr128')S.env='local';if(S.envSel==='pr128')S.envSel='local';save();render();toast('Deleted the pr-128 preview.')},true);
+}
+
+/* ---------- LOGS ---------- */
+function renderLogs(){
+  const kinds=`<div class="seg" role="group" aria-label="Log type">${[['req','Requests'],['job','Jobs'],['dep','Deploys']].map(([k,l])=>`<button data-lk="${k}" class="${S.logKind===k?'on':''}">${l}</button>`).join('')}</div>`;
+  chead('Logs',kinds,`<span class="swl"><button class="sw" role="switch" aria-checked="${V.follow}" data-a="follow" aria-label="Follow new lines"></button>Follow</span>`);
+  const all=logsFor(S.env,S.logKind);let body='';
+  if(S.logKind==='req'){
+    const cnt=k=>all.filter(r=>k==='all'||String(r.st)[0]===k[0]).length;
+    const rows=all.filter(r=>S.logF==='all'||String(r.st)[0]===S.logF[0]);
+    body=`<div class="lbar">${['all','2xx','4xx','5xx'].map(k=>`<button class="fchip ${S.logF===k?'on':''}" data-lf="${k}">${k==='all'?'All':k} <span class="n ${k==='5xx'&&cnt(k)?'b':''}">${cnt(k)}</span></button>`).join('')}<span class="sp"></span><span class="mono" style="color:var(--mute);font-size:11px">robodev logs${ENVCLI[S.env]}${S.logF!=='all'?' --status '+S.logF:''}</span></div>
+    <div class="logw"><table class="lg"><thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>Latency</th><th>User</th><th></th></tr></thead><tbody>${rows.map((r)=>{const i=all.indexOf(r);return`<tr data-log="${i}" class="${S.selLog===i?'sel':''} ${r.fresh?'fresh':''}"><td>${r.t}</td><td><span class="m ${r.m}">${r.m}</span></td><td class="pathc">${esc(r.p)}</td><td><span class="sc s${String(r.st)[0]}">${r.st}</span></td><td>${r.ms} ms</td><td style="font-family:Inter">${esc(r.u)}</td><td>${r.screen?`<a class="src" href="studio.html?project=${P}&route=${encodeURIComponent(r.screen)}&state=${encodeURIComponent(r.state)}" title="Open the screen and State that triggered it">${esc(r.screen)} · ${esc(r.stateN)}</a>`:''}</td></tr>`}).join('')||'<tr><td colspan="7" style="text-align:center;color:var(--mute);padding:24px;font-family:Inter">Nothing here for this filter.</td></tr>'}</tbody></table></div>`;
+  }else if(S.logKind==='job'){
+    body=`<div class="lbar"><span class="mono" style="color:var(--mute);font-size:11px">robodev logs${ENVCLI[S.env]} --jobs</span></div><div class="logw"><table class="lg"><thead><tr><th>Time</th><th>Job</th><th>Result</th><th>Duration</th><th>Message</th></tr></thead><tbody>${all.map((r,i)=>`<tr data-log="${i}" class="${S.selLog===i?'sel':''} ${r.fresh?'fresh':''}"><td>${r.t}</td><td>${esc(r.job)}</td><td><span class="sc ${r.res==='ok'?'s2':'s5'}">${r.res}</span></td><td>${r.ms} ms</td><td style="font-family:Inter;white-space:normal">${esc(r.msg)}</td></tr>`).join('')}</tbody></table></div>`;
+  }else{
+    body=`<div class="lbar"><span class="mono" style="color:var(--mute);font-size:11px">robodev logs${ENVCLI[S.env]} --deploy</span></div>`+(all.length?`<div class="logw"><table class="lg"><thead><tr><th>When</th><th>Commit</th><th>By</th><th>Result</th><th>Duration</th></tr></thead><tbody>${all.map((r,i)=>`<tr data-log="${i}" class="${S.selLog===i?'sel':''}"><td style="font-family:Inter">${esc(r.t)}</td><td>${esc(r.c)}</td><td style="font-family:Inter">${esc(r.by)}</td><td><span class="sc ${r.res==='ok'?'s2':'s5'}">${r.res}</span></td><td>${esc(r.dur)}</td></tr>`).join('')}</tbody></table></div>`:`<div class="empty">Local dev is not deployed. It runs from your worktree with <span class="mono">robodev dev</span>.<button class="btn sm" data-a="dlog" data-env="local">${IC.log}View local log</button></div>`);
+  }
+  $('cbody').innerHTML=`<div class="pad" style="height:100%;grid-template-rows:auto minmax(0,1fr)">${body}</div>`;
+  all.forEach(r=>{delete r.fresh});
+}
+function followTick(){
+  const env=S.env;const d=new Date();
+  const r=mkReq(env,Date.now()%100000,fmtT(d));r.fresh=1;logsFor(env,'req').unshift(r);let shifted=S.logKind==='req';
+  if(Math.random()<.3){const J=[['send-invite-email','ok','Sent invite to a teammate'],['sync-stripe-webhook','ok','invoice.paid handled'],['send-receipt','ok','Receipt emailed']];const j=J[Math.floor(Math.random()*J.length)];logsFor(env,'job').unshift({t:fmtT(d),job:j[0],res:j[1],msg:j[2],ms:Math.round(40+Math.random()*600),id:'job_'+hex('f'+Date.now(),10),fresh:1});if(S.logKind==='job')shifted=true}
+  if(S.selLog!=null&&shifted)S.selLog++;
+  if(S.sec==='logs'&&LINKED()){const cb=$('cbody').querySelector('.logw');const st=cb?cb.scrollTop:0;renderLogs();const nb=$('cbody').querySelector('.logw');if(nb)nb.scrollTop=st;renderNav()}
+}
+function setFollow(on){V.follow=on;clearInterval(V.fol);V.fol=null;if(on){V.fol=setInterval(followTick,2000);followTick()}if(S.sec==='logs')renderLogs();toast(on?'Following new log lines.':'Stopped following.')}
+
+/* ---------- SETTINGS ---------- */
+function renderSettings(){
+  const seg=`<div class="seg" role="group" aria-label="Settings">${[['secrets','Secrets'],['signin','Sign-in'],['members','Members'],['as','Sign in as']].map(([k,l])=>`<button data-st="${k}" class="${S.setTab===k?'on':''}">${l}</button>`).join('')}</div>`;
+  chead('Settings',seg,`<span class="sub">${S.setTab==='members'?'Project-wide':ENVN[S.env]}</span>`);
+  let h='';
+  if(S.setTab==='secrets'){
+    const list=S.secrets[S.env];
+    h=`<div class="info">${IC.lock} <b style="color:var(--ink)">Values are write-only.</b> Studio shows names and whether each one is set. A value can be replaced, never read back. <span class="mono">robodev secrets list${ENVCLI[S.env]}</span></div>
+    <div class="card"><header>Secrets on ${ENVN[S.env]}<span class="sp"></span><button class="btn sm p" data-a="addsecret">${IC.plus}Add secret</button></header>${list.map((s,i)=>`<div class="srow">${IC.key}<span class="grow"><b class="mono">${esc(s.n)}</b><small>${s.set?'Updated '+esc(s.upd||'just now'):'No value on this environment'}</small></span><span class="setstat ${s.set?'y':'nn'}">${s.set?'set':'not set'}</span><button class="btn sm" data-a="setsecret" data-i="${i}">${s.set?'Replace value':'Add value'}</button><button class="btn sm danger icon" data-a="delsecret" data-i="${i}" title="Delete secret" aria-label="Delete ${esc(s.n)}">${IC.trash}</button></div>`).join('')||'<div class="empty">No secrets yet.</div>'}</div>`;
+  }else if(S.setTab==='signin'){
+    const A=S.auth[S.env];const gOk=S.secrets[S.env].filter(s=>s.n.startsWith('GOOGLE')).every(s=>s.set);
+    const row=(k,l,d)=>`<div class="srow"><span class="grow"><b>${l}</b><small>${d}</small></span><button class="sw" role="switch" aria-checked="${!!A[k]}" data-a="auth" data-k="${k}" aria-label="${l}"></button></div>`;
+    h=`<div class="info">Sign-in methods for ${ENVN[S.env]}. <span class="mono">robodev auth-settings get${ENVCLI[S.env]}</span></div><div class="card"><header>Sign-in methods</header>${row('magic','Magic link','Email a one-time sign-in link')}${row('google','Google','Sign in with a Google account')}${row('password','Email and password','Classic password sign-in')}</div>${A.google&&!gOk?`<div class="warnbox">Google sign-in is on, but GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET is not set on ${ENVN[S.env]}. <button class="lnk" data-st="secrets" style="color:var(--warn)">Set them in Secrets</button></div>`:''}${!A.magic&&!A.google&&!A.password?'<div class="badbox">Every sign-in method is off. Nobody can sign in to this environment.</div>':''}<div class="card"><header>Allowed redirect URLs</header><div style="padding:8px 12px" class="mono">${esc(envUrl(S.env))}/auth/callback</div></div>`;
+  }else if(S.setTab==='members'){
+    h=`<div class="info">Members of the Robodev project ${esc(RDP())}. Roles apply to every environment. Only admins deploy to production. <span class="mono">robodev members list</span></div>
+    <div class="card"><header>Invite</header><div style="display:flex;gap:8px;padding:10px 12px"><input class="fld" id="invEmail" placeholder="name@povio.com" aria-label="Email to invite" style="flex:1"><button class="rolebtn" data-a="invrole">${esc(V.invRole||'developer')}${IC.down}</button><button class="btn p" data-a="invite">Invite</button></div></div>
+    <div class="card"><header>${S.members.length} members</header>${S.members.map((m,i)=>`<div class="srow"><span class="av" style="background:${['#2f6bff','#1f9d55','#7c5cff','#b7791f','#d8432f','#0e7490'][i%6]}">${esc(m.n.split(' ').map(x=>x[0]).join('').slice(0,2).toUpperCase())}</span><span class="grow"><b>${esc(m.n)}${m.you?' <small>(you)</small>':''}${m.pending?' <small>invited</small>':''}</b><small>${esc(m.e)}</small></span><button class="rolebtn" data-a="role" data-i="${i}" ${m.you?'disabled title="You cannot change your own role"':''}>${esc(m.r)}${m.you?'':IC.down}</button><button class="btn sm danger icon" data-a="rmmember" data-i="${i}" ${m.you?'disabled title="You cannot remove yourself"':''} aria-label="Remove ${esc(m.n)}">${IC.trash}</button></div>`).join('')}</div>`;
+  }else{
+    const ok=S.env==='local';
+    const users=(ok?S.data.local.users:[]).slice(0,6);
+    h=`<div class="info">Sign in to your local app as a test user, without email. Uses <span class="mono">robodev magic-link &lt;email&gt;</span>. Use the link in a State to start a screen signed in.</div>
+    ${ok?`<div class="card"><header>Test users on Local dev</header>${users.map((u,i)=>`<div class="srow">${IC.user}<span class="grow"><b>${esc(u.name)}</b><small>${esc(u.email)}</small></span><button class="btn sm" data-a="magic" data-i="${i}">Get sign-in link</button></div>`).join('')||'<div class="empty">No users in the local database. Add one in Database, Data.</div>'}</div>
+    ${S.magic?`<div class="card"><header>Sign-in link for ${esc(S.magic.email)}</header><div class="try"><input class="fld" readonly value="${esc(S.magic.url)}" aria-label="Sign-in link"><div style="display:flex;gap:8px"><button class="btn sm" data-a="copymagic">${IC.copy}Copy link</button><button class="btn sm p" data-a="magicstate">Use in a State</button><span class="sp"></span><small style="color:var(--mute)">Works once, on the local app only.</small></div></div></div>`:''}`
+    :`<div class="warnbox">Sign in as works on Local dev only. Magic links for real environments go by email. <button class="lnk" data-a="useenv" data-env="local" style="color:var(--warn)">Switch to Local dev</button></div>`}`;
+  }
+  $('cbody').innerHTML=`<div class="pad" style="max-width:860px">${h}</div>`;
+}
+function secretModal(i){
+  const list=S.secrets[S.env];const s=i==null?null:list[i];
+  modal(`<header><b>${s?(s.set?'Replace':'Add')+' value':'Add secret'}</b><span class="sp"></span><span class="pill">${envDot(S.env)}${ENVN[S.env]}</span></header><div class="bd">${s?`<div>Secret <b class="mono">${esc(s.n)}</b></div>`:`<label>Name<input class="fld" id="sName" placeholder="STRIPE_PUBLISHABLE_KEY" aria-label="Secret name" autocomplete="off"></label>`}<label>Value<input class="fld" id="sVal" type="password" autocomplete="new-password" aria-label="Secret value" placeholder="Paste the value"></label><div style="color:var(--mute);font-size:12px">${IC.lock} The value is sent once with <span class="mono">robodev secrets set${ENVCLI[S.env]}</span> and is never shown again, here or anywhere in Studio.</div>${S.env==='production'?'<div class="warnbox">Production. Project admin required. You are an admin.</div>':''}<div id="sErr" style="color:var(--bad);font-size:12px" hidden></div></div><footer><button class="btn" data-x>Cancel</button><button class="btn p" id="sGo">Save value</button></footer>`,M=>{
+    const err=t=>{const E=M.querySelector('#sErr');E.textContent=t;E.hidden=false};
+    const go=()=>{const nm=s?s.n:M.querySelector('#sName').value.trim().toUpperCase();const v=M.querySelector('#sVal').value;
+      if(!s){if(!/^[A-Z][A-Z0-9_]*$/.test(nm))return err('Use letters, digits and underscores, starting with a letter.');if(list.some(x=>x.n===nm))return err('That secret already exists. Use Replace value instead.')}
+      if(!v)return err('Paste a value.');
+      if(s){s.set=1;s.upd='just now'}else list.push({n:nm,set:1,upd:'just now'});
+      save();modal(null);renderSettings();renderRight();toast(`Saved <b class="mono">${esc(nm)}</b> on ${ENVN[S.env]}. The value is write-only.`)};
+    M.querySelector('#sGo').onclick=go;M.querySelectorAll('input').forEach(I=>I.onkeydown=e=>{if(e.key==='Enter')go()});
+  });
+}
+function doInvite(){
+  const I=$('invEmail');const v=(I&&I.value||'').trim();
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)){toast('Enter a valid email address to invite.');if(I)I.focus();return}
+  if(S.members.some(m=>m.e.toLowerCase()===v.toLowerCase())){toast('That person is already a member.');return}
+  const nm=v.split('@')[0].split(/[._-]/).map(x=>x.charAt(0).toUpperCase()+x.slice(1)).join(' ');
+  S.members.push({e:v,n:nm||v,r:V.invRole||'developer',pending:1});save();renderSettings();renderRight();toast(`Invited <b>${esc(v)}</b> as ${esc(V.invRole||'developer')}. <span class="mono">robodev members add</span>`);
+}
+function makeMagic(i){const u=S.data.local.users[i];if(!u)return;S.magic={email:u.email,name:u.name,url:LOCALURL()+'/auth/magic?token='+hex(u.email+Date.now(),32)};save();renderSettings();renderRight();toast(`Made a sign-in link for <b>${esc(u.email)}</b>.`)}
+
+/* ---------- BACKUPS ---------- */
+function backups(env){if(writable(env))return[];const out=[];for(let i=0;i<14;i++){const d=new Date(2026,11,3-i,3,0,0);const sz=env==='production'?(1.82-i*0.004).toFixed(2)+' GB':(146-i*0.6).toFixed(0)+' MB';out.push({id:`bk_${env.slice(0,4)}_${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}`,when:d.toLocaleDateString('en-US',{month:'short',day:'numeric'})+(i===0?' (today)':i===1?' (yesterday)':'')+', 03:00',d,sz,kind:'Nightly'})}return out}
+function renderBackups(){
+  chead('Backups',`Nightly backups of ${ENVN[S.env]}`,`<span class="mono sub">robodev backup list${ENVCLI[S.env]}</span>`);
+  const L=backups(S.env);
+  if(!L.length){$('cbody').innerHTML=`<div class="pad"><div class="empty"><div>${ENVN[S.env]} has no backups. ${S.env==='local'?'Your local data lives in the embedded Postgres in your worktree.':'Previews are short-lived and are not backed up.'}</div><div style="display:flex;gap:8px"><button class="btn sm" data-a="useenv" data-env="staging">Show Staging backups</button><button class="btn sm" data-a="useenv" data-env="production">Show Production backups</button></div></div></div>`;return}
+  $('cbody').innerHTML=`<div class="pad"><div class="info">${IC.box} Restores always go into a <b style="color:var(--ink)">new project</b>. A restore never overwrites ${ENVN[S.env]}.</div>${S.restored.length?`<div class="card"><header>Restored projects</header>${S.restored.map(r=>`<div class="srow">${IC.check}<span class="grow"><b class="mono">${esc(r.name)}</b><small>From ${esc(r.from)} · ${esc(r.when)}</small></span><span class="setstat y">ready</span></div>`).join('')}</div>`:''}<div class="list">${L.map(b=>`<button class="li ${S.backupSel===b.id?'on':''}" data-bk="${b.id}">${IC.box}<span class="grow"><b>${esc(b.when)}</b> <small>· ${b.kind} · ${b.sz}</small></span><span class="mono" style="color:var(--mute);font-size:11px">${b.id}</span><span class="btn sm" data-a="restore" data-id="${b.id}" role="button">Restore into new project</span></button>`).join('')}</div></div>`;
+}
+function restoreFlow(id){
+  const b=backups(S.env).find(x=>x.id===id);if(!b)return;
+  const def=`${slug(RDP())}-restore-${b.d.toLocaleDateString('en-US',{month:'short'}).toLowerCase()}-${pad(b.d.getDate())}`;
+  modal(`<header><b>Restore into a new project</b></header><div class="bd"><div>Restores the ${ENVN[S.env]} backup from <b>${esc(b.when)}</b> (${b.sz}) into a brand new Robodev project.</div><div class="info">${IC.lock} It never overwrites ${esc(RDP())} or any of its environments. Check the restored data, then copy what you need.</div><label>New project name<input class="fld" id="rName" value="${esc(def)}" aria-label="New project name" autocomplete="off"></label><div class="mono" style="font-size:11.5px;color:var(--mute)" id="rCmd">robodev backup restore ${esc(id)} --into ${esc(def)}</div><div id="rErr" style="color:var(--bad);font-size:12px" hidden></div><div class="cli" id="rOut" hidden></div></div><footer id="rFoot"><button class="btn" data-x>Cancel</button><button class="btn p" id="rGo">Restore</button></footer>`,M=>{
+    const I=M.querySelector('#rName');I.oninput=()=>{M.querySelector('#rCmd').textContent=`robodev backup restore ${id} --into ${slug(I.value)||'...'}`};
+    const go=async()=>{const nm=slug(I.value);const E=M.querySelector('#rErr');
+      if(!nm){E.textContent='Give the new project a name.';E.hidden=false;return}
+      if(nm===slug(RDP())||BUILTIN.includes(nm)||S.restored.some(r=>r.name===nm)){E.textContent='That name is taken. Restores always go into a new project.';E.hidden=false;return}
+      E.hidden=true;I.disabled=true;M.querySelector('#rGo').disabled=true;const O=M.querySelector('#rOut');O.hidden=false;
+      for(const l of[`<span class="c">robodev backup restore ${esc(id)} --into ${esc(nm)}</span>`,`Creating project ${esc(nm)}`,`Restoring ${b.sz}...`,'Restoring tables: users, teams, team_members, plans, subscriptions, invoices',`<span class="ok">Restored.</span> ${esc(RDP())} was not changed.`]){O.innerHTML+=l+'\n';await sleep(380)}
+      S.restored.unshift({name:nm,from:`${ENVN[S.env]} ${b.when}`,when:'just now'});save();
+      M.querySelector('#rFoot').innerHTML=`<button class="btn" data-x>Close</button><button class="btn p" id="rOpen">Copy project name</button>`;M.querySelector('[data-x]').onclick=()=>{modal(null);renderBackups();renderRight()};M.querySelector('#rOpen').onclick=async()=>{try{await navigator.clipboard.writeText(nm);toast('Copied '+esc(nm))}catch(x){toast('Copy is blocked here. The project is <b>'+esc(nm)+'</b>.')}modal(null);renderBackups();renderRight()};
+    };
+    M.querySelector('#rGo').onclick=go;I.onkeydown=e=>{if(e.key==='Enter')go()};
+  });
+}
+
+/* ---------- RIGHT PANEL ---------- */
+function cli(lines){return`<div class="cli">${lines.map(l=>`<span class="c">${esc(l)}</span>`).join('\n')}</div>`}
+function renderRight(){
+  const R=$('right');let h='';
+  if(S.sec==='db'&&S.dbv==='schema'){
+    if(!S.selTable){h=`<h2>${IC.db}Schema</h2><div style="color:var(--mute)">${TABLES.length} tables generated from <span class="mono">robodev/database.ts</span>. Click a table for columns, indexes and row counts. Drag to pan, scroll to zoom.</div><div class="list">${TABLES.map(t=>`<button class="li" data-tbl2="${t.n}"><span class="mono grow">${t.n}</span><small>${fmtN(count(t.n,S.env))} rows</small></button>`).join('')}</div>`}
+    else{const t=T(S.selTable);const cs=allCols(t.n);
+      h=`<h2>${IC.db}<span class="mono">${t.n}</span></h2><div style="display:flex;gap:6px;flex-wrap:wrap"><a class="btn sm p" href="build.html?project=${P}&from=schema-${t.n}">Open in Build</a><button class="btn sm" data-a="browse" data-t="${t.n}">Browse data</button></div><div style="color:var(--mute);font-size:12px">To change the schema, edit <span class="mono">robodev/database.ts</span> in a Build thread. Studio generates the migration.</div>
+      <h3>Columns</h3><div class="list">${cs.map(c=>{const pend=c.ex&&!S.migs.find(m=>m.id===c.ex).applied[S.env];return`<div class="li"><span class="mono grow">${c.n}</span><small class="mono">${c.t}</small>${c.pk?'<span class="chip pk">PK</span>':''}${c.fk?`<span class="chip fk" title="references ${c.fk}">FK ${c.fk.split('.')[0]}</span>`:''}${c.uq?'<span class="chip uq">unique</span>':''}${pend?'<span class="chip pend">pending</span>':''}</div>`}).join('')}</div>
+      <h3>Indexes</h3><div class="list">${t.idx.map(i=>`<div class="li mono" style="font-size:11.5px">${esc(i)}</div>`).join('')}</div>
+      <h3>Rows by environment</h3><div class="list">${ENVS.filter(e=>e!=='pr128'||S.preview.alive).map(e=>`<div class="li ${e===S.env?'on':''}"><span class="edot" style="background:${ENVC[e]}"></span><span class="grow">${ENVN[e]}</span><b class="mono">${fmtN(count(t.n,e))}</b></div>`).join('')}</div>`}
+  }else if(S.sec==='db'&&S.dbv==='data'){
+    const tn=S.dataTable;let row=null;if(S.selRow){if(writable(S.env))row=rowsFor(tn,S.env).find(r=>pkOf(tn,r)===S.selRow);else{const f=filteredRows();row=f.rows.find(r=>pkOf(tn,r)===S.selRow)}}
+    h=`<h2>${IC.db}<span class="mono">${tn}</span></h2><dl class="kv"><dt>Environment</dt><dd>${envDot(S.env)} ${ENVN[S.env]}</dd><dt>Rows</dt><dd>${fmtN(count(tn,S.env))}</dd><dt>Access</dt><dd>${writable(S.env)?'Read and write':'Read-only'}</dd></dl>
+    <h3>Selected row</h3>${row?`<pre class="code card" style="max-height:300px">${esc(JSON.stringify(row,null,2))}</pre>${writable(S.env)?'<div style="color:var(--mute);font-size:12px">Click a cell in the grid to edit it. Enter saves, Escape cancels, Tab moves on.</div>':''}`:`<div style="color:var(--mute)">${writable(S.env)?'Click a cell to select and edit a row.':'Click a row to see it here.'}</div>`}
+    <h3>Seed a State</h3><div style="color:var(--mute);font-size:12px">Save these rows as a State seed, so a screen in Design can start with exactly this data.</div><button class="btn sm" data-a="seed" style="justify-self:start">${IC.seed}Use as State seed</button>
+    <h3>Connect from a terminal</h3>${cli([S.env==='local'?'robodev db psql':`robodev db url${ENVCLI[S.env]} --read-only`])}<button class="btn sm" data-a="copycli" data-v="${S.env==='local'?'robodev db psql':'robodev db url'+ENVCLI[S.env]+' --read-only'}" style="justify-self:start">${IC.copy}Copy command</button>`;
+  }else if(S.sec==='db'){
+    const m=S.migs.find(x=>x.id===S.selMig)||S.migs[S.migs.length-1];
+    h=`<h2><span class="mono" style="font-size:13px">${m.id}_${esc(m.name)}</span></h2><dl class="kv"><dt>Made by</dt><dd>${esc(m.by)}</dd><dt>When</dt><dd>${esc(m.when)}</dd><dt>On ${ENVN[S.env]}</dt><dd>${m.applied[S.env]?'<span class="chip new">applied</span>':'<span class="chip pend">pending</span>'}</dd></dl>
+    <h3>How migrations work here</h3><div style="color:var(--mute);font-size:12px">Schema lives in <span class="mono">robodev/database.ts</span>. Studio generates SQL into <span class="mono">robodev/migrations/</span>, you apply it locally, and deploys run it on staging and production.</div>${cli(['robodev migrations generate','robodev migrations check','robodev migrations status'+ENVCLI[S.env]])}`;
+  }else if(S.sec==='api'){
+    const a=API(S.api);const calls=S.apiCalls.filter(c=>c.api===a.id&&c.env===S.env);const logc=logsFor(S.env,'req').filter(r=>r.ep===a.id&&!r.you).slice(0,8);
+    h=`<h2><span class="m ${a.m}">${a.m}</span><span class="mono" style="font-size:12.5px">${esc(a.p)}</span></h2>
+    <h3>Linked screens</h3><div class="list">${a.screens.map(([r,n,st])=>`<a class="li" href="studio.html?project=${P}&route=${encodeURIComponent(r)}&state=${encodeURIComponent(st)}"><span class="mono">${esc(r)}</span><span class="grow">${esc(n)}</span><small>Design</small>${IC.ext}</a>`).join('')}</div>
+    <h3>Linked tests</h3><div class="list">${a.tests.map(t=>`<a class="li" href="e2e.html?project=${P}&test=${encodeURIComponent(t.split(' · ')[0])}"><span class="grow">${esc(t)}</span><small>Test</small>${IC.ext}</a>`).join('')}</div>
+    <h3>Recent calls on ${ENVN[S.env]}</h3><div class="list">${calls.map(c=>`<div class="li"><span class="sc s${String(c.st)[0]}">${c.st}</span><span class="grow">Try it · you</span><small class="mono">${c.ms} ms · ${c.t}</small></div>`).join('')}${logc.map(c=>`<div class="li"><span class="sc s${String(c.st)[0]}">${c.st}</span><span class="grow">${esc(c.u)}</span><small class="mono">${c.ms} ms · ${c.t}</small></div>`).join('')||(calls.length?'':'<div class="li"><small>No calls yet.</small></div>')}</div>`;
+  }else if(S.sec==='env'){
+    const e=S.envSel;const live=e!=='pr128'||S.preview.alive;
+    h=`<h2>${envDot(e)}${ENVN[e]}</h2>${live?`<dl class="kv"><dt>URL</dt><dd class="mono" style="font-size:11.5px">${esc(envUrl(e))}</dd><dt>Branch</dt><dd class="mono">${esc(envBranch(e))}</dd><dt>Data</dt><dd>${writable(e)?'Writes allowed':'Read-only from Studio'}</dd><dt>Secrets</dt><dd>${S.secrets[e].filter(s=>s.set).length} of ${S.secrets[e].length} set</dd><dt>Sign-in</dt><dd>${Object.entries(S.auth[e]).filter(([,v])=>v).map(([k])=>({magic:'magic link',google:'Google',password:'password'})[k]).join(', ')||'none'}</dd><dt>Migrations</dt><dd>${S.migs.filter(m=>!m.applied[e]).length} pending</dd></dl>
+    <h3>Recent deploys</h3><div class="list">${deploysFor(e).slice(0,4).map(d=>`<div class="li"><span class="sc ${d.res==='ok'?'s2':'s5'}">${d.res}</span><span class="grow">${esc(d.t)} · ${esc(d.by)}</span><small class="mono">${esc(d.c)}</small></div>`).join('')||'<div class="li"><small>Runs from your worktree, not deployed.</small></div>'}</div>
+    <h3>Commands</h3>${cli(e==='local'?['robodev dev','robodev restart']:e==='pr128'?['robodev env url pr-128','robodev deploy --env pr-128','robodev env delete pr-128']:['robodev env url '+e,'robodev deploy --env '+e,'robodev logs --env '+e+' --deploy'])}`:'<div style="color:var(--mute)">No preview for this branch yet.</div>'}`;
+  }else if(S.sec==='logs'){
+    const all=logsFor(S.env,S.logKind);const r=S.selLog!=null?all[S.selLog]:null;
+    if(!r)h=`<h2>${IC.logs}Logs</h2><div style="color:var(--mute)">Click a line for details. Errors link to the screen and State that caused them, so you can reproduce them in Design.</div><div class="list"><div class="li"><span class="grow">Requests on ${ENVN[S.env]}</span><b>${logsFor(S.env,'req').length}</b></div><div class="li"><span class="grow">5xx errors</span><b style="color:var(--bad)">${logsFor(S.env,'req').filter(x=>x.st>=500).length}</b></div><div class="li"><span class="grow">Failed jobs</span><b>${logsFor(S.env,'job').filter(x=>x.res!=='ok').length}</b></div></div><button class="btn sm" data-a="show5xx" style="justify-self:start">Show 5xx only</button>`;
+    else if(S.logKind==='req')h=`<h2><span class="sc s${String(r.st)[0]}">${r.st}</span><span class="m ${r.m}">${r.m}</span></h2><div class="mono" style="overflow-wrap:anywhere">${esc(r.p)}</div><dl class="kv"><dt>Time</dt><dd>${r.t} today</dd><dt>Latency</dt><dd>${r.ms} ms</dd><dt>User</dt><dd>${esc(r.u)}</dd><dt>Request id</dt><dd class="mono" style="font-size:11.5px">${esc(r.id)}</dd><dt>Environment</dt><dd>${ENVN[S.env]}</dd></dl>${r.err?`<h3>Error</h3><div class="badbox"><div class="mono" style="font-size:11.5px">${esc(r.err)}</div>${r.at?`<div class="mono" style="font-size:11px;color:var(--mute);margin-top:4px">at ${esc(r.at)}</div>`:''}</div>${r.hint?`<div class="warnbox">${esc(r.hint)}</div>`:''}`:''}${r.screen?`<h3>Triggered from</h3><a class="li card" href="studio.html?project=${P}&route=${encodeURIComponent(r.screen)}&state=${encodeURIComponent(r.state)}" style="border-radius:9px"><span class="mono">${esc(r.screen)}</span><span class="grow">State: ${esc(r.stateN)}</span>${IC.ext}</a><div style="display:flex;gap:6px;flex-wrap:wrap"><a class="btn sm p" href="build.html?project=${P}&${/\/api\/plans/.test(r.ep||'')?'card=ACME-169':'from=log-'+esc(r.id)}">${/\/api\/plans/.test(r.ep||'')?'Open ACME-169 in Build':'Fix in Build'}</a><a class="btn sm" href="e2e.html?project=${P}&from=log-${esc(r.id)}">Add a test</a></div>`:''}<h3>Same endpoint</h3><button class="btn sm" data-a="toapi" data-ep="${esc(r.ep)}" style="justify-self:start">Open in APIs</button>`;
+    else if(S.logKind==='job')h=`<h2>${IC.logs}<span class="mono">${esc(r.job)}</span></h2><dl class="kv"><dt>Result</dt><dd><span class="sc ${r.res==='ok'?'s2':'s5'}">${r.res}</span></dd><dt>Time</dt><dd>${r.t}</dd><dt>Duration</dt><dd>${r.ms} ms</dd><dt>Run id</dt><dd class="mono">${esc(r.id)}</dd></dl><div>${esc(r.msg)}</div>${r.res!=='ok'?`<div class="warnbox">Robodev retries failed jobs automatically. Check the STRIPE_WEBHOOK_SECRET on ${ENVN[S.env]}. <button class="lnk" data-a="tosecrets" style="color:var(--warn)">Open Secrets</button></div>`:''}`;
+    else h=`<h2>Deploy <span class="mono">${esc(r.c)}</span></h2><dl class="kv"><dt>When</dt><dd>${esc(r.t)}</dd><dt>By</dt><dd>${esc(r.by)}</dd><dt>Result</dt><dd><span class="sc ${r.res==='ok'?'s2':'s5'}">${r.res}</span></dd><dt>Duration</dt><dd>${esc(r.dur)}</dd></dl><button class="btn sm" data-a="dlog" data-env="${S.env}" style="justify-self:start">${IC.log}View deploy log</button>`;
+  }else if(S.sec==='set'){
+    if(S.setTab==='secrets')h=`<h2>${IC.key}Secrets</h2><div style="color:var(--mute)">Secrets are set per environment. Names are visible to every member, values to nobody.</div><div class="list">${ENVS.filter(e=>e!=='pr128'||S.preview.alive).map(e=>`<button class="li ${e===S.env?'on':''}" data-a="useenv" data-env="${e}"><span class="edot" style="background:${ENVC[e]}"></span><span class="grow">${ENVN[e]}</span><small>${S.secrets[e].filter(s=>s.set).length} of ${S.secrets[e].length} set</small></button>`).join('')}</div>${cli(['robodev secrets list'+ENVCLI[S.env],'robodev secrets set NAME'+ENVCLI[S.env],'robodev secrets delete NAME'+ENVCLI[S.env]])}`;
+    else if(S.setTab==='signin')h=`<h2>${IC.lock}Sign-in</h2><div style="color:var(--mute)">Changes apply to ${ENVN[S.env]} only. Switch environments in the top bar to change another.</div>${cli(['robodev auth-settings get'+ENVCLI[S.env],'robodev auth-settings set'+ENVCLI[S.env]])}`;
+    else if(S.setTab==='members')h=`<h2>${IC.user}Roles</h2><dl class="kv"><dt>admin</dt><dd>Everything, including production deploys, members and backups</dd><dt>developer</dt><dd>Deploy to staging and previews, set secrets outside production</dd><dt>viewer</dt><dd>Read-only access</dd></dl>${cli(['robodev members list','robodev members add EMAIL','robodev members role EMAIL ROLE'])}`;
+    else h=`<h2>${IC.user}Sign in as</h2><div style="color:var(--mute)">States in Design can start signed in. Pick a test user, then Use in a State to add the sign-in to a State file.</div>${S.magic?`<dl class="kv"><dt>Last link</dt><dd>${esc(S.magic.email)}</dd></dl>`:''}${cli(['robodev magic-link maja.kos@acme.test'])}`;
+  }else if(S.sec==='bk'){
+    const b=backups(S.env).find(x=>x.id===S.backupSel);
+    h=b?`<h2>${IC.box}${esc(b.when)}</h2><dl class="kv"><dt>Environment</dt><dd>${ENVN[S.env]}</dd><dt>Kind</dt><dd>${b.kind}</dd><dt>Size</dt><dd>${b.sz}</dd><dt>Id</dt><dd class="mono" style="font-size:11.5px">${b.id}</dd></dl><button class="btn sm p" data-a="restore" data-id="${b.id}" style="justify-self:start">Restore into new project</button><div style="color:var(--mute);font-size:12px">A restore creates a new project. It never overwrites ${ENVN[S.env]}.</div>`:`<h2>${IC.box}Backups</h2><div style="color:var(--mute)">Robodev backs up staging and production every night. Pick a backup to restore it into a new project.</div>${cli(['robodev backup list'+ENVCLI[S.env],'robodev backup restore ID --into NEW_PROJECT'])}`;
+  }
+  R.innerHTML=`<div class="rp">${h}</div>`;
+}
+
+/* ---------- ASK AI ---------- */
+/* Backend assistant: the Cmd K spotlight sends its text here. Returns an HTML answer, or null when it cannot help. */
+function backendAsk(q){let out=null;const say=t=>{out=t};(function(){let m;
+  if(m=q.match(/add (?:a |an )?(?:new )?column\s+([a-z_][a-z0-9_]*)(?:\s+(?:of type\s+)?(integer|int|text|boolean|bool|timestamptz|timestamp|date|uuid))?\s+(?:to|on|in)\s+(?:the\s+)?([a-z_]+)(?:\s+table)?/i)){
+    const col=m[1].toLowerCase();let type=(m[2]||'text').toLowerCase();type={int:'integer',bool:'boolean',timestamp:'timestamptz',date:'timestamptz'}[type]||type;const tn=m[3].toLowerCase();
+    if(!T(tn)){say(`There is no table called <b>${esc(tn)}</b>. Tables: ${TABLES.map(t=>t.n).join(', ')}.`);return}
+    if(allCols(tn).some(c=>c.n===col)){say(`<span class="mono">${esc(tn)}.${esc(col)}</span> already exists.`);return}
+    const mg=addMigration(tn,col,type,'Ask AI');S.sec='db';S.dbv='mig';V.check=null;save();render();
+    say(`Added <span class="mono">${esc(col)}: ${esc(type)}</span> to <span class="mono">${esc(tn)}</span> in robodev/database.ts and generated <b>${mg.id}_${esc(mg.name)}.sql</b>. It is pending. Review it, then Apply to local.`);return}
+  if(/5\s?xx|errors?|failing requests|500/i.test(q)&&!/why/i.test(q)){S.sec='logs';S.logKind='req';S.logF='5xx';S.selLog=null;save();render();const n=logsFor(S.env,'req').filter(r=>r.st>=500).length;say(`Showing ${n} 5xx request${n===1?'':'s'} on ${ENVN[S.env]}. Each links to the screen and State that triggered it.`);return}
+  if(/why.*(plans|preview)/i.test(q)){say('Previews copy tables and sign-in users from staging, but not app rows. pr-128 has an empty <span class="mono">plans</span> table, so <span class="mono">GET /api/plans</span> returns 500. Add the three plans in Database, Data on pr-128, or seed them from a State.');if(S.preview.alive){S.sec='db';S.dbv='data';S.dataTable='plans';S.env='pr128';S.page=0;save();render()}return}
+  if(m=q.match(/how many (\w+)/i)){const tn=m[1].toLowerCase().replace(/^member(s)?$/,'team_members').replace(/^invoice$/,'invoices');const t=T(tn)||T(tn+'s');if(!t){say(`I can count ${TABLES.map(x=>x.n).join(', ')}.`);return}say(`<b>${t.n}</b>: `+ENVS.filter(e=>e!=='pr128'||S.preview.alive).map(e=>`${ENVN[e]} ${fmtN(count(t.n,e))}`).join(' · '));return}
+  if(/create (a )?preview/i.test(q)){if(S.preview.alive){say('This branch already has a preview, pr-128. <button class="lnk" data-a="useenv" data-env="pr128">Show it</button>');return}S.sec='env';save();render();createPreview();say('Opened the preview confirmation. It copies settings, tables and sign-in users, not app rows.');return}
+  if(m=q.match(/deploy (?:to )?(staging|production|prod|preview|pr-?128)/i)){const e={prod:'production',preview:'pr128','pr-128':'pr128',pr128:'pr128'}[m[1].toLowerCase()]||m[1].toLowerCase();if(e==='pr128'&&!S.preview.alive){say('There is no preview to deploy. Ask me to create one.');return}S.sec='env';S.envSel=e;save();render();deployFlow(e);say(`Opened the deploy confirmation for ${ENVN[e]}. Nothing ships until you confirm${e==='production'?' and type the project name':''}.`);return}
+  if(m=q.match(/(?:switch|show|go) to (local|staging|production|prod|preview)/i)){const e={prod:'production',preview:'pr128'}[m[1].toLowerCase()]||m[1].toLowerCase();setEnv(e);say(`Showing ${ENVN[S.env]}.`);return}
+  if(/sign in as|magic/i.test(q)){S.sec='set';S.setTab='as';save();render();say('Opened Sign in as. Pick a test user to get a local sign-in link.');return}
+  if(/secret/i.test(q)){S.sec='set';S.setTab='secrets';save();render();say('Here are the secrets. Values are write-only: I can help you replace one, but nobody can read them back.');return}
+  })();return out;
+}
+
+/* ---------- events ---------- */
+document.addEventListener('click',e=>{
+  if(e.target.closest('#fmenu'))return;
+  const inMenuBtn=e.target.closest('#projBtn,#envBtn,#rdBtn');
+  if(!inMenuBtn&&!e.target.closest('#projMenu,#envMenu,#rdMenu'))closeAll();
+  const t=e.target;let b;
+  if(b=t.closest('[data-pn]')){lsSet('pyro-studio-current',b.dataset.pn);location.href='backend.html?project='+encodeURIComponent(b.dataset.pn);return}
+  if(t.closest('[data-all]')){location.href='home.html';return}
+  if(b=t.closest('[data-env]:not([data-a])')){closeAll();setEnv(b.dataset.env);return}
+  if(b=t.closest('[data-rd]')){closeAll();const k=b.dataset.rd;
+    if(k==='connect')connectFlow();else if(k==='who')toast('Signed in to the Povio org with <span class="mono">robodev auth</span>.');else if(k==='proj')toast(`This repo is linked to Robodev project <b>${esc(RDP())}</b> through <span class="mono">robodev/.robodev</span>.`);else if(k==='console')toast('The Robodev console opens in your browser. Everything here works without it.');
+    else if(k==='unlink')confirmBox('Unlink this project?',`Removes <span class="mono">robodev/.robodev</span>. The Robodev project ${esc(RDP())} itself is not changed.`,'Unlink',()=>{S.linked=null;save();render();toast('Unlinked from Robodev.')},true);return}
+  if(b=t.closest('[data-sec]')){if(!LINKED()){connectFlow();return}S.sec=b.dataset.sec;S.selLog=null;save();render();return}
+  if(b=t.closest('[data-dbv]')){S.dbv=b.dataset.dbv;save();render();return}
+  if(b=t.closest('[data-dt]')){S.dataTable=b.dataset.dt;S.page=0;S.q='';S.qcol='all';S.selRow=null;save();renderDb();renderRight();return}
+  if(b=t.closest('[data-tbl2]')){S.selTable=b.dataset.tbl2;save();renderSchema();renderRight();return}
+  if(b=t.closest('[data-mig]')){S.selMig=b.dataset.mig;save();renderMigs(segHtml());renderRight();return}
+  if(b=t.closest('[data-api]')){S.api=b.dataset.api;save();renderApi();renderRight();return}
+  if(b=t.closest('[data-lk]')){S.logKind=b.dataset.lk;S.selLog=null;save();renderLogs();renderRight();return}
+  if(b=t.closest('[data-lf]')){S.logF=b.dataset.lf;S.selLog=null;save();renderLogs();renderRight();return}
+  if(b=t.closest('[data-st]')){S.setTab=b.dataset.st;save();renderSettings();renderRight();return}
+  if(t.closest('a.src'))return;
+  if(b=t.closest('[data-a]')){const a=b.dataset.a;const fn=ACT[a];if(fn){e.stopPropagation();fn(b,e)}return}
+  if(b=t.closest('tr[data-log]')){S.selLog=+b.dataset.log;renderLogs();renderRight();return}
+  if(b=t.closest('[data-bk]')){S.backupSel=b.dataset.bk;save();renderBackups();renderRight();return}
+  if(b=t.closest('[data-envc]')){S.envSel=b.dataset.envc;save();renderEnvs();renderRight();return}
+});
+const ACT={
+  connect:()=>connectFlow(),
+  envMenuOpen:(b,e)=>toggleMenu('envBtn','envMenu',e),
+  zin:()=>zoomAt(1.2),zout:()=>zoomAt(1/1.2),fit:()=>{fitView();applyView()},
+  browse:b=>{S.dbv='data';S.dataTable=b.dataset.t;S.page=0;S.q='';S.selRow=null;save();render()},
+  cell:b=>startEdit(b),
+  rowsel:b=>{S.selRow=b.closest('tr').dataset.row;document.querySelectorAll('#grid tr.sel').forEach(x=>x.classList.remove('sel'));b.closest('tr').classList.add('sel');renderRight()},
+  delrow:b=>delRow(b.closest('tr').dataset.row),
+  addrow:()=>addRow(),
+  seed:()=>useSeed(),
+  qcol:b=>popMenu(b,[{l:'All columns',on:S.qcol==='all',fn:()=>{S.qcol='all';S.page=0;renderData(segHtml())}},'-',...gridCols(S.dataTable,S.env).map(c=>({l:c.n,s:c.t,on:S.qcol===c.n,fn:()=>{S.qcol=c.n;S.page=0;renderData(segHtml())}}))]),
+  pfirst:()=>{S.page=0;renderData(segHtml())},pprev:()=>{S.page=Math.max(0,S.page-1);renderData(segHtml())},pnext:()=>{S.page++;renderData(segHtml())},
+  mcheck:()=>migCheck(),mapply:()=>migApply(),mclr:()=>{V.check=null;renderMigs(segHtml())},
+  mgen:()=>{V.check='<span class="c">robodev migrations generate</span>\n<span class="dim">Reading robodev/database.ts...</span>\n<span class="ok">ok</span> No schema changes without a migration. Nothing to generate.\n<span class="dim">Tip: ask the assistant to add a column, or change database.ts in a Build thread.</span>';renderMigs(segHtml())},
+  send:()=>sendTry(),
+  copyurl:async b=>{const u=envUrl(b.dataset.env);try{await navigator.clipboard.writeText(u);toast('Copied '+esc(u))}catch(x){toast('Copy is blocked here. URL: <span class="mono">'+esc(u)+'</span>')}},
+  copycli:async b=>{try{await navigator.clipboard.writeText(b.dataset.v);toast('Copied <span class="mono">'+esc(b.dataset.v)+'</span>')}catch(x){toast('Copy is blocked here. Run <span class="mono">'+esc(b.dataset.v)+'</span>')}},
+  restart:()=>restartLocal(),
+  dlog:b=>viewDeployLog(b.dataset.env),
+  deploy:b=>deployFlow(b.dataset.env),
+  mkprev:()=>createPreview(),delprev:()=>deletePreview(),
+  useenv:b=>{setEnv(b.dataset.env);},
+  dclose:()=>{V.drawer=null;drawDrawer()},
+  dcopy:async()=>{const txt=$('dlog').innerText;try{await navigator.clipboard.writeText(txt);toast('Log copied')}catch(x){toast('Copy is blocked here. Select the log text instead.')}},
+  follow:()=>setFollow(!V.follow),
+  show5xx:()=>{S.logKind='req';S.logF='5xx';S.selLog=null;save();renderLogs();renderRight()},
+  toapi:b=>{S.sec='api';S.api=b.dataset.ep;save();render()},
+  tosecrets:()=>{S.sec='set';S.setTab='secrets';save();render()},
+  addsecret:()=>secretModal(null),
+  setsecret:b=>secretModal(+b.dataset.i),
+  delsecret:b=>{const s=S.secrets[S.env][+b.dataset.i];confirmBox(`Delete ${esc(s.n)}?`,`<div>Removes <b class="mono">${esc(s.n)}</b> from ${ENVN[S.env]}. Code that reads it will get nothing.</div><div class="mono" style="font-size:11.5px;color:var(--mute)">robodev secrets delete ${esc(s.n)}${ENVCLI[S.env]}</div>`,'Delete secret',()=>{S.secrets[S.env].splice(+b.dataset.i,1);save();renderSettings();renderRight();toast(`Deleted <b class="mono">${esc(s.n)}</b> from ${ENVN[S.env]}.`)},true)},
+  auth:b=>{const k=b.dataset.k;const A=S.auth[S.env];A[k]=!A[k];save();renderSettings();toast(`${({magic:'Magic link',google:'Google',password:'Email and password'})[k]} sign-in turned ${A[k]?'on':'off'} for ${ENVN[S.env]}. <span class="mono">robodev auth-settings set${ENVCLI[S.env]}</span>`)},
+  invrole:b=>popMenu(b,['admin','developer','viewer'].map(r=>({l:r,on:(V.invRole||'developer')===r,fn:()=>{const keep=$('invEmail')?$('invEmail').value:'';V.invRole=r;renderSettings();if($('invEmail'))$('invEmail').value=keep}}))),
+  invite:()=>doInvite(),
+  role:b=>{const m=S.members[+b.dataset.i];if(m.you)return;popMenu(b,[['admin','Production deploys, members, backups'],['developer','Staging and previews, secrets outside production'],['viewer','Read-only']].map(([r,s])=>({l:r,s,on:m.r===r,fn:()=>{m.r=r;save();renderSettings();toast(`${esc(m.n)} is now ${r}. <span class="mono">robodev members role</span>`)}})))},
+  rmmember:b=>{const m=S.members[+b.dataset.i];if(m.you)return;confirmBox(`Remove ${esc(m.n)}?`,`${esc(m.e)} loses access to ${esc(RDP())} on every environment.`,'Remove',()=>{S.members.splice(+b.dataset.i,1);save();renderSettings();toast(`Removed ${esc(m.n)}.`)},true)},
+  magic:b=>makeMagic(+b.dataset.i),
+  copymagic:async()=>{try{await navigator.clipboard.writeText(S.magic.url);toast('Sign-in link copied')}catch(x){toast('Copy is blocked here. Select the link instead.')}},
+  magicstate:()=>{const n='signed-in-as-'+slug(S.magic.name.split(' ')[0]);toast(`Added a sign-in for <b>${esc(S.magic.email)}</b> to <span class="mono">.pyro-studio/states/${esc(n)}.state.ts</span>. <a href="studio.html?project=${P}">Open in Design</a>`)},
+  restore:(b,e)=>{e.stopPropagation();restoreFlow(b.dataset.id)}
+};
+$('projBtn').onclick=e=>toggleMenu('projBtn','projMenu',e);
+$('envBtn').onclick=e=>toggleMenu('envBtn','envMenu',e);
+$('rdBtn').onclick=e=>toggleMenu('rdBtn','rdMenu',e);
+$('resetBtn').onclick=()=>confirmBox('Reset the demo?','Puts the sample data, migrations, secrets and members back and clears your changes on this page.','Reset',()=>{lsDel(KEY);S=seed();V.logs={};V.check=null;V.tryRes=null;V.drawer=null;V.view=null;drawDrawer();if(V.follow)setFollow(false);render();toast('Demo reset')});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeAll();if(!$('modal').hidden)modal(null);else if(V.drawer){V.drawer=null;drawDrawer()}}});
+/* Cmd K spotlight: Backend actions, items, context and the assistant */
+(window.__spotlightQ=window.__spotlightQ||[]).push(SP=>{
+  const go=(sec,o)=>{if(!LINKED()){connectFlow();return}Object.assign(S,{sec,selLog:null},o||{});save();render()};
+  SP.configure({dictation:'Add a column trial_ends_at timestamptz to teams',suggest:['b:env','b:5xx','b:preview','b:mig']});
+  SP.registerActions(()=>{if(!LINKED())return [{id:'b:connect',title:'Connect Robodev',hint:'Link this project',run:()=>connectFlow()}];
+    const envs=ENVS.filter(e=>e!==S.env&&(e!=='pr128'||S.preview.alive));return [
+    {id:'b:env',title:'Switch environment',hint:'Now '+ENVN[S.env],run:()=>{const b=$('envBtn');if(b)setTimeout(()=>b.click(),0)}},
+    ...envs.map(e=>({id:'b:env:'+e,title:'Switch to '+ENVN[e],hint:writable(e)?'Writes allowed':'Read-only',kw:'environment env',run:()=>setEnv(e)})),
+    {id:'b:5xx',title:'Show 5xx logs',hint:ENVN[S.env],run:()=>go('logs',{logKind:'req',logF:'5xx'})},
+    {id:'b:preview',title:S.preview.alive?'Show the pr-128 preview':'Create preview for this branch',hint:'Environments',run:()=>{if(S.preview.alive)setEnv('pr128');else{go('env');createPreview()}}},
+    {id:'b:mig',title:'Add migration',hint:'Migrations',run:()=>go('db',{dbv:'mig'})},
+    {id:'b:schema',title:'Open schema',hint:'Database',run:()=>go('db',{dbv:'schema'})},
+    {id:'b:deploy',title:'Deploy to Staging',hint:'Asks to confirm',run:()=>{go('env',{envSel:'staging'});deployFlow('staging')}},
+    {id:'b:secrets',title:'Open secrets',hint:'Settings',run:()=>go('set',{setTab:'secrets'})},
+    {id:'b:signinas',title:'Sign in as a test user',hint:'Settings',run:()=>go('set',{setTab:'as'})}
+  ]});
+  SP.registerItems(()=>TABLES.map(t=>({id:'table:'+t.n,kind:'table',title:t.n,hint:'Table · '+fmtN(count(t.n,S.env))+' rows on '+ENVN[S.env],kw:'table database db',run:()=>go('db',{dbv:'data',dataTable:t.n,page:0,q:'',selRow:null})})));
+  SP.setContext(()=>{if(!LINKED())return [];const c=[{label:'Env',value:ENVN[S.env]}];if(S.sec==='db')c.push({label:'Table',value:S.dbv==='data'?S.dataTable:S.selTable});if(S.sec==='api')c.push({label:'API',value:API(S.api).id});return c});
+  SP.onAsk(text=>{if(!LINKED())return {answer:'This project is not linked to Robodev yet, so there is no backend to ask about. Connect it first.',action:()=>connectFlow(),actionLabel:'Connect Robodev'};
+    const a=backendAsk(text);return a?{answer:a,done:true}:null});
+});
+addEventListener('resize',()=>{if(S.sec==='db'&&S.dbv==='schema'&&LINKED()){fitView();applyView()}});
+render();
+}
+</script>
+<script src="spotlight.js" defer></script>
+</body></html>

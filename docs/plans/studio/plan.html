@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pyro Studio · Plan &amp; architecture</title>
+<meta name="description" content="How Pyro Studio is built and the fourteen phases that take it from a browser prototype to a desktop app on Pyro.">
+<!--chrome:head-->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Cpath%20d%3D%22M32%203c5%206%207%2011%203%2016-1-3-2-4-3-5-1%201-2%202-3%205-4-5-2-10%203-16z%22%20fill%3D%22%23dc1f26%22/%3E%3Cpath%20d%3D%22M5%2028%207%204q15%202%2022%2015z%22%20fill%3D%22%23fff4ec%22/%3E%3Cpath%20d%3D%22M10%2023l1.5-13q9%202%2013%209z%22%20fill%3D%22%23341109%22/%3E%3Cpath%20d%3D%22M59%2028%2057%204q-15%202-22%2015z%22%20fill%3D%22%23fff4ec%22/%3E%3Cpath%20d%3D%22M54%2023l-1.5-13q-9%202-13%209z%22%20fill%3D%22%23341109%22/%3E%3Cellipse%20cx%3D%2232%22%20cy%3D%2238%22%20rx%3D%2229%22%20ry%3D%2224%22%20fill%3D%22%23d9441f%22/%3E%3Cellipse%20cx%3D%2213%22%20cy%3D%2246%22%20rx%3D%229.5%22%20ry%3D%227.5%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2251%22%20cy%3D%2246%22%20rx%3D%229.5%22%20ry%3D%227.5%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2232%22%20cy%3D%2248%22%20rx%3D%2212.5%22%20ry%3D%229.5%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2222%22%20cy%3D%2227.5%22%20rx%3D%225%22%20ry%3D%222.8%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2242%22%20cy%3D%2227.5%22%20rx%3D%225%22%20ry%3D%222.8%22%20fill%3D%22%23fff4ec%22/%3E%3Ccircle%20cx%3D%2223%22%20cy%3D%2236%22%20r%3D%224.3%22%20fill%3D%22%231a0b08%22/%3E%3Ccircle%20cx%3D%2241%22%20cy%3D%2236%22%20r%3D%224.3%22%20fill%3D%22%231a0b08%22/%3E%3Cpath%20d%3D%22M27.5%2043q4.5-2.8%209%200-1.5%204-4.5%204.4-3-.4-4.5-4.4z%22%20fill%3D%22%231a0b08%22/%3E%3C/svg%3E">
+<script>(function(){try{var t=localStorage.getItem('pyro-studio-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}})();</script>
+<style>
+/* Shared by every page. Edit it in index.html, then run: bun docs/plans/studio/tools/sync-chrome.ts
+   VOICE a product presentation for the team and clients: plain, few colours
+   COLOUR graphite ground in dark, warm paper in light, Pyro red-orange from the panda logo, one colour per role
+   TYPE Inter, heavy and tight for headings; JetBrains Mono for branches, files and addresses */
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-latin.woff2) format("woff2")}
+@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:100 800;font-display:swap;src:url(fonts/jetbrains-mono-latin.woff2) format("woff2")}
+:root{color-scheme:light dark;--bg:light-dark(#fbfaf7,#0f1012);--bg2:light-dark(#f3f0ea,#16171a);--bg3:light-dark(#ffffff,#1c1d21);--ink:light-dark(#17181b,#f3efe9);--mute:light-dark(#5f5b55,#a7a29b);--line:light-dark(#e1dcd3,#2a2b2f);--fire:#e8501f;--fire-ink:light-dark(#c2410c,#ff8a4c);--pm:light-dark(#a16207,#f0b429);--de:light-dark(#be185d,#f472b6);--dv:light-dark(#1d4ed8,#60a5fa);--qa:light-dark(#15803d,#4ade80);--st:light-dark(#6d28d9,#a78bfa);--wx:light-dark(#0f766e,#2dd4bf);--shadow:light-dark(rgb(40 30 20/.14),rgb(0 0 0/.55));--hl:light-dark(#fdeee6,#2b1a13)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3,h4{font-family:Inter,system-ui,sans-serif;font-weight:800;letter-spacing:-.035em;line-height:1.06;margin:0}
+h2{font-size:clamp(30px,4vw,48px);margin-bottom:14px}
+h3{font-size:22px;letter-spacing:-.025em;line-height:1.15}
+p{margin:0 0 14px;max-width:66ch}
+a{color:inherit}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86em;overflow-wrap:anywhere}
+.band{padding:clamp(44px,6.5vw,96px) max(5vw,16px)}
+.band.alt{background:var(--bg2)}
+.band.tight{padding-block:clamp(32px,4.5vw,60px)}
+.in{max-width:1240px;margin:0 auto}
+.lead{color:var(--mute);font-size:clamp(17px,1.5vw,19px)}
+nav.top{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line);padding:10px max(5vw,16px)}
+nav.top .in{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:9px;font:700 16px Inter,system-ui,sans-serif;letter-spacing:-.02em;text-decoration:none;color:var(--ink)}
+.brand svg{width:28px;height:28px;flex:none}
+.abe-b{font-size:11px;font-weight:800;letter-spacing:.08em;line-height:1;padding:4px 6px 3px;border-radius:5px;background:var(--fire);color:#fff}
+.tabs{display:flex;gap:4px;margin-left:auto;flex-wrap:wrap}
+.tabs a{text-decoration:none;padding:7px 12px;border-radius:8px;color:var(--mute);font-size:14px;font-weight:500;white-space:nowrap}
+.tabs a:hover{color:var(--ink)}
+[data-page=index] .tabs [data-p=index],[data-page=model] .tabs [data-p=model],[data-page=plan] .tabs [data-p=plan],[data-page=stories] .tabs [data-p=stories]{background:var(--bg2);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
+.nav-act{display:flex;gap:8px;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:12px 18px;border-radius:10px;font-weight:600;text-decoration:none;border:1px solid var(--line);background:var(--bg3);color:var(--ink);font-size:16px;line-height:1.2}
+.btn:hover{border-color:var(--mute)}
+.btn.p{background:var(--fire);border-color:var(--fire);color:#fff}
+.btn.p:hover{background:#d14415;border-color:#d14415}
+.btn.sm{padding:8px 13px;font-size:14px;border-radius:8px}
+.theme{display:grid;place-items:center;width:36px;height:36px;border-radius:8px;border:1px solid var(--line);background:var(--bg3);color:var(--mute);cursor:pointer;padding:0}
+.theme:hover{color:var(--ink)}
+.theme svg{width:17px;height:17px}
+.cta{display:flex;gap:10px;flex-wrap:wrap}
+.kicker{display:inline-flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:99px;padding:6px 14px;font-size:14px;color:var(--mute);margin-bottom:22px;background:var(--bg3)}
+.kicker b{color:var(--fire-ink);white-space:nowrap}
+.tag{display:inline-block;font-size:12.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;padding:4px 10px;border-radius:6px;background:color-mix(in srgb,var(--c,var(--fire-ink)) 14%,transparent);color:var(--c,var(--fire-ink));margin-bottom:14px}
+.win{border-radius:12px;overflow:hidden;border:1px solid var(--line);box-shadow:0 24px 70px var(--shadow);background:var(--bg3);margin:0}
+.win .bar{display:flex;gap:7px;padding:9px 12px;background:var(--bg3);border-bottom:1px solid var(--line)}
+.win .bar i{width:10px;height:10px;border-radius:50%;background:var(--line)}
+.win img{display:block;width:100%;height:auto}
+figure{margin:0}
+figcaption{color:var(--mute);font-size:14.5px;margin-top:10px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--mute);font-weight:600}
+td:first-child{font-weight:600}
+.dia{margin:24px 0 0;border:1px solid var(--line);border-radius:14px;background:var(--bg3);padding:14px;overflow-x:auto}
+.dia svg{display:block;width:100%;height:auto;min-width:720px}
+.dia text{font:500 14px Inter,system-ui,sans-serif;fill:var(--ink)}
+.dia .m{fill:var(--mute)}.dia .s{font-size:12.5px}.dia .b{font-weight:700}.dia .big{font-size:17px;font-weight:700;letter-spacing:-.02em}
+.dia .mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12.5px}
+.dia .cap{font-size:11.5px;letter-spacing:.07em;fill:var(--mute);font-weight:700}
+.dia .box{fill:var(--bg);stroke:var(--line);stroke-width:1.5}
+.dia .soft{fill:var(--bg2);stroke:none}
+.dia .hl{fill:var(--hl);stroke:var(--fire);stroke-width:2}
+.dia .ln{stroke:var(--mute);stroke-width:1.6;fill:none}
+.dia .dash{stroke-dasharray:5 4}
+.dia .hd{fill:var(--mute)}
+.dia .fire{fill:var(--fire-ink)}
+.dia .onfire{fill:#fff}
+.dia .chip{fill:var(--fire);stroke:none}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:14px;padding:26px max(5vw,16px)}
+footer .in{display:flex;gap:10px 24px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+footer p{margin:0;max-width:70ch}
+footer nav{display:flex;gap:6px 18px;flex-wrap:wrap}
+footer a{color:var(--mute);text-decoration:none}
+footer a:hover{color:var(--ink)}
+.swipe{display:none;font-size:13px;color:var(--mute);margin:8px 0 0}
+@media(max-width:860px){.swipe{display:block}nav.top{position:static}.tabs{order:3;margin-left:0;width:100%}.nav-act{margin-left:auto}.tabs a{padding:6px 9px;font-size:13.5px}}
+@media(max-width:700px){.tbl table{min-width:0!important}.tbl thead{display:none}.tbl tr{display:block;padding:12px 14px;border-bottom:1px solid var(--line)}.tbl tr:last-child{border-bottom:0}.tbl td{display:block;border:0;padding:0;white-space:normal!important}.tbl td+td{margin-top:7px}.tbl td+td[data-l]::before,.tbl.pair td[data-l]::before{content:attr(data-l);display:block;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin-bottom:1px}.tbl td:first-child{font-size:16px}.tbl.pair td:first-child{font-size:inherit}}
+@media(max-width:600px){body{font-size:16px}.band{padding-block:40px}table{font-size:14px}th,td{padding:8px 8px}}
+</style>
+<!--/chrome:head-->
+<style>
+.head{padding-top:clamp(44px,6vw,80px);padding-bottom:clamp(28px,4vw,48px)}
+.head h1{font-size:clamp(38px,6vw,72px)}
+.head h1 span{color:var(--fire)}
+.head .lead{margin-top:18px;max-width:66ch}
+.figs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;border-top:1px solid var(--line);margin-top:30px}
+.figs div{padding:16px 14px 0 0}
+.figs b{display:block;font:800 clamp(30px,3.6vw,44px)/1 Inter,sans-serif;letter-spacing:-.03em;color:var(--fire-ink)}
+.figs span{font-size:14px;color:var(--mute)}
+.sec h3{margin:36px 0 10px}
+.tbl{margin-top:20px;background:var(--bg3);border:1px solid var(--line);border-radius:12px;overflow-x:auto}
+.tbl table{min-width:600px}
+.tbl tr:last-child td{border-bottom:0}
+.tbl td:first-child{white-space:nowrap}
+.rules{margin:18px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.rules li{background:var(--bg3);border:1px solid var(--line);border-radius:12px;padding:16px 18px;font-size:15.5px;color:var(--mute)}
+.rules b{display:block;color:var(--ink);margin-bottom:4px}
+.stack{margin-top:22px;background:var(--bg3);border:1px solid var(--line);border-radius:14px;padding:6px 18px}
+.trk{display:grid;grid-template-columns:170px minmax(0,1fr);gap:16px;align-items:center;padding:14px 0}
+.trk+.joint+.trk,.joint{border-top:0}
+.trk .nm{font-weight:700;font-size:15px}
+.trk .nm small{display:block;font-weight:400;color:var(--mute);font-size:13px;margin-top:2px}
+.pills{display:flex;flex-wrap:wrap;gap:8px}
+.pills span{border:2px solid var(--c);border-radius:99px;padding:5px 12px;font-size:13.5px;background:var(--bg)}
+.joint{font:500 12.5px/1.3 "JetBrains Mono",ui-monospace,monospace;color:var(--mute);padding:6px 0 6px 186px;border-top:1px dashed var(--line);border-bottom:1px dashed var(--line)}
+.shells{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:16px}
+.shell{background:var(--bg3);border:1px solid var(--line);border-radius:12px;padding:18px}
+.shell .k{font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--fire-ink)}
+.shell h3{margin:6px 0 8px;font-size:19px}
+.shell p{margin:0;font-size:15.5px;color:var(--mute)}
+.core{margin:16px 0 0;padding-left:22px;max-width:80ch}
+.core li{margin-bottom:8px}
+.core li span{color:var(--mute)}
+.seq{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:22px}
+.seq a{display:inline-flex;gap:7px;align-items:center;border:2px solid var(--c);border-radius:99px;padding:5px 12px 5px 6px;font-size:14px;white-space:nowrap;background:var(--bg3);text-decoration:none;color:var(--ink)}
+.seq a b{display:grid;place-items:center;min-width:22px;height:22px;border-radius:99px;background:var(--c);color:var(--bg);font-size:12px}
+.legend{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:13.5px;color:var(--mute);margin-top:14px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--c);margin-right:7px}
+.phases{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:26px}
+.ph{background:var(--bg3);border:1px solid var(--line);border-top:4px solid var(--c);border-radius:12px;padding:18px 20px;display:grid;grid-template-rows:auto auto 1fr auto;gap:10px;scroll-margin-top:80px}
+.ph header{display:flex;align-items:center;gap:10px}
+.ph header b{display:grid;place-items:center;min-width:28px;height:28px;border-radius:8px;background:var(--c);color:var(--bg);font:800 14px Inter,sans-serif}
+.ph h3{margin:0;font-size:20px}
+.ph p{margin:0;font-size:15.5px;max-width:none}
+.ph svg{width:100%;max-width:520px;height:auto;display:block;margin:2px 0;align-self:center}
+.ph svg text{font:500 11px Inter,system-ui,sans-serif;fill:var(--ink)}
+.ph svg .m{fill:var(--mute)}
+.ph svg .b{font-weight:700}
+.ph svg .w{fill:var(--bg)}
+.ph svg .mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:10px}
+.ph .done{font-size:14px;color:var(--mute);border-top:1px dashed var(--line);padding-top:10px}
+.ph .done b{color:var(--ink)}
+.ph:last-child{grid-column:1/-1}
+.risks{margin:18px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.risks li{border-left:4px solid var(--fire);background:var(--bg3);border-radius:0 10px 10px 0;padding:12px 16px;font-size:15px;color:var(--mute)}
+.risks b{color:var(--ink)}
+@media(max-width:900px){.figs{grid-template-columns:repeat(2,minmax(0,1fr))}.rules,.phases,.shells,.risks{grid-template-columns:1fr}.ph:last-child{grid-column:auto}}
+@media(max-width:600px){.trk{grid-template-columns:1fr;gap:8px}.joint{padding-left:0}}
+</style>
+</head><body data-page="plan">
+<!--chrome:nav-->
+<nav class="top" aria-label="Site"><div class="in">
+  <a class="brand" href="index.html"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M32 3c5 6 7 11 3 16-1-3-2-4-3-5-1 1-2 2-3 5-4-5-2-10 3-16z" fill="#dc1f26"/><path d="M5 28 7 4q15 2 22 15z" fill="#fff4ec"/><path d="M10 23l1.5-13q9 2 13 9z" fill="#341109"/><path d="M59 28 57 4q-15 2-22 15z" fill="#fff4ec"/><path d="M54 23l-1.5-13q-9 2-13 9z" fill="#341109"/><ellipse cx="32" cy="38" rx="29" ry="24" fill="#d9441f"/><ellipse cx="13" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="51" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="32" cy="48" rx="12.5" ry="9.5" fill="#fff4ec"/><ellipse cx="22" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><ellipse cx="42" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><circle cx="23" cy="36" r="4.3" fill="#1a0b08"/><circle cx="41" cy="36" r="4.3" fill="#1a0b08"/><path d="M27.5 43q4.5-2.8 9 0-1.5 4-4.5 4.4-3-.4-4.5-4.4z" fill="#1a0b08"/></svg>Pyro Studio<span class="abe-b">ABE</span></a>
+  <div class="tabs"><a data-p="index" href="index.html">Presentation</a><a data-p="model" href="model.html">How it works</a><a data-p="plan" href="plan.html">Plan &amp; architecture</a><a data-p="stories" href="stories.html">User stories</a></div>
+  <div class="nav-act"><a class="btn p sm" href="app/index.html">Open the app</a><button class="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5.3 5.3l1.7 1.7M17 17l1.7 1.7M5.3 18.7 7 17M17 7l1.7-1.7"/></svg></button></div>
+</div></nav>
+<!--/chrome:nav-->
+
+<section class="band head"><div class="in">
+  <span class="kicker"><b>The plan</b> ordered phases, each with a "done when"</span>
+  <h1>Plan &amp; <span>architecture</span></h1>
+  <p class="lead">Today the app runs every mode on simulated git, agents, board, backend and rendering, in the browser. Each phase swaps a simulation for the real thing or adds a capability. The phases are in order, and each one says when it is done.</p>
+  <div class="figs">
+    <div><b>14</b><span>phases, in order</span></div>
+    <div><b>5</b><span>adapters go from simulated to real</span></div>
+    <div><b>1</b><span>model that every mode shows</span></div>
+    <div><b>0</b><span>Studio servers: the repo holds everything</span></div>
+  </div>
+</div></section>
+
+<section class="band alt sec" id="app"><div class="in">
+  <h2>The app: one model, many views</h2>
+  <p class="lead">The tool's interface is one app with one store. Its structure keeps every mode on the same model, so a change on a branch shows in every mode at once.</p>
+  <figure class="dia" role="img" aria-label="Diagram of the app's layers. From top to bottom: Modes, Shell and UI kit, Store, Simulator, Model. Each layer only uses the ones below it. Beside the store are five adapters, each going from simulated today to real in the desktop app: git, agent, Boards, backend and rendering.">
+  <svg viewBox="0 0 960 336" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="p-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="hd"/></marker></defs>
+    <text x="20" y="22" class="cap">LAYERS: EACH USES ONLY THE ONES BELOW</text><text x="612" y="22" class="cap">ADAPTERS: FROM SIMULATED TO REAL</text>
+    <rect x="20" y="34" width="500" height="52" rx="10" class="hl"/><text x="36" y="57" class="b">Modes</text><text x="36" y="75" class="s m">home, overview, build, design, test, backend: views over the store</text>
+    <rect x="20" y="94" width="500" height="52" rx="10" class="box"/><text x="36" y="117" class="b">Shell and UI kit</text><text x="36" y="135" class="s m">address, top bar, workspace switcher, Cmd K, shared dialogs</text>
+    <rect x="20" y="154" width="500" height="52" rx="10" class="box" style="stroke:var(--fire);stroke-width:2"/><text x="36" y="177" class="b">Store</text><text x="36" y="195" class="s m">one store over the whole state; its actions are the buttons</text>
+    <rect x="20" y="214" width="500" height="52" rx="10" class="box"/><text x="36" y="237" class="b">Simulator</text><text x="36" y="255" class="s m">the demo app as data: screens, tests, migrations, API answers</text>
+    <rect x="20" y="274" width="500" height="52" rx="10" class="box"/><text x="36" y="297" class="b">Model</text><text x="36" y="315" class="s m">the nouns as types, the buttons as pure, tested functions</text>
+    <path d="M548 40V318" class="ln" marker-end="url(#p-a)"/>
+    <path d="M520 180H606" class="ln dash" marker-end="url(#p-a)"/>
+    <g>
+      <rect x="612" y="34" width="328" height="52" rx="10" class="box"/><text x="626" y="57" class="b">Git</text><text x="626" y="75" class="s m">simulated commits and merges</text><text x="926" y="57" text-anchor="end" class="s b fire">real git worktrees</text>
+      <rect x="612" y="94" width="328" height="52" rx="10" class="box"/><text x="626" y="117" class="b">Agent</text><text x="626" y="135" class="s m">scripted turns that play over time</text><text x="926" y="117" text-anchor="end" class="s b fire">Claude Code, Codex</text>
+      <rect x="612" y="154" width="328" height="52" rx="10" class="box"/><text x="626" y="177" class="b">Boards</text><text x="626" y="195" class="s m">a mock board</text><text x="926" y="177" text-anchor="end" class="s b fire">the Povio Boards API</text>
+      <rect x="612" y="214" width="328" height="52" rx="10" class="box"/><text x="626" y="237" class="b">Backend</text><text x="626" y="255" class="s m">simulated environments and databases</text><text x="926" y="237" text-anchor="end" class="s b fire">the Robodev CLI</text>
+      <rect x="612" y="274" width="328" height="52" rx="10" class="box"/><text x="626" y="297" class="b">Rendering</text><text x="626" y="315" class="s m">one simulated demo app</text><text x="926" y="297" text-anchor="end" class="s b fire">Pyro frames of the real app</text>
+    </g>
+  </svg></figure>
+  <p class="swipe">The diagram scrolls sideways on a small screen.</p>
+  <ul class="rules">
+    <li><b>No mode owns facts.</b>Tickets, people, prices, routes and tables come from the store. Every picture of the app is the same frame component, given a spec, a moment and a size.</li>
+    <li><b>Everything is read through one context.</b>Project, workspace, ticket, the app as this workspace has it, Now, and whether it is editable.</li>
+    <li><b>Every change goes through one action.</b>It refuses when the workspace is not editable and says what to offer instead: start a branch, open locally, or resume.</li>
+  </ul>
+
+  <h3>Adapters: from simulated to real</h3>
+  <p>The desktop app swaps each adapter for the real thing, through the Rust core where Pyro is involved, without changing the interface.</p>
+  <div class="tbl"><table>
+    <thead><tr><th>Adapter</th><th>Today, in the browser prototype</th><th>In the desktop app</th></tr></thead>
+    <tbody>
+      <tr><td>Git</td><td>Simulated commits, branches and merges</td><td>Real git worktrees, one per workspace</td></tr>
+      <tr><td>Agent</td><td>Scripted turns that play over time</td><td>Claude Code (and Codex)</td></tr>
+      <tr><td>Boards</td><td>A mock board</td><td>The Povio Boards API</td></tr>
+      <tr><td>Backend</td><td>Simulated environments, databases, migrations, logs</td><td>The Robodev CLI</td></tr>
+      <tr><td>Rendering</td><td>One simulated demo app</td><td>Pyro frames of the real app</td></tr>
+    </tbody></table></div>
+</div></section>
+
+<section class="band sec" id="engine"><div class="in">
+  <h2>The engine and the shell</h2>
+  <p class="lead">In the desktop app the interface talks to a Rust core in the same process. The core drives Pyro, turns edits into source changes and reaches the app's repo through adapters, one per framework.</p>
+  <div class="stack" role="img" aria-label="Three tiers. The tool UI in Swift and SwiftUI. The Rust core with the session, the inspector, the edit engine and the source bridge. The Pyro engine. Framework adapters connect the core to the app's repo.">
+    <div class="trk" style="--c:var(--dv)"><div class="nm">Tool UI<small>Swift and SwiftUI</small></div><div class="pills"><span>Canvas with live frames</span><span>Layers</span><span>Inspector</span><span>Tokens</span><span>Chat</span><span>Demos</span><span>Cmd K</span></div></div>
+    <div class="joint">UniFFI bindings: commands, events, frames as shared surfaces</div>
+    <div class="trk" style="--c:var(--qa)"><div class="nm">Rust core<small>in process, framework neutral</small></div><div class="pills"><span>Session: pages and frames</span><span>Inspector: selection, boxes, styles</span><span>Edit engine: EditIntent to a live patch</span><span>Source bridge: EditIntent to file edits</span><span>Action bus</span><span>Studio MCP</span><span>Worktrees</span></div></div>
+    <div class="joint">Rust API, no CDP round trips</div>
+    <div class="trk" style="--c:var(--pm)"><div class="nm">Pyro engine<small>existing crates, plus headed work</small></div><div class="pills"><span>pyro-browser</span><span>pyro-render</span><span>pyro-dom layout</span><span>Fork snapshots</span><span>Network mocks</span><span>Emulation</span><span>Input</span></div></div>
+    <div class="joint">adapters to the app's repo</div>
+    <div class="trk" style="--c:var(--st)"><div class="nm">Framework adapters<small>build plugin, source rewrite, style strategy</small></div><div class="pills"><span>React and JSX</span><span>Tailwind</span><span>Plain CSS</span><span>Later: Vue, Svelte, Astro, HTML</span></div></div>
+  </div>
+
+  <h3>A framework-agnostic core</h3>
+  <ol class="core">
+    <li><b>Every element knows its source.</b> <span>A build plugin stamps elements with <code>data-pyro-src="file:line:col"</code>. Each framework adapter brings its own plugin; the core only reads the attribute.</span></li>
+    <li><b>Edits are EditIntents.</b> <span>Framework-neutral operations: set a style, a class, a text or an attribute; insert, move, wrap or delete an element; extract a component.</span></li>
+    <li><b>Live first, then source.</b> <span>An intent is applied to the live page at once, then the adapter writes the source edit in the workspace's worktree. If the source edit fails or is ambiguous, the live change is reverted and Studio says why.</span></li>
+    <li><b>Adapters own the framework.</b> <span>The build plugin, the rewrite for their file type and the style strategy. For Tailwind: theme tokens first, arbitrary values as the fallback.</span></li>
+  </ol>
+
+  <h3>The shell</h3>
+  <div class="shells">
+    <div class="shell"><span class="k">Core</span><h3>A Rust core holds everything but the views</h3><p>Pyro, the model and its buttons, the store and the adapters live in one Rust crate. UniFFI exposes it to Swift: commands as async functions, events as callbacks.</p></div>
+    <div class="shell"><span class="k">Shell</span><h3>A native macOS app in SwiftUI</h3><p>No webview. Pyro's frames are drawn natively as Metal layers on the canvas. The React prototype stays as the clickable reference for what the interface must do. Linux later gets its own shell over the same core.</p></div>
+  </div>
+
+  <h3>Engine work needed</h3>
+  <p>Shared with any headed Pyro: a frame pipeline per canvas frame with damage tracking and frame pacing; GPU raster once frames go to a GPU surface; input from the canvas into pages; inspector calls as a Rust surface (matched rules with source locations, computed style, box model, hit test, overlays); and <code>pyro-browser</code> as a library outside <code>pyro serve</code>.</p>
+</div></section>
+
+<section class="band alt sec" id="phases"><div class="in">
+  <h2>The phases</h2>
+  <p class="lead">Phase 2 is the base for all later ones: agent threads run in a workspace, variants are child workspaces, states, demos, plans and tests are files on its branch, and Backend shows its database.</p>
+  <div class="seq" id="seq"></div>
+  <div class="legend"><span><i style="--c:var(--pm)"></i>engine</span><span><i style="--c:var(--fire-ink)"></i>the model on real git</span><span><i style="--c:var(--de)"></i>design and editing</span><span><i style="--c:var(--st)"></i>agents</span><span><i style="--c:var(--dv)"></i>code and frameworks</span><span><i style="--c:var(--wx)"></i>product, board and backend</span><span><i style="--c:var(--qa)"></i>tests and demos</span></div>
+  <div class="phases" id="phase-cards"></div>
+
+  <h3>Engine spike targets</h3>
+  <p>Phase 1 measures these before anything else is built on the engine.</p>
+  <div class="tbl"><table>
+    <thead><tr><th>Measure</th><th>Target</th></tr></thead>
+    <tbody>
+      <tr><td>Style edit to pixels, 3 frames</td><td>under 50 ms</td></tr>
+      <tr><td>Hover or click to overlay</td><td>under 16 ms</td></tr>
+      <tr><td>Incremental frame at 1280 × 900</td><td>under 8 ms</td></tr>
+      <tr><td>Open a State from a fork</td><td>under 300 ms</td></tr>
+    </tbody></table></div>
+</div></section>
+
+<section class="band sec" id="risks"><div class="in">
+  <h2>Risks</h2>
+  <ul class="risks">
+    <li><b>Interactive performance.</b> Pyro is tuned for throughput and screenshots, not for 60 fps interaction. The engine spike measures it first.</li>
+    <li><b>Write-back ambiguity.</b> Many elements do not map to one place in the source (loops, conditionals, props). The first version covers direct JSX and class names and says when an edit cannot be written.</li>
+    <li><b>Engine parity gaps.</b> They show up as "looks different from Chrome". An "open in Chrome" way out stays one click away, and gaps go into the engine's test work.</li>
+    <li><b>Dev-server variety.</b> Vite comes first. Next.js is a separate adapter.</li>
+    <li><b>Cost of a workspace.</b> Each local workspace is a worktree, a dev server and, with Robodev, a local database. A shared package store keeps disk down; Park frees the rest.</li>
+    <li><b>Simulated against real.</b> The prototype's git, agents, board and backend are simulations. The Workspaces phase tests the model on a real repo before later phases build on it.</li>
+    <li><b>Merge conflicts.</b> They must stay plain questions about one value. Where they cannot, an agent proposes and a person confirms.</li>
+    <li><b>Agents.</b> Provider terms, sandboxing (agents run commands in the user's repo, with permission modes per thread) and cost per thread.</li>
+  </ul>
+  <p style="font-size:14px;color:var(--mute);margin-top:26px">Source: <code>docs/plans/design-tool.md</code> in the Pyro repo. The model is on <a href="model.html">How it works</a>.</p>
+  <div class="cta" style="margin-top:18px"><a class="btn p" href="app/index.html">Open the app</a><a class="btn" href="stories.html">Watch the user stories</a><a class="btn" href="model.html">How it works</a></div>
+</div></section>
+
+<script>
+(function(){
+var C={e:'var(--pm)',g:'var(--fire-ink)',d:'var(--de)',a:'var(--st)',c:'var(--dv)',p:'var(--wx)',q:'var(--qa)'};
+function fr(x,y,w,h,ex){return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="5" fill="var(--bg2)" stroke="var(--line)" '+(ex||'')+'/>'}
+function bars(x,y,w,n,c){var s='';for(var i=0;i<n;i++)s+='<rect x="'+x+'" y="'+(y+i*8)+'" width="'+(w*(i%2?0.65:1))+'" height="3.5" rx="1.75" fill="'+(c||'var(--line)')+'"/>';return s}
+function arr(x1,y1,x2,y2,c,id){return '<line x1="'+x1+'" y1="'+y1+'" x2="'+x2+'" y2="'+y2+'" stroke="'+(c||'var(--mute)')+'" stroke-width="1.6" marker-end="url(#ah'+id+')"/>'}
+function pill(x,y,w,t,c,on){return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="22" rx="11" fill="'+(on?c:'var(--bg)')+'" stroke="'+c+'" stroke-width="1.8"/><text x="'+(x+w/2)+'" y="'+(y+15)+'" text-anchor="middle"'+(on?' class="w b"':'')+'>'+t+'</text>'}
+function tx(x,y,t,cl,ex){return '<text x="'+x+'" y="'+y+'"'+(cl?' class="'+cl+'"':'')+(ex||'')+'>'+t+'</text>'}
+function tick(x,y,c){return '<circle cx="'+x+'" cy="'+y+'" r="7" fill="'+c+'"/><path d="M'+(x-3)+' '+y+'l2.2 2.4 4-4.6" fill="none" stroke="var(--bg)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'}
+function cross(x,y,c){return '<circle cx="'+x+'" cy="'+y+'" r="7" fill="'+c+'"/><path d="M'+(x-2.6)+' '+(y-2.6)+'l5.2 5.2M'+(x+2.6)+' '+(y-2.6)+'l-5.2 5.2" fill="none" stroke="var(--bg)" stroke-width="1.6" stroke-linecap="round"/>'}
+function db(x,y,c){return '<path d="M'+x+' '+(y+4)+'v14c0 2.4 5 4 10 4s10-1.6 10-4v-14" fill="var(--bg)" stroke="'+c+'" stroke-width="1.6"/><ellipse cx="'+(x+10)+'" cy="'+(y+4)+'" rx="10" ry="4" fill="var(--bg)" stroke="'+c+'" stroke-width="1.6"/>'}
+var D={
+1:function(c,i){var s=fr(8,18,34,62)+bars(13,26,24,3)+fr(48,24,48,52)+bars(53,32,36,3)+fr(102,30,62,42)+bars(107,38,50,3)+'<rect x="112" y="52" width="26" height="14" rx="3" fill="none" stroke="'+c+'" stroke-width="1.8"/>'+tx(8,100,'3 live frames, click selects','m');
+ [['edit to pixels','50 ms',.76],['hover to overlay','16 ms',.68],['one frame','8 ms',.62],['open a state','300 ms',.7]].forEach(function(r,k){var y=22+k*24;s+=tx(180,y,r[0])+tx(312,y,'&lt; '+r[1],'m',' text-anchor="end"')+'<rect x="180" y="'+(y+5)+'" width="132" height="5" rx="2.5" fill="var(--bg2)"/><rect x="180" y="'+(y+5)+'" width="'+(132*r[2])+'" height="5" rx="2.5" fill="'+c+'"/>'});return s},
+2:function(c,i){return tx(8,18,'main','b')+'<line x1="44" y1="14" x2="312" y2="14" stroke="var(--ink)" stroke-width="2"/><circle cx="150" cy="14" r="4.5" fill="var(--ink)"/><circle cx="200" cy="14" r="4.5" fill="var(--ink)"/>'
+ +'<path d="M150 14C150 40 164 50 184 50H234" fill="none" stroke="'+c+'" stroke-width="2"/><circle cx="198" cy="50" r="4" fill="'+c+'"/><circle cx="222" cy="50" r="4" fill="'+c+'"/>'+tx(240,54,'ACME-151','mono')
+ +'<path d="M200 14C200 70 214 92 234 92H262" fill="none" stroke="'+c+'" stroke-width="2"/><circle cx="250" cy="92" r="4" fill="'+c+'"/>'+tx(268,96,'ACME-142','mono')
+ +fr(8,56,126,56)+tx(16,74,'One workspace','b')+tx(16,89,'worktree, dev server,','m')+tx(16,103,'local database','m')+arr(134,72,178,54,c,i)},
+3:function(c,i){return fr(8,12,128,96)+bars(18,22,70,2)+'<rect x="18" y="46" width="108" height="50" rx="5" fill="none" stroke="'+c+'" stroke-width="2"/>'+tx(22,42,'Pro card','b',' style="fill:'+c+'"')+bars(28,58,60,3)+arr(140,60,172,60,c,i)
+ +'<rect x="176" y="20" width="136" height="84" rx="6" fill="var(--bg2)"/>'+tx(186,38,'PlanCard.tsx:25','mono',' style="fill:'+c+'"')+tx(186,56,'padding    24','mono m')+tx(186,72,'radius     14','mono m')+tx(186,88,'class      p-6','mono m')},
+4:function(c,i){return pill(8,10,62,'Cmd K',c,true)+tx(78,25,'"try a denser variant"','m')+'<line x1="8" y1="46" x2="312" y2="46" stroke="'+c+'" stroke-width="2" stroke-dasharray="5 4"/>'+tx(8,60,'one action bus for people and agents','m')
+ +fr(40,70,92,44)+bars(50,80,60,3)+tx(86,108,'original','m',' text-anchor="middle"')+arr(136,92,176,92,c,i)+fr(180,70,92,44,'stroke="'+c+'" stroke-width="2"')+bars(190,80,60,3,c)+tx(226,108,'variant','b',' text-anchor="middle"')+tx(278,88,'Keep','b',' style="fill:'+c+'"')+tx(278,102,'Discard','m')},
+5:function(c,i){var s=tx(8,24,'padding','m')+tx(8,42,'24 to 12','b')+'<rect x="8" y="54" width="92" height="6" rx="3" fill="var(--bg2)"/><rect x="8" y="54" width="46" height="6" rx="3" fill="'+c+'"/><circle cx="54" cy="57" r="7" fill="var(--bg)" stroke="'+c+'" stroke-width="2"/>'+tx(8,88,'one edit, every frame,','m')+tx(8,102,'live','m');
+ s+=arr(108,57,164,57,c,i);[[176,10,36,100],[220,22,52,76],[280,34,32,52]].forEach(function(f){s+=fr(f[0],f[1],f[2],f[3])+'<rect x="'+(f[0]+5)+'" y="'+(f[1]+10)+'" width="'+(f[2]-10)+'" height="'+(f[3]*0.34)+'" rx="3" fill="none" stroke="'+c+'" stroke-width="1.6"/>'});return s},
+6:function(c,i){var s=tx(104,14,'Phone','m',' text-anchor="middle"')+tx(168,14,'Tablet','m',' text-anchor="middle"')+tx(246,14,'Desktop','m',' text-anchor="middle"');
+ ['Default','Signed in','No plans','Server error'].forEach(function(t,r){var y=20+r*25;s+=tx(8,y+15,t,r?'':'b')+fr(92,y,24,21)+fr(148,y,40,21)+fr(212,y,68,21)+(r===3?'<rect x="230" y="'+(y+6)+'" width="32" height="8" rx="3" fill="'+c+'"/>':bars(218,y+6,r===2?20:50,2))});
+ return s+'<rect x="88" y="43" width="196" height="27" rx="6" fill="none" stroke="'+c+'" stroke-width="1.8"/>'+tx(290,60,'a fork','m')},
+7:function(c,i){return pill(6,48,70,'live edit',c)+arr(78,59,98,59,c,i)+pill(102,48,74,'EditIntent',c,true)+arr(178,59,198,59,c,i)+'<rect x="202" y="16" width="112" height="92" rx="6" fill="var(--bg2)"/>'+tx(210,34,'PlanCard.tsx','mono m')+'<rect x="206" y="44" width="104" height="17" rx="3" fill="var(--bad,#ef4444)" opacity=".16"/>'+tx(210,56,'- p-6 gap-2.5','mono')+'<rect x="206" y="64" width="104" height="17" rx="3" fill="'+c+'" opacity=".2"/>'+tx(210,76,'+ p-3 gap-2','mono')+tx(210,98,'1 file, 1 line','m')},
+8:function(c,i){return tx(8,22,'a row of cards','m')+'<rect x="8" y="34" width="196" height="64" rx="8" fill="none" stroke="var(--line)" stroke-dasharray="4 3"/>'+fr(16,42,54,48)+fr(84,42,54,48)+fr(144,42,54,48)+'<line x1="77" y1="38" x2="77" y2="94" stroke="'+c+'" stroke-width="3"/>'
+ +'<rect x="238" y="12" width="64" height="30" rx="6" fill="var(--bg)" stroke="'+c+'" stroke-width="2"/>'+tx(270,31,'Badge','b',' text-anchor="middle"')+'<path d="M238 30C190 22 120 18 82 34" fill="none" stroke="'+c+'" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#ah'+i+')"/>'+tx(222,66,'insert, move,','m')+tx(222,80,'wrap, delete,','m')+tx(222,94,'extract','m')},
+9:function(c,i){return pill(118,48,84,'EditIntents',c,true)+'<line x1="104" y1="26" x2="126" y2="50" stroke="'+c+'" stroke-width="1.6"/><line x1="104" y1="96" x2="126" y2="70" stroke="'+c+'" stroke-width="1.6"/><line x1="216" y1="26" x2="194" y2="50" stroke="'+c+'" stroke-width="1.6"/><line x1="216" y1="96" x2="194" y2="70" stroke="'+c+'" stroke-width="1.6"/>'
+ +pill(4,10,106,'React + Tailwind',c)+pill(4,90,106,'HTML + CSS',c)+pill(210,10,106,'Vue',c)+pill(210,90,106,'Svelte, Astro',c)},
+10:function(c,i){return pill(6,14,62,'Pricing',c)+arr(70,25,90,25,c,i)+pill(94,14,70,'Checkout',c)+arr(166,25,186,25,c,i)+pill(190,14,50,'Paid',c)+tx(250,22,'a flow of','m')+tx(250,35,'States','m')
+ +fr(6,56,58,44)+bars(12,64,40,3)+tx(35,112,'before','m',' text-anchor="middle"')+fr(72,56,58,44,'stroke="'+c+'" stroke-width="2"')+bars(78,64,40,3,c)+tx(101,112,'after','m',' text-anchor="middle"')
+ +arr(136,78,160,78,c,i)+'<rect x="164" y="58" width="148" height="42" rx="8" fill="var(--bg)" stroke="var(--line)"/>'+tx(174,76,'pull request','b')+tx(174,91,'captures, diff, tests','m')},
+11:function(c,i){var s='';['To Do','In Progress','Review','Done'].forEach(function(t,k){var x=6+k*78;s+='<rect x="'+x+'" y="8" width="72" height="66" rx="6" fill="var(--bg2)"/>'+tx(x+6,22,t,'m');});
+ s+=fr(12,28,60,18)+'<rect x="90" y="28" width="60" height="38" rx="5" fill="var(--bg)" stroke="'+c+'" stroke-width="2"/>'+tx(96,42,'ACME-151','mono')+bars(96,50,40,2,c)+fr(168,28,60,18)+fr(246,28,60,18);
+ return s+arr(152,47,166,47,c,i)+'<rect x="6" y="84" width="150" height="30" rx="8" fill="var(--bg)" stroke="var(--line)"/>'+tx(14,103,'Chat, Brief, Plan, Compare')+'<rect x="164" y="84" width="150" height="30" rx="8" fill="var(--bg)" stroke="var(--line)"/>'+tx(172,103,'Waiting for you')},
+12:function(c,i){return tx(8,18,'ACME-151','mono')+db(8,26,c)+tx(34,44,'its own','m')+tx(34,57,'database','m')+tx(98,18,'ACME-142','mono')+db(98,26,c)+tx(124,44,'its own','m')+tx(124,57,'database','m')
+ +'<line x1="8" y1="70" x2="312" y2="70" stroke="var(--line)" stroke-dasharray="4 3"/>'+pill(8,84,64,'Local',c,true)+arr(74,95,90,95,c,i)+pill(94,84,70,'Preview',c)+arr(166,95,182,95,c,i)+pill(186,84,62,'Staging','var(--mute)')+pill(254,84,60,'Prod','var(--mute)')+tx(250,60,'read-only','m',' text-anchor="middle"')+'<path d="M218 64v16M284 64v16" stroke="var(--mute)" stroke-width="1.2"/><path d="M218 64H284" stroke="var(--mute)" stroke-width="1.2"/>'},
+13:function(c,i){var s='';['Open the pricing page','See Pro at $29','Click Upgrade','Land on checkout'].forEach(function(t,k){var y=16+k*24;s+=(k===2?cross(14,y,'var(--fire)'):k===3?'<circle cx="14" cy="'+y+'" r="6.2" fill="none" stroke="var(--mute)" stroke-width="1.4"/>':tick(14,y,c))+tx(28,y+4,t,k===3?'m':'')});
+ for(var k=0;k<4;k++)s+='<rect x="'+(160+k*39)+'" y="12" width="34" height="42" rx="4" fill="var(--bg2)" stroke="'+(k===2?'var(--fire)':'var(--line)')+'" stroke-width="'+(k===2?2:1)+'"/>';
+ return s+'<line x1="160" y1="68" x2="312" y2="68" stroke="var(--line)" stroke-width="3"/><line x1="160" y1="68" x2="254" y2="68" stroke="'+c+'" stroke-width="3"/><circle cx="254" cy="68" r="6" fill="var(--fire)"/>'+pill(160,86,152,'Update the test, or fix the app',c)},
+14:function(c,i){var s='<line x1="18" y1="24" x2="196" y2="24" stroke="var(--line)" stroke-width="4"/>';for(var k=0;k<4;k++)s+='<circle cx="'+(24+k*56)+'" cy="24" r="11" fill="'+(k===1?c:'var(--bg)')+'" stroke="'+c+'" stroke-width="2"/>'+tx(24+k*56,28,''+(k+1),k===1?'w b':'',' text-anchor="middle"');
+ return s+tx(212,20,'steps over States,','m')+tx(212,34,'with narration','m')+fr(12,52,96,58)+bars(22,62,60,3)+tx(60,104,'plays live','m',' text-anchor="middle"')+fr(118,52,96,58)+'<rect x="118" y="52" width="96" height="58" rx="5" fill="var(--ink)" opacity=".4"/><rect x="146" y="64" width="40" height="22" rx="4" fill="var(--bg)" stroke="'+c+'" stroke-width="2"/>'+arr(218,81,238,81,c,i)+'<rect x="242" y="58" width="66" height="46" rx="7" fill="var(--ink)"/><path d="M267 70l18 11-18 11z" fill="var(--bg)"/>'}
+};
+var P=[
+[1,'Engine spike','e','Prove that Pyro can drive an interactive canvas, and measure it, before anything else is built on the engine.','A Swift app, with the Rust core bound through UniFFI, opens a Vite React + Tailwind app in 3 Pyro frames (phone, tablet, desktop), drawn as Metal layers, on a pan/zoom canvas; click selects, an overlay shows the box; pointer and keyboard reach the page; edit to pixels latency and frame cost are measured against the targets below.'],
+[2,'Workspaces','g','The model on real git: a worktree, a dev server and (with Robodev) a local database per workspace, the switcher, and the buttons. It includes opening a project from a folder or a GitHub clone.','On a real app repo: Start work, and the first edit on base, each create a branch, worktree and dev server; switching keeps unsaved edits and dev servers intact; Save, Share, Sign off, Update from main, Pull, Park, Resume, Open locally and Discard do what the model says against GitHub; a conflict is listed in plain words; every mode reads the current workspace and the address names it.'],
+[3,'Inspector','d','See what an element is and where it comes from: its component, its file and line, its styles and its box.','Layers tree; computed and matched styles with source file:line; box model; spacing guides; select and open in editor (VS Code URL); drag to select several elements.'],
+[4,'Assistant and AI variants','a','Claude Code and Codex inside Studio, able to do what the user can. An ask runs in the current workspace, or as a variant next to the original.','Cmd K with Claude Code or Codex on the user\'s own account; an action bus shared by UI and agents (every user action is an agent tool); the selection\'s source as starting point; voice input; an ask runs in the current workspace or as a variant (a child workspace: worktree + dev server + frame); Keep merges it into the parent.'],
+[5,'Live style editing','d','Change how things look and see it at once, in every frame.','Style panel and token edits apply live in under 50 ms on all frames; before/after/split for tokens; undo and redo; states (hover, focus, dark mode) forced per frame.'],
+[6,'States','d','Put the app in any situation, and lay screens out by state and size.','State panel: network mocks, storage and auth, environment, forced pseudo-states, form pre-fill; base + overrides; copy/paste as JSON; States materialize as forks and open at once in any frame; canvas pages with screens as grids; Interact mode with Reset to state.'],
+[7,'Write-back: React + Tailwind','c','Visual edits become clean source edits, or Studio explains why an edit cannot be written.','Style, text, attribute, class and token edits land as minimal, formatted diffs in .tsx and the theme file; the HMR round-trip stays in sync; unsafe targets (loops, props, spread) are detected and explained.'],
+[8,'Structure edits','d','Add and rearrange elements, not only restyle them.','Insert from a component palette; move, reorder, wrap, delete; extract component; drag-and-drop on the canvas with flex- and grid-aware drop targets.'],
+[9,'Second adapter','c','Prove that the core is framework-agnostic by adding a second framework without changing the core.','Plain HTML/CSS (or Vue) works through the same EditIntent API.'],
+[10,'Flows and review','q','Link States into flows, and give reviewers pictures instead of only diffs.','Connect States into flows (element to State links); record steps from the canvas; play flows; export as Playwright tests and visual baselines; a visual diff of unsaved edits; Share attaches before/after captures and the visual diff to the pull request.'],
+[11,'Overview, Build and Boards','p','Tickets, plans and agents in one place, on the real board.','Overview of Boards cards with Studio state and Waiting for you; Build work items (cards) with messaging-first Chat, Brief, Plan (change plans, database planning, quick screens), Compare (Now, Planned, Built, drift) and Map; local and Robodev agent threads; cards move with the buttons; Cmd K spotlight in every mode.'],
+[12,'Backend','p','The Robodev backend of the current workspace. A change to the schema is tried on that workspace\'s own data first.','For a Robodev-linked project: the branch\'s schema and pending migrations, data browser, APIs, environments, logs, settings, backups; a migration applied in one workspace leaves every other database untouched; Share creates the preview with the branch\'s migrations; staging and production are read-only; a Robodev project can be opened or created from Projects.'],
+[13,'Pyro E2E for QA','q','Tests in plain words, with runs you can scrub step by step.','Plain-word plans (typed or AI-drafted) mapped to Playwright code; a plan library with status; per-step recorded runs with filmstrip scrubbing; replay from snapshots; failure cause and one-click fix (test, app variant, flaky); every run stamped with branch, commit and target.'],
+[14,'Demos and videos','q','Walkthroughs that stay current, because they replay against the branch they are on.','Demo editor (steps over States, profile and screen jumps, element focus tags, per-language narration, internal notes) and library; live playback with optional spotlight; export to feature-video script.json with Pyro captures; live motion recordings; one-click and CI re-render.']];
+document.getElementById('seq').innerHTML=P.map(function(p){return '<a href="#phase-'+p[0]+'" style="--c:'+C[p[2]]+'"><b>'+p[0]+'</b>'+p[1]+'</a>'}).join('');
+document.getElementById('phase-cards').innerHTML=P.map(function(p){var c=C[p[2]];return '<article class="ph" id="phase-'+p[0]+'" style="--c:'+c+'"><header><b>'+p[0]+'</b><h3>'+p[1]+'</h3></header><p>'+p[3]+'</p><svg viewBox="0 0 320 120" role="img" aria-label="Picture for phase '+p[0]+', '+p[1]+'"><defs><marker id="ah'+p[0]+'" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="var(--mute)"/></marker></defs>'+D[p[0]](c,p[0])+'</svg><div class="done"><b>Done when</b> '+p[4]+'</div></article>'}).join('');
+})();
+</script>
+
+<!--chrome:foot-->
+<footer><div class="in">
+  <p>Pyro Studio, the Agentic Builder Environment, is a prototype. The demo project, the people and the numbers in the screens are made up.</p>
+  <nav aria-label="Pages"><a href="index.html">Presentation</a><a href="model.html">How it works</a><a href="plan.html">Plan &amp; architecture</a><a href="stories.html">User stories</a><a href="app/index.html">Open the app</a></nav>
+</div></footer>
+<script>document.querySelectorAll('.theme').forEach(function(b){b.addEventListener('click',function(){var r=document.documentElement,c=r.getAttribute('data-theme')||(window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'),n=c==='dark'?'light':'dark';r.setAttribute('data-theme',n);try{localStorage.setItem('pyro-studio-theme',n)}catch(e){}})});
+/* On a phone a table becomes a list: each cell takes its column heading as a label. */
+document.querySelectorAll('.tbl table').forEach(function(t){var h=[].map.call(t.querySelectorAll('thead th'),function(x){return x.textContent});t.querySelectorAll('tbody tr').forEach(function(r){[].forEach.call(r.children,function(c,i){if(h[i])c.setAttribute('data-l',h[i])})})});</script>
+<!--/chrome:foot-->
+</body></html>
