@@ -64,25 +64,37 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     var optionHeld = false
     var frameTick = 0
     let inspecttest: Bool
-    private var editStart: CFTimeInterval?
-    private var editPending: Set<UInt32> = []
+    var editStart: CFTimeInterval?
+    var editPending: Set<UInt32> = []
     private var hoverBusy = false
     private var hoverNext: (UInt32, CGPoint)?
     private var loadedCount = 0
     private let selftest: Bool
     @Published var needsInput = false
+    // Edit session state (see Design/EditModel.swift).
+    @Published var panelTab: PanelTab = .design
+    @Published var editInfo = EditResult(applied: 0, missing: 0, canUndo: false, canRedo: false, changes: 0)
+    @Published var viewMode: ViewMode = .after
+    @Published var pending: [ChangeInfo] = []
+    @Published var tokens: [TokenInfo] = []
+    @Published var forcing: [UInt32: ForcingInfo] = [:]
+    var lastEdit: (key: String, at: CFTimeInterval)?
+    var tokensTick = 0
+    let edittest: Bool
+    var lastSurface: [UInt32: IOSurfaceRef] = [:]
     /// Self-test: each frame's updates in order, F a full repaint and t a dirty tile.
-    private var seq: [UInt32: String] = [:]
+    var seq: [UInt32: String] = [:]
     private(set) var url: String
 
     convenience init(arguments: [String]) {
         let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }
-        self.init(url: rest.first ?? "http://127.0.0.1:5301/", selftest: arguments.contains("--selftest"), inspecttest: arguments.contains("--inspecttest"))
+        self.init(url: rest.first ?? "http://127.0.0.1:5301/", selftest: arguments.contains("--selftest"), inspecttest: arguments.contains("--inspecttest"), edittest: arguments.contains("--edittest"))
     }
 
     /// The shell's canvas: the frames open on `url` and `reload(url:)` points them elsewhere later.
-    init(url: String, selftest: Bool = false, inspecttest: Bool = false) {
+    init(url: String, selftest: Bool = false, inspecttest: Bool = false, edittest: Bool = false) {
         self.url = url
+        self.edittest = edittest
         self.selftest = selftest
         self.inspecttest = inspecttest
         do {
@@ -109,6 +121,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         selection = nil
         selectedPaths = []
         inspection = nil
+        tokens = []
         layers = []
         layersGeneration = nil
         refreshSelection()
@@ -127,7 +140,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             var s = stats[info.frame] ?? FrameStats()
             s.frames += 1
             s.full += info.full ? 1 : 0
-            if selftest { seq[info.frame, default: ""] += info.full ? "F" : "t" }
+            if selftest || edittest { seq[info.frame, default: ""] += info.full ? "F" : "t" }
+            lastSurface[info.frame] = surface
             s.paintMs = info.paintMs
             s.rasterMs = info.rasterMs
             s.copyMs = info.copyMs
@@ -153,6 +167,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 status = url
                 if selftest { runSelftest() }
                 if inspecttest { runInspectTest() }
+                if edittest { runEditTest() }
+                editReloaded()
                 refreshLayers(force: true)
             }
         }

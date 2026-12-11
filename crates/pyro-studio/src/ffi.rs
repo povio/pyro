@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::edit::{self, EditIntent, EditSession, Scope, Target};
 use crate::engine::{self, Engine, FrameId, FrameSpec, FrameUpdate, Sink};
 use crate::inspect;
 use crate::surface::Surface;
@@ -202,6 +203,35 @@ const POOL: usize = 3;
 struct Surfaces {
     listener: Arc<dyn FrameListener>,
     pools: Mutex<HashMap<FrameId, (Vec<Surface>, usize)>>,
+    /// Each frame's pixels from before the session's first edit (Split draws them).
+    held: Mutex<HashMap<FrameId, Surface>>,
+}
+
+impl Surfaces {
+    /// Keeps the surface `frame` shows now as its "before" picture: it leaves the rotation, so
+    /// later frames are written elsewhere.
+    fn hold(&self, frame: FrameId) -> bool {
+        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((pool, next)) = pools.get_mut(&frame) else { return false };
+        if pool.is_empty() {
+            return false;
+        }
+        let s = pool.remove(*next);
+        *next = pool.len().saturating_sub(1);
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(frame, s);
+        true
+    }
+}
+
+struct SinkOf(Arc<Surfaces>);
+
+impl Sink for SinkOf {
+    fn frame(&self, u: &FrameUpdate, rgba: &[u8]) {
+        self.0.frame(u, rgba);
+    }
+    fn loaded(&self, frame: FrameId, ok: bool) {
+        self.0.loaded(frame, ok);
+    }
 }
 
 impl Sink for Surfaces {
@@ -251,26 +281,144 @@ impl Sink for Surfaces {
 #[derive(uniffi::Object)]
 pub struct Studio {
     engine: Engine,
+    surfaces: Arc<Surfaces>,
+    session: Mutex<EditSession>,
+    /// Component sources the inspector found, by element path (they ride along in edit targets).
+    sources: Mutex<HashMap<Vec<u32>, inspect::Source>>,
+    /// Frames that lost their overrides (reloaded) and wait for the page to settle.
+    waiting: Mutex<HashMap<FrameId, u64>>,
+}
+
+#[derive(uniffi::Enum)]
+pub enum ViewMode {
+    Before,
+    After,
+    Split,
+}
+
+#[derive(uniffi::Enum)]
+pub enum StateForce {
+    None,
+    Hover,
+    Focus,
+    FocusVisible,
+    Active,
+}
+
+#[derive(uniffi::Enum)]
+pub enum TokenScope {
+    Light,
+    Dark,
+    Both,
+}
+
+/// What an edit, undo or redo did, and what the session holds now.
+#[derive(uniffi::Record)]
+pub struct EditResult {
+    /// Operations that found their element, summed over frames.
+    pub applied: u32,
+    pub missing: u32,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub changes: u32,
+}
+
+#[derive(uniffi::Record)]
+pub struct ChangeInfo {
+    pub id: u64,
+    /// `style`, `class`, `text`, `attribute` or `token`.
+    pub kind: String,
+    /// `button#save.primary`, or empty for a token.
+    pub target: String,
+    pub property: String,
+    pub old: Option<String>,
+    pub new: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    /// The `EditIntent` as JSON.
+    pub json: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct TokenInfo {
+    pub name: String,
+    pub group: String,
+    pub value: String,
+    pub dark: Option<String>,
+    pub resolved: Option<String>,
+    pub usage: u32,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct BeforeInfo {
+    pub frame: u32,
+    /// An `IOSurfaceRef` with the frame's pixels from before the first edit.
+    pub surface: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct ForcingInfo {
+    /// `none`, `hover`, `focus`, `focus-visible` or `active`.
+    pub state: String,
+    pub dark: Option<bool>,
+}
+
+fn scope(s: TokenScope) -> Scope {
+    match s {
+        TokenScope::Light => Scope::Light,
+        TokenScope::Dark => Scope::Dark,
+        TokenScope::Both => Scope::Both,
+    }
+}
+
+fn result(s: &EditSession, r: edit::Report) -> EditResult {
+    EditResult {
+        applied: r.frames.iter().map(|f| f.1).sum(),
+        missing: r.frames.iter().map(|f| f.2).sum(),
+        can_undo: s.can_undo(),
+        can_redo: s.can_redo(),
+        changes: s.pending().len() as u32,
+    }
+}
+
+fn err(message: String) -> StudioError {
+    StudioError::Engine { message }
 }
 
 #[uniffi::export]
 impl Studio {
     #[uniffi::constructor]
     pub fn new(listener: Arc<dyn FrameListener>) -> Result<Arc<Studio>, StudioError> {
-        let sink = Surfaces { listener, pools: Mutex::new(HashMap::new()) };
-        let engine = Engine::start(Box::new(sink)).map_err(|message| StudioError::Engine { message })?;
-        Ok(Arc::new(Studio { engine }))
+        let surfaces = Arc::new(Surfaces { listener, pools: Mutex::new(HashMap::new()), held: Mutex::new(HashMap::new()) });
+        let engine = Engine::start(Box::new(SinkOf(surfaces.clone()))).map_err(|message| StudioError::Engine { message })?;
+        Ok(Arc::new(Studio {
+            engine,
+            surfaces,
+            session: Mutex::new(EditSession::new(Vec::new())),
+            sources: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
+        }))
     }
 
     /// Opens `url` in a new frame of `width` x `height` CSS px.
     pub fn open(&self, url: String, width: u32, height: u32, scale: f64, mobile: bool) -> Result<u32, StudioError> {
-        self.engine
-            .open(FrameSpec { url, width, height, scale, mobile })
-            .map_err(|message| StudioError::Engine { message })
+        let id = self.engine.open(FrameSpec { url, width, height, scale, mobile }).map_err(|message| StudioError::Engine { message })?;
+        let mut s = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut frames = s.frames().to_vec();
+        frames.push(id);
+        s.set_frames(frames);
+        Ok(id)
     }
 
     pub fn close(&self, frame: u32) {
         self.engine.close(frame);
+        let mut s = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let frames = s.frames().iter().copied().filter(|f| *f != frame).collect();
+        s.set_frames(frames);
     }
 
     pub fn navigate(&self, frame: u32, url: String) {
@@ -350,6 +498,9 @@ impl Studio {
 
     pub fn inspect(&self, frame: u32, path: Vec<u32>) -> Result<InspectInfo, StudioError> {
         let i = inspect::inspect(&self.engine, frame, &path).map_err(|message| StudioError::Engine { message })?;
+        if let Some(src) = &i.component.source {
+            self.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone(), src.clone());
+        }
         Ok(InspectInfo {
             tag: i.tag,
             id: i.id,
@@ -386,5 +537,244 @@ impl Studio {
 
     pub fn eval(&self, frame: u32, source: String) -> Result<String, StudioError> {
         self.engine.eval(frame, source).map_err(|message| StudioError::Engine { message })
+    }
+}
+
+impl Studio {
+    fn session(&self) -> std::sync::MutexGuard<'_, EditSession> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn targets(&self, frame: u32, paths: &[Vec<u32>]) -> Result<Vec<Target>, StudioError> {
+        let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        paths.iter().map(|p| Target::locate(&self.engine, frame, p, sources.get(p).cloned()).map_err(err)).collect()
+    }
+
+    /// Applies `intents`; the first edit of a session keeps every frame's current pixels as "before".
+    fn edit(&self, intents: Vec<EditIntent>, coalesce: bool) -> Result<EditResult, StudioError> {
+        let mut s = self.session();
+        if s.pending().is_empty() {
+            let frames = s.frames().to_vec();
+            for f in frames {
+                self.surfaces.hold(f);
+            }
+        }
+        let r = s.apply(&self.engine, intents, coalesce).map_err(err)?;
+        Ok(result(&s, r))
+    }
+}
+
+/// The edit session (see `edit`): every call blocks until the browser thread has answered, so keep
+/// them off the main thread.
+#[uniffi::export]
+impl Studio {
+    /// Sets `property` on each element `paths` name (located in `frame`), in every frame.
+    pub fn edit_style(&self, frame: u32, paths: Vec<Vec<u32>>, property: String, value: String, coalesce: bool) -> Result<EditResult, StudioError> {
+        let intents = self.targets(frame, &paths)?.into_iter().map(|target| EditIntent::SetStyle { target, property: property.clone(), value: value.clone() }).collect();
+        self.edit(intents, coalesce)
+    }
+
+    /// Sets several properties at once (one undo step): `properties[i]` to `values[i]`.
+    pub fn edit_styles(&self, frame: u32, paths: Vec<Vec<u32>>, properties: Vec<String>, values: Vec<String>, coalesce: bool) -> Result<EditResult, StudioError> {
+        let targets = self.targets(frame, &paths)?;
+        let mut intents = Vec::new();
+        for target in targets {
+            for (property, value) in properties.iter().zip(&values) {
+                intents.push(EditIntent::SetStyle { target: target.clone(), property: property.clone(), value: value.clone() });
+            }
+        }
+        self.edit(intents, coalesce)
+    }
+
+    pub fn edit_class(&self, frame: u32, paths: Vec<Vec<u32>>, add: Vec<String>, remove: Vec<String>, coalesce: bool) -> Result<EditResult, StudioError> {
+        let intents = self.targets(frame, &paths)?.into_iter().map(|target| EditIntent::SetClass { target, add: add.clone(), remove: remove.clone() }).collect();
+        self.edit(intents, coalesce)
+    }
+
+    pub fn edit_text(&self, frame: u32, path: Vec<u32>, text: String, coalesce: bool) -> Result<EditResult, StudioError> {
+        let intents = self.targets(frame, &[path])?.into_iter().map(|target| EditIntent::SetText { target, text: text.clone() }).collect();
+        self.edit(intents, coalesce)
+    }
+
+    pub fn edit_attribute(&self, frame: u32, paths: Vec<Vec<u32>>, name: String, value: Option<String>, coalesce: bool) -> Result<EditResult, StudioError> {
+        let intents = self.targets(frame, &paths)?.into_iter().map(|target| EditIntent::SetAttribute { target, name: name.clone(), value: value.clone() }).collect();
+        self.edit(intents, coalesce)
+    }
+
+    /// Sets a design token on the root of every frame.
+    pub fn edit_token(&self, name: String, value: String, scope_of: TokenScope, coalesce: bool) -> Result<EditResult, StudioError> {
+        self.edit(vec![EditIntent::SetToken { name, value, scope: scope(scope_of) }], coalesce)
+    }
+
+    /// Applies intents written as a JSON array (what an agent sends).
+    pub fn edit_json(&self, intents: String, coalesce: bool) -> Result<EditResult, StudioError> {
+        let intents: Vec<EditIntent> = serde_json::from_str(&intents).map_err(|e| err(e.to_string()))?;
+        self.edit(intents, coalesce)
+    }
+
+    pub fn edit_undo(&self) -> Result<EditResult, StudioError> {
+        let mut s = self.session();
+        let r = s.undo(&self.engine).map_err(err)?;
+        Ok(result(&s, r))
+    }
+
+    pub fn edit_redo(&self) -> Result<EditResult, StudioError> {
+        let mut s = self.session();
+        let r = s.redo(&self.engine).map_err(err)?;
+        Ok(result(&s, r))
+    }
+
+    pub fn edit_revert(&self, id: u64) -> Result<EditResult, StudioError> {
+        let mut s = self.session();
+        let r = s.revert(&self.engine, id).map_err(err)?;
+        Ok(result(&s, r))
+    }
+
+    pub fn edit_clear(&self) -> Result<EditResult, StudioError> {
+        let mut s = self.session();
+        let r = s.clear(&self.engine).map_err(err)?;
+        self.surfaces.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        Ok(result(&s, r))
+    }
+
+    pub fn edit_state(&self) -> EditResult {
+        result(&self.session(), edit::Report::default())
+    }
+
+    pub fn edit_view(&self, mode: ViewMode) -> Result<EditResult, StudioError> {
+        let mut s = self.session();
+        let r = s
+            .set_view(&self.engine, match mode {
+                ViewMode::Before => edit::View::Before,
+                ViewMode::After => edit::View::After,
+                ViewMode::Split => edit::View::Split,
+            })
+            .map_err(err)?;
+        Ok(result(&s, r))
+    }
+
+    /// What changed, old to new.
+    pub fn edit_pending(&self) -> Vec<ChangeInfo> {
+        self.session()
+            .pending()
+            .into_iter()
+            .map(|c| {
+                let kind = match &c.intent {
+                    EditIntent::SetStyle { .. } => "style",
+                    EditIntent::SetClass { .. } => "class",
+                    EditIntent::SetText { .. } => "text",
+                    EditIntent::SetAttribute { .. } => "attribute",
+                    EditIntent::SetToken { .. } => "token",
+                };
+                let source = c.intent.target().and_then(|t| t.source.as_ref());
+                ChangeInfo {
+                    id: c.id,
+                    kind: kind.into(),
+                    target: c.intent.target().map(Target::label).unwrap_or_default(),
+                    property: c.intent.property(),
+                    old: c.old.clone(),
+                    new: c.new.clone(),
+                    file: source.map(|s| s.file.clone()),
+                    line: source.map(|s| s.line),
+                    json: serde_json::to_string(&c.intent).unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
+    /// The pending intents as one JSON array (for write-back and agents).
+    pub fn edit_pending_json(&self) -> String {
+        let intents: Vec<EditIntent> = self.session().pending().into_iter().map(|c| c.intent).collect();
+        serde_json::to_string(&intents).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// The page's design tokens as `frame` shows them.
+    pub fn edit_tokens(&self, frame: u32) -> Result<Vec<TokenInfo>, StudioError> {
+        let tokens = self.session().tokens(&self.engine, frame).map_err(err)?;
+        Ok(tokens
+            .into_iter()
+            .map(|t| TokenInfo {
+                name: t.name,
+                group: t.group,
+                value: t.value,
+                dark: t.dark,
+                resolved: t.resolved,
+                usage: t.usage,
+                file: t.file,
+                line: t.line,
+                old: t.changed.as_ref().map(|c| c.0.clone()),
+                new: t.changed.map(|c| c.1),
+            })
+            .collect())
+    }
+
+    /// Forces an interaction state on the element `path` names in `frame`.
+    pub fn edit_force(&self, frame: u32, path: Vec<u32>, state: StateForce) -> bool {
+        let state = match state {
+            StateForce::None => edit::Forced::None,
+            StateForce::Hover => edit::Forced::Hover,
+            StateForce::Focus => edit::Forced::Focus,
+            StateForce::FocusVisible => edit::Forced::FocusVisible,
+            StateForce::Active => edit::Forced::Active,
+        };
+        self.session().force_state(&self.engine, frame, path, state)
+    }
+
+    /// Dark (`Some(true)`), light, or the page's own (`None`) in one frame.
+    pub fn edit_dark(&self, frame: u32, dark: Option<bool>) {
+        self.session().set_dark(&self.engine, frame, dark);
+    }
+
+    pub fn edit_forcing(&self, frame: u32) -> ForcingInfo {
+        match self.session().forcing(frame) {
+            Some(f) => ForcingInfo {
+                state: match f.state {
+                    edit::Forced::None => "none",
+                    edit::Forced::Hover => "hover",
+                    edit::Forced::Focus => "focus",
+                    edit::Forced::FocusVisible => "focus-visible",
+                    edit::Forced::Active => "active",
+                }
+                .into(),
+                dark: f.dark,
+            },
+            None => ForcingInfo { state: "none".into(), dark: None },
+        }
+    }
+
+    /// Call after frames change: puts the overrides back on a page that was reloaded (once it has
+    /// settled, with its clean pixels kept as the new "before"). The frames it re-applied.
+    pub fn edit_maintain(&self) -> Vec<u32> {
+        let mut s = self.session();
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        for f in s.maintain(&self.engine) {
+            waiting.insert(f, 0);
+        }
+        let mut ready = Vec::new();
+        for (&f, last) in waiting.iter_mut() {
+            let now = self.engine.generation(f).unwrap_or(0);
+            if now == *last {
+                ready.push(f);
+            }
+            *last = now;
+        }
+        for f in &ready {
+            waiting.remove(f);
+            self.surfaces.hold(*f);
+        }
+        if !ready.is_empty() {
+            let _ = s.reapply(&self.engine, &ready);
+        }
+        ready
+    }
+
+    /// Whether a reloaded frame is still waiting to get its overrides back.
+    pub fn edit_waiting(&self) -> bool {
+        !self.waiting.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Each frame's pixels from before the first edit.
+    pub fn edit_before(&self) -> Vec<BeforeInfo> {
+        self.surfaces.held.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(f, s)| BeforeInfo { frame: *f, surface: s.pointer() }).collect()
     }
 }

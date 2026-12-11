@@ -5,13 +5,7 @@ struct DesignMode: View {
     @ObservedObject var model: AppModel
     let studio: StudioModel
     var body: some View {
-        HStack(spacing: 0) {
-            LayersView(model: studio).frame(width: 240)
-            Divider().overlay(T.line)
-            CanvasView(model: studio)
-            Divider().overlay(T.line)
-            InspectorPanel(model: studio).frame(width: 330)
-        }
+        DesignWorkbench(studio: studio)
     }
 }
 

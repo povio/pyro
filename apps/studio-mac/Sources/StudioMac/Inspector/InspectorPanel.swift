@@ -4,16 +4,21 @@ import SwiftUI
 /// the rules that style it and where it comes from. Measurements sit behind a debug toggle.
 struct InspectorPanel: View {
     @ObservedObject var model: StudioModel
+    /// Inside the right panel's Code tab: no mode picker (the toolbar has it), no quick edits
+    /// (the Design tab edits through the undoable session).
+    var embedded = false
     @State private var debug = false
     @State private var showAll: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Picker("Mode", selection: $model.mode) {
-                    ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
+                if !embedded {
+                    Picker("Mode", selection: $model.mode) {
+                        ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 150)
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 150)
                 Spacer()
                 Button { debug.toggle() } label: {
                     Image(systemName: "gauge.with.dots.needle.33percent").foregroundStyle(debug ? T.accentInk : T.faint)
@@ -32,7 +37,7 @@ struct InspectorPanel: View {
                         boxModel(i)
                         computed(i)
                         rules(i)
-                        quickEdit
+                        if !embedded { quickEdit }
                     } else if let e = model.inspectError, !model.selectedPaths.isEmpty {
                         Text(e).font(T.xs).foregroundStyle(T.badInk)
                     } else {

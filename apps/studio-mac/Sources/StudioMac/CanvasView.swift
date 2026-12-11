@@ -21,6 +21,10 @@ final class CanvasNSView: NSView {
     private let model: StudioModel
     private let world = CALayer()
     private var frameLayers: [UInt32: CALayer] = [:]
+    /// Split: each frame's pixels from before the first edit, over its left half.
+    private var beforeLayers: [UInt32: CALayer] = [:]
+    private var splitMarks: [CAShapeLayer] = []
+    private var splitLabels: [CATextLayer] = []
     private let hoverLayer = CAShapeLayer()
     private let selectionLayer = CAShapeLayer()
     private let bandLayer = CAShapeLayer()
@@ -128,6 +132,55 @@ final class CanvasNSView: NSView {
         CATransaction.setDisableActions(true)
         frameLayers[frame]?.contents = surface
         CATransaction.commit()
+    }
+
+    /// Split view: `surfaces` are the frames' "before" pixels; empty leaves the split.
+    func showSplit(_ surfaces: [UInt32: IOSurfaceRef]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        splitMarks.forEach { $0.removeFromSuperlayer() }
+        splitMarks = []
+        splitLabels.forEach { $0.removeFromSuperlayer() }
+        splitLabels = []
+        for slot in model.slots {
+            guard let surface = surfaces[slot.id], let base = frameLayers[slot.id] else {
+                beforeLayers[slot.id]?.isHidden = true
+                continue
+            }
+            let l = beforeLayers[slot.id] ?? CALayer()
+            if beforeLayers[slot.id] == nil {
+                l.contentsGravity = .resize
+                l.contentsRect = CGRect(x: 0, y: 0, width: 0.5, height: 1)
+                l.minificationFilter = .trilinear
+                l.isOpaque = true
+                l.actions = ["contents": NSNull()]
+                beforeLayers[slot.id] = l
+                world.insertSublayer(l, above: base)
+            }
+            l.frame = CGRect(x: slot.x, y: 0, width: slot.width / 2, height: slot.height)
+            l.contents = surface
+            l.isHidden = false
+            let line = CAShapeLayer()
+            line.path = CGPath(rect: CGRect(x: slot.x + slot.width / 2 - 1, y: 0, width: 2, height: slot.height), transform: nil)
+            line.fillColor = NSColor.systemOrange.cgColor
+            world.addSublayer(line)
+            splitMarks.append(line)
+            for (text, x) in [("BEFORE", slot.x + 10), ("AFTER", slot.x + slot.width / 2 + 10)] {
+                let t = CATextLayer()
+                t.string = text
+                t.fontSize = 13
+                t.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+                t.foregroundColor = NSColor.white.cgColor
+                t.backgroundColor = NSColor.systemOrange.cgColor
+                t.cornerRadius = 3
+                t.alignmentMode = .center
+                t.contentsScale = 4
+                t.frame = CGRect(x: x, y: 10, width: text == "AFTER" ? 52 : 62, height: 20)
+                world.addSublayer(t)
+                splitLabels.append(t)
+            }
+        }
     }
 
     func showHover(frame: UInt32, hit: HitInfo?) {
