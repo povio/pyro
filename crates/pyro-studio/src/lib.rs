@@ -6,6 +6,10 @@ pub mod engine;
 mod ffi;
 #[cfg(target_os = "macos")]
 mod surface;
+#[cfg(unix)]
+pub mod workspace;
+#[cfg(target_os = "macos")]
+mod workspace_ffi;
 
 #[cfg(target_os = "macos")]
 uniffi::setup_scaffolding!();

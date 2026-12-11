@@ -20,6 +20,8 @@ pyro-webapi.workspace = true
 pyro-layout.workspace = true
 pyro-render.workspace = true
 serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
+libc = "0.2"
 uniffi = { version = "0.33", features = ["cli"] }
 # The codecs the pyro binary has: pyro-media does not build without one.
 pyro-media = { workspace = true, features = ["av1", "h264", "vpx"] }

@@ -3479,6 +3479,7 @@ dependencies = [
 name = "pyro-studio"
 version = "0.0.17"
 dependencies = [
+ "libc",
  "pyro-browser",
  "pyro-cdp",
  "pyro-dom",
@@ -3488,6 +3489,7 @@ dependencies = [
  "pyro-render",
  "pyro-runtime",
  "pyro-webapi",
+ "serde",
  "serde_json",
  "uniffi",
 ]
