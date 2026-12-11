@@ -9916,6 +9916,103 @@ mod screenshot {
         }
     }
 
+    /// Pyro's shared-memory screencast (`format: "rgba"`, `shm`): the whole
+    /// viewport at device pixels goes into the client's file after a fixed
+    /// header, a `Pyro.screencastFrame` names each frame and its damage, and
+    /// a change repaints the damage only; nothing more before the ack. A
+    /// frame larger than the file is a `Pyro.screencastError`.
+    #[cfg(unix)]
+    #[test]
+    fn screencast_rgba_frames_go_to_shared_memory() {
+        fn shm_event(h: &mut Harness, method: &str, params: Value, event: &str) -> Value {
+            let seen = h.page_with_events(method, params);
+            match seen.into_iter().find(|m| m["method"] == event) {
+                Some(frame) => frame,
+                None => h.until_event(|m| m["method"] == event),
+            }
+        }
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let mut h = Harness::new();
+        h.page(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": 200, "height": 100, "deviceScaleFactor": 2, "mobile": false}),
+        );
+        load_html(
+            &mut h,
+            "<!doctype html><body style='margin:0;background:#fff'><div id=box style='position:absolute;left:20px;top:10px;width:50px;height:30px;background:#00f'></div>",
+        );
+        let dir = std::env::temp_dir().join(format!("pyro-cast-shm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frame");
+        let (w, ht) = (400usize, 200usize);
+        std::fs::write(&path, vec![0x55u8; 64 + w * ht * 4]).unwrap();
+        let shm = path.to_str().unwrap();
+
+        let r = h.page("Page.startScreencast", json!({"format": "rgba"}));
+        assert!(r["error"]["message"].as_str().unwrap_or_default().contains("needs shm"), "{r}");
+
+        let started = json!({"format": "rgba", "shm": shm, "minInterval": 0});
+        let first = shm_event(&mut h, "Page.startScreencast", started.clone(), "Pyro.screencastFrame");
+        let p = &first["params"];
+        assert_eq!((p["seq"].as_u64(), p["width"].as_u64(), p["height"].as_u64()), (Some(1), Some(400), Some(200)), "{p}");
+        assert_eq!((p["damage"].clone(), p["full"].clone()), (json!([0, 0, 400, 200]), json!(true)), "{p}");
+        assert!(p["paintMs"].is_number() && p["rasterMs"].is_number(), "{p}");
+        let id = p["sessionId"].as_u64().expect("sessionId");
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(&before[..4], b"PYSF");
+        assert_eq!(u32_at(&before, 4), 1, "version");
+        assert_eq!(u64::from_le_bytes(before[8..16].try_into().unwrap()), 1, "seq");
+        let head: Vec<u32> = (0..9).map(|i| u32_at(&before, 16 + i * 4)).collect();
+        assert_eq!(head, [400, 200, 1600, 1, 0, 0, 400, 200, 64], "width, height, stride, flags, damage, offset");
+        let px = |b: &[u8], x: usize, y: usize| -> [u8; 4] { b[64 + (y * w + x) * 4..][..4].try_into().unwrap() };
+        assert_eq!(px(&before, 60, 40), [0, 0, 255, 255], "the box at device pixels");
+        assert_eq!(px(&before, 300, 150), [255, 255, 255, 255]);
+
+        // Unacked: the change waits. Acked: a frame of the box alone.
+        let set = "document.getElementById('box').style.background = '#f00'";
+        let seen = h.page_with_events("Runtime.evaluate", eval_params(set));
+        let mut seen: Vec<Value> = seen.into_iter().chain(h.run_for(200)).collect();
+        seen.retain(|m| m["method"] == "Pyro.screencastFrame");
+        assert!(seen.is_empty(), "unacked: {seen:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written before the ack");
+        let second = shm_event(&mut h, "Page.screencastFrameAck", json!({"sessionId": id}), "Pyro.screencastFrame");
+        let p = &second["params"];
+        assert_eq!((p["seq"].as_u64(), p["sessionId"].as_u64()), (Some(2), Some(id)), "{p}");
+        let d: Vec<usize> = p["damage"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(u64::from_le_bytes(after[8..16].try_into().unwrap()), 2, "seq");
+        let head: Vec<usize> = (0..9).map(|i| u32_at(&after, 16 + i * 4) as usize).collect();
+        assert_eq!(head[..3], [400, 200, 1600]);
+        assert_eq!(head[4..8], d[..], "the header's damage is the event's");
+        assert_eq!(head[3] == 1, p["full"] == json!(true), "{p}");
+        // The damage covers the box (device px 40,20 100x60) and every pixel that changed.
+        assert!(d[0] <= 40 && d[1] <= 20 && d[0] + d[2] >= 140 && d[1] + d[3] >= 80, "{d:?}");
+        assert_eq!(px(&after, 60, 40), [255, 0, 0, 255], "the change");
+        let mut changed = 0;
+        for y in 0..ht {
+            for x in 0..w {
+                if px(&after, x, y) != px(&before, x, y) {
+                    changed += 1;
+                    assert!(x >= d[0] && x < d[0] + d[2] && y >= d[1] && y < d[1] + d[3], "({x},{y}) outside {d:?}");
+                }
+            }
+        }
+        assert_eq!(changed, 100 * 60, "the box's pixels, no others");
+        // A dirty tile when the renderer offers one: then the damage is the box, not the frame.
+        if p["full"] == json!(false) {
+            assert!(d[2] * d[3] < w * ht, "{d:?}");
+        }
+
+        // A viewport the file cannot hold: an error, nothing written.
+        h.page("Page.screencastFrameAck", json!({"sessionId": id}));
+        let grown = json!({"width": 300, "height": 100, "deviceScaleFactor": 2, "mobile": false});
+        let e = shm_event(&mut h, "Emulation.setDeviceMetricsOverride", grown, "Pyro.screencastError");
+        assert!(e["params"]["message"].as_str().unwrap().contains("600x200"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), after, "not written");
+        h.page("Page.stopScreencast", json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// pyro's `yuv420p` screencast (wright's `recordVideo`): frames of exactly maxWidth x
     /// maxHeight go raw to the client's Unix socket, the page scaled down to fit at the top
     /// left and gray around it; the next frame waits for the client's one-byte ack; no

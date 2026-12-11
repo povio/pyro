@@ -51,6 +51,8 @@ pub(super) enum Finished {
     Frame(u64, Result<Option<Captured>, String>),
     /// A raw screencast frame was written to its socket (`screencast.rs`), by screencast id.
     Written(u32, Result<(), String>),
+    /// A shared-memory screencast frame (`screencast.rs`), written on the render thread.
+    Shm(u64, Result<super::screencast::ShmWritten, String>),
 }
 
 /// The page as a screencast frame shows it: its viewport (CSS px) and scroll.
@@ -1302,6 +1304,54 @@ impl EngineHost {
         Ok((token, view))
     }
 
+    /// Starts a shared-memory screencast frame of `pid` (`screencast.rs`):
+    /// the viewport at device pixels, painted here on the page's live
+    /// document (a dirty tile when the renderer offers one) and written to
+    /// `shm` on the render thread from its framebuffer; pages that cannot be
+    /// painted live go through a snapshot, whole. The result goes to
+    /// `screencast_shm_rendered` by the returned token, with the paint's ms.
+    pub(super) fn render_shm_frame(&mut self, pid: PageId, shm: super::screencast::ShmTarget) -> CdpResult<(u64, f64)> {
+        let started = Instant::now();
+        if let Some(paint) = self.try_paint_live_viewport(pid) {
+            let paint = paint.map_err(CdpError::server)?;
+            let paint_ms = ms(started.elapsed());
+            let token = self.renders.token();
+            let deliver = self.renders.deliver(self.thread.handle());
+            let job = Job::RasterLive {
+                paint,
+                done: Box::new(move |r| {
+                    let written = r.and_then(|f| {
+                        shm.write(f.pixels, f.width, f.height, f.base_hash, f.scene_hash, f.damage, ms(f.timings.raster))
+                    });
+                    deliver(Finished::Shm(token, written));
+                }),
+            };
+            self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+            return Ok((token, paint_ms));
+        }
+        let snapshot = self.snapshot(pid, None)?;
+        let paint_ms = ms(started.elapsed());
+        let fetcher = self.fetcher(pid);
+        let token = self.renders.token();
+        let deliver = self.renders.deliver(self.thread.handle());
+        let job = Job::Capture {
+            snapshot,
+            area: Area::Viewport,
+            format: ImageFormat::Raw(RawFormat::Rgba),
+            backend: Backend::Cpu,
+            fetcher,
+            out: None,
+            done: Box::new(move |r| {
+                let written = r.and_then(|c| {
+                    shm.write(&c.bytes, c.width, c.height, None, c.scene_hash, (0, 0, c.width, c.height), ms(c.timings.raster))
+                });
+                deliver(Finished::Shm(token, written));
+            }),
+        };
+        self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
+        Ok((token, paint_ms))
+    }
+
     /// `Page.printToPDF`: one PDF page per Paprize page box (`.pz-page`),
     /// else the document cut into the paper's content box (margins, scale);
     /// replied to from `flush_renders`. Header/footer templates, tagged PDF
@@ -1837,6 +1887,7 @@ impl EngineHost {
                     self.screencast_rendered(token, result);
                 }
                 Finished::Written(id, result) => self.screencast_written(id, result),
+                Finished::Shm(token, result) => self.screencast_shm_rendered(token, result),
             }
         }
         if fetched && !self.renders.pdf_waits.is_empty() {

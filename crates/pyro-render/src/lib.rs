@@ -5883,12 +5883,25 @@ impl Renderer {
     /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
     /// and returns the updated full-viewport `RgbaImage`.
     pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
+        let (width, height) = (tile.full_width, tile.full_height);
+        let (_, out_hash, timings) = self.raster_dirty_tile_in_place(tile)?;
+        let fb = self.live_fb.as_ref().ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
+        let mut data = std::mem::take(&mut self.scratch_rgba);
+        data.resize(fb.pixels.len(), 0);
+        data.copy_from_slice(&fb.pixels);
+        Ok((RgbaImage { width, height, data }, out_hash, timings))
+    }
+
+    /// [`Self::raster_dirty_tile`] without the copy out of `self.live_fb`:
+    /// the framebuffer's hash before and after, and the timings.
+    pub fn raster_dirty_tile_in_place(&mut self, tile: DirtyTile) -> Result<(u64, u64, Timings), RenderError> {
         let fb = self
             .live_fb
             .as_mut()
             .filter(|fb| fb.page == tile.page && fb.width == tile.full_width && fb.height == tile.full_height)
             .ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
         let (dx0, dy0, dw, dh) = tile.rect;
+        let base_hash = fb.scene_hash;
         let mut timings = tile.timings;
         if dw > 0 && dh > 0 {
             let t_raster = Instant::now();
@@ -5922,11 +5935,35 @@ impl Renderer {
             fb.encoded = None;
             timings.raster = t_raster.elapsed();
         }
-        let out_hash = fb.scene_hash;
-        let mut data = std::mem::take(&mut self.scratch_rgba);
-        data.resize(fb.pixels.len(), 0);
-        data.copy_from_slice(&fb.pixels);
-        Ok((RgbaImage { width: tile.full_width, height: tile.full_height, data }, out_hash, timings))
+        Ok((base_hash, fb.scene_hash, timings))
+    }
+
+    /// A live viewport paint into `self.live_fb`, nothing copied out
+    /// ([`worker::Job::RasterLive`]): the framebuffer's hash before (a dirty
+    /// tile only) and after, the damage in device pixels and the timings.
+    #[allow(clippy::type_complexity)]
+    pub fn raster_live(
+        &mut self,
+        paint: LiveCapturePaint,
+    ) -> Result<(Option<u64>, u64, (u32, u32, u32, u32), Timings), String> {
+        match paint {
+            LiveCapturePaint::Full { page, painted } => {
+                let (width, height) = (painted.width, painted.height);
+                let (image, scene_hash, timings) = self.raster_live_capture(painted, Backend::Cpu, Some(page));
+                self.recycle_rgba(image.data);
+                Ok((None, scene_hash, (0, 0, width, height), timings))
+            }
+            LiveCapturePaint::Tile(tile) => {
+                let damage = tile.rect;
+                let (base, hash, timings) = self.raster_dirty_tile_in_place(tile).map_err(|e| e.to_string())?;
+                Ok((Some(base), hash, damage, timings))
+            }
+        }
+    }
+
+    /// `self.live_fb`'s pixels (straight RGBA8), width and height.
+    pub fn live_fb_pixels(&self) -> Option<(&[u8], u32, u32)> {
+        self.live_fb.as_ref().map(|fb| (fb.pixels.as_slice(), fb.width, fb.height))
     }
 
     /// Tries to produce a `DirtyTile` for an `Area::Viewport` capture directly from the
