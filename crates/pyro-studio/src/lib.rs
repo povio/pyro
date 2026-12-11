@@ -2,6 +2,7 @@
 //! for an interactive canvas. `engine` is the Rust surface; `ffi` is what Swift sees (UniFFI).
 
 pub mod engine;
+pub mod inspect;
 #[cfg(unix)]
 pub mod remote;
 #[cfg(target_os = "macos")]

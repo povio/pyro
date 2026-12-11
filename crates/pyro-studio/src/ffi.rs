@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::engine::{self, Engine, FrameId, FrameSpec, FrameUpdate, Sink};
+use crate::inspect;
 use crate::surface::Surface;
 
 #[derive(Debug, uniffi::Error)]
@@ -63,6 +64,121 @@ pub struct RectInfo {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+#[derive(uniffi::Record)]
+pub struct LayerInfo {
+    pub path: Vec<u32>,
+    pub depth: u32,
+    pub tag: String,
+    pub id: String,
+    pub classes: String,
+    pub text: String,
+    pub children: u32,
+}
+
+#[derive(uniffi::Record, Clone)]
+pub struct SidesInfo {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+#[derive(uniffi::Record)]
+pub struct ComputedInfo {
+    pub group: String,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct DeclarationInfo {
+    pub name: String,
+    pub value: String,
+    pub important: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct RuleInfo {
+    pub selector: String,
+    pub declarations: Vec<DeclarationInfo>,
+    /// `author` or `inline`.
+    pub origin: String,
+    pub sheet: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub at: Vec<String>,
+}
+
+#[derive(uniffi::Record, Clone)]
+pub struct SourceInfo {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(uniffi::Record)]
+pub struct InspectInfo {
+    pub tag: String,
+    pub id: String,
+    pub classes: String,
+    pub margin_box: RectInfo,
+    pub border_box: RectInfo,
+    pub padding_box: RectInfo,
+    pub content_box: RectInfo,
+    pub margin: SidesInfo,
+    pub border: SidesInfo,
+    pub padding: SidesInfo,
+    pub computed: Vec<ComputedInfo>,
+    pub rules: Vec<RuleInfo>,
+    /// React components, nearest first.
+    pub components: Vec<String>,
+    /// Where the element's JSX is written, when the dev build lets it be found.
+    pub source: Option<SourceInfo>,
+    /// `source` is the first such element in the component, not read from a stack.
+    pub source_inferred: bool,
+    /// Where each of `components` is used.
+    pub used_at: Vec<Option<SourceInfo>>,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+}
+
+#[derive(uniffi::Record)]
+pub struct GuideInfo {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub px: f64,
+}
+
+fn ir(r: inspect::Rect) -> RectInfo {
+    RectInfo { x: r.x, y: r.y, width: r.w, height: r.h }
+}
+fn ri(r: &RectInfo) -> inspect::Rect {
+    inspect::Rect { x: r.x, y: r.y, w: r.width, h: r.height }
+}
+fn sides(s: &inspect::Sides) -> SidesInfo {
+    SidesInfo { top: s.top, right: s.right, bottom: s.bottom, left: s.left }
+}
+fn src(s: &inspect::Source) -> SourceInfo {
+    SourceInfo { file: s.file.clone(), line: s.line, column: s.column }
+}
+
+/// Distances between a selected box and a hovered one (or the parent's content box), as guides.
+#[uniffi::export]
+pub fn spacing_guides(selected: RectInfo, other: Option<RectInfo>, parent_content: Option<RectInfo>) -> Vec<GuideInfo> {
+    inspect::spacing(ri(&selected), other.as_ref().map(ri), parent_content.as_ref().map(ri))
+        .into_iter()
+        .map(|g| GuideInfo { x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, px: g.px })
+        .collect()
+}
+
+/// `vscode://file/<abs path>:<line>:<column>`.
+#[uniffi::export]
+pub fn editor_url(file: String, line: u32, column: u32) -> String {
+    inspect::editor_url(&file, line, column)
 }
 
 #[derive(uniffi::Enum)]
@@ -202,6 +318,70 @@ impl Studio {
     /// Sets an inline style on the element `path` names in each of `frames`; how many had it.
     pub fn set_style(&self, frames: Vec<u32>, path: Vec<u32>, property: String, value: String) -> u32 {
         self.engine.set_style(frames, path, property, value)
+    }
+
+    /// The element tree of the frame's page.
+    pub fn layers(&self, frame: u32) -> Result<Vec<LayerInfo>, StudioError> {
+        let layers = inspect::layers(&self.engine, frame).map_err(|message| StudioError::Engine { message })?;
+        Ok(layers.into_iter().map(|l| LayerInfo { path: l.path, depth: l.depth, tag: l.tag, id: l.id, classes: l.classes, text: l.text, children: l.children }).collect())
+    }
+
+    /// Changes when the frame's DOM or styles do.
+    pub fn generation(&self, frame: u32) -> Option<u64> {
+        inspect::generation(&self.engine, frame)
+    }
+
+    /// Border boxes (viewport CSS px) of many elements in one call.
+    pub fn rects(&self, frame: u32, paths: Vec<Vec<u32>>) -> Vec<Option<RectInfo>> {
+        match inspect::rects(&self.engine, frame, &paths) {
+            Ok(v) => v.into_iter().map(|r| r.map(ir)).collect(),
+            Err(_) => paths.iter().map(|_| None).collect(),
+        }
+    }
+
+    pub fn content_rect(&self, frame: u32, path: Vec<u32>) -> Option<RectInfo> {
+        inspect::content_box(&self.engine, frame, &path).ok().flatten().map(ir)
+    }
+
+    /// The deepest elements wholly inside the rectangle (viewport CSS px).
+    pub fn nodes_in_rect(&self, frame: u32, x: f64, y: f64, width: f64, height: f64) -> Vec<Vec<u32>> {
+        inspect::nodes_in_rect(&self.engine, frame, inspect::Rect { x, y, w: width, h: height }).unwrap_or_default()
+    }
+
+    pub fn inspect(&self, frame: u32, path: Vec<u32>) -> Result<InspectInfo, StudioError> {
+        let i = inspect::inspect(&self.engine, frame, &path).map_err(|message| StudioError::Engine { message })?;
+        Ok(InspectInfo {
+            tag: i.tag,
+            id: i.id,
+            classes: i.classes,
+            margin_box: ir(i.boxes.margin_box),
+            border_box: ir(i.boxes.border_box),
+            padding_box: ir(i.boxes.padding_box),
+            content_box: ir(i.boxes.content_box),
+            margin: sides(&i.boxes.margin),
+            border: sides(&i.boxes.border),
+            padding: sides(&i.boxes.padding),
+            computed: i.computed.into_iter().map(|c| ComputedInfo { group: c.group, name: c.name, value: c.value }).collect(),
+            rules: i
+                .rules
+                .into_iter()
+                .map(|r| RuleInfo {
+                    selector: r.selector,
+                    declarations: r.declarations.into_iter().map(|d| DeclarationInfo { name: d.name, value: d.value, important: d.important }).collect(),
+                    origin: r.origin,
+                    sheet: r.sheet,
+                    file: r.file,
+                    line: r.line,
+                    at: r.at,
+                })
+                .collect(),
+            components: i.component.chain,
+            source: i.component.source.as_ref().map(src),
+            source_inferred: i.component.inferred,
+            used_at: i.component.used_at.iter().map(|s| s.as_ref().map(src)).collect(),
+            scroll_x: i.scroll.0,
+            scroll_y: i.scroll.1,
+        })
     }
 
     pub fn eval(&self, frame: u32, source: String) -> Result<String, StudioError> {

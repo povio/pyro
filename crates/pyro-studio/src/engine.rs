@@ -97,6 +97,10 @@ enum Cmd {
     Rect(FrameId, Vec<u32>, Sender<Option<(f64, f64, f64, f64)>>),
     SetStyle { frames: Vec<FrameId>, path: Vec<u32>, property: String, value: String, reply: Sender<u32> },
     Eval(FrameId, String, Sender<Result<String, String>>),
+    /// A read-only script (inspection): paints what is pending first and causes no frame.
+    Query(FrameId, String, Sender<Result<String, String>>),
+    /// What a frame's render stamp is now: changes whenever its DOM or styles do.
+    Stamp(FrameId, Sender<Option<u64>>),
     Shutdown,
 }
 
@@ -177,6 +181,14 @@ impl Engine {
     /// Sets an inline style on the element `path` names in each of `frames`; how many had it.
     pub fn set_style(&self, frames: Vec<FrameId>, path: Vec<u32>, property: String, value: String) -> u32 {
         self.ask(|reply| Cmd::SetStyle { frames, path, property, value, reply }).unwrap_or(0)
+    }
+    /// Runs a read-only script in `frame` (see `inspect`): the result is its value as JSON.
+    pub fn query(&self, frame: FrameId, source: String) -> Result<String, String> {
+        self.ask(|r| Cmd::Query(frame, source, r)).unwrap_or_else(|| Err("the engine stopped".into()))
+    }
+    /// A number that changes whenever `frame`'s DOM or styles do (the render stamp).
+    pub fn generation(&self, frame: FrameId) -> Option<u64> {
+        self.ask(|r| Cmd::Stamp(frame, r)).flatten()
     }
     pub fn eval(&self, frame: FrameId, source: String) -> Result<String, String> {
         self.ask(|r| Cmd::Eval(frame, source, r)).unwrap_or_else(|| Err("the engine stopped".into()))
@@ -301,7 +313,7 @@ impl State {
     fn command(&mut self, cmd: Cmd) {
         // A question about the layout syncs it, and a paint that finds the layout already synced
         // repaints the whole viewport: paint what an earlier command changed first.
-        if matches!(cmd, Cmd::HitTest(..) | Cmd::Rect(..)) && self.frames.iter().any(|f| f.cause.is_some()) {
+        if matches!(cmd, Cmd::HitTest(..) | Cmd::Rect(..) | Cmd::Query(..)) && self.frames.iter().any(|f| f.cause.is_some()) {
             self.render();
         }
         match cmd {
@@ -370,6 +382,15 @@ impl State {
                 let r = self.eval(id, &source);
                 self.caused(id);
                 let _ = reply.send(r);
+            }
+            Cmd::Query(id, source, reply) => {
+                let _ = reply.send(self.eval(id, &source));
+            }
+            Cmd::Stamp(id, reply) => {
+                let _ = reply.send(self.dom(id).map(|dom| {
+                    let (a, b, c) = dom.render_stamp();
+                    a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ c.rotate_left(17)
+                }));
             }
             Cmd::Shutdown => {}
         }
