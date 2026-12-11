@@ -78,7 +78,7 @@ pub struct CustomDefinitionOwner {
 
 #[derive(Debug)]
 pub struct DocumentData {
-    pub(crate) has_global_registry: bool,
+    pub has_global_registry: bool,
     pub(crate) preferred_sheet_name: Option<Box<str>>,
     pub raster_budget: pyro_raster::PageRasters,
     pub kind: DocumentKind,

@@ -674,8 +674,32 @@ fn is_revoked_proxy(s: &Scope<'_>, value: Value<'_>) -> bool {
     is_array.and_then(|f| f.as_object()).is_some_and(|f| f.call(None, &[s.rehome(value)]).is_err())
 }
 
+fn target_is_fully_active(page: &PageDom, target: TargetKey) -> bool {
+    if matches!(target, TargetKey::Node(_)) {
+        let doc_info = {
+            let dom = page.dom.borrow();
+            dom.key_node(target)
+                .and_then(|id| dom.node_document(id).ok())
+                .filter(|&doc| doc != page.document())
+                .and_then(|doc| dom.document_data(doc).ok().map(|d| (doc, d.has_global_registry, d.active)))
+        };
+        if let Some((doc, true, active)) = doc_info {
+            if let Some(owner) = page.hooks().and_then(|h| h.frame_tree().into_iter().find(|p| p.document() == doc)) {
+                return owner.is_fully_active();
+            }
+            return !page.is_fully_active() && active;
+        }
+    }
+    page.is_fully_active()
+}
+
 impl ListenerInvoker for Invoker<'_> {
-    fn invoke(&mut self, callback: ListenerHandle, current: TargetKey, _target: TargetKey) {
+    fn invoke(&mut self, callback: ListenerHandle, current: TargetKey, target: TargetKey) {
+        // DOM "inner invoke": skip listeners when the event target's relevant
+        // global object's associated Document is not fully active.
+        if !target_is_fully_active(self.page, target) {
+            return;
+        }
         // The relatedTarget as this invocation target sees it (DOM "invoke").
         self.event.fields.borrow_mut().related_target = self.event.state.borrow().related_target;
         let realm_id = RealmId((callback.0 >> 32) as u32);
@@ -806,8 +830,8 @@ impl ListenerInvoker for Invoker<'_> {
                     Some(h) if is_revoked_proxy(call_s, handle_fn) => {
                         let _ = h;
                         return Err(JsError::thrown(pyro_js::Persistent::new(
-                            &s,
-                            JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()).to_value(&s),
+                            cs,
+                            JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()).to_value(cs),
                         )));
                     }
                     Some(h) => {
@@ -815,8 +839,8 @@ impl ListenerInvoker for Invoker<'_> {
                     }
                     None => {
                         return Err(JsError::thrown(pyro_js::Persistent::new(
-                            &s,
-                            JsError::Type("The provided callback is not a function.".into()).to_value(&s),
+                            cs,
+                            JsError::Type("The provided callback is not a function.".into()).to_value(cs),
                         )));
                     }
                 }

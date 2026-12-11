@@ -6209,7 +6209,7 @@ pub(crate) fn create_event<'s>(s: &Scope<'s>, page: &Rc<PageDom>, iface: &str) -
         "deviceorientationevent" => EventInterface::DeviceOrientationEvent,
         "storageevent" => EventInterface::StorageEvent,
         "textevent" => EventInterface::TextEvent,
-        "touchevent" => EventInterface::TouchEvent,
+        "touchevent" if page.max_touch_points() > 0 => EventInterface::TouchEvent,
         _ => return Err(JsError::dom("NotSupportedError", format!("The provided event type ('{iface}') is invalid."))),
     };
     let core = EventCore::new(page, i, "", false, false, false);
