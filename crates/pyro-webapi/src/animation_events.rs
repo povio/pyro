@@ -84,9 +84,6 @@ pub(crate) struct Timeline {
     /// next rendering update snapshots its timeline (WPT scroll-animations `scroll-timeline-inactive`,
     /// `view-timeline-used-values`).
     pub(crate) snapshotted: Cell<bool>,
-    /// pyro: last sampled scroll-driven timeline progress [0, 1] for preserving time on
-    /// timeline switch or pause.
-    last_driven_progress: Cell<Option<f64>>,
     /// Last known local time (ms) for computing `elapsedTime` on cancel events.
     last_local_ms: Option<f64>,
     /// Whether a cancel event has already been dispatched for the current idle transition.
@@ -147,9 +144,6 @@ impl Timeline {
     }
     pub(crate) fn pseudo(&self) -> Option<PseudoElement> {
         self.pseudo
-    }
-    pub(crate) fn paused_at(&self) -> Option<f64> {
-        self.paused_at
     }
     pub(crate) fn name(&self) -> &str {
         &self.name
@@ -920,57 +914,25 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 // running again goes on from there, and its events follow
                 // (unless script controls it: then its object's state does).
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
-                let was_driven = known.driven;
                 known.driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
                 known.timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
-                if was_driven != known.driven {
-                    changed = true;
-                }
-                if was_driven && !known.driven {
-                    if let Some(p) = known.last_driven_progress.get() {
-                        let active = if known.duration_ms == 0.0 || known.iterations == 0.0 {
-                            0.0
-                        } else {
-                            known.duration_ms * known.iterations
-                        };
-                        let end = (known.delay_ms + active).max(0.0);
-                        let ct = p * end;
-                        if known.paused_at.is_some() {
-                            known.paused_at = Some(ct);
-                        } else {
-                            known.start_ms = now_ms - ct;
-                        }
-                    }
-                    let (local, held) = (known.local_ms(now_ms), known.paused_at.is_some());
-                    plan_animation(&mut known, local, 1.0, held, false, &mut planned);
-                }
-                let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
-                let is_named = text.as_ref().is_some_and(|(n, _, _)| n.starts_with("--"));
-                if text != known.timeline_text {
-                    known.timeline_text = text;
-                    changed = true;
-                    if scripted_ids.contains(&known.id) || state.listed.get() {
+                if scripted_ids.contains(&known.id) || state.listed.get() {
+                    let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
+                    if text != known.timeline_text {
+                        known.timeline_text = text;
+                        changed = true;
                         scripted_changed = true;
                     }
-                } else if is_named && (scripted_ids.contains(&known.id) || state.listed.get()) {
-                    changed = true;
-                    scripted_changed = true;
                 }
                 let timing = known.timing.as_mut().unwrap();
                 if timing.style != animation.style {
                     let replan = match (known.paused_at, animation.style.paused) {
                         (None, true) => {
-                            known.paused_at = Some(if known.driven {
-                                known.last_driven_progress.get().unwrap_or(0.0)
-                            } else {
-                                now_ms - known.start_ms
-                            });
+                            known.paused_at = Some(now_ms - known.start_ms);
                             true
                         }
                         (Some(held), false) => {
-                            if !known.driven {
-                                known.start_ms = now_ms - held;
-                            }
+                            known.start_ms = now_ms - held;
                             known.paused_at = None;
                             true
                         }
@@ -1009,7 +971,6 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 driven: timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index),
                 timeline_none: timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index),
                 snapshotted: Cell::new(false),
-                last_driven_progress: Cell::new(None),
                 last_local_ms: None,
                 canceled: false,
                 pending_script: None,
@@ -1283,41 +1244,20 @@ fn snapshot_driven(page: &Rc<PageDom>) {
         if !t.driven || !t.live.get() {
             continue;
         }
-        let (resolved, progress_now) = match t.timeline_text.as_ref() {
+        let resolved = match t.timeline_text.as_ref() {
             Some((name, _, _)) if name.starts_with("--") => {
                 let pcode = match t.pseudo {
                     Some(PseudoElement::Before) => 2,
                     Some(PseudoElement::After) => 3,
                     _ => 0,
                 };
-                if let (Some(d), Some(l)) = (dom.as_ref(), layout.as_ref()) {
-                    l.push_scroll_if_due(page.timeline_now_ms());
+                dom.as_ref().zip(layout.as_ref()).is_some_and(|(d, l)| {
                     let _ = l.synced_geometry_source(d);
-                    if let Some((node_key, axis, is_scroll, _, _)) = l.style().named_timeline(t.el(), pcode, name) {
-                        let node = pyro_dom::geometry::node_of(d, node_key);
-                        let (src, subj, sp) = if is_scroll { (node, None, 0) } else { (None, node, 0) };
-                        let p = l.style().timeline_state(src, subj, sp, axis, [(0, 0.0), (0, 0.0)]).and_then(|(offset, start, end, _)| {
-                            if end > start {
-                                Some(((offset - start) / (end - start)).clamp(0.0, 1.0))
-                            } else if !is_scroll {
-                                Some(if offset >= end { 1.0 } else { 0.0 })
-                            } else {
-                                None
-                            }
-                        });
-                        (true, p)
-                    } else {
-                        (false, None)
-                    }
-                } else {
-                    (false, None)
-                }
+                    l.style().named_timeline(t.el(), pcode, name).is_some()
+                })
             }
-            _ => (true, None),
+            _ => true,
         };
-        if let Some(p) = progress_now {
-            t.last_driven_progress.set(Some(p));
-        }
         if !resolved {
             t.snapshotted.set(false);
         } else if !t.snapshotted.replace(true) {
@@ -2783,7 +2723,6 @@ fn start_transitions_of(
                 driven: false,
                 timeline_none: false,
                 snapshotted: Cell::new(true),
-                last_driven_progress: Cell::new(None),
                 last_local_ms: Some(0.0),
                 canceled: false,
                 pending_script: None,

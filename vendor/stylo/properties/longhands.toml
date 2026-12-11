@@ -4023,7 +4023,6 @@ initial = "computed::Length::zero()"
 struct = "margin"
 logical_group = "scroll-margin"
 gecko_ffi_name = "mScrollMargin.0"
-aliases = ["scroll-snap-margin-top"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
 affects = ""
 
@@ -4033,7 +4032,6 @@ initial = "computed::Length::zero()"
 struct = "margin"
 logical_group = "scroll-margin"
 gecko_ffi_name = "mScrollMargin.1"
-aliases = ["scroll-snap-margin-right"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
 affects = ""
 
@@ -4043,7 +4041,6 @@ initial = "computed::Length::zero()"
 struct = "margin"
 logical_group = "scroll-margin"
 gecko_ffi_name = "mScrollMargin.2"
-aliases = ["scroll-snap-margin-bottom"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
 affects = ""
 
@@ -4053,7 +4050,6 @@ initial = "computed::Length::zero()"
 struct = "margin"
 logical_group = "scroll-margin"
 gecko_ffi_name = "mScrollMargin.3"
-aliases = ["scroll-snap-margin-left"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
 affects = ""
 

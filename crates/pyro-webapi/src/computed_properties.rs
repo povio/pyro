@@ -534,8 +534,6 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "mask-mode",
     "mask-origin",
     "mask-position",
-    "mask-position-x",
-    "mask-position-y",
     "mask-repeat",
     "mask-size",
     "mask-type",
@@ -848,15 +846,10 @@ pub(crate) const EPUB_ALIASES: &[(&str, &str)] = &[
     ("fontWidth", "font-width"),
     ("font-width", "font-width"),
     ("scrollSnapMargin", "scroll-margin"),
-    ("scroll-snap-margin", "scroll-margin"),
     ("scrollSnapMarginBottom", "scroll-margin-bottom"),
-    ("scroll-snap-margin-bottom", "scroll-margin-bottom"),
     ("scrollSnapMarginLeft", "scroll-margin-left"),
-    ("scroll-snap-margin-left", "scroll-margin-left"),
     ("scrollSnapMarginRight", "scroll-margin-right"),
-    ("scroll-snap-margin-right", "scroll-margin-right"),
     ("scrollSnapMarginTop", "scroll-margin-top"),
-    ("scroll-snap-margin-top", "scroll-margin-top"),
 ];
 
 #[cfg(test)]

@@ -1107,8 +1107,14 @@ fn expose_on_style_properties_prototype(property: &str) -> bool {
     pyro_dom::stylo::is_property(property)
         && !matches!(
             property,
-            "page-orientation"
+            "size"
+                | "page-orientation"
                 | "font-width"
+                | "scroll-snap-margin"
+                | "scroll-snap-margin-top"
+                | "scroll-snap-margin-right"
+                | "scroll-snap-margin-bottom"
+                | "scroll-snap-margin-left"
                 | "max-size"
                 | "min-size"
                 | "-webkit-font-smoothing"

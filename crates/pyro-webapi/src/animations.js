@@ -2582,6 +2582,7 @@
           throw invalidState('Target element is not rendered.');
         }
       }
+      if (a.cssOwner || a.css !== undefined) native.flushPlayback();
       // Flush any pending style changes before temporarily adjusting the animation stack, so
       // style change events (transitions) observe the pre-commit styles cleanly.
       const cs = computedStyle(target);
@@ -2592,7 +2593,6 @@
         dir = cs.direction || 'ltr';
         apply(computedGetPropertyValue, cs, ['display']);
       } catch {}
-      native.flushPlayback();
       // Temporarily suppress animations higher in composite order than `a`, and allow endpoint
       // fills at [beforeActive, activeAfter] boundaries on animations up to `a` so the engine's
       // computed style gives the exact composited & resolved value up to `a`.
@@ -3578,25 +3578,6 @@
       }
     }
     const scrollDriven = timelineText !== null && timelineText !== undefined;
-    // Update timing properties before switching timelines so endOf(a) reflects the new duration
-    // when converting progress-based current time to a time-based timeline.
-    if (a.effect && !ov.has('effect')) {
-      const want = {
-        delay, iterations, direction, fill,
-        duration: scrollDriven && duration === 0 ? 'auto' : duration,
-      };
-      let changed = false;
-      for (const f of Object.keys(want)) {
-        if (ov.has('timing:' + f) || a.effect.timing[f] === want[f]) continue;
-        a.effect.timing = { ...a.effect.timing, [f]: want[f] };
-        changed = true;
-      }
-      if (composition && COMPOSITES.includes(composition) && !ov.has('composite') && a.effect.composite !== composition) {
-        a.effect.composite = composition;
-        changed = true;
-      }
-      if (changed) timingChanged(a);
-    }
     // The timeline (Web Animations 2, "setting the timeline of an animation").
     const key = scrollDriven ? timelineText[0] : null;
     if (key !== a.cssTimelineKey && !ov.has('timeline')) {
@@ -3612,15 +3593,7 @@
     } else if (scrollDriven && a.scrollDriven) {
       if (key && key.startsWith('--') && !ov.has('timeline')) {
         const next = cssTimeline(key, target, pseudo);
-        if (next !== a.timeline) {
-          setTimelineOf(a, next);
-          if (next === null) {
-            a.startTime = null;
-            a.holdTime = null;
-            track(a);
-            updateFinished(a, false, false);
-          }
-        }
+        if (next !== a.timeline) setTimelineOf(a, next);
       }
       // A new `animation-range`.
       let moved = false;
@@ -3631,6 +3604,24 @@
         if (JSON.stringify(r) !== JSON.stringify(a[k])) { a[k] = r; moved = true; }
       }
       if (moved) rangeChanged(a);
+    }
+    // The timing properties.
+    if (a.effect && !ov.has('effect')) {
+      const want = {
+        delay, iterations, direction, fill,
+        duration: a.scrollDriven && duration === 0 ? 'auto' : duration,
+      };
+      let changed = false;
+      for (const f of Object.keys(want)) {
+        if (ov.has('timing:' + f) || a.effect.timing[f] === want[f]) continue;
+        a.effect.timing = { ...a.effect.timing, [f]: want[f] };
+        changed = true;
+      }
+      if (composition && COMPOSITES.includes(composition) && !ov.has('composite') && a.effect.composite !== composition) {
+        a.effect.composite = composition;
+        changed = true;
+      }
+      if (changed) timingChanged(a);
     }
     // `animation-play-state`: the engine's run times one CSS controls alone; script's (or a
     // progress-based one) is paused or played.

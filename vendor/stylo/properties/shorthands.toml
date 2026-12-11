@@ -95,7 +95,6 @@ kind = "two_properties"
 
 [scroll-margin]
 sub_properties = ["scroll-margin-top", "scroll-margin-right", "scroll-margin-bottom", "scroll-margin-left"]
-aliases = ["scroll-snap-margin"]
 spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin"
 kind = "four_sides"
 

@@ -9279,6 +9279,12 @@ impl Layout {
         if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) || !dom.in_flat_tree(el) {
             return String::new();
         }
+        if *pseudo == style::selector_parser::PseudoElement::PickerSelect
+            && dom.element(el).is_ok_and(|e| e.is_html() && e.name.local == local_name!("select"))
+            && !dom.is_select_dropdown_box(el)
+        {
+            return String::new();
+        }
         if pseudo.is_scroll_marker()
             || *pseudo == style::selector_parser::PseudoElement::ScrollMarkerGroup
             || pseudo.is_scroll_button()

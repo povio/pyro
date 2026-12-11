@@ -1022,36 +1022,6 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             if !t.snapshotted.get() {
                 continue;
             }
-            if let Some(held_p) = t.paused_at() {
-                let mut held_timing = own_timing.clone();
-                if t.timing().is_some_and(|timing| timing.duration_auto) {
-                    held_timing.duration = 100.0;
-                    held_timing.delay = 0.0;
-                }
-                let active = if held_timing.duration == 0.0 || held_timing.iterations == 0.0 {
-                    0.0
-                } else {
-                    held_timing.duration * held_timing.iterations
-                };
-                let end = (held_timing.delay + active).max(0.0);
-                if let Some(p) = progress(&held_timing, held_p * end, 1.0) {
-                    let effect = Effect {
-                        keyframes: Keyframes::Css {
-                            name: Arc::from(t.name()),
-                            easing: style.easing.as_deref().map(Arc::from),
-                            composite: Composite::parse(&style.composition).unwrap_or_default(),
-                        },
-                        progress: p.progress,
-                        before: p.before,
-                        easing: None,
-                        composite: Composite::Replace,
-                        iteration_accumulate: 0,
-                        timeline: None,
-                    };
-                    visit(t.el(), level, effect);
-                }
-                continue;
-            }
             let effect = Effect {
                 keyframes: Keyframes::Css {
                     name: Arc::from(t.name()),
