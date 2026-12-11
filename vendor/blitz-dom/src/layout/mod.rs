@@ -5074,22 +5074,12 @@ impl LayoutPassState<'_> {
             let box_style = styles.get_box();
             box_style.display.outside() == DisplayOutside::Block
                 && matches!(box_style.display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
-                && !box_style.position.is_absolutely_positioned()
-                && box_style.float == style::computed_values::float::T::None
         });
-        let root_block_auto = root.primary_styles().is_some_and(|s| block_size_is_auto(&s));
         if !fills(node) || (is_body && !root_flow_container) {
             return None;
         }
         let width = parent_size.width;
-        let mut height = parent_size.height?;
-        if is_body && root_block_auto {
-            let html = self.child_layout_style(root);
-            let margin = html.margin().resolve_or_zero(width, resolve_calc_value);
-            let padding = html.padding().resolve_or_zero(width, resolve_calc_value);
-            let border = html.border().resolve_or_zero(width, resolve_calc_value);
-            height -= margin.top + margin.bottom + padding.top + padding.bottom + border.top + border.bottom;
-        }
+        let height = parent_size.height?;
         let style = self.child_layout_style(node);
         let mut margin = style.margin().resolve_or_zero(width, resolve_calc_value);
         // pyro: the body's top margin as it collapsed with its first child's (Chrome: a `<p>`'s

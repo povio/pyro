@@ -2921,7 +2921,16 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     width: true,
                     height: item.max_size_calculation.height.is_none() || !item.size_style.height.is_auto() || item.size.height.is_some(),
                 },
-                parent_size,
+                parent_size: if container_stretch_resolution_height.is_none()
+                    && container_percentage_resolution_height.is_some()
+                    && !item.size_style.height.is_auto()
+                    && item.size_style.height.into_raw().tag() != crate::style::CompactLength::PERCENT_TAG
+                    && item.size_style.height.into_raw().tag() != crate::style::CompactLength::STRETCH_TAG
+                {
+                    Size { width: parent_size.width, height: None }
+                } else {
+                    parent_size
+                },
                 available_space: available_space.map_width(|_| AvailableSpace::Definite(stretch_width)),
                 vertical_margins_are_collapsible: if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
                 extra_padding: Rect::ZERO,
