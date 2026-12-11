@@ -3272,7 +3272,7 @@ impl Renderer {
         let mut timings = Timings::default();
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let vp_changed = update_mirror_viewport(m, viewport);
-        let mut fast_style_tracked: Option<(u64, Vec<blitz_dom::NodeId>, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
+        let mut fast_style_tracked: Option<(u64, Vec<blitz_dom::NodeId>, DirtyTrackedStyles)> = None;
         if !vp_changed
             && style_only
             && m.live_fb_meta.is_some()
@@ -6036,7 +6036,7 @@ impl Renderer {
         let tracked_styles = if !already_style_synced {
             collect_dirty_tracked_styles(&m.doc, &mutated_els)
         } else {
-            Vec::new()
+            DirtyTrackedStyles::default()
         };
         let pre_restyles = blitz_restyles();
         if !already_style_synced {
@@ -8433,7 +8433,32 @@ fn style_is_dirty_safe(style: &style::properties::ComputedValues, is_target: boo
 }
 
 /// Captures `(node_id, style_ptr, had_bg_image)` for every node in `mutated_els`'s subtrees.
-fn collect_dirty_tracked_styles(
+/// The styles a dirty tile's safety is judged by, as they were before its changes applied.
+#[derive(Default)]
+struct DirtyTrackedStyles {
+    /// `(node, style, had a background image)` of the mutated elements and their descendants.
+    subtree: Vec<(blitz_dom::NodeId, usize, bool)>,
+    /// `(node, style)` of the mutated elements' ancestors: the style traversal visits them on
+    /// its way down, and must leave them as they were.
+    ancestors: Vec<(blitz_dom::NodeId, usize)>,
+}
+
+fn collect_dirty_tracked_styles(doc: &blitz_dom::BaseDocument, mutated_els: &[blitz_dom::NodeId]) -> DirtyTrackedStyles {
+    let mut ancestors: Vec<(blitz_dom::NodeId, usize)> = Vec::new();
+    for &el_id in mutated_els {
+        let mut cur = doc.get_node(el_id).and_then(|n| n.parent);
+        while let Some(id) = cur {
+            let Some(node) = doc.get_node(id) else { break };
+            if node.element_data().is_some() && !mutated_els.contains(&id) && !ancestors.iter().any(|&(a, _)| a == id) {
+                ancestors.push((id, node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize)));
+            }
+            cur = node.parent;
+        }
+    }
+    DirtyTrackedStyles { subtree: collect_dirty_subtree_styles(doc, mutated_els), ancestors }
+}
+
+fn collect_dirty_subtree_styles(
     doc: &blitz_dom::BaseDocument,
     mutated_els: &[blitz_dom::NodeId],
 ) -> Vec<(blitz_dom::NodeId, usize, bool)> {
@@ -8468,19 +8493,39 @@ fn collect_dirty_tracked_styles(
 /// ancestor selector invalidated an untracked node outside the dirty region).
 fn fast_subtree_styles_safe(
     doc: &blitz_dom::BaseDocument,
-    tracked_styles: &[(blitz_dom::NodeId, usize, bool)],
+    tracked_styles: &DirtyTrackedStyles,
     mutated_els: &[blitz_dom::NodeId],
     restyle_delta: u64,
 ) -> bool {
     if mutated_els.is_empty() {
         return restyle_delta == 0;
     }
+    // The traversal's way down to the mutated elements: visited, and styled as before. An
+    // ancestor outside the subtree that is not a tile's to repaint has no slack: one whose
+    // style changed (a `:has()` rule) refuses the tile, and any node visited beyond these and
+    // the subtree's own (a sibling, a popover) exceeds the count below.
     let mut known_inside_styled = 0u64;
-    for &(nid, old_ptr, had_bg) in tracked_styles {
+    for &(nid, old_ptr) in &tracked_styles.ancestors {
+        if tracked_styles.subtree.iter().any(|&(id, ..)| id == nid) {
+            continue;
+        }
+        let Some(node) = doc.get_node(nid) else {
+            return false;
+        };
+        if node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize) != old_ptr {
+            return false;
+        }
+        known_inside_styled += 1;
+    }
+    for &(nid, old_ptr, had_bg) in &tracked_styles.subtree {
         let Some(node) = doc.get_node(nid) else {
             return false;
         };
         let Some(style) = node.primary_styles() else {
+            // A node that has no style of its own, before and after (a text node).
+            if old_ptr == 0 && node.element_data().is_none() {
+                continue;
+            }
             return false;
         };
         if !style_is_dirty_safe(&style, mutated_els.contains(&nid)) {

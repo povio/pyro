@@ -466,7 +466,7 @@ impl State {
             let visited = self.thread.browser.visited_urls(page);
             let f = &mut self.frames[i];
             let t0 = Instant::now();
-            let paint = pyro_layout::paint_viewport_capture(&dom.dom.borrow(), &dom.layout(), None, &visited);
+            let paint = pyro_layout::paint_viewport_capture(&dom.dom.borrow(), &dom.layout(), None, &visited, dom.document_now_ms());
             let paint_ms = ms(t0);
             let now = look(&dom);
             match paint {
