@@ -1,5 +1,7 @@
 import SwiftUI
 
+enum ChatLane: String, CaseIterable, Identifiable { case agents = "Agent threads", timeline = "Card timeline"; var id: String { rawValue } }
+
 enum Recipient: String, CaseIterable, Identifiable {
     case local = "Local agent", robodev = "Robodev agent", comment = "Comment on the card"
     var id: String { rawValue }
@@ -14,7 +16,8 @@ struct ChatTab: View {
     let card: J
     @ObservedObject private var ai: AssistantModel
     @State private var text = ""
-    @State private var to: Recipient = .local
+    @State private var to: Recipient = .robodev
+    @State private var lane: ChatLane = .agents
     @State private var provider: ProviderKind = .claudeCode
     @State private var feedback = ""
     @State private var asking = false
@@ -27,12 +30,32 @@ struct ChatTab: View {
 
     /// Work without a Boards card talks to local agents only.
     private var hasCard: Bool { boards.hasCard(key) }
-    private var recipients: [Recipient] { hasCard ? Recipient.allCases : [.local] }
+    /// The local agent is the Agent threads lane now; this composer writes to the card's other readers.
+    private var recipients: [Recipient] { [.robodev, .comment] }
     private var waiting: [String] { card["waiting"].a.map(\.s) }
     private var agentStatus: String { card["agent"]["status"].s }
     private var signature: String { ai.threads.map { "\($0.id)\($0.messages.count)\($0.status)" }.joined() }
 
     var body: some View {
+        VStack(spacing: 0) {
+            if hasCard {
+                HStack(spacing: 2) {
+                    ForEach(ChatLane.allCases) { l in
+                        Button { lane = l } label: {
+                            Text(l.rawValue).font(.system(size: 12, weight: .medium)).padding(.horizontal, 10).padding(.vertical, 4)
+                                .foregroundStyle(lane == l ? T.ink : T.muted).background(RoundedRectangle(cornerRadius: 6).fill(lane == l ? T.press : Color.clear))
+                        }.buttonStyle(.plain)
+                    }
+                    Spacer()
+                    PendingBadge(model: model, threads: model.threads)
+                }.padding(.horizontal, 12).padding(.vertical, 6)
+                Divider().overlay(T.line)
+            }
+            if !hasCard || lane == .agents { ThreadsPane(model: model, threads: model.threads, workspace: boards.workspace(of: key)) } else { timelineLane }
+        }
+    }
+
+    private var timelineLane: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {

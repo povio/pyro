@@ -4,6 +4,8 @@ import SwiftUI
 struct OverviewView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var boards: BoardsModel
+    /// Redraws the list when a thread's request opens or closes.
+    @State private var threadTick = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -11,6 +13,7 @@ struct OverviewView: View {
             if boards.signedIn && boards.isLinked { content } else { localContent }
         }
         .task(id: model.projectId) { await boards.load() }
+        .onReceive(model.threads.$waiting) { _ in threadTick += 1 }
         .onChange(of: workspaceSignature(model.list)) { _, _ in Task { await boards.loadLocal() } }
         .onChange(of: model.assistant.approvals.count) { _, _ in Task { await boards.loadLocal() } }
         .sheet(isPresented: $boards.linkSheet) { BoardsConnectSheet(boards: boards) }
@@ -20,11 +23,18 @@ struct OverviewView: View {
     private var localWaiting: [J] { boards.local["waiting"].a.map { w in J(["kind": w["kind"].s, "text": w["text"].s, "workspace": w["workspace"].s, "approval": w["approval"].opt as Any, "local": true]) } }
 
     /// Overview without Boards: the workspaces and what waits for the person. A quiet row offers Boards; nothing is gated on it.
+    /// Requests agent threads of this project wait on (the new runner), as rows of "Waiting for you".
+    private var threadWaiting: [J] {
+        model.threads.waiting.filter { $0["project"].s == model.projectId }.map { w in
+            J(["kind": "thread_request", "text": "\(w["title"].s): \(w["summary"].s)", "thread": w["thread"].s, "workspace": w["workspace_name"].s])
+        }
+    }
+
     @ViewBuilder private var localContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ConnectBoardsRow(boards: boards)
-                WaitingSection(model: model, boards: boards, waiting: localWaiting)
+                WaitingSection(model: model, boards: boards, waiting: localWaiting + threadWaiting)
                 workRows(localRows, title: "Work")
             }
             .padding(20).frame(maxWidth: 1100, alignment: .leading).frame(maxWidth: .infinity)
@@ -51,7 +61,7 @@ struct OverviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let e = boards.error { Text(e).font(T.sm).foregroundStyle(T.badInk) }
-                WaitingSection(model: model, boards: boards, waiting: waiting + localWaiting.filter { $0["kind"].s == "agent_approval" })
+                WaitingSection(model: model, boards: boards, waiting: waiting + localWaiting.filter { $0["kind"].s == "agent_approval" } + threadWaiting)
                 let groups = boards.overview["groups"].a
                 ForEach(groups.isEmpty ? [J(["name": "All cards", "cards": cards.map { $0["key"].s }])] : groups, id: \.id) { g in
                     let keys = g["cards"].a.map(\.s)
@@ -160,6 +170,7 @@ func waitingLabel(_ kind: String) -> (icon: String, tone: Tone, action: String) 
     case "conflicts": ("exclamationmark.triangle", .bad, "Resolve")
     case "variant_to_keep": ("square.on.square", .info, "Choose")
     case "agent_approval": ("hand.raised", .accent, "Approve")
+    case "thread_request": ("bubble.left.and.text.bubble.right", .accent, "Answer")
     default: ("circle", .neutral, "Open")
     }
 }
@@ -190,6 +201,7 @@ struct WaitingSection: View {
     }
 
     private func act(_ w: J) async {
+        if w["kind"].s == "thread_request" { await model.threads.open(thread: w["thread"].s); return }
         if w["kind"].s == "agent_approval" {
             if let id = w["approval"].opt, let a = model.assistant.approvals.first(where: { $0.id == id }) { model.assistant.approve(a) }
             return

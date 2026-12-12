@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds once, prepares every fixture in a fresh temp folder, runs all 16 scripted modes and prints a table.
+# Builds once, prepares every fixture in a fresh temp folder, runs all 17 scripted modes and prints a table.
 # Usage: run-tests.sh [--no-build] [--keep] [mode ...]      e.g.  run-tests.sh --selftest --edittest
 #   env: BIN=<binary> (skip the build and run this one, e.g. the one inside the .app)  TIMEOUT=<seconds per mode, default 300>
 #        PROFILE=<cargo profile>  KEEP=1 (keep the run folder)
@@ -25,7 +25,7 @@ for a in "$@"; do
     *) MODES+=("$a") ;;
   esac
 done
-ALL=(selftest inspecttest edittest shelltest writetest assistanttest statestest structuretest flowstest inputtest boardstest localbuildtest e2etest demotest backendtest tourtest)
+ALL=(selftest inspecttest edittest shelltest writetest assistanttest statestest structuretest flowstest inputtest boardstest localbuildtest threadstest e2etest demotest backendtest tourtest)
 [ ${#MODES[@]} -gt 0 ] || MODES=("${ALL[@]}")
 
 if [ -z "${BIN:-}" ]; then
@@ -93,6 +93,7 @@ args_for() {
     e2etest) echo "--e2etest $RUN/e2e" ;;
     demotest) echo "--demotest $RUN/demo" ;;
     localbuildtest) mkrepo "$RUN/localbuild" && echo "--localbuildtest $RUN/localbuild/repo --data-dir $RUN/localbuild/data --screenshot $STUDIO_SHOTS/localbuild" ;;
+    threadstest) mkrepo "$RUN/threads" && echo "--threadstest $RUN/threads/repo --data-dir $RUN/threads/data --screenshot $STUDIO_SHOTS/threads" ;;
     boardstest) echo "--boardstest $RUN/boards --screenshot $STUDIO_SHOTS/boards" ;;
     tourtest) mkrepo "$RUN/tour" && echo "--tourtest $RUN/tour/repo --data-dir $RUN/tour/data --screenshot $STUDIO_SHOTS/tour" ;;
     backendtest) echo "--backendtest $RUN/backend --screenshot $STUDIO_SHOTS/backend" ;;

@@ -22,6 +22,7 @@ struct Launch {
     var backendtest: String?
     var tourtest: String?
     var localbuildtest: String?
+    var threadstest: String?
     var dataDir: String?
     var screenshot: String?
 
@@ -37,6 +38,7 @@ struct Launch {
             case "--boardstest": boardstest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--backendtest": backendtest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--localbuildtest": localbuildtest = i + 1 < args.count ? args[i + 1] : nil; i += 1
+            case "--threadstest": threadstest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--tourtest": tourtest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
@@ -81,6 +83,9 @@ struct ShellHost: View {
         // The scripted modes never read the saved Boards sign-in: no Boards call can reach the real service from a test.
         if launch.shelltest != nil || launch.tourtest != nil || launch.localbuildtest != nil || launch.assistanttest != nil || launch.backendtest != nil { setenv("PYRO_STUDIO_NO_BOARDS", "1", 1) }
         if launch.localbuildtest != nil { _ = AssistantTest.prepareEnvironment() }
+        // Agent threads exist in every mode; a scripted mode never reaches a real agent (threadstest has its own scenario).
+        if launch.threadstest != nil { setenv("PYRO_STUDIO_NO_BOARDS", "1", 1); _ = AssistantTest.prepareEnvironment(); ThreadsTest.prepare() }
+        else if launch.shelltest != nil || launch.tourtest != nil || launch.localbuildtest != nil || launch.assistanttest != nil || launch.backendtest != nil || launch.boardstest != nil { ThreadsTest.noRealAgents() }
         if launch.shelltest != nil { ShellTest.prepareGh() }
         if launch.assistanttest != nil { _ = AssistantTest.prepareEnvironment() }
         if let d = launch.boardstest { _ = AssistantTest.prepareEnvironment(); _ = BoardsTest.prepare(dir: d) }
@@ -96,6 +101,7 @@ struct ShellHost: View {
                 if let repo = launch.assistanttest { await AssistantTest(model: model, repo: repo, screenshot: launch.screenshot).run() }
                 if let d = launch.boardstest { await BoardsTest(model: model, dir: d, screenshot: launch.screenshot).run() }
                 if let d = launch.backendtest { await BackendTest(model: model, dir: d, screenshot: launch.screenshot).run() }
+                if let repo = launch.threadstest { await ThreadsTest(model: model, repo: repo, shots: launch.screenshot).run() }
                 if let repo = launch.localbuildtest { await LocalBuildTest(model: model, repo: repo, shots: launch.screenshot).run() }
                 if let repo = launch.tourtest { await TourTest(model: model, repo: repo, shots: launch.screenshot ?? shotPath("tour")).run() }
                 if let repo = launch.shelltest { await ShellTest(model: model, repo: repo, screenshot: launch.screenshot).run() }

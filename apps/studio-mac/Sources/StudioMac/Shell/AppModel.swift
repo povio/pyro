@@ -117,6 +117,8 @@ final class AppModel: ObservableObject {
     @Published var design: StudioModel?
     private var designKey: String?
     lazy var assistant: AssistantModel = AssistantModel(app: self)
+    /// Agent threads (the new runner of Build's chat); the Cmd K assistant and variants still use `assistant`.
+    lazy var threads: ThreadsModel = ThreadsModel(app: self)
     private var designSub: AnyCancellable?
     private var listener: Listener?
     private var timers: [Timer] = []

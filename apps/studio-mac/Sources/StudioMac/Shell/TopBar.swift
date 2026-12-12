@@ -61,6 +61,7 @@ struct TopBar: View {
             Button { model.assistant.spotlight = true } label: {
                 if level >= 2 { Image(systemName: "sparkles") } else { Label("\u{2318}K", systemImage: "sparkles") }
             }.buttonStyle(.shellSmall).help("Ask the assistant (\u{2318}K)")
+            PendingBadge(model: model, threads: model.threads)
             Button { model.assistant.panelOpen.toggle() } label: { Image(systemName: "sidebar.right") }.buttonStyle(.shellGhost).help("Threads")
             if let w = model.current {
                 DevChip(model: model, ws: w, compact: level >= 2).fixedSize()
