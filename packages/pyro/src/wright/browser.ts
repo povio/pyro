@@ -178,6 +178,8 @@ export class Browser {
     readonly _lp: Pyro,
     private _owned = true,
     readonly _boot: BootSpec[] = [],
+    /** `use.pyroProfile`: this connection was opened as `?profile=<id>`; its contexts take that profile's page. */
+    readonly _forkProfile?: number,
   ) {
     _lp.cdp.onClose(() => this._events.emit('disconnected', this));
     this._wire(_lp.cdp);
@@ -426,6 +428,12 @@ export class BrowserContext {
         );
       }
     }
+    if (this._browser._forkProfile !== undefined) {
+      // A taken page has its browser context (and connection) already: what makes a new one cannot apply.
+      for (const [name, given] of [['proxy', o.proxy], ['timezoneId', o.timezoneId], ['serviceWorkers: "block"', o.serviceWorkers === 'block']] as const) {
+        if (given) throw new Error(`"${name}" option is not supported with "pyroProfile": the profile's page already has its browser context`);
+      }
+    }
     // Last: nothing above may fail once the context holds a connection.
     this._cdp = await this._browser._connection(o.timezoneId);
   }
@@ -459,10 +467,14 @@ export class BrowserContext {
     const params = { ...proxyParams(o.proxy), ...(o.serviceWorkers === 'block' ? { serviceWorkers: 'block' } : {}) };
     const { browserContextId } = await this.cdp.send<{ browserContextId: string }>('Target.createBrowserContext', params);
     this._id = browserContextId;
-    // As Playwright's Chromium contexts: denied downloads are still announced (the `download` event).
-    if (o.acceptDownloads === false) await this.cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId, eventsEnabled: true });
-    for (const [origin, list] of this._permissions) await this.sendGrant(browserContextId, origin, list);
+    await this.configureContext(browserContextId);
     return browserContextId;
+  }
+  /** What belongs to the browser context itself, for a new one and for a profile's. */
+  private async configureContext(browserContextId: string): Promise<void> {
+    // As Playwright's Chromium contexts: denied downloads are still announced (the `download` event).
+    if (this._options.acceptDownloads === false) await this.cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId, eventsEnabled: true });
+    for (const [origin, list] of this._permissions) await this.sendGrant(browserContextId, origin, list);
   }
   /** The context's id once it has one (`undefined`: no page needed one yet). */
   private async existingId(): Promise<string | undefined> {
@@ -478,6 +490,10 @@ export class BrowserContext {
     // and only when nothing would have changed how it loaded. Context cookies already baked into
     // `boot.spec.cookies` (e.g. a gate/auth cookie also set by `addCookies` in a test helper) keep
     // the context eligible for the booted/forked page.
+    if (this._browser._forkProfile !== undefined && !this._idPromise) {
+      const taken = await this._takeProfilePage(page, scripts);
+      if (taken) return taken;
+    }
     const candidateBoot = !this._idPromise && gotoUrl ? await this._browser._bootFor(gotoUrl, o.baseURL) : undefined;
     const bootCookies = candidateBoot?.spec.cookies?.map((c) => cdpCookie(c, candidateBoot.url)) ?? [];
     const plain =
@@ -523,6 +539,32 @@ export class BrowserContext {
     this._browser._stats.fresh++;
     await this.setUp(page, true, scripts);
     return { pooled: false, ready: true };
+  }
+
+  /**
+   * `use.pyroProfile`: the first page of the context is a fork of the profile's page (this connection
+   * was opened for it). Its viewport and emulation are the test's, applied to the taken page, and the
+   * context's cookies and init scripts are added on top. Nothing is navigated: a `goto` is a real one.
+   */
+  private async _takeProfilePage(page: Page, scripts: string[]): Promise<Attachment> {
+    const profileId = this._browser._forkProfile!;
+    const taking: Promise<{ sessionId: string; targetId: string; browserContextId: string; ready: boolean }> = this.cdp
+      .send('Pyro.acquirePreparedPage', { profileId, attach: true })
+      .catch((e: unknown) => {
+        throw e instanceof CdpError ? new Error(`pyroProfile ${profileId}: ${e.message}`) : e;
+      });
+    this._idPromise = taking.then((a) => a.browserContextId);
+    this._idPromise.catch(() => {}); // `taking`'s own await reports it
+    const acquired = await taking;
+    this._id = acquired.browserContextId;
+    this._browser._stats.pooled++;
+    this._browser._takeAutoSession(this.cdp, acquired.targetId); // the reply's own
+    const { frameTree } = await this.cdp.send('Page.getFrameTree', {}, acquired.sessionId);
+    page._bind(acquired.sessionId, acquired.targetId, frameTree.frame.id, frameTree.frame.url);
+    page._seedFrames(frameTree);
+    await this.configureContext(this._id);
+    await this.setUp(page, true, scripts);
+    return { pooled: false, ready: acquired.ready };
   }
 
   /** Domains and emulation for a page's new session; pipelined, the server runs them in order. */

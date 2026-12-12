@@ -156,6 +156,12 @@ export interface PlaywrightTestOptions {
   viewport: ViewportSize | null;
   baseURL: string | undefined;
   contextOptions: BrowserContextOptions;
+  /**
+   * Start each test's page from a fork of this prepared profile on a running `serve --fork` (the
+   * id `Pyro.registerPreparedPage` answered; `use.pyro.wsEndpoint` or `$PYRO_WS` is that server).
+   * See the docs, "Starting from a prepared profile".
+   */
+  pyroProfile: number | undefined;
   actionTimeout: number;
   navigationTimeout: number;
   testIdAttribute: string;
