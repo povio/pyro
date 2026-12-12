@@ -64,6 +64,8 @@ struct ShareDialog: View {
     @State private var text = ""
     @State private var draft = false
     @State private var working = false
+    @State private var includeCaptures = true
+    @State private var attachImages = false
 
     private var unsaved: Int { model.ws(ws.id, in: ws.project)?.changedFiles.count ?? ws.changedFiles.count }
 
@@ -79,6 +81,13 @@ struct ShareDialog: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(T.field)).overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line))
             }
             Toggle("Open as a draft", isOn: $draft).toggleStyle(.checkbox).font(T.sm)
+            if model.pendingEdits > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Include before/after captures", isOn: $includeCaptures).toggleStyle(.checkbox).font(T.sm)
+                    Text("Adds a summary of which screens changed, and by how much, to the description.").font(T.xs).foregroundStyle(T.muted)
+                    Toggle("Attach images (pushes them to the `pyro-studio-review` branch)", isOn: $attachImages).toggleStyle(.checkbox).font(T.sm).disabled(!includeCaptures)
+                }
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Text("What happens").font(.system(size: 12, weight: .semibold))
                 if unsaved > 0 { Text("Your \(plural(unsaved, "unsaved change")) are saved first.").font(T.xs).foregroundStyle(T.muted) }
@@ -93,11 +102,17 @@ struct ShareDialog: View {
                 Task {
                     model.dialog = nil
                     await model.attempt("Could not share") { _ in
+                        // The captures come from the edit session, which Save ends: take them first.
+                        var body = text
+                        if includeCaptures, model.pendingEdits > 0, let d = model.design, let path = ws.path,
+                           let md = await d.reviewMarkdown(worktree: path, key: ws.id, attachImages: attachImages) {
+                            body = body.isEmpty ? md : body + "\n\n" + md
+                        }
                         if unsaved > 0 {
                             let r = try await model.doSave(ws, message: nil)
                             if r.push == .pullFirst { model.dialog = .pullFirst(ws, incoming: Int(ws.incoming)); return }
                         }
-                        let pr = try await model.doShare(ws, title: title.isEmpty ? nil : title, body: text.isEmpty ? nil : text, draft: draft)
+                        let pr = try await model.doShare(ws, title: title.isEmpty ? nil : title, body: body.isEmpty ? nil : body, draft: draft)
                         model.say("Pull request #\(pr.number) is open")
                     }
                 }

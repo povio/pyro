@@ -53,6 +53,7 @@ struct DesignWorkbench: View {
         .environment(\.colorScheme, .dark)
         .onAppear { StudioModel.active = studio }
         .sheet(item: $studio.extractRequest) { ExtractSheet(model: studio, request: $0) }
+        .sheet(isPresented: $studio.reviewOpen) { ReviewSheet(model: studio) }
         .sheet(item: $flows.recorded) { RecordedSheet(states: states, flows: flows, done: $0) }
         // The panel's fields use ⌘Z for their own text; these are the session's.
         .background(
@@ -104,14 +105,14 @@ struct DesignToolbar: View {
                 Divider().frame(height: 18).overlay(T.line)
                 iconButton("arrow.uturn.backward", help: "Undo (⌘Z)", enabled: model.editInfo.canUndo) { model.editUndo() }
                 iconButton("arrow.uturn.forward", help: "Redo (⇧⌘Z)", enabled: model.editInfo.canRedo) { model.editRedo() }
-                Picker("View", selection: Binding(get: { model.viewMode }, set: { model.setViewMode($0) })) {
-                    Text("Before").tag(ViewMode.before)
-                    Text("After").tag(ViewMode.after)
-                    Text("Split").tag(ViewMode.split)
+                Picker("View", selection: Binding(get: { model.viewChoice }, set: { model.viewChoice = $0 })) {
+                    ForEach(ViewChoice.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 190)
+                .pickerStyle(.segmented).labelsHidden().frame(width: 250)
                 .disabled(model.editInfo.changes == 0)
-                .help("Before: the page as it was. After: with your edits. Split: both, per frame.")
+                .help("Before: the page as it was. After: with your edits. Split: both, per frame. Diff: what changed, boxed, with the percentage.")
+                Button("Review") { model.reviewOpen = true; model.refreshDiffs() }.buttonStyle(.shellSmall).disabled(model.editInfo.changes == 0)
+                    .help("Every State and size on this page: before, after and diff")
                 Spacer()
                 Button { model.changesOpen.toggle() } label: {
                     HStack(spacing: 5) {

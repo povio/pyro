@@ -342,7 +342,7 @@ final class CanvasNSView: NSView {
         flowElements.lineWidth = 2 / zoom
         flowProblems.lineWidth = 3 / zoom
         flowActive.lineWidth = 6 / zoom
-        if flows.playing || flows.currentNode != nil, let n = flows.currentNode, let slot = nodeSlot(n) {
+        if flows.playing, let n = flows.currentNode, let slot = nodeSlot(n) {
             flowActive.path = CGPath(rect: CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height).insetBy(dx: -5 / zoom, dy: -5 / zoom), transform: nil)
         } else {
             flowActive.path = nil
@@ -475,6 +475,43 @@ final class CanvasNSView: NSView {
                 world.addSublayer(t)
                 splitLabels.append(t)
             }
+        }
+    }
+
+    private var diffLayers: [CALayer] = []
+
+    /// Diff view: over each frame the changed pixels (red on a dimmed page), a box round each changed region, and the percentage.
+    func showDiff(_ diffs: [UInt32: FrameDiff], _ slots: [FrameSlot]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        diffLayers.forEach { $0.removeFromSuperlayer() }
+        diffLayers = []
+        for slot in slots {
+            guard let d = diffs[slot.id] else { continue }
+            let img = CALayer()
+            if let ns = NSImage(data: d.diffPNG), let cg = ns.cgImage(forProposedRect: nil, context: nil, hints: nil) { img.contents = cg }
+            img.contentsGravity = .resize
+            img.frame = CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height)
+            world.addSublayer(img)
+            diffLayers.append(img)
+            let boxes = CAShapeLayer()
+            let path = CGMutablePath()
+            for b in d.boxes { path.addRect(b.offsetBy(dx: slot.x, dy: slot.y).insetBy(dx: -3, dy: -3)) }
+            boxes.path = path
+            boxes.fillColor = nil
+            boxes.strokeColor = NSColor.systemYellow.cgColor
+            boxes.lineWidth = 2 / zoom
+            world.addSublayer(boxes)
+            diffLayers.append(boxes)
+            let t = makeBadge(color: d.percent == 0 ? NSColor(calibratedWhite: 0.2, alpha: 0.9) : NSColor.systemRed)
+            t.string = d.percent == 0 ? "no change" : String(format: "%.2f%% changed", d.percent)
+            t.alignmentMode = .center
+            t.anchorPoint = CGPoint(x: 0, y: 0)
+            t.bounds = CGRect(x: 0, y: 0, width: 130, height: 20)
+            t.position = CGPoint(x: slot.x + 8 / zoom, y: slot.y + 8 / zoom)
+            t.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
+            diffLayers.append(t)
         }
     }
 

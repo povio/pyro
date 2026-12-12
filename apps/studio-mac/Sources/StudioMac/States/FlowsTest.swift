@@ -5,7 +5,7 @@ import Foundation
 /// screens they lead to, which the States open directly through `?mode=`.
 enum FlowsTestServer {
     static let page = """
-    <!doctype html><meta charset=utf-8><title>Items</title>
+    <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><title>Items</title>
     <style>
     body{font:16px sans-serif;margin:16px;background:#fff;color:#111}
     h1{margin:0 0 12px} button{padding:8px 16px;font-size:16px;margin:4px 8px 4px 0}
@@ -234,6 +234,33 @@ final class FlowsTestRun: StatesTestRun {
         let baselines = main { f.exportBaselines(flow: fid) }
         let afterB = git("status", "--porcelain", "-uall")
         step("Export baselines: a picture per node, as unsaved changes", baselines.count >= 3 && baselines.allSatisfy { $0.hasSuffix(".png") && FileManager.default.fileExists(atPath: $0) } && afterB.contains(".png"), "\(baselines.map { ($0 as NSString).lastPathComponent })")
+
+        // 9a. Review: a style edit, the Diff view and the Share Markdown.
+        main { c.resetFrame(startFrame, keepCount: false) }
+        Thread.sleep(forTimeInterval: 1.5)
+        main { model.mode = .select; model.select(frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY)) }
+        _ = wait(10) { model.selection?.id == "add" && model.inspection != nil }
+        main { model.editStyle("background-color", "rgb(255, 0, 0)", coalesce: false) }
+        step("a style edit on #add", wait(15) { model.editInfo.changes == 1 })
+        Thread.sleep(forTimeInterval: 1.2)
+        main { model.viewChoice = .diff }
+        let gotDiffs = wait(20) { model.diffOn && !model.diffBusy && model.diffs.contains { $0.frame == startFrame } }
+        let sd = main { model.diffs.first { $0.frame == startFrame } }
+        let target = rectOf(startFrame, "#add")
+        let covers = sd.map { d in d.boxes.contains { $0.insetBy(dx: -4, dy: -4).contains(target) } } ?? false
+        let inside = sd.map { d in d.boxes.allSatisfy { $0.insetBy(dx: -4, dy: -4).intersects(target) } } ?? false
+        step("Diff: the changed region's box covers the edited element, nothing else", gotDiffs && covers && inside && (sd?.percent ?? 0) > 0, "sizeChanged \(sd?.sizeChanged ?? false) before \(NSImage(data: sd?.before ?? Data())?.size ?? .zero) after \(NSImage(data: sd?.after ?? Data())?.size ?? .zero) diff \(NSImage(data: sd?.diffPNG ?? Data())?.size ?? .zero) boxes \(sd?.boxes ?? []) element \(target) \(String(format: "%.3f", sd?.percent ?? 0))%")
+        step("Diff: every frame has its own diff, its boxes inside the frame", main { model.diffs.count == 3 && model.diffs.allSatisfy { d in let sl = model.allSlots.first { $0.id == d.frame }!; return d.boxes.allSatisfy { CGRect(x: 0, y: 0, width: sl.width, height: sl.height).contains($0) } } }, "\(main { model.diffs.map { "\($0.name) \(String(format: "%.2f", $0.percent))%" } })")
+        main { model.canvas?.fitAll(page: true) }
+        Thread.sleep(forTimeInterval: 1.0)
+        main { model.canvas?.snapshot(to: "/tmp/flowstest-diff.png") }
+        var md: String?
+        var mdDone = false
+        Task { md = await model.reviewMarkdown(worktree: dir, key: "flowstest", attachImages: false); mdDone = true }
+        _ = wait(30) { mdDone }
+        step("Share's Markdown summarises the changed screens (text only, nothing pushed)", (md ?? "").contains("%") || (md ?? "").lowercased().contains("changed"), "\((md ?? "").prefix(300))")
+        main { model.viewChoice = .after; model.editClearAll() }
+        Thread.sleep(forTimeInterval: 1.0)
 
         // 9. Validation shows on the page: a node whose State is gone.
         main { c.delete(empty) }

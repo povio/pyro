@@ -90,6 +90,13 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     @Published var panelTab: PanelTab = .design
     @Published var editInfo = EditResult(applied: 0, missing: 0, canUndo: false, canRedo: false, changes: 0)
     @Published var viewMode: ViewMode = .after
+    // Review (see Design/ReviewModel.swift).
+    @Published var diffOn = false
+    /// The device pixels each frame's content fills (its surface can be larger).
+    var frameSize: [UInt32: CGSize] = [:]
+    @Published var diffs: [FrameDiff] = []
+    @Published var diffBusy = false
+    @Published var reviewOpen = false
     @Published var pending: [ChangeInfo] = []
     @Published var tokens: [TokenInfo] = []
     @Published var forcing: [UInt32: ForcingInfo] = [:]
@@ -214,6 +221,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         let surface = Unmanaged<IOSurfaceRef>.fromOpaque(raw).takeUnretainedValue()
         DispatchQueue.main.async { [self] in
             canvas?.show(frame: info.frame, surface: surface)
+            frameSize[info.frame] = CGSize(width: CGFloat(info.width), height: CGFloat(info.height))
             if states.isStateFrame(info.frame) {
                 lastSurface[info.frame] = surface
                 states.framePixels(info.frame)
