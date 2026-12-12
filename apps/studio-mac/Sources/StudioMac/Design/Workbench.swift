@@ -3,17 +3,42 @@ import SwiftUI
 /// Design mode's three columns, with the toolbar over the canvas.
 struct DesignWorkbench: View {
     @ObservedObject var studio: StudioModel
+    @ObservedObject private var states: StatesController
+
+    init(studio: StudioModel) {
+        self.studio = studio
+        _states = ObservedObject(wrappedValue: studio.states)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            LayersView(model: studio).frame(width: 240)
+            VStack(spacing: 0) {
+                HStack(spacing: 2) {
+                    ForEach([("layers", "Layers"), ("states", "States")], id: \.0) { tab in
+                        Button { states.leftTab = tab.0 } label: {
+                            Text(tab.1).font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(states.leftTab == tab.0 ? T.ink : T.muted)
+                                .padding(.horizontal, 12).frame(height: 26)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(states.leftTab == tab.0 ? T.panel3 : Color.clear))
+                        }.buttonStyle(.plain)
+                    }
+                    Spacer()
+                }.padding(.horizontal, 8).frame(height: 38).background(T.panel)
+                Divider().overlay(T.line)
+                if states.leftTab == "layers" { LayersView(model: studio) } else { StatesPanel(states: states) }
+            }.frame(width: 240)
             Divider().overlay(T.line)
             VStack(spacing: 0) {
                 DesignToolbar(model: studio)
                 Divider().overlay(T.line)
+                PageBar(states: states, model: studio)
+                Divider().overlay(T.line)
                 CanvasView(model: studio)
             }
             Divider().overlay(T.line)
-            RightPanel(model: studio).frame(width: 330)
+            Group {
+                if states.leftTab == "states" { StateEditor(states: states) } else { RightPanel(model: studio) }
+            }.frame(width: 330)
         }
         .background(T.panel)
         .environment(\.colorScheme, .dark)

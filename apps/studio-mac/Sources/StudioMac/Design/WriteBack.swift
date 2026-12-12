@@ -62,6 +62,7 @@ extension StudioModel {
                 editInfo = studio.editState()
                 writeMessage = summary(r)
                 refreshWritePlan()
+                if !r.written.isEmpty { states.appChanged() }
                 done?(r)
             }
         }

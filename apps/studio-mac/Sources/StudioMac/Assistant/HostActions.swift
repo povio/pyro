@@ -18,7 +18,9 @@ extension AppModel {
             tab = t
             return out(["mode": m])
         case "open_state":
-            return bad("States are not available yet in the Mac app.")
+            guard let want = params["state"] as? String else { return .failure(.Invalid(message: "state is required")) }
+            guard let d = design, d.states.core != nil else { return bad("Design has no workspace open: open Design on a running workspace first.") }
+            return await openState(d, want: want, frame: (params["frame"] as? NSNumber)?.uint32Value ?? (params["frame"] as? String).flatMap { UInt32($0) }, out: out, bad: bad)
         default: break
         }
         guard let d = design, d.studio != nil, !d.slots.isEmpty else { return bad("Design has no running canvas: start the workspace's dev server and open Design.") }
@@ -58,19 +60,42 @@ extension AppModel {
             guard let route = params["route"] as? String else { return .failure(.Invalid(message: "route is required")) }
             guard let base = current?.devServer.url else { return bad("The dev server is not running.") }
             let url = route.hasPrefix("http") ? route : base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + (route.hasPrefix("/") ? route : "/" + route)
-            if params["state"] != nil { return bad("States are not available yet in the Mac app.") }
+            if let st = params["state"] as? String, let d = design { return await openState(d, want: st, frame: nil, out: out, bad: bad) }
             let target = d.slots.first { $0.name.lowercased().hasPrefix((params["viewport"] as? String ?? "desktop").lowercased()) } ?? d.slots.last!
             await onStudio(d) { $0.navigate(frame: target.id, url: url) }
             return out(["frame": target.id, "url": url])
         case "screenshot_frame":
-            let path = NSTemporaryDirectory() + "pyro-studio-frame-\(frame)-\(Int(Date().timeIntervalSince1970)).png"
-            d.canvas?.snapshot(to: path)
-            guard FileManager.default.fileExists(atPath: path) else { return bad("The canvas is not on screen, so there are no pixels to capture.") }
-            let size = NSImage(contentsOfFile: path)?.size ?? .zero
-            return out(["path": path, "width": Int(size.width), "height": Int(size.height), "note": "The canvas window as drawn now (all frames), not a crop of one frame."])
+            guard let shot = d.framePNG(frame) else { return bad("Frame \(frame) has no pixels yet (it may still be building or loading).") }
+            return out(["path": shot.path, "width": shot.width, "height": shot.height, "frame": frame, "note": "The pixels of this frame only (device pixels)." + ((params["selection_only"] as? Bool) == true ? " selection_only is not supported yet: the whole frame is returned." : "")])
         default:
             return .failure(.Unknown(message: "The app does not serve \(name)."))
         }
+    }
+
+    /// Shows State `want` (a name or id) on the canvas: on a page, in a frame of its own; waits for its pixels.
+    private func openState(_ d: StudioModel, want: String, frame: UInt32?, out: @escaping (Any) -> Result<String, ActionError>, bad: @escaping (String) -> Result<String, ActionError>) async -> Result<String, ActionError> {
+        let c = d.states
+        let key = want.lowercased()
+        guard let info = c.states.first(where: { $0.id == key || $0.name.lowercased() == key }) else {
+            return bad("No State named \(want). States: " + c.states.map(\.name).joined(separator: ", "))
+        }
+        if c.page == nil {
+            if let p = c.pages.first(where: { $0.id == "assistant" }) { c.showPage(p.id) } else { c.addPage(name: "Assistant") }
+        }
+        // A named frame that shows another State: that row becomes this State.
+        if let frame, let old = c.stateSlots.first(where: { $0.id == frame })?.state, old != info.id {
+            c.editPage { p in if let i = p.rows.firstIndex(of: old) { p.rows[i] = info.id } }
+        } else {
+            c.addRow(info.id)
+        }
+        let size = c.page?.sizes.last?.name
+        guard let slot = c.stateSlots.last(where: { $0.state == info.id && ($0.size == size || frame != nil) }) ?? c.stateSlots.last(where: { $0.state == info.id }) else { return bad("The page has no frame for \(info.name).") }
+        for _ in 0..<200 {
+            if c.firstPixels[slot.id] != nil { break }
+            if let n = c.note(for: slot), n.hasPrefix("Failed") || n.hasPrefix("Could not") { return bad("\(info.name): \(n)") }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return out(["frame": slot.id, "state": info.id, "name": info.name, "page": c.page?.name ?? "", "pixels": c.firstPixels[slot.id] != nil])
     }
 
     private func onStudio<T>(_ d: StudioModel, _ f: @escaping (Studio) -> T) async -> T? {

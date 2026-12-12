@@ -48,29 +48,6 @@ final class CanvasNSView: NSView {
         world.anchorPoint = .zero
         world.actions = ["transform": NSNull(), "sublayerTransform": NSNull(), "position": NSNull()]
         layer?.addSublayer(world)
-        for slot in model.slots {
-            let l = CALayer()
-            l.frame = CGRect(x: slot.x, y: 0, width: slot.width, height: slot.height)
-            l.backgroundColor = NSColor.white.cgColor
-            l.contentsGravity = .resize
-            l.minificationFilter = .trilinear
-            l.magnificationFilter = .linear
-            l.isOpaque = true
-            l.shadowOpacity = 0.18
-            l.shadowRadius = 14
-            l.shadowOffset = CGSize(width: 0, height: 4)
-            l.actions = ["contents": NSNull()]
-            world.addSublayer(l)
-            frameLayers[slot.id] = l
-            let label = CATextLayer()
-            label.string = slot.name
-            label.font = NSFont.systemFont(ofSize: 22, weight: .medium)
-            label.fontSize = 22
-            label.foregroundColor = NSColor.secondaryLabelColor.cgColor
-            label.contentsScale = 4
-            label.frame = CGRect(x: slot.x, y: -labelGap, width: slot.width, height: 28)
-            world.addSublayer(label)
-        }
         bandLayer.fillColor = NSColor.systemBlue.withAlphaComponent(0.10).cgColor
         bandLayer.strokeColor = NSColor.systemBlue.cgColor
         bandLayer.lineWidth = 1
@@ -88,7 +65,141 @@ final class CanvasNSView: NSView {
         }
         world.addSublayer(bandLayer)
         world.addSublayer(guideLayer)
+        rebuild(fit: false)
         applyTransform()
+    }
+
+    // MARK: Frames of the page on show
+
+    private var labelLayers: [UInt32: CATextLayer] = [:]
+    private var noteLayers: [UInt32: CATextLayer] = [:]
+    private var badgeLayers: [UInt32: CATextLayer] = [:]
+
+    /// Makes a layer and a label for every frame of the page on show, drops the others, and (with
+    /// `fit`) zooms to show them all.
+    func rebuild(fit: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let slots = model.allSlots
+        let keep = Set(slots.map(\.id))
+        for (id, l) in frameLayers where !keep.contains(id) {
+            l.removeFromSuperlayer()
+            frameLayers[id] = nil
+            labelLayers[id]?.removeFromSuperlayer(); labelLayers[id] = nil
+            noteLayers[id]?.removeFromSuperlayer(); noteLayers[id] = nil
+            badgeLayers[id]?.removeFromSuperlayer(); badgeLayers[id] = nil
+            beforeLayers[id]?.removeFromSuperlayer(); beforeLayers[id] = nil
+        }
+        for slot in slots {
+            let l = frameLayers[slot.id] ?? CALayer()
+            if frameLayers[slot.id] == nil {
+                l.backgroundColor = NSColor.white.cgColor
+                l.contentsGravity = .resize
+                l.minificationFilter = .trilinear
+                l.magnificationFilter = .linear
+                l.isOpaque = true
+                l.shadowOpacity = 0.18
+                l.shadowRadius = 14
+                l.shadowOffset = CGSize(width: 0, height: 4)
+                l.actions = ["contents": NSNull()]
+                world.insertSublayer(l, at: 0)
+                frameLayers[slot.id] = l
+                if let s = model.lastSurface[slot.id] { l.contents = s }
+            }
+            l.frame = CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height)
+            let label = labelLayers[slot.id] ?? CATextLayer()
+            if labelLayers[slot.id] == nil {
+                label.font = NSFont.systemFont(ofSize: 30, weight: .medium)
+                label.fontSize = 30
+                label.contentsScale = 4
+                label.truncationMode = .end
+                world.addSublayer(label)
+                labelLayers[slot.id] = label
+            }
+            label.string = slot.name
+            label.foregroundColor = NSColor.secondaryLabelColor.cgColor
+            label.frame = CGRect(x: slot.x, y: slot.y - labelGap - 8, width: slot.width, height: 38)
+        }
+        updateOverlays()
+        if fit { fitAll() }
+    }
+
+    /// Zoom and pan so that every frame of the page is in view.
+    func fitAll() {
+        let slots = model.allSlots
+        guard bounds.width > 100, !slots.isEmpty else { return }
+        let minX = slots.map(\.x).min()!, maxX = slots.map { $0.x + $0.width }.max()!
+        let minY = slots.map(\.y).min()! - labelGap, maxY = slots.map { $0.y + $0.height }.max()!
+        let w = maxX - minX, h = maxY - minY
+        zoom = max(0.05, min(1, (bounds.width - 80) / w, (bounds.height - 60) / h))
+        pan = CGPoint(x: 40 - minX * zoom + max(0, (bounds.width - 80 - w * zoom) / 2), y: 30 - minY * zoom)
+        applyTransform()
+    }
+
+    private func slotRect(_ slot: FrameSlot) -> CGRect { CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height) }
+
+    /// Status text (building, failed) and the interaction badge of each frame. Constant size on screen.
+    func updateOverlays() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let inverse = CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom)
+        for slot in model.allSlots {
+            // The note.
+            if let text = model.states.note(for: slot) {
+                let t = noteLayers[slot.id] ?? makeBadge(color: NSColor(calibratedWhite: 0.1, alpha: 0.82))
+                if noteLayers[slot.id] == nil { noteLayers[slot.id] = t; t.alignmentMode = .center; t.isWrapped = true }
+                let failed = text.hasPrefix("Failed") || text.hasPrefix("Could not")
+                t.backgroundColor = (failed ? NSColor(calibratedRed: 0.55, green: 0.12, blue: 0.1, alpha: 0.92) : NSColor(calibratedWhite: 0.1, alpha: 0.82)).cgColor
+                t.string = text
+                t.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+                t.bounds = CGRect(x: 0, y: 0, width: min(300, slot.width * zoom - 16), height: failed ? 76 : 24)
+                t.position = CGPoint(x: slot.x + slot.width / 2, y: slot.y + min(slot.height / 2, 200 / zoom))
+                t.setAffineTransform(inverse)
+                t.isHidden = false
+            } else {
+                noteLayers[slot.id]?.isHidden = true
+            }
+            // The badge: shows once the page took input since its State.
+            let n = model.states.counts[slot.id] ?? 0
+            if n > 0 {
+                let t = badgeLayers[slot.id] ?? makeBadge(color: NSColor.systemOrange)
+                if badgeLayers[slot.id] == nil { badgeLayers[slot.id] = t; t.alignmentMode = .center }
+                t.string = "\(n) interaction\(n == 1 ? "" : "s")  ·  Reset to state"
+                t.anchorPoint = CGPoint(x: 1, y: 0)
+                t.bounds = CGRect(x: 0, y: 0, width: Self.badgeWidth, height: Self.badgeHeight)
+                t.position = CGPoint(x: slot.x + slot.width - 6 / zoom, y: slot.y + 6 / zoom)
+                t.setAffineTransform(inverse)
+                t.isHidden = false
+            } else {
+                badgeLayers[slot.id]?.isHidden = true
+            }
+        }
+    }
+
+    static let badgeWidth: CGFloat = 190, badgeHeight: CGFloat = 22
+
+    private func makeBadge(color: NSColor) -> CATextLayer {
+        let t = CATextLayer()
+        t.fontSize = 12
+        t.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        t.foregroundColor = NSColor.white.cgColor
+        t.backgroundColor = color.cgColor
+        t.cornerRadius = 5
+        t.contentsScale = 4
+        t.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "transform": NSNull(), "string": NSNull()]
+        world.addSublayer(t)
+        return t
+    }
+
+    /// The frame whose Reset badge is under the view point `p`.
+    private func badge(at p: CGPoint) -> UInt32? {
+        for slot in model.allSlots where (model.states.counts[slot.id] ?? 0) > 0 {
+            let right = pan.x + (slot.x + slot.width) * zoom - 6, top = pan.y + slot.y * zoom + 6
+            if CGRect(x: right - Self.badgeWidth, y: top, width: Self.badgeWidth, height: Self.badgeHeight).contains(p) { return slot.id }
+        }
+        return nil
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -98,12 +209,13 @@ final class CanvasNSView: NSView {
 
     override func layout() {
         super.layout()
-        if !fitted, bounds.width > 100, let last = model.slots.last {
+        if !fitted, bounds.width > 100, let last = model.allSlots.last {
             fitted = true
             let total = last.x + last.width
             zoom = min(1, (bounds.width - 80) / total)
             pan = CGPoint(x: 40, y: 30 + labelGap * zoom + 20)
             applyTransform()
+            if model.allSlots.count > 3 { fitAll() }
         }
     }
 
@@ -123,6 +235,7 @@ final class CanvasNSView: NSView {
         guideLayer.lineWidth = 1 / zoom
         for l in guideLabels { l.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom)) }
         CATransaction.commit()
+        updateOverlays()
     }
 
     // MARK: From the model
@@ -143,7 +256,7 @@ final class CanvasNSView: NSView {
         splitMarks = []
         splitLabels.forEach { $0.removeFromSuperlayer() }
         splitLabels = []
-        for slot in model.slots {
+        for slot in model.allSlots {
             guard let surface = surfaces[slot.id], let base = frameLayers[slot.id] else {
                 beforeLayers[slot.id]?.isHidden = true
                 continue
@@ -158,11 +271,11 @@ final class CanvasNSView: NSView {
                 beforeLayers[slot.id] = l
                 world.insertSublayer(l, above: base)
             }
-            l.frame = CGRect(x: slot.x, y: 0, width: slot.width / 2, height: slot.height)
+            l.frame = CGRect(x: slot.x, y: slot.y, width: slot.width / 2, height: slot.height)
             l.contents = surface
             l.isHidden = false
             let line = CAShapeLayer()
-            line.path = CGPath(rect: CGRect(x: slot.x + slot.width / 2 - 1, y: 0, width: 2, height: slot.height), transform: nil)
+            line.path = CGPath(rect: CGRect(x: slot.x + slot.width / 2 - 1, y: slot.y, width: 2, height: slot.height), transform: nil)
             line.fillColor = NSColor.systemOrange.cgColor
             world.addSublayer(line)
             splitMarks.append(line)
@@ -176,7 +289,7 @@ final class CanvasNSView: NSView {
                 t.cornerRadius = 3
                 t.alignmentMode = .center
                 t.contentsScale = 4
-                t.frame = CGRect(x: x, y: 10, width: text == "AFTER" ? 52 : 62, height: 20)
+                t.frame = CGRect(x: x, y: slot.y + 10, width: text == "AFTER" ? 52 : 62, height: 20)
                 world.addSublayer(t)
                 splitLabels.append(t)
             }
@@ -184,20 +297,20 @@ final class CanvasNSView: NSView {
     }
 
     func showHover(frame: UInt32, hit: HitInfo?) {
-        guard model.mode == .select, let hit, let slot = model.slots.first(where: { $0.id == frame }) else {
+        guard model.mode == .select, let hit, let slot = model.allSlots.first(where: { $0.id == frame }) else {
             hoverLayer.path = nil
             return
         }
-        hoverLayer.path = CGPath(rect: CGRect(x: slot.x + hit.x, y: hit.y, width: hit.width, height: hit.height), transform: nil)
+        hoverLayer.path = CGPath(rect: CGRect(x: slot.x + hit.x, y: slot.y + hit.y, width: hit.width, height: hit.height), transform: nil)
     }
 
     func showSelection(_ rects: [UInt32: [CGRect]]) {
         let path = CGMutablePath()
-        for slot in model.slots {
+        for slot in model.allSlots {
             for r in rects[slot.id] ?? [] {
                 // Clipped to the frame: the element may be scrolled out of its viewport.
-                let frame = CGRect(x: slot.x, y: 0, width: slot.width, height: slot.height)
-                let rect = r.offsetBy(dx: slot.x, dy: 0).intersection(frame)
+                let frame = CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height)
+                let rect = r.offsetBy(dx: slot.x, dy: slot.y).intersection(frame)
                 if !rect.isNull { path.addRect(rect) }
             }
         }
@@ -207,9 +320,9 @@ final class CanvasNSView: NSView {
     /// Hover from the layers tree: the element in every frame.
     func showHoverRects(_ rects: [UInt32: CGRect]) {
         let path = CGMutablePath()
-        for slot in model.slots {
+        for slot in model.allSlots {
             if let r = rects[slot.id] {
-                let rect = r.offsetBy(dx: slot.x, dy: 0).intersection(CGRect(x: slot.x, y: 0, width: slot.width, height: slot.height))
+                let rect = r.offsetBy(dx: slot.x, dy: slot.y).intersection(CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height))
                 if !rect.isNull { path.addRect(rect) }
             }
         }
@@ -219,7 +332,7 @@ final class CanvasNSView: NSView {
     /// Red lines with their distance in px, between the selection and the hovered element.
     func showGuides(_ guides: [GuideInfo], frame: UInt32?) {
         let path = CGMutablePath()
-        guard let frame, let slot = model.slots.first(where: { $0.id == frame }) else {
+        guard let frame, let slot = model.allSlots.first(where: { $0.id == frame }) else {
             guideLayer.path = nil
             guideLabels.forEach { $0.isHidden = true }
             return
@@ -243,7 +356,7 @@ final class CanvasNSView: NSView {
         for (i, l) in guideLabels.enumerated() {
             guard i < guides.count else { l.isHidden = true; continue }
             let g = guides[i]
-            let a = CGPoint(x: slot.x + g.x1, y: g.y1), b = CGPoint(x: slot.x + g.x2, y: g.y2)
+            let a = CGPoint(x: slot.x + g.x1, y: slot.y + g.y1), b = CGPoint(x: slot.x + g.x2, y: slot.y + g.y2)
             path.move(to: a)
             path.addLine(to: b)
             // End caps.
@@ -320,16 +433,27 @@ final class CanvasNSView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        if let f = badge(at: convert(event.locationInWindow, from: nil)) {
+            model.states.reset(f)
+            return
+        }
         guard let (slot, p) = model.slot(at: worldPoint(event)) else {
             if model.mode == .select && !event.modifierFlags.contains(.shift) { model.clearSelection() }
             return
         }
         switch model.mode {
         case .select:
+            model.states.focusedFrame = slot.id
+            if model.states.isStateFrame(slot.id) {
+                model.states.notice = "Select works on Live frames"
+                press = nil
+                return
+            }
             press = (slot, p, worldPoint(event), event.modifierFlags.contains(.shift))
             banding = false
         case .interact:
             focused = slot.id
+            model.states.focusedFrame = slot.id
             model.mouse(.down, frame: slot.id, at: p)
         }
     }
@@ -348,7 +472,7 @@ final class CanvasNSView: NSView {
             if !banding && hypot(w.x - press.world.x, w.y - press.world.y) * zoom > 4 { banding = true }
             if banding {
                 // Kept inside the frame it started in.
-                let f = CGRect(x: press.slot.x, y: 0, width: press.slot.width, height: press.slot.height)
+                let f = CGRect(x: press.slot.x, y: press.slot.y, width: press.slot.width, height: press.slot.height)
                 let r = CGRect(x: min(press.world.x, w.x), y: min(press.world.y, w.y), width: abs(w.x - press.world.x), height: abs(w.y - press.world.y)).intersection(f)
                 bandLayer.path = r.isNull ? nil : CGPath(rect: r, transform: nil)
             }
@@ -364,9 +488,9 @@ final class CanvasNSView: NSView {
                 banding = false
                 bandLayer.path = nil
                 let w = worldPoint(event)
-                let f = CGRect(x: press.slot.x, y: 0, width: press.slot.width, height: press.slot.height)
+                let f = CGRect(x: press.slot.x, y: press.slot.y, width: press.slot.width, height: press.slot.height)
                 let r = CGRect(x: min(press.world.x, w.x), y: min(press.world.y, w.y), width: abs(w.x - press.world.x), height: abs(w.y - press.world.y)).intersection(f)
-                if !r.isNull { model.select(rect: r.offsetBy(dx: -press.slot.x, dy: 0), frame: press.slot.id, extend: press.extend) }
+                if !r.isNull { model.select(rect: r.offsetBy(dx: -press.slot.x, dy: -press.slot.y), frame: press.slot.id, extend: press.extend) }
             } else {
                 model.select(frame: press.slot.id, at: press.start, extend: press.extend)
             }
@@ -382,10 +506,40 @@ final class CanvasNSView: NSView {
     private var focused: UInt32?
 
     override func keyDown(with event: NSEvent) {
-        if model.mode == .interact, let focused, let text = event.characters, !text.isEmpty, !event.modifierFlags.contains(.command) {
-            model.text(text, frame: focused)
-        } else {
-            super.keyDown(with: event)
+        guard model.mode == .interact, let focused, !event.modifierFlags.contains(.command) else { super.keyDown(with: event); return }
+        if model.states.isStateFrame(focused) {
+            let named: [UInt16: String] = [36: "Enter", 76: "Enter", 48: "Tab", 51: "Backspace", 117: "Delete", 53: "Escape", 123: "ArrowLeft", 124: "ArrowRight", 125: "ArrowDown", 126: "ArrowUp"]
+            if let key = named[event.keyCode] {
+                model.key(event.modifierFlags.contains(.shift) && key == "Tab" ? "Shift+Tab" : key, frame: focused)
+                return
+            }
         }
+        if let text = event.characters, !text.isEmpty { model.text(text, frame: focused) }
     }
+
+    // MARK: Menu of a frame
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let (slot, _) = model.slot(at: worldPoint(event)) else { return nil }
+        let m = NSMenu()
+        func add(_ title: String, _ action: @escaping () -> Void) {
+            let i = NSMenuItem(title: title, action: #selector(runMenu(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = action
+            m.addItem(i)
+        }
+        add("Reset to state") { [model] in model.states.reset(slot.id) }
+        if let state = slot.state {
+            m.addItem(.separator())
+            add("Copy State") { [model] in model.states.copy(state) }
+            for (title, part) in [("Mocks", "network"), ("Storage and auth", "storage"), ("Environment", "environment"), ("UI", "ui"), ("Steps", "steps")] {
+                add("Copy \(title)") { [model] in model.states.copy(state, parts: part == "storage" ? ["storage", "auth"] : [part]) }
+            }
+            add("Copy State, resolved (standalone)") { [model] in model.states.copy(state, resolved: true) }
+            add("Paste onto this State") { [model] in model.states.paste(onto: state) }
+        }
+        return m
+    }
+
+    @objc private func runMenu(_ item: NSMenuItem) { (item.representedObject as? () -> Void)?() }
 }

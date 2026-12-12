@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import IOSurface
 import QuartzCore
 import SwiftUI
@@ -16,6 +17,12 @@ struct FrameSlot: Identifiable {
     let height: CGFloat
     /// Left edge on the canvas (world units = CSS px).
     let x: CGFloat
+    /// Top edge on the canvas.
+    var y: CGFloat = 0
+    /// The State this frame shows; nil: the workspace's live app.
+    var state: String? = nil
+    var size: String = ""
+    var mobile = false
 }
 
 struct FrameStats {
@@ -44,8 +51,16 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     weak var canvas: CanvasNSView?
     /// Calls into the core block until its browser thread answers: keep them off the main thread.
     let commands = DispatchQueue(label: "studio.commands")
-    /// The workspace folder, to show paths short.
-    var rootPath: String?
+    /// The workspace folder, to show paths short. The States live in it.
+    var rootPath: String? {
+        didSet { if rootPath != oldValue { states.attach(worktree: rootPath) } }
+    }
+    /// States, pages and State frames (see States/).
+    lazy var states = StatesController(model: self)
+    /// Every frame of the page on show: the live ones, or the active page's State frames.
+    var allSlots: [FrameSlot] { states.activePage == livePageId ? slots : states.stateSlots }
+    /// How many live frames announce their load before the canvas counts as loaded.
+    private var expectedLoads = 0
     // Inspector state (see Inspector/InspectorModel.swift).
     /// Everything selected, as paths; the last is the primary one (`selection`).
     @Published var selectedPaths: [[UInt32]] = []
@@ -83,6 +98,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     let edittest: Bool
     /// `--writetest <app-dir>`: the app folder (also the write-back root).
     var writetest: String?
+    var statestest: String?
     // Write-back state (see Design/WriteBack.swift).
     @Published var writeRoot: String?
     @Published var writePlan: WritePlanInfo?
@@ -95,9 +111,15 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     private(set) var url: String
 
     convenience init(arguments: [String]) {
-        let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }
+        let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }.filter { arg in !(arguments.firstIndex(of: arg).map { $0 > 0 && arguments[$0 - 1] == "--statestest" } ?? false) }
         var url = rest.first ?? "http://127.0.0.1:5301/"
         var writetest: String?
+        var statestest: String?
+        if let i = arguments.firstIndex(of: "--statestest"), i + 1 < arguments.count {
+            statestest = arguments[i + 1]
+            try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
+            url = StatesTestServer.start()
+        }
         if let i = arguments.firstIndex(of: "--writetest"), i + 1 < arguments.count {
             writetest = arguments[i + 1]
             url = WriteTestServer.start(dir: arguments[i + 1])
@@ -105,6 +127,12 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         self.init(url: url, selftest: arguments.contains("--selftest"), inspecttest: arguments.contains("--inspecttest"), edittest: arguments.contains("--edittest"))
         self.writetest = writetest
         self.writeRoot = writetest
+        self.statestest = statestest
+        if let statestest {
+            rootPath = statestest
+            states.attach(worktree: statestest)
+            runStatesTest(dir: statestest)
+        }
     }
 
     /// The shell's canvas: the frames open on `url` and `reload(url:)` points them elsewhere later.
@@ -123,6 +151,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 x += CGFloat(w) + 80
             }
             status = "Loading \(url)"
+            expectedLoads = slots.count
         } catch {
             status = "The engine did not start: \(error)"
         }
@@ -132,6 +161,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     func reload(url: String) {
         guard let studio else { return }
         self.url = url
+        states.appURLChanged(url)
         loadedCount = 0
         status = "Loading \(url)"
         selection = nil
@@ -153,6 +183,12 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         let surface = Unmanaged<IOSurfaceRef>.fromOpaque(raw).takeUnretainedValue()
         DispatchQueue.main.async { [self] in
             canvas?.show(frame: info.frame, surface: surface)
+            if states.isStateFrame(info.frame) {
+                lastSurface[info.frame] = surface
+                states.framePixels(info.frame)
+                stats[info.frame, default: FrameStats()].frames += 1
+                return
+            }
             var s = stats[info.frame] ?? FrameStats()
             s.frames += 1
             s.full += info.full ? 1 : 0
@@ -177,9 +213,13 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     func loaded(frame: UInt32, ok: Bool) {
         DispatchQueue.main.async { [self] in
+            if states.isStateFrame(frame) {
+                if !ok { states.openErrors[frame] = "its page is too large to show"; canvas?.updateOverlays() }
+                return
+            }
             loadedCount += 1
             status = ok ? "Loaded \(loadedCount) of \(slots.count)" : "A frame could not load \(url)"
-            if loadedCount == slots.count {
+            if loadedCount == expectedLoads {
                 status = url
                 if selftest { runSelftest() }
                 if inspecttest { runInspectTest() }
@@ -194,26 +234,45 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     // MARK: From the canvas (main thread)
 
     func slot(at world: CGPoint) -> (FrameSlot, CGPoint)? {
-        for s in slots where world.x >= s.x && world.x < s.x + s.width && world.y >= 0 && world.y < s.height {
-            return (s, CGPoint(x: world.x - s.x, y: world.y))
+        for s in allSlots where world.x >= s.x && world.x < s.x + s.width && world.y >= s.y && world.y < s.y + s.height {
+            return (s, CGPoint(x: world.x - s.x, y: world.y - s.y))
         }
         return nil
     }
 
     func mouse(_ event: MouseEvent, frame: UInt32, at p: CGPoint, dx: CGFloat = 0, dy: CGFloat = 0) {
+        if event != .move { states.focusedFrame = frame }
+        if states.isStateFrame(frame) {
+            if event != .move { states.bump(frame) }
+            states.input(frame) { try $0.frameMouse(frame: frame, event: event, x: p.x, y: p.y, dx: dx, dy: dy) }
+            return
+        }
         guard let studio else { return }
+        if event != .move { states.bump(frame) }
         commands.async { studio.mouse(frame: frame, event: event, x: p.x, y: p.y, dx: dx, dy: dy) }
     }
 
     func text(_ text: String, frame: UInt32) {
+        states.bump(frame)
+        if states.isStateFrame(frame) {
+            states.input(frame) { try $0.frameText(frame: frame, text: text) }
+            return
+        }
         guard let studio else { return }
         commands.async { studio.text(frame: frame, text: text) }
+    }
+
+    /// A key or chord for the frame under the keyboard (State frames; a live frame gets text only).
+    func key(_ key: String, frame: UInt32) {
+        guard states.isStateFrame(frame) else { return }
+        states.bump(frame)
+        states.input(frame) { try $0.frameKey(frame: frame, key: key) }
     }
 
     /// The element under the pointer, for the hover outline. One hit test at a time; the newest
     /// point waits.
     func hover(frame: UInt32, at p: CGPoint) {
-        guard let studio else { return }
+        guard let studio, !states.isStateFrame(frame) else { return }
         if hoverBusy {
             hoverNext = (frame, p)
             return
@@ -238,6 +297,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     func select(frame: UInt32, at p: CGPoint, extend: Bool = false) {
         guard let studio else { return }
+        if states.isStateFrame(frame) { states.notice = "Select works on Live frames"; return }
         commands.async { [self] in
             let hit = studio.hitTest(frame: frame, x: p.x, y: p.y)
             DispatchQueue.main.async { [self] in
@@ -348,5 +408,19 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         }
         setStyle("background-color", colors[i % colors.count])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in step(i + 1) }
+    }
+}
+
+extension StudioModel {
+    /// A PNG of one frame's latest pixels (not the window), in a temporary file.
+    func framePNG(_ frame: UInt32) -> (path: String, width: Int, height: Int)? {
+        guard let surface = lastSurface[frame] else { return nil }
+        let image = CIImage(ioSurface: surface)
+        guard let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        guard let data = rep.representation(using: .png, properties: [:]) else { return nil }
+        let path = NSTemporaryDirectory() + "pyro-studio-frame-\(frame)-\(Int(Date().timeIntervalSince1970)).png"
+        guard (try? data.write(to: URL(fileURLWithPath: path))) != nil else { return nil }
+        return (path, cg.width, cg.height)
     }
 }

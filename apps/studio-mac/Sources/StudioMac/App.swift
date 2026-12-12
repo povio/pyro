@@ -8,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// The fork server ends with the app (it also watches the app's pid, so a crash leaves nothing behind).
+    func applicationWillTerminate(_ notification: Notification) { AppShutdown.run() }
 }
 
 /// What the command line asks for. `StudioMac <url>` and `--selftest` are the phase-1 spike (one canvas on one
@@ -26,7 +28,7 @@ struct Launch {
             let a = args[i]
             switch a {
             case "--selftest", "--inspecttest", "--edittest": spike = true
-            case "--writetest": spike = true; i += 1
+            case "--writetest", "--statestest": spike = true; i += 1
             case "--assistanttest": assistanttest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
@@ -66,7 +68,9 @@ struct ShellHost: View {
     init(launch: Launch) {
         self.launch = launch
         if launch.assistanttest != nil { _ = AssistantTest.prepareEnvironment() }
-        _model = StateObject(wrappedValue: AppModel(dataDir: launch.dataDir))
+        let app = AppModel(dataDir: launch.dataDir)
+        _model = StateObject(wrappedValue: app)
+        AppShutdown.hooks.append { MainActor.assumeIsolated { app.design?.states.shutdown() } }
     }
 
     var body: some View {
@@ -76,4 +80,10 @@ struct ShellHost: View {
                 if let repo = launch.shelltest { await ShellTest(model: model, repo: repo, screenshot: launch.screenshot).run() }
             }
     }
+}
+
+/// What runs when the app quits.
+enum AppShutdown {
+    nonisolated(unsafe) static var hooks: [() -> Void] = []
+    static func run() { hooks.forEach { $0() } }
 }

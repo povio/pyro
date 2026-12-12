@@ -138,7 +138,12 @@ final class AppModel: ObservableObject {
         Task { await refresh() }
     }
 
-    func goHome() { projectId = nil }
+    func goHome() {
+        projectId = nil
+        // The project closes: its States and fork server go with it.
+        design?.rootPath = nil
+        designKey = nil
+    }
 
     // MARK: Projects
 
@@ -212,6 +217,7 @@ final class AppModel: ObservableObject {
         let core = core, pid = w.project, wid = w.id
         let r = try await offMain { try core.save(project: pid, workspace: wid, message: message) }
         await reload(pid)
+        design?.states.appChanged()
         return r
     }
 
@@ -238,6 +244,7 @@ final class AppModel: ObservableObject {
         let core = core, pid = w.project, wid = w.id
         let r = try await offMain { try core.updateFromBase(project: pid, workspace: wid) }
         await reload(pid)
+        design?.states.appChanged()
         return r
     }
 
@@ -472,7 +479,10 @@ final class AppModel: ObservableObject {
         output[key(pid, wid)] = all
     }
 
-    func shutdown() { core.shutdown() }
+    func shutdown() {
+        design?.states.shutdown()
+        core.shutdown()
+    }
 }
 
 enum DevAction: String { case start, stop, restart }
