@@ -5,6 +5,8 @@ import SwiftUI
 /// secondary actions (Update, Sign off) move into an overflow menu; 3 the switcher shrinks to its icon. Save and Share keep their labels.
 struct TopBar: View {
     @ObservedObject var model: AppModel
+    /// The window's close, minimise and zoom buttons sit in the top left of the bar.
+    static let trafficLights: CGFloat = 70
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -13,7 +15,7 @@ struct TopBar: View {
             bar(level: 2)
             bar(level: 3)
         }
-        .padding(.horizontal, 12).frame(height: 44)
+        .padding(.leading, 12 + Self.trafficLights).padding(.trailing, 12).frame(height: 44)
         .background(T.panel)
         .overlay(alignment: .bottom) { Rectangle().fill(T.line).frame(height: 1) }
     }

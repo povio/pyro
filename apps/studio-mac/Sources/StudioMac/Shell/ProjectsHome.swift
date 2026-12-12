@@ -16,7 +16,7 @@ struct ProjectsHome: View {
                 Button { model.dialog = .cloneRepo } label: { Label("Clone from GitHub", systemImage: "arrow.down.circle") }.buttonStyle(.shell)
                 Button { model.openFolderPanel() } label: { Label("Open folder", systemImage: "folder") }.buttonStyle(.shellPrimary)
             }
-            .padding(.horizontal, 20).frame(height: 52)
+            .padding(.leading, 20 + TopBar.trafficLights).padding(.trailing, 20).frame(height: 52)
             Divider().overlay(T.line)
             if model.projects.isEmpty {
                 VStack(spacing: 8) {

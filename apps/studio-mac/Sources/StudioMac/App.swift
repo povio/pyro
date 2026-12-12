@@ -58,6 +58,8 @@ struct StudioApp: App {
         WindowGroup(launch.spike ? "Pyro Studio: engine spike" : "Pyro Studio") {
             if launch.spike { SpikeRoot() } else { ShellHost(launch: launch) }
         }
+        // No title bar row of its own: the top bar sits beside the traffic lights (the window drags by it).
+        .windowStyle(.hiddenTitleBar)
         .commands { StructureCommands() }
     }
 }
