@@ -79,8 +79,9 @@ struct Cache {
     epoch: u64,
     root: Option<(u64, u64)>,
     states: HashMap<String, Built>,
-    /// Profiles replaced by a rebuild, retired when the batch is done.
-    retired: Vec<(usize, u64)>,
+    /// Profiles replaced by a rebuild, retired when the batch is done (those the server would
+    /// not retire yet, because another profile is still built on them, stay for the next batch).
+    retired: Vec<u64>,
 }
 
 /// Keeps what is built, keyed by content hash.
@@ -89,6 +90,8 @@ pub struct Materializer {
     cache: std::sync::Mutex<Cache>,
     /// What frames and the panel read while a build runs: each State's latest status and profile.
     view: std::sync::Mutex<HashMap<String, (u64, StateStatus)>>,
+    /// The server epoch the last batch built for (0: nothing built yet).
+    built_epoch: std::sync::atomic::AtomicU64,
 }
 
 fn fnv(h: &mut u64, bytes: &[u8]) {
@@ -575,6 +578,12 @@ impl Materializer {
         self.view.lock().unwrap().get(id).map(|(_, s)| s.clone())
     }
 
+    /// The server epoch the States were last built for; `None` before the first build. A
+    /// different epoch on the server means a new process: every profile id here is void.
+    pub fn built_epoch(&self) -> Option<u64> {
+        Some(self.built_epoch.load(std::sync::atomic::Ordering::SeqCst)).filter(|e| *e != 0)
+    }
+
     /// Forgets everything built (a new app generation builds again; the profiles are retired
     /// when the server goes).
     pub fn forget(&self, id: &str) {
@@ -657,8 +666,12 @@ impl Materializer {
         };
         let mut cache = self.cache.lock().unwrap();
         if cache.epoch != epoch {
+            // A new server process (it was restarted or died): its profile ids start again, so
+            // nothing built on the old one, in the cache or in the view, means anything.
             *cache = Cache { epoch, ..Cache::default() };
+            self.view.lock().unwrap().clear();
         }
+        self.built_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
         // The root profile: the app, loaded once.
         let root_hash = hash_of(&[app_url.as_bytes(), &generation.to_le_bytes(), &COMPILER.to_le_bytes()]);
         let root = match cache.root {
@@ -668,12 +681,17 @@ impl Materializer {
                     // Everything built on the old root is void.
                     let drained: Vec<_> = cache.states.drain().collect();
                     for (_, b) in drained {
-                        cache.retired.push((usize::MAX, b.profile));
+                        if b.profile != 0 {
+                            cache.retired.push(b.profile);
+                        }
                     }
                     self.view.lock().unwrap().clear();
-                    cache.retired.push((usize::MAX, p));
+                    cache.retired.push(p);
                 }
-                srv.register_profile(&app_url, (1280, 900), None, json!([]), &[]).and_then(|p| srv.wait_profile(p, Duration::from_secs(60)).map(|()| p))
+                // The server finds a profile of the same definition booted and answers with it
+                // (see `fork-mode.md`): without something in the definition that changes with the
+                // app, the new root would be the old page, and retiring the old root would retire it.
+                srv.register_profile(&app_url, (1280, 900), None, json!([]), &[generation_mark(generation)]).and_then(|p| srv.wait_profile(p, Duration::from_secs(60)).map(|()| p))
             }
         };
         let root = match root {
@@ -764,11 +782,17 @@ impl Materializer {
                 let s = status(&id, Phase::Building, "", String::new(), 0.0, false, hash);
                 emit(&s, 0);
                 let started = Instant::now();
-                match srv.register_profile(&app_url, plan.viewport, if standalone { None } else { Some(base_profile) }, Value::Array(plan.setup.clone()), &plan.init_scripts) {
+                // A State of its own (no base) has the root's definition plus its scripts: the
+                // generation keeps it from being found as a page of the app as it was.
+                let mut scripts = plan.init_scripts.clone();
+                if standalone {
+                    scripts.push(generation_mark(generation));
+                }
+                match srv.register_profile(&app_url, plan.viewport, if standalone { None } else { Some(base_profile) }, Value::Array(plan.setup.clone()), &scripts) {
                     Ok(profile) => {
                         if let Some(old) = cache.states.remove(&id) {
                             if old.profile != 0 {
-                                cache.retired.push((levels_depth(&all, &id), old.profile));
+                                cache.retired.push(old.profile);
                             }
                         }
                         pending.push(Pending { id, hash, labels: plan.labels, profile, started });
@@ -810,20 +834,32 @@ impl Materializer {
                 results.push(s);
             }
         }
-        // Retire what was replaced, the deepest first (a profile with derived ones stays).
+        // Retire what was replaced. A profile with others built on it stays until they are
+        // gone: go round until a round retires nothing. A profile a State still uses (two States
+        // of one definition share a profile) is not retired.
+        let live: HashSet<u64> = cache.states.values().map(|b| b.profile).chain(cache.root.map(|(_, p)| p)).collect();
         let mut retired = std::mem::take(&mut cache.retired);
-        retired.sort_by_key(|(d, _)| std::cmp::Reverse(*d));
-        drop(cache);
-        for (_, p) in retired {
-            srv.unregister_profile(p);
+        retired.retain(|p| !live.contains(p));
+        retired.sort_unstable();
+        retired.dedup();
+        loop {
+            let before = retired.len();
+            retired.retain(|p| srv.unregister_profile(*p).is_err());
+            if retired.is_empty() || retired.len() == before {
+                break;
+            }
         }
+        cache.retired = retired;
+        drop(cache);
         results.sort_by(|a, b| a.id.cmp(&b.id));
         results
     }
 }
 
-fn levels_depth(all: &HashMap<String, State>, id: &str) -> usize {
-    super::model::chain(all, id).map_or(0, |c| c.len())
+/// A script that does nothing, in the definition of the profiles a new generation of the app
+/// boots: it tells the server these are not the profiles of the generation before.
+fn generation_mark(generation: u64) -> String {
+    format!("/* pyro-studio: app generation {generation} */")
 }
 
 #[cfg(test)]

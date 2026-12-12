@@ -343,9 +343,11 @@ impl Server {
         }
     }
 
-    /// Retires a profile (it must not be the base of one that is still registered).
-    pub fn unregister_profile(&self, id: u64) {
-        let _ = self.control.call("Pyro.unregisterPreparedPage", json!({ "profileId": id }), None);
+    /// Retires a profile. `Err` when it is the base of one that is still registered (retire that
+    /// one first, then try again) or the server does not answer; `Ok(false)`: it was gone already.
+    pub fn unregister_profile(&self, id: u64) -> Result<bool, String> {
+        let r = self.control.call("Pyro.unregisterPreparedPage", json!({ "profileId": id }), None)?;
+        Ok(r["removed"].as_bool().unwrap_or(true))
     }
 
     /// Whether the server process still runs.

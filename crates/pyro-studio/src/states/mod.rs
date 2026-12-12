@@ -274,6 +274,12 @@ pub struct LiveFrame {
 
 impl LiveFrame {
     fn connect(&self) -> Result<RemoteFrame, String> {
+        // The fork server died (or was stopped) since the States were built: it starts again
+        // here, and its profiles are built again before the frame asks for one.
+        let (server, epoch) = self.core.server.server()?;
+        if self.core.mat.built_epoch().is_some_and(|e| e != epoch) {
+            self.core.materialize(None);
+        }
         let profile = self.core.mat.profile(&self.state).ok_or_else(|| {
             match self.core.mat.status(&self.state) {
                 Some(s) if s.phase == Phase::Failed => format!("State {:?} failed to build: {}", self.state, s.message),
@@ -281,7 +287,6 @@ impl LiveFrame {
                 _ => format!("State {:?} is not materialized", self.state),
             }
         })?;
-        let (server, _) = self.core.server.server()?;
         let mut spec = self.spec.clone();
         if let Ok(e) = self.core.store.resolve(&self.state) {
             if let Some(dpr) = e.environment.dpr {

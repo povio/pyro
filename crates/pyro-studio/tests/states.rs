@@ -337,3 +337,84 @@ fn frame_file_grows_when_the_page_is_larger() {
     assert_eq!(text_of(&f, "st"), "2 items");
     core.shutdown();
 }
+
+// ───────────────────────────── the app changes under the States ─────────────────────────────
+
+/// An app whose page can be swapped while it runs (`page` holds the HTML).
+fn serve_swappable(page: Arc<Mutex<String>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let page = page.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let (ctype, body) = if path.starts_with("/api/items") {
+                    ("application/json", r#"[{"name":"Panda"}]"#.to_owned())
+                } else {
+                    ("text/html; charset=utf-8", page.lock().unwrap().clone())
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+fn version_page(v: &str) -> String {
+    format!("<!doctype html><meta charset=utf-8><title>App</title><h1 id=v>{v}</h1><button id=b>Go</button>")
+}
+
+fn open_text(core: &Arc<StatesCore>, id: &str, frame: FrameId) -> Result<String, String> {
+    let f = core.open(id, spec(320, 240), frame, 0.0, Box::new(Collect::default()))?;
+    Ok(text_of(&f, "v"))
+}
+
+/// An app change (a generation bump) rebuilds the root and every State without a `shutdown`,
+/// and a frame opened afterwards shows the new app. A killed server is started again by the next call.
+#[test]
+fn an_app_change_rebuilds_without_a_shutdown_and_a_killed_server_recovers() {
+    let Ok(bin) = find_pyro() else {
+        eprintln!("SKIPPED: no pyro binary");
+        return;
+    };
+    let page = Arc::new(Mutex::new(version_page("one")));
+    let origin = serve_swappable(page.clone());
+    let worktree = tmp("change");
+    let core = StatesCore::new(&worktree, Some(bin));
+    core.set_app_url(Some(&format!("{origin}/")));
+    let mut home = core.create("Home", None).unwrap();
+    home.route = Some("/".into());
+    core.update(home).unwrap();
+    let mut dlg = core.create("Home dark", Some("home")).unwrap();
+    dlg.environment.color_scheme = Some("dark".into());
+    core.update(dlg).unwrap();
+    assert!(core.materialize(None).iter().all(|s| s.phase == Phase::Ready));
+    assert_eq!(open_text(&core, "home", 1).unwrap(), "one");
+
+    for (n, version) in ["two", "three"].iter().enumerate() {
+        *page.lock().unwrap() = version_page(version);
+        core.bump_generation();
+        let t = Instant::now();
+        let built = core.materialize(None);
+        eprintln!("rebuild after the app changed ({version}): {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+        assert!(built.iter().all(|s| s.phase == Phase::Ready && !s.cached), "{built:?}");
+        assert_eq!(open_text(&core, "home", 10 + n as FrameId).unwrap(), *version);
+        assert_eq!(open_text(&core, "home-dark", 20 + n as FrameId).unwrap(), *version);
+    }
+    assert_eq!(core.server_status().starts, 1, "the server did not need a restart");
+
+    // The server is killed: the next open starts it again, builds the States and shows the app.
+    let pid = core.server_status().pid.unwrap() as libc::pid_t;
+    unsafe { libc::killpg(pid, libc::SIGKILL) };
+    std::thread::sleep(Duration::from_millis(300));
+    *page.lock().unwrap() = version_page("four");
+    assert_eq!(open_text(&core, "home", 30).unwrap(), "four");
+    assert_eq!(open_text(&core, "home-dark", 31).unwrap(), "four");
+    assert!(core.server_status().starts >= 2);
+    core.shutdown();
+    let _ = std::fs::remove_dir_all(&worktree);
+}
