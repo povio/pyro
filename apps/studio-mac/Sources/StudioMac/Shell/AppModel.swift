@@ -188,9 +188,12 @@ final class AppModel: ObservableObject {
 
     func doStart(_ input: StartWork) async throws -> Workspace {
         guard let pid = projectId else { throw WorkspaceError.Invalid(message: "No project is open") }
-        let core = core
-        let w = try await offMain { try core.startWork(project: pid, input: input) }
+        var params: [String: Any] = ["project": pid, "title": input.title, "carry_base_edits": input.carryBaseEdits, "start_dev_server": input.startDevServer]
+        if let t = input.ticket { params["ticket"] = t }
+        if let p = input.parent { params["parent"] = p }
+        let o = try await act("start_work", params)
         await reload(pid)
+        guard let id = o["id"] as? String, let w = workspaces[pid]?.first(where: { $0.id == id }) else { throw WorkspaceError.Invalid(message: "The new workspace did not show up.") }
         return w
     }
 
@@ -214,8 +217,12 @@ final class AppModel: ObservableObject {
     }
 
     func doSave(_ w: Workspace, message: String?) async throws -> SaveResult {
-        let core = core, pid = w.project, wid = w.id
-        let r = try await offMain { try core.save(project: pid, workspace: wid, message: message) }
+        let pid = w.project, wid = w.id
+        var params: [String: Any] = ["project": pid, "workspace": wid]
+        if let message { params["message"] = message }
+        let o = try await act("save", params)
+        let push: PushOutcome = { switch o["push"] as? String { case "Pushed": return .pushed; case "NoRemote": return .noRemote; case "PullFirst": return .pullFirst; case "Failed": return .failed; default: return .upToDate } }()
+        let r = SaveResult(commit: o["commit"] as? String, message: o["message"] as? String, files: (o["files"] as? NSNumber)?.uint32Value ?? 0, push: push, pushMessage: o["push_message"] as? String)
         await reload(pid)
         design?.states.appChanged()
         return r
@@ -234,15 +241,18 @@ final class AppModel: ObservableObject {
     }
 
     func doShare(_ w: Workspace, title: String?, body: String?, draft: Bool) async throws -> PullRequest {
-        let core = core, pid = w.project, wid = w.id
-        let pr = try await offMain { try core.share(project: pid, workspace: wid, title: title, body: body, draft: draft) }
+        let pid = w.project, wid = w.id
+        var params: [String: Any] = ["project": pid, "workspace": wid, "draft": draft]
+        if let title { params["title"] = title }
+        if let body { params["body"] = body }
+        let pr = Self.pr(try await act("share", params))
         await reload(pid)
         return pr
     }
 
     func doUpdate(_ w: Workspace) async throws -> UpdateResult {
-        let core = core, pid = w.project, wid = w.id
-        let r = try await offMain { try core.updateFromBase(project: pid, workspace: wid) }
+        let pid = w.project, wid = w.id
+        let r = Self.update(try await act("update_from_base", ["project": pid, "workspace": wid]))
         await reload(pid)
         design?.states.appChanged()
         return r
@@ -274,8 +284,9 @@ final class AppModel: ObservableObject {
     }
 
     func doPark(_ w: Workspace, _ choice: UnsavedChoice) async throws {
-        let core = core, pid = w.project, wid = w.id
-        _ = try await offMain { try core.park(project: pid, workspace: wid, unsaved: choice) }
+        let pid = w.project, wid = w.id
+        let unsaved = choice == .save ? "save" : choice == .discard ? "discard" : "ask"
+        _ = try await act("park", ["project": pid, "workspace": wid, "unsaved": unsaved], count: UInt32(w.changedFiles.count))
         await reload(pid)
     }
 
@@ -285,16 +296,16 @@ final class AppModel: ObservableObject {
     }
 
     func doResume(_ w: Workspace, devServer: Bool = true) async throws {
-        let core = core, pid = w.project, wid = w.id
-        _ = try await offMain { try core.resume(project: pid, workspace: wid, startDevServer: devServer) }
+        let pid = w.project, wid = w.id
+        _ = try await act("resume", ["project": pid, "workspace": wid, "start_dev_server": devServer])
         await reload(pid)
     }
 
     func resume(_ w: Workspace) async { await attempt("Could not resume") { _ in try await self.doResume(w) } }
 
     func doDiscard(_ w: Workspace, confirm: Bool) async throws {
-        let core = core, pid = w.project, wid = w.id
-        try await offMain { try core.discard(project: pid, workspace: wid, confirm: confirm) }
+        let pid = w.project, wid = w.id
+        _ = try await act("discard", ["project": pid, "workspace": wid, "confirm": confirm])
         await reload(pid)
     }
 
@@ -322,8 +333,8 @@ final class AppModel: ObservableObject {
     }
 
     func doSignOff(_ w: Workspace, confirm: Bool) async throws -> PullRequest {
-        let core = core, pid = w.project, wid = w.id
-        let pr = try await offMain { try core.signOff(project: pid, workspace: wid, confirm: confirm) }
+        let pid = w.project, wid = w.id
+        let pr = Self.pr(try await act("sign_off", ["project": pid, "workspace": wid, "confirm": confirm]))
         await reload(pid)
         reloadProjects()
         return pr
