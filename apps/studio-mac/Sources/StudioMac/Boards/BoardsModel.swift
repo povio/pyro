@@ -62,7 +62,7 @@ final class BoardsModel: ObservableObject {
         let me = t.saved?.me.map { jsonText($0) } ?? "{}"
         boards = Boards(workspaces: app.core, tokens: t, url: serverURL, meJson: me)
         build = Build(boards: boards)
-        backend = Backend(dataDir: app.core.dataDir())
+        backend = app.backendModel.core
         signedIn = t.signedIn
     }
 

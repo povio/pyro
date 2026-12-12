@@ -79,6 +79,8 @@ struct ModeArea: View {
                 OverviewView(model: model, boards: model.boards)
             } else if model.tab == .build {
                 BuildView(model: model, boards: model.boards)
+            } else if model.tab == .backend {
+                BackendView(model: model, b: model.backendModel)
             } else {
                 NotBuilt(tab: model.tab)
             }

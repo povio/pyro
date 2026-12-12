@@ -100,6 +100,8 @@ final class AppModel: ObservableObject {
     /// A button on the toast (Undo for a card move).
     @Published var toastAction: (label: String, run: () -> Void)?
     lazy var boards: BoardsModel = BoardsModel(app: self)
+    lazy var backendModel: BackendModel = BackendModel(app: self)
+    var backendStarted = false
     var boardsStarted = false
     var hookTasks: [Task<Void, Never>] = []
     var lastChecks: [String: String] = [:]
@@ -558,7 +560,7 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() {
-        if boardsStarted { boards.backend.shutdown() }
+        if backendStarted { backendModel.core.shutdown() }
         design?.states.shutdown()
         core.shutdown()
     }

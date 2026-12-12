@@ -97,7 +97,7 @@ pub struct EnvVar {
 
 #[derive(uniffi::Object)]
 pub struct Backend {
-    core: crate::backend::Backend,
+    core: Arc<crate::backend::Backend>,
     listener: RwLock<Option<Arc<dyn BackendListener>>>,
     tailers: Mutex<HashMap<String, Tailer>>,
 }
@@ -120,7 +120,13 @@ impl Backend {
     /// `data_dir`: the Studio data dir (`Workspaces.data_dir()`).
     #[uniffi::constructor]
     pub fn new(data_dir: String) -> Arc<Backend> {
-        Arc::new(Backend { core: crate::backend::Backend::new(Options { data_dir: PathBuf::from(data_dir), ..Default::default() }), listener: RwLock::new(None), tailers: Mutex::new(HashMap::new()) })
+        Arc::new(Backend { core: Arc::new(crate::backend::Backend::new(Options { data_dir: PathBuf::from(data_dir), ..Default::default() })), listener: RwLock::new(None), tailers: Mutex::new(HashMap::new()) })
+    }
+
+    /// Puts `backend.*` on the assistant's action bus (the same code the Backend views call).
+    pub fn attach(&self, assistant: Arc<crate::assistant_ffi::Assistant>, workspaces: Arc<crate::workspace_ffi::Workspaces>) {
+        let core = assistant.core_for_boards();
+        crate::backend::actions::register(core.bus(), self.core.clone(), workspaces.manager());
     }
 
     pub fn set_token_provider(&self, provider: Option<Arc<dyn TokenProvider>>) {
@@ -181,6 +187,13 @@ impl Backend {
     // schema and migrations
     pub fn local_schema(&self, project_key: String, workspace: String) -> R<String> {
         json(&self.core.local_schema(&project_key, &workspace)?)
+    }
+    /// A hosted environment's schema (read-only credentials), `Schema` JSON.
+    pub fn env_schema(&self, root: String, env: String) -> R<String> {
+        let p = self.project_at(&root)?;
+        let api = self.api_for(&p);
+        let e = self.core.find_env(api.as_ref(), &p.project_id, &env)?;
+        json(&self.core.env_schema(api.as_ref(), &e)?)
     }
     pub fn migration_status(&self, workspace_dir: String, project_key: String, workspace: String) -> R<String> {
         let set = migration_set_at(&workspace_dir)?;
@@ -355,4 +368,49 @@ impl Backend {
 fn migration_set_at(dir: &str) -> R<migrations::MigrationSet> {
     let p = project::detect(&PathBuf::from(dir)).ok_or_else(|| fail("NotAvailable", "This workspace is not a Robodev project."))?;
     crate::backend::migration_set(&p).ok_or_else(|| fail("NotAvailable", "This project has not turned on migrations (no robodev/migrations folder)."))
+}
+
+/// A fake Robodev API on a free local port, for the app's `--backendtest` (never the real service).
+#[derive(uniffi::Object)]
+pub struct FakeRobodevServer {
+    fake: Mutex<Option<crate::backend::fake::FakeRobodev>>,
+    url: String,
+}
+
+#[uniffi::export]
+impl FakeRobodevServer {
+    #[uniffi::constructor]
+    pub fn start() -> Arc<FakeRobodevServer> {
+        let fake = crate::backend::fake::FakeRobodev::start();
+        let url = fake.url.clone();
+        Arc::new(FakeRobodevServer { fake: Mutex::new(Some(fake)), url })
+    }
+    pub fn url(&self) -> String {
+        self.url.clone()
+    }
+    pub fn token(&self) -> String {
+        crate::backend::fake::TOKEN.to_string()
+    }
+    /// The preview environment the pull request's workflow would create (`status`: ready, provisioning, failed).
+    pub fn add_preview(&self, pull_request: u64, status: String) {
+        if let Some(f) = self.fake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f.add_preview(pull_request, &status);
+        }
+    }
+    /// The read-only connection string handed out for an environment id (`prj_demo_staging`).
+    pub fn set_connection(&self, env_id: String, url: String) {
+        if let Some(f) = self.fake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f.with(|s| {
+                s.connections.retain(|(i, _)| *i != env_id);
+                s.connections.push((env_id, url));
+            });
+        }
+    }
+    /// `METHOD /path` of every request so far.
+    pub fn requests(&self) -> Vec<String> {
+        self.fake.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.requests().into_iter().map(|(m, p)| format!("{m} {p}")).collect()).unwrap_or_default()
+    }
+    pub fn stop(&self) {
+        self.fake.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }

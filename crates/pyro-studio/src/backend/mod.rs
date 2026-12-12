@@ -13,6 +13,7 @@
 //! **Nothing in this module calls the real Robodev service unless a host hands the client a token
 //! and a base URL.** Tests use `fake::FakeRobodev` only.
 
+pub mod actions;
 pub mod api;
 pub mod apis;
 pub mod client;
