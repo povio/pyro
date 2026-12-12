@@ -264,7 +264,7 @@ pub fn inspect(engine: &dyn FrameHost, frame: FrameId, path: &[u32]) -> Result<I
     let raw = raw.ok_or("the element is not in this frame")?;
     let mut rules = Vec::new();
     for r in raw.rules {
-        let (file, line) = locate_rule(r.sheet_id.as_deref(), &r.rule.selector, &r.text);
+        let (file, line) = locate_rule(r.sheet_id.as_deref().or(Some(r.rule.sheet.as_str()).filter(|n| n.starts_with("http://")).filter(|_| r.sheet_id.is_none())), &r.rule.selector, &r.text);
         let inline = r.rule.origin == "inline";
         let spec = if inline { (0, 0, 0) } else { selector_specificity(&r.rule.selector) };
         let layer = r.rule.at.iter().rev().find_map(|a| a.strip_prefix("@layer ").map(str::to_string));
@@ -492,6 +492,13 @@ fn insets(out: &mut Vec<Guide>, inner: Rect, outer: Rect) {
 /// File and line of a rule of a Vite dev stylesheet: the line of the first place in the file
 /// where the selector is written. `None` for generated CSS or an unreadable file.
 fn locate_rule(sheet_file: Option<&str>, selector: &str, rule_text: &str) -> (Option<String>, Option<u32>) {
+    // A stylesheet linked from a plain page: its URL is fetched and its path (relative to the
+    // site) is the file the adapter resolves against the project.
+    if let Some(url) = sheet_file.filter(|f| f.starts_with("http://")) {
+        let rel = url.splitn(4, '/').nth(3).unwrap_or("").split(['?', '#']).next().unwrap_or("").to_string();
+        let line = fetch_fresh(url).and_then(|t| line_of_rule(&t, selector, rule_text));
+        return (Some(rel), line);
+    }
     let Some(file) = sheet_file.filter(|f| f.starts_with('/')) else { return (sheet_file.map(str::to_owned), None) };
     let line = std::fs::read_to_string(file).ok().and_then(|text| line_of_rule(&text, selector, rule_text));
     (Some(file.to_owned()), line)

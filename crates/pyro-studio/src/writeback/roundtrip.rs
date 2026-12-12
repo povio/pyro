@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::adapter::Options;
+// Colour and length parsing live beside Tailwind's tables but compare plain CSS values.
 use super::tailwind::{parse_color, px_of};
 use super::{format_files, plan, FormatReport, WritePlan};
 use crate::edit::{Change, EditIntent, EditSession};

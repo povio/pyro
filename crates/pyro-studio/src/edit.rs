@@ -51,7 +51,7 @@ pub struct Target {
     pub classes: Vec<String>,
     /// `data-pyro-src` of the element or its nearest ancestor that has one.
     pub data_src: Option<String>,
-    /// Where the element's JSX is written, when the inspector found it.
+    /// Where the element is written (JSX, or a line of the served `.html` file), when the inspector found it.
     pub source: Option<Source>,
     /// The element's own text (collapsed whitespace): with tag and classes it identifies an
     /// element the inspector could not place in the source.
