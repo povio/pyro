@@ -2,6 +2,8 @@ import SwiftUI
 
 struct ProjectsHome: View {
     @ObservedObject var model: AppModel
+    @State private var openRobodev = false
+    @State private var newRobodev = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -9,6 +11,8 @@ struct ProjectsHome: View {
                 Logo()
                 Text("Pyro Studio").font(.system(size: 15, weight: .semibold))
                 Spacer()
+                Button { openRobodev = true } label: { Label("Open a Robodev project", systemImage: "server.rack") }.buttonStyle(.shell)
+                Button { newRobodev = true } label: { Label("New Robodev project", systemImage: "plus.square") }.buttonStyle(.shell)
                 Button { model.dialog = .cloneRepo } label: { Label("Clone from GitHub", systemImage: "arrow.down.circle") }.buttonStyle(.shell)
                 Button { model.openFolderPanel() } label: { Label("Open folder", systemImage: "folder") }.buttonStyle(.shellPrimary)
             }
@@ -31,6 +35,8 @@ struct ProjectsHome: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .sheet(isPresented: $openRobodev) { OpenRobodevSheet(model: model, b: model.backendModel, shown: $openRobodev) }
+        .sheet(isPresented: $newRobodev) { NewRobodevSheet(b: model.backendModel, shown: $newRobodev) }
     }
 }
 
