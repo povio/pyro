@@ -77,6 +77,50 @@ pub(crate) fn default_signals(command: &mut Command) {
     }
 }
 
+/// The subcommands that only read the repository.
+pub(crate) fn is_read_only(args: &[&str]) -> bool {
+    let sub = args.first().copied().unwrap_or("");
+    match sub {
+        "status" | "rev-parse" | "rev-list" | "show-ref" | "for-each-ref" | "log" | "diff" | "show" | "cat-file" | "ls-files" | "merge-base" | "blame" | "describe" | "grep" | "ls-tree" | "name-rev" | "var" | "check-ignore" | "diff-tree" | "diff-files" | "diff-index" | "shortlog" | "count-objects" | "version" => true,
+        "remote" => matches!(args.get(1).copied(), Some("get-url" | "-v" | "show") | None),
+        "symbolic-ref" => args.iter().filter(|a| !a.starts_with('-')).count() <= 2,
+        "worktree" => args.iter().any(|a| *a == "list"),
+        "config" => args.iter().any(|a| matches!(*a, "--get" | "--get-all" | "--list" | "-l")),
+        "branch" => args.iter().any(|a| matches!(*a, "--list" | "--show-current" | "-r" | "-a" | "--contains")),
+        _ => false,
+    }
+}
+
+/// The lock that orders the writing git commands of one repository (all of its worktrees: they share refs and the object store).
+pub(crate) fn repo_lock(dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = common_dir(dir);
+    let mut map = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_default().clone()
+}
+
+/// The repository's `.git` folder shared by its worktrees, found by reading `.git` files: no process is started.
+fn common_dir(dir: &Path) -> std::path::PathBuf {
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        let dot = d.join(".git");
+        if dot.is_dir() {
+            return dot;
+        }
+        if let Ok(text) = std::fs::read_to_string(&dot) {
+            // `gitdir: <repo>/.git/worktrees/<name>`
+            if let Some(g) = text.trim().strip_prefix("gitdir:").map(|g| std::path::PathBuf::from(g.trim())) {
+                let g = if g.is_absolute() { g } else { d.join(g) };
+                return g.ancestors().find(|a| a.file_name().is_some_and(|n| n == ".git")).map(Path::to_path_buf).unwrap_or(g);
+            }
+        }
+        at = d.parent();
+    }
+    dir.to_path_buf()
+}
+
 impl Tools {
     fn command(&self, program: &str, dir: &Path) -> Command {
         let mut c = Command::new(program);
@@ -88,6 +132,8 @@ impl Tools {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("LC_ALL", "C")
+            // A read never takes `index.lock` (status would otherwise refresh the index and make a commit in the same worktree fail).
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null());
         default_signals(&mut c);
         c
@@ -95,6 +141,9 @@ impl Tools {
 
     /// Runs git in `dir`; a failure to run or a non-zero exit comes back in `Out`.
     pub fn git_try(&self, dir: &Path, args: &[&str]) -> Out {
+        // Commands that write run one at a time per repository; reads go straight through (they take no locks).
+        let lock = (!is_read_only(args)).then(|| repo_lock(dir));
+        let _turn = lock.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         match self.command(&self.git, dir).args(args).output() {
             Ok(o) => Out {
                 ok: o.status.success(),
@@ -227,5 +276,77 @@ mod tests {
         assert_eq!(github_repo("git@github.com:povio/pyro.git").as_deref(), Some("povio/pyro"));
         assert_eq!(github_repo("https://github.com/povio/pyro").as_deref(), Some("povio/pyro"));
         assert_eq!(github_repo("/tmp/remote.git"), None);
+    }
+
+    #[test]
+    fn read_only_commands_are_told_apart() {
+        for a in [&["status", "--porcelain"][..], &["rev-parse", "HEAD"], &["remote", "get-url", "origin"], &["symbolic-ref", "--short", "HEAD"], &["worktree", "list"]] {
+            assert!(is_read_only(a), "{a:?}");
+        }
+        for a in [&["add", "-A"][..], &["commit", "-m", "x"], &["symbolic-ref", "HEAD", "refs/heads/x"], &["worktree", "add", "x"], &["remote", "add", "o", "u"], &["stash", "push"]] {
+            assert!(!is_read_only(a), "{a:?}");
+        }
+    }
+
+    /// Status polling in a tight loop (from several threads, as the changes poll, Build's evidence scan and the sidebar do) while
+    /// Save-style add and commit run in the same worktree: nothing fails on `index.lock`.
+    #[test]
+    fn polling_status_never_blocks_a_commit() {
+        let base = std::env::temp_dir().join(format!("studio-git-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let tools = Tools { git: "git".into(), gh: "gh".into(), path: tool_path() };
+        let run = |dir: &Path, args: &[&str]| tools.git(dir, args).unwrap_or_else(|e| panic!("{e:?}"));
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["config", "user.name", "T"]);
+        run(&repo, &["config", "user.email", "t@e.x"]);
+        run(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "0\n").unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-q", "-m", "init"]);
+        let wt = base.join("wt");
+        run(&repo, &["worktree", "add", "-q", "-b", "work", &wt.to_string_lossy()]);
+        // Many files so that refreshing the index takes long enough for a race to show.
+        for n in 0..300 {
+            std::fs::write(wt.join(format!("f{n}.txt")), "x\n").unwrap();
+        }
+        run(&wt, &["add", "-A"]);
+        run(&wt, &["commit", "-q", "-m", "files"]);
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pollers: Vec<_> = (0..3)
+            .map(|_| {
+                let (tools, wt, stop) = (tools.clone(), wt.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut bad = Vec::new();
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let out = tools.git_try(&wt, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+                        if !out.ok {
+                            bad.push(out.problem());
+                        }
+                    }
+                    bad
+                })
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for round in 0..25 {
+            // Touch the files' timestamps so each status has an index to refresh.
+            for n in 0..300 {
+                std::fs::write(wt.join(format!("f{n}.txt")), format!("{round}\n")).unwrap();
+            }
+            for args in [&["add", "-A"][..], &["commit", "-q", "-m", "round"]] {
+                if let Err(e) = tools.git(&wt, args) {
+                    failures.push(format!("{e:?}"));
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for p in pollers {
+            failures.extend(p.join().unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(failures.is_empty(), "git failed while polling: {failures:?}");
     }
 }

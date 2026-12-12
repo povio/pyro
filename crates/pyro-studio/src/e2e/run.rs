@@ -312,7 +312,7 @@ impl RunStore {
 // ───────────────────────────── git and the binary ─────────────────────────────
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git").current_dir(dir).args(args).output().ok()?;
+    let o = Command::new("git").current_dir(dir).env("GIT_OPTIONAL_LOCKS", "0").args(args).output().ok()?;
     if !o.status.success() {
         return None;
     }

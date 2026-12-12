@@ -34,7 +34,7 @@ pub struct Evidence {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    Command::new("git").current_dir(dir).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+    Command::new("git").current_dir(dir).env("GIT_OPTIONAL_LOCKS", "0").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
 }
 
 /// Reads the evidence from git (`base...HEAD` plus uncommitted files) and from `.pyro-studio`.

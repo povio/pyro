@@ -191,7 +191,7 @@ pub fn github_slug(url: &str) -> Option<String> {
 fn git(dir: &Path, args: &[&str], env: &[(&str, &Path)], stdin: Option<&[u8]>) -> Result<String, String> {
     use std::io::Write;
     let mut c = Command::new("git");
-    c.current_dir(dir).args(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    c.current_dir(dir).env("GIT_OPTIONAL_LOCKS", "0").args(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     for (k, v) in env {
         c.env(k, v);
     }

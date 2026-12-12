@@ -219,7 +219,7 @@ pub fn similarity(a: &str, b: &str) -> f64 {
 // ───────────────────────────── git ─────────────────────────────
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git").current_dir(dir).args(args).output().ok()?;
+    let o = Command::new("git").current_dir(dir).env("GIT_OPTIONAL_LOCKS", "0").args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 

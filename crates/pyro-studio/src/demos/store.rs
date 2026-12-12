@@ -445,7 +445,7 @@ pub fn status_of(demo: &Demo, ctx: &StatusContext, deep: &[String]) -> DemoStatu
 
 /// The workspace's `HEAD` as a short commit id (`None` outside a git repository).
 pub fn head_commit(worktree: &Path) -> Option<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(worktree).args(["rev-parse", "--short=9", "HEAD"]).output().ok()?;
+    let out = std::process::Command::new("git").env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(worktree).args(["rev-parse", "--short=9", "HEAD"]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|s| !s.is_empty())
 }
 
