@@ -233,12 +233,19 @@ impl StatesCore {
     /// unused: the State has it), its pixels delivered to `sink` as `frame`, the first at once.
     /// `min_interval_ms` caps the frame rate (0: as fast as they are acked).
     pub fn open(self: &Arc<Self>, id: &str, spec: FrameSpec, frame: FrameId, min_interval_ms: f64, sink: Box<dyn Sink>) -> Result<LiveFrame, String> {
+        self.open_with_capacity(id, spec, frame, min_interval_ms, sink, None)
+    }
+
+    /// As [`StatesCore::open`], with the frame's shared file sized for `capacity_px` pixels (a
+    /// test of the file growing when the page lays out larger than it).
+    pub fn open_with_capacity(self: &Arc<Self>, id: &str, spec: FrameSpec, frame: FrameId, min_interval_ms: f64, sink: Box<dyn Sink>, capacity_px: Option<usize>) -> Result<LiveFrame, String> {
         let live = LiveFrame {
             core: self.clone(),
             state: id.to_owned(),
             spec,
             frame,
             interval: min_interval_ms,
+            capacity_px,
             sink: SharedSink(Arc::new(Mutex::new(sink))),
             remote: Mutex::new(None),
             interactions: AtomicU64::new(0),
@@ -256,6 +263,7 @@ pub struct LiveFrame {
     spec: FrameSpec,
     frame: FrameId,
     interval: f64,
+    capacity_px: Option<usize>,
     sink: SharedSink,
     remote: Mutex<Option<RemoteFrame>>,
     interactions: AtomicU64,
@@ -277,7 +285,7 @@ impl LiveFrame {
                 spec.scale = dpr;
             }
         }
-        server.open(profile, self.frame, &spec, self.interval, Box::new(self.sink.clone()))
+        server.open_with_capacity(profile, self.frame, &spec, self.interval, Box::new(self.sink.clone()), self.capacity_px)
     }
 
     fn with<T>(&self, f: impl FnOnce(&RemoteFrame) -> Result<T, String>) -> Result<T, String> {

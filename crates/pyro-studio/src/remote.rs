@@ -39,6 +39,8 @@ pub fn last_copy_ms(frame: FrameId) -> f64 {
 const SHM_MAGIC: &[u8; 4] = b"PYSF";
 const SHM_HEADER: usize = 64;
 /// How long a command may take to answer.
+/// The largest frame file made when a page lays out larger than the viewport.
+const MAX_FRAME_BYTES: u64 = 512 * 1024 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a command may take to change its frame's pixels and still count as their cause.
 const CAUSE_EXPIRES: Duration = Duration::from_millis(100);
@@ -364,20 +366,36 @@ impl Server {
         min_interval_ms: f64,
         sink: Box<dyn Sink>,
     ) -> Result<RemoteFrame, String> {
+        self.open_with_capacity(state, frame, spec, min_interval_ms, sink, None)
+    }
+
+    /// As [`Server::open`], with the shared file sized for `capacity_px` pixels instead of the
+    /// viewport's (a test of the file growing: a page can lay out larger than its viewport).
+    pub fn open_with_capacity(
+        &self,
+        state: u64,
+        frame: FrameId,
+        spec: &FrameSpec,
+        min_interval_ms: f64,
+        sink: Box<dyn Sink>,
+        capacity_px: Option<usize>,
+    ) -> Result<RemoteFrame, String> {
         let (width, height) = (
             (f64::from(spec.width) * spec.scale).round() as usize,
             (f64::from(spec.height) * spec.scale).round() as usize,
         );
         let n = self.next_frame.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("pyro-studio-{}-{n}.frame", std::process::id()));
-        let map = Arc::new(Map::create(&path, SHM_HEADER + width * height * 4)?);
+        let map = Arc::new(Mutex::new(Arc::new(Map::create(&path, SHM_HEADER + capacity_px.unwrap_or(width * height) * 4)?)));
         let cause: Arc<Mutex<Option<Instant>>> = Arc::default();
         let (reader_map, reader_cause) = (map.clone(), cause.clone());
+        let mut grown = 0u32;
         let on_event: OnEvent = Box::new(move |conn, message| {
             let p = &message["params"];
             match message["method"].as_str() {
                 Some("Pyro.screencastFrame") => {
-                    if let Some((update, pixels)) = reader_map.frame(frame, p) {
+                    let current = reader_map.lock().unwrap().clone();
+                    if let Some((update, pixels)) = current.frame(frame, p) {
                         LAST_COPY_MS.lock().unwrap().insert(frame, p["copyMs"].as_f64().unwrap_or(0.0));
                         let since = reader_cause.lock().unwrap().take().map(|t| t.elapsed());
                         let since_cause_ms = since.filter(|d| *d <= CAUSE_EXPIRES).map(|d| d.as_secs_f64() * 1000.0);
@@ -387,7 +405,38 @@ impl Server {
                     let _ = conn.send("Page.screencastFrameAck", json!({ "sessionId": p["sessionId"] }), message["sessionId"].as_str());
                 }
                 Some("Pyro.screencastError") => {
-                    eprintln!("pyro-studio: frame {frame}: {}", p["message"].as_str().unwrap_or("screencast error"));
+                    let message_text = p["message"].as_str().unwrap_or("screencast error");
+                    // The page laid out larger than the shared file: make a bigger one, point the
+                    // screencast at it and start it again (the first frame of the new one is whole).
+                    // Sends only: this runs on the thread that reads the replies.
+                    match p["needed"].as_u64() {
+                        Some(needed) if grown < 4 && needed <= MAX_FRAME_BYTES => {
+                            grown += 1;
+                            let bigger = std::env::temp_dir().join(format!("pyro-studio-{}-{n}-g{grown}.frame", std::process::id()));
+                            let len = (needed as usize + needed as usize / 4).min(MAX_FRAME_BYTES as usize);
+                            match Map::create(&bigger, len) {
+                                Ok(m) => {
+                                    *reader_map.lock().unwrap() = Arc::new(m);
+                                    let s = message["sessionId"].as_str();
+                                    let _ = conn.send("Page.stopScreencast", json!({}), s);
+                                    let _ = conn.send(
+                                        "Page.startScreencast",
+                                        json!({ "format": "rgba", "shm": bigger.to_string_lossy(), "minInterval": min_interval_ms }),
+                                        s,
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!("pyro-studio: frame {frame}: {message_text}; cannot grow it: {e}");
+                                    sink.loaded(frame, false);
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            eprintln!("pyro-studio: frame {frame}: {message_text}; too large to show");
+                            sink.loaded(frame, false);
+                        }
+                        None => eprintln!("pyro-studio: frame {frame}: {message_text}"),
+                    }
                 }
                 _ => {}
             }
@@ -524,7 +573,7 @@ pub struct RemoteFrame {
     conn: Arc<Conn>,
     session: String,
     cause: Arc<Mutex<Option<Instant>>>,
-    _map: Arc<Map>,
+    _map: Arc<Mutex<Arc<Map>>>,
 }
 
 impl RemoteFrame {

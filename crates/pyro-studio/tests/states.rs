@@ -312,3 +312,28 @@ fn states_build_open_edit_and_reset() {
     assert_ne!(unsafe { libc::killpg(pid2, 0) }, 0, "shutdown leaves no process");
     let _ = std::fs::remove_dir_all(&worktree);
 }
+
+/// A page that lays out larger than the frame's shared file: the file grows and the pixels
+/// still arrive (they used to never come).
+#[test]
+fn frame_file_grows_when_the_page_is_larger() {
+    let Ok(bin) = find_pyro() else {
+        eprintln!("SKIPPED: no pyro binary");
+        return;
+    };
+    let origin = serve_app();
+    let worktree = tmp("grow");
+    let core = StatesCore::new(&worktree, Some(bin));
+    core.set_app_url(Some(&format!("{origin}/")));
+    let mut home = core.create("Home", None).unwrap();
+    home.route = Some("/".into());
+    core.update(home).unwrap();
+    let statuses = core.materialize(None);
+    assert!(statuses.iter().all(|s| s.phase == Phase::Ready), "{statuses:?}");
+    let sink = Collect::default();
+    // 100 x 100 px of file for a 480 x 360 frame.
+    let f = core.open_with_capacity("home", spec(480, 360), 1, 0.0, Box::new(sink.clone()), Some(100 * 100)).unwrap();
+    sink.wait_first(0, 1);
+    assert_eq!(text_of(&f, "st"), "2 items");
+    core.shutdown();
+}
