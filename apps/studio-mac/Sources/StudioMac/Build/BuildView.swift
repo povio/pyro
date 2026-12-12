@@ -130,7 +130,7 @@ struct ItemDetail: View {
                 Text(card["title"].s.isEmpty ? item["title"].s : card["title"].s).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 Pill(text: card.exists ? card["column"].s : item["column"].s)
                 Spacer()
-                if boards.workspace(of: key) == nil && card.exists { Button("Start work") { Task { await boards.startWork(card: key) } }.buttonStyle(.shellPrimary) }
+                if boards.workspace(of: key) == nil && card.exists && card["group"].s != "done" { Button("Start work") { Task { await boards.startWork(card: key) } }.buttonStyle(.shellPrimary) }
                 else if let w = boards.workspace(of: key) {
                     Button("Open in Design") { Task { await model.select(w); model.tab = .design } }.buttonStyle(.shell)
                 }

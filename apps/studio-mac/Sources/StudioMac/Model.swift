@@ -281,10 +281,10 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     }
 
     /// The frames load another page (another workspace, or the same one's dev server on a new port).
-    func reload(url: String) {
+    func reload(url: String, appBase: String? = nil) {
         guard let studio else { return }
         self.url = url
-        states.appURLChanged(url)
+        states.appURLChanged(appBase ?? url)
         for sl in slots { pendingLoads[sl.id, default: 0] += 1 }
         status = "Loading \(url)"
         selection = nil

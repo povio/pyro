@@ -440,12 +440,12 @@ pub fn diagnose(i: &Input) -> Diagnosis {
                             Some(cg) => {
                                 evidence.push(format!("Source change: {}{}.", cg.sha.as_ref().map(|s| format!("{} {} - ", &s[..s.len().min(9)], cg.subject.clone().unwrap_or_default())).unwrap_or_default(), cg.note));
                                 d.summary.push_str(&match (&cg.sha, cg.certain) {
-                                    (Some(sha), true) => format!(" It changed in commit {}.", &sha[..sha.len().min(9)]),
-                                    (Some(sha), false) => format!(" Likely commit {} (a guess).", &sha[..sha.len().min(9)]),
-                                    (None, _) => " It changed in your uncommitted work.".into(),
+                                    (Some(sha), true) => format!(" It changed in the save {}{}.", &sha[..sha.len().min(9)], cg.subject.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" \u{2014} {t}")).unwrap_or_default()),
+                                    (Some(sha), false) => format!(" Likely the save {}{} (a guess).", &sha[..sha.len().min(9)], cg.subject.as_deref().filter(|t| !t.is_empty()).map(|t| format!(" \u{2014} {t}")).unwrap_or_default()),
+                                    (None, _) => " It changed in your unsaved work.".into(),
                                 });
                             }
-                            None => d.summary.push_str(" The change could not be tied to a commit."),
+                            None => d.summary.push_str(" The change could not be tied to a save."),
                         }
                     }
                     // Update test: the sentence and the code.
@@ -671,6 +671,18 @@ mod tests {
         std::fs::write(d.join("app.html"), "<button>Add panda!</button>\n").unwrap();
         let g = find_commit(&d, "Add panda", "Add panda!").unwrap();
         assert!(g.certain && g.sha.is_none() && g.note.contains("uncommitted"), "{g:?}");
+        // The sentence the person reads names the save, not the commit.
+        let s = step(1, "Click Add", "Timeout 3000ms exceeded. waiting for getByRole('button', { name: 'Add' })");
+        let code = vec!["await page.getByRole('button', { name: 'Add' }).click();".to_owned()];
+        let p = Plan { steps: vec![PlanStep { sentence: "Click Add".into(), expect: vec![] }], ..Plan::new("shop/add", "Add a panda") };
+        let rr = RecordedRun { plan: "shop/add".into(), size: "480x360".into(), passed: false, error: None, duration_ms: 1, steps: vec![s.clone()] };
+        std::fs::write(d.join("app.html"), "<button>Insert</button>\n").unwrap();
+        run(&["commit", "-q", "-am", "Say Insert instead"]);
+        let mk = |n: &str| Element { tag: "button".into(), role: Some("button".into()), name: n.into(), visible: true, ..Element::default() };
+        let (els, before) = (vec![mk("Insert")], vec![mk("Add")]);
+        let d1 = diagnose(&Input { plan: &p, run_id: "r", recorded: &rr, step: &s, code: &code, elements: &els, baseline: Some(&before), timeline: &Timeline::default(), repo: Some(&d), failures: (1, 1) });
+        assert!(d1.summary.contains("It changed in the save ") && d1.summary.contains("\u{2014} Say Insert instead."), "{}", d1.summary);
+        assert!(!d1.summary.contains("commit"), "{}", d1.summary);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

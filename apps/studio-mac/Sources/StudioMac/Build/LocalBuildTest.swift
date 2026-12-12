@@ -150,6 +150,24 @@ struct LocalBuildTest {
             shot("local-build-two-items", .build)
             return nil
         }
+        await step("Build > Map: clicking a screen opens Design at that route; the Live frames navigate and the States keep the server's address") {
+            guard let w = b.workspace(of: key) else { return "no workspace" }
+            await model.select(w)
+            _ = try await offMain { [core = model.core, pid] in try core.startDevServer(project: pid, workspace: w.id) }
+            guard await wait(seconds: 40, { model.current?.devServer.status == .running && model.design != nil }), let base = model.current?.devServer.url else { return "no dev server or canvas" }
+            try? FileManager.default.createDirectory(atPath: wsPath + "/pricing", withIntermediateDirectories: true)
+            try "<!doctype html><title>Pricing</title><h1>Pricing page</h1>".write(toFile: wsPath + "/pricing/index.html", atomically: true, encoding: .utf8)
+            model.tab = .build
+            let node = J(["id": "/pricing/", "label": "/pricing/", "kind": "route"])
+            guard let went = model.openMapNode(node) else { return "no address" }
+            guard model.tab == .design, went == (base.hasSuffix("/") ? String(base.dropLast()) : base) + "/pricing/" else { return "tab \(model.tab), went to \(went)" }
+            guard let d = model.design, let live = d.slots.last, let studio = d.studio else { return "no Live frame" }
+            let ok = await wait(seconds: 30) { ((try? studio.eval(frame: live.id, source: "location.pathname")) ?? "").contains("/pricing/") }
+            let at = (try? studio.eval(frame: live.id, source: "location.pathname")) ?? "?"
+            guard ok, d.url == went else { return "frame is at \(at), design url \(d.url)" }
+            if let dir = shots { renderOffscreen(ShellRoot(model: model), size: CGSize(width: 1280, height: 800), to: "\(dir)/local-map-opened-1280.png"); print("  render \(dir)/local-map-opened-1280.png") }
+            return nil
+        }
         print(failures == 0 ? "localbuildtest: all steps passed" : "localbuildtest: \(failures) step(s) failed")
         model.shutdown()
         exit(failures == 0 ? 0 : 1)

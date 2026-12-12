@@ -227,7 +227,7 @@ struct CardRow: View {
             }
             Spacer()
             Button("Open") { Task { await boards.open(card: card["key"].s) } }.buttonStyle(.shellSmall)
-            if !ws.exists { Button("Start work") { Task { await boards.startWork(card: card["key"].s) } }.buttonStyle(.shellSmall) }
+            if !ws.exists, card["group"].s != "done" { Button("Start work") { Task { await boards.startWork(card: card["key"].s) } }.buttonStyle(.shellSmall) }
             if ws["parked"].b, let w = boards.workspace(of: card["key"].s) { Button("Resume") { Task { await model.resume(w) ; await boards.reload() } }.buttonStyle(.shellSmall) }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)

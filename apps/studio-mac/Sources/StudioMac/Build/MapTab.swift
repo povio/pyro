@@ -63,11 +63,21 @@ struct MapTab: View {
         }
     }
 
-    private func open(_ n: J) {
-        guard let base = model.current?.devServer.url else { return }
+    private func open(_ n: J) { _ = model.openMapNode(n) }
+}
+
+extension AppModel {
+    /// A screen of the map in Design: the Live frames navigate to that route of the workspace's dev server; the States keep
+    /// the server's address without the route. Returns the address the frames were sent to (nil: no dev server running).
+    @discardableResult
+    func openMapNode(_ n: J) -> String? {
         let id = n["id"].s
         let route = id.hasPrefix("/") ? id : ""
-        model.tab = .design
-        if !route.isEmpty { model.design?.reload(url: base.hasSuffix("/") ? String(base.dropLast()) + route : base + route) }
+        tab = .design
+        guard let base = current?.devServer.url else { return nil }
+        guard !route.isEmpty else { return base }
+        let full = (base.hasSuffix("/") ? String(base.dropLast()) : base) + route
+        design?.reload(url: full, appBase: base)
+        return full
     }
 }

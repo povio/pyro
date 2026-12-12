@@ -163,7 +163,59 @@ extension StudioModel {
                     setViewMode(.after)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
                         editClearAll()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in phaseDark(start: start) }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in phaseText(start: start) }
+                    }
+                }
+            }
+        }
+    }
+
+
+    /// Double-click text editing: the overlay field sits on the element, Enter writes `SetText` (pixels change, the
+    /// change list and the write-back plan carry it), undo restores the page.
+    private func phaseText(start: [UInt32: UInt64]) {
+        guard let studio, let desktop = slots.last, let layer = layers.first(where: { $0.children == 0 && $0.text.count > 3 && ["h1", "h2", "h3", "p", "button", "span", "a"].contains($0.tag) }) else { say("text edit: no text element, skipped"); phaseDark(start: start); return }
+        commands.async { [self] in
+            guard let r = studio.rects(frame: desktop.id, paths: [layer.path]).first.flatMap({ $0 }) else { fail("no rect for <\(layer.tag)>") }
+            let centre = CGPoint(x: r.x + r.width / 2, y: r.y + r.height / 2)
+            DispatchQueue.main.async { [self] in
+                textTarget(frame: desktop.id, at: centre) { [self] t in
+                    guard let t else { fail("double-click text target not found on <\(layer.tag)> \"\(layer.text)\"") }
+                    canvas?.beginTextEdit(t)
+                    guard let ff = canvas?.textFieldFrame, let fs = canvas?.textFieldFontSize else { fail("no text field over the element") }
+                    say("text field over <\(t.tag)> at \(Int(ff.minX)),\(Int(ff.minY)) \(Int(ff.width))x\(Int(ff.height)), font \(String(format: "%.1f", fs)) pt for \(String(format: "%.1f", t.fontSize)) px")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
+                        canvas?.snapshot(to: shotPath("studio-mac-edit-text.png"))
+                        // Escape drops it: nothing changes.
+                        canvas?.endTextEdit(commit: false)
+                        if editInfo.changes != 0 { fail("Escape wrote a change") }
+                        canvas?.beginTextEdit(t)
+                        canvas?.finishTextEdit(with: "Edited in place")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+                            let now = hashes()
+                            let changed = slots.filter { now[$0.id] != start[$0.id] }.count
+                            let kinds = pending.map(\.kind)
+                            say("text edit: \(editInfo.changes) change(s) \(kinds), pixels differ in \(changed) of \(slots.count) frames")
+                            if changed == 0 || !kinds.contains("text") { fail("the text edit did not show") }
+                            let root = writeRoot ?? "../studio"
+                            commands.async { [self] in
+                                let plan = studio.writebackPlan(root: root, choices: [], tokenFiles: [])
+                                let id = pending.first { $0.kind == "text" }?.id
+                                let listed = plan.notes.contains { $0.change == id } || plan.refusals.contains { $0.change == id }
+                                DispatchQueue.main.async { [self] in
+                                    say("write-back plan lists the text change: \(listed) (\(plan.notes.count) notes, \(plan.refusals.count) refusals)")
+                                    if !listed { fail("the write-back plan does not list the text change") }
+                                    editUndo()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+                                        let back = hashes()
+                                        let same = slots.allSatisfy { back[$0.id] == start[$0.id] }
+                                        say("text edit undone: pixels equal the start: \(same), changes \(editInfo.changes)")
+                                        if !same { fail("undo of the text edit did not restore the page") }
+                                        phaseDark(start: start)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -17,7 +17,7 @@ struct CanvasView: NSViewRepresentable {
 /// The canvas: every frame is a layer whose contents is the IOSurface the core rendered into, so
 /// a new frame costs one assignment and the window server composites it. Pan and zoom transform
 /// one parent layer and never touch the pages.
-final class CanvasNSView: NSView {
+final class CanvasNSView: NSView, NSTextFieldDelegate {
     private let model: StudioModel
     private let world = CALayer()
     private var frameLayers: [UInt32: CALayer] = [:]
@@ -180,11 +180,21 @@ final class CanvasNSView: NSView {
         defer { CATransaction.commit() }
         for slot in model.allSlots {
             guard let label = labelLayers[slot.id] else { continue }
-            // A narrow frame gets a shorter label ("Phone 390") instead of an elided one.
-            let narrow = slot.width * zoom < 130
-            let short = slot.name.split(separator: " ", omittingEmptySubsequences: true).prefix(2).joined(separator: " ")
-            label.string = narrow ? short : slot.name
-            label.bounds = CGRect(x: 0, y: 0, width: max(20, slot.width * zoom), height: 18)
+            // A narrow frame gets a shorter label instead of an elided one; a variant's name goes on two lines ("Variant 1" over "Phone").
+            let screenW = slot.width * zoom
+            let narrow = screenW < 130
+            let tokens = slot.name.split(separator: " ", omittingEmptySubsequences: true)
+            var text = slot.name, lines = 1
+            if narrow {
+                if let dot = slot.name.range(of: " · ") {
+                    text = String(slot.name[..<dot.lowerBound]) + "\n" + (slot.name[dot.upperBound...].split(separator: " ").first.map(String.init) ?? "")
+                    lines = 2
+                } else {
+                    text = tokens.prefix(screenW < 92 ? 1 : 2).joined(separator: " ")
+                }
+            }
+            label.string = text
+            label.bounds = CGRect(x: 0, y: 0, width: max(20, screenW), height: lines == 2 ? 32 : 18)
             label.position = CGPoint(x: slot.x, y: slot.y - 4 / zoom)
             label.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
         }
@@ -408,6 +418,7 @@ final class CanvasNSView: NSView {
     }
 
     private func applyTransform() {
+        if textField != nil { endTextEdit(commit: true) }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         world.setAffineTransform(CGAffineTransform(translationX: pan.x, y: pan.y).scaledBy(x: zoom, y: zoom))
@@ -687,15 +698,19 @@ final class CanvasNSView: NSView {
 
     private func worldPoint(at p: CGPoint) -> CGPoint { CGPoint(x: (p.x - pan.x) / zoom, y: (p.y - pan.y) / zoom) }
 
-    /// The canvas as it is composited, for the selftest.
+    /// The window as it draws itself, for the tests (no screen recording permission needed): the content view's
+    /// own display, panels, frame layers and overlays included. Sheets are not part of it.
     func snapshot(to path: String) {
-        guard let window else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        p.arguments = ["-x", "-o", "-l", String(window.windowNumber), path]
-        try? p.run()
-        p.waitUntilExit()
-        print("selftest: window snapshot \(p.terminationStatus == 0 ? "written to \(path)" : "failed (screen recording permission)")")
+        guard let view = window?.contentView else { return }
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { print("selftest: window snapshot failed"); return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        if let png = rep.representation(using: .png, properties: [:]), (try? png.write(to: URL(fileURLWithPath: path))) != nil {
+            print("selftest: window snapshot written to \(path)")
+        } else {
+            print("selftest: window snapshot failed")
+        }
     }
 
     // MARK: Events
@@ -761,11 +776,15 @@ final class CanvasNSView: NSView {
         switch model.mode {
         case .select:
             model.states.focusedFrame = slot.id
-            if event.clickCount == 2, model.states.isStateFrame(slot.id) {
-                fit(frame: slot.id)
+            if event.clickCount == 2 {
                 press = nil
+                let isState = model.states.isStateFrame(slot.id)
+                model.textTarget(frame: slot.id, at: p) { [weak self] t in
+                    if let t { self?.beginTextEdit(t) } else if isState { self?.fit(frame: slot.id) }
+                }
                 return
             }
+            endTextEdit(commit: true)
             // A press on a selected element drags it; on anything else (or with ⌘ held) it starts a rubber band.
             let extend = event.modifierFlags.contains(.shift)
             let dragPath = extend || event.modifierFlags.contains(.command) ? nil : draggablePath(frame: slot.id, at: p)
@@ -876,6 +895,59 @@ final class CanvasNSView: NSView {
         if let text = event.characters, !text.isEmpty { model.text(text, frame: focused) }
     }
 
+    // MARK: Text editing in place
+
+    private var textField: NSTextField?
+    private var textTarget: TextEditTarget?
+
+    /// Where the field of the text being edited is, in view points (for the tests).
+    var textFieldFrame: CGRect? { textField?.frame }
+    var textFieldFontSize: CGFloat? { textField?.font?.pointSize }
+
+    func beginTextEdit(_ t: TextEditTarget) {
+        endTextEdit(commit: true)
+        guard let slot = model.allSlots.first(where: { $0.id == t.frame }) else { return }
+        let f = NSTextField(frame: .zero)
+        f.stringValue = t.text
+        f.font = NSFont.systemFont(ofSize: max(11, t.fontSize * zoom))
+        f.isBordered = false
+        f.focusRingType = .none
+        f.drawsBackground = true
+        f.backgroundColor = .white
+        f.textColor = .black
+        f.wantsLayer = true
+        f.layer?.borderColor = NSColor.systemOrange.cgColor
+        f.layer?.borderWidth = 2
+        f.cell?.usesSingleLineMode = false
+        f.cell?.wraps = true
+        f.delegate = self
+        let w = max(80, t.rect.width * zoom), h = max(22, t.fontSize * zoom * 1.3, t.rect.height * zoom)
+        f.frame = CGRect(x: pan.x + (slot.x + t.rect.minX) * zoom, y: pan.y + (slot.y + t.rect.minY) * zoom, width: w + 8, height: h)
+        addSubview(f)
+        textField = f
+        textTarget = t
+        window?.makeFirstResponder(f)
+        f.currentEditor()?.selectAll(nil)
+        model.choose(path: t.path, frame: t.frame, extend: false)
+    }
+
+    func endTextEdit(commit: Bool) {
+        guard let f = textField, let t = textTarget else { return }
+        textField = nil
+        textTarget = nil
+        let text = f.stringValue
+        f.delegate = nil
+        f.removeFromSuperview()
+        window?.makeFirstResponder(self)
+        if commit { model.commitText(t, text) }
+    }
+
+    /// Types into the open field, then Enter (the tests use this instead of key events).
+    func finishTextEdit(with text: String?) {
+        if let text { textField?.stringValue = text }
+        endTextEdit(commit: true)
+    }
+
     // MARK: Menu of a frame
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -901,4 +973,10 @@ final class CanvasNSView: NSView {
     }
 
     @objc private func runMenu(_ item: NSMenuItem) { (item.representedObject as? () -> Void)?() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.insertNewline(_:)) { endTextEdit(commit: true); return true }
+        if selector == #selector(NSResponder.cancelOperation(_:)) { endTextEdit(commit: false); return true }
+        return false
+    }
 }

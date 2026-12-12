@@ -93,7 +93,7 @@ final class BoardsModel: ObservableObject {
         for c in overview["cards"].a {
             let key = c["key"].s, title = c["title"].s
             var list: [CardCommand] = [CardCommand(title: "Open \(key) \(title)", icon: "arrow.up.right.square") { [weak self] in await self?.open(card: key) }]
-            if !c["workspace"].exists { list.append(CardCommand(title: "Start work on \(key) \(title)", icon: "play.circle") { [weak self] in await self?.startWork(card: key) }) }
+            if !c["workspace"].exists, c["group"].s != "done" { list.append(CardCommand(title: "Start work on \(key) \(title)", icon: "play.circle") { [weak self] in await self?.startWork(card: key) }) }
             if c["waiting"].a.map(\.s).contains("plan_approval") { list.append(CardCommand(title: "Approve plan \(key) \(title)", icon: "checkmark.seal") { [weak self] in self?.selected = key; await self?.agent("approve_plan") }) }
             out += list.filter { cmd in words.allSatisfy { cmd.title.lowercased().contains($0) } }
         }
