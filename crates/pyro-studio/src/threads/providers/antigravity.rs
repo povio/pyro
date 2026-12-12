@@ -254,6 +254,8 @@ struct SessionInfo {
     modes: Vec<String>,
     current_model: Option<String>,
     models: Vec<String>,
+    /// `{modelId, name}` of each available model (the name falls back to the id).
+    model_options: Vec<ModelOption>,
     options: Vec<ConfigOption>,
 }
 
@@ -678,6 +680,9 @@ impl Actor {
         self.session_id = Some(sid.clone());
         self.stage = Stage::Ready;
         self.emit(ProviderEvent::SessionStarted { session_id: sid });
+        if !self.info.model_options.is_empty() || self.info.current_model.is_some() {
+            self.emit(ProviderEvent::SessionInfo { title: None, models: Some(self.info.model_options.clone()).filter(|m| !m.is_empty()), current_model: self.info.current_model.clone() });
+        }
         self.apply_mode();
         self.apply_model();
         self.flush_deferred();
@@ -850,6 +855,11 @@ impl Actor {
         if str_of(u, "sessionUpdate") == Some("usage_update") {
             // ACP `usage_update`: `used` tokens in the context window of `size`.
             self.context = (u.get("used").and_then(Value::as_u64).or(self.context.0), u.get("size").and_then(Value::as_u64).or(self.context.1));
+        }
+        if str_of(u, "sessionUpdate") == Some("session_info_update") {
+            if let Some(title) = str_of(u, "title").filter(|t| !t.trim().is_empty()) {
+                self.emit(ProviderEvent::SessionInfo { title: Some(title.to_string()), models: None, current_model: None });
+            }
         }
         if str_of(u, "sessionUpdate") == Some("current_mode_update") {
             if let Some(m) = str_of(u, "currentModeId") {
@@ -1074,6 +1084,11 @@ fn parse_session_info(v: &Value) -> SessionInfo {
         modes: ids("/modes/availableModes", "id"),
         current_model: v.pointer("/models/currentModelId").and_then(Value::as_str).map(str::to_string),
         models: ids("/models/availableModels", "modelId"),
+        model_options: v
+            .pointer("/models/availableModels")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|m| str_of(m, "modelId").map(|id| ModelOption { id: id.to_string(), name: str_of(m, "name").filter(|n| !n.is_empty()).unwrap_or(id).to_string() })).collect())
+            .unwrap_or_default(),
         options,
     }
 }

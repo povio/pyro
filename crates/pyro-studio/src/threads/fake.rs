@@ -19,6 +19,10 @@
 //! comes (or an interrupt). Every wait gives up after 20 seconds with a failed run, so a broken
 //! test cannot hang. A turn that ends without `finish` or `fail` finishes by itself.
 //!
+//! `text` takes an optional `delay_ms`: it sleeps that long between chunks (interruptible), so a
+//! test can look at a transcript that is genuinely half written. `session_info` (`title`,
+//! `models: [{id, name}]`, `current_model`) hands the orchestrator what a real agent reports.
+//!
 //! Other steps: `plan` (chunks), `notice` (text), `write_file` (writes `content` to `path`
 //! under the session's folder, then shows a file change), `interrupted` (the agent cancels
 //! the run), `session_fail` (the session dies with `message`; `resume_rejected` optional).
@@ -40,8 +44,22 @@ const WAIT: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum Step {
-    Text { chunks: Vec<String> },
+    /// `delay_ms`: sleep this long before each chunk after the first (an interrupt or shutdown ends it at once).
+    Text {
+        chunks: Vec<String>,
+        #[serde(default)]
+        delay_ms: u64,
+    },
     Reasoning { chunks: Vec<String> },
+    /// What a provider reports about its session: a title for the thread, its model list, the current model.
+    SessionInfo {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        models: Option<Vec<ModelOption>>,
+        #[serde(default)]
+        current_model: Option<String>,
+    },
     Tool {
         name: String,
         #[serde(default)]
@@ -169,7 +187,7 @@ impl FakeProvider {
         *n += 1;
         match self.scenario.turns.get(i).or_else(|| self.scenario.repeat_last.then(|| self.scenario.turns.last()).flatten()) {
             Some(s) => s.clone(),
-            None => vec![Step::Text { chunks: vec!["ok".into()] }],
+            None => vec![Step::Text { chunks: vec!["ok".into()], delay_ms: 0 }],
         }
     }
 }
@@ -298,12 +316,37 @@ impl Turn<'_> {
         self.emit(ProviderEvent::ItemCompleted { run: self.run.clone(), item: item.to_string(), status, output });
     }
 
-    fn streamed(&mut self, parent: &Option<String>, kind: ItemKind, chunks: &[String]) {
+    fn streamed(&mut self, parent: &Option<String>, kind: ItemKind, chunks: &[String], delay_ms: u64) -> Flow {
         let item = self.start(parent, kind);
-        for c in chunks {
+        for (i, c) in chunks.iter().enumerate() {
+            if i > 0 && delay_ms > 0 {
+                let flow = self.pause(Duration::from_millis(delay_ms));
+                if !matches!(flow, Flow::Go) {
+                    return flow;
+                }
+            }
             self.emit(ProviderEvent::ItemDelta { run: self.run.clone(), item: item.clone(), text: c.clone() });
         }
         self.finish_item(&item, ItemStatus::Completed, None);
+        Flow::Go
+    }
+
+    /// Sleeps; an interrupt stops the turn and a shutdown ends the session. Other controls are dropped.
+    fn pause(&mut self, d: Duration) -> Flow {
+        let end = std::time::Instant::now() + d;
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Flow::Go;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(Control::Interrupt) => return Flow::Stop,
+                Ok(Control::Shutdown) => return Flow::Exit,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => return Flow::Go,
+                Err(RecvTimeoutError::Disconnected) => return Flow::Exit,
+            }
+        }
     }
 
     fn fail(&self, message: &str) -> Flow {
@@ -314,12 +357,10 @@ impl Turn<'_> {
     fn steps(&mut self, steps: &[Step], parent: &Option<String>) -> Flow {
         for step in steps {
             let flow = match step {
-                Step::Text { chunks } => {
-                    self.streamed(parent, ItemKind::AssistantText, chunks);
-                    Flow::Go
-                }
-                Step::Reasoning { chunks } => {
-                    self.streamed(parent, ItemKind::Reasoning, chunks);
+                Step::Text { chunks, delay_ms } => self.streamed(parent, ItemKind::AssistantText, chunks, *delay_ms),
+                Step::Reasoning { chunks } => self.streamed(parent, ItemKind::Reasoning, chunks, 0),
+                Step::SessionInfo { title, models, current_model } => {
+                    self.emit(ProviderEvent::SessionInfo { title: title.clone(), models: models.clone(), current_model: current_model.clone() });
                     Flow::Go
                 }
                 Step::Tool { name, input, output, fail } => {

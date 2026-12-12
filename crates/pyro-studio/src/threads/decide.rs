@@ -244,6 +244,12 @@ pub fn handle_provider(p: &ThreadProjection, ev: ProviderEvent, started: bool) -
             h.events.push(Event::RunInterrupted { run, reason: InterruptReason::Agent });
             h.ended = Some(RunEnd::Interrupted);
         }
+        ProviderEvent::SessionInfo { title, .. } => {
+            let title: String = title.as_deref().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default().chars().take(80).collect();
+            if !title.is_empty() && !p.title_user && p.title != title {
+                h.events.push(Event::ProviderTitle { title });
+            }
+        }
         ProviderEvent::Notice { run, text } => {
             let run = run.or(active).or_else(|| p.runs.last().map(|r| r.id.clone())).unwrap_or_default();
             h.events.push(Event::ItemStarted { run, item: format!("notice-{}", p.last_seq + 1), parent: None, kind: ItemKind::Notice { text } });

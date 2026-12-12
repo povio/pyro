@@ -40,6 +40,13 @@ pub struct SessionContext {
     pub resume_session_id: Option<String>,
 }
 
+/// One model a provider reports it can use (`id` is what `set_model` takes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderEvent {
     /// The provider's own id for the conversation (also sent after a resume).
@@ -60,6 +67,10 @@ pub enum ProviderEvent {
     SessionFailed { message: String, resume_rejected: bool },
     /// A small informational line for the thread (a steer the agent did not take, ...).
     Notice { run: Option<RunId>, text: String },
+    /// What the provider says about its session, outside any run: a title for the thread (used
+    /// while the person has not named it), and the models it offers (kept per provider, so the
+    /// pickers can show them) with the one in use. Any part may be missing.
+    SessionInfo { title: Option<String>, models: Option<Vec<ModelOption>>, current_model: Option<String> },
 }
 
 pub trait ProviderSession: Send {

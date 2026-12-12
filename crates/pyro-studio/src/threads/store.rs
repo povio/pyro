@@ -169,6 +169,23 @@ impl Store {
         std::fs::read(self.index_path()).ok().and_then(|b| serde_json::from_slice::<IndexFile>(&b).ok()).map(|i| i.threads).unwrap_or_default()
     }
 
+    fn models_path(&self) -> PathBuf {
+        self.root.join("provider-models.json")
+    }
+
+    /// The models each provider reported, as cached by an earlier run (empty when there is none).
+    pub fn read_models(&self) -> std::collections::BTreeMap<String, super::orchestrator::ProviderModels> {
+        std::fs::read(self.models_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn write_models(&self, models: &std::collections::BTreeMap<String, super::orchestrator::ProviderModels>) -> Result<(), StoreError> {
+        let path = self.models_path();
+        let tmp = self.root.join("provider-models.json.tmp");
+        let body = serde_json::to_vec_pretty(models).map_err(|e| StoreError(e.to_string()))?;
+        std::fs::write(&tmp, body).map_err(|e| io("write", &tmp, e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| io("replace", &path, e))
+    }
+
     pub fn write_index(&self, shell_seq: u64, threads: &[ThreadSummary]) -> Result<(), StoreError> {
         let path = self.index_path();
         let tmp = self.root.join("index.json.tmp");

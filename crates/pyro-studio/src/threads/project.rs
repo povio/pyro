@@ -54,6 +54,7 @@ pub fn apply(p: &mut ThreadProjection, event: &Event) {
                 Some(t) => {
                     p.title = t.clone();
                     p.title_locked = true;
+                    p.title_user = true;
                 }
                 None => p.title = "New thread".into(),
             }
@@ -172,6 +173,13 @@ pub fn apply(p: &mut ThreadProjection, event: &Event) {
         Event::Renamed { title } => {
             p.title = title.clone();
             p.title_locked = true;
+            p.title_user = true;
+        }
+        Event::ProviderTitle { title } => {
+            if !p.title_user {
+                p.title = title.clone();
+                p.title_locked = true;
+            }
         }
         Event::Archived { archived } => p.archived = *archived,
         Event::RolledBack { checkpoint, run } => {

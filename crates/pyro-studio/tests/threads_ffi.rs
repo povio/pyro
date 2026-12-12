@@ -490,3 +490,63 @@ fn without_the_hook_the_real_agents_are_registered_and_only_looked_for() {
     assert_eq!(list.len(), 3);
     assert!(list.iter().all(|p| p["installed"].is_boolean() && p["path"].is_null() == (p["installed"] == false)));
 }
+
+const AGY_INFO: &str = r#"{"turns":[[{"step":"session_info","models":[{"id":"gemini-x","name":"Gemini X"},{"id":"gemini-y","name":"Gemini Y"}],"current_model":"gemini-y"},{"step":"session_info","title":"Tidy the header"},{"step":"text","chunks":["done"]},{"step":"finish"}]],"repeat_last":true}"#;
+
+#[test]
+fn a_provider_model_list_replaces_the_fixed_one_tells_the_list_and_survives_a_restart() {
+    let e = env(AGY_INFO);
+    let models = |e: &Env, id: &str| -> Vec<Value> { serde_json::from_str::<Vec<Value>>(&e.threads.providers()).unwrap().into_iter().find(|p| p["id"] == id).unwrap()["models"].as_array().unwrap().clone() };
+    assert_eq!(models(&e, "antigravity").len(), 1, "before any session the list is the fixed one");
+    let listener = Arc::new(ListCollect::default());
+    let sub = e.threads.subscribe_list(listener.clone()).unwrap();
+    wait_until("the first list batch", || !listener.batches.lock().unwrap().is_empty());
+    let id = e.threads.create(e.project.clone(), "main".into(), "antigravity".into(), None, None, "auto".into(), None).unwrap();
+    e.threads.send(id.clone(), "tidy".into(), false).unwrap();
+    e.idle(&id, 1);
+    let list = models(&e, "antigravity");
+    assert_eq!(list.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), vec![json!(null), json!("gemini-x"), json!("gemini-y")]);
+    assert_eq!((list[2]["name"].as_str(), list[2]["note"].as_str()), (Some("Gemini Y"), Some("In use")));
+    assert_eq!(models(&e, "claude_code").len(), 4, "another agent keeps its own list");
+    wait_until("the list stream to say the providers changed", || listener.batches.lock().unwrap().iter().flat_map(|b| b["changes"].as_array().unwrap().clone()).any(|c| c["type"] == "providers_changed"));
+    assert_eq!(e.snap(&id)["title"], "Tidy the header", "the agent's title replaces the one made from the first message");
+    sub.cancel();
+    // A restart keeps the list (the cache file), before any session exists.
+    let e = e.reopen();
+    assert_eq!(models(&e, "antigravity").len(), 3);
+}
+
+#[test]
+fn a_person_s_title_is_never_replaced_by_the_agent() {
+    let e = env(AGY_INFO);
+    let named = e.threads.create(e.project.clone(), "main".into(), "antigravity".into(), None, None, "auto".into(), Some("Mine".into())).unwrap();
+    e.threads.send(named.clone(), "go".into(), false).unwrap();
+    e.idle(&named, 1);
+    let renamed = e.threads.create(e.project.clone(), "main".into(), "antigravity".into(), None, None, "auto".into(), None).unwrap();
+    e.threads.rename(renamed.clone(), "Renamed first".into()).unwrap();
+    e.threads.send(renamed.clone(), "go".into(), false).unwrap();
+    e.idle(&renamed, 1);
+    assert_eq!(e.snap(&named)["title"], "Mine");
+    assert_eq!(e.snap(&renamed)["title"], "Renamed first");
+}
+
+#[test]
+fn slow_text_can_be_stopped_mid_stream_and_a_rollback_is_refused_while_it_runs() {
+    let chunks: Vec<String> = (0..40).map(|i| format!("w{i} ")).collect();
+    let e = env(&json!({"turns": [[{"step": "write_file", "path": "a.txt", "content": "x\n"}, {"step": "text", "chunks": chunks, "delay_ms": 40}, {"step": "finish"}]]}).to_string());
+    let id = e.create("auto");
+    e.threads.send(id.clone(), "slow".into(), false).unwrap();
+    let p = e.wait_snap(&id, "some of the text", |p| items(p, "assistant_text").first().is_some_and(|i| !i["body"]["text"].as_str().unwrap().is_empty()));
+    assert_eq!(p["status"], "running");
+    let part = items(&p, "assistant_text")[0]["body"]["text"].as_str().unwrap().len();
+    assert!(part < chunks.concat().len(), "the text is part-way");
+    wait_until("the run's saved point", || e.snap(&id)["runs"][0]["checkpoint"].is_number());
+    let refused = e.threads.rollback(id.clone(), "run-1".into()).unwrap_err().to_string();
+    assert!(refused.contains("Stop the run"), "a rollback while the run goes on is refused: {refused}");
+    let t0 = Instant::now();
+    e.threads.interrupt(id.clone()).unwrap();
+    let p = e.idle(&id, 1);
+    assert!(t0.elapsed() < Duration::from_secs(2), "Stop ends the pause between chunks at once");
+    assert_eq!(p["runs"][0]["status"], "interrupted");
+    assert!(items(&p, "assistant_text")[0]["body"]["text"].as_str().unwrap().len() < chunks.concat().len());
+}

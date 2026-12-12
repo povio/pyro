@@ -63,6 +63,16 @@ pub struct ThreadSubscription {
 pub enum ShellChange {
     Upsert(ThreadSummary),
     Removed(ThreadId),
+    /// A provider reported a different model list: `Threads::providers()` reads differently now.
+    ProvidersChanged,
+}
+
+/// The models a provider reported (kept in memory and in a small cache file in the data folder).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderModels {
+    pub models: Vec<ModelOption>,
+    #[serde(default)]
+    pub current: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +121,8 @@ struct State {
     threads: HashMap<ThreadId, Thread>,
     shell: Shell,
     next_gen: u64,
+    /// By provider id.
+    models: std::collections::BTreeMap<String, ProviderModels>,
 }
 
 struct Inner {
@@ -157,6 +169,7 @@ impl Orchestrator {
             let mut st = lock(&inner.state);
             st.shell.seq = inner.store.read_shell_seq();
             st.shell.base = st.shell.seq;
+            st.models = inner.store.read_models();
             for id in inner.store.thread_ids() {
                 let log = inner.store.load(&id).map_err(storage)?;
                 let proj = replay(&id, &log.events);
@@ -270,6 +283,11 @@ impl Orchestrator {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The models a provider reported (this run of the app or an earlier one), if it ever did.
+    pub fn provider_models(&self, provider: &str) -> Option<ProviderModels> {
+        lock(&self.inner.state).models.get(provider).cloned()
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -459,14 +477,22 @@ impl Inner {
         if matches!(ev, ProviderEvent::SessionStarted { .. }) {
             live.started = true;
         }
+        let provider = t.proj.provider.clone();
+        let reported = match &ev {
+            ProviderEvent::SessionInfo { models, current_model, .. } if models.is_some() || current_model.is_some() => Some((models.clone(), current_model.clone())),
+            _ => None,
+        };
         let handled = handle_provider(&t.proj, ev, started);
         if handled.drop_session {
             dead = t.session.take();
         }
+        let run = t.proj.active_run().map(|r| r.id.clone());
+        if let Some((models, current)) = reported {
+            self.remember_models(&mut st, &provider, models, current);
+        }
         if handled.events.is_empty() {
             return;
         }
-        let run = t.proj.active_run().map(|r| r.id.clone());
         if self.commit(&mut st, thread, handled.events, None).is_err() {
             return;
         }
@@ -480,6 +506,20 @@ impl Inner {
             let _ = self.dispatch_locked(&mut st, Envelope::new(format!("next-{run}"), thread, Command::RunNext));
         }
         drop(dead);
+    }
+
+    /// Keeps what a provider reported about its models (a part that is missing leaves the old one),
+    /// and tells the list's subscribers when it changed.
+    fn remember_models(&self, st: &mut State, provider: &str, models: Option<Vec<ModelOption>>, current: Option<String>) {
+        let old = st.models.get(provider).cloned().unwrap_or_default();
+        let new = ProviderModels { models: models.filter(|m| !m.is_empty()).unwrap_or(old.models.clone()), current: current.or(old.current.clone()) };
+        if new == old {
+            return;
+        }
+        st.models.insert(provider.to_string(), new);
+        // A cache of what the agents said: failing to write it loses nothing.
+        let _ = self.store.write_models(&st.models);
+        self.shell_push(&mut st.shell, ShellChange::ProvidersChanged);
     }
 
     fn on_session_closed(self: &Arc<Self>, thread: &str, gen: u64) {

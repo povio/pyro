@@ -835,3 +835,78 @@ fn settings_reach_the_live_session_and_the_rest_is_refused_in_words() {
     assert!(o.projection("t1").is_none());
     assert!(o.list_threads().is_empty());
 }
+
+#[test]
+fn the_provider_s_title_applies_until_the_person_names_the_thread() {
+    let t = Temp::new();
+    let fake = scenario(r#"{"turns":[[{"step":"session_info","title":"Agent title one"},{"step":"finish"}],[{"step":"session_info","title":"Agent title two"},{"step":"finish"}],[{"step":"session_info","title":"Agent title three"},{"step":"finish"}]]}"#);
+    let o = open(&t.0, &fake);
+    create(&o, "t1", &t.0, RuntimeMode::Auto);
+    send(&o, "t1", "m1").unwrap();
+    let p = wait(&o, "t1", "the agent's title", |p| p.title == "Agent title one" && p.status == ThreadStatus::Idle);
+    assert!(!p.title_user && p.title_locked);
+    send(&o, "t1", "m2").unwrap();
+    wait(&o, "t1", "the second title", |p| p.title == "Agent title two" && p.runs.len() == 2);
+    idle(&o, "t1");
+    cmd(&o, "t1", "rename", Command::Rename { title: "My name".into() }).unwrap();
+    send(&o, "t1", "m3").unwrap();
+    let p = wait(&o, "t1", "the third run", |p| p.runs.len() == 3 && p.status == ThreadStatus::Idle);
+    assert_eq!(p.title, "My name", "a rename is never overwritten");
+    assert!(p.title_user);
+    // The same after a restart: the log says who named it.
+    drop(o);
+    let o = open(&t.0, &fake);
+    assert_eq!(o.projection("t1").unwrap().title, "My name");
+    assert!(o.projection("t1").unwrap().title_user);
+}
+
+#[test]
+fn a_title_given_at_creation_is_the_person_s() {
+    let t = Temp::new();
+    let fake = scenario(r#"{"turns":[[{"step":"session_info","title":"Agent title"},{"step":"finish"}]]}"#);
+    let o = open(&t.0, &fake);
+    o.dispatch(Envelope::new("c", "t1", Command::CreateThread { workspace: "w".into(), cwd: t.0.to_string_lossy().into_owned(), provider: "fake".into(), title: Some("Given".into()), model: None, effort: None, mode: RuntimeMode::Auto })).unwrap();
+    send(&o, "t1", "m1").unwrap();
+    let p = idle(&o, "t1");
+    assert_eq!(p.title, "Given");
+}
+
+#[test]
+fn reported_models_are_kept_per_provider_cached_on_disk_and_announced_once() {
+    let t = Temp::new();
+    let models = r#"{"step":"session_info","models":[{"id":"a","name":"A"},{"id":"b","name":"B"}],"current_model":"a"}"#;
+    let fake = scenario(&format!(r#"{{"turns":[[{models},{models},{{"step":"session_info","current_model":"b"}},{{"step":"finish"}}]]}}"#));
+    let o = open(&t.0, &fake);
+    assert!(o.provider_models("fake").is_none());
+    let sub = o.subscribe_shell(None);
+    create(&o, "t1", &t.0, RuntimeMode::Auto);
+    send(&o, "t1", "m1").unwrap();
+    idle(&o, "t1");
+    let got = o.provider_models("fake").unwrap();
+    assert_eq!(got.models, vec![ModelOption { id: "a".into(), name: "A".into() }, ModelOption { id: "b".into(), name: "B".into() }]);
+    assert_eq!(got.current.as_deref(), Some("b"), "a report with only the current model keeps the list");
+    let changes: Vec<_> = sub.live.try_iter().filter(|e| e.change == ShellChange::ProvidersChanged).collect();
+    assert_eq!(changes.len(), 2, "the same report twice says nothing the second time: the list, then the new current model");
+    assert!(t.0.join("data/threads/provider-models.json").exists());
+    drop(o);
+    let o = open(&t.0, &fake);
+    assert_eq!(o.provider_models("fake").unwrap(), got, "a restart reads the cache before any session exists");
+}
+
+#[test]
+fn text_with_a_delay_streams_slowly_and_stops_at_once_on_interrupt() {
+    let t = Temp::new();
+    let fake = scenario(r#"{"turns":[[{"step":"text","chunks":["a ","b ","c ","d "],"delay_ms":150},{"step":"finish"}]]}"#);
+    let o = open(&t.0, &fake);
+    create(&o, "t1", &t.0, RuntimeMode::Auto);
+    send(&o, "t1", "m1").unwrap();
+    let part = wait(&o, "t1", "part of the text", |p| texts(p).first().is_some_and(|x| !x.is_empty()));
+    assert_eq!(part.status, ThreadStatus::Running);
+    assert!(texts(&part)[0].len() < "a b c d ".len());
+    let t0 = std::time::Instant::now();
+    cmd(&o, "t1", "stop", Command::InterruptRun).unwrap();
+    let p = idle(&o, "t1");
+    assert!(t0.elapsed() < Duration::from_millis(1000));
+    assert_eq!(p.runs[0].status, RunStatus::Interrupted);
+    assert!(texts(&p)[0].len() < "a b c d ".len(), "the rest never came: {:?}", texts(&p));
+}

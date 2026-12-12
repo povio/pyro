@@ -293,7 +293,7 @@ impl Threads {
 
     /// The agents a thread can talk to, JSON `[{id, name, installed, path, models, efforts, modes}]`.
     /// `installed` only looks for the program (no process runs). `models`: `[{id, name, note}]`,
-    /// `id: null` is the agent's own default; the lists are fixed for now (no discovery).
+    /// `id: null` is the agent's own default. The lists are fixed until an agent reports its own (then that list, from memory or the cache file, is returned and the list stream sends `{"type":"providers_changed"}` in `changes`).
     /// `efforts` are values for `set_effort` (empty: the agent has no such setting); `modes`
     /// are the runtime modes that agent honours.
     pub fn providers(&self) -> String {
@@ -309,22 +309,31 @@ impl Threads {
                 "modes": modes,
             })
         };
+        // What a provider reported about its models (this run or an earlier one) replaces the fixed list.
+        let reported = |id: &str, fixed: Vec<Value>| -> Vec<Value> {
+            match self.orch.provider_models(id) {
+                Some(m) if !m.models.is_empty() => std::iter::once(model(None, "Default", "The model the agent picks"))
+                    .chain(m.models.iter().map(|o| model(Some(&o.id), &o.name, if m.current.as_deref() == Some(o.id.as_str()) { "In use" } else { "" })))
+                    .collect(),
+                _ => fixed,
+            }
+        };
         let list = vec![
             entry(
                 "claude_code",
                 &self.claude,
-                vec![model(None, "Default", "The model Claude Code picks"), model(Some("opus"), "Opus", "Most capable"), model(Some("sonnet"), "Sonnet", "Balanced"), model(Some("haiku"), "Haiku", "Fastest")],
+                reported("claude_code", vec![model(None, "Default", "The model Claude Code picks"), model(Some("opus"), "Opus", "Most capable"), model(Some("sonnet"), "Sonnet", "Balanced"), model(Some("haiku"), "Haiku", "Fastest")]),
                 vec!["low", "medium", "high"],
                 &all_modes,
             ),
             entry(
                 "codex",
                 &self.codex,
-                vec![model(None, "Default", "The model Codex picks"), model(Some("gpt-5-codex"), "GPT-5 Codex", "Tuned for coding"), model(Some("gpt-5"), "GPT-5", "General")],
+                reported("codex", vec![model(None, "Default", "The model Codex picks"), model(Some("gpt-5-codex"), "GPT-5 Codex", "Tuned for coding"), model(Some("gpt-5"), "GPT-5", "General")]),
                 vec!["minimal", "low", "medium", "high"],
                 &all_modes,
             ),
-            entry("antigravity", &self.agy, vec![model(None, "Default", "The model Antigravity picks")], vec![], &["approval_required", "auto"]),
+            entry("antigravity", &self.agy, reported("antigravity", vec![model(None, "Default", "The model Antigravity picks")]), vec![], &["approval_required", "auto"]),
         ];
         js(&list)
     }
@@ -598,6 +607,7 @@ fn list_batch(snapshot: Option<&Vec<ThreadSummary>>, events: &[ShellEvent], seq:
         let (id, change) = match &e.change {
             ShellChange::Upsert(s) => (s.id.clone(), json!({"type": "upsert", "thread": summary_json(s)})),
             ShellChange::Removed(id) => (id.clone(), json!({"type": "removed", "id": id})),
+            ShellChange::ProvidersChanged => ("\u{0}providers".to_string(), json!({"type": "providers_changed"})),
         };
         if !last.contains_key(&id) {
             order.push(id.clone());

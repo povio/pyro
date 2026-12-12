@@ -589,6 +589,27 @@ fn model_and_effort_apply_as_far_as_the_agent_lists_them() {
     finish(h, &log);
 }
 
+#[test]
+fn the_model_list_and_a_later_title_update_become_session_info() {
+    let t = Temp::new();
+    let session = json!({"models": {"currentModelId": "m-a", "availableModels": [{"modelId": "m-a", "name": "Model A"}, {"modelId": "m-b"}]}});
+    let scn = json!({"session": session, "prompts": [[{"update": {"sessionUpdate": "session_info_update", "title": "Fix the pricing page"}}, {"update": {"sessionUpdate": "session_info_update", "title": "  "}}, text_op("ok")]]});
+    let (mut h, log) = open(&t, scn, "info", |_| {});
+    let first = until(&h, |e| matches!(e, ProviderEvent::SessionInfo { .. }));
+    match first.last() {
+        Some(ProviderEvent::SessionInfo { title: None, models: Some(m), current_model: Some(c) }) => {
+            assert_eq!(m, &vec![ModelOption { id: "m-a".into(), name: "Model A".into() }, ModelOption { id: "m-b".into(), name: "m-b".into() }], "a model without a name is shown by its id");
+            assert_eq!(c, "m-a");
+        }
+        other => panic!("{other:?}"),
+    }
+    h.session.send_turn(&run(), "go").unwrap();
+    let events = until_end(&h);
+    let titles: Vec<_> = events.iter().filter_map(|e| if let ProviderEvent::SessionInfo { title: Some(t), .. } = e { Some(t.clone()) } else { None }).collect();
+    assert_eq!(titles, vec!["Fix the pricing page"], "a blank title is not reported");
+    finish(h, &log);
+}
+
 // ----- how a turn ends ------------------------------------------------------------------------
 
 fn stop_run(stop: Value) -> Vec<ProviderEvent> {

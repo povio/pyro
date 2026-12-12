@@ -312,6 +312,8 @@ pub enum Event {
     EffortSet { effort: Option<String> },
     RuntimeModeSet { mode: RuntimeMode },
     Renamed { title: String },
+    /// The provider named the conversation. Only taken while the person has not named the thread.
+    ProviderTitle { title: String },
     Archived { archived: bool },
     RolledBack { checkpoint: u32, run: RunId },
     /// The provider session failed outside any run (could not start, died while idle) or took
@@ -397,6 +399,9 @@ pub struct ThreadProjection {
     pub title: String,
     /// True once the title was given or taken from the first message; later messages leave it.
     pub title_locked: bool,
+    /// The person named the thread (at creation or by renaming): the provider's title never replaces it.
+    #[serde(default)]
+    pub title_user: bool,
     pub workspace: WorkspaceId,
     pub cwd: String,
     pub provider: String,

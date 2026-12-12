@@ -17,5 +17,5 @@ pub mod session;
 pub mod store;
 
 pub use model::*;
-pub use orchestrator::{McpBridge, Options, Orchestrator, ShellChange, ShellEvent, ShellSubscription, ThreadSubscription};
-pub use session::{Factory, McpServerConfig, ProviderEvent, ProviderSession, SessionContext, SessionFactory, SessionHandle};
+pub use orchestrator::{McpBridge, Options, Orchestrator, ProviderModels, ShellChange, ShellEvent, ShellSubscription, ThreadSubscription};
+pub use session::{Factory, McpServerConfig, ModelOption, ProviderEvent, ProviderSession, SessionContext, SessionFactory, SessionHandle};
