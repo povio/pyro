@@ -31,6 +31,8 @@ final class CanvasNSView: NSView {
     private let guideLayer = CAShapeLayer()
     // Drag and drop: the indicator, the container's outline and the label of the place.
     private let dropLine = CAShapeLayer()
+    /// A white band with a dark edge under the line: it shows on any page colour.
+    private let dropHalo = CAShapeLayer()
     private let dropBox = CAShapeLayer()
     private let dropParent = CAShapeLayer()
     private var dropLabel: CATextLayer?
@@ -74,6 +76,8 @@ final class CanvasNSView: NSView {
         world.addSublayer(bandLayer)
         world.addSublayer(guideLayer)
         let accent = NSColor(calibratedRed: 1, green: 0.35, blue: 0.12, alpha: 1)
+        dropHalo.fillColor = NSColor.white.cgColor
+        dropHalo.strokeColor = NSColor.black.withAlphaComponent(0.55).cgColor
         dropLine.fillColor = accent.cgColor
         dropLine.strokeColor = nil
         dropBox.fillColor = accent.withAlphaComponent(0.12).cgColor
@@ -81,7 +85,7 @@ final class CanvasNSView: NSView {
         dropParent.fillColor = nil
         dropParent.strokeColor = accent.withAlphaComponent(0.8).cgColor
         dropParent.lineDashPattern = [6, 4]
-        for l in [dropParent, dropBox, dropLine] {
+        for l in [dropParent, dropBox, dropHalo, dropLine] {
             l.actions = ["path": NSNull(), "lineWidth": NSNull(), "lineDashPattern": NSNull(), "hidden": NSNull()]
             world.addSublayer(l)
         }
@@ -443,17 +447,23 @@ final class CanvasNSView: NSView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         guard let d, let t = d.target, let slot = model.allSlots.first(where: { $0.id == d.frame }) else {
-            for l in [dropLine, dropBox, dropParent] { l.path = nil }
+            for l in [dropLine, dropHalo, dropBox, dropParent] { l.path = nil }
             dropLabel?.isHidden = true
             return
         }
         let ox = slot.x - d.scroll.x, oy = slot.y - d.scroll.y
         let r = CGRect(x: ox + t.x, y: oy + t.y, width: t.width, height: t.height)
         dropLine.path = nil
+        dropHalo.path = nil
         dropBox.path = nil
-        let thick = 5 / zoom
+        // Constant on screen at any zoom: 4 pt of colour inside a 2 pt white band with a dark edge.
+        let thick = 4 / zoom, halo = 2 / zoom
+        dropHalo.lineWidth = 1 / zoom
         if t.indicatorKind == "line" {
-            dropLine.path = CGPath(roundedRect: CGRect(x: r.minX - (r.width < r.height ? thick / 2 : 0), y: r.minY - (r.width < r.height ? 0 : thick / 2), width: r.width < r.height ? thick : r.width, height: r.width < r.height ? r.height : thick), cornerWidth: thick / 2, cornerHeight: thick / 2, transform: nil)
+            let vertical = r.width < r.height
+            let line = CGRect(x: r.minX - (vertical ? thick / 2 : 0), y: r.minY - (vertical ? 0 : thick / 2), width: vertical ? thick : r.width, height: vertical ? r.height : thick)
+            dropHalo.path = CGPath(roundedRect: line.insetBy(dx: -halo, dy: -halo), cornerWidth: (thick + 2 * halo) / 2, cornerHeight: (thick + 2 * halo) / 2, transform: nil)
+            dropLine.path = CGPath(roundedRect: line, cornerWidth: thick / 2, cornerHeight: thick / 2, transform: nil)
         } else {
             dropBox.path = CGPath(rect: r, transform: nil)
         }
@@ -469,9 +479,11 @@ final class CanvasNSView: NSView {
         var text = model.dropLabel(t)
         let box = d.parentRect.map { $0.offsetBy(dx: slot.x, dy: slot.y) } ?? r
         label.backgroundColor = (d.refusal == nil ? NSColor(calibratedRed: 0.85, green: 0.28, blue: 0.08, alpha: 0.95) : NSColor(calibratedRed: 0.55, green: 0.12, blue: 0.1, alpha: 0.95)).cgColor
-        if let why = d.refusal { text += "  ·  not saved: \(why)" }
+        if let why = d.refusal { text += "  ·  not saved: \(why.count > 96 ? String(why.prefix(96)) + "…" : why)" }
         label.string = text
-        let width = min(CGFloat(text.count) * 6.2 + 14, 520)
+        label.alignmentMode = .left
+        label.truncationMode = .end
+        let width = min(CGFloat(text.count) * 6.4 + 18, 720)
         label.fontSize = 11
         label.bounds = CGRect(x: 0, y: 0, width: width, height: 20)
         label.position = CGPoint(x: max(box.minX, slot.x) + 4 / zoom, y: max(box.minY, slot.y) + 18 / zoom)

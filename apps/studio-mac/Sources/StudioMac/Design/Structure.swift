@@ -163,22 +163,34 @@ extension StudioModel {
         cancelDrag()
         guard commit, let d, let t = d.target else { done?(nil); return false }
         let op: [String: Any]
+        let landed: [UInt32]
         switch d.source {
         case .element(let path):
             if path.dropLast() == t.parent[...] && t.index == path.last { done?(nil); return false }
             op = ["op": "move", "path": path, "new_parent": t.parent, "index": t.index]
+            landed = pathAfterMove(path, newParent: t.parent, index: t.index)
         case .palette(let item):
             guard let node = (try? JSONSerialization.jsonObject(with: Data(item.specJson.utf8))) else { done?(nil); return false }
             op = ["op": "insert", "parent": t.parent, "index": t.index, "node": node]
+            landed = t.parent + [t.index]
         }
-        applyStructure([op], frame: d.frame, done: done)
+        applyStructure([op], frame: d.frame, select: landed, done: done)
         return true
+    }
+
+    /// Where a moved element is after the move: `newParent` is a path in the tree before the move,
+    /// `index` the position once the element has left its place.
+    func pathAfterMove(_ path: [UInt32], newParent: [UInt32], index: UInt32) -> [UInt32] {
+        var parent = newParent
+        let depth = path.count - 1
+        if depth >= 0, parent.count > depth, Array(parent[0..<depth]) == Array(path[0..<depth]), parent[depth] > path[depth] { parent[depth] -= 1 }
+        return parent + [index]
     }
 
     // MARK: Applying
 
     /// Runs structure operations one after the other in the edit session; the list refreshes when the last is in.
-    func applyStructure(_ ops: [[String: Any]], frame: UInt32? = nil, done: ((Result<EditResult, Error>?) -> Void)? = nil) {
+    func applyStructure(_ ops: [[String: Any]], frame: UInt32? = nil, select landed: [UInt32]? = nil, done: ((Result<EditResult, Error>?) -> Void)? = nil) {
         guard let studio, !ops.isEmpty else { done?(nil); return }
         let f = frame ?? editFrame
         let texts = ops.compactMap { try? JSONSerialization.data(withJSONObject: $0) }.compactMap { String(data: $0, encoding: .utf8) }
@@ -194,7 +206,7 @@ extension StudioModel {
                 if let last {
                     finish(last)
                     switch last {
-                    case .success: structureApplied()
+                    case .success: structureApplied(select: landed, frame: f)
                     case .failure(let e): structureNote("Could not do that: \(words(e))")
                     }
                 }
@@ -204,10 +216,18 @@ extension StudioModel {
     }
 
     /// The paths in the tree changed: the selection and the layers are refetched, and Save's plan says what cannot be written.
-    func structureApplied() {
+    /// `select`: the new path of the element that was moved or inserted: it stays selected.
+    func structureApplied(select landed: [UInt32]? = nil, frame: UInt32? = nil) {
         clearSelection()
         layersGeneration = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in refreshLayers(force: true) }
+        if let landed, let frame {
+            choose(path: landed, frame: frame, extend: false)
+            // The tree is refetched by then: the header names the element.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+                if selectedPaths == [landed] { choose(path: landed, frame: frame, extend: false) }
+            }
+        }
         guard let studio, let root = writeRoot else { return }
         let files = tokenFiles
         commands.async { [self] in
@@ -302,7 +322,7 @@ extension StudioModel {
         } else if let root = layers.first {
             parent = root.path; index = root.children
         } else { return }
-        applyStructure([["op": "insert", "parent": parent, "index": index, "node": node]], done: done)
+        applyStructure([["op": "insert", "parent": parent, "index": index, "node": node]], select: parent + [index], done: done)
     }
 
     // MARK: Layers tree drops
@@ -334,10 +354,10 @@ extension StudioModel {
             // The index is the one after the element left.
             if path.dropLast() == parent[...], let i = path.last, i < index { index -= 1 }
             if path.dropLast() == parent[...], path.last == index { return false }
-            applyStructure([["op": "move", "path": path, "new_parent": parent, "index": index]], frame: layersFrame, done: done)
+            applyStructure([["op": "move", "path": path, "new_parent": parent, "index": index]], frame: layersFrame, select: pathAfterMove(path, newParent: parent, index: index), done: done)
         case .palette(let item):
             guard let node = try? JSONSerialization.jsonObject(with: Data(item.specJson.utf8)) else { return false }
-            applyStructure([["op": "insert", "parent": parent, "index": index, "node": node]], frame: layersFrame, done: done)
+            applyStructure([["op": "insert", "parent": parent, "index": index, "node": node]], frame: layersFrame, select: parent + [index], done: done)
         }
         return true
     }

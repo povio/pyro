@@ -397,6 +397,7 @@ final class StatesTestRun {
         Thread.sleep(forTimeInterval: 1.0)
         let order = withEl.map { evalAny($0.id, "document.body.children[1].id") }
         step("a structural move by drag applies to every frame with the element", (try? result?.get()) != nil && Set(order) == ["\"b\""], "\(Set(order))")
+        step("after the drop the moved element stays selected", main { model.selectedPaths } == [[1, 1]] && main { model.selectionFrame } == target.id, "\(main { model.selectedPaths })")
         step("the move is in the pending changes (Save writes it from there)", main { model.pending.contains { $0.kind == "structure" } })
         main { model.editClearAll() }
         Thread.sleep(forTimeInterval: 1.0)

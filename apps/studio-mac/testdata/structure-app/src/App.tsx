@@ -1,3 +1,5 @@
+import { Panel } from "./components/Panel";
+
 export default function App() {
   const names = ["one", "two"];
   return (
@@ -44,6 +46,9 @@ export default function App() {
           </li>
         ))}
       </ul>
+      <Panel>
+        <span id="pc">In the panel</span>
+      </Panel>
     </main>
   );
 }

@@ -287,6 +287,28 @@ private final class StructureTestRun {
             } else { step("a .map item drag previews and shows why it is not saved", false, "no box for the second item") }
         } else { step("a .map item drag previews and shows why it is not saved", false, "no list items") }
 
+        // 11. The drop container's refusal shows during the drag, before the drop.
+        if let panel = studio.rects(frame: desk, paths: [path("panel")]).first ?? nil {
+            main { model.choose(path: path("b1"), frame: desk, extend: false) }
+            // The inspector has found where the panel is written (as when it was selected before).
+            _ = try? studio.inspect(frame: desk, path: path("panel"))
+            let t0 = CACurrentMediaTime()
+            t = dragTarget(.element(path("b1")), to: CGPoint(x: panel.x + 6, y: panel.y + panel.height / 2))
+            let first = (CACurrentMediaTime() - t0) * 1000
+            var worst = 0.0
+            for k in 0..<200 {
+                let a = CACurrentMediaTime()
+                _ = model.structure.dragTarget(x: panel.x + 6 + Double(k % 20), y: panel.y + panel.height / 2 + Double(k % 7))
+                worst = max(worst, (CACurrentMediaTime() - a) * 1000)
+                main { model.dragMove(frame: desk, at: CGPoint(x: panel.x + 6 + CGFloat(k % 20), y: panel.y + panel.height / 2 + CGFloat(k % 7))) }
+            }
+            let shown = main { model.drag?.refusal }
+            step("dragging into a {children} container shows why it cannot be saved, before the drop", (shown ?? "").contains("children") && worst < 4, "parent \(t?.parent ?? []); \(shown ?? "no refusal"); first move \(String(format: "%.1f", first)) ms incl. drag setup, worst later core drag_target call \(String(format: "%.2f", worst)) ms")
+            main { model.canvas?.snapshot(to: "/tmp/structuretest-refusal.png") }
+            Thread.sleep(forTimeInterval: 0.5)
+            main { model.cancelDrag() }
+        } else { step("dragging into a {children} container shows why it cannot be saved, before the drop", false, "no #panel") }
+
         print("structuretest: \(failures == 0 ? "ALL PASS" : "\(failures) FAILED")")
         exit(failures == 0 ? 0 : 1)
     }

@@ -61,6 +61,8 @@ pub struct KnownSource {
     pub file: String,
     pub line: u32,
     pub column: u32,
+    /// Guessed (the first `<tag>` of the component), not read from a stack.
+    pub inferred: bool,
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -175,7 +177,7 @@ impl StructureEditor {
     pub fn drag_set_sources(&self, sources: Vec<KnownSource>) {
         let mut g = self.drag.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = g.as_mut() {
-            st.session.set_sources(sources.into_iter().map(|s| (s.path, crate::inspect::Source { file: s.file, line: s.line, column: s.column, inferred: false })).collect());
+            st.session.set_sources(sources.into_iter().map(|s| (s.path, crate::inspect::Source { file: s.file, line: s.line, column: s.column, inferred: s.inferred })).collect());
         }
     }
 
