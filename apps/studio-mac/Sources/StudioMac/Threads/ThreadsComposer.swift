@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// A small menu with a caption and the current value: the pickers of the composer.
@@ -19,21 +20,108 @@ struct OptionMenu: View {
     }
 }
 
-/// The text box: Enter sends, Shift+Enter starts a new line.
+/// The text box: Enter sends, Shift+Enter starts a new line at the caret. A real text view (not a SwiftUI field), because a field
+/// gives no caret and a newline added to the bound text would always land at the end.
 struct MessageField: View {
     @Binding var text: String
     let placeholder: String
     let send: () -> Void
+    @State private var height: CGFloat = 18
     var body: some View {
-        TextField(placeholder, text: $text, axis: .vertical)
-            .textFieldStyle(.plain).font(T.sm).lineLimit(1...8)
+        ComposerTextView(text: $text, placeholder: placeholder, send: send, height: $height)
+            .frame(height: height)
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 8).fill(T.field)).overlay(RoundedRectangle(cornerRadius: 8).stroke(T.line))
-            .onKeyPress(.return, phases: .down) { press in
-                if press.modifiers.contains(.shift) { text += "\n"; return .handled }
-                send()
-                return .handled
-            }
+    }
+}
+
+final class ComposerNSTextView: NSTextView {
+    var onSend: (() -> Void)?
+    var placeholder = ""
+
+    /// Enter sends; Shift+Enter (and Option+Enter) puts a line break where the caret is, replacing a selection.
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
+            if event.modifierFlags.intersection([.shift, .option]).isEmpty { onSend?() } else { insertText("\n", replacementRange: selectedRange()) }
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !placeholder.isEmpty else { return }
+        let pad = textContainer?.lineFragmentPadding ?? 0
+        (placeholder as NSString).draw(at: NSPoint(x: textContainerInset.width + pad, y: textContainerInset.height), withAttributes: [.font: font ?? NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor(T.faint)])
+    }
+}
+
+struct ComposerTextView: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let send: () -> Void
+    @Binding var height: CGFloat
+    static let lineHeight: CGFloat = 17
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let tv = ComposerNSTextView()
+        tv.isRichText = false; tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.font = NSFont.systemFont(ofSize: 13)
+        tv.textColor = NSColor(T.ink)
+        tv.insertionPointColor = NSColor(T.ink)
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.isVerticallyResizable = true; tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.isAutomaticQuoteSubstitutionEnabled = false; tv.isAutomaticDashSubstitutionEnabled = false
+        tv.delegate = context.coordinator
+        tv.string = text
+        tv.onSend = { context.coordinator.parent.send() }
+        tv.placeholder = placeholder
+        let sv = NSScrollView()
+        sv.documentView = tv
+        sv.drawsBackground = false; sv.hasVerticalScroller = false; sv.borderType = .noBorder
+        context.coordinator.view = tv
+        DispatchQueue.main.async { context.coordinator.measure() }
+        return sv
+    }
+
+    func updateNSView(_ sv: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = sv.documentView as? ComposerNSTextView else { return }
+        tv.placeholder = placeholder
+        if tv.string != text {
+            let sel = tv.selectedRange()
+            tv.string = text
+            tv.setSelectedRange(NSRange(location: min(sel.location, (text as NSString).length), length: 0))
+        }
+        tv.needsDisplay = true
+        context.coordinator.measure()
+    }
+
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ComposerTextView
+        weak var view: ComposerNSTextView?
+        init(_ p: ComposerTextView) { parent = p }
+        func textDidChange(_ n: Notification) {
+            guard let tv = view else { return }
+            if parent.text != tv.string { parent.text = tv.string }
+            tv.needsDisplay = true
+            measure()
+        }
+        /// One line up to eight, then it scrolls.
+        func measure() {
+            guard let tv = view, let lm = tv.layoutManager, let tc = tv.textContainer else { return }
+            if tv.frame.width < 1 { return }
+            lm.ensureLayout(for: tc)
+            let lines = max(1, min(8, Int((lm.usedRect(for: tc).height / ComposerTextView.lineHeight).rounded())))
+            let h = CGFloat(lines) * ComposerTextView.lineHeight + 1
+            if abs(h - parent.height) > 0.5 { DispatchQueue.main.async { self.parent.height = h } }
+        }
     }
 }
 

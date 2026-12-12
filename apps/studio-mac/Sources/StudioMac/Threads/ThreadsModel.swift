@@ -74,6 +74,7 @@ final class ThreadsModel: ObservableObject {
     private var stores: [String: ThreadStore] = [:]
     private var subs: [String: ThreadsSubscription] = [:]
     private var generation: [String: Int] = [:]
+    private var storeSubs: [String: AnyCancellable] = [:]
     /// Batches applied to open threads and how long the main thread spent on them (the test reads these).
     var applyMillis: [Double] = []
 
@@ -97,7 +98,7 @@ final class ThreadsModel: ObservableObject {
     /// Lets go of the core (the app model is being opened again on the same data folder, or the app ends).
     func close() {
         listSub?.cancel(); listSub = nil
-        subs.values.forEach { $0.cancel() }; subs = [:]; stores = [:]
+        subs.values.forEach { $0.cancel() }; subs = [:]; stores = [:]; storeSubs = [:]
         core = nil
     }
 
@@ -115,8 +116,17 @@ final class ThreadsModel: ObservableObject {
     // MARK: The list
 
     /// Threads of a workspace, newest change first.
-    func threads(in workspace: String) -> [TSummary] { all.filter { $0.workspace == workspace } }
-    func summary(_ id: String) -> TSummary? { byId[id] }
+    func threads(in workspace: String) -> [TSummary] { all.filter { $0.workspace == workspace }.map(live) }
+    func summary(_ id: String) -> TSummary? { byId[id].map(live) }
+
+    /// The row of the open thread says what the thread itself says (the list stream can be a batch behind it).
+    private func live(_ s: TSummary) -> TSummary {
+        guard s.id == selected, let st = stores[s.id], st.loaded else { return s }
+        var o = s
+        o.title = st.listState.title; o.status = st.listState.status; o.pending = st.listState.pending; o.queued = st.listState.queued
+        if !st.listState.preview.isEmpty { o.preview = st.listState.preview }
+        return o
+    }
     var pendingCount: Int { all.reduce(0) { $0 + $1.pending } }
     func workspaceKey(_ w: Workspace) -> String { "\(w.project)/\(w.id)" }
 
@@ -124,12 +134,20 @@ final class ThreadsModel: ObservableObject {
         let b = J(batch)
         if b["snapshot"].exists { byId = Dictionary(b["snapshot"].a.map { ($0["id"].s, TSummary($0)) }, uniquingKeysWith: { $1 }) }
         for c in b["changes"].a {
+            if c["type"].s == "providers_changed" { refreshProviders(); continue }
             if c["type"].s == "removed" { byId[c["id"].s] = nil; forget(c["id"].s) } else { let s = TSummary(c["thread"]); byId[s.id] = s }
         }
         let before = pendingCount
         all = byId.values.sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id < $1.id }
         if before != pendingCount || b["snapshot"].exists || waiting.count != pendingCount { refreshWaiting() }
         if let s = selected, byId[s] == nil { selected = nil }
+    }
+
+    /// An agent reported its own model list: the pickers read the new one.
+    func refreshProviders() {
+        guard let core else { return }
+        let next = Self.decodeProviders(core.providers())
+        if next != providers { providers = next }
     }
 
     func refreshWaiting() {
@@ -144,6 +162,7 @@ final class ThreadsModel: ObservableObject {
         if let s = stores[id] { return s }
         let s = ThreadStore(id: id)
         stores[id] = s
+        storeSubs[id] = s.$listState.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }
         s.onResync = { [weak self] in self?.resubscribe(id) }
         subscribe(id, after: nil)
         return s
@@ -161,7 +180,7 @@ final class ThreadsModel: ObservableObject {
     private func resubscribe(_ id: String) { subscribe(id, after: nil) }
 
     func forget(_ id: String) {
-        subs[id]?.cancel(); subs[id] = nil; stores[id] = nil
+        subs[id]?.cancel(); subs[id] = nil; stores[id] = nil; storeSubs[id] = nil
     }
 
     fileprivate func heard(thread id: String, generation gen: Int, batch: [String: Any]) {

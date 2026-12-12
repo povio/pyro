@@ -61,6 +61,8 @@ struct RequestCard: View {
     let thread: String
     let pending: PendingItem
     var more = 0
+    /// The card never takes more than this (a share of the pane); a long list of questions scrolls inside it.
+    var maxHeight: CGFloat = 10_000
     @State private var picked: [String: Set<String>] = [:]
     @State private var typed: [String: String] = [:]
     @FocusState private var focused: Bool
@@ -75,6 +77,18 @@ struct RequestCard: View {
         }
     }
 
+    /// Questions with no answer yet, by their heading (or number).
+    private var missing: [String] {
+        questions.enumerated().compactMap { i, q in
+            let id = q["id"].s
+            let answered = q["options"].a.isEmpty ? !(typed[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : !(picked[id] ?? []).isEmpty
+            return answered ? nil : (q["header"].s.isEmpty ? "question \(i + 1)" : q["header"].s)
+        }
+    }
+
+    /// What is left of the card's height for the questions once the header, buttons and hints are counted. Never less than one question.
+    private var questionsHeight: CGFloat { max(190, maxHeight - 150) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -85,6 +99,7 @@ struct RequestCard: View {
             }
             content
             buttons
+            if isQuestion, !complete { Text("Still to answer: " + missing.joined(separator: ", ")).font(T.xxs).foregroundStyle(T.warnInk) }
             Text(isQuestion ? "Press \u{2318}\u{21A9} to send your answers when this card is selected." : "Press \u{2318}\u{21A9} to accept, Esc to decline, when this card is selected.").font(T.xxs).foregroundStyle(T.faint)
         }
         .padding(12)
@@ -120,9 +135,9 @@ struct RequestCard: View {
         case "permission":
             Text(r["what"].s).font(T.sm).fixedSize(horizontal: false, vertical: true)
         default:
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) { ForEach(questions, id: \.id) { question($0) } }
-            }.frame(maxHeight: 200).fixedSize(horizontal: false, vertical: true)
+            FadingScroll(maxHeight: questionsHeight, fade: T.panel2) {
+                VStack(alignment: .leading, spacing: 12) { ForEach(questions, id: \.id) { question($0) } }.padding(.trailing, 10)
+            }
         }
     }
 
@@ -183,5 +198,49 @@ struct RequestCard: View {
             else { answers[id] = q["options"].a.map { $0["label"].s }.filter { picked[id]?.contains($0) == true } }
         }
         threads.respond(thread, request: pending.id, decision: "accept", answers: answers)
+    }
+}
+
+private struct ScrollMetrics: Equatable { var content: CGFloat = 0; var offset: CGFloat = 0 }
+private struct ScrollMetricsKey: PreferenceKey {
+    static let defaultValue = ScrollMetrics()
+    static func reduce(value: inout ScrollMetrics, nextValue: () -> ScrollMetrics) { value = nextValue() }
+}
+
+/// A scroll view that is as tall as its content up to `maxHeight`; when there is more below, the bottom fades and a hint says so.
+struct FadingScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    let fade: Color
+    @ViewBuilder var content: Content
+    @State private var contentH: CGFloat = 0
+    @State private var offset: CGFloat = 0
+    @State private var viewport: CGFloat = 0
+
+    private var more: Bool { contentH > viewport + 2 && offset + viewport < contentH - 4 }
+
+    var body: some View {
+        ScrollView {
+            content.background(GeometryReader { g in
+                Color.clear
+                    .onAppear { contentH = g.size.height }
+                    .onChange(of: g.size.height) { _, h in contentH = h }
+                    .preference(key: ScrollMetricsKey.self, value: ScrollMetrics(content: g.size.height, offset: -g.frame(in: .named("fading-scroll")).minY))
+            })
+        }
+        .coordinateSpace(name: "fading-scroll")
+        .scrollIndicators(.visible)
+        .onPreferenceChange(ScrollMetricsKey.self) { offset = $0.offset }
+        .frame(maxHeight: maxHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { g in Color.clear.onAppear { viewport = g.size.height }.onChange(of: g.size.height) { _, h in viewport = h } })
+        .overlay(alignment: .bottom) {
+            if more {
+                ZStack(alignment: .bottom) {
+                    LinearGradient(colors: [fade.opacity(0), fade], startPoint: .top, endPoint: .bottom).frame(height: 34)
+                    HStack(spacing: 4) { Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)); Text("More below").font(T.xxs) }
+                        .foregroundStyle(T.muted).padding(.bottom, 2)
+                }.allowsHitTesting(false)
+            }
+        }
     }
 }

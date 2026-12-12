@@ -31,6 +31,12 @@ struct ThreadsPane: View {
     }
 }
 
+/// One reading column for everything in an open thread, at every window size: the transcript, the pinned request and the composer.
+enum TLayout {
+    static let column: CGFloat = 860
+    static let gutter: CGFloat = 16
+}
+
 /// An open thread: header, transcript, the pending request, and the composer.
 struct ThreadDetail: View {
     @ObservedObject var model: AppModel
@@ -44,6 +50,10 @@ struct ThreadDetail: View {
     }
 
     var body: some View {
+        GeometryReader { geo in detail(paneHeight: geo.size.height) }
+    }
+
+    private func detail(paneHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(store.title.isEmpty ? "New thread" : store.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
@@ -60,11 +70,11 @@ struct ThreadDetail: View {
             Divider().overlay(T.line)
             VStack(spacing: 10) {
                 if let p = store.pending.first {
-                    RequestCard(threads: threads, thread: id, pending: p, more: store.pending.count - 1).id(p.id)
+                    RequestCard(threads: threads, thread: id, pending: p, more: store.pending.count - 1, maxHeight: paneHeight * 0.55).id(p.id)
                 }
                 ThreadComposer(threads: threads, store: store)
             }
-            .padding(12).frame(maxWidth: 760).frame(maxWidth: .infinity).background(T.bg)
+            .padding(.vertical, 12).padding(.horizontal, TLayout.gutter).frame(maxWidth: TLayout.column).frame(maxWidth: .infinity).background(T.bg)
         }
     }
 }

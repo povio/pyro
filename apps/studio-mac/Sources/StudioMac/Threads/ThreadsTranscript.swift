@@ -8,6 +8,9 @@ struct TCtx {
     let app: AppModel?
 }
 
+/// Where the transcript was drawn, for the offscreen test to look at its pixels.
+enum TranscriptProbe { nonisolated(unsafe) static var frame: CGRect? }
+
 /// The transcript of one thread. A lazy stack of rows; each row watches its own item, so a text delta redraws one row.
 struct TranscriptView: View {
     let ctx: TCtx
@@ -25,11 +28,11 @@ struct TranscriptView: View {
                     Color.clear.frame(height: 1).id(bottom)
                         .background(GeometryReader { g in Color.clear.preference(key: BottomKey.self, value: g.frame(in: .named("transcript")).maxY) })
                 }
-                .padding(16).frame(maxWidth: 760, alignment: .leading).frame(maxWidth: .infinity)
+                .padding(.vertical, 16).padding(.horizontal, TLayout.gutter).frame(maxWidth: TLayout.column, alignment: .leading).frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
             .coordinateSpace(name: "transcript")
-            .background(GeometryReader { g in Color.clear.onAppear { viewport = g.size.height }.onChange(of: g.size.height) { _, h in viewport = h } })
+            .background(GeometryReader { g in Color.clear.onAppear { viewport = g.size.height; TranscriptProbe.frame = g.frame(in: .global) }.onChange(of: g.size.height) { _, h in viewport = h; TranscriptProbe.frame = g.frame(in: .global) } })
             .onPreferenceChange(BottomKey.self) { y in distance = y - viewport }
             .onAppear {
                 for d in [0.05, 0.3] { DispatchQueue.main.asyncAfter(deadline: .now() + d) { proxy.scrollTo(bottom, anchor: .bottom) } }
@@ -53,6 +56,7 @@ struct TRowView: View {
     var body: some View {
         switch row {
         case .item(let item): ItemView(ctx: ctx, item: item)
+        case .block(let block): BlockRow(block: block)
         case .footer(let run): RunFooter(ctx: ctx, store: ctx.store, run: run)
         }
     }
@@ -66,10 +70,8 @@ struct ItemView: View {
         switch item.type {
         case .user: UserRow(item: item)
         case .assistant:
-            HStack(alignment: .bottom, spacing: 6) {
-                MarkdownText(text: item.text)
-                if !item.done { ProgressView().controlSize(.mini).scaleEffect(0.7) }
-            }
+            // Inside a helper: the blocks of the message, in a plain stack (a top-level message has a row per block instead).
+            VStack(alignment: .leading, spacing: 8) { ForEach(item.blocks) { BlockRow(block: $0) } }
         case .reasoning: ReasoningRow(item: item)
         case .tool: ToolRow(item: item)
         case .file: TFileRow(item: item)
@@ -88,6 +90,18 @@ struct ItemView: View {
                 Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(T.faint)
                 Text(item.text).font(T.xs).foregroundStyle(T.muted).fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+}
+
+/// One block of assistant text; only this row redraws while the block is the one being written.
+struct BlockRow: View {
+    @ObservedObject var block: TBlock
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            if !block.text.isEmpty { MarkdownText(text: block.text) }
+            if block.streaming { ProgressView().controlSize(.mini).scaleEffect(0.7) }
+            if block.text.isEmpty && !block.streaming { Color.clear.frame(height: 1) }
         }
     }
 }
@@ -254,16 +268,32 @@ struct RunFooter: View {
     @State private var diffOpen = false
     @State private var diff = ""
     @State private var loading = false
+    /// Whether the run changed any file (asked of git once the run is over); nil until known.
+    @State private var changed: Bool?
+
+    private var isLatest: Bool { store.runs.last?.id == run.id }
+    private var canView: Bool { Self.offers(checkpoint: run.checkpoint != nil, changed: changed, latest: isLatest, failed: run.status == "failed").view }
+    private var canRollBack: Bool { Self.offers(checkpoint: run.checkpoint != nil, changed: changed, latest: isLatest, failed: run.status == "failed").rollBack }
+
+    /// Which buttons a finished run's footer shows. Viewing needs changes. Going back needs changes too, or a later run (which
+    /// the rollback would remove too); a run that failed without changing anything offers neither.
+    static func offers(checkpoint: Bool, changed: Bool?, latest: Bool, failed: Bool) -> (view: Bool, rollBack: Bool) {
+        guard checkpoint, let changed else { return (false, false) }
+        return (changed, changed || (!latest && !failed))
+    }
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: icon).font(.system(size: 11)).foregroundStyle(tone)
             Text(words).font(T.xxs).foregroundStyle(T.muted).lineLimit(1)
             Spacer(minLength: 8)
-            if run.checkpoint != nil {
-                Button("View changes") { open() }.buttonStyle(.shellSmall)
-                Button("Roll back to here") { askRollBack() }.buttonStyle(.shellSmall).disabled(store.running)
-            }
+            if canView { Button("View changes") { open() }.buttonStyle(.shellSmall) }
+            if canRollBack { Button("Roll back to here") { askRollBack() }.buttonStyle(.shellSmall).disabled(store.running).help(store.running ? "Stop the run first" : "") }
+        }
+        .task(id: "\(run.status)-\(run.checkpoint ?? -1)-\(store.runs.count)-\(store.status)") {
+            guard run.checkpoint != nil, run.status != "running" else { changed = nil; return }
+            let d = await ctx.threads.turnDiff(ctx.store.id, run: run.id)
+            changed = !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         .padding(.horizontal, 2).padding(.top, 2)
         .overlay(alignment: .top) { Rectangle().fill(T.line).frame(height: 1).offset(y: -4) }

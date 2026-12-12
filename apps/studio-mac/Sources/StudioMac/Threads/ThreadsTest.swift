@@ -48,8 +48,14 @@ struct ThreadsTest {
             big.append(["step": "file_change", "path": "src/file-\(i).ts", "summary": "@@ -1 +1 @@\n-const v = \(i)\n+const v = \(i + 1)\n"])
         }
         big.append(["step": "finish", "input_tokens": 9, "output_tokens": 9])
+        let story = (0..<150).map { "Line \($0) of the story. " + ($0 % 5 == 4 ? "\n\n" : "") }
+        let slowA: [[String: Any]] = [["step": "text", "chunks": story, "delay_ms": 25], ["step": "finish", "input_tokens": 1, "output_tokens": 1]]
+        let slowB: [[String: Any]] = [["step": "write_file", "path": "slow.txt", "content": "slow\n"], ["step": "text", "chunks": story, "delay_ms": 25], ["step": "finish"]]
+        let models: [[String: Any]] = [["id": "gemini-x", "name": "Gemini X"], ["id": "gemini-y", "name": "Gemini Y"]]
+        let titleA: [[String: Any]] = [["step": "session_info", "models": models, "current_model": "gemini-y"], ["step": "session_info", "title": "Pricing page draft"], text(["Drafted."]), ["step": "finish"]]
+        let titleB: [[String: Any]] = [["step": "session_info", "title": "Agent title that must lose"], text(["Again."]), ["step": "finish"]]
         let again: [[String: Any]] = [text(["ok again"]), ["step": "finish", "input_tokens": 1, "output_tokens": 1]]
-        return ["turns": [hello, stream, command, questions, permission, drain1, drain2, interruptMe, write, big, stream, again], "repeat_last": true, "start_failures": [["message": "not signed in"]]]
+        return ["turns": [hello, stream, command, questions, permission, drain1, drain2, interruptMe, write, big, stream, slowA, slowB, titleA, titleB, again], "repeat_last": true, "start_failures": [["message": "not signed in"]]]
     }
 
     /// Writes the scenario and points the core at it. Runs before anything makes a `Threads` object.
@@ -72,6 +78,41 @@ struct ThreadsTest {
         let path = dir + "/scenario.json"
         try? #"{"turns":[]}"#.write(toFile: path, atomically: true, encoding: .utf8)
         setenv("PYRO_STUDIO_FAKE_THREADS", path, 1)
+    }
+
+    /// The offscreen render of `renderOffscreen`, keeping the bitmap so a test can read pixels.
+    static func render(_ view: some View, size: CGSize, to path: String, settle: Double) -> NSBitmapImageRep? {
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height, alignment: .top).background(T.canvas).preferredColorScheme(.dark))
+        host.frame = CGRect(origin: .zero, size: size)
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(settle))
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) { try? png.write(to: URL(fileURLWithPath: path)) }
+        return rep
+    }
+
+    /// How many pixels inside `rect` (in points) are light, like text on the dark canvas.
+    static func textPixels(_ rep: NSBitmapImageRep, in rect: CGRect, points: CGSize) -> Int {
+        let sx = CGFloat(rep.pixelsWide) / points.width, sy = CGFloat(rep.pixelsHigh) / points.height
+        let x0 = max(0, Int(rect.minX * sx)), x1 = min(rep.pixelsWide, Int(rect.maxX * sx))
+        let y0 = max(0, Int(rect.minY * sy)), y1 = min(rep.pixelsHigh, Int(rect.maxY * sy))
+        guard x1 > x0, y1 > y0 else { return 0 }
+        guard let data = rep.bitmapData else { return 0 }
+        let spp = rep.samplesPerPixel, bpr = rep.bytesPerRow
+        guard spp >= 3, rep.bitsPerSample == 8 else { return 0 }
+        var n = 0
+        for y in y0..<y1 {
+            let row = data + y * bpr
+            for x in x0..<x1 {
+                let p = row + x * spp
+                if 0.2126 * Double(p[0]) + 0.7152 * Double(p[1]) + 0.0722 * Double(p[2]) > 0.45 * 255 { n += 1 }
+            }
+        }
+        return n
     }
 
     // MARK: The run
@@ -101,17 +142,32 @@ struct ThreadsTest {
         var pid = "", wid = "", wsPath = "", key = "", ws: Workspace?
         var a = "", big = ""
         func store(_ id: String) -> ThreadStore { t.store(id) }
-        func items(_ s: ThreadStore, _ type: ItemType) -> [TItem] { s.rows.compactMap { if case .item(let i) = $0, i.type == type { i } else { nil } } }
+        func items(_ s: ThreadStore, _ type: ItemType) -> [TItem] {
+            if type == .assistant {
+                // A top-level assistant message has a row per block, not one of its own.
+                var seen = Set<String>()
+                return s.rows.compactMap { if case .block(let bl) = $0, seen.insert(bl.owner).inserted { s.item(bl.owner) } else { nil } }
+            }
+            return s.rows.compactMap { if case .item(let i) = $0, i.type == type { i } else { nil } }
+        }
         func footers(_ s: ThreadStore) -> [TRun] { s.rows.compactMap { if case .footer(let r) = $0 { r } else { nil } } }
         func idle(_ s: ThreadStore, runs: Int, seconds: Double = 20) async -> Bool { await wait(seconds) { s.status == "idle" && s.runs.count >= runs && !s.queue.contains { _ in true } } }
-        func shot(_ name: String, thread: String? = nil, tab: StudioTab = .build) {
+        var blank: [String] = []
+        /// Renders the Build screen offscreen at both sizes. With `transcript`, the transcript's own rectangle must hold text-coloured pixels.
+        func shot(_ name: String, thread: String? = nil, tab: StudioTab = .build, transcript: Bool = true) {
             guard let dir = shots else { return }
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
             model.tab = tab
             if tab == .build { b.selected = key; b.tab = .chat; if let thread { t.selected = thread } }
             model.assistant.panelOpen = false
             for (w, h) in [(1440.0, 900.0), (1280.0, 800.0)] {
-                renderOffscreen(ShellRoot(model: model), size: CGSize(width: w, height: h), to: "\(dir)/\(name)-\(Int(w)).png", settle: 1.5)
+                TranscriptProbe.frame = nil
+                let path = "\(dir)/\(name)-\(Int(w)).png"
+                let rep = ThreadsTest.render(ShellRoot(model: model), size: CGSize(width: w, height: h), to: path, settle: 1.5)
+                guard transcript, tab == .build else { continue }
+                guard let rep, let f = TranscriptProbe.frame else { blank.append("\(name)-\(Int(w)): no transcript was drawn"); continue }
+                let ink = ThreadsTest.textPixels(rep, in: f, points: CGSize(width: w, height: h))
+                if ink < 150 { blank.append("\(name)-\(Int(w)): the transcript region (\(Int(f.width))x\(Int(f.height))) has \(ink) text-coloured pixels, it is blank") }
             }
             print("  render \(dir)/\(name)-1440.png and -1280.png")
         }
@@ -200,6 +256,11 @@ struct ThreadsTest {
             guard batches >= 3 else { return "only \(batches) batches reached the store" }
             guard sizes.count >= 2 else { return "the text was never seen part-way (sizes \(sizes))" }
             print("  streamed 3000 chunks in \(batches) batches; sampled \(sizes.count) distinct lengths mid-run")
+            // A 3,000-word message is rows, not one text layout; and the bottom of it is what the transcript shows.
+            let msg = s.rows.compactMap { r -> TBlock? in if case .block(let bl) = r, bl.owner == last.id { bl } else { nil } }
+            guard msg.count >= 5, msg.allSatisfy({ $0.text.count <= 1300 }) else { return "the message is \(msg.count) rows, longest \(msg.map { $0.text.count }.max() ?? 0) chars" }
+            guard msg.map(\.text).joined(separator: "").replacingOccurrences(of: " ", with: "").hasPrefix("w0w1w2") else { return "the rows do not hold the text in order" }
+            shot("long-message", thread: a)
             return nil
         }
         await step("a command approval: the card, the list badge, the waiting entry, Overview, then Accept finishes the run") {
@@ -328,12 +389,92 @@ struct ThreadsTest {
                 guard st.apply(events: [ev]) else { return "apply refused at \(n)" }
                 times.append(Double(DispatchTime.now().uptimeNanoseconds - a0) / 1e6)
             }
-            guard case .item(let last)? = st.rows.last, last.text.hasSuffix("more words ") else { return "delta lost" }
+            guard case .block(let last)? = st.rows.last, last.text.hasSuffix("more words ") else { return "delta lost" }
             // A hole in the sequence makes the store ask for a fresh snapshot instead of guessing.
             guard !st.apply(events: [J(["seq": 5000, "at": 1, "event": ["type": "renamed", "title": "late"]])]) else { return "a hole must be refused" }
             guard st.apply(events: [J(["seq": 1011, "at": 1, "event": ["type": "renamed", "title": "next"]])]), st.title == "next" else { return "the next event must be taken" }
             print("  synthetic: snapshot of 2,000 items \(String(format: "%.1f", loadMs)) ms; one delta p50 \(String(format: "%.3f", pct(times, 0.5))) ms, p95 \(String(format: "%.3f", pct(times, 0.95))) ms")
             return pct(times, 0.95) < 2 ? nil : "p95 \(pct(times, 0.95)) ms"
+        }
+        await step("a half-written reply renders mid-stream, Stop ends it while it runs, and the transcript is not blank") {
+            let s = store(a)
+            let runs = s.runs.count
+            _ = t.send(a, "tell a story")
+            guard await wait({ (items(s, .assistant).last?.text.count ?? 0) > 150 && s.running }) else { return "no text part-way, status \(s.status)" }
+            let live = items(s, .assistant).last!
+            guard !live.done, s.status == "running" else { return "the message is not live" }
+            shot("midstream", thread: a)
+            guard s.running, !live.done, live.text.count < 150 * 26 else { return "the story ended before the render" }
+            t.interrupt(a)
+            guard await wait({ s.status == "idle" && s.runs.count == runs + 1 }) else { return "Stop did not end the run: \(s.status)" }
+            guard s.runs.last?.status == "interrupted", footers(s).last?.status == "interrupted" else { return "run \(String(describing: s.runs.last?.status))" }
+            guard live.text.count < 150 * 26 else { return "the whole text arrived" }
+            guard s.rows.contains(where: { if case .block(let bl) = $0 { bl.owner == live.id } else { false } }) else { return "the interrupted message lost its rows" }
+            return nil
+        }
+        await step("a rollback is refused while the run goes on (and said so in words)") {
+            let s = store(a)
+            let runs = s.runs.count
+            _ = t.send(a, "write and go on")
+            guard await wait({ s.running && s.runs.last?.checkpoint != nil && (items(s, .assistant).last?.text.count ?? 0) > 20 }) else { return "not running with a saved point: \(s.status)" }
+            let run = s.runs.last!.id
+            model.alert = nil; t.lastError = nil
+            t.rollback(a, run: run)
+            guard let e = t.lastError, e.contains("Stop the run") else { return "the refusal said: \(t.lastError ?? "nothing")" }
+            model.alert = nil
+            guard s.running, FileManager.default.fileExists(atPath: wsPath + "/slow.txt") else { return "the run or its file is gone" }
+            t.interrupt(a)
+            guard await wait({ s.status == "idle" && s.runs.count == runs + 1 }) else { return "status \(s.status)" }
+            return nil
+        }
+        await step("run footers offer View changes and Roll back only when they mean something") {
+            let f = RunFooter.offers
+            guard f(true, true, true, false) == (true, true) else { return "changed latest run" }
+            guard f(true, false, true, false) == (false, false) else { return "unchanged latest run" }
+            guard f(true, false, false, false) == (false, true) else { return "unchanged earlier run" }
+            guard f(true, false, false, true) == (false, false), f(false, nil, true, true) == (false, false), f(true, nil, true, false) == (false, false) else { return "failed or unknown run" }
+            let s = store(a)
+            guard let failed = s.runs.first, failed.status == "failed" else { return "no failed first run" }
+            let d = await t.turnDiff(a, run: failed.id)
+            guard d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "the failed start changed files: \(d.prefix(80))" }
+            return nil
+        }
+        await step("an agent's model list refreshes the pickers, and its title applies until the person renames the thread") {
+            guard let w = ws else { return "no workspace" }
+            guard t.provider("antigravity")?.models.count == 1 else { return "the list was not the fixed one at first: \(String(describing: t.provider("antigravity")?.models.count))" }
+            guard let id = await t.create(workspace: w, provider: "antigravity", model: nil, effort: nil, mode: "auto") else { return "create failed" }
+            let s = store(id)
+            _ = t.send(id, "make a pricing page")
+            guard await wait({ t.provider("antigravity")?.models.map(\.name) == ["Default", "Gemini X", "Gemini Y"] }) else { return "pickers still show \(t.provider("antigravity")?.models.map(\.name) ?? [])" }
+            guard t.provider("claude_code")?.models.count == 4 else { return "another agent's list changed" }
+            guard await wait({ s.title == "Pricing page draft" && t.summary(id)?.title == "Pricing page draft" }) else { return "title \(s.title) / list \(t.summary(id)?.title ?? "none")" }
+            guard await idle(s, runs: 1) else { return "status \(s.status)" }
+            t.rename(id, "My own name")
+            guard await wait({ s.title == "My own name" }) else { return "rename" }
+            _ = t.send(id, "again")
+            guard await idle(s, runs: 2) else { return "second run \(s.status)" }
+            guard s.title == "My own name", t.summary(id)?.title == "My own name" else { return "the agent's title overwrote the person's: \(s.title)" }
+            t.forget(id)
+            let again = store(id)
+            guard await wait({ again.loaded }), again.title == "My own name" else { return "after a fresh snapshot: \(again.title)" }
+            t.delete(id)
+            return nil
+        }
+        await step("Shift+Enter puts the line break at the caret, replaces a selection, and Enter sends") {
+            let tv = ComposerNSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
+            var sent = 0
+            tv.onSend = { sent += 1 }
+            func key(_ flags: NSEvent.ModifierFlags) -> NSEvent { NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)! }
+            tv.string = "hello world"; tv.setSelectedRange(NSRange(location: 5, length: 0))
+            tv.keyDown(with: key(.shift))
+            guard tv.string == "hello\n world", tv.selectedRange().location == 6 else { return "caret break: \(tv.string.debugDescription) at \(tv.selectedRange())" }
+            tv.string = "hello world"; tv.setSelectedRange(NSRange(location: 0, length: 5))
+            tv.keyDown(with: key(.shift))
+            guard tv.string == "\n world" else { return "selection: \(tv.string.debugDescription)" }
+            guard sent == 0 else { return "shift+enter sent" }
+            tv.keyDown(with: key([]))
+            guard sent == 1, tv.string == "\n world" else { return "enter: sent \(sent) text \(tv.string.debugDescription)" }
+            return nil
         }
         await step("three messages sent at once all run, in order") {
             let s = store(a)
@@ -356,7 +497,7 @@ struct ThreadsTest {
             t.archive(d, false)
             guard await wait({ t.summary(d)?.archived == false }) else { return "restore" }
             t.selected = nil; t.creating = true
-            shot("new-thread")
+            shot("new-thread", transcript: false)
             t.creating = false
             t.delete(d)
             guard await wait({ t.summary(d) == nil }), !t.all.contains(where: { $0.id == d }) else { return "delete" }
@@ -377,6 +518,9 @@ struct ThreadsTest {
             guard let big2 = Optional(t2.store(big)), await wait(20, { big2.loaded && big2.itemCount >= 2100 }) else { return "the big thread did not come back" }
             t2.close()
             return nil
+        }
+        await step("every transcript render shows text (none is blank)") {
+            blank.isEmpty ? nil : blank.joined(separator: "; ")
         }
         print(failures == 0 ? "threadstest: all steps passed" : "threadstest: \(failures) step(s) failed")
         model.shutdown()
