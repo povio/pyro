@@ -212,7 +212,7 @@ private final class StructureTestRun {
         step("the changes list says what happened in plain words", wordsOk, "\(words.count) rows")
         let comp = main { model.pending.first { model.isComponentInsert($0) } }
         step("the component insert row says it is a placeholder", comp != nil)
-        main { renderOffscreen(ChangesList(model: model).padding(10), size: CGSize(width: 420, height: 520), to: shotPath("structuretest-changes.png")) }
+        DispatchQueue.main.sync { MainActor.assumeIsolated { renderOffscreen(ChangesList(model: model).padding(10), size: CGSize(width: 420, height: 520), to: shotPath("structuretest-changes.png")) } }
         let s7 = tree()
         let h7 = settled()
 
