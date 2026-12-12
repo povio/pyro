@@ -20,6 +20,7 @@ use crate::flows::export::ts_str;
 
 /// One interactive element or heading of the page at the moment of the step.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Element {
     pub tag: String,
     pub role: Option<String>,
@@ -428,7 +429,7 @@ pub fn diagnose(i: &Input) -> Diagnosis {
                     d.summary = match (&d.kind, l) {
                         (CauseKind::RoleChanged, Loc::Role { role, .. }) => format!("\"{old_s}\" is now a {} instead of a {role}.", c.role.clone().unwrap_or_else(|| "different element".into())),
                         (_, Loc::TestId(id)) => format!("The test id \"{id}\" moved to another element: {} \"{}\".", c.role.clone().unwrap_or_default(), c.name),
-                        _ => format!("The {what} \"{old_s}\" is now called \"{new_s}\" ({}% alike).", (c.similarity * 100.0).round() as u32),
+                        _ => if c.why.contains("last passing run") { format!("The {what} \"{old_s}\" is now called \"{new_s}\".") } else { format!("The {what} \"{old_s}\" is now called \"{new_s}\" ({}% alike).", (c.similarity * 100.0).round() as u32) },
                     };
                     evidence.push(format!("No element matches {}.", old.as_deref().map(|o| format!("\"{o}\"")).unwrap_or_default()));
                     evidence.push(format!("Nearest on the page: {} \"{}\": {}.", c.role.clone().unwrap_or_else(|| "element".into()), c.name, c.why));

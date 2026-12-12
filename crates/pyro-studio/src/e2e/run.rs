@@ -110,6 +110,9 @@ pub struct PlanRunResult {
     /// The recording folder inside the run (empty when nothing was recorded).
     pub recording: String,
     pub recorded: bool,
+    /// A hash of the spec that ran: flaky means mixed results for the same commit *and* the same test.
+    #[serde(default)]
+    pub spec: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,7 +192,7 @@ pub fn compute_status(plan: &str, history: &[(String, String, bool)], marked_fla
         failures,
         failure_rate: if runs == 0 { 0.0 } else { f64::from(failures) / f64::from(runs) },
         last_run: last.map(|h| h.0.clone()),
-        last_commit: last.map(|h| h.1.clone()),
+        last_commit: last.map(|h| h.1.split('+').next().unwrap_or_default().to_owned()),
         last_passed: last.map(|h| h.2),
         marked_flaky,
     }
@@ -252,9 +255,16 @@ impl RunStore {
         v
     }
 
-    /// `(run id, commit, passed)` of the plan's last `n` runs, newest first.
+    /// `(run id, "<commit>+<spec hash>", passed)` of the plan's last `n` runs, newest first.
     pub fn history(&self, plan: &str, n: usize) -> Vec<(String, String, bool)> {
-        self.list().iter().filter_map(|r| r.plan_passed(plan).map(|p| (r.stamp.id.clone(), r.stamp.commit.clone(), p))).take(n).collect()
+        self.list()
+            .iter()
+            .filter_map(|r| {
+                let spec = r.results.iter().find(|x| x.plan == plan).map(|x| x.spec.clone()).unwrap_or_default();
+                r.plan_passed(plan).map(|p| (r.stamp.id.clone(), format!("{}+{spec}", r.stamp.commit), p))
+            })
+            .take(n)
+            .collect()
     }
 
     pub fn status(&self, plan: &str, n: usize, marked_flaky: bool) -> PlanStatus {
@@ -481,7 +491,8 @@ fn run_job(job: &Job, o: &RunOptions, run_dir: &Path, bun: &Path, wright: Option
     let folder = folder_name(&job.plan, &size_name);
     let out_dir = run_dir.join(&folder);
     let started = Instant::now();
-    let fail = |error: String, recorded: bool| PlanRunResult { plan: job.plan.clone(), size: size_name.clone(), passed: false, failed_step: None, error: Some(error), duration_ms: started.elapsed().as_millis() as u64, recording: if recorded { folder.clone() } else { String::new() }, recorded };
+    let spec_hash = super::spec::hash(&job.spec_text.lines().map(str::to_owned).collect::<Vec<_>>());
+    let fail = |error: String, recorded: bool| PlanRunResult { spec: spec_hash.clone(), plan: job.plan.clone(), size: size_name.clone(), passed: false, failed_step: None, error: Some(error), duration_ms: started.elapsed().as_millis() as u64, recording: if recorded { folder.clone() } else { String::new() }, recorded };
     events(RunEvent::JobStarted { plan: job.plan.clone(), size: size_name.clone() });
     let _ = std::fs::create_dir_all(&out_dir);
     let work = run_dir.join("work");
@@ -558,9 +569,9 @@ fn run_job(job: &Job, o: &RunOptions, run_dir: &Path, bun: &Path, wright: Option
         Ok(r) => {
             let failed = r.steps.iter().find(|s| s.status == recording::StepStatus::Failed);
             let passed = ok && r.passed;
-            PlanRunResult { plan: job.plan.clone(), size: size_name, passed, failed_step: failed.map(|s| s.n), error: if passed { None } else { failed.and_then(|s| s.error.clone()).or(r.error).or_else(|| Some(tail(&output, 12))) }, duration_ms, recording: folder, recorded: true }
+            PlanRunResult { spec: spec_hash.clone(), plan: job.plan.clone(), size: size_name, passed, failed_step: failed.map(|s| s.n), error: if passed { None } else { failed.and_then(|s| s.error.clone()).or(r.error).or_else(|| Some(tail(&output, 12))) }, duration_ms, recording: folder, recorded: true }
         }
-        Err(_) => PlanRunResult { plan: job.plan.clone(), size: size_name, passed: ok, failed_step: None, error: if ok { None } else { Some(tail(&output, 12)) }, duration_ms, recording: String::new(), recorded: false },
+        Err(_) => PlanRunResult { spec: spec_hash.clone(), plan: job.plan.clone(), size: size_name, passed: ok, failed_step: None, error: if ok { None } else { Some(tail(&output, 12)) }, duration_ms, recording: String::new(), recorded: false },
     }
 }
 
@@ -601,7 +612,7 @@ pub fn run(jobs: Vec<Job>, o: &RunOptions, cancel: &AtomicBool, events: &(dyn Fn
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(job) = jobs.get(i) else { break };
                 let r = if cancel.load(Ordering::SeqCst) {
-                    PlanRunResult { plan: job.plan.clone(), size: job.size.name(), passed: false, failed_step: None, error: Some("stopped".into()), duration_ms: 0, recording: String::new(), recorded: false }
+                    PlanRunResult { spec: String::new(), plan: job.plan.clone(), size: job.size.name(), passed: false, failed_step: None, error: Some("stopped".into()), duration_ms: 0, recording: String::new(), recorded: false }
                 } else {
                     run_job(job, o, &run_dir, &bun, wright.as_deref(), cancel, events)
                 };
@@ -660,12 +671,15 @@ mod tests {
         let s = compute_status("p", &h(&[("r2", "c2", false), ("r1", "c1", true)]), false);
         assert_eq!(s.state, PlanState::Failing);
         assert_eq!(compute_status("p", &h(&[("r1", "c1", true)]), true).state, PlanState::Flaky);
+        // A fix to the test on the same commit is not flakiness: the key carries the spec hash.
+        let s = compute_status("p", &h(&[("r2", "c2+new", true), ("r1", "c2+old", false)]), false);
+        assert_eq!((s.state, s.last_commit.as_deref()), (PlanState::Passing, Some("c2")));
     }
 
     fn rec(id: &str, t: u64, commit: &str, plans: &[(&str, bool)]) -> RunRecord {
         RunRecord {
             stamp: RunStamp { id: id.into(), branch: "b".into(), commit: commit.into(), dirty: false, target: RunTarget { kind: TargetKind::Dev, url: "http://x".into() }, sizes: vec!["480x360".into()], pyro_version: "v".into(), started_ms: t, finished_ms: Some(t + 1), plans: plans.iter().map(|p| p.0.to_owned()).collect() },
-            results: plans.iter().map(|(p, ok)| PlanRunResult { plan: (*p).into(), size: "480x360".into(), passed: *ok, failed_step: None, error: None, duration_ms: 1, recording: String::new(), recorded: false }).collect(),
+            results: plans.iter().map(|(p, ok)| PlanRunResult { spec: "s".into(), plan: (*p).into(), size: "480x360".into(), passed: *ok, failed_step: None, error: None, duration_ms: 1, recording: String::new(), recorded: false }).collect(),
         }
     }
 
