@@ -5,7 +5,7 @@ struct DesignMode: View {
     @ObservedObject var model: AppModel
     let studio: StudioModel
     var body: some View {
-        DesignWorkbench(studio: studio)
+        DesignWorkbench(studio: studio, above: AnyView(VariantsBar(app: model, studio: studio, assistant: model.assistant)))
     }
 }
 

@@ -5,9 +5,12 @@ struct DesignWorkbench: View {
     @ObservedObject var studio: StudioModel
     @ObservedObject private var states: StatesController
     @ObservedObject private var flows: FlowsController
+    /// What the shell puts above the canvas (the variants' bar).
+    var above: AnyView?
 
-    init(studio: StudioModel) {
+    init(studio: StudioModel, above: AnyView? = nil) {
         self.studio = studio
+        self.above = above
         _states = ObservedObject(wrappedValue: studio.states)
         _flows = ObservedObject(wrappedValue: studio.states.flows)
     }
@@ -39,6 +42,7 @@ struct DesignWorkbench: View {
                 Divider().overlay(T.line)
                 PageBar(states: states, model: studio)
                 Divider().overlay(T.line)
+                if let above, states.activePage == livePageId { above }
                 if states.page?.flow != nil { FlowBar(model: studio, states: states, flows: flows); Divider().overlay(T.line) }
                 RecorderBar(model: studio, states: states, flows: flows)
                 CanvasView(model: studio)

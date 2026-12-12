@@ -123,15 +123,26 @@ struct AssistantTest {
             let kids = model.list.filter { $0.kind == .variant && $0.parent == wid }
             guard kids.count == 2 else { return "children: \(kids.count)" }
             guard await wait({ runs.allSatisfy { ai.thread($0.thread)?.status == .idle && (ai.thread($0.thread)?.messages.count ?? 0) > 2 } }) else { return "variant threads: \(runs.map { String(describing: ai.thread($0.thread)?.status) })" }
-            if let shot = screenshot { model.tab = .design; await snap(ai, shot + "/variants.png") }
+            // Design shows a row of frames per variant, each served by that variant's own dev server.
+            guard let d = model.design else { return "no canvas" }
+            guard await wait(seconds: 90, { d.variantRows.count == 2 && d.variantRows.allSatisfy { $0.slots.count == 3 } }) else { return "variant rows: \(d.variantRows.count); servers \(kids.map { String(describing: model.ws($0.id, in: pid)?.devServer.status) })" }
+            let urls = Set(d.variantRows.map(\.url) + [d.url])
+            guard urls.count == 3 else { return "the rows do not have their own servers: \(urls)" }
+            guard await wait(seconds: 60, { d.variantRows.flatMap(\.slots).allSatisfy { d.lastSurface[$0.id] != nil } }) else { return "variant frames have no pixels" }
+            guard d.allSlots.count == d.slots.count + 6, Set(d.variantSlots.map(\.y)).count == 2 else { return "rows are not laid out below the parent" }
+            if let shot = screenshot { model.tab = .design; d.canvas?.fitAll(); await snap(ai, shot + "/variants.png") }
             return nil
         }
         await step("Keep one variant, discard the other") {
             let kids = model.list.filter { $0.kind == .variant && $0.parent == wid }
             guard kids.count == 2 else { return "children: \(kids.count)" }
-            await ai.keep(kids[0])
+            let d = model.design
             await ai.discard(kids[1])
             await model.reload(pid)
+            guard await wait(seconds: 30, { d?.variantRows.count == 1 && d?.variantRows.first?.id == kids[0].id }) else { return "after Discard the rows are \(d?.variantRows.map(\.title) ?? [])" }
+            await ai.keep(kids[0])
+            await model.reload(pid)
+            guard await wait(seconds: 30, { d?.variantRows.isEmpty == true }) else { return "after Keep the rows are \(d?.variantRows.map(\.title) ?? [])" }
             let left = model.list.filter { $0.kind == .variant && $0.parent == wid }
             guard left.isEmpty else { return "variants left: \(left.map(\.title))" }
             let html = (try? String(contentsOfFile: wsPath + "/index.html", encoding: .utf8)) ?? ""

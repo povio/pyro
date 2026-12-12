@@ -76,6 +76,7 @@ final class AppModel: ObservableObject {
     let core: Workspaces
     @Published var projects: [Project] = []
     @Published var projectId: String?
+    var variantStarted: Set<String> = []
     @Published var workspaces: [String: [Workspace]] = [:]
     @Published var tab: StudioTab = .design
     @Published var dialog: ShellDialog?
@@ -467,6 +468,7 @@ final class AppModel: ObservableObject {
     // MARK: Design canvas
 
     func syncDesign() {
+        syncVariants()
         guard let w = current, w.devServer.status == .running, let url = w.devServer.url else { return }
         let k = "\(w.project)/\(w.id)@\(url)"
         guard k != designKey else { return }
@@ -480,6 +482,20 @@ final class AppModel: ObservableObject {
         }
         design?.rootPath = w.path
         design?.writeRoot = w.path
+    }
+
+    /// Design shows a row of frames for each variant of the current workspace, served by that variant's own dev server.
+    func syncVariants() {
+        guard let design, let w = current else { return }
+        var want: [(id: String, title: String, url: String)] = []
+        for v in list where v.kind == .variant && v.parent == w.id && v.project == w.project {
+            if v.devServer.status == .running, let u = v.devServer.url { want.append((v.id, v.title, u)) }
+            else if v.devServer.status == .stopped, v.status != .parked, !variantStarted.contains(v.id) {
+                variantStarted.insert(v.id)
+                Task { await dev(v, .start) }
+            }
+        }
+        design.setVariants(want)
     }
 
     // MARK: Listener (main actor)

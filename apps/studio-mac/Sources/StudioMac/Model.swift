@@ -12,11 +12,11 @@ enum Mode: String, CaseIterable, Identifiable {
 
 struct FrameSlot: Identifiable {
     let id: UInt32
-    let name: String
+    var name: String
     let width: CGFloat
     let height: CGFloat
     /// Left edge on the canvas (world units = CSS px).
-    let x: CGFloat
+    var x: CGFloat
     /// Top edge on the canvas.
     var y: CGFloat = 0
     /// The State this frame shows; nil: the workspace's live app.
@@ -58,7 +58,10 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     /// States, pages and State frames (see States/).
     lazy var states = StatesController(model: self)
     /// Every frame of the page on show: the live ones, or the active page's State frames.
-    var allSlots: [FrameSlot] { states.activePage == livePageId ? slots : states.stateSlots }
+    /// A row of live frames for each variant of the workspace, below the workspace's own (see Design/Variants.swift).
+    @Published var variantRows: [VariantRow] = []
+    var variantSlots: [FrameSlot] { variantRows.flatMap(\.slots) }
+    var allSlots: [FrameSlot] { states.activePage == livePageId ? slots + variantSlots : states.stateSlots }
     /// How many live frames announce their load before the canvas counts as loaded.
     private var expectedLoads = 0
     // Inspector state (see Inspector/InspectorModel.swift).
@@ -256,6 +259,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 if !ok { states.openErrors[frame] = "its page is too large to show"; canvas?.updateOverlays() } else { maintainEdits() }
                 return
             }
+            if variantSlots.contains(where: { $0.id == frame }) { canvas?.updateOverlays(); return }
             loadedCount += 1
             status = ok ? "Loaded \(loadedCount) of \(slots.count)" : "A frame could not load \(url)"
             if loadedCount == expectedLoads {

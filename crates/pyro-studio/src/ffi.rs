@@ -451,6 +451,12 @@ impl Studio {
         Ok(id)
     }
 
+    /// Like `open`, for a frame the edit session must leave alone (another workspace's app shown beside
+    /// this one, as the variants are): edits, undo and Before/After do not reach it. Close it with `close`.
+    pub fn open_detached(&self, url: String, width: u32, height: u32, scale: f64, mobile: bool) -> Result<u32, StudioError> {
+        self.host.engine.open(FrameSpec { url, width, height, scale, mobile }).map_err(|message| StudioError::Engine { message })
+    }
+
     pub fn close(&self, frame: u32) {
         self.host.engine.close(frame);
         self.live.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| *f != frame);
