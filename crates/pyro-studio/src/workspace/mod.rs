@@ -510,6 +510,8 @@ pub struct Manager {
     store: Mutex<Store>,
     listeners: ListenerSlot,
     servers: DevServers,
+    /// Extra environment per workspace (`project/workspace`) the dev server starts with.
+    dev_env: Mutex<std::collections::BTreeMap<String, Vec<(String, String)>>>,
 }
 
 /// A workspace an operation works on: its project, its record (None for base) and its folder.
@@ -539,6 +541,7 @@ impl Manager {
             store: Mutex::new(Store::load(&data_dir.join("studio.json"))),
             tools: Tools { git: options.git.unwrap_or_else(|| "git".into()), gh: options.gh.unwrap_or_else(|| "gh".into()), path: git::tool_path() },
             servers: DevServers::new(listeners.clone()),
+            dev_env: Mutex::default(),
             listeners,
             data_dir,
         }
@@ -1709,8 +1712,13 @@ impl Manager {
         let Some(command) = project::dev_command(&t.dir, t.project.dev_command.as_deref()) else {
             return Err(WorkspaceError::DevServer { message: "This project has no dev command. Add a \"dev\" script to package.json, or set the command in the project's settings.".into() });
         };
-        let launch = Launch { install: project::install_command(&self.tools, &t.dir), dir: t.dir, command, path: self.tools.path.clone() };
+        let launch = Launch { install: project::install_command(&self.tools, &t.dir), dir: t.dir, command, path: self.tools.path.clone(), env: self.dev_env.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{project}/{workspace}")).cloned().unwrap_or_default() };
         Ok(self.servers.start(&project, &workspace, launch))
+    }
+
+    /// Environment variables the workspace's dev server starts with from now on (a restart picks them up).
+    pub fn set_dev_env(&self, project: &str, workspace: &str, vars: Vec<(String, String)>) {
+        self.dev_env.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("{project}/{workspace}"), vars);
     }
 
     /// Stops the workspace's dev server and everything it started (its whole process group:

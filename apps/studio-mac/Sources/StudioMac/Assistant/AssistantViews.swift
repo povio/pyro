@@ -22,6 +22,15 @@ struct Spotlight: View {
         return ai.actions.filter { !$0.host && ($0.name.replacingOccurrences(of: "_", with: " ").contains(q) || $0.name.contains(q)) }.prefix(6).map { $0 }
     }
 
+    /// In Overview and Build the context is the selected card or work item, not an element.
+    private var cardContext: (key: String, title: String)? {
+        guard model.boardsStarted, model.tab == .overview || model.tab == .build, let k = model.boards.selected else { return nil }
+        let title = (model.boards.overview["cards"].a.first { $0["key"].s == k })?["title"].s ?? ""
+        return (k, title)
+    }
+
+    private var cardCommands: [CardCommand] { model.boardsStarted ? model.boards.commands(text) : [] }
+
     private var recent: [ThreadInfo] {
         guard let wid = model.current?.id else { return [] }
         let mine: [ThreadInfo] = ai.threads.filter { $0.workspace == wid }
@@ -32,7 +41,17 @@ struct Spotlight: View {
         ZStack(alignment: .top) {
             Color.black.opacity(0.45).ignoresSafeArea().onTapGesture { close() }
             VStack(alignment: .leading, spacing: 0) {
-                if let h = model.design?.selection {
+                if let k = cardContext?.key {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.stack").font(.system(size: 11)).foregroundStyle(T.accentInk)
+                        Text(k).font(T.mono)
+                        Text(cardContext?.title ?? "").font(T.xs).foregroundStyle(T.muted).lineLimit(1)
+                        Spacer()
+                        Text("work item").font(T.xxs).foregroundStyle(T.faint)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5).background(Capsule().fill(T.accentSoft)).overlay(Capsule().stroke(T.accentLine))
+                    .padding(.horizontal, 14).padding(.top, 12)
+                } else if let h = model.design?.selection {
                     HStack(spacing: 6) {
                         Image(systemName: "scope").font(.system(size: 11)).foregroundStyle(T.accentInk)
                         Text(ai.describe(h)).font(T.mono)
@@ -45,7 +64,7 @@ struct Spotlight: View {
                 }
                 HStack(spacing: 8) {
                     Image(systemName: "sparkles").foregroundStyle(T.accentInk)
-                    TextField("Ask Claude Code to change something, or type an action", text: $text, axis: .vertical)
+                    TextField(cardContext != nil || model.tab == .overview ? "Ask about a card, open one, start work, approve a plan" : "Ask Claude Code to change something, or type an action", text: $text, axis: .vertical)
                         .textFieldStyle(.plain).font(.system(size: 15)).lineLimit(1...4).focused($focused)
                         .onSubmit { go() }
                     if voice.available {
@@ -72,6 +91,16 @@ struct Spotlight: View {
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 if let m = message { Text(m).font(T.xs).foregroundStyle(T.badInk).padding(.horizontal, 14).padding(.bottom, 8).fixedSize(horizontal: false, vertical: true) }
+                if !cardCommands.isEmpty {
+                    Divider().overlay(T.line)
+                    Text("CARDS").font(.system(size: 10, weight: .semibold)).foregroundStyle(T.faint).padding(.horizontal, 14).padding(.top, 8)
+                    ForEach(cardCommands, id: \.title) { c in
+                        Button { close(); Task { await c.run() } } label: {
+                            HStack { Image(systemName: c.icon).foregroundStyle(T.accentInk).frame(width: 18); Text(c.title).font(T.sm).lineLimit(1); Spacer() }
+                                .padding(.horizontal, 14).padding(.vertical, 6).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
                 if !matching.isEmpty {
                     Divider().overlay(T.line)
                     ForEach(matching, id: \.name) { a in
@@ -119,11 +148,13 @@ struct Spotlight: View {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !busy, ai.unavailable(provider) == nil else { return }
         if let a = matching.first(where: { $0.name.replacingOccurrences(of: "_", with: " ") == t.lowercased() }) { run(a); return }
+        if let c = cardCommands.first(where: { $0.title.lowercased() == t.lowercased() }) { close(); Task { await c.run() }; return }
+        let ask = cardContext.map { "Context: work item \($0.key) \($0.title).\n" + t } ?? t
         guard model.current?.kind != .base else { message = "\(model.current?.base ?? "main") is read-only. Start work first, then ask."; return }
         busy = true; message = nil
         Task {
             do {
-                if variants { _ = try await ai.askVariants(provider: provider, text: t, n: count) } else { _ = try await ai.askHere(provider: provider, text: t) }
+                if variants { _ = try await ai.askVariants(provider: provider, text: ask, n: count) } else { _ = try await ai.askHere(provider: provider, text: ask) }
                 busy = false; close()
             } catch { busy = false; message = actionWords(error) }
         }

@@ -229,3 +229,69 @@ impl Boards {
         Ok(self.perform("boards.agent", json!({"card": card, "op": op, "text": text}))?.to_string())
     }
 }
+
+/// A fake Boards server on a free local port, for the app's `--boardstest` and the Overview/Build
+/// screenshots. It accepts the token `test-token`, and its "teammate" and "Robodev" can be driven.
+#[derive(uniffi::Object)]
+pub struct FakeBoardsServer {
+    fake: Arc<crate::boards::fake::FakeBoards>,
+    server: Mutex<Option<crate::boards::fake::FakeServer>>,
+    url: String,
+}
+
+#[uniffi::export]
+impl FakeBoardsServer {
+    #[uniffi::constructor]
+    pub fn start() -> Arc<FakeBoardsServer> {
+        let fake = Arc::new(crate::boards::fake::FakeBoards::new());
+        let server = crate::boards::fake::FakeServer::start(fake.clone());
+        let url = server.url();
+        Arc::new(FakeBoardsServer { fake, server: Mutex::new(Some(server)), url })
+    }
+    pub fn url(&self) -> String {
+        self.url.clone()
+    }
+    /// Takes the server down (connections are refused from then on): Boards "unreachable".
+    pub fn stop(&self) {
+        self.server.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    pub fn token(&self) -> String {
+        "test-token".into()
+    }
+    /// `{"id","name","email"}` of the signed-in person of the fake.
+    pub fn me_json(&self) -> String {
+        json!({"id": "u-me", "name": "Ana Novak", "email": "ana.novak@povio.com"}).to_string()
+    }
+    /// `{id,key,title}` of the board.
+    pub fn board_json(&self) -> String {
+        json!({"id": "board-pyro", "key": "PYRO", "title": "Pyro"}).to_string()
+    }
+    pub fn agent_posts_plan(&self, card: String, plan: String) {
+        self.fake.agent_posts_plan(&card, &plan);
+    }
+    pub fn agent_asks(&self, card: String, question: String) {
+        self.fake.agent_asks(&card, &question);
+    }
+    pub fn agent_opens_pr(&self, card: String, url: String) {
+        self.fake.agent_opens_pr(&card, &url);
+    }
+    pub fn teammate_comments(&self, card: String, who: String, html: String) {
+        self.fake.teammate_comments(&card, &who, &html);
+    }
+    pub fn teammate_edits_description(&self, card: String, html: String) {
+        self.fake.teammate_edits_description(&card, &html);
+    }
+    pub fn set_offline(&self, offline: bool) {
+        self.fake.set_offline(offline);
+    }
+    /// The column title the card is in now.
+    pub fn column_of(&self, card: String) -> String {
+        self.fake.column_of(&card)
+    }
+    pub fn card_json(&self, card: String) -> String {
+        js(&self.fake.card_now(&card))
+    }
+    pub fn writes(&self) -> Vec<String> {
+        self.fake.writes()
+    }
+}

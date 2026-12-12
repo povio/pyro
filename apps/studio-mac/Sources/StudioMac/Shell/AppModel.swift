@@ -97,6 +97,13 @@ final class AppModel: ObservableObject {
     @Published var lastRefresh: Date?
     @Published var output: [String: [String]] = [:]
     @Published var toast: String?
+    /// A button on the toast (Undo for a card move).
+    @Published var toastAction: (label: String, run: () -> Void)?
+    lazy var boards: BoardsModel = BoardsModel(app: self)
+    var boardsStarted = false
+    var hookTasks: [Task<Void, Never>] = []
+    var lastChecks: [String: String] = [:]
+    var robodevRoots: [String: Bool] = [:]
     /// What the open mode is looking at, for Cmd K ("Test mode: plan x, step 2").
     var modeContext: String?
     /// Test and Demo mode models, made when the workspace has a canvas.
@@ -206,9 +213,13 @@ final class AppModel: ObservableObject {
         var params: [String: Any] = ["project": pid, "title": input.title, "carry_base_edits": input.carryBaseEdits, "start_dev_server": input.startDevServer]
         if let t = input.ticket { params["ticket"] = t }
         if let p = input.parent { params["parent"] = p }
+        let robodev = isRobodev(pid)
+        if robodev { params["start_dev_server"] = false }
         let o = try await act("start_work", params)
         await reload(pid)
         guard let id = o["id"] as? String, let w = workspaces[pid]?.first(where: { $0.id == id }) else { throw WorkspaceError.Invalid(message: "The new workspace did not show up.") }
+        if robodev { await robodevPrepare(w, startDevServer: input.startDevServer) }
+        hook { await self.moveCard("start_work", w) }
         return w
     }
 
@@ -240,6 +251,7 @@ final class AppModel: ObservableObject {
         let r = SaveResult(commit: o["commit"] as? String, message: o["message"] as? String, files: (o["files"] as? NSNumber)?.uint32Value ?? 0, push: push, pushMessage: o["push_message"] as? String)
         await reload(pid)
         design?.states.appChanged()
+        if r.commit != nil { hook { await self.studioEvent(w, "saved", "Saved \(r.files) \(r.files == 1 ? "file" : "files")" + (r.message.map { ": \($0)" } ?? "")) } }
         return r
     }
 
@@ -262,6 +274,11 @@ final class AppModel: ObservableObject {
         if let body { params["body"] = body }
         let pr = Self.pr(try await act("share", params))
         await reload(pid)
+        hook {
+            await self.studioEvent(w, "shared", "Opened pull request #\(pr.number): \(pr.url)")
+            await self.moveCard("share", w)
+            await self.robodevShare(w, pr)
+        }
         return pr
     }
 
@@ -303,6 +320,7 @@ final class AppModel: ObservableObject {
         let unsaved = choice == .save ? "save" : choice == .discard ? "discard" : "ask"
         _ = try await act("park", ["project": pid, "workspace": wid, "unsaved": unsaved], count: UInt32(w.changedFiles.count))
         await reload(pid)
+        hook { await self.moveCard("park", w) }
     }
 
     func park(_ w: Workspace, _ choice: UnsavedChoice = .ask) async {
@@ -312,16 +330,25 @@ final class AppModel: ObservableObject {
 
     func doResume(_ w: Workspace, devServer: Bool = true) async throws {
         let pid = w.project, wid = w.id
-        _ = try await act("resume", ["project": pid, "workspace": wid, "start_dev_server": devServer])
+        let robodev = isRobodev(pid)
+        _ = try await act("resume", ["project": pid, "workspace": wid, "start_dev_server": devServer && !robodev])
         await reload(pid)
+        if robodev, let fresh = ws(wid, in: pid) { await robodevPrepare(fresh, startDevServer: devServer) }
+        hook { await self.moveCard("resume", w) }
     }
 
     func resume(_ w: Workspace) async { await attempt("Could not resume") { _ in try await self.doResume(w) } }
 
     func doDiscard(_ w: Workspace, confirm: Bool) async throws {
         let pid = w.project, wid = w.id
-        _ = try await act("discard", ["project": pid, "workspace": wid, "confirm": confirm])
+        // The card move reads the workspace's ticket, which is gone after the discard: move first, take it back if the discard fails.
+        let record = confirm ? await moveCard("discard", w) : nil
+        do { _ = try await act("discard", ["project": pid, "workspace": wid, "confirm": confirm]) } catch {
+            if let record { _ = try? await assistant.perform("boards.undo_move", ["record": String(record)]) }
+            throw error
+        }
         await reload(pid)
+        if isRobodev(pid) { await robodevDiscard(w) }
     }
 
     func askDiscard(_ w: Workspace) {
@@ -351,6 +378,7 @@ final class AppModel: ObservableObject {
         let pid = w.project, wid = w.id
         let pr = Self.pr(try await act("sign_off", ["project": pid, "workspace": wid, "confirm": confirm]))
         await reload(pid)
+        hook { await self.moveCard("sign_off", w) }
         reloadProjects()
         return pr
     }
@@ -421,6 +449,7 @@ final class AppModel: ObservableObject {
         let core = core
         let r = try await offMain { try core.refresh(project: pid) }
         workspaces[pid] = r.workspaces
+        noteChecks(r.workspaces)
         problems = r.problems
         lastRefresh = Date()
         if pid == projectId { syncDesign() }
@@ -438,6 +467,10 @@ final class AppModel: ObservableObject {
         guard timers.isEmpty else { return }
         timers.append(Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in if let pid = self?.projectId { await self?.reload(pid) } }
+        })
+        // Overview and Build follow the board while they are on screen.
+        timers.append(Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in if let s = self, s.boardsStarted, s.tab == .overview || s.tab == .build { await s.boards.reload() } }
         })
         timers.append(Timer.scheduledTimer(withTimeInterval: 90, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refresh() }
@@ -517,6 +550,7 @@ final class AppModel: ObservableObject {
 
     func heard(devServer pid: String, _ wid: String, _ s: DevServer) { setServer(pid, wid, s) }
     func heard(output pid: String, _ wid: String, _ lines: [String]) {
+        robodevLogs(pid, wid, lines)
         var all = output[key(pid, wid), default: []]
         all.append(contentsOf: lines)
         if all.count > 500 { all.removeFirst(all.count - 500) }
@@ -524,6 +558,7 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() {
+        if boardsStarted { boards.backend.shutdown() }
         design?.states.shutdown()
         core.shutdown()
     }

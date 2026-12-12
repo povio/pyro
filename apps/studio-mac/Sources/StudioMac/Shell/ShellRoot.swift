@@ -13,7 +13,11 @@ struct ShellRoot: View {
                 ProjectWindow(model: model)
             }
             if let t = model.toast {
-                Text(t).font(T.sm).padding(.horizontal, 12).padding(.vertical, 7)
+                HStack(spacing: 10) {
+                    Text(t).font(T.sm)
+                    if let a = model.toastAction { Button(a.label) { a.run(); model.toast = nil; model.toastAction = nil }.buttonStyle(.shellSmall) }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
                     .background(Capsule().fill(T.panel3)).overlay(Capsule().stroke(T.lineStrong))
                     .padding(.bottom, 16).transition(.opacity)
             }
@@ -71,6 +75,10 @@ struct ModeArea: View {
                 DemoMode(m: d)
             } else if model.tab == .test || model.tab == .demo {
                 NeedsApp(tab: model.tab)
+            } else if model.tab == .overview {
+                OverviewView(model: model, boards: model.boards)
+            } else if model.tab == .build {
+                BuildView(model: model, boards: model.boards)
             } else {
                 NotBuilt(tab: model.tab)
             }

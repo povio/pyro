@@ -31,6 +31,8 @@ pub(crate) struct Launch {
     /// A shell command; `{port}` is replaced by the port, which is also in `PORT`.
     pub command: String,
     pub path: OsString,
+    /// Extra environment (a Robodev project's `DATABASE_URL`).
+    pub env: Vec<(String, String)>,
 }
 
 struct Inner {
@@ -250,6 +252,9 @@ fn run(server: &Arc<Server>, launch: &Launch, listeners: &ListenerSlot) {
 fn supervise(server: &Arc<Server>, launch: &Launch, command: &str, port: Option<u16>, listeners: &ListenerSlot) -> End {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(command).current_dir(&launch.dir).env("PATH", &launch.path).env("FORCE_COLOR", "0").env("BROWSER", "none").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    for (k, v) in &launch.env {
+        cmd.env(k, v);
+    }
     if let Some(port) = port {
         cmd.env("PORT", port.to_string());
     }

@@ -98,6 +98,11 @@ impl Workspaces {
         self.manager.set_dev_command(id, command)
     }
 
+    /// Extra environment for a workspace's dev server (`dev_server_env` of Backend); takes effect at the next start.
+    pub fn set_dev_env(&self, project: String, workspace: String, names: Vec<String>, values: Vec<String>) {
+        self.manager.set_dev_env(&project, &workspace, names.into_iter().zip(values).collect());
+    }
+
     // ───────────────────────────── reading workspaces ─────────────────────────────
 
     /// Every workspace of a project with its live state: base (`main`) first, then by
