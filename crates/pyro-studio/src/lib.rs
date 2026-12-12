@@ -58,6 +58,8 @@ mod flows_ffi;
 #[cfg(target_os = "macos")]
 mod review_ffi;
 #[cfg(unix)]
+pub mod threads;
+#[cfg(unix)]
 pub mod workspace;
 #[cfg(target_os = "macos")]
 mod workspace_ffi;

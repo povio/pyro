@@ -9,7 +9,7 @@
 //! token of its own. Every method blocks until done: call them off the main thread.
 
 mod devserver;
-mod git;
+pub(crate) mod git;
 mod project;
 
 use std::path::{Path, PathBuf};
