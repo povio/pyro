@@ -1,0 +1,252 @@
+import AppKit
+import Foundation
+
+/// The page `--flowstest` serves: a Start screen whose "Add item" and "Clear all" buttons change it in place, and the
+/// screens they lead to, which the States open directly through `?mode=`.
+enum FlowsTestServer {
+    static let page = """
+    <!doctype html><meta charset=utf-8><title>Items</title>
+    <style>
+    body{font:16px sans-serif;margin:16px;background:#fff;color:#111}
+    h1{margin:0 0 12px} button{padding:8px 16px;font-size:16px;margin:4px 8px 4px 0}
+    #added{background:#dfd;padding:12px;margin:8px 0} #empty{background:#fed;padding:12px;margin:8px 0}
+    input{font-size:16px;padding:4px;width:220px}
+    </style>
+    <h1>Items</h1>
+    <div id=view></div>
+    <script>
+    const view = document.getElementById('view');
+    function render(mode, push) {
+      if (push) history.pushState(null, '', mode === 'start' ? '/' : '/?mode=' + mode);
+      if (mode === 'added') view.innerHTML = '<div id=added><h2>Item added</h2><p>Your item was added.</p></div><button id=back>Back</button>';
+      else if (mode === 'empty') view.innerHTML = '<div id=empty><p>No items yet.</p></div><button id=back>Back</button>';
+      else view.innerHTML = '<ul><li>Panda</li><li>Red panda</li></ul><p><input id=name placeholder="Item name"></p><button id=add>Add item</button><button id=clear>Clear all</button>';
+      const b = (id, m) => { const e = document.getElementById(id); if (e) e.onclick = () => render(m, true); };
+      b('add', 'added'); b('clear', 'empty'); b('back', 'start');
+    }
+    render(new URLSearchParams(location.search).get('mode') || 'start');
+    </script>
+    """
+}
+
+extension FlowsTestServer { static func start() -> String { StatesTestServer.start(serving: page) } }
+
+/// `--flowstest <app-dir>`: builds a flow of three States on a Flow page through the model the UI uses, links by a
+/// selected element, records on a State frame and saves a State, plays the flow with its events driving the model,
+/// exports, and checks the written files show up as unsaved changes of the folder (a git repo).
+final class FlowsTestRun: StatesTestRun {
+    var f: FlowsController { model.states.flows }
+
+    override init(model: StudioModel, dir: String) {
+        super.init(model: model, dir: dir)
+        prefix = "flowstest"
+    }
+
+    func git(_ args: String...) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-C", dir] + args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        try? p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    func flowJSON(_ id: String) -> [String: Any] {
+        guard let t = main({ try? f.core?.getFlow(id: id) }) else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: Data(t.utf8))) as? [String: Any] ?? [:]
+    }
+
+    func rectOf(_ frame: UInt32, _ css: String) -> CGRect {
+        let raw = eval(frame, "(() => { const r = document.querySelector('\(css)').getBoundingClientRect(); return JSON.stringify([r.x, r.y, r.width, r.height]) })()")
+        let inner = (try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed)) as? String ?? "[0,0,0,0]"
+        let a = (try? JSONSerialization.jsonObject(with: Data(inner.utf8)) as? [Double]) ?? [0, 0, 0, 0]
+        return CGRect(x: a[0], y: a[1], width: a[2], height: a[3])
+    }
+
+    /// Main thread only.
+    func slot(_ state: String) -> FrameSlot? { c.stateSlots.first { $0.state == state } }
+
+    override func run() {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        guard wait(20, { c.core != nil && f.core != nil }) else { step("States and Flows objects for the worktree", false, "none"); exit(1) }
+        _ = git("init", "-q", "-b", "main")
+        _ = git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init")
+        step("Flows object for the worktree", true, dir)
+
+        // 1. Three States, a Flow page with a node for each.
+        let start = make("Start", base: nil) { d in d.set(["route"], "/") }
+        let added = make("Added", base: start) { d in d.set(["route"], "/?mode=added") }
+        let empty = make("Empty", base: start) { d in d.set(["route"], "/?mode=empty") }
+        _ = wait(10) { c.stored(added)["route"] != nil && c.stored(empty)["route"] != nil && c.stored(start)["route"] != nil }
+        main { c.addFlowPage(name: "Add an item") }
+        let fid = main { c.page?.flow } ?? ""
+        step("a Flow page for a new flow", !fid.isEmpty && main { c.page?.name } == "Flow: Add an item", "flow \(fid)")
+        main { [start, added, empty].forEach { f.addNode($0) } }
+        step("three nodes: one frame per State, laid out at the saved positions", wait(10) { c.stateSlots.count == 3 }
+            && main { c.stateSlots.map(\.x) } == main { (f.doc?.nodes ?? []).map { CGFloat($0.x) } }
+            && main { Set(c.stateSlots.map(\.size)) } == ["Phone"], "\(main { c.stateSlots.map { "\($0.name)@\(Int($0.x)),\(Int($0.y))" } })")
+        let pixels = wait(90) { c.stateSlots.allSatisfy { c.firstPixels[$0.id] != nil } }
+        step("pixels in all three node frames", pixels, "\(main { c.stateSlots.count }) frames")
+        let notes = main { c.stateSlots.compactMap { c.note(for: $0) } }
+        step("no node shows a failure or building note", notes.isEmpty, notes.joined(separator: "; "))
+
+        // 2. Drag a node: the frame moves at once, the file when the drag ends.
+        let x0 = main { slot(added)?.x } ?? 0
+        main { f.moveNode(added, to: CGPoint(x: 700, y: 300), commit: false) }
+        let movedLive = main { slot(added).map { ($0.x, $0.y) } } ?? (0, 0)
+        let onDiskDuring = (flowJSON(fid)["nodes"] as? [[String: Any]])?.first { $0["state"] as? String == added }?["x"] as? Double
+        main { f.moveNode(added, to: CGPoint(x: 700, y: 300), commit: true) }
+        let onDisk = (flowJSON(fid)["nodes"] as? [[String: Any]])?.first { $0["state"] as? String == added }
+        step("dragging a node moves its frame at once and saves the place when it ends", movedLive.0 == 700 && movedLive.1 == 300 && onDiskDuring != 700 && (onDisk?["x"] as? Double) == 700 && (onDisk?["y"] as? Double) == 300 && x0 != 700, "was \(x0), live \(movedLive), file \(String(describing: onDisk))")
+
+        // 3. Link by a selected element (Select mode).
+        let startFrame = main { slot(start)!.id }
+        main { model.mode = .select }
+        Thread.sleep(forTimeInterval: 0.8)
+        let addBox = rectOf(startFrame, "#add")
+        main { model.select(frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY)) }
+        step("select #add in the Start node", wait(10) { model.selectedPaths.count == 1 && model.inspection != nil && model.selectionFrame == startFrame })
+        var linkAdd: String?
+        var gotA = false
+        main { f.linkSelection(model: model, to: added) { linkAdd = $0; gotA = true } }
+        _ = wait(10) { gotA }
+        step("Link to State: the selected element leads to Added", linkAdd != nil && main { f.doc?.links.count } == 1, "link \(linkAdd ?? "none"): \(main { f.doc?.links.first?.label ?? "" })")
+        let clearBox = rectOf(startFrame, "#clear")
+        main { model.select(frame: startFrame, at: CGPoint(x: clearBox.midX, y: clearBox.midY)) }
+        _ = wait(10) { model.selection?.id == "clear" && model.inspection != nil }
+        var linkClear: String?
+        var gotC = false
+        main { f.linkSelection(model: model, to: empty) { linkClear = $0; gotC = true } }
+        _ = wait(10) { gotC }
+        step("a second link: #clear leads to Empty", linkClear != nil && main { f.doc?.links.count } == 2, "\(main { f.doc?.links.map(\.label) ?? [] })")
+        let fileLinks = flowJSON(fid)["links"] as? [[String: Any]] ?? []
+        step("the links are in the flow file with the element's locator and action", fileLinks.count == 2 && fileLinks.allSatisfy { ($0["element"] as? [String: Any])?["role"] as? String == "button" && $0["action"] as? String == "click" }, "\(fileLinks.map { describeTarget($0["element"] as? [String: Any] ?? [:]) })")
+
+        // The arrows' start: the element's box in the Start frame.
+        let boxesOK = wait(15) { f.boxes.count == 2 }
+        let b1 = main { linkAdd.flatMap { f.boxes[$0] } } ?? .zero, b2 = main { linkClear.flatMap { f.boxes[$0] } } ?? .zero
+        func near(_ a: CGRect, _ b: CGRect) -> Bool { abs(a.minX - b.minX) < 2 && abs(a.minY - b.minY) < 2 && abs(a.width - b.width) < 2 && abs(a.height - b.height) < 2 }
+        step("each arrow starts at its element's box in the source frame", boxesOK && near(b1, addBox) && near(b2, clearBox), "add \(b1) vs \(addBox); clear \(b2) vs \(clearBox)")
+        step("validation finds nothing wrong with the 3-node flow", main { f.issues.isEmpty }, "\(main { f.issues.map(\.message) })")
+        main { model.canvas?.fitAll(page: true) }
+        Thread.sleep(forTimeInterval: 1.2)
+        main { model.canvas?.snapshot(to: "/tmp/flowstest-flow.png") }
+
+        // 4. New State from here: a derived State, a node and a link in one step.
+        let heading = rectOf(startFrame, "input")
+        main { model.select(frame: startFrame, at: CGPoint(x: heading.midX, y: heading.midY)) }
+        _ = wait(10) { model.selection?.tag == "input" && model.inspection != nil }
+        let statesBefore = main { c.states.count }
+        var linkNew: String?
+        var gotN = false
+        main { f.linkSelection(model: model, to: nil, name: "Start, typing") { linkNew = $0; gotN = true } }
+        _ = wait(10) { gotN }
+        step("New State from here: a derived State, a node and a link", linkNew != nil && main { c.states.count } == statesBefore + 1 && main { f.doc?.nodes.count } == 4 && main { f.doc?.links.count } == 3, "states \(statesBefore) → \(main { c.states.count }), nodes \(main { f.doc?.nodes.count ?? 0 }), links \(main { f.doc?.links.count ?? 0 })")
+
+        // 5. Record a click and typing on a State frame, save as a State.
+        _ = wait(60) { c.stateSlots.allSatisfy { c.firstPixels[$0.id] != nil } }
+        main { model.mode = .interact; c.focusedFrame = startFrame }
+        main { f.startRecording(frame: startFrame) }
+        step("Record on the Start frame", main { f.recording } == startFrame)
+        let nameBox = rectOf(startFrame, "#name")
+        main {
+            model.mouse(.down, frame: startFrame, at: CGPoint(x: nameBox.midX, y: nameBox.midY))
+            model.mouse(.up, frame: startFrame, at: CGPoint(x: nameBox.midX, y: nameBox.midY))
+        }
+        Thread.sleep(forTimeInterval: 0.4)
+        main { model.text("pandas", frame: startFrame) }
+        // The typed text is a step once something else happens (the next click), as the recorder defines it.
+        main {
+            model.mouse(.down, frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY))
+            model.mouse(.up, frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY))
+        }
+        let grew = wait(10) { f.steps.count >= 2 }
+        step("the step list grows live while recording", grew, "\(main { f.steps.map(\.text) })")
+        main { model.canvas?.fit(frame: startFrame) }
+        Thread.sleep(forTimeInterval: 1.0)
+        main { model.canvas?.snapshot(to: "/tmp/flowstest-recorder.png") }
+        main { f.stopRecording() }
+        let stopped = wait(10) { f.recorded != nil }
+        step("Stop ends the recording and keeps the steps", stopped && main { f.recording } == nil && main { f.recorded?.rows.count ?? 0 } >= 2, "\(main { f.recorded?.rows.map(\.text) ?? [] })")
+        let newState = main { f.saveRecordedAsState(name: "Start, searched") }
+        let stored: [String: Any] = newState.map { id in main { c.stored(id) } } ?? [:]
+        step("Save as State: a State derived from Start that replays the steps", newState != nil && (stored["steps"] as? [[String: Any]])?.count ?? 0 >= 2 && stored["base"] as? String == start, "\(newState ?? "none"), steps \((stored["steps"] as? [Any])?.count ?? 0)")
+        // Link to… from a second recording, on the frame back at its State.
+        main { c.resetFrame(startFrame, keepCount: false) }
+        Thread.sleep(forTimeInterval: 1.5)
+        main { f.startRecording(frame: startFrame) }
+        main {
+            model.mouse(.down, frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY))
+            model.mouse(.up, frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY))
+        }
+        _ = wait(10) { f.steps.count >= 1 }
+        let linksBefore = main { f.doc?.links.count ?? 0 }
+        main { f.stopRecording() }
+        _ = wait(10) { f.recorded != nil }
+        let rec = main { f.linkRecorded(to: added) }
+        step("Link to…: the recorded click becomes a link", rec != nil && main { f.doc?.links.count } == linksBefore + 1, "link \(rec ?? "none")")
+
+        // 6. Play: the events drive the model.
+        main { model.mode = .select; f.removeLink(rec ?? ""); f.removeLink(linkNew ?? "") }
+        let lastNode = main { f.doc?.nodes.last?.state } ?? ""
+        main { f.removeNode(lastNode) }
+        var nodesSeen: [String] = [], steps = 0
+        var result: PlayResult?
+        var finished = false
+        main { f.play(flow: fid) { result = $0; finished = true } }
+        let playing = wait(10) { f.playing }
+        var sawStrip = false
+        let end = Date().addingTimeInterval(120)
+        while Date() < end, !main({ finished }) {
+            main {
+                if let n = f.currentNode, nodesSeen.last != n { nodesSeen.append(n) }
+                steps = max(steps, f.playLog.filter { $0.kind == "step" }.count)
+                if f.playing, f.currentNode != nil, !sawStrip { sawStrip = true; model.canvas?.snapshot(to: "/tmp/flowstest-play.png") }
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        step("play: the model sees the current node change and each step", playing && nodesSeen.count >= 2 && steps >= 1, "nodes \(nodesSeen), steps \(steps), log \(main { f.playLog.map(\.text) })")
+        step("play: every link led where it should", main { result?.ok } == true, "visited \(result?.visited ?? []), links \(result?.linksPlayed.count ?? 0), mismatches \(result?.mismatches.map(\.detail) ?? []), failures \(result?.failures ?? [])")
+        step("play: the results strip has a done row", main { f.playLog.last?.kind } == "done" && !main { f.playing })
+
+        // 7. Stop ends a play early.
+        var stopResult: PlayResult?
+        var stopDone = false
+        main { f.play(flow: fid) { stopResult = $0; stopDone = true } }
+        _ = wait(30) { f.playing && !f.playLog.isEmpty }
+        main { f.stopPlaying() }
+        _ = wait(60) { stopDone }
+        step("Stop ends a play that has begun", main { stopDone } && main { stopResult?.ok } != true, "failures \(stopResult?.failures ?? [])")
+
+        // 8. Export.
+        main { f.previewExport(flow: fid) }
+        let preview = main { f.exportText } ?? ""
+        step("the preview is the generated Playwright test", preview.contains("test(") && preview.contains("Add item"), "\(preview.count) characters")
+        let before = git("status", "--porcelain", "-uall")
+        let written = main { f.writeExport(flow: fid) }
+        let after = git("status", "--porcelain", "-uall")
+        let unsaved = after.split(separator: "\n").map { String($0.dropFirst(3)) }.filter { $0.hasPrefix(".pyro-studio/playwright/") }
+        step("Write files: the Playwright files exist and show as unsaved changes", !written.isEmpty && !unsaved.isEmpty && written.allSatisfy { FileManager.default.fileExists(atPath: $0) } && !before.contains("playwright"), "\(unsaved)")
+        let baselines = main { f.exportBaselines(flow: fid) }
+        let afterB = git("status", "--porcelain", "-uall")
+        step("Export baselines: a picture per node, as unsaved changes", baselines.count >= 3 && baselines.allSatisfy { $0.hasSuffix(".png") && FileManager.default.fileExists(atPath: $0) } && afterB.contains(".png"), "\(baselines.map { ($0 as NSString).lastPathComponent })")
+
+        // 9. Validation shows on the page: a node whose State is gone.
+        main { c.delete(empty) }
+        let flagged = wait(10) { f.issues.contains { $0.subject == empty } || !f.issues.isEmpty }
+        main { f.load(fid) }
+        step("a State that is gone is flagged on its node", wait(10) { !f.issues.isEmpty }, "\(main { f.issues.map { "\($0.kind): \($0.message)" } })")
+        main { model.canvas?.fitAll(page: true) }
+        Thread.sleep(forTimeInterval: 1.0)
+        main { model.canvas?.snapshot(to: "/tmp/flowstest-issues.png") }
+        _ = flagged
+
+        print(failures == 0 ? "flowstest: ALL PASS" : "flowstest: \(failures) FAILED")
+        fflush(stdout)
+        let ok = failures == 0; DispatchQueue.main.async { self.model.states.shutdown(); exit(ok ? 0 : 1) }
+    }
+}

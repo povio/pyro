@@ -124,11 +124,17 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     private(set) var url: String
 
     convenience init(arguments: [String]) {
-        let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }.filter { arg in !(arguments.firstIndex(of: arg).map { $0 > 0 && arguments[$0 - 1] == "--statestest" } ?? false) }
+        let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }.filter { arg in !(arguments.firstIndex(of: arg).map { $0 > 0 && ["--statestest", "--flowstest", "--inputtest"].contains(arguments[$0 - 1]) } ?? false) }
         var url = rest.first ?? "http://127.0.0.1:5301/"
         var writetest: String?
         var statestest: String?
         var structuretest: String?
+        var flowstest: String?
+        if let i = arguments.firstIndex(of: "--flowstest"), i + 1 < arguments.count {
+            flowstest = arguments[i + 1]
+            try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
+            url = FlowsTestServer.start()
+        }
         if let i = arguments.firstIndex(of: "--structuretest"), i + 1 < arguments.count {
             structuretest = arguments[i + 1]
             url = WriteTestServer.start(dir: arguments[i + 1])
@@ -148,6 +154,11 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         self.structuretest = structuretest
         if structuretest != nil { rootPath = structuretest }
         self.statestest = statestest
+        if let flowstest {
+            rootPath = flowstest
+            states.attach(worktree: flowstest)
+            Thread.detachNewThread { FlowsTestRun(model: self, dir: flowstest).run() }
+        }
         if let statestest {
             rootPath = statestest
             states.attach(worktree: statestest)
@@ -265,7 +276,13 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         if event != .move { states.focusedFrame = frame }
         if states.isStateFrame(frame) {
             if event != .move { states.bump(frame) }
-            states.input(frame) { try $0.frameMouse(frame: frame, event: event, x: p.x, y: p.y, dx: dx, dy: dy) }
+            // Recording: the recorder hears of the event before the page does, and sees what it did after.
+            let flows = states.flows
+            states.input(frame) { core in
+                flows.beforeInput(frame) { try $0.recordMouse(frame: frame, event: event, x: p.x, y: p.y) }
+                try core.frameMouse(frame: frame, event: event, x: p.x, y: p.y, dx: dx, dy: dy)
+                if event != .move && event != .wheel { flows.afterInput(frame) }
+            }
             return
         }
         guard let studio else { return }
@@ -276,7 +293,12 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     func text(_ text: String, frame: UInt32) {
         states.bump(frame)
         if states.isStateFrame(frame) {
-            states.input(frame) { try $0.frameText(frame: frame, text: text) }
+            let flows = states.flows
+            states.input(frame) { core in
+                flows.beforeInput(frame) { try $0.recordText(frame: frame, text: text) }
+                try core.frameText(frame: frame, text: text)
+                flows.afterInput(frame)
+            }
             return
         }
         guard let studio else { return }
@@ -287,7 +309,12 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     func key(_ key: String, frame: UInt32) {
         guard states.isStateFrame(frame) else { return }
         states.bump(frame)
-        states.input(frame) { try $0.frameKey(frame: frame, key: key) }
+        let flows = states.flows
+        states.input(frame) { core in
+            flows.beforeInput(frame) { try $0.recordKey(frame: frame, key: key) }
+            try core.frameKey(frame: frame, key: key)
+            flows.afterInput(frame)
+        }
     }
 
     /// The element under the pointer, for the hover outline. One hit test at a time; the newest

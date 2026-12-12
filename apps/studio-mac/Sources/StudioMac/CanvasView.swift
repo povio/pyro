@@ -43,6 +43,16 @@ final class CanvasNSView: NSView {
     private var banding = false
     /// An element is being dragged from the canvas (a press on a selected element, moved past a small threshold).
     private var dragging = false
+    // A Flow page: the links as arrows, the node being played, the nodes with problems.
+    private let flowArrows = CAShapeLayer()
+    private let flowHeads = CAShapeLayer()
+    private let flowElements = CAShapeLayer()
+    private let flowProblems = CAShapeLayer()
+    private let flowActive = CAShapeLayer()
+    private var flowLabels: [String: CATextLayer] = [:]
+    private var problemBadges: [String: CATextLayer] = [:]
+    /// A node being dragged by its label: the State and where inside the label the pointer took it.
+    private var nodeDrag: (state: String, grab: CGPoint)?
     private var zoom: CGFloat = 0.5
     private var pan = CGPoint(x: 40, y: 70)
     private var fitted = false
@@ -73,6 +83,17 @@ final class CanvasNSView: NSView {
             shape.actions = ["path": NSNull(), "lineWidth": NSNull()]
             world.addSublayer(shape)
         }
+        for (l, color, w) in [(flowElements, NSColor.systemBlue, 2.0), (flowArrows, NSColor.systemBlue, 2.5), (flowProblems, NSColor.systemRed, 3.0), (flowActive, NSColor.systemYellow, 5.0)] {
+            l.fillColor = nil
+            l.strokeColor = color.cgColor
+            l.lineWidth = w
+            l.actions = ["path": NSNull(), "lineWidth": NSNull(), "strokeColor": NSNull()]
+            world.addSublayer(l)
+        }
+        flowHeads.fillColor = NSColor.systemBlue.cgColor
+        flowHeads.strokeColor = nil
+        flowHeads.actions = ["path": NSNull(), "fillColor": NSNull()]
+        world.addSublayer(flowHeads)
         world.addSublayer(bandLayer)
         world.addSublayer(guideLayer)
         let accent = NSColor(calibratedRed: 1, green: 0.35, blue: 0.12, alpha: 1)
@@ -230,6 +251,108 @@ final class CanvasNSView: NSView {
                 badgeLayers[slot.id]?.isHidden = true
             }
         }
+        updateFlow()
+    }
+
+    // MARK: Flow page
+
+    private func nodeSlot(_ state: String) -> FrameSlot? { model.allSlots.first { $0.state == state } }
+
+    /// Arrows from each link's element in its source frame to its target frame, labelled with the action; red
+    /// outlines and a note on the nodes and links the validation names; a yellow outline on the node being played.
+    private func updateFlow() {
+        let flows = model.states.flows
+        guard model.states.page?.flow != nil, let doc = flows.doc else {
+            for l in [flowArrows, flowHeads, flowElements, flowProblems, flowActive] { l.path = nil }
+            flowLabels.values.forEach { $0.isHidden = true }
+            problemBadges.values.forEach { $0.isHidden = true }
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let arrows = CGMutablePath(), heads = CGMutablePath(), elements = CGMutablePath(), problems = CGMutablePath()
+        let broken = Set(flows.issues.map(\.subject))
+        var seen = Set<String>()
+        for link in doc.links {
+            guard let a = nodeSlot(link.from), let b = nodeSlot(link.to) else { continue }
+            var start = CGPoint(x: a.x + a.width, y: a.y + min(a.height / 2, 160))
+            if let box = flows.boxes[link.id] {
+                let r = box.offsetBy(dx: a.x, dy: a.y)
+                elements.addRoundedRect(in: r.insetBy(dx: -3, dy: -3), cornerWidth: 4, cornerHeight: 4)
+                start = CGPoint(x: r.maxX, y: r.midY)
+            }
+            let forward = b.x >= a.x + a.width - 1
+            var end = forward ? CGPoint(x: b.x, y: b.y + min(b.height / 2, 160)) : CGPoint(x: b.x + b.width, y: b.y + min(b.height / 2, 160) + 40)
+            if link.from == link.to { end = CGPoint(x: a.x + a.width, y: start.y + 90) }
+            let bend = max(70, min(abs(end.x - start.x) / 2, 260))
+            let c1 = CGPoint(x: start.x + bend, y: start.y), c2 = CGPoint(x: end.x + (forward || link.from == link.to ? -bend : bend), y: end.y)
+            let path = CGMutablePath()
+            path.move(to: start)
+            path.addCurve(to: end, control1: c1, control2: c2)
+            (broken.contains(link.id) ? problems : arrows).addPath(path)
+            // The head, pointing along the end of the curve.
+            let dir = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
+            let len = max(1, hypot(dir.x, dir.y)), ux = dir.x / len, uy = dir.y / len
+            let hs = 16 / zoom
+            heads.move(to: end)
+            heads.addLine(to: CGPoint(x: end.x - ux * hs - uy * hs * 0.45, y: end.y - uy * hs + ux * hs * 0.45))
+            heads.addLine(to: CGPoint(x: end.x - ux * hs + uy * hs * 0.45, y: end.y - uy * hs - ux * hs * 0.45))
+            heads.closeSubpath()
+            seen.insert(link.id)
+            let label = flowLabels[link.id] ?? makeBadge(color: NSColor(calibratedRed: 0.1, green: 0.3, blue: 0.75, alpha: 0.95))
+            flowLabels[link.id] = label
+            label.alignmentMode = .center
+            label.fontSize = 11
+            label.string = link.label
+            label.backgroundColor = (broken.contains(link.id) ? NSColor.systemRed : NSColor(calibratedRed: 0.1, green: 0.3, blue: 0.75, alpha: 0.95)).cgColor
+            label.truncationMode = .end
+            label.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            label.bounds = CGRect(x: 0, y: 0, width: min(CGFloat(link.label.count) * 6.4 + 16, 300), height: 20)
+            let mid = CGPoint(x: (start.x + 3 * c1.x + 3 * c2.x + end.x) / 8, y: (start.y + 3 * c1.y + 3 * c2.y + end.y) / 8)
+            label.position = mid
+            label.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
+            label.isHidden = false
+        }
+        for (id, l) in flowLabels where !seen.contains(id) { l.isHidden = true }
+        // Problems on nodes.
+        var shownProblems = Set<String>()
+        for issue in flows.issues {
+            guard let slot = nodeSlot(issue.subject) else { continue }
+            problems.addRect(CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height).insetBy(dx: -3, dy: -3))
+            let b = problemBadges[issue.subject] ?? makeBadge(color: NSColor(calibratedRed: 0.7, green: 0.12, blue: 0.1, alpha: 0.95))
+            problemBadges[issue.subject] = b
+            b.string = issue.message
+            b.fontSize = 11
+            b.alignmentMode = .left
+            b.truncationMode = .end
+            b.anchorPoint = CGPoint(x: 0, y: 1)
+            b.bounds = CGRect(x: 0, y: 0, width: min(slot.width * zoom - 12, 360), height: 20)
+            b.position = CGPoint(x: slot.x + 6 / zoom, y: slot.y + slot.height - 6 / zoom)
+            b.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
+            b.isHidden = false
+            shownProblems.insert(issue.subject)
+        }
+        for (id, l) in problemBadges where !shownProblems.contains(id) { l.isHidden = true }
+        flowArrows.path = arrows
+        flowHeads.path = heads
+        flowElements.path = elements
+        flowProblems.path = problems
+        flowArrows.lineWidth = 2.5 / zoom
+        flowElements.lineWidth = 2 / zoom
+        flowProblems.lineWidth = 3 / zoom
+        flowActive.lineWidth = 6 / zoom
+        if flows.playing || flows.currentNode != nil, let n = flows.currentNode, let slot = nodeSlot(n) {
+            flowActive.path = CGPath(rect: CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height).insetBy(dx: -5 / zoom, dy: -5 / zoom), transform: nil)
+        } else {
+            flowActive.path = nil
+        }
+    }
+
+    /// The node whose label strip (just above its frame) holds the world point `w`.
+    private func nodeLabel(at w: CGPoint) -> FrameSlot? {
+        guard model.states.page?.flow != nil else { return nil }
+        return model.allSlots.first { w.x >= $0.x && w.x <= $0.x + $0.width && w.y >= $0.y - 30 / zoom && w.y < $0.y }
     }
 
     static let badgeWidth: CGFloat = 190, badgeHeight: CGFloat = 22
@@ -574,6 +697,11 @@ final class CanvasNSView: NSView {
             model.states.reset(f)
             return
         }
+        if let node = nodeLabel(at: worldPoint(event)), let state = node.state {
+            let w = worldPoint(event)
+            nodeDrag = (state, CGPoint(x: w.x - node.x, y: w.y - node.y))
+            return
+        }
         guard let (slot, p) = model.slot(at: worldPoint(event)) else {
             if model.mode == .select && !event.modifierFlags.contains(.shift) { model.clearSelection() }
             return
@@ -600,6 +728,11 @@ final class CanvasNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let nd = nodeDrag {
+            let w = worldPoint(event)
+            model.states.flows.moveNode(nd.state, to: CGPoint(x: (w.x - nd.grab.x).rounded(), y: (w.y - nd.grab.y).rounded()), commit: false)
+            return
+        }
         if model.mode == .interact, let (slot, p) = model.slot(at: worldPoint(event)) {
             model.mouse(.move, frame: slot.id, at: p)
         } else if model.mode == .select {
@@ -632,6 +765,12 @@ final class CanvasNSView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let nd = nodeDrag {
+            nodeDrag = nil
+            let w = worldPoint(event)
+            model.states.flows.moveNode(nd.state, to: CGPoint(x: (w.x - nd.grab.x).rounded(), y: (w.y - nd.grab.y).rounded()), commit: true)
+            return
+        }
         if model.mode == .interact, let (slot, p) = model.slot(at: worldPoint(event)) {
             model.mouse(.up, frame: slot.id, at: p)
         } else if model.mode == .select, let press {

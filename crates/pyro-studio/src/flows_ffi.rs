@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -92,6 +92,15 @@ pub struct PlayEventInfo {
     pub ok: bool,
 }
 
+/// A box in a frame's CSS px.
+#[derive(uniffi::Record)]
+pub struct ElementBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[uniffi::export(with_foreign)]
 pub trait PlayEvents: Send + Sync {
     fn event(&self, event: PlayEventInfo);
@@ -148,20 +157,35 @@ struct StatesPage {
     frame: FrameId,
 }
 
-/// A frame this module opened: closed when dropped.
-struct StatesFrame(StatesPage);
+/// A frame this module opened: closed when dropped. Every call fails once `stop` is set (`Flows.play_stop`),
+/// which ends the play at its next step.
+struct StatesFrame(StatesPage, Arc<AtomicBool>);
+
+impl StatesFrame {
+    fn check(&self) -> Result<(), String> {
+        if self.1.load(Ordering::SeqCst) {
+            Err("stopped".into())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 impl PageIo for StatesFrame {
     fn eval(&self, e: &str) -> Result<Value, String> {
+        self.check()?;
         self.0.eval(e)
     }
     fn mouse(&self, kind: Mouse, x: f64, y: f64, dx: f64, dy: f64) -> Result<(), String> {
+        self.check()?;
         self.0.mouse(kind, x, y, dx, dy)
     }
     fn text(&self, t: &str) -> Result<(), String> {
+        self.check()?;
         self.0.text(t)
     }
     fn key(&self, k: &str) -> Result<(), String> {
+        self.check()?;
         self.0.key(k)
     }
 }
@@ -203,14 +227,17 @@ impl Drop for StatesFrame {
     }
 }
 
-struct StatesHost(Arc<States>);
+struct StatesHost(Arc<States>, Arc<AtomicBool>);
 
 impl PlayHost for StatesHost {
     fn open(&self, state: &str, width: u32, height: u32, scale: f64, frame: FrameId) -> Result<Box<dyn PlayFrame>, String> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err("stopped".into());
+        }
         self.0.open_frame(frame, state.to_owned(), width, height, scale, false, 0.0).map_err(|e| e.to_string())?;
         // The first pixels arrive at once; give the page its first paint.
         std::thread::sleep(std::time::Duration::from_millis(150));
-        Ok(Box::new(StatesFrame(StatesPage { states: self.0.clone(), frame })))
+        Ok(Box::new(StatesFrame(StatesPage { states: self.0.clone(), frame }, self.1.clone())))
     }
 }
 
@@ -223,6 +250,7 @@ pub struct Flows {
     recorders: Mutex<HashMap<u32, Recorder>>,
     listener: Mutex<Option<Arc<dyn FlowsListener>>>,
     next_frame: AtomicU32,
+    stop: Arc<AtomicBool>,
 }
 
 impl Flows {
@@ -263,7 +291,7 @@ impl Flows {
     /// the workspace's `States` object, whose frames recording and playing use.
     #[uniffi::constructor]
     pub fn new(worktree: String, states: Arc<States>) -> Arc<Flows> {
-        Arc::new(Flows { store: FlowStore::open(&PathBuf::from(&worktree)), worktree: PathBuf::from(worktree), states, recorders: Mutex::default(), listener: Mutex::default(), next_frame: AtomicU32::new(0x4000_0000) })
+        Arc::new(Flows { store: FlowStore::open(&PathBuf::from(&worktree)), worktree: PathBuf::from(worktree), states, recorders: Mutex::default(), listener: Mutex::default(), next_frame: AtomicU32::new(0x4000_0000), stop: Arc::default() })
     }
 
     pub fn set_listener(&self, listener: Option<Arc<dyn FlowsListener>>) {
@@ -380,6 +408,44 @@ impl Flows {
             .collect())
     }
 
+    // ───────────────────────────── locate ─────────────────────────────
+
+    /// The locator (a link's `element`, JSON) of the element at (`x`, `y`) in `frame`, in the order the
+    /// recorder prefers; empty when nothing is there.
+    pub fn locate(&self, frame: u32, x: f64, y: f64) -> Result<String, FlowsError> {
+        let v = self.page(frame).eval(&crate::flows::script::call(&format!("at({x}, {y})"))).map_err(failed)?;
+        let v = match v {
+            Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
+            other => other,
+        };
+        match v.get("target") {
+            Some(t) => Ok(t.to_string()),
+            None => Ok(String::new()),
+        }
+    }
+
+    /// Where the element of link `link` of `flow` is in `frame` (the frame showing the link's source State),
+    /// without moving the page; `None` when the page has no such element.
+    pub fn link_box(&self, frame: u32, flow: String, link: String) -> Result<Option<ElementBox>, FlowsError> {
+        let f = self.flow(&flow)?;
+        let l = f.links.iter().find(|l| l.id == link).ok_or_else(|| failed(format!("no link {link:?}")))?;
+        let t = crate::flows::script::target_json(&l.element);
+        let js = format!(
+            "(() => {{ const F = {lib}; const sx = scrollX, sy = scrollY; const c = F.center({t}); if (!c) return JSON.stringify(null); const px = scrollX, py = scrollY; const el = document.elementFromPoint(c.x, c.y); const r = (el || document.body).getBoundingClientRect(); scrollTo(sx, sy); return JSON.stringify({{x: r.x + px - sx, y: r.y + py - sy, width: r.width, height: r.height}}); }})()",
+            lib = crate::flows::script::LIB
+        );
+        let v = self.page(frame).eval(&js).map_err(failed)?;
+        let v = match v {
+            Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
+            other => other,
+        };
+        let n = |k: &str| v.get(k).and_then(Value::as_f64);
+        Ok(match (n("x"), n("y"), n("width"), n("height")) {
+            (Some(x), Some(y), Some(width), Some(height)) => Some(ElementBox { x, y, width, height }),
+            _ => None,
+        })
+    }
+
     // ───────────────────────────── record ─────────────────────────────
 
     /// Starts recording on `frame` (a State frame in Interact mode).
@@ -459,7 +525,8 @@ impl Flows {
         let flow = self.flow(&id)?;
         let first = first_frame.unwrap_or_else(|| self.next_frame.fetch_add(1000, Ordering::SeqCst));
         let opts = PlayOptions { width, height, scale, first_frame: first, capture_dir: None, ..PlayOptions::default() };
-        let r = play::play(&StatesHost(self.states.clone()), &flow, &opts, &ToEvents(events)).map_err(failed)?;
+        self.stop.store(false, Ordering::SeqCst);
+        let r = play::play(&StatesHost(self.states.clone(), self.stop.clone()), &flow, &opts, &ToEvents(events)).map_err(failed)?;
         Ok(PlayResult {
             ok: r.ok(),
             visited: r.visited.clone(),
@@ -468,6 +535,11 @@ impl Flows {
             mismatches: r.mismatches.iter().map(|m| PlayMismatch { link: m.link.clone(), expected_state: m.expected.clone(), detail: m.detail.clone(), similarity: m.similarity }).collect(),
             failures: r.failures.iter().map(|(l, m)| format!("{l}: {m}")).collect(),
         })
+    }
+
+    /// Ends a running `play` at its next step (it returns with a failure "stopped").
+    pub fn play_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 
     // ───────────────────────────── export ─────────────────────────────

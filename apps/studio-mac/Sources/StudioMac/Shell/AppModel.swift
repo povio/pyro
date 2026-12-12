@@ -475,6 +475,8 @@ final class AppModel: ObservableObject {
             design = StudioModel(url: url)
             // The shell's buttons count edits that are only on the page: redraw when they change.
             designSub = design?.$pending.sink { [weak self] _ in self?.objectWillChange.send() }
+            // Files a flow export writes are unsaved changes like any other.
+            design?.states.flows.onFilesWritten = { [weak self] in Task { @MainActor in if let pid = self?.projectId { await self?.reload(pid) } } }
         }
         design?.rootPath = w.path
         design?.writeRoot = w.path

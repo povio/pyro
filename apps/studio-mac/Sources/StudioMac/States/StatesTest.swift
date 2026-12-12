@@ -32,7 +32,8 @@ enum StatesTestServer {
     """
 
     /// Serves the page at `/` and two items at `/api/items` on a free port; returns the origin.
-    static func start() -> String {
+    static func start(serving html: String? = nil) -> String {
+        let doc = html ?? page
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -56,7 +57,7 @@ enum StatesTestServer {
                     let path = req.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
                     let isApi = path.hasPrefix("/api/items")
                     let isBare = path.hasPrefix("/bare")
-                    let body = isApi ? #"[{"name":"Panda"},{"name":"Red panda"}]"# : (isBare ? "<!doctype html><title>Bare</title><h1>Bare page</h1>" : page)
+                    let body = isApi ? #"[{"name":"Panda"},{"name":"Red panda"}]"# : (isBare ? "<!doctype html><title>Bare</title><h1>Bare page</h1>" : doc)
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: \(isApi ? "application/json" : "text/html; charset=utf-8")\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n"
                     let out = Array((head + body).utf8)
                     _ = out.withUnsafeBufferPointer { write(c, $0.baseAddress, $0.count) }
@@ -74,10 +75,11 @@ extension StudioModel {
     }
 }
 
-final class StatesTestRun {
+class StatesTestRun {
     let model: StudioModel
     let dir: String
     var failures = 0
+    var prefix = "statestest"
     var c: StatesController { model.states }
     init(model: StudioModel, dir: String) { self.model = model; self.dir = dir }
 
@@ -88,7 +90,7 @@ final class StatesTestRun {
         return main(cond)
     }
     func step(_ name: String, _ ok: Bool, _ detail: String = "") {
-        print("statestest: \(ok ? "PASS" : "FAIL") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        print("\(prefix): \(ok ? "PASS" : "FAIL") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
         if !ok { failures += 1 }
         fflush(stdout)
     }

@@ -4,10 +4,12 @@ import SwiftUI
 struct DesignWorkbench: View {
     @ObservedObject var studio: StudioModel
     @ObservedObject private var states: StatesController
+    @ObservedObject private var flows: FlowsController
 
     init(studio: StudioModel) {
         self.studio = studio
         _states = ObservedObject(wrappedValue: studio.states)
+        _flows = ObservedObject(wrappedValue: studio.states.flows)
     }
 
     var body: some View {
@@ -37,6 +39,8 @@ struct DesignWorkbench: View {
                 Divider().overlay(T.line)
                 PageBar(states: states, model: studio)
                 Divider().overlay(T.line)
+                if states.page?.flow != nil { FlowBar(model: studio, states: states, flows: flows); Divider().overlay(T.line) }
+                RecorderBar(model: studio, states: states, flows: flows)
                 CanvasView(model: studio)
                     .overlay(alignment: .bottom) { StructureToast(model: studio) }
             }
@@ -49,6 +53,7 @@ struct DesignWorkbench: View {
         .environment(\.colorScheme, .dark)
         .onAppear { StudioModel.active = studio }
         .sheet(item: $studio.extractRequest) { ExtractSheet(model: studio, request: $0) }
+        .sheet(item: $flows.recorded) { RecordedSheet(states: states, flows: flows, done: $0) }
         // The panel's fields use ⌘Z for their own text; these are the session's.
         .background(
             Group {

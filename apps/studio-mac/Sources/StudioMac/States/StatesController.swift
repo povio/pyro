@@ -24,6 +24,8 @@ struct CanvasPage: Codable, Equatable, Identifiable {
     var name: String
     var sizes: [CanvasSize]
     var rows: [String]
+    /// A Flow page: the frames are this flow's nodes (one State each, at the first size), at the flow's positions.
+    var flow: String?
 }
 
 struct CanvasFile: Codable {
@@ -70,6 +72,8 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
     var firstPixels: [UInt32: CFTimeInterval] = [:]
     var openCalledAt: [UInt32: CFTimeInterval] = [:]
     var focusedFrame: UInt32?
+    /// The flow of the Flow page on show, its recorder and player (see FlowsController).
+    lazy var flows = FlowsController(states: self)
 
     init(model: StudioModel) { self.model = model }
 
@@ -83,6 +87,7 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
         let core = States(worktree: worktree, pyro: nil, frames: model!)
         core.setListener(listener: self)
         self.core = core
+        flows.attach(worktree: worktree, states: core)
         loadCanvas()
         refreshStates()
         if let url = model?.url { core.setAppUrl(url: url) }
@@ -100,6 +105,7 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
         saveTimers = [:]
         let old = core
         core = nil
+        flows.detach()
         opened = [:]
         frameKeys = [:]
         stateSlots = []
@@ -326,6 +332,7 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
               let file = try? JSONDecoder().decode(CanvasFile.self, from: data) else { return }
         pages = file.pages
         if let a = file.activePage, a == livePageId || pages.contains(where: { $0.id == a }) { activePage = a }
+        if let f = page?.flow { flows.load(f) }
     }
 
     func saveCanvas() {
@@ -339,7 +346,19 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
 
     var page: CanvasPage? { pages.first { $0.id == activePage } }
 
-    func pageStateIds() -> [String] { page?.rows ?? [] }
+    func pageStateIds() -> [String] {
+        if page?.flow != nil { return flows.doc?.nodes.map(\.state) ?? [] }
+        return page?.rows ?? []
+    }
+
+    /// A page for a new flow, shown at once.
+    func addFlowPage(name: String) {
+        guard let f = flows.create(name: name) else { return }
+        var id = "flow-" + f.id
+        while pages.contains(where: { $0.id == id }) { id += "-2" }
+        pages.append(CanvasPage(id: id, name: "Flow: \(f.name)", sizes: [CanvasSize.defaults[0]], rows: [], flow: f.id))
+        showPage(id)
+    }
 
     func addPage(name: String) {
         var id = name.lowercased().replacingOccurrences(of: " ", with: "-")
@@ -357,6 +376,7 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
     func showPage(_ id: String) {
         activePage = id
         saveCanvas()
+        if let f = page?.flow { flows.load(f) } else { flows.close() }
         relayout()
     }
 
@@ -380,6 +400,15 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
 
     /// The grid of the active page: where each frame sits on the canvas.
     func layout(_ page: CanvasPage) -> [FrameSlot] {
+        if let f = page.flow {
+            // A Flow page: one frame per node, at the node's place.
+            guard let size = page.sizes.first, flows.doc?.id == f else { return [] }
+            return (flows.doc?.nodes ?? []).map { n in
+                let key = "\(n.state)|\(size.name)"
+                if frameKeys[key] == nil { frameKeys[key] = nextFrame; nextFrame += 1 }
+                return FrameSlot(id: frameKeys[key]!, name: name(n.state), width: CGFloat(size.width), height: CGFloat(size.height), x: CGFloat(n.x), y: CGFloat(n.y), state: n.state, size: size.name, mobile: size.mobile)
+            }
+        }
         let gap: CGFloat = 80, rowGap: CGFloat = 130
         let rowH = CGFloat(page.sizes.map(\.height).max() ?? 0)
         var out: [FrameSlot] = []

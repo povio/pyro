@@ -135,6 +135,8 @@ struct PageBar: View {
     @State private var size = CanvasSize(name: "", width: 1024, height: 768, mobile: false)
     @State private var creatingState = false
     @State private var stateName = ""
+    @State private var namingFlow = false
+    @State private var flowName = ""
 
     var body: some View {
         HStack(spacing: 8) {
@@ -143,11 +145,15 @@ struct PageBar: View {
                 ForEach(states.pages) { p in Button(p.name) { states.showPage(p.id) } }
                 Divider()
                 Button("New page…") { newPageName = ""; naming = true }
+                Button("New flow…") { flowName = ""; namingFlow = true }
                 if let p = states.page { Button("Delete page “\(p.name)”", role: .destructive) { states.removePage(p.id) } }
             } label: {
                 HStack(spacing: 4) { Image(systemName: "square.grid.3x2"); Text(states.page?.name ?? "Live") }.font(.system(size: 12, weight: .medium))
             }.menuStyle(.borderlessButton).fixedSize()
-            if let p = states.page {
+            if let p = states.page, p.flow != nil {
+                Divider().frame(height: 16).overlay(T.line)
+                Text("\(p.sizes[0].name) \(p.sizes[0].width)×\(p.sizes[0].height)").font(T.xxs).foregroundStyle(T.muted)
+            } else if let p = states.page {
                 Divider().frame(height: 16).overlay(T.line)
                 ForEach(p.sizes) { s in
                     HStack(spacing: 3) {
@@ -190,6 +196,12 @@ struct PageBar: View {
             DialogFrame(title: "New page", width: 340) { ShellTextField(placeholder: "Home screens", text: $newPageName) } buttons: {
                 Button("Cancel") { naming = false }.buttonStyle(.shell)
                 Button("Create") { states.addPage(name: newPageName); naming = false }.buttonStyle(.shellPrimary).disabled(newPageName.isEmpty)
+            }
+        }
+        .sheet(isPresented: $namingFlow) {
+            DialogFrame(title: "New flow", width: 340) { ShellTextField(placeholder: "Add an item", text: $flowName) } buttons: {
+                Button("Cancel") { namingFlow = false }.buttonStyle(.shell)
+                Button("Create") { states.addFlowPage(name: flowName); namingFlow = false }.buttonStyle(.shellPrimary).disabled(flowName.isEmpty)
             }
         }
         .sheet(isPresented: $creatingState) {
