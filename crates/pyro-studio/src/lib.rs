@@ -38,6 +38,8 @@ pub mod states;
 #[cfg(target_os = "macos")]
 pub mod states_ffi;
 #[cfg(target_os = "macos")]
+mod demos_ffi;
+#[cfg(target_os = "macos")]
 mod flows_ffi;
 #[cfg(target_os = "macos")]
 mod review_ffi;
