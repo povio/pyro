@@ -167,6 +167,7 @@ fn providers_lists_every_agent_with_models_efforts_and_modes() {
     assert_eq!(list[0]["name"], "Claude Code");
     // Under the fake hook everything counts as installed, so a UI test can make threads.
     assert!(list.iter().all(|p| p["installed"] == true));
+    assert!(e.threads.using_fake());
     assert_eq!(list[0]["models"][0], json!({"id": null, "name": "Default", "note": "The model Claude Code picks"}));
     assert!(list[0]["modes"].as_array().unwrap().len() == 4 && list[2]["modes"] == json!(["approval_required", "auto"]));
     assert!(list[2]["efforts"].as_array().unwrap().is_empty());
@@ -484,6 +485,7 @@ fn without_the_hook_the_real_agents_are_registered_and_only_looked_for() {
     let temp = Temp::new();
     let manager = Arc::new(Manager::new(Options { data_dir: Some(temp.0.join("data")), git: None, gh: None }));
     let threads = Threads::from_parts(manager, None, None).unwrap();
+    assert!(!threads.using_fake());
     let list: Vec<Value> = serde_json::from_str(&threads.providers()).unwrap();
     assert_eq!(list.len(), 3);
     assert!(list.iter().all(|p| p["installed"].is_boolean() && p["path"].is_null() == (p["installed"] == false)));

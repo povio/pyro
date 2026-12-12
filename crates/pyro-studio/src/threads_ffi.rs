@@ -284,6 +284,13 @@ impl Threads {
 
     // ───────────────────────────── providers ─────────────────────────────
 
+    /// True when this object runs the scripted fake provider (`PYRO_STUDIO_FAKE_THREADS` was set
+    /// when it was made) and so can reach no real agent. A UI test asks this first and stops if
+    /// it is false.
+    pub fn using_fake(&self) -> bool {
+        self.fake
+    }
+
     /// The agents a thread can talk to, JSON `[{id, name, installed, path, models, efforts, modes}]`.
     /// `installed` only looks for the program (no process runs). `models`: `[{id, name, note}]`,
     /// `id: null` is the agent's own default; the lists are fixed for now (no discovery).
