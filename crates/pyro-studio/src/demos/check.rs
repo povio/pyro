@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use super::export::{walk, NoProgress, ProgressListener};
+use super::export::{walk_with, NoProgress, ProgressListener};
 use super::model::{Demo, StepFingerprint};
 use super::play::DemoHost;
 use super::resolve::{Outcome, StepResolution};
@@ -84,7 +84,6 @@ pub struct CheckReport {
 fn focus_reasons(res: &StepResolution) -> Vec<String> {
     res.targets
         .iter()
-        .filter(|t| t.outcome != Outcome::Same || t.detail != "same" && t.via != "key")
         .filter(|t| t.outcome != Outcome::Same)
         .map(|t| format!("focus {}: {}", t.index + 1, t.detail))
         .collect()
@@ -104,7 +103,8 @@ pub fn check(host: &Arc<dyn DemoHost>, demo: &Demo, scale: f64, progress: &dyn P
         report.reasons.push("the demo was edited since the render".into());
     }
     let scale = if rec.scale > 0.0 { rec.scale } else { scale };
-    walk(host, &d, scale, super::play::FIRST_FRAME + 0x1000, progress, &mut |s| {
+    let mut broken: Vec<(usize, String)> = Vec::new();
+    walk_with(host, &d, scale, super::play::FIRST_FRAME + 0x1000, progress, &mut |s| {
         let step = &d.steps[s.index];
         let was: Option<&StepFingerprint> = rec.steps.iter().find(|f| f.step == step.id);
         let mut reasons = Vec::new();
@@ -131,7 +131,12 @@ pub fn check(host: &Arc<dyn DemoHost>, demo: &Demo, scale: f64, progress: &dyn P
         }
         report.steps.push(StepCheck { step: step.id.clone(), reasons, focus, phash: ph, phash_distance: distance });
         Ok(())
-    })?;
+    }, Some(&mut |i, m| broken.push((i, m))))?;
+    for (i, m) in broken {
+        let step = StepCheck { step: d.steps[i].id.clone(), reasons: vec![format!("the step could not be replayed: {m}")], focus: Vec::new(), phash: String::new(), phash_distance: None };
+        let at = report.steps.iter().position(|s| d.steps.iter().position(|x| x.id == s.step).is_some_and(|p| p > i)).unwrap_or(report.steps.len());
+        report.steps.insert(at, step);
+    }
     for (i, s) in report.steps.iter().enumerate() {
         for r in &s.reasons {
             report.reasons.push(format!("step {}: {r}", i + 1));

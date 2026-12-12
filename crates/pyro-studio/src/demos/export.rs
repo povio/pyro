@@ -197,23 +197,54 @@ pub struct StepShots {
 /// Replays every step and hands what it looked like to `each`. A step that cannot be shown stops
 /// the walk with the reason.
 pub fn walk(host: &Arc<dyn DemoHost>, demo: &Arc<Demo>, scale: f64, first_frame: u32, progress: &dyn ProgressListener, each: &mut dyn FnMut(StepShots) -> Result<(), String>) -> Result<(), String> {
+    walk_with(host, demo, scale, first_frame, progress, each, None)
+}
+
+/// As [`walk`]; with `on_error`, a step that cannot be replayed (its State is gone, its action
+/// found nothing) is reported there and the walk goes on with the next step on a fresh page.
+pub fn walk_with(
+    host: &Arc<dyn DemoHost>,
+    demo: &Arc<Demo>,
+    scale: f64,
+    first_frame: u32,
+    progress: &dyn ProgressListener,
+    each: &mut dyn FnMut(StepShots) -> Result<(), String>,
+    mut on_error: Option<&mut dyn FnMut(usize, String)>,
+) -> Result<(), String> {
     let mut rp = Replayer::new(host.clone(), demo.clone(), scale, first_frame);
+    let mut failed_before = false;
     let total = demo.steps.len() as u32;
     for (i, step) in demo.steps.iter().enumerate() {
         progress.progress(Progress { stage: "replay".into(), done: i as u32, total, message: format!("step {}: {}", i + 1, step.label) });
         let at = |m: String| format!("step {} ({}): {m}", i + 1, step.label);
-        rp.enter(step, false).map_err(&at)?;
-        let before = if step.action.is_empty() {
-            None
-        } else {
+        let one = |rp: &mut Replayer, fresh: bool| -> Result<StepShots, String> {
+            rp.enter(step, fresh).map_err(&at)?;
+            let before = if step.action.is_empty() {
+                None
+            } else {
+                let img = rp.picture().map_err(&at)?.ok_or_else(|| at("this host cannot capture pictures".into()))?;
+                Some((img, rp.resolve(step).map_err(&at)?))
+            };
+            rp.run_action(step, &mut |_, _| {}).map_err(&at)?;
             let img = rp.picture().map_err(&at)?.ok_or_else(|| at("this host cannot capture pictures".into()))?;
-            Some((img, rp.resolve(step).map_err(&at)?))
+            let res = rp.resolve(step).map_err(&at)?;
+            let state_hash = host.state_hash(&step.state).unwrap_or_default();
+            Ok(StepShots { index: i, before, after: (img, res), state_hash })
         };
-        rp.run_action(step, &mut |_, _| {}).map_err(&at)?;
-        let img = rp.picture().map_err(&at)?.ok_or_else(|| at("this host cannot capture pictures".into()))?;
-        let res = rp.resolve(step).map_err(&at)?;
-        let state_hash = host.state_hash(&step.state).unwrap_or_default();
-        each(StepShots { index: i, before, after: (img, res), state_hash }).map_err(&at)?;
+        match one(&mut rp, failed_before) {
+            Ok(shots) => {
+                failed_before = false;
+                each(shots).map_err(&at)?;
+            }
+            Err(m) => match on_error.as_mut() {
+                Some(f) => {
+                    f(i, m);
+                    failed_before = true;
+                    rp.close();
+                }
+                None => return Err(m),
+            },
+        }
     }
     progress.progress(Progress { stage: "replay".into(), done: total, total, message: "all steps replayed".into() });
     rp.close();
