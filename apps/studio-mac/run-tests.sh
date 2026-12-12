@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds once, prepares every fixture in a fresh temp folder, runs all 14 scripted modes and prints a table.
+# Builds once, prepares every fixture in a fresh temp folder, runs all 15 scripted modes and prints a table.
 # Usage: run-tests.sh [--no-build] [--keep] [mode ...]      e.g.  run-tests.sh --selftest --edittest
 #   env: BIN=<binary> (skip the build and run this one, e.g. the one inside the .app)  TIMEOUT=<seconds per mode, default 300>
 #        PROFILE=<cargo profile>  KEEP=1 (keep the run folder)
@@ -23,7 +23,7 @@ for a in "$@"; do
     *) MODES+=("$a") ;;
   esac
 done
-ALL=(selftest inspecttest edittest shelltest writetest assistanttest statestest structuretest flowstest inputtest boardstest e2etest demotest backendtest)
+ALL=(selftest inspecttest edittest shelltest writetest assistanttest statestest structuretest flowstest inputtest boardstest e2etest demotest backendtest tourtest)
 [ ${#MODES[@]} -gt 0 ] || MODES=("${ALL[@]}")
 
 if [ -z "${BIN:-}" ]; then
@@ -88,6 +88,7 @@ args_for() {
     e2etest) echo "--e2etest $RUN/e2e" ;;
     demotest) echo "--demotest $RUN/demo" ;;
     boardstest) echo "--boardstest $RUN/boards" ;;
+    tourtest) mkrepo "$RUN/tour" && echo "--tourtest $RUN/tour/repo --data-dir $RUN/tour/data --screenshot $STUDIO_SHOTS/tour" ;;
     backendtest) echo "--backendtest $RUN/backend" ;;
   esac
 }

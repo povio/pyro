@@ -20,6 +20,7 @@ struct Launch {
     var assistanttest: String?
     var boardstest: String?
     var backendtest: String?
+    var tourtest: String?
     var dataDir: String?
     var screenshot: String?
 
@@ -34,6 +35,7 @@ struct Launch {
             case "--assistanttest": assistanttest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--boardstest": boardstest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--backendtest": backendtest = i + 1 < args.count ? args[i + 1] : nil; i += 1
+            case "--tourtest": tourtest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--screenshot": screenshot = i + 1 < args.count ? args[i + 1] : nil; i += 1
@@ -87,6 +89,7 @@ struct ShellHost: View {
                 if let repo = launch.assistanttest { await AssistantTest(model: model, repo: repo, screenshot: launch.screenshot).run() }
                 if let d = launch.boardstest { await BoardsTest(model: model, dir: d, screenshot: launch.screenshot).run() }
                 if let d = launch.backendtest { await BackendTest(model: model, dir: d, screenshot: launch.screenshot).run() }
+                if let repo = launch.tourtest { await TourTest(model: model, repo: repo, shots: launch.screenshot ?? shotPath("tour")).run() }
                 if let repo = launch.shelltest { await ShellTest(model: model, repo: repo, screenshot: launch.screenshot).run() }
             }
     }
