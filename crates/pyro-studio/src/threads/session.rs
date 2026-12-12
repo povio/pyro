@@ -3,7 +3,7 @@
 //!
 //! The rules of the contract:
 //! - Methods of [`ProviderSession`] return quickly (they hand work to the provider's own
-//!   threads). The orchestrator calls them with its lock held.
+//!   threads, and never wait for the provider). The orchestrator calls them with its lock held.
 //! - Everything the provider does comes back as [`ProviderEvent`]s on the channel in
 //!   [`SessionHandle`]. A closed channel means the session is gone.
 //! - Events carry the run they belong to; after an interrupt a late event of the old run is
@@ -51,12 +51,22 @@ pub enum ProviderEvent {
     RequestOpened { run: RunId, request_id: RequestId, request: RuntimeRequestKind },
     RunCompleted { run: RunId, usage: Usage },
     RunFailed { run: RunId, message: String },
+    /// The user's interrupt or the agent's own cancel ended the run; not a failure.
+    RunInterrupted { run: RunId },
+    /// The session itself failed: it could not start (handshake, resume), or the process died.
+    /// Not tied to a run; the orchestrator fails the run in progress, if any, and drops the
+    /// session so the next message starts a fresh one. After this the channel closes.
+    /// `resume_rejected`: the provider refused to continue the earlier conversation.
+    SessionFailed { message: String, resume_rejected: bool },
+    /// A small informational line for the thread (a steer the agent did not take, ...).
+    Notice { run: Option<RunId>, text: String },
 }
 
 pub trait ProviderSession: Send {
     /// Starts a turn for `run` with the user's text.
     fn send_turn(&mut self, run: &RunId, text: &str) -> Result<(), String>;
-    /// Adds the user's text to the turn in progress.
+    /// Adds the user's text to the turn in progress. Returns at once: an immediate refusal is the
+    /// `Err`, a refusal that arrives later is reported as a [`ProviderEvent::Notice`].
     fn steer(&mut self, text: &str) -> Result<(), String>;
     /// Stops the turn in progress. The session stays usable.
     fn interrupt(&mut self);

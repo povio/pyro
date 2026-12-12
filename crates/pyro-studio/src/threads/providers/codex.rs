@@ -43,8 +43,6 @@ use crate::threads::model::*;
 use crate::threads::session::*;
 use crate::workspace::git::default_signals;
 
-/// How long `steer` waits for Codex to take the text.
-const STEER_WAIT: Duration = Duration::from_secs(5);
 /// How long `shutdown` waits for Codex to leave after SIGTERM before it is killed.
 const TERM_GRACE: Duration = Duration::from_millis(1500);
 /// A command's output or a diff in an item is cut here.
@@ -272,7 +270,8 @@ enum Pending {
     Thread { resume: bool },
     TurnStart(RunId),
     Interrupt,
-    Steer(Sender<Result<(), String>>),
+    /// A `turn/steer` of this run; a refusal comes back as a notice.
+    Steer(RunId),
 }
 
 struct Active {
@@ -287,6 +286,7 @@ struct Active {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     Text,
+    Plan,
     Reasoning,
     Command,
     File,
@@ -453,13 +453,12 @@ impl Shared {
         }
     }
 
-    /// The start failed (handshake, thread, resume): a turn that was waiting fails with the
-    /// words, then the session ends.
-    fn fail_start(&self, st: &mut State, message: String) {
-        if let Some((run, _)) = st.queued.take() {
-            st.active = None;
-            self.emit(ProviderEvent::RunFailed { run, message });
-        }
+    /// The start failed (handshake, thread, resume): the session fails with the words (a turn
+    /// that was waiting fails with it), then the session ends.
+    fn fail_start(&self, st: &mut State, message: String, resume_rejected: bool) {
+        st.queued = None;
+        st.active = None;
+        self.emit(ProviderEvent::SessionFailed { message, resume_rejected });
         self.end(st);
     }
 
@@ -543,7 +542,7 @@ impl Shared {
         let Some(pending) = st.pending.remove(&id) else { return };
         match pending {
             Pending::Initialize => match outcome {
-                Err(e) => self.fail_start(&mut st, format!("Codex did not accept the connection: {e}")),
+                Err(e) => self.fail_start(&mut st, format!("Codex did not accept the connection: {e}"), false),
                 Ok(_) => {
                     self.notify("initialized");
                     let (approval, sandbox) = st.start_policy;
@@ -563,16 +562,16 @@ impl Shared {
                         }
                     };
                     if let Err(e) = sent {
-                        self.fail_start(&mut st, e);
+                        self.fail_start(&mut st, e, false);
                     }
                 }
             },
             Pending::Thread { resume } => match outcome {
-                Err(e) if resume => self.fail_start(&mut st, format!("Codex could not continue the earlier conversation: {e}")),
-                Err(e) => self.fail_start(&mut st, format!("Codex could not start a conversation: {e}")),
+                Err(e) if resume => self.fail_start(&mut st, format!("Codex could not continue the earlier conversation: {e}"), true),
+                Err(e) => self.fail_start(&mut st, format!("Codex could not open a conversation: {e}"), false),
                 Ok(result) => {
                     let Some(thread) = result.get("thread").and_then(|t| text_of(t, "id")).map(str::to_string) else {
-                        return self.fail_start(&mut st, "Codex answered without a conversation id.".to_string());
+                        return self.fail_start(&mut st, "Codex answered without a conversation id.".to_string(), false);
                     };
                     st.thread_id = Some(thread.clone());
                     st.ready = true;
@@ -606,8 +605,10 @@ impl Shared {
                 }
             },
             Pending::Interrupt => {}
-            Pending::Steer(tx) => {
-                let _ = tx.send(outcome.map(|_| ()).map_err(|e| format!("Codex did not take the message: {e}")));
+            Pending::Steer(run) => {
+                if let Err(e) = outcome {
+                    self.emit(ProviderEvent::Notice { run: Some(run), text: format!("Codex did not take the message you added: {e}") });
+                }
             }
         }
     }
@@ -633,7 +634,8 @@ impl Shared {
                     self.on_item(&mut st, item, method == "item/completed");
                 }
             }
-            "item/agentMessage/delta" | "item/plan/delta" => self.on_delta(&mut st, p, Class::Text, "delta"),
+            "item/agentMessage/delta" => self.on_delta(&mut st, p, Class::Text, "delta"),
+            "item/plan/delta" => self.on_delta(&mut st, p, Class::Plan, "delta"),
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => self.on_delta(&mut st, p, Class::Reasoning, "delta"),
             "item/reasoning/summaryPartAdded" => {
                 if let Some(state) = text_of(p, "itemId").and_then(|i| st.items.get(i)) {
@@ -713,8 +715,11 @@ impl Shared {
         let run = active.run;
         if ok {
             let base = active.usage_base.unwrap_or(active.usage_now);
-            let usage = Usage { input_tokens: active.usage_now.0.saturating_sub(base.0), output_tokens: active.usage_now.1.saturating_sub(base.1) };
+            let usage = Usage::tokens(active.usage_now.0.saturating_sub(base.0), active.usage_now.1.saturating_sub(base.1));
             self.emit(ProviderEvent::RunCompleted { run, usage });
+        } else if status == "interrupted" {
+            // Codex (or the person, from another window) stopped the turn: not a failure.
+            self.emit(ProviderEvent::RunInterrupted { run });
         } else {
             let from_turn = turn.get("error").and_then(|e| text_of(e, "message")).map(str::to_string);
             let message = from_turn.or(active.last_error).unwrap_or_else(|| if status == "interrupted" { "Codex stopped before the turn was done.".to_string() } else { "Codex could not finish the turn.".to_string() });
@@ -764,7 +769,7 @@ impl Shared {
         if !state.saw_delta {
             // Nothing streamed: the whole text arrives now.
             let full = match class {
-                Class::Text => text_of(item, "text").map(str::to_string),
+                Class::Text | Class::Plan => text_of(item, "text").map(str::to_string),
                 Class::Reasoning => {
                     let parts = |k: &str| item.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n")).unwrap_or_default();
                     let s = parts("summary");
@@ -790,6 +795,7 @@ impl Shared {
         if !st.items.contains_key(codex_id) {
             let kind = match class {
                 Class::Text => ItemKind::AssistantText,
+                Class::Plan => ItemKind::Plan { text: String::new() },
                 Class::Reasoning => ItemKind::Reasoning,
                 Class::Command => ItemKind::ToolCall { name: "shell".into(), input: String::new() },
                 _ => return,
@@ -845,11 +851,19 @@ impl Shared {
                 (ReqKind::Permissions(wanted.clone()), RuntimeRequestKind::Permission { what: format!("{reason} ({})", describe_permissions(&wanted)) })
             }
             "item/tool/requestUserInput" => {
-                let questions = p.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
-                let ids = questions.iter().map(|q| text_of(q, "id").unwrap_or("").to_string()).collect();
-                let question = questions.iter().filter_map(|q| text_of(q, "question")).collect::<Vec<_>>().join("\n");
-                let options = questions.first().and_then(|q| q.get("options")).and_then(Value::as_array).map(|o| o.iter().filter_map(|x| text_of(x, "label").map(str::to_string)).collect()).unwrap_or_default();
-                (ReqKind::Question(ids), RuntimeRequestKind::UserQuestion { question, options })
+                let list = p.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+                let questions: Vec<Question> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| Question {
+                        id: text_of(q, "id").map(str::to_string).unwrap_or_else(|| format!("q{}", i + 1)),
+                        header: text_of(q, "header").unwrap_or("").to_string(),
+                        question: text_of(q, "question").unwrap_or("").to_string(),
+                        options: q.get("options").and_then(Value::as_array).map(|o| o.iter().filter_map(|x| Some(QuestionOption { label: text_of(x, "label")?.to_string(), description: text_of(x, "description").unwrap_or("").to_string() })).collect()).unwrap_or_default(),
+                        multi_select: false,
+                    })
+                    .collect();
+                (ReqKind::Question(questions.iter().map(|q| q.id.clone()).collect()), RuntimeRequestKind::UserQuestion { questions })
             }
             _ => return self.refuse(&id, method),
         };
@@ -901,7 +915,8 @@ fn describe_permissions(p: &Value) -> String {
 fn classify(item: &Value) -> Option<(Class, ItemKind, Option<(String, String)>)> {
     let ty = text_of(item, "type")?;
     Some(match ty {
-        "agentMessage" | "plan" => (Class::Text, ItemKind::AssistantText, None),
+        "agentMessage" => (Class::Text, ItemKind::AssistantText, None),
+        "plan" => (Class::Plan, ItemKind::Plan { text: String::new() }, None),
         "reasoning" => (Class::Reasoning, ItemKind::Reasoning, None),
         "commandExecution" => (Class::Command, ItemKind::ToolCall { name: "shell".into(), input: text_of(item, "command").unwrap_or("").to_string() }, None),
         "fileChange" => {
@@ -985,18 +1000,17 @@ fn reader_loop(shared: Arc<Shared>, stdout: impl Read) {
     let mut st = shared.lock();
     let quiet = shared.shutting_down.load(Ordering::SeqCst) || st.ended;
     if !quiet {
-        let run = st.active.take().map(|a| a.run).or_else(|| st.queued.take().map(|(r, _)| r));
-        if let Some(run) = run {
-            let tail: Vec<String> = shared.stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take(3).rev().cloned().collect();
-            let mut message = match code.and_then(|c| c.code()) {
-                Some(c) => format!("Codex stopped unexpectedly (exit code {c})."),
-                None => "Codex stopped unexpectedly.".to_string(),
-            };
-            if !tail.is_empty() {
-                message.push_str(&format!(" It said: {}", tail.join(" / ")));
-            }
-            shared.emit(ProviderEvent::RunFailed { run, message });
+        st.active = None;
+        st.queued = None;
+        let tail: Vec<String> = shared.stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take(3).rev().cloned().collect();
+        let mut message = match code.and_then(|c| c.code()) {
+            Some(c) => format!("Codex stopped unexpectedly (exit code {c})."),
+            None => "Codex stopped unexpectedly.".to_string(),
+        };
+        if !tail.is_empty() {
+            message.push_str(&format!(" It said: {}", tail.join(" / ")));
         }
+        shared.emit(ProviderEvent::SessionFailed { message, resume_rejected: false });
     }
     st.ended = true;
     st.ready = false;
@@ -1049,23 +1063,16 @@ impl ProviderSession for CodexSession {
         Ok(())
     }
 
+    /// Sends `turn/steer` and returns; Codex's refusal arrives later as a notice.
     fn steer(&mut self, text: &str) -> Result<(), String> {
         let sh = &self.shared;
-        let (tx, rx) = mpsc::channel();
-        {
-            let mut st = sh.lock();
-            let turn = st.active.as_ref().and_then(|a| a.turn_id.clone());
-            let (Some(turn), Some(thread)) = (turn, st.thread_id.clone()) else {
-                return Err("There is no turn in progress to add this to.".to_string());
-            };
-            let params = json!({"threadId": thread, "expectedTurnId": turn, "input": [{"type": "text", "text": text}]});
-            sh.request(&mut st, "turn/steer", params, Pending::Steer(tx))?;
-        }
-        match rx.recv_timeout(STEER_WAIT) {
-            Ok(r) => r,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err("Codex did not answer in time.".to_string()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("Codex stopped before it took the message.".to_string()),
-        }
+        let mut st = sh.lock();
+        let (Some(run), Some(turn)) = (st.active.as_ref().map(|a| a.run.clone()), st.active.as_ref().and_then(|a| a.turn_id.clone())) else {
+            return Err("There is no turn in progress to add this to.".to_string());
+        };
+        let Some(thread) = st.thread_id.clone() else { return Err("There is no turn in progress to add this to.".to_string()) };
+        let params = json!({"threadId": thread, "expectedTurnId": turn, "input": [{"type": "text", "text": text}]});
+        sh.request(&mut st, "turn/steer", params, Pending::Steer(run))
     }
 
     fn interrupt(&mut self) {
@@ -1114,7 +1121,7 @@ impl ProviderSession for CodexSession {
                 _ => json!({"permissions": {}}),
             },
             (ReqKind::Question(ids), RequestResponse::Answers { answers }) => {
-                let map: serde_json::Map<String, Value> = ids.iter().enumerate().map(|(i, id)| (id.clone(), json!({"answers": [answers.get(i).cloned().unwrap_or_default()]}))).collect();
+                let map: serde_json::Map<String, Value> = ids.iter().map(|id| (id.clone(), json!({"answers": answers.get(id).cloned().unwrap_or_default()}))).collect();
                 json!({"answers": map})
             }
             (ReqKind::Question(_), _) => json!({"answers": {}}),

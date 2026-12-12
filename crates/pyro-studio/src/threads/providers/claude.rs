@@ -23,7 +23,8 @@
 //!
 //! Threads: a reader (stdout lines to events; it also reaps the child), a writer (stdin lines
 //! from a channel, so nothing the reader does can block on a full pipe) and a stderr tail.
-//! Every failure comes out as a [`ProviderEvent::RunFailed`] in plain words, never a panic.
+//! Every failure comes out as a [`ProviderEvent::RunFailed`] or [`ProviderEvent::SessionFailed`]
+//! in plain words, never a panic.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -212,6 +213,7 @@ impl SessionFactory for ClaudeFactory {
             cwd: PathBuf::from(&ctx.cwd),
             dead: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            resuming: ctx.resume_session_id.is_some(),
             exited: (Mutex::new(false), Condvar::new()),
         });
 
@@ -312,7 +314,7 @@ struct Turn {
 
 enum Pending {
     Tool { tool: String, input: Value, tool_use_id: String, suggestions: Vec<Value>, allow_remember: bool },
-    Question { control_id: String, input: Value, questions: Vec<(String, Vec<String>)>, answers: Vec<String>, tool_use_id: String },
+    Question { input: Value, questions: Vec<Question>, tool_use_id: String },
 }
 
 struct State {
@@ -381,6 +383,8 @@ struct Shared {
     cwd: PathBuf,
     dead: AtomicBool,
     closing: AtomicBool,
+    /// The session was started with `--resume`.
+    resuming: bool,
     exited: (Mutex<bool>, Condvar),
 }
 
@@ -592,35 +596,20 @@ fn respond(sh: &Shared, request_id: &RequestId, response: &RequestResponse) {
             };
             sh.respond_ok(request_id, body);
         }
-        Pending::Question { control_id, input, questions, mut answers, tool_use_id } => match response {
-            RequestResponse::Answers { answers: given } => {
-                answers.push(given.join(", "));
-                if answers.len() < questions.len() {
-                    // The next question opens under its own id; the CLI is still waiting for the first.
-                    let n = answers.len();
-                    let next = format!("{control_id}#{}", n + 1);
-                    let run = lock(&sh.st).run();
-                    let (question, options) = questions[n].clone();
-                    lock(&sh.st).pending.insert(next.clone(), Pending::Question { control_id: control_id.clone(), input, questions, answers, tool_use_id });
-                    match run {
-                        Some(run) => sh.emit(ProviderEvent::RequestOpened { run, request_id: next, request: RuntimeRequestKind::UserQuestion { question, options } }),
-                        None => {
-                            lock(&sh.st).pending.remove(&next);
-                            sh.respond_ok(&control_id, deny("The turn ended before the question was answered.", "", false));
-                        }
-                    }
-                    return;
-                }
+        Pending::Question { input, questions, tool_use_id } => match response {
+            RequestResponse::Answers { answers } => {
+                // The tool's answer is keyed by the question's text; several choices are joined.
                 let mut map = Map::new();
-                for ((q, _), a) in questions.iter().zip(answers.iter()) {
-                    map.insert(q.clone(), json!(a));
+                for q in &questions {
+                    let given = answers.get(&q.id).map(|a| a.join(", ")).unwrap_or_default();
+                    map.insert(q.question.clone(), json!(given));
                 }
                 let mut updated = input.as_object().cloned().unwrap_or_default();
                 updated.insert("answers".into(), Value::Object(map));
-                sh.respond_ok(&control_id, json!({"behavior": "allow", "updatedInput": Value::Object(updated), "toolUseID": tool_use_id}));
+                sh.respond_ok(request_id, json!({"behavior": "allow", "updatedInput": Value::Object(updated), "toolUseID": tool_use_id}));
             }
-            RequestResponse::Decision { decision: Decision::Cancel } => sh.respond_ok(&control_id, deny("User cancelled tool execution.", &tool_use_id, true)),
-            RequestResponse::Decision { .. } => sh.respond_ok(&control_id, deny("The user did not answer the question.", &tool_use_id, false)),
+            RequestResponse::Decision { decision: Decision::Cancel } => sh.respond_ok(request_id, deny("User cancelled tool execution.", &tool_use_id, true)),
+            RequestResponse::Decision { .. } => sh.respond_ok(request_id, deny("The user did not answer the question.", &tool_use_id, false)),
         },
     }
 }
@@ -694,14 +683,14 @@ fn read_loop(sh: Arc<Shared>, stdout: std::process::ChildStdout, mut child: Chil
             Err(e) => format!("its exit could not be read: {e}"),
         };
         let message = if said.is_empty() { format!("Claude Code stopped before it finished ({how}).") } else { format!("Claude Code stopped before it finished ({how}). It said: {said}") };
-        let runs: Vec<RunId> = {
+        let rejected = {
             let mut st = lock(&sh.st);
             st.pending.clear();
-            st.turns.drain(..).filter(|t| !t.failed).map(|t| t.run).collect()
+            st.turns.clear();
+            sh.resuming && st.session_id.is_none() && said.to_lowercase().contains("no conversation found")
         };
-        for run in runs {
-            sh.emit(ProviderEvent::RunFailed { run, message: message.clone() });
-        }
+        // A failure of the session itself; the orchestrator fails the run in progress, if any.
+        sh.emit(ProviderEvent::SessionFailed { message, resume_rejected: rejected });
         // The events channel closes with this thread's last handle: the orchestrator sees a gone session.
         *lock(&sh.tx) = None;
     }
@@ -741,8 +730,6 @@ fn handle_line(sh: &Shared, line: &str) {
         Some("control_cancel_request") => {
             if let Some(id) = v["request_id"].as_str() {
                 st.pending.remove(id);
-                let prefix = format!("{id}#");
-                st.pending.retain(|k, _| !k.starts_with(&prefix));
             }
         }
         _ => {
@@ -965,17 +952,21 @@ fn on_result(sh: &Shared, st: &mut State, v: &Value) {
         sh.emit(ProviderEvent::ItemCompleted { run: turn.run.clone(), item, status: tool_status, output: None });
     }
     let run = turn.run;
-    if failed {
+    if aborted {
+        sh.emit(ProviderEvent::RunInterrupted { run });
+    } else if failed {
         sh.emit(ProviderEvent::RunFailed { run, message: failure_words(v) });
     } else {
-        sh.emit(ProviderEvent::RunCompleted { run, usage: usage_of(&v["usage"]) });
+        let mut usage = usage_of(&v["usage"]);
+        usage.cost_usd = v["total_cost_usd"].as_f64();
+        sh.emit(ProviderEvent::RunCompleted { run, usage });
     }
 }
 
 fn usage_of(u: &Value) -> Usage {
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     // The API reports cached input apart from `input_tokens`; all of it was read by the model.
-    Usage { input_tokens: n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"), output_tokens: n("output_tokens") }
+    Usage::tokens(n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"), n("output_tokens"))
 }
 
 fn failure_words(v: &Value) -> String {
@@ -1027,12 +1018,12 @@ fn on_control_request(sh: &Shared, st: &mut State, v: &Value) {
 
     if tool == "AskUserQuestion" {
         let questions = questions_of(&input);
-        let Some((question, options)) = questions.first().cloned() else {
+        if questions.is_empty() {
             sh.respond_ok(&id, deny("The question had no content.", &tool_use_id, false));
             return;
-        };
-        st.pending.insert(id.clone(), Pending::Question { control_id: id.clone(), input, questions, answers: Vec::new(), tool_use_id });
-        sh.emit(ProviderEvent::RequestOpened { run, request_id: id, request: RuntimeRequestKind::UserQuestion { question, options } });
+        }
+        st.pending.insert(id.clone(), Pending::Question { input, questions: questions.clone(), tool_use_id });
+        sh.emit(ProviderEvent::RequestOpened { run, request_id: id, request: RuntimeRequestKind::UserQuestion { questions } });
         return;
     }
 
@@ -1059,18 +1050,27 @@ fn on_control_request(sh: &Shared, st: &mut State, v: &Value) {
     sh.emit(ProviderEvent::RequestOpened { run, request_id: id, request });
 }
 
-/// The questions of an `AskUserQuestion` input: `{questions:[{question, options:[{label}]}]}`.
-fn questions_of(input: &Value) -> Vec<(String, Vec<String>)> {
-    input["questions"]
-        .as_array()
-        .map(|qs| {
-            qs.iter()
-                .filter_map(|q| {
-                    let text = q["question"].as_str()?.to_string();
-                    let options = q["options"].as_array().map(|o| o.iter().filter_map(|o| o["label"].as_str().or_else(|| o.as_str()).map(String::from)).collect()).unwrap_or_default();
-                    Some((text, options))
+/// The questions of an `AskUserQuestion` input:
+/// `{questions:[{question, header, multiSelect, options:[{label, description}]}]}`, numbered `q1`...
+fn questions_of(input: &Value) -> Vec<Question> {
+    let list = input["questions"].as_array().cloned().unwrap_or_default();
+    list.iter()
+        .filter_map(|q| {
+            let text = q["question"].as_str()?.to_string();
+            let options = q["options"]
+                .as_array()
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|o| {
+                            let label = o["label"].as_str().or_else(|| o.as_str())?.to_string();
+                            Some(QuestionOption { label, description: o["description"].as_str().unwrap_or("").to_string() })
+                        })
+                        .collect()
                 })
-                .collect()
+                .unwrap_or_default();
+            Some((text, q["header"].as_str().unwrap_or("").to_string(), q["multiSelect"].as_bool().or_else(|| q["multi_select"].as_bool()).unwrap_or(false), options))
         })
-        .unwrap_or_default()
+        .enumerate()
+        .map(|(i, (question, header, multi_select, options))| Question { id: format!("q{}", i + 1), header, question, options, multi_select })
+        .collect()
 }

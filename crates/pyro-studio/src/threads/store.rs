@@ -64,6 +64,7 @@ pub fn needs_sync(event: &Event) -> bool {
             | Event::RunCompleted { .. }
             | Event::RunFailed { .. }
             | Event::RunInterrupted { .. }
+            | Event::SessionFailed { .. }
             | Event::ProviderSessionStarted { .. }
             | Event::RuntimeRequestResolved { .. }
             | Event::RolledBack { .. }

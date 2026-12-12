@@ -5,6 +5,8 @@
 //! forward compatible: a type this build does not know reads as [`Event::Unknown`] and is
 //! counted, not an error.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub type ThreadId = String;
@@ -86,16 +88,116 @@ pub enum Decision {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RequestResponse {
     Decision { decision: Decision },
-    Answers { answers: Vec<String> },
+    /// The answers by question id: one entry per question, several values for a multi-select
+    /// question. Logs from before questions had ids hold a plain list; it reads as `q1`, `q2`, ...
+    Answers {
+        #[serde(deserialize_with = "answers_by_id")]
+        answers: BTreeMap<String, Vec<String>>,
+    },
+}
+
+impl RequestResponse {
+    /// One answer to a single question with id `q1` (what most callers and tests mean).
+    pub fn answer(text: impl Into<String>) -> RequestResponse {
+        RequestResponse::Answers { answers: BTreeMap::from([("q1".to_string(), vec![text.into()])]) }
+    }
+}
+
+fn answers_by_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        ById(BTreeMap<String, Vec<String>>),
+        Legacy(Vec<String>),
+    }
+    Ok(match Shape::deserialize(d)? {
+        Shape::ById(m) => m,
+        Shape::Legacy(list) => list.into_iter().enumerate().map(|(i, a)| (format!("q{}", i + 1), vec![a])).collect(),
+    })
+}
+
+/// One choice of a question.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// One question of a [`RuntimeRequestKind::UserQuestion`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: String,
+    /// A short heading ("Library"); may be empty.
+    #[serde(default)]
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", from = "RawRequestKind")]
 pub enum RuntimeRequestKind {
     CommandApproval { command: String },
     FileChangeApproval { path: String, summary: String },
     Permission { what: String },
-    UserQuestion { question: String, options: Vec<String> },
+    /// One or more questions asked together; answered together.
+    UserQuestion { questions: Vec<Question> },
+}
+
+/// The stored shape, which also reads the single-question form older logs hold.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RawRequestKind {
+    CommandApproval { command: String },
+    FileChangeApproval { path: String, summary: String },
+    Permission { what: String },
+    UserQuestion {
+        #[serde(default)]
+        questions: Vec<Question>,
+        #[serde(default)]
+        question: Option<String>,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+}
+
+impl From<RawRequestKind> for RuntimeRequestKind {
+    fn from(raw: RawRequestKind) -> Self {
+        match raw {
+            RawRequestKind::CommandApproval { command } => RuntimeRequestKind::CommandApproval { command },
+            RawRequestKind::FileChangeApproval { path, summary } => RuntimeRequestKind::FileChangeApproval { path, summary },
+            RawRequestKind::Permission { what } => RuntimeRequestKind::Permission { what },
+            RawRequestKind::UserQuestion { mut questions, question, options } => {
+                if questions.is_empty() {
+                    if let Some(question) = question {
+                        questions.push(Question { id: "q1".into(), question, options: options.into_iter().map(|label| QuestionOption { label, description: String::new() }).collect(), ..Default::default() });
+                    }
+                }
+                RuntimeRequestKind::UserQuestion { questions }
+            }
+        }
+    }
+}
+
+impl RuntimeRequestKind {
+    /// A single question with free options, id `q1`.
+    pub fn question(text: impl Into<String>, options: &[&str]) -> RuntimeRequestKind {
+        RuntimeRequestKind::UserQuestion { questions: vec![Question { id: "q1".into(), question: text.into(), options: options.iter().map(|l| QuestionOption { label: (*l).into(), description: String::new() }).collect(), ..Default::default() }] }
+    }
+
+    /// One line for a list: what is being asked.
+    pub fn summary(&self) -> String {
+        match self {
+            RuntimeRequestKind::CommandApproval { command } => format!("Run: {command}"),
+            RuntimeRequestKind::FileChangeApproval { path, summary } => if summary.is_empty() { format!("Change {path}") } else { format!("Change {path}: {}", summary.lines().next().unwrap_or("")) },
+            RuntimeRequestKind::Permission { what } => what.clone(),
+            RuntimeRequestKind::UserQuestion { questions } => questions.first().map(|q| q.question.clone()).unwrap_or_default(),
+        }
+    }
 }
 
 impl RuntimeRequestKind {
@@ -128,6 +230,10 @@ pub enum ItemKind {
     FileChange { path: String, summary: String },
     Subagent { name: String },
     Error { message: String },
+    /// The agent's plan; the text may grow with deltas.
+    Plan { text: String },
+    /// A small informational line (a refused steer, ...).
+    Notice { text: String },
 }
 
 /// ... and what it has become (projection).
@@ -142,6 +248,8 @@ pub enum ItemBody {
     Subagent { name: String, status: ItemStatus, items: Vec<Item> },
     Request { request_id: RequestId, request: RuntimeRequestKind, response: Option<RequestResponse>, auto: bool },
     Error { message: String },
+    Plan { text: String, done: bool },
+    Notice { text: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,10 +259,24 @@ pub struct Item {
     pub body: ItemBody,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// What the run cost, when the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Tokens in the conversation's context window, and the window's size, when the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<u64>,
+}
+
+impl Usage {
+    pub fn tokens(input_tokens: u64, output_tokens: u64) -> Usage {
+        Usage { input_tokens, output_tokens, ..Default::default() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +284,8 @@ pub struct Usage {
 pub enum InterruptReason {
     User,
     Restart,
+    /// The agent cancelled the run itself.
+    Agent,
 }
 
 /// The stored facts.
@@ -190,6 +314,14 @@ pub enum Event {
     Renamed { title: String },
     Archived { archived: bool },
     RolledBack { checkpoint: u32, run: RunId },
+    /// The provider session failed outside any run (could not start, died while idle) or took
+    /// a run down with it. `resume_rejected`: the provider would not continue the earlier
+    /// conversation, so its id is forgotten.
+    SessionFailed {
+        message: String,
+        #[serde(default)]
+        resume_rejected: bool,
+    },
     ThreadDeleted,
     /// An event type a newer build wrote.
     #[serde(other)]
@@ -280,6 +412,9 @@ pub struct ThreadProjection {
     pub checkpoints: Vec<CheckpointInfo>,
     /// Kinds of request the person accepted "for the session"; they are accepted without asking.
     pub grants: Vec<String>,
+    /// The provider session failed and has not been restarted (the thread shows as failed).
+    #[serde(default)]
+    pub session_failed: bool,
     /// The provider's own id for the conversation, to resume it after a restart.
     pub provider_session_id: Option<String>,
     pub last_seq: Sequence,

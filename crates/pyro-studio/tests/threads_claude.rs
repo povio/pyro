@@ -185,7 +185,7 @@ impl Sess {
     }
 
     fn until_end(&self) -> Vec<ProviderEvent> {
-        self.until(|e| matches!(e, ProviderEvent::RunCompleted { .. } | ProviderEvent::RunFailed { .. }))
+        self.until(|e| matches!(e, ProviderEvent::RunCompleted { .. } | ProviderEvent::RunFailed { .. } | ProviderEvent::RunInterrupted { .. } | ProviderEvent::SessionFailed { .. }))
     }
 
     fn until_request(&self) -> (Vec<ProviderEvent>, RequestId, RuntimeRequestKind) {
@@ -299,7 +299,7 @@ fn run(s: &str) -> RunId {
 }
 
 fn is_failed(e: &ProviderEvent) -> bool {
-    matches!(e, ProviderEvent::RunFailed { .. })
+    matches!(e, ProviderEvent::RunFailed { .. } | ProviderEvent::SessionFailed { .. })
 }
 
 // ---- tests ------------------------------------------------------------------------------------
@@ -405,7 +405,7 @@ fn text_arrives_as_started_deltas_completed_then_the_run_ends_with_usage() {
             ProviderEvent::ItemDelta { run: run("run-1"), item: "m1:0".into(), text: "lo".into() },
             ProviderEvent::ItemCompleted { run: run("run-1"), item: "m1:0".into(), status: ItemStatus::Completed, output: None },
             // 6 input + 30 cache written + 60 cache read; 9 output (sdk.d.ts:6700 usage is per turn)
-            ProviderEvent::RunCompleted { run: run("run-1"), usage: Usage { input_tokens: 96, output_tokens: 9 } },
+            ProviderEvent::RunCompleted { run: run("run-1"), usage: Usage { cost_usd: Some(0.01), ..Usage::tokens(96, 9) } },
         ]
     );
     // The user message went out in the SDK's shape (client.py:186-192) with a uuid the result echoes.
@@ -607,7 +607,7 @@ fn can_use_tool_cancel_denies_and_interrupts() {
     assert_eq!(answer["response"]["behavior"], "deny");
     assert_eq!(answer["response"]["interrupt"], true);
     assert_eq!(answer["response"]["message"], "User cancelled tool execution.");
-    assert!(matches!(s.until_end().last(), Some(ProviderEvent::RunCompleted { .. })));
+    assert!(matches!(s.until_end().last(), Some(ProviderEvent::RunInterrupted { .. })));
 }
 
 #[test]
@@ -642,14 +642,19 @@ fn ask_user_question_is_answered_through_updated_input() {
     let f = Fake::new(json!({"turns": [[ask("q1", can_use_tool("AskUserQuestion", input.clone()), vec![], vec![]), result_ok()]]}));
     let mut s = f.start();
     s.turn("run-1", "go");
+    // Both questions arrive together, under the one request id the CLI gave.
     let (_, id, kind) = s.until_request();
-    assert_eq!((id.as_str(), &kind), ("q1", &RuntimeRequestKind::UserQuestion { question: "Which colour?".into(), options: vec!["Red".into(), "Blue".into()] }));
-    s.session.respond(&id, &RequestResponse::Answers { answers: vec!["Blue".into()] });
-    // The second question opens under its own id; the CLI still waits.
-    let (_, id, kind) = s.until_request();
-    assert_eq!((id.as_str(), &kind), ("q1#2", &RuntimeRequestKind::UserQuestion { question: "Which sizes?".into(), options: vec!["S".into(), "M".into()] }));
+    let RuntimeRequestKind::UserQuestion { questions } = &kind else { panic!("{kind:?}") };
+    assert_eq!(id, "q1");
+    assert_eq!(
+        questions,
+        &vec![
+            Question { id: "q1".into(), header: "Colour".into(), question: "Which colour?".into(), options: vec![QuestionOption { label: "Red".into(), description: "".into() }, QuestionOption { label: "Blue".into(), description: "".into() }], multi_select: false },
+            Question { id: "q2".into(), header: "Size".into(), question: "Which sizes?".into(), options: vec![QuestionOption { label: "S".into(), description: "".into() }, QuestionOption { label: "M".into(), description: "".into() }], multi_select: true },
+        ]
+    );
     assert!(f.answers().is_empty());
-    s.session.respond(&id, &RequestResponse::Answers { answers: vec!["S".into(), "M".into()] });
+    s.session.respond(&id, &RequestResponse::Answers { answers: [("q1".to_string(), vec!["Blue".to_string()]), ("q2".to_string(), vec!["S".to_string(), "M".to_string()])].into() });
     s.until_end();
     let answer = f.wait_answer("q1");
     assert_eq!(answer["response"]["behavior"], "allow");
@@ -696,9 +701,9 @@ fn interrupt_sends_the_control_request_and_the_aborted_result_ends_the_run() {
     s.until(|e| matches!(e, ProviderEvent::ItemDelta { .. }));
     s.session.interrupt();
     let evs = s.until_end();
-    // The open item is closed, then the run ends (a stopped turn is not a failure).
+    // The open item is closed, then the run ends as interrupted (a stopped turn is not a failure).
     assert!(matches!(&evs[0], ProviderEvent::ItemCompleted { run, .. } if run == "run-1"), "{evs:?}");
-    assert!(matches!(evs.last(), Some(ProviderEvent::RunCompleted { run, .. }) if run == "run-1"), "{evs:?}");
+    assert!(matches!(evs.last(), Some(ProviderEvent::RunInterrupted { run }) if run == "run-1"), "{evs:?}");
     assert_eq!(f.control_requests("interrupt").len(), 1);
     // The session is still usable and the next result belongs to the next run.
     s.turn("run-2", "again");
@@ -723,8 +728,8 @@ fn a_late_result_of_an_interrupted_run_is_not_taken_for_the_next_one() {
     s.session.interrupt();
     s.turn("run-2", "next");
     let evs = s.until(|e| matches!(e, ProviderEvent::RunCompleted { run, .. } if run == "run-2"));
-    let ends: Vec<&ProviderEvent> = evs.iter().filter(|e| matches!(e, ProviderEvent::RunCompleted { .. })).collect();
-    assert!(matches!(ends[0], ProviderEvent::RunCompleted { run, .. } if run == "run-1"), "{evs:?}");
+    let ends: Vec<&ProviderEvent> = evs.iter().filter(|e| matches!(e, ProviderEvent::RunCompleted { .. } | ProviderEvent::RunInterrupted { .. })).collect();
+    assert!(matches!(ends[0], ProviderEvent::RunInterrupted { run } if run == "run-1"), "{evs:?}");
     assert!(evs.iter().any(|e| matches!(e, ProviderEvent::ItemDelta { run, text, .. } if run == "run-2" && text == "second")));
 }
 
@@ -821,15 +826,25 @@ fn the_process_dying_mid_turn_fails_the_run_and_closes_the_session() {
     s.turn("run-1", "go");
     let evs = s.until(is_failed);
     match evs.last().unwrap() {
-        ProviderEvent::RunFailed { run, message } => {
-            assert_eq!(run, "run-1");
+        // The session itself died; the orchestrator turns this into the run's failure.
+        ProviderEvent::SessionFailed { message, resume_rejected } => {
+            assert!(!resume_rejected);
             assert!(message.contains("exit status 3") && message.contains("not signed in"), "{message}");
         }
-        _ => unreachable!(),
+        other => panic!("{other:?}"),
     }
     assert!(s.closed(), "the events channel stays open after the process died");
     assert!(s.session.send_turn(&run("run-2"), "again").is_err());
     assert!(s.session.steer("x").is_err());
+}
+
+#[test]
+fn a_refused_resume_is_reported_as_one() {
+    let f = Fake::new(json!({"init_on": "never", "turns": [[{"stderr": "No conversation found with session ID: OLD-1"}, {"exit": 1}]]}));
+    let mut s = f.start_with(SessionContext { resume_session_id: Some("OLD-1".into()), ..f.ctx() });
+    s.turn("run-1", "go");
+    let evs = s.until(is_failed);
+    assert!(matches!(evs.last(), Some(ProviderEvent::SessionFailed { resume_rejected: true, .. })), "{evs:?}");
 }
 
 #[test]
@@ -959,7 +974,7 @@ fn orchestrator_send_stream_complete_and_remember_the_session() {
     send(&o, "m1", "hi there");
     let p = idle(&o, 1);
     assert_eq!(p.runs[0].status, RunStatus::Completed);
-    assert_eq!(p.runs[0].usage, Some(Usage { input_tokens: 96, output_tokens: 9 }));
+    assert_eq!(p.runs[0].usage, Some(Usage { cost_usd: Some(0.01), ..Usage::tokens(96, 9) }));
     assert_eq!(p.provider_session_id.as_deref(), Some("SESS-9"));
     let texts: Vec<String> = p.items.iter().filter_map(|i| if let ItemBody::AssistantText { text, .. } = &i.body { Some(text.clone()) } else { None }).collect();
     assert_eq!(texts, vec!["Hello"]);

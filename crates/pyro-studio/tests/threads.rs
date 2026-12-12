@@ -102,7 +102,7 @@ fn create_send_stream_complete() {
     assert_eq!(texts(&p), vec!["Hello there"]);
     assert_eq!(p.items[0].body, ItemBody::UserMessage { text: "text of m1".into(), steer: false });
     assert_eq!(p.runs[0].status, RunStatus::Completed);
-    assert_eq!(p.runs[0].usage, Some(Usage { input_tokens: 3, output_tokens: 4 }));
+    assert_eq!(p.runs[0].usage, Some(Usage::tokens(3, 4)));
     assert_eq!(p.title, "text of m1");
     assert!(p.provider_session_id.as_deref().is_some_and(|s| s.starts_with("fake-session-")));
     let r = fake.record();
@@ -305,11 +305,127 @@ fn a_question_takes_answers_not_a_decision() {
     send(&o, "t1", "m1").unwrap();
     let p = wait(&o, "t1", "question", |p| p.status == ThreadStatus::WaitingForUser);
     assert!(cmd(&o, "t1", "bad", Command::RespondToRequest { request_id: pending_id(&p), response: accept() }).unwrap_err().message.contains("question"));
-    let answers = RequestResponse::Answers { answers: vec!["blue".into()] };
+    let answers = RequestResponse::answer("blue");
     cmd(&o, "t1", "good", Command::RespondToRequest { request_id: pending_id(&p), response: answers.clone() }).unwrap();
     let p = idle(&o, "t1");
     assert_eq!(fake.record().responses, vec![("run-1-r1".to_string(), answers)]);
     assert_eq!(texts(&p), vec!["thanks"]);
+}
+
+#[test]
+fn several_questions_are_answered_together_by_id() {
+    let t = Temp::new();
+    let fake = scenario(
+        r#"{"turns":[[{"step":"request","request":{"type":"user_question","questions":[
+            {"id":"lib","header":"Library","question":"Which library?","options":[{"label":"React","description":"components"},{"label":"Vue"}]},
+            {"id":"extras","question":"Which extras?","multi_select":true,"options":[{"label":"Router"},{"label":"Store"}]}]}},{"step":"text","chunks":["ok"]}]]}"#,
+    );
+    let o = open(&t.0, &fake);
+    create(&o, "t1", &t.0, RuntimeMode::FullAccess);
+    send(&o, "t1", "m1").unwrap();
+    let p = wait(&o, "t1", "questions", |p| p.status == ThreadStatus::WaitingForUser);
+    let RuntimeRequestKind::UserQuestion { questions } = &p.pending[0].request else { panic!("{:?}", p.pending) };
+    assert_eq!(questions.len(), 2);
+    assert!(questions[1].multi_select && questions[0].options[0].description == "components");
+    let respond = |id: &str, answers: &[(&str, &[&str])]| {
+        let answers = answers.iter().map(|(k, v)| (k.to_string(), v.iter().map(|x| x.to_string()).collect())).collect();
+        cmd(&o, "t1", id, Command::RespondToRequest { request_id: pending_id(&p), response: RequestResponse::Answers { answers } })
+    };
+    assert!(respond("a", &[("lib", &["React"])]).unwrap_err().message.contains("every question"));
+    assert!(respond("b", &[("lib", &["React"]), ("nope", &["x"])]).unwrap_err().message.contains("do not match"));
+    respond("c", &[("lib", &["React"]), ("extras", &["Router", "Store"])]).unwrap();
+    idle(&o, "t1");
+    let sent = &fake.record().responses[0].1;
+    assert_eq!(sent, &RequestResponse::Answers { answers: [("lib".to_string(), vec!["React".to_string()]), ("extras".to_string(), vec!["Router".to_string(), "Store".to_string()])].into() });
+}
+
+#[test]
+fn an_agent_side_cancel_marks_the_run_interrupted_and_keeps_the_queue() {
+    let t = Temp::new();
+    let fake = scenario(r#"{"turns":[[{"step":"text","chunks":["start"]},{"step":"interrupted"}]]}"#);
+    let o = open(&t.0, &fake);
+    create(&o, "t1", &t.0, RuntimeMode::Auto);
+    cmd(&o, "t1", "q", Command::QueueMessage { message_id: "queued".into(), text: "later".into() }).unwrap();
+    send(&o, "t1", "m1").unwrap();
+    let p = wait(&o, "t1", "interrupted", |p| p.runs.first().is_some_and(|r| r.status == RunStatus::Interrupted));
+    assert_eq!(p.status, ThreadStatus::Idle);
+    assert!(p.items.iter().all(|i| !matches!(i.body, ItemBody::Error { .. })), "not an error");
+    assert!(o.events_after("t1", 0).iter().any(|s| matches!(s.event, Event::RunInterrupted { reason: InterruptReason::Agent, .. })));
+}
+
+#[test]
+fn plans_and_notices_are_items_of_their_own() {
+    let t = Temp::new();
+    let fake = scenario(r#"{"turns":[[{"step":"plan","chunks":["1. read\n","2. write"]},{"step":"notice","text":"Heads up"},{"step":"text","chunks":["done"]}]]}"#);
+    let o = open(&t.0, &fake);
+    create(&o, "t1", &t.0, RuntimeMode::Auto);
+    send(&o, "t1", "m1").unwrap();
+    let p = idle(&o, "t1");
+    assert!(p.items.iter().any(|i| i.body == ItemBody::Plan { text: "1. read\n2. write".into(), done: true }), "{:?}", p.items);
+    assert!(p.items.iter().any(|i| i.body == ItemBody::Notice { text: "Heads up".into() }));
+}
+
+#[test]
+fn a_session_that_fails_to_start_is_recorded_and_a_refused_resume_forgets_the_old_conversation() {
+    let t = Temp::new();
+    let ok = scenario(HELLO);
+    let o = open(&t.0, &ok);
+    create(&o, "t1", &t.0, RuntimeMode::Auto);
+    send(&o, "t1", "m1").unwrap();
+    let p = idle(&o, "t1");
+    let session = p.provider_session_id.clone().expect("the provider's id is kept");
+    drop(o);
+
+    // A start that fails for some other reason keeps the id for the next try.
+    let fake = scenario(r#"{"turns":[[{"step":"text","chunks":["back"]}]],"start_failures":[{"message":"the program crashed"},{"message":"no such conversation","resume_rejected":true}]}"#);
+    let o = open(&t.0, &fake);
+    send(&o, "t1", "m2").unwrap();
+    let p = wait(&o, "t1", "failed", |p| p.status == ThreadStatus::Failed);
+    assert!(p.runs[1].error.as_deref().unwrap().contains("could not start: the program crashed"), "{:?}", p.runs[1].error);
+    assert_eq!(p.provider_session_id.as_deref(), Some(session.as_str()));
+    assert!(p.items.iter().any(|i| matches!(&i.body, ItemBody::Error { message } if message.contains("the program crashed"))));
+    // The session was dropped: the next send starts a new one (with the same resume id) and it is refused.
+    send(&o, "t1", "m3").unwrap();
+    let p = wait(&o, "t1", "refused", |p| p.runs.len() == 3 && p.status == ThreadStatus::Failed && p.provider_session_id.is_none());
+    assert!(p.items.iter().any(|i| matches!(&i.body, ItemBody::Notice { text } if text.contains("could not be continued"))), "{:?}", p.items);
+    assert_eq!(fake.record().starts.iter().map(|c| c.resume_session_id.clone()).collect::<Vec<_>>(), vec![Some(session.clone()), Some(session)]);
+    // And the one after that is a fresh conversation.
+    send(&o, "t1", "m4").unwrap();
+    let p = wait(&o, "t1", "fresh", |p| p.runs.len() == 4 && p.status == ThreadStatus::Idle);
+    assert_eq!(fake.record().starts[2].resume_session_id, None);
+    assert!(p.provider_session_id.is_some());
+    // The log replays to the same thing.
+    assert_eq!(replay("t1", &o.events_after("t1", 0)), p);
+}
+
+#[test]
+fn logs_written_before_the_contract_changes_still_load() {
+    let t = Temp::new();
+    let dir = t.0.join("data/threads/old");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The shapes the first build wrote: a single-question request with plain option names, answers as a
+    // list, usage with two numbers, a plan as a tool, and no `session_failed` or `agent` anywhere.
+    let lines = [
+        r#"{"seq":1,"at":1,"event":{"type":"thread_created","workspace":"w","cwd":"/tmp","provider":"fake","title":null,"model":null,"effort":null,"mode":"approval_required"}}"#,
+        r#"{"seq":2,"at":2,"event":{"type":"run_started","run":"run-1","message_id":"m1"}}"#,
+        r#"{"seq":3,"at":3,"event":{"type":"user_message","message_id":"m1","text":"hi","run":"run-1","steer":false}}"#,
+        r#"{"seq":4,"at":4,"event":{"type":"item_started","run":"run-1","item":"i1","parent":null,"kind":{"type":"tool_call","name":"plan","input":"[ ] a"}}}"#,
+        r#"{"seq":5,"at":5,"event":{"type":"runtime_request_opened","run":"run-1","request_id":"r1","request":{"type":"user_question","question":"Which one?","options":["A","B"]}}}"#,
+        r#"{"seq":6,"at":6,"event":{"type":"runtime_request_resolved","request_id":"r1","response":{"type":"answers","answers":["B"]},"auto":false}}"#,
+        r#"{"seq":7,"at":7,"event":{"type":"run_completed","run":"run-1","usage":{"input_tokens":5,"output_tokens":6}}}"#,
+    ];
+    std::fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+    let o = open(&t.0, &scenario(HELLO));
+    let p = o.projection("old").expect("the old thread loads");
+    assert_eq!(p.skipped_events, 0);
+    assert_eq!(p.runs[0].status, RunStatus::Completed);
+    assert_eq!(p.runs[0].usage, Some(Usage::tokens(5, 6)));
+    let Some(ItemBody::Request { request, response, .. }) = p.items.iter().find_map(|i| if let b @ ItemBody::Request { .. } = &i.body { Some(b.clone()) } else { None }) else { panic!("no request item") };
+    assert_eq!(request, RuntimeRequestKind::question("Which one?", &["A", "B"]));
+    assert_eq!(response, Some(RequestResponse::answer("B")));
+    // It can be sent to as before.
+    send(&o, "old", "m2").unwrap();
+    idle(&o, "old");
 }
 
 #[test]

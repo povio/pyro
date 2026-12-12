@@ -9,14 +9,21 @@
 //!   {"step": "tool", "name": "Read", "input": "a.txt", "output": "..."},
 //!   {"step": "request", "request": {"type": "command_approval", "command": "ls"}},
 //!   {"step": "hold"},
+//!   {"step": "write_file", "path": "a.txt", "content": "new\n"},
 //!   {"step": "finish", "input_tokens": 10, "output_tokens": 5}
-//! ]], "repeat_last": true}
+//! ]], "repeat_last": true, "start_failures": [{"message": "no such program"}]}
 //! ```
 //!
 //! `hold` blocks until [`FakeProvider::release`], a steer or an interrupt (an interrupt ends the
 //! turn without another event, a steer or release goes on). `request` blocks until the answer
 //! comes (or an interrupt). Every wait gives up after 20 seconds with a failed run, so a broken
 //! test cannot hang. A turn that ends without `finish` or `fail` finishes by itself.
+//!
+//! Other steps: `plan` (chunks), `notice` (text), `write_file` (writes `content` to `path`
+//! under the session's folder, then shows a file change), `interrupted` (the agent cancels
+//! the run), `session_fail` (the session dies with `message`; `resume_rejected` optional).
+//! `start_failures` makes the first sessions fail to start (a `SessionFailed` and nothing else),
+//! one entry per start.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -45,6 +52,18 @@ pub enum Step {
         fail: bool,
     },
     FileChange { path: String, summary: String },
+    Plan { chunks: Vec<String> },
+    Notice { text: String },
+    /// Writes `content` to `path` (relative to the session's folder), then shows the change.
+    WriteFile { path: String, content: String },
+    /// The agent cancels the run.
+    Interrupted,
+    /// The session dies.
+    SessionFail {
+        message: String,
+        #[serde(default)]
+        resume_rejected: bool,
+    },
     Request {
         request: RuntimeRequestKind,
         /// End the turn when the answer is a decline or cancel.
@@ -59,7 +78,21 @@ pub enum Step {
         input_tokens: u64,
         #[serde(default)]
         output_tokens: u64,
+        #[serde(default)]
+        cost_usd: Option<f64>,
+        #[serde(default)]
+        context_used: Option<u64>,
+        #[serde(default)]
+        context_size: Option<u64>,
     },
+}
+
+/// A session start that fails.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StartFailure {
+    pub message: String,
+    #[serde(default)]
+    pub resume_rejected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -68,6 +101,9 @@ pub struct Scenario {
     /// Turns after the last scripted one repeat it (otherwise they answer "ok").
     #[serde(default)]
     pub repeat_last: bool,
+    /// The first sessions to start fail with these, in order.
+    #[serde(default)]
+    pub start_failures: Vec<StartFailure>,
 }
 
 /// What the fake was asked, for assertions.
@@ -99,11 +135,12 @@ pub struct FakeProvider {
     next_turn: Arc<Mutex<usize>>,
     sessions: Arc<Mutex<Vec<Sender<Control>>>>,
     start_error: Arc<Mutex<Option<String>>>,
+    starts_seen: Arc<Mutex<usize>>,
 }
 
 impl FakeProvider {
     pub fn new(scenario: Scenario) -> FakeProvider {
-        FakeProvider { scenario: Arc::new(scenario), record: Default::default(), next_turn: Default::default(), sessions: Default::default(), start_error: Default::default() }
+        FakeProvider { scenario: Arc::new(scenario), record: Default::default(), next_turn: Default::default(), sessions: Default::default(), start_error: Default::default(), starts_seen: Default::default() }
     }
 
     pub fn from_json(json: &str) -> Result<FakeProvider, String> {
@@ -144,15 +181,27 @@ impl SessionFactory for FakeProvider {
         if let Some(e) = self.start_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Err(e);
         }
+        let failure = {
+            let mut n = self.starts_seen.lock().unwrap_or_else(|e| e.into_inner());
+            let i = *n;
+            *n += 1;
+            self.scenario.start_failures.get(i).cloned()
+        };
         let session_id = ctx.resume_session_id.clone().unwrap_or_else(|| format!("fake-session-{}", SESSION_NUMBER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        let cwd = ctx.cwd.clone();
         self.record.lock().unwrap_or_else(|e| e.into_inner()).starts.push(ctx);
         let (ev_tx, ev_rx) = mpsc::channel();
         let (ctl_tx, ctl_rx) = mpsc::channel();
+        if let Some(f) = failure {
+            let _ = ev_tx.send(ProviderEvent::SessionFailed { message: f.message, resume_rejected: f.resume_rejected });
+            drop(ev_tx);
+            return Ok(SessionHandle { session: Box::new(FakeSession { ctl: ctl_tx, record: self.record.clone(), join: None, _idle: Some(ctl_rx) }), events: ev_rx });
+        }
         let _ = ev_tx.send(ProviderEvent::SessionStarted { session_id });
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).push(ctl_tx.clone());
         let provider = self.clone();
-        let join = std::thread::Builder::new().name("fake-provider".into()).spawn(move || worker(provider, ctl_rx, ev_tx)).map_err(|e| e.to_string())?;
-        Ok(SessionHandle { session: Box::new(FakeSession { ctl: ctl_tx, record: self.record.clone(), join: Some(join) }), events: ev_rx })
+        let join = std::thread::Builder::new().name("fake-provider".into()).spawn(move || worker(provider, cwd, ctl_rx, ev_tx)).map_err(|e| e.to_string())?;
+        Ok(SessionHandle { session: Box::new(FakeSession { ctl: ctl_tx, record: self.record.clone(), join: Some(join), _idle: None }), events: ev_rx })
     }
 }
 
@@ -160,6 +209,8 @@ struct FakeSession {
     ctl: Sender<Control>,
     record: Arc<Mutex<FakeRecord>>,
     join: Option<JoinHandle<()>>,
+    /// A session that failed to start keeps its control channel open, as a real one's pipe is.
+    _idle: Option<Receiver<Control>>,
 }
 
 impl FakeSession {
@@ -219,6 +270,7 @@ enum Flow {
 }
 
 struct Turn<'a> {
+    cwd: String,
     run: RunId,
     rx: &'a Receiver<Control>,
     tx: &'a Sender<ProviderEvent>,
@@ -279,6 +331,39 @@ impl Turn<'_> {
                     self.start(parent, ItemKind::FileChange { path: path.clone(), summary: summary.clone() });
                     Flow::Go
                 }
+                Step::Plan { chunks } => {
+                    let item = self.start(parent, ItemKind::Plan { text: String::new() });
+                    for c in chunks {
+                        self.emit(ProviderEvent::ItemDelta { run: self.run.clone(), item: item.clone(), text: c.clone() });
+                    }
+                    self.finish_item(&item, ItemStatus::Completed, None);
+                    Flow::Go
+                }
+                Step::Notice { text } => {
+                    self.emit(ProviderEvent::Notice { run: Some(self.run.clone()), text: text.clone() });
+                    Flow::Go
+                }
+                Step::WriteFile { path, content } => {
+                    let target = std::path::Path::new(&self.cwd).join(path);
+                    if let Some(dir) = target.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    match std::fs::write(&target, content) {
+                        Ok(()) => {
+                            self.start(parent, ItemKind::FileChange { path: path.clone(), summary: format!("wrote {} bytes", content.len()) });
+                            Flow::Go
+                        }
+                        Err(e) => return self.fail(&format!("The fake provider could not write {path}: {e}")),
+                    }
+                }
+                Step::Interrupted => {
+                    self.emit(ProviderEvent::RunInterrupted { run: self.run.clone() });
+                    return Flow::Stop;
+                }
+                Step::SessionFail { message, resume_rejected } => {
+                    self.emit(ProviderEvent::SessionFailed { message: message.clone(), resume_rejected: *resume_rejected });
+                    return Flow::Exit;
+                }
                 Step::Subagent { name, steps } => {
                     let item = self.start(parent, ItemKind::Subagent { name: name.clone() });
                     let flow = self.steps(steps, &Some(item.clone()));
@@ -288,8 +373,8 @@ impl Turn<'_> {
                 Step::Request { request, stop_on_decline } => self.request(request, *stop_on_decline),
                 Step::Hold => self.wait(|c| matches!(c, Control::Release | Control::Steer)),
                 Step::Fail { message } => return self.fail(message),
-                Step::Finish { input_tokens, output_tokens } => {
-                    self.emit(ProviderEvent::RunCompleted { run: self.run.clone(), usage: Usage { input_tokens: *input_tokens, output_tokens: *output_tokens } });
+                Step::Finish { input_tokens, output_tokens, cost_usd, context_used, context_size } => {
+                    self.emit(ProviderEvent::RunCompleted { run: self.run.clone(), usage: Usage { input_tokens: *input_tokens, output_tokens: *output_tokens, cost_usd: *cost_usd, context_used: *context_used, context_size: *context_size } });
                     return Flow::Stop;
                 }
             };
@@ -338,12 +423,12 @@ impl Turn<'_> {
     }
 }
 
-fn worker(provider: FakeProvider, rx: Receiver<Control>, tx: Sender<ProviderEvent>) {
+fn worker(provider: FakeProvider, cwd: String, rx: Receiver<Control>, tx: Sender<ProviderEvent>) {
     while let Ok(msg) = rx.recv() {
         match msg {
             Control::Turn(run, _text) => {
                 let script = provider.script_for_next_turn();
-                let mut turn = Turn { run: run.clone(), rx: &rx, tx: &tx, items: 0, requests: 0 };
+                let mut turn = Turn { cwd: cwd.clone(), run: run.clone(), rx: &rx, tx: &tx, items: 0, requests: 0 };
                 match turn.steps(&script, &None) {
                     Flow::Go => turn.emit(ProviderEvent::RunCompleted { run, usage: Usage::default() }),
                     Flow::Stop => {}
@@ -383,7 +468,7 @@ mod tests {
         h.session.send_turn(&"run-1".into(), "hi").unwrap();
         let events = drain_until_end(&h);
         assert!(matches!(events[0], ProviderEvent::SessionStarted { .. }));
-        assert!(matches!(events.last(), Some(ProviderEvent::RunCompleted { usage: Usage { input_tokens: 3, output_tokens: 4 }, .. })));
+        assert!(matches!(events.last(), Some(ProviderEvent::RunCompleted { usage: Usage { input_tokens: 3, output_tokens: 4, .. }, .. })));
         assert_eq!(events.iter().filter(|e| matches!(e, ProviderEvent::ItemDelta { .. })).count(), 2);
         h.session.shutdown();
         assert_eq!(f.record().shutdowns, 1);

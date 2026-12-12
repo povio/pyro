@@ -6,7 +6,9 @@
 //! run completes.
 //!
 //! One mutex guards all threads. Session methods return quickly by contract, so they are
-//! called with it held; git (checkpoints) runs under it too, once per run start.
+//! called with it held. The checkpoint's git work (once per run start) is not: it runs on its
+//! own short thread, and the turn goes to the session when it is done. A rollback's restore
+//! still runs under the lock (rare, and it must not race the files it restores).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::checkpoint::Checkpoints;
-use super::decide::{decide, handle_provider, interrupted_by_restart, RunEnd};
+use super::decide::{decide, handle_provider, interrupted_by_restart, provider_name, RunEnd};
 use super::model::*;
 use super::project::{apply_stored, replay};
 use super::session::*;
@@ -80,6 +82,8 @@ pub struct ShellSubscription {
 struct Live {
     gen: u64,
     session: Box<dyn ProviderSession>,
+    /// The provider has reported its session (a failure after that is not "could not start").
+    started: bool,
 }
 
 struct Thread {
@@ -399,11 +403,11 @@ impl Inner {
         let p = &t.proj;
         let factory = self.factories.get(&p.provider).ok_or_else(|| format!("No agent called \"{}\" is set up.", p.provider))?.clone();
         let ctx = SessionContext { thread: thread.to_string(), cwd: p.cwd.clone(), model: p.model.clone(), effort: p.effort.clone(), mode: p.mode, mcp_servers: self.mcp_servers(thread), resume_session_id: p.provider_session_id.clone() };
-        let handle = factory.start(ctx).map_err(|e| format!("The agent could not be started: {e}"))?;
+        let handle = factory.start(ctx).map_err(|e| format!("{} could not start: {e}", provider_name(&p.provider)))?;
         st.next_gen += 1;
         let gen = st.next_gen;
         if let Some(t) = st.threads.get_mut(thread) {
-            t.session = Some(Live { gen, session: handle.session });
+            t.session = Some(Live { gen, session: handle.session, started: false });
         }
         self.spawn_pump(thread.to_string(), gen, handle.events);
         Ok(())
@@ -424,15 +428,22 @@ impl Inner {
     }
 
     fn on_provider(self: &Arc<Self>, thread: &str, gen: u64, ev: ProviderEvent) {
+        // Declared first so a dropped session shuts down after the lock is released.
+        let mut dead: Option<Live> = None;
         let mut st = lock(&self.state);
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
         let Some(t) = st.threads.get_mut(thread) else { return };
-        if t.session.as_ref().map(|s| s.gen) != Some(gen) {
-            return;
+        let Some(live) = t.session.as_mut().filter(|s| s.gen == gen) else { return };
+        let started = live.started;
+        if matches!(ev, ProviderEvent::SessionStarted { .. }) {
+            live.started = true;
         }
-        let handled = handle_provider(&t.proj, ev);
+        let handled = handle_provider(&t.proj, ev, started);
+        if handled.drop_session {
+            dead = t.session.take();
+        }
         if handled.events.is_empty() {
             return;
         }
@@ -449,6 +460,7 @@ impl Inner {
             // The next queued message starts by itself.
             let _ = self.dispatch_locked(&mut st, Envelope::new(format!("next-{run}"), thread, Command::RunNext));
         }
+        drop(dead);
     }
 
     fn on_session_closed(self: &Arc<Self>, thread: &str, gen: u64) {
@@ -482,10 +494,11 @@ impl Inner {
                 for e in events {
                     if let Event::UserMessage { run, text, steer, .. } = e {
                         if *steer {
-                            let failed = live(st, thread).and_then(|l| l.session.steer(text).err());
+                            // `steer` returns at once; a refusal that comes later arrives as a notice event.
+                            let failed = live(st, thread).map(|l| l.session.steer(text)).unwrap_or_else(|| Err("The agent is not running.".to_string())).err();
                             if let Some(why) = failed {
-                                let item = format!("steer-error-{}", st.threads[thread].proj.last_seq);
-                                self.commit(st, thread, vec![Event::ItemStarted { run: run.clone(), item, parent: None, kind: ItemKind::Error { message: format!("The agent did not take the steering message: {why}") } }], None)?;
+                                let item = format!("notice-{}", st.threads[thread].proj.last_seq + 1);
+                                self.commit(st, thread, vec![Event::ItemStarted { run: run.clone(), item, parent: None, kind: ItemKind::Notice { text: format!("The agent did not take the message you added: {why}") } }], None)?;
                             }
                         } else {
                             self.begin_turn(st, thread, run, text)?;
@@ -531,7 +544,9 @@ impl Inner {
     }
 
     /// Starts a turn: session, checkpoint, then the message. A session that cannot start or
-    /// take the message fails the run (the next message tries again).
+    /// take the message fails the run (the next message tries again). The checkpoint's git
+    /// work runs on its own thread so the global lock is not held for it; the message goes to
+    /// the session when it is done (unless the run was stopped meanwhile).
     fn begin_turn(self: &Arc<Self>, st: &mut State, thread: &str, run: &str, text: &str) -> Result<(), Refusal> {
         if let Err(message) = self.ensure_session(st, thread) {
             self.commit(st, thread, vec![Event::RunFailed { run: run.to_string(), message }], None)?;
@@ -539,15 +554,52 @@ impl Inner {
         }
         if self.opts.checkpoints {
             let cwd = st.threads[thread].proj.cwd.clone();
+            let (inner, thread_id, run_id, text) = (self.clone(), thread.to_string(), run.to_string(), text.to_string());
             let number = run_number(run);
-            if let Ok(Some(git_ref)) = self.ckpt.create(Path::new(&cwd), thread, number) {
-                self.commit(st, thread, vec![Event::CheckpointRecorded { run: run.to_string(), number, git_ref }], None)?;
+            let spawned = std::thread::Builder::new().name("studio-checkpoint".into()).spawn(move || {
+                let made = inner.ckpt.create(Path::new(&cwd), &thread_id, number).ok().flatten();
+                let mut st = lock(&inner.state);
+                if inner.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                inner.continue_turn(&mut st, &thread_id, &run_id, &text, number, made, &cwd);
+            });
+            if spawned.is_ok() {
+                return Ok(());
             }
         }
+        self.send_turn_locked(st, thread, run, text)
+    }
+
+    /// The checkpoint is made (or there is none): record it and hand the message over.
+    #[allow(clippy::too_many_arguments)]
+    fn continue_turn(self: &Arc<Self>, st: &mut State, thread: &str, run: &str, text: &str, number: u32, made: Option<String>, cwd: &str) {
+        let Some(t) = st.threads.get(thread) else {
+            // The thread was deleted while git ran: the ref goes too.
+            if made.is_some() {
+                self.ckpt.drop_refs(Path::new(cwd), thread, 0);
+            }
+            return;
+        };
+        let run_exists = t.proj.runs.iter().any(|r| r.id == run);
+        let still_running = t.proj.active_run().is_some_and(|r| r.id == run) && t.session.is_some();
+        if let Some(git_ref) = made {
+            if run_exists {
+                let _ = self.commit(st, thread, vec![Event::CheckpointRecorded { run: run.to_string(), number, git_ref }], None);
+            } else {
+                self.ckpt.drop_refs(Path::new(cwd), thread, number);
+            }
+        }
+        if still_running {
+            let _ = self.send_turn_locked(st, thread, run, text);
+        }
+    }
+
+    fn send_turn_locked(self: &Arc<Self>, st: &mut State, thread: &str, run: &str, text: &str) -> Result<(), Refusal> {
         let sent = st.threads.get_mut(thread).and_then(|t| t.session.as_mut()).map(|l| l.session.send_turn(&run.to_string(), text));
         if let Some(Err(e)) = sent {
             self.end_session(st, thread);
-            self.commit(st, thread, vec![Event::RunFailed { run: run.to_string(), message: format!("The agent did not take the message: {e}") }], None)?;
+            self.commit(st, thread, vec![Event::RunFailed { run: run.to_string(), message: format!("{} did not take the message: {e}", provider_name(&st.threads[thread].proj.provider)) }], None)?;
         }
         Ok(())
     }

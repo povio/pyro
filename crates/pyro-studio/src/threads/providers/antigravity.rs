@@ -313,6 +313,8 @@ struct Actor {
     drain_deadline: Option<Instant>,
     startup_deadline: Instant,
     perms: HashMap<RequestId, PendingPermission>,
+    /// The context window as the agent last reported it: (used, size).
+    context: (Option<u64>, Option<u64>),
     exit: bool,
 }
 
@@ -347,6 +349,7 @@ impl Actor {
             drain_deadline: None,
             startup_deadline,
             perms: HashMap::new(),
+            context: (None, None),
             exit: false,
         }
     }
@@ -437,14 +440,12 @@ impl Actor {
         };
         *self.shared.dead.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
         self.shared.turn_active.store(false, Ordering::SeqCst);
-        if let Some(run) = self.run.take() {
-            self.emit(ProviderEvent::RunFailed { run: run.id, message: message.clone() });
-        }
-        for c in self.deferred.drain(..) {
-            if let Cmd::Turn(run, _) = c {
-                let _ = self.events.send(ProviderEvent::RunFailed { run, message: message.clone() });
-            }
-        }
+        // The session itself failed; the orchestrator fails the run in progress (and a turn that
+        // never got out), if any.
+        self.run = None;
+        self.deferred.clear();
+        let resume_rejected = false;
+        self.emit(ProviderEvent::SessionFailed { message, resume_rejected });
         self.exit = true;
     }
 
@@ -652,7 +653,8 @@ impl Actor {
                 return;
             }
             Err(_) if resumed => {
-                // The agent no longer has that conversation: go on in a new one.
+                // The agent no longer has that conversation: go on in a new one, and say so.
+                self.emit(ProviderEvent::Notice { run: None, text: "Antigravity could not continue the earlier conversation, so this one starts fresh.".into() });
                 self.ctx.resume_session_id = None;
                 self.caps.resume = false;
                 self.caps.load = false;
@@ -771,11 +773,16 @@ impl Actor {
             Err(e) if e.code == AUTH_REQUIRED => self.emit(ProviderEvent::RunFailed { run: run.id, message: "Antigravity is not signed in. Run agy once in a terminal and sign in, then try again.".into() }),
             Err(e) => self.emit(ProviderEvent::RunFailed { run: run.id, message: format!("The agent could not finish the turn: {}", e.message) }),
             Ok(v) => match str_of(&v, "stopReason").unwrap_or("end_turn") {
-                "end_turn" => self.emit(ProviderEvent::RunCompleted { run: run.id, usage: usage_of(&v) }),
+                "end_turn" => {
+                    let mut usage = usage_of(&v);
+                    usage.context_used = self.context.0;
+                    usage.context_size = self.context.1;
+                    self.emit(ProviderEvent::RunCompleted { run: run.id, usage })
+                }
                 "max_tokens" => self.emit(ProviderEvent::RunFailed { run: run.id, message: "The agent stopped because it reached its token limit.".into() }),
                 "max_turn_requests" => self.emit(ProviderEvent::RunFailed { run: run.id, message: "The agent stopped because it reached the limit of model requests for one turn.".into() }),
                 "refusal" => self.emit(ProviderEvent::RunFailed { run: run.id, message: "The agent refused to continue.".into() }),
-                "cancelled" => self.emit(ProviderEvent::RunFailed { run: run.id, message: "The agent stopped the turn before it was finished.".into() }),
+                "cancelled" => self.emit(ProviderEvent::RunInterrupted { run: run.id }),
                 other => self.emit(ProviderEvent::RunFailed { run: run.id, message: format!("The agent stopped the turn for a reason this app does not know ({other}).") }),
             },
         }
@@ -840,6 +847,10 @@ impl Actor {
 
     /// Updates that change what we know about the session, whether or not a run is open.
     fn track_idle_update(&mut self, u: &Value) {
+        if str_of(u, "sessionUpdate") == Some("usage_update") {
+            // ACP `usage_update`: `used` tokens in the context window of `size`.
+            self.context = (u.get("used").and_then(Value::as_u64).or(self.context.0), u.get("size").and_then(Value::as_u64).or(self.context.1));
+        }
         if str_of(u, "sessionUpdate") == Some("current_mode_update") {
             if let Some(m) = str_of(u, "currentModeId") {
                 self.info.current_mode = Some(m.to_string());
@@ -869,7 +880,7 @@ impl Actor {
         if let Some(run) = &mut self.run {
             run.last_plan = text.clone();
         }
-        self.emit(ProviderEvent::ItemStarted { run: run_id.clone(), item: item.clone(), parent: None, kind: ItemKind::ToolCall { name: "plan".into(), input: text } });
+        self.emit(ProviderEvent::ItemStarted { run: run_id.clone(), item: item.clone(), parent: None, kind: ItemKind::Plan { text } });
         self.emit(ProviderEvent::ItemCompleted { run: run_id, item, status: ItemStatus::Completed, output: None });
     }
 
@@ -955,7 +966,7 @@ impl Actor {
             RequestResponse::Decision { decision: Decision::Decline } => pick(&["reject_once", "reject_always"]),
             RequestResponse::Decision { decision: Decision::Cancel } => None,
             // An answer to a question: the option the person named, else nothing.
-            RequestResponse::Answers { answers } => answers.first().and_then(|a| p.options.iter().find(|(id, _)| id == a).map(|(id, _)| id.clone())),
+            RequestResponse::Answers { answers } => answers.values().flatten().next().and_then(|a| p.options.iter().find(|(id, _)| id == a).map(|(id, _)| id.clone())),
         };
         let outcome = match chosen {
             Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
@@ -983,7 +994,7 @@ fn usage_of(response: &Value) -> Usage {
     // `usage` on the prompt response (ACP usage RFD); agents that use `_meta` carry the same names.
     let u = response.get("usage").or_else(|| response.pointer("/_meta/usage")).cloned().unwrap_or(Value::Null);
     let n = |keys: &[&str]| keys.iter().find_map(|k| u.get(*k).and_then(Value::as_u64)).unwrap_or(0);
-    Usage { input_tokens: n(&["inputTokens", "input_tokens", "promptTokenCount"]), output_tokens: n(&["outputTokens", "output_tokens", "candidatesTokenCount"]) }
+    Usage::tokens(n(&["inputTokens", "input_tokens", "promptTokenCount"]), n(&["outputTokens", "output_tokens", "candidatesTokenCount"]))
 }
 
 /// The path a tool call is about: its first location, a diff's path, or a path-like argument.

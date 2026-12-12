@@ -135,7 +135,7 @@ impl Live {
     }
 
     fn to_end(&self) -> Vec<ProviderEvent> {
-        self.until("the end of the run", |e| matches!(e, ProviderEvent::RunCompleted { .. } | ProviderEvent::RunFailed { .. }))
+        self.until("the end of the run", |e| matches!(e, ProviderEvent::RunCompleted { .. } | ProviderEvent::RunFailed { .. } | ProviderEvent::RunInterrupted { .. } | ProviderEvent::SessionFailed { .. }))
     }
 
     fn closed(&self) -> bool {
@@ -293,8 +293,8 @@ fn a_resume_codex_refuses_fails_the_waiting_turn_in_words() {
     live.session.send_turn(&run("run-1"), "hello").unwrap();
     let events = live.to_end();
     match events.last().unwrap() {
-        ProviderEvent::RunFailed { run, message } => {
-            assert_eq!(run, "run-1");
+        ProviderEvent::SessionFailed { message, resume_rejected } => {
+            assert!(*resume_rejected, "a refused resume says so");
             assert!(message.contains("could not continue the earlier conversation") && message.contains("no rollout found"), "{message}");
         }
         other => panic!("{other:?}"),
@@ -309,7 +309,7 @@ fn a_refused_handshake_fails_the_waiting_turn() {
     let mut live = rig.start(rig.ctx(RuntimeMode::Auto));
     live.session.send_turn(&run("run-1"), "hello").unwrap();
     let events = live.to_end();
-    assert!(matches!(events.last(), Some(ProviderEvent::RunFailed { message, .. }) if message.contains("not signed in")), "{events:?}");
+    assert!(matches!(events.last(), Some(ProviderEvent::SessionFailed { message, resume_rejected: false }) if message.contains("not signed in")), "{events:?}");
     assert!(live.closed());
 }
 
@@ -498,7 +498,7 @@ fn command_approval_accept_for_session_and_cancel() {
     assert_eq!(approve_with(decision(Decision::AcceptForSession)), json!({"decision": "acceptForSession"}));
     assert_eq!(approve_with(decision(Decision::Cancel)), json!({"decision": "cancel"}));
     // Answers make no sense for a command: it is declined.
-    assert_eq!(approve_with(RequestResponse::Answers { answers: vec!["x".into()] }), json!({"decision": "decline"}));
+    assert_eq!(approve_with(RequestResponse::answer("x")), json!({"decision": "decline"}));
 }
 
 #[test]
@@ -565,8 +565,17 @@ fn questions_are_answered_by_question_id() {
     live.session.send_turn(&run("run-1"), "go").unwrap();
     let before = live.until("the question", |e| matches!(e, ProviderEvent::RequestOpened { .. }));
     let Some(ProviderEvent::RequestOpened { request_id, request, .. }) = before.last().cloned() else { unreachable!() };
-    assert_eq!(request, RuntimeRequestKind::UserQuestion { question: "Which one?\nWhy?".into(), options: vec!["A".into(), "B".into()] });
-    live.session.respond(&request_id, &RequestResponse::Answers { answers: vec!["B".into(), "because".into()] });
+    let opt = |label: &str, description: &str| QuestionOption { label: label.into(), description: description.into() };
+    assert_eq!(
+        request,
+        RuntimeRequestKind::UserQuestion {
+            questions: vec![
+                Question { id: "which".into(), header: "Pick".into(), question: "Which one?".into(), options: vec![opt("A", "first"), opt("B", "second")], multi_select: false },
+                Question { id: "why".into(), header: "Why".into(), question: "Why?".into(), options: vec![], multi_select: false },
+            ]
+        }
+    );
+    live.session.respond(&request_id, &RequestResponse::Answers { answers: [("which".to_string(), vec!["B".to_string()]), ("why".to_string(), vec!["because".to_string()])].into() });
     live.to_end();
     assert_eq!(rig.answers()[0].1, json!({"answers": {"which": {"answers": ["B"]}, "why": {"answers": ["because"]}}}));
 }
@@ -632,14 +641,40 @@ fn steer_goes_into_the_turn_in_progress() {
 }
 
 #[test]
-fn a_steer_codex_refuses_comes_back_as_an_error() {
+fn a_steer_codex_refuses_comes_back_as_a_notice_without_waiting() {
     let rig = Rig::new(json!({"turns": [[text_delta("m1", "Working"), json!({"wait_steer": true}), turn_done("completed")]], "steer_error": "cannot steer a review turn"}));
     let mut live = rig.start(rig.ctx(RuntimeMode::Auto));
     live.session.send_turn(&run("run-1"), "job").unwrap();
     live.until("the first words", |e| matches!(e, ProviderEvent::ItemDelta { .. }));
-    let err = live.session.steer("x").unwrap_err();
-    assert!(err.contains("cannot steer a review turn"), "{err}");
+    // `steer` returns at once; Codex's refusal arrives as a notice event.
+    let started = Instant::now();
+    live.session.steer("x").unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500), "steer must not wait for Codex");
+    let seen = live.until("the notice", |e| matches!(e, ProviderEvent::Notice { .. }));
+    assert!(matches!(seen.last(), Some(ProviderEvent::Notice { run: Some(r), text }) if r == "run-1" && text.contains("cannot steer a review turn")), "{seen:?}");
     live.session.interrupt();
+}
+
+#[test]
+fn a_turn_the_agent_cancels_ends_as_interrupted_not_failed() {
+    let rig = Rig::turn(vec![item_started(agent_message("m1", "")), text_delta("m1", "Wor"), turn_done("interrupted")]);
+    let mut live = rig.start(rig.ctx(RuntimeMode::Auto));
+    live.session.send_turn(&run("run-1"), "job").unwrap();
+    let events = live.to_end();
+    assert_eq!(events.last(), Some(&ProviderEvent::RunInterrupted { run: "run-1".into() }), "{events:?}");
+    live.session.shutdown();
+}
+
+#[test]
+fn a_plan_item_is_a_plan_and_streams() {
+    let plan = |text: &str| json!({"type": "plan", "id": "p1", "text": text});
+    let rig = Rig::turn(vec![item_started(plan("")), delta("item/plan/delta", "p1", "1. read\n"), delta("item/plan/delta", "p1", "2. write"), item_completed(plan("1. read\n2. write")), turn_done("completed")]);
+    let mut live = rig.start(rig.ctx(RuntimeMode::Auto));
+    live.session.send_turn(&run("run-1"), "plan it").unwrap();
+    let events = live.to_end();
+    assert_eq!(kinds_of(&events), vec![ItemKind::Plan { text: String::new() }]);
+    assert_eq!(text_of_item(&events, "run-1:p1"), "1. read\n2. write");
+    live.session.shutdown();
 }
 
 // ---- settings per turn ---------------------------------------------------------------------
@@ -733,9 +768,9 @@ fn usage_is_what_the_turn_used_not_the_threads_total() {
     let rig = Rig::new(json!({"turns": [turn1, turn2]}));
     let mut live = rig.start(rig.ctx(RuntimeMode::Auto));
     live.session.send_turn(&run("run-1"), "one").unwrap();
-    assert!(matches!(live.to_end().last(), Some(ProviderEvent::RunCompleted { usage, .. }) if *usage == Usage { input_tokens: 100, output_tokens: 20 }));
+    assert!(matches!(live.to_end().last(), Some(ProviderEvent::RunCompleted { usage, .. }) if *usage == Usage::tokens(100, 20)));
     live.session.send_turn(&run("run-2"), "two").unwrap();
-    assert!(matches!(live.to_end().last(), Some(ProviderEvent::RunCompleted { usage, .. }) if *usage == Usage { input_tokens: 150, output_tokens: 30 }));
+    assert!(matches!(live.to_end().last(), Some(ProviderEvent::RunCompleted { usage, .. }) if *usage == Usage::tokens(150, 30)));
 }
 
 #[test]
@@ -760,8 +795,9 @@ fn a_process_that_dies_mid_turn_fails_the_run_with_what_it_said() {
     live.session.send_turn(&run("run-1"), "go").unwrap();
     let events = live.to_end();
     match events.last().unwrap() {
-        ProviderEvent::RunFailed { run, message } => {
-            assert_eq!(run, "run-1");
+        // The session itself died: the orchestrator turns this into the run's failure.
+        ProviderEvent::SessionFailed { message, resume_rejected } => {
+            assert!(!resume_rejected);
             assert!(message.contains("exit code 3") && message.contains("model provider unreachable"), "{message}");
         }
         other => panic!("{other:?}"),
@@ -856,7 +892,7 @@ fn orchestrator_send_text_completed() {
     let p = idle(&o);
     assert_eq!(assistant_texts(&p), vec!["Hello"]);
     assert_eq!(p.runs[0].status, RunStatus::Completed);
-    assert_eq!(p.runs[0].usage, Some(Usage { input_tokens: 7, output_tokens: 3 }));
+    assert_eq!(p.runs[0].usage, Some(Usage::tokens(7, 3)));
     assert_eq!(p.provider_session_id.as_deref(), Some("thr-fake-1"));
     let turn = &rig.requests("turn/start")[0];
     assert_eq!((turn["model"].as_str(), turn["effort"].as_str()), (Some("gpt-x"), Some("medium")));

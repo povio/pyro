@@ -78,7 +78,10 @@ pub fn apply(p: &mut ThreadProjection, event: &Event) {
             }
             p.queue.extend(old);
         }
-        Event::RunStarted { run, message_id } => p.runs.push(Run { id: run.clone(), message_id: message_id.clone(), status: RunStatus::Running, error: None, usage: None, checkpoint: None }),
+        Event::RunStarted { run, message_id } => {
+            p.session_failed = false;
+            p.runs.push(Run { id: run.clone(), message_id: message_id.clone(), status: RunStatus::Running, error: None, usage: None, checkpoint: None });
+        }
         Event::CheckpointRecorded { run, number, git_ref } => {
             p.checkpoints.push(CheckpointInfo { number: *number, run: run.clone(), git_ref: git_ref.clone() });
             if let Some(r) = p.runs.iter_mut().find(|r| &r.id == run) {
@@ -94,6 +97,8 @@ pub fn apply(p: &mut ThreadProjection, event: &Event) {
                 ItemKind::FileChange { path, summary } => ItemBody::FileChange { path: path.clone(), summary: summary.clone() },
                 ItemKind::Subagent { name } => ItemBody::Subagent { name: name.clone(), status: ItemStatus::Running, items: Vec::new() },
                 ItemKind::Error { message } => ItemBody::Error { message: message.clone() },
+                ItemKind::Plan { text } => ItemBody::Plan { text: text.clone(), done: false },
+                ItemKind::Notice { text } => ItemBody::Notice { text: text.clone() },
             };
             let new = Item { id: item.clone(), run: run.clone(), body };
             match parent.as_ref().and_then(|pid| find_mut(&mut p.items, pid)) {
@@ -104,7 +109,7 @@ pub fn apply(p: &mut ThreadProjection, event: &Event) {
         Event::ItemDelta { item, text } => {
             if let Some(it) = find_mut(&mut p.items, item) {
                 match &mut it.body {
-                    ItemBody::AssistantText { text: t, .. } | ItemBody::Reasoning { text: t, .. } => t.push_str(text),
+                    ItemBody::AssistantText { text: t, .. } | ItemBody::Reasoning { text: t, .. } | ItemBody::Plan { text: t, .. } => t.push_str(text),
                     ItemBody::ToolCall { output, .. } => output.push_str(text),
                     _ => {}
                 }
@@ -113,7 +118,7 @@ pub fn apply(p: &mut ThreadProjection, event: &Event) {
         Event::ItemCompleted { item, status, output } => {
             if let Some(it) = find_mut(&mut p.items, item) {
                 match &mut it.body {
-                    ItemBody::AssistantText { done, .. } | ItemBody::Reasoning { done, .. } => *done = true,
+                    ItemBody::AssistantText { done, .. } | ItemBody::Reasoning { done, .. } | ItemBody::Plan { done, .. } => *done = true,
                     ItemBody::ToolCall { status: s, output: o, .. } => {
                         *s = *status;
                         if let Some(out) = output {
@@ -148,6 +153,17 @@ pub fn apply(p: &mut ThreadProjection, event: &Event) {
         Event::RunFailed { run, message } => {
             end_run(p, run, RunStatus::Failed, Some(message.clone()), None);
             p.items.push(Item { id: format!("error-{run}"), run: run.clone(), body: ItemBody::Error { message: message.clone() } });
+        }
+        Event::SessionFailed { message, resume_rejected } => {
+            p.session_failed = true;
+            let already = p.runs.last().is_some_and(|r| r.status == RunStatus::Failed && r.error.as_deref() == Some(message.as_str()));
+            if !already {
+                p.items.push(Item { id: format!("session-error-{}", p.last_seq), run: p.runs.last().map(|r| r.id.clone()).unwrap_or_default(), body: ItemBody::Error { message: message.clone() } });
+            }
+            if *resume_rejected {
+                p.provider_session_id = None;
+                p.items.push(Item { id: format!("session-notice-{}", p.last_seq), run: p.runs.last().map(|r| r.id.clone()).unwrap_or_default(), body: ItemBody::Notice { text: "The earlier conversation could not be continued. The next message starts a new one.".into() } });
+            }
         }
         Event::RunInterrupted { run, .. } => end_run(p, run, RunStatus::Interrupted, None, None),
         Event::ModelSet { model } => p.model = model.clone(),
@@ -184,7 +200,7 @@ fn end_run(p: &mut ThreadProjection, run: &str, status: RunStatus, error: Option
 fn status_of(p: &ThreadProjection) -> ThreadStatus {
     if p.active_run().is_some() {
         if p.pending.is_empty() { ThreadStatus::Running } else { ThreadStatus::WaitingForUser }
-    } else if p.runs.last().is_some_and(|r| r.status == RunStatus::Failed) {
+    } else if p.session_failed || p.runs.last().is_some_and(|r| r.status == RunStatus::Failed) {
         ThreadStatus::Failed
     } else {
         ThreadStatus::Idle
@@ -247,7 +263,7 @@ mod tests {
 
     #[test]
     fn event_json_is_tagged_snake_case() {
-        let v = serde_json::to_value(Event::RunCompleted { run: "run-1".into(), usage: Usage { input_tokens: 1, output_tokens: 2 } }).unwrap();
+        let v = serde_json::to_value(Event::RunCompleted { run: "run-1".into(), usage: Usage::tokens(1, 2) }).unwrap();
         assert_eq!(v["type"], "run_completed");
         let v = serde_json::to_value(Command::SetRuntimeMode { mode: RuntimeMode::AutoAcceptEdits }).unwrap();
         assert_eq!(v["type"], "set_runtime_mode");

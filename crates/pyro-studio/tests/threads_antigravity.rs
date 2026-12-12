@@ -78,7 +78,7 @@ fn until(h: &SessionHandle, done: impl Fn(&ProviderEvent) -> bool) -> Vec<Provid
 }
 
 fn is_end(e: &ProviderEvent) -> bool {
-    matches!(e, ProviderEvent::RunCompleted { .. } | ProviderEvent::RunFailed { .. })
+    matches!(e, ProviderEvent::RunCompleted { .. } | ProviderEvent::RunFailed { .. } | ProviderEvent::RunInterrupted { .. } | ProviderEvent::SessionFailed { .. })
 }
 
 fn until_end(h: &SessionHandle) -> Vec<ProviderEvent> {
@@ -91,8 +91,8 @@ fn deltas(events: &[ProviderEvent]) -> String {
 
 fn failure(events: &[ProviderEvent]) -> String {
     match events.last() {
-        Some(ProviderEvent::RunFailed { message, .. }) => message.clone(),
-        other => panic!("expected a failed run, got {other:?}"),
+        Some(ProviderEvent::RunFailed { message, .. } | ProviderEvent::SessionFailed { message, .. }) => message.clone(),
+        other => panic!("expected a failed run or session, got {other:?}"),
     }
 }
 
@@ -361,10 +361,11 @@ fn a_plan_is_shown_once_per_change_and_unknown_updates_are_tolerated() {
     let (mut h, log) = open(&t, json!({"prompts": [ops]}), "plan", |_| {});
     h.session.send_turn(&run(), "plan").unwrap();
     let events = until_end(&h);
-    let plans: Vec<_> = events.iter().filter_map(|e| if let ProviderEvent::ItemStarted { kind: ItemKind::ToolCall { name, input }, .. } = e { Some((name.clone(), input.clone())) } else { None }).collect();
-    assert_eq!(plans, vec![("plan".to_string(), "[ ] step one".to_string()), ("plan".to_string(), "[x] step one".to_string())]);
+    let plans: Vec<_> = events.iter().filter_map(|e| if let ProviderEvent::ItemStarted { kind: ItemKind::Plan { text }, .. } = e { Some(text.clone()) } else { None }).collect();
+    assert_eq!(plans, vec!["[ ] step one".to_string(), "[x] step one".to_string()]);
     assert_eq!(deltas(&events), "done");
-    assert!(matches!(events.last(), Some(ProviderEvent::RunCompleted { .. })));
+    // The context window the agent reported rides on the run's usage.
+    assert!(matches!(events.last(), Some(ProviderEvent::RunCompleted { usage: Usage { context_used: Some(10), context_size: Some(100), .. }, .. })), "{events:?}");
     finish(h, &log);
 }
 
@@ -602,11 +603,11 @@ fn stop_run(stop: Value) -> Vec<ProviderEvent> {
 #[test]
 fn stop_reasons_end_the_run_in_plain_words() {
     let done = stop_run(json!({"stop": "end_turn", "usage": {"inputTokens": 12, "outputTokens": 34}}));
-    assert_eq!(done.last(), Some(&ProviderEvent::RunCompleted { run: run(), usage: Usage { input_tokens: 12, output_tokens: 34 } }));
+    assert_eq!(done.last(), Some(&ProviderEvent::RunCompleted { run: run(), usage: Usage::tokens(12, 34) }));
     assert!(failure(&stop_run(json!({"stop": "max_tokens"}))).contains("token limit"));
     assert!(failure(&stop_run(json!({"stop": "max_turn_requests"}))).contains("limit of model requests"));
     assert!(failure(&stop_run(json!({"stop": "refusal"}))).contains("refused"));
-    assert!(failure(&stop_run(json!({"stop": "cancelled"}))).contains("stopped the turn"));
+    assert!(matches!(stop_run(json!({"stop": "cancelled"})).last(), Some(ProviderEvent::RunInterrupted { .. })), "a cancel is an interrupt, not a failure");
     assert!(failure(&stop_run(json!({"stop": "brand_new_reason"}))).contains("brand_new_reason"));
     let err = failure(&stop_run(json!({"error": {"code": -32603, "message": "Internal error"}})));
     assert!(err.contains("Internal error"), "{err}");
@@ -735,7 +736,7 @@ fn orchestrator_send_stream_complete() {
     let p = wait(&o, "the run to finish", |p| p.status == ThreadStatus::Idle && !p.runs.is_empty() && p.active_run().is_none());
     assert_eq!(assistant_texts(&p), vec!["Hello".to_string()]);
     assert_eq!(p.runs[0].status, RunStatus::Completed);
-    assert_eq!(p.runs[0].usage, Some(Usage { input_tokens: 2, output_tokens: 3 }));
+    assert_eq!(p.runs[0].usage, Some(Usage::tokens(2, 3)));
     assert_eq!(p.provider_session_id.as_deref(), Some("sess-new-1"));
     let pid = agent_pid(&log);
     drop(o);

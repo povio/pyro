@@ -123,12 +123,22 @@ pub fn decide(p: &ThreadProjection, command: Command) -> Result<Vec<Event>, Refu
         }
         Command::RespondToRequest { request_id, response } => {
             let Some(pending) = p.pending.iter().find(|r| r.request_id == request_id) else { return refuse("That request is not waiting for an answer any more.") };
-            let is_question = matches!(pending.request, RuntimeRequestKind::UserQuestion { .. });
-            match (&response, is_question) {
-                (RequestResponse::Answers { answers }, true) if answers.is_empty() => return refuse("Give at least one answer."),
-                (RequestResponse::Answers { .. }, true) | (RequestResponse::Decision { .. }, false) => {}
-                (RequestResponse::Decision { .. }, true) => return refuse("This is a question: answer it rather than accepting or declining."),
-                (RequestResponse::Answers { .. }, false) => return refuse("This asks for permission: accept or decline it."),
+            let questions = match &pending.request {
+                RuntimeRequestKind::UserQuestion { questions } => Some(questions.clone()),
+                _ => None,
+            };
+            match (&response, questions) {
+                (RequestResponse::Answers { answers }, Some(questions)) => {
+                    if answers.keys().any(|k| !questions.iter().any(|q| &q.id == k)) {
+                        return refuse("These answers do not match the questions asked.");
+                    }
+                    if questions.iter().any(|q| answers.get(&q.id).is_none_or(|a| a.iter().all(|x| x.trim().is_empty()))) {
+                        return refuse(if questions.len() > 1 { "Answer every question." } else { "Give at least one answer." });
+                    }
+                }
+                (RequestResponse::Decision { .. }, None) => {}
+                (RequestResponse::Decision { .. }, Some(_)) => return refuse("This is a question: answer it rather than accepting or declining."),
+                (RequestResponse::Answers { .. }, None) => return refuse("This asks for permission: accept or decline it."),
             }
             Ok(vec![Event::RuntimeRequestResolved { request_id, response, auto: false }])
         }
@@ -187,16 +197,20 @@ pub struct Handled {
     pub auto_response: Option<(RequestId, RequestResponse)>,
     /// Whether the active run ended, and how.
     pub ended: Option<RunEnd>,
+    /// The session is gone: drop it, the next message starts a new one.
+    pub drop_session: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunEnd {
     Completed,
     Failed,
+    Interrupted,
 }
 
-pub fn handle_provider(p: &ThreadProjection, ev: ProviderEvent) -> Handled {
-    let mut h = Handled { events: Vec::new(), auto_response: None, ended: None };
+/// `started`: the provider had reported its session (so a failure is not "could not start").
+pub fn handle_provider(p: &ThreadProjection, ev: ProviderEvent, started: bool) -> Handled {
+    let mut h = Handled { events: Vec::new(), auto_response: None, ended: None, drop_session: false };
     let active = p.active_run().map(|r| r.id.clone());
     let is_active = |run: &str| active.as_deref() == Some(run);
     match ev {
@@ -225,10 +239,44 @@ pub fn handle_provider(p: &ThreadProjection, ev: ProviderEvent) -> Handled {
             h.events.push(Event::RunFailed { run, message });
             h.ended = Some(RunEnd::Failed);
         }
+        ProviderEvent::RunInterrupted { run } if is_active(&run) => {
+            h.events.extend(cancel_pending(p));
+            h.events.push(Event::RunInterrupted { run, reason: InterruptReason::Agent });
+            h.ended = Some(RunEnd::Interrupted);
+        }
+        ProviderEvent::Notice { run, text } => {
+            let run = run.or(active).or_else(|| p.runs.last().map(|r| r.id.clone())).unwrap_or_default();
+            h.events.push(Event::ItemStarted { run, item: format!("notice-{}", p.last_seq + 1), parent: None, kind: ItemKind::Notice { text } });
+        }
+        ProviderEvent::SessionFailed { message, resume_rejected } => {
+            let provider = provider_name(&p.provider);
+            // A message that already names the agent ("Codex did not answer...") stands as it is.
+            let message = if started || message.starts_with(&provider) { message } else { format!("{provider} could not start: {message}") };
+            if let Some(run) = active {
+                h.events.extend(cancel_pending(p));
+                h.events.push(Event::RunFailed { run, message: message.clone() });
+                h.ended = Some(RunEnd::Failed);
+            }
+            h.events.push(Event::SessionFailed { message, resume_rejected });
+            h.drop_session = true;
+        }
         // Late events of a run that is over, repeated items, unknown ids: dropped.
         _ => {}
     }
     h
+}
+
+/// The name of a provider in a sentence.
+pub fn provider_name(id: &str) -> String {
+    match id {
+        "claude_code" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "antigravity" => "Antigravity".into(),
+        other => {
+            let mut c = other.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+    }
 }
 
 fn cancel_pending(p: &ThreadProjection) -> Vec<Event> {
@@ -306,10 +354,10 @@ mod tests {
     fn answers_must_match_the_request_kind() {
         let mut p = thread();
         run(&mut p, send("a")).unwrap();
-        apply(&mut p, &Event::RuntimeRequestOpened { run: "run-1".into(), request_id: "r".into(), request: RuntimeRequestKind::UserQuestion { question: "?".into(), options: vec![] } });
+        apply(&mut p, &Event::RuntimeRequestOpened { run: "run-1".into(), request_id: "r".into(), request: RuntimeRequestKind::question("?", &[]) });
         assert_eq!(p.status, ThreadStatus::WaitingForUser);
         assert!(run(&mut p, Command::RespondToRequest { request_id: "r".into(), response: RequestResponse::Decision { decision: Decision::Accept } }).is_err());
-        assert!(run(&mut p, Command::RespondToRequest { request_id: "r".into(), response: RequestResponse::Answers { answers: vec!["yes".into()] } }).is_ok());
+        assert!(run(&mut p, Command::RespondToRequest { request_id: "r".into(), response: RequestResponse::answer("yes") }).is_ok());
         assert_eq!(p.status, ThreadStatus::Running);
     }
 
@@ -318,7 +366,7 @@ mod tests {
         let file = RuntimeRequestKind::FileChangeApproval { path: "a".into(), summary: "s".into() };
         let cmd = RuntimeRequestKind::CommandApproval { command: "ls".into() };
         let perm = RuntimeRequestKind::Permission { what: "net".into() };
-        let q = RuntimeRequestKind::UserQuestion { question: "?".into(), options: vec![] };
+        let q = RuntimeRequestKind::question("?", &[]);
         let mut p = thread();
         let table = [
             (RuntimeMode::ApprovalRequired, [false, false, false, false]),
