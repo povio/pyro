@@ -68,7 +68,7 @@ struct StudioApp: App {
 struct SpikeRoot: View {
     @StateObject private var model = StudioModel(arguments: CommandLine.arguments)
     var body: some View {
-        DesignWorkbench(studio: model).frame(minWidth: 1300, minHeight: 760)
+        DesignWorkbench(studio: model).frame(minWidth: 1300, minHeight: 760).ignoresSafeArea(.container, edges: .top)
     }
 }
 

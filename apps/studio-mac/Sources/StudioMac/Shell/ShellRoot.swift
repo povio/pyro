@@ -22,6 +22,7 @@ struct ShellRoot: View {
                     .padding(.bottom, 16).transition(.opacity)
             }
         }
+        .ignoresSafeArea(.container, edges: .top)
         .animation(.easeOut(duration: 0.15), value: model.toast)
         .foregroundStyle(T.ink)
         .preferredColorScheme(.dark)
