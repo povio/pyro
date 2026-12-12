@@ -8,7 +8,8 @@ enum FlowsTestServer {
     <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><title>Items</title>
     <style>
     body{font:16px sans-serif;margin:16px;background:#fff;color:#111}
-    h1{margin:0 0 12px} button{padding:8px 16px;font-size:16px;margin:4px 8px 4px 0}
+    h1{margin:0 0 12px} button{padding:8px 16px;font-size:16px;margin:4px 8px 4px 0;background:#eee}
+    #add{background:#cde}
     #added{background:#dfd;padding:12px;margin:8px 0} #empty{background:#fed;padding:12px;margin:8px 0}
     input{font-size:16px;padding:4px;width:220px}
     </style>
@@ -110,6 +111,28 @@ final class FlowsTestRun: StatesTestRun {
         let addBox = rectOf(startFrame, "#add")
         main { model.select(frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY)) }
         step("select #add in the Start node", wait(10) { model.selectedPaths.count == 1 && model.inspection != nil && model.selectionFrame == startFrame })
+        // The inspector's cascade: `button` sets a background that `#add` wins over.
+        let insp = main { model.inspection }
+        let rules = insp?.rules ?? []
+        let byId = rules.first { $0.selector == "#add" }, byTag = rules.first { $0.selector == "button" }
+        let lost = byTag?.declarations.first { $0.name == "background" || $0.name == "background-color" }
+        let won = byId?.declarations.first { $0.name == "background" || $0.name == "background-color" }
+        step("inspector: the losing declaration is marked overridden, the winner is not, with specificity and order", lost?.overridden == true && won?.overridden == false && byId?.specificity == [1, 0, 0] && byTag?.specificity == [0, 0, 1] && (byId?.order ?? 0) > (byTag?.order ?? 1), "#add \(byId.map { "\($0.specificity) order \($0.order)" } ?? "none"), button \(byTag.map { "\($0.specificity) order \($0.order)" } ?? "none")")
+        step("project stack summary in words", !detectStackSummary(root: dir).isEmpty, detectStackSummary(root: dir))
+        main { model.panelTab = .code }
+        Thread.sleep(forTimeInterval: 0.8)
+        // The matched rules are at the bottom of the Code tab: scroll the right panel there for the picture.
+        main {
+            func scrollViews(_ v: NSView) -> [NSScrollView] { (v as? NSScrollView).map { [$0] } ?? [] + v.subviews.flatMap(scrollViews) }
+            if let root = NSApp.windows.first?.contentView {
+                for sv in scrollViews(root) where sv.frame.width < 400 && sv.convert(sv.bounds, to: nil).minX > 1000 {
+                    if let doc = sv.documentView { sv.contentView.scroll(to: NSPoint(x: 0, y: max(0, doc.frame.height - sv.contentView.bounds.height))); sv.reflectScrolledClipView(sv.contentView) }
+                }
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.5)
+        main { model.canvas?.snapshot(to: "/tmp/flowstest-inspector.png") }
+        main { model.panelTab = .design }
         var linkAdd: String?
         var gotA = false
         main { f.linkSelection(model: model, to: added) { linkAdd = $0; gotA = true } }

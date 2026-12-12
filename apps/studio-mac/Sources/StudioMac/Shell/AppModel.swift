@@ -77,6 +77,15 @@ final class AppModel: ObservableObject {
     @Published var projects: [Project] = []
     @Published var projectId: String?
     var variantStarted: Set<String> = []
+    private var stackCache: [String: String] = [:]
+    /// The current workspace's stack in words ("React, Tailwind 4, Vite, prettier"), read from its files once.
+    var stackSummary: String? {
+        guard let path = current?.path ?? project?.path else { return nil }
+        if let s = stackCache[path] { return s }
+        let s = detectStackSummary(root: path)
+        stackCache[path] = s
+        return s
+    }
     @Published var workspaces: [String: [Workspace]] = [:]
     @Published var tab: StudioTab = .design
     @Published var dialog: ShellDialog?

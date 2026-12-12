@@ -76,6 +76,8 @@ struct InspectorPanel: View {
             }
             if let s = i.source {
                 sourceLink(file: s.file, line: s.line, column: s.column, note: i.sourceInferred ? "first <\(i.tag)> in \(i.components.first ?? "the component")" : nil)
+            } else if let note = i.sourceNote {
+                Text(note).font(T.xxs).foregroundStyle(T.faint).fixedSize(horizontal: false, vertical: true)
             } else if !i.components.isEmpty {
                 Text("Source unknown for this element").font(T.xxs).foregroundStyle(T.faint)
             } else if i.components.isEmpty {
@@ -186,23 +188,38 @@ struct InspectorPanel: View {
 
     // MARK: Matched rules
 
+    /// Strongest first: the style attribute, then by specificity, then the later rule.
+    private func cascadeOrder(_ rules: [RuleInfo]) -> [RuleInfo] {
+        rules.sorted { a, b in
+            let (ia, ib) = (a.origin == "inline", b.origin == "inline")
+            if ia != ib { return ia }
+            if a.specificity != b.specificity { return a.specificity.lexicographicallyPrecedes(b.specificity) ? false : true }
+            return a.order > b.order
+        }
+    }
+
     private func rules(_ i: InspectInfo) -> some View {
         section("Matched rules · \(i.rules.count)") {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(i.rules.enumerated()), id: \.offset) { _, r in
+                ForEach(Array(cascadeOrder(i.rules).enumerated()), id: \.offset) { _, r in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(r.selector).font(.system(size: 11, design: .monospaced)).foregroundStyle(T.warnInk).lineLimit(2)
                             Spacer(minLength: 4)
                             ruleSource(r)
                         }
+                        HStack(spacing: 6) {
+                            Text(r.origin == "inline" ? "style attribute" : "specificity \(r.specificity.map(String.init).joined(separator: ","))").font(.system(size: 10)).foregroundStyle(T.faint)
+                            if let l = r.layer { Text("@layer \(l)").font(.system(size: 10)).foregroundStyle(T.violetInk) }
+                        }
                         if !r.at.isEmpty {
                             Text(r.at.joined(separator: " ")).font(.system(size: 10, design: .monospaced)).foregroundStyle(T.faint).lineLimit(2)
                         }
-                        ForEach(Array(r.declarations.prefix(8).enumerated()), id: \.offset) { _, d in
-                            Text("\(d.name): \(d.value)\(d.important ? " !important" : "")").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(T.muted).lineLimit(1).padding(.leading, 10)
+                        ForEach(Array(r.declarations.enumerated().filter { $0.element.overridden || $0.offset < 8 }), id: \.offset) { _, d in
+                            Text("\(d.name): \(d.value)\(d.important ? " !important" : "")").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(d.overridden ? T.faint : T.muted).strikethrough(d.overridden).lineLimit(1).padding(.leading, 10)
+                                .help(d.overridden ? "Another rule wins for \(d.name) on this element" : "")
                         }
-                        if r.declarations.count > 8 { Text("… \(r.declarations.count - 8) more").font(T.xxs).foregroundStyle(T.faint).padding(.leading, 10) }
+                        if r.declarations.count > 8 { Text("… \(r.declarations.enumerated().filter { !$0.element.overridden && $0.offset >= 8 }.count) more").font(T.xxs).foregroundStyle(T.faint).padding(.leading, 10) }
                     }
                 }
             }

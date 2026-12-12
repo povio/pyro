@@ -102,6 +102,8 @@ pub struct DeclarationInfo {
     pub name: String,
     pub value: String,
     pub important: bool,
+    /// Another declaration of this property wins the cascade for the element.
+    pub overridden: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -114,6 +116,12 @@ pub struct RuleInfo {
     pub file: Option<String>,
     pub line: Option<u32>,
     pub at: Vec<String>,
+    /// Selector specificity: ids, classes, types (the style attribute is 0, 0, 0 with the highest `order`).
+    pub specificity: Vec<u32>,
+    /// Position in the cascade: later wins a tie.
+    pub order: u32,
+    /// The `@layer` the rule is in.
+    pub layer: Option<String>,
 }
 
 #[derive(uniffi::Record, Clone)]
@@ -139,6 +147,8 @@ pub struct InspectInfo {
     pub rules: Vec<RuleInfo>,
     /// React components, nearest first.
     pub components: Vec<String>,
+    /// Why `source` is empty, in plain words (for example: the element is made by a script).
+    pub source_note: Option<String>,
     /// Where the element's JSX is written, when the dev build lets it be found.
     pub source: Option<SourceInfo>,
     /// `source` is the first such element in the component, not read from a stack.
@@ -569,15 +579,19 @@ impl Studio {
                 .into_iter()
                 .map(|r| RuleInfo {
                     selector: r.selector,
-                    declarations: r.declarations.into_iter().map(|d| DeclarationInfo { name: d.name, value: d.value, important: d.important }).collect(),
+                    declarations: r.declarations.into_iter().map(|d| DeclarationInfo { name: d.name, value: d.value, important: d.important, overridden: d.overridden }).collect(),
                     origin: r.origin,
                     sheet: r.sheet,
                     file: r.file,
                     line: r.line,
                     at: r.at,
+                    specificity: vec![r.specificity.0, r.specificity.1, r.specificity.2],
+                    order: r.order,
+                    layer: r.layer,
                 })
                 .collect(),
             components: i.component.chain,
+            source_note: i.component.source_note.clone(),
             source: i.component.source.as_ref().map(src),
             source_inferred: i.component.inferred,
             used_at: i.component.used_at.iter().map(|s| s.as_ref().map(src)).collect(),
@@ -1026,4 +1040,10 @@ impl Studio {
             error: o.error,
         }
     }
+}
+
+/// The project's stack in words for the project menu: "React, Tailwind 4, Vite, prettier".
+#[uniffi::export]
+pub fn detect_stack_summary(root: String) -> String {
+    crate::writeback::detect::detect(std::path::Path::new(&root)).summary()
 }

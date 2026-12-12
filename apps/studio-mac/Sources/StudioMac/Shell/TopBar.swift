@@ -37,6 +37,10 @@ struct ProjectMenu: View {
                     Button { Task { await model.open(project: p.id) } } label: { Label(p.name, systemImage: p.id == model.projectId ? "checkmark" : "folder") }
                 }
             }
+            if let stack = model.stackSummary {
+                Divider()
+                Text("Stack: \(stack)")
+            }
             Divider()
             Button("All projects") { model.goHome() }
         } label: {
