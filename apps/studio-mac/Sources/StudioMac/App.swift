@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct Launch {
     var spike = false
     var shelltest: String?
+    var assistanttest: String?
     var dataDir: String?
     var screenshot: String?
 
@@ -26,6 +27,7 @@ struct Launch {
             switch a {
             case "--selftest", "--inspecttest", "--edittest": spike = true
             case "--writetest": spike = true; i += 1
+            case "--assistanttest": assistanttest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--screenshot": screenshot = i + 1 < args.count ? args[i + 1] : nil; i += 1
@@ -63,12 +65,14 @@ struct ShellHost: View {
 
     init(launch: Launch) {
         self.launch = launch
+        if launch.assistanttest != nil { _ = AssistantTest.prepareEnvironment() }
         _model = StateObject(wrappedValue: AppModel(dataDir: launch.dataDir))
     }
 
     var body: some View {
         ShellRoot(model: model)
             .task {
+                if let repo = launch.assistanttest { await AssistantTest(model: model, repo: repo, screenshot: launch.screenshot).run() }
                 if let repo = launch.shelltest { await ShellTest(model: model, repo: repo, screenshot: launch.screenshot).run() }
             }
     }

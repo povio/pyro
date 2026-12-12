@@ -12,6 +12,8 @@ struct TopBar: View {
             Spacer(minLength: 8)
             ModeTabs(model: model)
             Spacer(minLength: 8)
+            Button { model.assistant.spotlight = true } label: { Label("\u{2318}K", systemImage: "sparkles") }.buttonStyle(.shellSmall).help("Ask the assistant")
+            Button { model.assistant.panelOpen.toggle() } label: { Image(systemName: "sidebar.right") }.buttonStyle(.shellGhost).help("Threads")
             if let w = model.current {
                 DevChip(model: model, ws: w)
                 ViewThatFits(in: .horizontal) {
@@ -49,7 +51,7 @@ struct ModeTabs: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(StudioTab.allCases) { t in
-                Button { model.tab = t } label: {
+                Button { model.assistant.user("set_mode", ["mode": t.rawValue.lowercased()]) } label: {
                     Text(t.rawValue).font(.system(size: 13, weight: .medium))
                         .foregroundStyle(model.tab == t ? T.ink : T.muted)
                         .padding(.horizontal, 9).frame(height: 28)
@@ -163,6 +165,7 @@ struct SwitcherRow: View {
                 Text(ws.kind == .base ? "read-only" : ws.branch).font(T.mono).foregroundStyle(T.faint).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 4)
+            if ws.kind == .variant, let t = model.assistant.threads(of: ws.id).first { StatusDot(status: t.status).help("Thread: \(t.title)") }
             if !ws.changedFiles.isEmpty && ws.status == .active { Pill(text: "\(ws.changedFiles.count) unsaved", tone: .accent) }
             if ws.devServer.status == .running { Dot(tone: .ok).help("Dev server running") }
             if ws.current { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(T.accentInk) }
@@ -170,7 +173,11 @@ struct SwitcherRow: View {
                 Menu {
                     if ws.status == .parked { Button("Resume") { close(); Task { await model.resume(ws) } } }
                     else { Button("Park") { close(); Task { await model.park(ws) } } }
-                    Button("Discard…", role: .destructive) { close(); model.askDiscard(ws) }
+                    if ws.kind == .variant {
+                        Button("Keep this variant") { close(); Task { await model.assistant.keep(ws) } }
+                        if let t = model.assistant.threads(of: ws.id).first { Button("Open its thread") { close(); model.assistant.openThread = t.id; model.assistant.panelOpen = true } }
+                    }
+                    Button("Discard…", role: .destructive) { close(); if ws.kind == .variant { Task { await model.assistant.discard(ws) } } else { model.askDiscard(ws) } }
                 } label: { Image(systemName: "ellipsis").foregroundStyle(T.muted).frame(width: 20, height: 20) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().opacity(hover ? 1 : 0.35)
             }

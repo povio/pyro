@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.povio.pyro-studio</string>
+<key>CFBundleName</key><string>Pyro Studio</string>
+<key>NSMicrophoneUsageDescription</key><string>Pyro Studio listens when you dictate a request to the assistant.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Pyro Studio turns your dictated request into text for the assistant.</string>
+</dict></plist>

@@ -90,6 +90,7 @@ final class AppModel: ObservableObject {
     /// The canvas of Design mode: made when the first dev server runs, then pointed at the next URL.
     @Published var design: StudioModel?
     private var designKey: String?
+    lazy var assistant: AssistantModel = AssistantModel(app: self)
     private var designSub: AnyCancellable?
     private var listener: Listener?
     private var timers: [Timer] = []

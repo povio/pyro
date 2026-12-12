@@ -22,7 +22,7 @@ let package = Package(
             dependencies: ["pyro_studioFFI"],
             path: "Sources/StudioMac",
             swiftSettings: pluginFlags.isEmpty ? [] : [.unsafeFlags(pluginFlags)],
-            linkerSettings: [.unsafeFlags(["-L", lib, "-lpyro_studio", "-Xlinker", "-rpath", "-Xlinker", lib])]
+            linkerSettings: [.unsafeFlags(["-L", lib, "-lpyro_studio", "-Xlinker", "-rpath", "-Xlinker", lib, "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", here.appendingPathComponent("Info.plist").path])]
         ),
     ]
 )

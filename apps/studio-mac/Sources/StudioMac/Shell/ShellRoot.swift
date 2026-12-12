@@ -21,10 +21,12 @@ struct ShellRoot: View {
         .animation(.easeOut(duration: 0.15), value: model.toast)
         .foregroundStyle(T.ink)
         .preferredColorScheme(.dark)
-        .frame(minWidth: 1100, minHeight: 700)
+        .frame(minWidth: 1100 + (model.assistant.panelOpen && model.projectId != nil ? 360 : 0) + (model.drawerOpen ? 330 : 0), minHeight: 700)
         .sheet(item: $model.dialog) { d in DialogHost(model: model, dialog: d) }
         .alert(item: $model.alert) { a in Alert(title: Text(a.title), message: Text(a.message), dismissButton: .default(Text("OK"))) }
         .onAppear { model.startTimers() }
+        .overlay { if model.projectId != nil { SpotlightLayer(model: model, ai: model.assistant) } }
+        .background { Button("") { model.assistant.spotlight.toggle() }.keyboardShortcut("k", modifiers: .command).opacity(0).frame(width: 0, height: 0) }
     }
 }
 
@@ -37,6 +39,10 @@ struct ProjectWindow: View {
             if let w = model.current { SyncStrip(model: model, ws: w) }
             HStack(spacing: 0) {
                 ModeArea(model: model)
+                if model.assistant.panelOpen {
+                    Divider().overlay(T.line)
+                    ThreadPanel(model: model, ai: model.assistant).frame(width: 360)
+                }
                 if model.drawerOpen, let w = model.current {
                     Divider().overlay(T.line)
                     ChangesDrawer(model: model, ws: w).frame(width: 330)
@@ -75,5 +81,13 @@ struct NotBuilt: View {
             Text(tab.rawValue).font(.system(size: 16, weight: .semibold))
             Text("Not built yet in the Mac app. Design is the mode that works today.").font(T.sm).foregroundStyle(T.muted)
         }
+    }
+}
+
+struct SpotlightLayer: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var ai: AssistantModel
+    var body: some View {
+        if ai.spotlight { Spotlight(model: model, ai: ai) }
     }
 }
