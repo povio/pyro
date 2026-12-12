@@ -4,6 +4,12 @@
 #[cfg(unix)]
 pub mod assistant;
 #[cfg(unix)]
+pub mod boards;
+#[cfg(unix)]
+pub mod build;
+#[cfg(unix)]
+pub mod overview;
+#[cfg(unix)]
 pub mod demos;
 pub mod edit;
 #[cfg(unix)]
