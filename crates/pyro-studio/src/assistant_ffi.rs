@@ -26,6 +26,13 @@ pub struct Assistant {
     core: Arc<AssistantCore>,
 }
 
+impl Assistant {
+    /// The core behind this object, for Boards to register its actions on the shared bus.
+    pub(crate) fn core_for_boards(&self) -> Arc<AssistantCore> {
+        self.core.clone()
+    }
+}
+
 #[uniffi::export]
 impl Assistant {
     /// `workspaces` is the object the app already has: the assistant shares its projects, its

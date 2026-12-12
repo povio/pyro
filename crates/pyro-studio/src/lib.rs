@@ -36,6 +36,10 @@ pub mod remote;
 #[cfg(target_os = "macos")]
 mod assistant_ffi;
 #[cfg(target_os = "macos")]
+mod boards_ffi;
+#[cfg(target_os = "macos")]
+mod build_ffi;
+#[cfg(target_os = "macos")]
 pub mod ffi;
 #[cfg(target_os = "macos")]
 mod surface;
