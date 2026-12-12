@@ -61,6 +61,7 @@ extension StudioModel {
                     return l.path
                 }
                 guard let li = layers.first(where: { $0.tag == "li" }) else { fail("no <li> in the page") }
+                guard let chip = layers.first(where: { $0.tag == "span" && $0.text.contains("Chip") }) else { fail("no <span> of the shared component in the page") }
                 let frame = desktop.id
                 for (n, p) in [("title", path("title")), ("lead", path("lead")), ("card", path("card")), ("li", li.path)] {
                     guard let i = try? studio.inspect(frame: frame, path: p) else { fail("inspect \(n)") }
@@ -71,6 +72,7 @@ extension StudioModel {
                 edit("background") { try studio.editStyle(frame: frame, paths: [path("card")], property: "background-color", value: "rgb(42, 59, 76)", coalesce: false) }
                 edit("text") { try studio.editText(frame: frame, path: path("title"), text: "Welcome back", coalesce: false) }
                 edit("token") { try studio.editToken(name: "--color-brand", value: "#aa3366", scopeOf: .both, coalesce: false) }
+                edit("shared component") { try studio.editStyle(frame: frame, paths: [chip.path], property: "padding-right", value: "12px", coalesce: false) }
                 edit("loop") { try studio.editStyle(frame: frame, paths: [li.path], property: "padding-left", value: "16px", coalesce: false) }
                 let pend = studio.editPending()
                 say("\(pend.count) pending: " + pend.map { "\($0.kind) \($0.property) -> \($0.new)" }.joined(separator: "; "))
@@ -84,7 +86,7 @@ extension StudioModel {
                     pending = pend
                     writePlan = plan
                     editInfo = studio.editState()
-                    renderOffscreen(ChangesList(model: self).padding(10), size: CGSize(width: 420, height: 980), to: shotPath("writetest-changes-scope-choice.png"))
+                    renderOffscreen(ChangesList(model: self).padding(10), size: CGSize(width: 420, height: 900), to: shotPath("writetest-changes-scope-choice.png"))
                 }
                 let r = studio.writebackApply(root: root, choices: [], tokenFiles: [], timeoutMs: 20000)
                 say("applied: \(summary(r))")

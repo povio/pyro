@@ -5,7 +5,7 @@ import SwiftUI
 @MainActor
 func renderOffscreen(_ view: some View, size: CGSize, to path: String) {
     try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-    let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height).background(T.canvas).preferredColorScheme(.dark))
+    let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height, alignment: .top).background(T.canvas).preferredColorScheme(.dark))
     host.frame = CGRect(origin: .zero, size: size)
     let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     win.contentView = host

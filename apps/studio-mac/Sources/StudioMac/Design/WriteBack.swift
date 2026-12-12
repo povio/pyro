@@ -86,18 +86,26 @@ struct WriteStatus: View {
     var body: some View {
         if let plan = model.writePlan {
             if let r = plan.refusals.first(where: { $0.change == change.id }) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Not saved: \(r.reason)", systemImage: "exclamationmark.triangle").font(.system(size: 10.5)).foregroundStyle(T.warnInk).fixedSize(horizontal: false, vertical: true)
-                    if r.kind == "repeated" {
-                        Button("Change all items") { model.chooseScope(change.id, all: true, place: nil) }.buttonStyle(.shellSmall)
-                    } else if r.kind == "shared" {
-                        HStack(spacing: 6) {
-                            Button("All places") { model.chooseScope(change.id, all: true, place: nil) }.buttonStyle(.shellSmall)
-                            Menu("Only one place") {
-                                ForEach(Array(r.choices.enumerated()), id: \.offset) { _, p in
-                                    Button("\(p.file):\(p.line)") { model.chooseScope(change.id, all: false, place: p) }
-                                }
-                            }.menuStyle(.borderlessButton).fixedSize()
+                VStack(alignment: .leading, spacing: 6) {
+                    if model.keptLive.contains(change.id) {
+                        Label("Only this one: stays a live override on this page, not written to code", systemImage: "pin").font(.system(size: 10.5)).foregroundStyle(T.muted).fixedSize(horizontal: false, vertical: true)
+                        Button("Change all items instead") { model.keptLive.remove(change.id); model.chooseScope(change.id, all: true, place: nil) }.buttonStyle(.shellSmall)
+                    } else {
+                        Label("Not saved: \(r.reason)", systemImage: "exclamationmark.triangle").font(.system(size: 10.5)).foregroundStyle(T.warnInk).fixedSize(horizontal: false, vertical: true)
+                        if r.kind == "repeated" {
+                            HStack(spacing: 6) {
+                                Button("Change all items") { model.chooseScope(change.id, all: true, place: nil) }.buttonStyle(.shellSmall)
+                                Button("Only this one") { model.keptLive.insert(change.id) }.buttonStyle(.shellSmall)
+                            }
+                        } else if r.kind == "shared" {
+                            HStack(spacing: 6) {
+                                Button("All \(max(2, r.choices.count)) places") { model.chooseScope(change.id, all: true, place: nil) }.buttonStyle(.shellSmall)
+                                Menu("This instance") {
+                                    ForEach(Array(r.choices.enumerated()), id: \.offset) { _, p in
+                                        Button("\(p.file):\(p.line)") { model.chooseScope(change.id, all: false, place: p) }
+                                    }
+                                }.menuStyle(.borderlessButton).fixedSize()
+                            }
                         }
                     }
                 }

@@ -131,6 +131,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     @Published var writeRoot: String?
     @Published var writePlan: WritePlanInfo?
     @Published var writeChoices: [UInt64: ChoiceInfo] = [:]
+    /// Changes the user chose to keep as a live override on this page only ("Only this one"): not written, not asked about again.
+    @Published var keptLive: Set<UInt64> = []
     @Published var writeBusy = false
     @Published var writeMessage: String?
     var lastSurface: [UInt32: IOSurfaceRef] = [:]

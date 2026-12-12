@@ -268,7 +268,7 @@ struct ChangesList: View {
                     }
                 }
             }
-            .frame(maxHeight: 360)
+            .frame(maxHeight: 640)
         }
         .frame(width: 400)
         .background(T.panel)
