@@ -25,6 +25,9 @@ struct ChatTab: View {
         _ai = ObservedObject(wrappedValue: model.assistant)
     }
 
+    /// Work without a Boards card talks to local agents only.
+    private var hasCard: Bool { boards.hasCard(key) }
+    private var recipients: [Recipient] { hasCard ? Recipient.allCases : [.local] }
     private var waiting: [String] { card["waiting"].a.map(\.s) }
     private var agentStatus: String { card["agent"]["status"].s }
     private var signature: String { ai.threads.map { "\($0.id)\($0.messages.count)\($0.status)" }.joined() }
@@ -35,13 +38,13 @@ struct ChatTab: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(Array(boards.timeline.enumerated()), id: \.offset) { i, e in entry(e, last: i == boards.timeline.count - 1).id(i) }
-                        if boards.timeline.isEmpty { Text("Nothing here yet. Write to the local agent, to Robodev, or comment on the card.").font(T.sm).foregroundStyle(T.muted) }
+                        if boards.timeline.isEmpty { Text("Nothing here yet. Write to the local agent\(hasCard ? ", to Robodev, or comment on the card" : "") to get going.").font(T.sm).foregroundStyle(T.muted) }
                     }.padding(16).frame(maxWidth: 820, alignment: .leading).frame(maxWidth: .infinity)
                 }
                 .onChange(of: boards.timeline.count) { _, n in if n > 0 { proxy.scrollTo(n - 1, anchor: .bottom) } }
             }
             Divider().overlay(T.line)
-            runControls
+            if hasCard { runControls }
             composer
         }
         .onChange(of: signature) { _, _ in Task { await boards.loadItem(key) } }
@@ -113,7 +116,7 @@ struct ChatTab: View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
                 Text("To").font(T.xs).foregroundStyle(T.muted)
-                Picker("", selection: $to) { ForEach(Recipient.allCases) { Text($0.rawValue).tag($0) } }.labelsHidden().fixedSize()
+                Picker("", selection: $to) { ForEach(recipients) { Text($0.rawValue).tag($0) } }.labelsHidden().fixedSize().disabled(recipients.count == 1)
                 if to == .local {
                     Menu {
                         ForEach([ProviderKind.claudeCode, .codex], id: \.self) { k in

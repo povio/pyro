@@ -7,12 +7,39 @@ struct OverviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !boards.online { OfflineBanner(message: boards.offlineMessage) }
-            if !boards.signedIn { SignInState(boards: boards) }
-            else if !boards.isLinked { LinkBoardState(boards: boards) }
-            else { content }
+            if boards.isLinked && !boards.online { OfflineBanner(message: boards.offlineMessage) }
+            if boards.signedIn && boards.isLinked { content } else { localContent }
         }
         .task(id: model.projectId) { await boards.load() }
+        .onChange(of: workspaceSignature(model.list)) { _, _ in Task { await boards.loadLocal() } }
+        .onChange(of: model.assistant.approvals.count) { _, _ in Task { await boards.loadLocal() } }
+        .sheet(isPresented: $boards.linkSheet) { BoardsConnectSheet(boards: boards) }
+    }
+
+    private var localRows: [J] { boards.local["rows"].a }
+    private var localWaiting: [J] { boards.local["waiting"].a.map { w in J(["kind": w["kind"].s, "text": w["text"].s, "workspace": w["workspace"].s, "approval": w["approval"].opt as Any, "local": true]) } }
+
+    /// Overview without Boards: the workspaces and what waits for the person. A quiet row offers Boards; nothing is gated on it.
+    @ViewBuilder private var localContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ConnectBoardsRow(boards: boards)
+                WaitingSection(model: model, boards: boards, waiting: localWaiting)
+                workRows(localRows, title: "Work")
+            }
+            .padding(20).frame(maxWidth: 1100, alignment: .leading).frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder private func workRows(_ rows: [J], title: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title.uppercased()).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(T.faint)
+                Text("\(rows.count)").font(T.xxs).foregroundStyle(T.faint)
+            }
+            ForEach(rows, id: \.id) { LocalRowView(model: model, boards: boards, row: $0) }
+            if rows.isEmpty { Text("No work started. Start work from the top bar to get a workspace here.").font(T.sm).foregroundStyle(T.muted) }
+        }
     }
 
     private var cards: [J] { boards.overview["cards"].a }
@@ -24,7 +51,7 @@ struct OverviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let e = boards.error { Text(e).font(T.sm).foregroundStyle(T.badInk) }
-                WaitingSection(model: model, boards: boards, waiting: waiting)
+                WaitingSection(model: model, boards: boards, waiting: waiting + localWaiting.filter { $0["kind"].s == "agent_approval" })
                 let groups = boards.overview["groups"].a
                 ForEach(groups.isEmpty ? [J(["name": "All cards", "cards": cards.map { $0["key"].s }])] : groups, id: \.id) { g in
                     let keys = g["cards"].a.map(\.s)
@@ -40,6 +67,9 @@ struct OverviewView: View {
                     }
                 }
                 if cards.isEmpty && boards.loading == false { Text("No cards match.").font(T.sm).foregroundStyle(T.muted) }
+                let cardKeys = Set(cards.map { $0["key"].s.uppercased() })
+                let other = localRows.filter { !cardKeys.contains($0["key"].s.uppercased()) }
+                if !other.isEmpty { workRows(other, title: "Work without a card") }
             }
             .padding(20).frame(maxWidth: 1100, alignment: .leading).frame(maxWidth: .infinity)
         }
@@ -129,6 +159,7 @@ func waitingLabel(_ kind: String) -> (icon: String, tone: Tone, action: String) 
     case "changes_requested": ("arrow.uturn.left", .warn, "Open")
     case "conflicts": ("exclamationmark.triangle", .bad, "Resolve")
     case "variant_to_keep": ("square.on.square", .info, "Choose")
+    case "agent_approval": ("hand.raised", .accent, "Approve")
     default: ("circle", .neutral, "Open")
     }
 }
@@ -159,6 +190,11 @@ struct WaitingSection: View {
     }
 
     private func act(_ w: J) async {
+        if w["kind"].s == "agent_approval" {
+            if let id = w["approval"].opt, let a = model.assistant.approvals.first(where: { $0.id == id }) { model.assistant.approve(a) }
+            return
+        }
+        if w["kind"].s == "conflicts", w["card"].opt == nil, let id = w["workspace"].opt, let ws = model.list.first(where: { $0.id == id }) { await model.select(ws); model.openConflicts(ws); model.tab = .design; return }
         guard let key = w["card"].opt else { if let id = w["workspace"].opt, let ws = model.list.first(where: { $0.id == id }) { await model.select(ws); model.tab = .design }; return }
         switch w["kind"].s {
         case "plan_approval": boards.selected = key; await boards.agent("approve_plan"); await boards.open(card: key)
@@ -218,5 +254,47 @@ struct CardRow: View {
         if checks == "Pass" { text += " · checks pass" } else if checks == "Fail" { text += " · checks fail" } else if checks == "Pending" { text += " · checks running" }
         if review == "Approved" { text += " · approved" } else if review == "ChangesRequested" { text += " · changes requested" } else if review == "Requested" { text += " · review asked" }
         return Pill(text: text, tone: checks == "Fail" || review == "ChangesRequested" ? .bad : checks == "Pass" ? .ok : .info, icon: "arrow.triangle.pull")
+    }
+}
+
+func prChipView(_ pr: J) -> some View {
+    let checks = pr["checks"].s, review = pr["review"].s
+    var text = "PR #\(pr["number"].i)"
+    if checks == "Pass" { text += " · checks pass" } else if checks == "Fail" { text += " · checks fail" } else if checks == "Pending" { text += " · checks running" }
+    if review == "Approved" { text += " · approved" } else if review == "ChangesRequested" { text += " · changes requested" } else if review == "Requested" { text += " · review asked" }
+    return Pill(text: text, tone: checks == "Fail" || review == "ChangesRequested" ? .bad : checks == "Pass" ? .ok : .info, icon: "arrow.triangle.pull")
+}
+
+/// A workspace as a row of Overview: its state in words (unsaved, ahead and behind, conflicts, pull request and checks, the agent's thread).
+struct LocalRowView: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var boards: BoardsModel
+    let row: J
+
+    var body: some View {
+        let st = row["state"], pr = row["pull_request"], key = row["key"].s
+        let ticket = row["ticket"].opt
+        HStack(spacing: 10) {
+            Text(ticket ?? (row["kind"].s == "variant" ? "Variant" : "Scratch")).font(ticket == nil ? T.xs : T.mono).foregroundStyle(T.accentInk).frame(width: 74, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row["title"].s).font(T.sm).lineLimit(1)
+                HStack(spacing: 6) {
+                    if st["parked"].b { Pill(text: "Parked", tone: .neutral, icon: "pause.circle") }
+                    else { Pill(text: "Active", tone: .ok, icon: "circle.fill") }
+                    if st["conflicts"].i > 0 { Pill(text: "\(st["conflicts"].i) conflicts", tone: .bad, icon: "exclamationmark.triangle") }
+                    if st["unsaved_files"].i > 0 { Pill(text: "\(st["unsaved_files"].i) unsaved", tone: .warn, icon: "pencil") }
+                    if st["ahead"].i > 0 { Pill(text: "↑\(st["ahead"].i) ahead", tone: .info) }
+                    if st["behind"].i > 0 { Pill(text: "↓\(st["behind"].i) behind", tone: .neutral) }
+                    if pr.exists { prChipView(pr) }
+                    ForEach(row["threads"].a, id: \.id) { t in Pill(text: t["status"].s, tone: t["waiting"].b ? .accent : .neutral, icon: "sparkle") }
+                    if let u = st["preview_url"].opt, let url = URL(string: u) { Link(destination: url) { Pill(text: "Preview", tone: .info, icon: "arrow.up.right") } }
+                }
+            }
+            Spacer()
+            Button("Open") { Task { await boards.open(card: key) } }.buttonStyle(.shellSmall)
+            if st["parked"].b, let w = boards.workspace(of: key) { Button("Resume") { Task { await model.resume(w); await boards.loadLocal() } }.buttonStyle(.shellSmall) }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(T.panel)).overlay(RoundedRectangle(cornerRadius: 8).stroke(T.line))
     }
 }

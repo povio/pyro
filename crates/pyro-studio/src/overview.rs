@@ -24,6 +24,8 @@ pub enum WaitingKind {
     ChangesRequested,
     ReviewRequested,
     VariantToKeep,
+    /// A local agent's action waits for Approve (appended: the order above is the sort order).
+    AgentApproval,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,4 +224,100 @@ pub fn group<'a>(cards: &[&'a OverviewCard], by: GroupBy, columns: &[Column]) ->
         groups.sort_by(|a, b| (a.0 == "Unassigned").cmp(&(b.0 == "Unassigned")).then(a.0.cmp(&b.0)));
     }
     groups.into_iter().filter(|(_, v)| !v.is_empty()).collect()
+}
+
+// ───────────────────────────── without Boards ─────────────────────────────
+
+/// One workspace as a row of the Boards-free Overview.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LocalRow {
+    /// The work item key: the ticket when there is one, else the workspace id.
+    pub key: String,
+    pub title: String,
+    pub kind: String,
+    pub ticket: Option<String>,
+    pub parent: Option<String>,
+    pub state: WorkspaceState,
+    pub pull_request: Option<PullRequest>,
+    pub threads: Vec<ThreadRef>,
+    pub waiting: Vec<WaitingKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LocalWaiting {
+    pub kind: WaitingKind,
+    pub key: String,
+    pub workspace: String,
+    pub text: String,
+    /// The approval to release, for `AgentApproval`.
+    pub approval: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct LocalOverview {
+    pub rows: Vec<LocalRow>,
+    pub waiting: Vec<LocalWaiting>,
+}
+
+/// The key of a workspace's work item (and of its folder under `.pyro-studio/work/`, upper-cased).
+pub fn local_key(w: &Workspace) -> String {
+    w.ticket.clone().unwrap_or_else(|| w.id.clone())
+}
+
+/// Overview without a board: every non-base workspace with its state, and what waits for the
+/// person that needs no Boards (conflicts, failing checks, requested changes, variants to keep,
+/// agent approvals).
+pub fn build_local_overview(workspaces: &[Workspace], threads: &[ThreadInfo], approvals: &[crate::assistant::actions::Approval]) -> LocalOverview {
+    let mut out = LocalOverview::default();
+    for w in workspaces.iter().filter(|w| w.kind != WorkspaceKind::Base) {
+        let key = local_key(w);
+        let mut waiting: Vec<(WaitingKind, String, Option<String>)> = vec![];
+        if w.update_in_progress && !w.conflicts.is_empty() {
+            waiting.push((WaitingKind::Conflicts, format!("Update from main stopped on {} conflicting file{} in \"{}\".", w.conflicts.len(), if w.conflicts.len() == 1 { "" } else { "s" }, w.title), None));
+        }
+        if let Some(p) = w.pull_request.as_ref().filter(|p| p.state == PullRequestState::Open) {
+            if p.checks == ChecksState::Fail {
+                waiting.push((WaitingKind::ChecksFailing, format!("Checks fail on pull request #{} (\"{}\").", p.number, w.title), None));
+            }
+            if p.review == ReviewState::ChangesRequested {
+                waiting.push((WaitingKind::ChangesRequested, format!("Changes were requested on pull request #{} (\"{}\").", p.number, w.title), None));
+            }
+        }
+        if w.kind == WorkspaceKind::Variant && w.parent.is_some() && threads.iter().any(|t| t.variant_of.is_some() && t.workspace == w.id) {
+            waiting.push((WaitingKind::VariantToKeep, format!("The variant \"{}\" is ready to keep or discard.", w.title), None));
+        }
+        for t in threads.iter().filter(|t| t.workspace == w.id) {
+            for a in approvals.iter().filter(|a| a.thread == t.id) {
+                waiting.push((WaitingKind::AgentApproval, format!("The agent in \"{}\" wants to {}.", w.title, a.description.trim_end_matches('.').to_lowercase_first()), Some(a.id.clone())));
+            }
+        }
+        waiting.sort_by_key(|(k, _, _)| order(*k));
+        for (kind, text, approval) in &waiting {
+            out.waiting.push(LocalWaiting { kind: *kind, key: key.clone(), workspace: w.id.clone(), text: text.clone(), approval: approval.clone() });
+        }
+        out.rows.push(LocalRow {
+            key,
+            title: w.title.clone(),
+            kind: match w.kind { WorkspaceKind::Ticket => "ticket", WorkspaceKind::Scratch => "scratch", WorkspaceKind::Variant => "variant", WorkspaceKind::Base => "base" }.into(),
+            ticket: w.ticket.clone(),
+            parent: w.parent.clone(),
+            state: ws_state(w),
+            pull_request: w.pull_request.clone(),
+            threads: thread_refs(threads, Some(w.id.as_str()), None),
+            waiting: waiting.iter().map(|(k, _, _)| *k).collect(),
+        });
+    }
+    out.waiting.sort_by_key(|w| order(w.kind));
+    out
+}
+
+trait LowerFirst {
+    fn to_lowercase_first(&self) -> String;
+}
+
+impl LowerFirst for str {
+    fn to_lowercase_first(&self) -> String {
+        let mut c = self.chars();
+        c.next().map(|f| f.to_lowercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    }
 }

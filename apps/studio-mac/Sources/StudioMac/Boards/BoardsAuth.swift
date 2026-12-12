@@ -133,7 +133,7 @@ final class BoardsTokenStore: BoardsTokens, @unchecked Sendable {
     /// A fixed token for tests and for `PYRO_BOARDS_TOKEN`; the Keychain is not read or written while it is set.
     var fixed: String?
 
-    init(fixed: String? = nil) { self.fixed = fixed; cached = fixed == nil ? Self.read() : nil }
+    init(fixed: String? = nil) { self.fixed = fixed; cached = fixed == nil && ProcessInfo.processInfo.environment["PYRO_STUDIO_NO_BOARDS"] != "1" ? Self.read() : nil }
 
     var saved: Saved? { lock.lock(); defer { lock.unlock() }; return cached }
     var clientId: String? { saved?.clientId }
@@ -163,7 +163,7 @@ final class BoardsTokenStore: BoardsTokens, @unchecked Sendable {
 
     func save(_ s: Saved) {
         lock.lock(); cached = s; lock.unlock()
-        guard fixed == nil, let data = try? JSONEncoder().encode(s) else { return }
+        guard fixed == nil, ProcessInfo.processInfo.environment["PYRO_STUDIO_NO_BOARDS"] != "1", let data = try? JSONEncoder().encode(s) else { return }
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service, kSecAttrAccount as String: "boards"]
         SecItemDelete(q as CFDictionary)
         var add = q

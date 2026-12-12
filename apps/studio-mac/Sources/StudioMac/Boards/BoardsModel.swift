@@ -29,6 +29,9 @@ final class BoardsModel: ObservableObject {
     @Published var link: J = J(nil)
     @Published var overview: J = J(nil)
     @Published var items: [J] = []
+    /// Overview without a board: `{rows, waiting}` of the project's workspaces (the core's `local_overview`).
+    @Published var local: J = J(nil)
+    @Published var linkSheet = false
     @Published var error: String?
     @Published var loading = false
     @Published var signInSheet = false
@@ -106,12 +109,23 @@ final class BoardsModel: ObservableObject {
         let b = boards
         link = J(text: await offMainOr(nil) { b.linkedBoard(project: pid) })
         movesEnabled = (moveConfig(project: pid)?.config["enabled"] as? Bool) ?? true
-        guard signedIn else { overview = J(nil); items = []; return }
+        await loadLocal()
+        guard signedIn else { overview = J(nil); return }
         if !isLinked {
             do { boardList = J(text: try await offMain { try b.listBoards() }).a; error = nil } catch { handle(error) }
             return
         }
         await reload()
+    }
+
+    /// The Boards-free state: every workspace as a work item and an Overview row, whether or not Boards is connected.
+    func loadLocal() async {
+        guard let pid = project else { return }
+        attachIfNeeded()
+        let b = build
+        local = J(text: await offMainOr(nil) { try? b.localOverview(project: pid) })
+        items = J(text: await offMainOr(nil) { try? b.items(project: pid) }).a
+        if let s = selected { await loadItem(s) }
     }
 
     func reload() async {
@@ -130,6 +144,7 @@ final class BoardsModel: ObservableObject {
             offlineMessage = r["error"].opt
             overview = J(text: try await offMain { try b.overview(project: pid, filterJson: filter, groupBy: by) })
             items = J(text: try await offMain { try build.items(project: pid) }).a
+            local = J(text: await offMainOr(nil) { try? build.localOverview(project: pid) })
             if online { _ = b.flushPendingMoves() }
             error = nil
             if let s = selected { await loadItem(s) }
@@ -174,7 +189,7 @@ final class BoardsModel: ObservableObject {
         if project == pid { movesEnabled = on }
     }
 
-    func signOut() { tokens.signOut(); signedIn = false; overview = J(nil); items = [] }
+    func signOut() { tokens.signOut(); signedIn = false; overview = J(nil); Task { await loadLocal() } }
 
     func linkBoard(_ board: J) async {
         guard let pid = project else { return }
@@ -186,7 +201,7 @@ final class BoardsModel: ObservableObject {
         guard let pid = project else { return }
         let b = boards
         try? await offMain { try b.unlinkProject(project: pid) }
-        overview = J(nil); items = []; await load()
+        overview = J(nil); await load()
     }
 
     // MARK: Card actions
@@ -201,8 +216,14 @@ final class BoardsModel: ObservableObject {
 
     func workspace(of key: String) -> Workspace? {
         guard let app, let pid = app.projectId else { return nil }
-        return app.workspaces[pid]?.first { $0.ticket?.caseInsensitiveCompare(key) == .orderedSame && $0.kind != .variant }
+        let all = app.workspaces[pid] ?? []
+        // A card's workspace by its ticket; work without a card by its workspace id (the same key the core files it under).
+        return all.first { $0.ticket?.caseInsensitiveCompare(key) == .orderedSame && $0.kind != .variant }
+            ?? all.first { $0.kind != .base && $0.id.caseInsensitiveCompare(key) == .orderedSame }
     }
+
+    /// Whether the key is a Boards card (the Boards-only parts of Build apply) or local work.
+    func hasCard(_ key: String) -> Bool { overview["cards"].a.contains { $0["key"].s.caseInsensitiveCompare(key) == .orderedSame } }
 
     /// Start work: workspace, seeded brief, card moved; the first time on a board the move asks first.
     func startWork(card key: String) async {

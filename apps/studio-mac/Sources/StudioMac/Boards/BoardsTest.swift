@@ -169,6 +169,7 @@ struct BoardsTest {
             guard fake.columnOf(card: "PYRO-1") == "c-review" else { return "column \(fake.columnOf(card: "PYRO-1")); PR #\(pr.number)" }
             guard fake.cardJson(card: "PYRO-1").contains("pull/7") else { return "PR not linked: \(fake.cardJson(card: "PYRO-1"))" }
             await b.loadItem("PYRO-1")
+            guard b.items.filter({ $0["key"].s == "PYRO-1" }).count == 1, b.local["rows"].a.filter({ $0["key"].s == "PYRO-1" }).count == 1 else { return "PYRO-1 is not exactly one work item row: \(b.items.map { $0["key"].s })" }
             let kinds = b.timeline.filter { $0["source"].s == "studio" }.map { $0["kind"].s }
             guard let s = kinds.firstIndex(of: "saved"), let h = kinds.firstIndex(of: "shared"), s < h else { return "events \(kinds)" }
             return nil

@@ -10,7 +10,7 @@ use crate::boards_ffi::{failed, from_action, from_boards, js, Boards, BoardsFfiE
 use crate::build::brief::{read_brief, resolve_brief, sync_brief, write_brief, Brief, Side, SyncOutcome};
 use crate::build::chat::{read_events, record_event, send, timeline, LocalAsk, Recipient, StudioEvent};
 use crate::build::compare::{compare, gather_evidence};
-use crate::build::items::{start_item, thread_refs, work_item, workspace_of};
+use crate::build::items::{local_work_item, start_item, thread_refs, work_item, workspace_of, workspace_of_key};
 use crate::build::map::build_map;
 use crate::build::plan::{read_plan, screen_prompt, sql_preview, write_plan, ChangePlan, DatabasePlan, QuickScreen};
 
@@ -29,7 +29,7 @@ impl LocalAsk for Ask {
 
 impl Build {
     fn worktree(&self, project: &str, card: &str) -> Result<PathBuf, BoardsFfiError> {
-        workspace_of(&self.boards.hub, project, card).and_then(|w| w.path).map(PathBuf::from).ok_or_else(|| failed("NoWorkspace", format!("Work on {card} has not started.")))
+        workspace_of_key(&self.boards.hub, project, card).and_then(|w| w.path).map(PathBuf::from).ok_or_else(|| failed("NoWorkspace", format!("Work on {card} has not started.")))
     }
 
     fn card(&self, project: &str, card: &str) -> Result<crate::boards::model::Card, BoardsFfiError> {
@@ -47,14 +47,36 @@ impl Build {
         Arc::new(Build { boards })
     }
 
-    /// The work items of the board's cards in progress or with a workspace: `[WorkItem]`.
+    /// The work items: the board's cards in progress or with a workspace, plus the workspaces no card
+    /// shows (scratch, variants, tickets not on the board). Without a linked and loaded board only the
+    /// workspaces: `[WorkItem]`, `card` says which are cards.
     pub fn items(&self, project: String) -> Result<String, BoardsFfiError> {
         let hub = &self.boards.hub;
-        let link = hub.linked_board(&project).ok_or_else(|| failed("NoBoard", "This project is not linked to a Boards board yet."))?;
-        let snap = hub.cache(&link.key).snapshot().ok_or_else(|| failed("NotLoaded", "Refresh the board first."))?;
         let threads = self.boards.core().map(|c| c.list_threads(Some(project.clone()))).unwrap_or_default();
-        let items: Vec<_> = snap.overview.cards.iter().map(|c| work_item(hub, &project, &snap.overview, c, &snap.runs, &threads)).filter(|i| i.workspace.is_some() || i.group == Some(crate::boards::model::StatusGroup::InProgress)).collect();
+        let snap = hub.linked_board(&project).and_then(|link| hub.cache(&link.key).snapshot());
+        let mut items: Vec<_> = match &snap {
+            Some(snap) => snap.overview.cards.iter().map(|c| work_item(hub, &project, &snap.overview, c, &snap.runs, &threads)).filter(|i| i.workspace.is_some() || i.group == Some(crate::boards::model::StatusGroup::InProgress)).collect(),
+            None => vec![],
+        };
+        let wss = self.boards.workspaces().manager().list_workspaces(project.clone()).map_err(|e| failed("Workspace", e.message()))?;
+        for w in wss.iter().filter(|w| w.kind != crate::workspace::WorkspaceKind::Base) {
+            let key = crate::overview::local_key(w);
+            // A workspace whose ticket matches a card is that card's work item already: one row, one folder key.
+            if items.iter().any(|i| i.key.eq_ignore_ascii_case(&key) || i.workspace.as_deref() == Some(w.id.as_str())) {
+                continue;
+            }
+            items.push(local_work_item(w, &threads));
+        }
         Ok(js(&items))
+    }
+
+    /// Overview without a board: `{rows, waiting}` (see `overview::build_local_overview`).
+    pub fn local_overview(&self, project: String) -> Result<String, BoardsFfiError> {
+        let wss = self.boards.workspaces().manager().list_workspaces(project.clone()).map_err(|e| failed("Workspace", e.message()))?;
+        let core = self.boards.core();
+        let threads = core.as_ref().map(|c| c.list_threads(Some(project.clone()))).unwrap_or_default();
+        let approvals = core.as_ref().map(|c| c.pending_approvals()).unwrap_or_default();
+        Ok(js(&crate::overview::build_local_overview(&wss, &threads, &approvals)))
     }
 
     /// Start work on a card: workspace, seeded brief, card move (see `Boards.move_card` for `confirm`).
@@ -65,7 +87,7 @@ impl Build {
 
     /// Unified threads of the item: `[{kind: local|robodev, id, title, status, waiting}]`.
     pub fn threads(&self, project: String, card: String) -> Result<String, BoardsFfiError> {
-        let ws = workspace_of(&self.boards.hub, &project, &card);
+        let ws = workspace_of_key(&self.boards.hub, &project, &card);
         let link = self.boards.hub.linked_board(&project);
         let run = link.and_then(|l| self.boards.hub.cache(&l.key).snapshot()).and_then(|s| s.runs.get(&card).cloned());
         let local = self.boards.core().map(|c| c.list_threads(Some(project.clone()))).unwrap_or_default();
@@ -144,7 +166,7 @@ impl Build {
     pub fn compare(&self, project: String, card: String, passing_e2e: Vec<String>) -> Result<String, BoardsFfiError> {
         let dir = self.worktree(&project, &card)?;
         let plan = read_plan(&dir, &card).ok_or_else(|| failed("NoPlan", format!("{card} has no plan yet.")))?;
-        let base = workspace_of(&self.boards.hub, &project, &card).map(|w| w.base).unwrap_or_else(|| "main".into());
+        let base = workspace_of_key(&self.boards.hub, &project, &card).map(|w| w.base).unwrap_or_else(|| "main".into());
         Ok(js(&compare(&plan, &gather_evidence(&dir, &base, passing_e2e))))
     }
 
@@ -172,14 +194,16 @@ impl Build {
     /// The merged timeline: `[{at_ms, source: comment|local|robodev|studio, author, kind, text, thread, ref_id}]`.
     pub fn timeline(&self, project: String, card: String) -> Result<String, BoardsFfiError> {
         let hub = &self.boards.hub;
-        let link = hub.linked_board(&project).ok_or_else(|| failed("NoBoard", "This project is not linked to a Boards board yet."))?;
-        let cache = hub.cache(&link.key);
-        let detail = cache.detail(&card).ok_or_else(|| failed("NotFound", format!("{card} is not available.")))?;
-        let run = cache.snapshot().and_then(|s| s.runs.get(&card).cloned());
-        let ws = workspace_of(hub, &project, &card);
+        // With a card: its comments and Robodev's run join in. Without one (no board, or work the board does not show) the
+        // timeline is the local threads and Studio's events.
+        let link = hub.linked_board(&project);
+        let cache = link.as_ref().map(|l| hub.cache(&l.key));
+        let detail = cache.as_ref().and_then(|c| c.detail(&card));
+        let run = cache.as_ref().and_then(|c| c.snapshot()).and_then(|s| s.runs.get(&card).cloned());
+        let ws = workspace_of_key(hub, &project, &card);
         let local: Vec<_> = self.boards.core().map(|c| c.list_threads(Some(project.clone()))).unwrap_or_default().into_iter().filter(|t| ws.as_ref().is_some_and(|w| t.workspace == w.id)).collect();
         let events = ws.and_then(|w| w.path).map(|p| read_events(&PathBuf::from(p), &card)).unwrap_or_default();
-        Ok(js(&timeline(&detail, run.as_ref(), &local, &events)))
+        Ok(js(&timeline(&detail.unwrap_or_default(), run.as_ref(), &local, &events)))
     }
 
     /// `to_json`: `{"to":"local","thread":"..."}`, `{"to":"robodev"}` or `{"to":"comment"}`.

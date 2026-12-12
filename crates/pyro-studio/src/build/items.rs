@@ -71,11 +71,42 @@ pub struct WorkItem {
     pub plan: Option<(u32, u32)>,
     pub criteria: Option<(u32, u32)>,
     pub threads: Vec<ThreadRef>,
+    /// False for work that has no Boards card (a scratch workspace, a variant, or a ticket the board does not show).
+    pub card: bool,
+}
+
+/// The work item of a workspace without a card. Its key is the ticket, or else the workspace id: the same
+/// folder key (`.pyro-studio/work/<KEY>`) a card with that ticket gets, so connecting Boards later merges them.
+pub fn local_work_item(ws: &Workspace, local: &[ThreadInfo]) -> WorkItem {
+    let worktree = ws.path.clone().map(PathBuf::from);
+    let key = crate::overview::local_key(ws);
+    let brief = worktree.as_ref().and_then(|p| read_brief(p, &key));
+    let plan = worktree.as_ref().and_then(|p| read_plan(p, &key));
+    WorkItem {
+        title: ws.title.clone(),
+        column: if ws.status == crate::workspace::WorkspaceStatus::Parked { "Parked".into() } else { "Active".into() },
+        group: None,
+        assignees: vec![],
+        workspace: Some(ws.id.clone()),
+        worktree,
+        has_brief: brief.is_some(),
+        criteria: brief.map(|b| (b.criteria.iter().filter(|c| c.done).count() as u32, b.criteria.len() as u32)),
+        plan: plan.map(|p| (p.changes.iter().filter(|c| c.status == ChangeStatus::Built).count() as u32, p.changes.len() as u32)),
+        threads: thread_refs(local, Some(ws.id.as_str()), None),
+        card: false,
+        key,
+    }
 }
 
 /// The workspace of a card, if work has started.
 pub fn workspace_of(hub: &BoardsHub, project: &str, key: &str) -> Option<Workspace> {
     hub.manager.list_workspaces(project.to_string()).ok()?.into_iter().find(|w| w.ticket.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(key)))
+}
+
+/// The workspace of a work item key: a card's ticket, or else a workspace id (work without a card).
+pub fn workspace_of_key(hub: &BoardsHub, project: &str, key: &str) -> Option<Workspace> {
+    let all = hub.manager.list_workspaces(project.to_string()).ok()?;
+    all.iter().find(|w| w.ticket.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(key))).or_else(|| all.iter().find(|w| w.kind != crate::workspace::WorkspaceKind::Base && w.id.eq_ignore_ascii_case(key))).cloned()
 }
 
 pub fn work_item(hub: &BoardsHub, project: &str, overview: &BoardOverview, card: &Card, runs: &std::collections::BTreeMap<String, AgentRun>, local: &[ThreadInfo]) -> WorkItem {
@@ -95,6 +126,7 @@ pub fn work_item(hub: &BoardsHub, project: &str, overview: &BoardOverview, card:
         criteria: brief.map(|b| (b.criteria.iter().filter(|c| c.done).count() as u32, b.criteria.len() as u32)),
         plan: plan.map(|p| (p.changes.iter().filter(|c| c.status == ChangeStatus::Built).count() as u32, p.changes.len() as u32)),
         threads: thread_refs(local, ws.as_ref().map(|w| w.id.as_str()), runs.get(&card.key)),
+        card: true,
     }
 }
 

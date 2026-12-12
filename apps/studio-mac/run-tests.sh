@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds once, prepares every fixture in a fresh temp folder, runs all 15 scripted modes and prints a table.
+# Builds once, prepares every fixture in a fresh temp folder, runs all 16 scripted modes and prints a table.
 # Usage: run-tests.sh [--no-build] [--keep] [mode ...]      e.g.  run-tests.sh --selftest --edittest
 #   env: BIN=<binary> (skip the build and run this one, e.g. the one inside the .app)  TIMEOUT=<seconds per mode, default 300>
 #        PROFILE=<cargo profile>  KEEP=1 (keep the run folder)
@@ -13,6 +13,8 @@ ROOT=$(cd ../.. && pwd)
 PROFILE=${PROFILE:-test-fast}
 TIMEOUT=${TIMEOUT:-300}
 export PATH="$HOME/.cargo/bin:$PATH"
+# Tests never read the saved Boards sign-in (the boards test brings its own fake server and token).
+export PYRO_STUDIO_NO_BOARDS=1
 
 BUILD=1; KEEP=${KEEP:-0}; MODES=()
 for a in "$@"; do
@@ -23,7 +25,7 @@ for a in "$@"; do
     *) MODES+=("$a") ;;
   esac
 done
-ALL=(selftest inspecttest edittest shelltest writetest assistanttest statestest structuretest flowstest inputtest boardstest e2etest demotest backendtest tourtest)
+ALL=(selftest inspecttest edittest shelltest writetest assistanttest statestest structuretest flowstest inputtest boardstest localbuildtest e2etest demotest backendtest tourtest)
 [ ${#MODES[@]} -gt 0 ] || MODES=("${ALL[@]}")
 
 if [ -z "${BIN:-}" ]; then
@@ -87,6 +89,7 @@ args_for() {
     inputtest) echo "--inputtest $RUN/input" ;;
     e2etest) echo "--e2etest $RUN/e2e" ;;
     demotest) echo "--demotest $RUN/demo" ;;
+    localbuildtest) mkrepo "$RUN/localbuild" && echo "--localbuildtest $RUN/localbuild/repo --data-dir $RUN/localbuild/data --screenshot $STUDIO_SHOTS/localbuild" ;;
     boardstest) echo "--boardstest $RUN/boards" ;;
     tourtest) mkrepo "$RUN/tour" && echo "--tourtest $RUN/tour/repo --data-dir $RUN/tour/data --screenshot $STUDIO_SHOTS/tour" ;;
     backendtest) echo "--backendtest $RUN/backend" ;;

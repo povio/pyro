@@ -7,19 +7,53 @@ struct BuildView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !boards.online { OfflineBanner(message: boards.offlineMessage) }
-            if !boards.signedIn { SignInState(boards: boards) }
-            else if !boards.isLinked { LinkBoardState(boards: boards) }
-            else {
-                HStack(spacing: 0) {
-                    WorkList(model: model, boards: boards).frame(width: 290)
-                    Divider().overlay(T.line)
-                    if let k = boards.selected { ItemDetail(model: model, boards: boards, key: k) }
-                    else { Text("Pick a work item, or start work on a card from Overview.").font(T.sm).foregroundStyle(T.muted).frame(maxWidth: .infinity, maxHeight: .infinity) }
-                }
+            if boards.isLinked && !boards.online { OfflineBanner(message: boards.offlineMessage) }
+            HStack(spacing: 0) {
+                WorkList(model: model, boards: boards).frame(width: 290)
+                Divider().overlay(T.line)
+                if let k = boards.selected { ItemDetail(model: model, boards: boards, key: k) }
+                else { Text(boards.items.isEmpty ? "Start work in Design to get a work item here." : "Pick a work item.").font(T.sm).foregroundStyle(T.muted).frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
         }
         .task(id: model.projectId) { await boards.load() }
+        .onChange(of: workspaceSignature(model.list)) { _, _ in Task { await boards.loadLocal() } }
+        .sheet(isPresented: $boards.linkSheet) { BoardsConnectSheet(boards: boards) }
+    }
+}
+
+/// What of the workspaces Build and Overview show, so a change in it reloads them.
+func workspaceSignature(_ list: [Workspace]) -> String {
+    list.map { "\($0.id)\($0.status)\($0.changedFiles.count)\($0.ahead)\($0.behind)\($0.conflicts.count)\($0.pullRequest?.number ?? 0)\($0.pullRequest?.checks.hashValue ?? 0)" }.joined(separator: ",")
+}
+
+/// The quiet row that offers Boards: not a gate, the app works without it.
+struct ConnectBoardsRow: View {
+    @ObservedObject var boards: BoardsModel
+    var body: some View {
+        if !boards.isLinked {
+            Button { if boards.signedIn { boards.linkSheet = true } else { Task { await boards.signIn() } } } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "link").foregroundStyle(T.muted)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(boards.signedIn ? "Link a Boards board" : "Connect Povio Boards").font(T.sm)
+                        Text("Optional. Cards join your work when you do.").font(T.xxs).foregroundStyle(T.faint)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(T.faint)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7).background(RoundedRectangle(cornerRadius: 8).fill(T.panel)).overlay(RoundedRectangle(cornerRadius: 8).stroke(T.line))
+            }.buttonStyle(.plain)
+        }
+    }
+}
+
+struct BoardsConnectSheet: View {
+    @ObservedObject var boards: BoardsModel
+    var body: some View {
+        VStack(spacing: 0) {
+            LinkBoardState(boards: boards).frame(minHeight: 260)
+            HStack { Spacer(); Button("Close") { boards.linkSheet = false }.buttonStyle(.shell) }.padding(12)
+        }.frame(width: 560).onChange(of: boards.isLinked) { _, l in if l { boards.linkSheet = false } }
     }
 }
 
@@ -30,6 +64,7 @@ struct WorkList: View {
 
     private var withWork: [J] { boards.items.filter { $0["workspace"].exists && match($0) } }
     private var others: [J] {
+        guard boards.isLinked else { return [] }
         let have = Set(boards.items.map { $0["key"].s })
         return boards.overview["cards"].a.filter { $0["mine"].b && !have.contains($0["key"].s) && match($0) }
     }
@@ -39,6 +74,7 @@ struct WorkList: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) { Image(systemName: "magnifyingglass").foregroundStyle(T.faint); TextField("Search work", text: $query).textFieldStyle(.plain).font(T.sm) }
                 .padding(.horizontal, 8).frame(height: 28).background(RoundedRectangle(cornerRadius: 6).fill(T.field)).overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line)).padding(10)
+            ConnectBoardsRow(boards: boards).padding(.horizontal, 10).padding(.bottom, 4)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     section("WORK IN PROGRESS", withWork)
@@ -48,6 +84,13 @@ struct WorkList: View {
         }.background(T.bg)
     }
 
+    private func rowLabel(_ r: J) -> String {
+        let local = r["card"].exists && !r["card"].b
+        guard local else { return r["key"].s }
+        let k = r["key"].s
+        return boards.workspace(of: k)?.ticket != nil ? k : (boards.workspace(of: k)?.kind == .variant ? "Variant" : "Scratch")
+    }
+
     @ViewBuilder private func section(_ title: String, _ rows: [J]) -> some View {
         if !rows.isEmpty {
             Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(T.faint).padding(.top, 8).padding(.bottom, 2)
@@ -55,7 +98,7 @@ struct WorkList: View {
                 let k = r["key"].s
                 Button { Task { await boards.open(card: k) } } label: {
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack { Text(k).font(T.mono).foregroundStyle(T.accentInk); Spacer(); Text(r["column"].s).font(T.xxs).foregroundStyle(T.muted) }
+                        HStack { Text(rowLabel(r)).font(r["card"].exists && !r["card"].b && !r["ticket"].exists ? T.xs : T.mono).foregroundStyle(T.accentInk); Spacer(); Text(r["column"].s).font(T.xxs).foregroundStyle(T.muted) }
                         Text(r["title"].s).font(T.sm).lineLimit(2).multilineTextAlignment(.leading)
                         if r["plan"].exists { Text("Plan \(r["plan"][0].i) of \(r["plan"][1].i) built").font(T.xxs).foregroundStyle(T.muted) }
                     }
@@ -79,11 +122,11 @@ struct ItemDetail: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(key).font(T.mono).foregroundStyle(T.accentInk)
+                if boards.workspace(of: key)?.ticket != nil || card.exists { Text(key).font(T.mono).foregroundStyle(T.accentInk) }
                 Text(card["title"].s.isEmpty ? item["title"].s : card["title"].s).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                Pill(text: card["column"].s)
+                Pill(text: card.exists ? card["column"].s : item["column"].s)
                 Spacer()
-                if boards.workspace(of: key) == nil { Button("Start work") { Task { await boards.startWork(card: key) } }.buttonStyle(.shellPrimary) }
+                if boards.workspace(of: key) == nil && card.exists { Button("Start work") { Task { await boards.startWork(card: key) } }.buttonStyle(.shellPrimary) }
                 else if let w = boards.workspace(of: key) {
                     Button("Open in Design") { Task { await model.select(w); model.tab = .design } }.buttonStyle(.shell)
                 }

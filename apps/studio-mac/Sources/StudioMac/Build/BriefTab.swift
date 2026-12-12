@@ -39,12 +39,16 @@ struct BriefTab: View {
     @State private var loaded = BriefForm()
     @State private var confirmSync = false
     @State private var result: String?
+    private var hasCard: Bool { boards.hasCard(key) }
 
     var body: some View {
         ScrollView {
             if !boards.brief.exists {
-                Text(boards.workspace(of: key) == nil ? "Start work on this card to get a brief." : "No brief yet. Sync with the card to seed it.").font(T.sm).foregroundStyle(T.muted).padding(30)
-                if boards.workspace(of: key) != nil { Button("Sync with card") { Task { _ = await boards.syncBrief() } }.buttonStyle(.shell) }
+                Text(boards.workspace(of: key) == nil ? "Start work on this card to get a brief." : hasCard ? "No brief yet. Sync with the card to seed it." : "No brief yet. Write what this work is for and how you will know it is done.").font(T.sm).foregroundStyle(T.muted).padding(30)
+                if boards.workspace(of: key) != nil {
+                    if hasCard { Button("Sync with card") { Task { _ = await boards.syncBrief() } }.buttonStyle(.shell) }
+                    else { Button("Start a brief") { Task { await boards.saveBrief("# \(boards.workspace(of: key)?.title ?? key)\n\n## Acceptance criteria\n- [ ] \n") } }.buttonStyle(.shellPrimary) }
+                }
             } else {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
@@ -52,7 +56,7 @@ struct BriefTab: View {
                         Spacer()
                         if let r = result { Text(r).font(T.xs).foregroundStyle(T.muted) }
                         Button("Save") { Task { await boards.saveBrief(form.markdown); result = "Saved to brief.md" } }.buttonStyle(.shell).disabled(form == loaded)
-                        Button("Sync with card") { confirmSync = true }.buttonStyle(.shellPrimary)
+                        if hasCard { Button("Sync with card") { confirmSync = true }.buttonStyle(.shellPrimary) }
                     }
                     field("Problem") { TextEditor(text: $form.problem).font(T.sm).scrollContentBackground(.hidden).frame(minHeight: 70).padding(6).background(RoundedRectangle(cornerRadius: 6).fill(T.field)).overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line)) }
                     field("Acceptance criteria  (\(form.criteria.filter(\.done).count) of \(form.criteria.count))") {
