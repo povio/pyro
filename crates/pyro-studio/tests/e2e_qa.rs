@@ -199,6 +199,10 @@ fn plain_words_to_recorded_runs_to_a_fixed_test() {
 
     // The recording: one capture per step (start included), the API call on the timeline.
     let r = rref(&rec.stamp.id, "shop/add-a-panda", "480x360");
+    {
+        let start = &e2e.recorded_run(&r).unwrap().steps[0];
+        eprintln!("set-up of the State before step 1 (the Start step): {} ms", start.duration_ms);
+    }
     let film = e2e.filmstrip(&r).unwrap();
     assert_eq!(film.len(), 1 + plan.steps.len());
     assert!(film.iter().all(|f| f.status == StepStatus::Passed && f.capture_path.as_ref().is_some_and(|p| Path::new(p).is_file())));
@@ -310,3 +314,69 @@ fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {
 
 #[allow(dead_code)]
 fn unused(_: Plan) {}
+
+/// What a State's set-up costs a test today (the spec's `states[..].setup(page, context)`: mocks,
+/// storage, a load, forms, a click, a dialog, all replayed per test), against forking the State's
+/// profile, which has all of it done. The drop-in cannot take a profile yet (see the `fork_start`
+/// note in `e2e::run`), so the run still sets up; this prints both numbers.
+#[test]
+fn a_states_setup_per_test_against_a_fork_of_its_profile() {
+    let Ok(bin) = find_pyro() else {
+        eprintln!("SKIPPED: no pyro binary");
+        return;
+    };
+    if pyro_studio::e2e::run::find_bun().is_err() {
+        eprintln!("SKIPPED: bun is not installed");
+        return;
+    }
+    RENAMED.store(false, Ordering::SeqCst);
+    let origin = serve_app();
+    let root = std::env::temp_dir().join(format!("pyro-e2e-setup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let wt = root.join("app");
+    std::fs::create_dir_all(&wt).unwrap();
+    git(&wt, &["init", "-q", "-b", "main"]);
+    std::fs::write(wt.join("app.html"), "x\n").unwrap();
+    git(&wt, &["add", "app.html"]);
+    git(&wt, &["commit", "-q", "-m", "The app"]);
+
+    let states = StatesCore::new(&wt, Some(bin.clone()));
+    states.set_app_url(Some(&format!("{origin}/")));
+    let mut busy = states.create("Busy", None).unwrap();
+    busy.route = Some("/".into());
+    busy.environment.viewport = Some(Viewport { width: 480, height: 360 });
+    busy.network = vec![Mock {
+        matcher: MockMatch { method: Some("GET".into()), url: "/api/items".into(), regex: false },
+        respond: Some(Respond { status: Some(200), json: Some(serde_json::json!([{"name": "Bamboo"}, {"name": "Fig"}])), ..Respond::default() }),
+        ..Mock::default()
+    }];
+    busy.storage.local_storage.insert("theme".into(), Some("dark".into()));
+    busy.ui.dialogs = vec![DialogOpen { selector: "#dlg".into(), modal: true, open: true }];
+    busy.ui.forms.insert("#name".into(), FormValue::Text("Bamboo".into()));
+    states.update(busy).unwrap();
+    assert!(states.materialize(None).iter().all(|s| s.phase == Phase::Ready));
+
+    let e2e = E2eCore::new(&wt, &root.join("data"), Some(bin));
+    e2e.set_dev_url(Some(origin.clone()));
+    e2e.create_plan("Shop", "Busy start", "", Start::State { id: "busy".into() }, vec![], vec!["See Bamboo".into()]).unwrap();
+    let mut setup_ms = Vec::new();
+    for _ in 0..3 {
+        let req = RunRequest { scope: Scope::All, sizes: vec!["480x360".into()], target: None, concurrency: 1 };
+        let rec = e2e.run(&req).unwrap();
+        let r = rref(&rec.stamp.id, "shop/busy-start", "480x360");
+        setup_ms.push(e2e.recorded_run(&r).unwrap().steps[0].duration_ms);
+    }
+    // A fork of the profile: the time to the first pixels of a page that is in the State.
+    let mut fork_ms = Vec::new();
+    for i in 0..3 {
+        let cap = Capturer::new();
+        let t = std::time::Instant::now();
+        let f = states.open("busy", FrameSpec { url: String::new(), width: 480, height: 360, scale: 1.0, mobile: false }, 10 + i, 0.0, Box::new(cap.clone())).unwrap();
+        assert!(cap.wait_after(0, Duration::from_secs(20)), "no pixels");
+        fork_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(f.eval("document.querySelector('#name').value").unwrap(), "Bamboo");
+    }
+    eprintln!("State set-up per test, replayed by the spec: {setup_ms:?} ms; a fork of the State's profile: {fork_ms:.1?} ms");
+    states.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

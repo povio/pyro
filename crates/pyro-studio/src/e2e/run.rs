@@ -12,6 +12,21 @@
 //! The copy adds the size (`test.use({ viewport, deviceScaleFactor })`), `baseURL`, and calls
 //! the recorder between steps ([`super::recording`]). Every run is stamped ([`RunStamp`]).
 //!
+//! **Starting from a State.** A spec that starts from a State still replays its set-up
+//! (`states[..].setup(page, context)`: mocks, storage, a load, forms, steps) in every test; forking
+//! the State's fork profile would replace all of it (measured on the fixture, see
+//! `tests/e2e_qa.rs`: about 60 ms of set-up against about 11 ms for a fork). The drop-in cannot
+//! take a profile today, in three ways: (1) `BootSpec` (`packages/pyro/src/wright/browser.ts`,
+//! `Browser._profile` / `_attachPage`) always *registers* a profile of its own from
+//! `{ url, initScripts, cookies, viewport, pool }`, with no `profileId` to acquire, no `base`
+//! and no `setup`, and the server answers an equal definition with the profile already booted, so
+//! a State with set-up can never be matched by definition; (2) a profile's fork is served on a
+//! connection opened as `ws://host:port/?profile=<id>`, while the drop-in takes one `PYRO_WS` for
+//! the whole worker; (3) a page taken from a profile is never given the test's viewport
+//! (`setUp(page, fresh = false)` skips `Emulation.setDeviceMetricsOverride`). Until
+//! `BootSpec` takes a profile id (and the viewport is applied to a taken page), the set-up path
+//! stays as it is.
+//!
 //! History lives in `<data dir>/e2e/<workspace key>/runs/<run id>/` (`run.json` and one
 //! recording folder per job); the repository stays clean.
 
