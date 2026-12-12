@@ -400,6 +400,7 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
 
     /// The grid of the active page: where each frame sits on the canvas.
     func layout(_ page: CanvasPage) -> [FrameSlot] {
+        rowHeaders = []
         if let f = page.flow {
             // A Flow page: one frame per node, at the node's place.
             guard let size = page.sizes.first, flows.doc?.id == f else { return [] }
@@ -409,19 +410,41 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
                 return FrameSlot(id: frameKeys[key]!, name: name(n.state), width: CGFloat(size.width), height: CGFloat(size.height), x: CGFloat(n.x), y: CGFloat(n.y), state: n.state, size: size.name, mobile: size.mobile)
             }
         }
-        let gap: CGFloat = 80, rowGap: CGFloat = 130
-        let rowH = CGFloat(page.sizes.map(\.height).max() ?? 0)
-        var out: [FrameSlot] = []
-        for (r, state) in page.rows.enumerated() {
-            var x: CGFloat = 0
-            for size in page.sizes {
+        // A grid: each row is as tall as its tallest frame plus a band for the labels above it and a gap below;
+        // each column as wide as its widest frame plus a gap; the State's name is a header column on the left.
+        let gap = Self.colGap, band = Self.labelBand
+        var colX: [CGFloat] = [], acc: CGFloat = 0
+        for (i, _) in page.sizes.enumerated() {
+            colX.append(acc)
+            acc += CGFloat(page.sizes[i].width) + gap
+        }
+        var out: [FrameSlot] = [], headers: [RowHeader] = []
+        var y: CGFloat = 0
+        for state in page.rows {
+            let rowH = CGFloat(page.sizes.map(\.height).max() ?? 0)
+            for (c, size) in page.sizes.enumerated() {
                 let key = "\(state)|\(size.name)"
                 if frameKeys[key] == nil { frameKeys[key] = nextFrame; nextFrame += 1 }
-                out.append(FrameSlot(id: frameKeys[key]!, name: "\(name(state)) · \(size.name)", width: CGFloat(size.width), height: CGFloat(size.height), x: x, y: CGFloat(r) * (rowH + rowGap), state: state, size: size.name, mobile: size.mobile))
-                x += CGFloat(size.width) + gap
+                var slot = FrameSlot(id: frameKeys[key]!, name: "\(name(state)) · \(size.name)", width: CGFloat(size.width), height: CGFloat(size.height), x: colX[c], y: y + band, state: state, size: size.name, mobile: size.mobile)
+                slot.label = "\(size.name) \(Int(size.width)) × \(Int(size.height))"
+                slot.labelBand = band
+                out.append(slot)
             }
+            headers.append(RowHeader(state: state, title: name(state), rect: CGRect(x: -Self.headerW, y: y + band, width: Self.headerW - 40, height: rowH)))
+            y += band + rowH + Self.rowGap
         }
+        rowHeaders = headers
         return out
+    }
+
+    static let colGap: CGFloat = 80, rowGap: CGFloat = 80, labelBand: CGFloat = 170, headerW: CGFloat = 220
+    /// Where the rows' header columns are (a State matrix only).
+    var rowHeaders: [RowHeader] = []
+
+    /// Every rectangle a matrix page puts on the canvas: each frame with its label band, each row header. None may intersect another.
+    static func occupied(_ slots: [FrameSlot], _ headers: [RowHeader]) -> [(String, CGRect)] {
+        slots.map { ("\($0.state ?? "-")/\($0.size)", CGRect(x: $0.x, y: $0.y - $0.labelBand, width: $0.width, height: $0.height + $0.labelBand)) }
+            + headers.map { ("header \($0.state)", $0.rect) }
     }
 
     /// Lays the active page out and opens the frames it does not have yet; closes those it no longer shows.

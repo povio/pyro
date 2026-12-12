@@ -363,6 +363,12 @@ class StatesTestRun {
             Thread.sleep(forTimeInterval: 0.1)
         }
         step("Reset to state + edit_maintain keeps the pending override", back && main { model.editInfo.changes } == 1)
+        let boxes = main { StatesController.occupied(c.stateSlots, c.rowHeaders) }
+        var hits: [String] = []
+        for i in boxes.indices { for j in boxes.indices where j > i && boxes[i].1.intersects(boxes[j].1) { hits.append("\(boxes[i].0) x \(boxes[j].0)") } }
+        step("5 x 3 page: no two frames, label bands or row headers intersect", boxes.count == 20 && hits.isEmpty, "\(boxes.count) rects, \(hits.prefix(3))")
+        let rowsOK = main { c.stateSlots.filter { $0.label?.hasPrefix($0.size) == true }.count == 15 && c.rowHeaders.count == 5 }
+        step("each frame is labelled with its size, each row has one header", rowsOK)
         main { c.leftTab = "layers"; model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 0.8)
         main { model.canvas?.snapshot(to: shotPath("statestest-state-selected.png")) }

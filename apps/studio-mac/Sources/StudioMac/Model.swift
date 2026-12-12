@@ -23,6 +23,17 @@ struct FrameSlot: Identifiable {
     var state: String? = nil
     var size: String = ""
     var mobile = false
+    /// What the frame's label shows when it differs from `name` (a State matrix labels each frame with its size only).
+    var label: String? = nil
+    /// The label's box in world units: the band above the frame, as wide as the frame (labels never leave it).
+    var labelBand: CGFloat = 0
+}
+
+/// A State matrix row's header: the State's name once, in the column left of the row's frames.
+struct RowHeader: Equatable {
+    var state: String
+    var title: String
+    var rect: CGRect
 }
 
 struct FrameStats {

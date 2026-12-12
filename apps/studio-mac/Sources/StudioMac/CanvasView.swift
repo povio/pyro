@@ -120,6 +120,7 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
     private var labelLayers: [UInt32: CATextLayer] = [:]
     private var noteLayers: [UInt32: CATextLayer] = [:]
     private var badgeLayers: [UInt32: CATextLayer] = [:]
+    private var headerLayers: [String: CATextLayer] = [:]
 
     /// Makes a layer and a label for every frame of the page on show, drops the others, and (with
     /// `fit`) zooms to show them all.
@@ -168,24 +169,46 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
             label.string = slot.name
             label.foregroundColor = NSColor.secondaryLabelColor.cgColor
         }
+        let headers = model.states.activePage == livePageId ? [] : model.states.rowHeaders
+        for (k, l) in headerLayers where !headers.contains(where: { $0.state == k }) { l.removeFromSuperlayer(); headerLayers[k] = nil }
+        for h in headers where headerLayers[h.state] == nil {
+            let l = CATextLayer()
+            l.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+            l.fontSize = 14
+            l.contentsScale = 4
+            l.alignmentMode = .center
+            l.truncationMode = .end
+            l.foregroundColor = NSColor.labelColor.cgColor
+            l.backgroundColor = NSColor(calibratedWhite: 0.86, alpha: 1).cgColor
+            l.cornerRadius = 3
+            l.actions = ["position": NSNull(), "bounds": NSNull(), "transform": NSNull(), "string": NSNull()]
+            world.addSublayer(l)
+            headerLayers[h.state] = l
+        }
         layoutLabels()
         updateOverlays()
         if fit { fitAll() }
     }
 
-    /// Frame labels keep one size on screen (12 pt) and are elided to the frame's width.
+    /// Frame labels keep one size on screen (12 pt) and are elided to the frame's width; on a State matrix they
+    /// stay inside the band above their frame (the scale stops growing when the band is full).
     private func layoutLabels() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        let cap: CGFloat = 7
         for slot in model.allSlots {
             guard let label = labelLayers[slot.id] else { continue }
+            let matrix = slot.labelBand > 0
+            let s = matrix ? min(1 / zoom, cap) : 1 / zoom
             // A narrow frame gets a shorter label instead of an elided one; a variant's name goes on two lines ("Variant 1" over "Phone").
-            let screenW = slot.width * zoom
+            let screenW = slot.width / s
             let narrow = screenW < 130
             let tokens = slot.name.split(separator: " ", omittingEmptySubsequences: true)
-            var text = slot.name, lines = 1
-            if narrow {
+            var text = slot.label ?? slot.name, lines = 1
+            if matrix {
+                if narrow { text = String((slot.label ?? slot.name).split(separator: " ").first ?? "") }
+            } else if narrow {
                 if screenW < 70, let dot = slot.name.range(of: " · ") {
                     // A dense matrix: one short line (the size), so labels never reach into the row above.
                     text = slot.name[dot.upperBound...].split(separator: " ").first.map(String.init) ?? slot.name
@@ -198,19 +221,30 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
             }
             label.string = text
             label.bounds = CGRect(x: 0, y: 0, width: max(20, screenW), height: lines == 2 ? 32 : 18)
-            label.position = CGPoint(x: slot.x, y: slot.y - 4 / zoom)
-            label.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
+            label.position = CGPoint(x: slot.x, y: slot.y - 4 * s)
+            label.setAffineTransform(CGAffineTransform(scaleX: s, y: s))
+        }
+        for h in model.states.rowHeaders {
+            guard let l = headerLayers[h.state] else { continue }
+            let s = min(1 / zoom, cap)
+            l.string = h.title
+            l.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            l.bounds = CGRect(x: 0, y: 0, width: max(20, h.rect.height / s), height: 24)
+            l.position = CGPoint(x: h.rect.midX, y: h.rect.midY)
+            // Reads bottom to top, along the row.
+            l.setAffineTransform(CGAffineTransform(rotationAngle: .pi / 2).scaledBy(x: s, y: s))
         }
     }
 
     /// Zoom and pan to the frames of the selected State's row when a State is selected on a page; otherwise to the whole page.
     func fitAll(page: Bool = false) {
         var slots = model.allSlots
+        var headers = model.states.activePage == livePageId ? [] : model.states.rowHeaders
         if !page, let sel = model.states.selected, model.states.activePage != livePageId {
             let row = slots.filter { $0.state == sel }
-            if !row.isEmpty { slots = row }
+            if !row.isEmpty { slots = row; headers = headers.filter { $0.state == sel } }
         }
-        fit(slots)
+        fit(slots, headers: headers)
     }
 
     /// Zoom to one frame.
@@ -218,10 +252,15 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
         if let s = model.allSlots.first(where: { $0.id == frame }) { fit([s]) }
     }
 
-    private func fit(_ slots: [FrameSlot]) {
+    private func fit(_ slots: [FrameSlot], headers: [RowHeader] = []) {
         guard bounds.width > 100, !slots.isEmpty else { return }
-        let minX = slots.map(\.x).min()!, maxX = slots.map { $0.x + $0.width }.max()!
-        let minY = slots.map(\.y).min()! - labelGap, maxY = slots.map { $0.y + $0.height }.max()!
+        var rects = slots.map { s -> CGRect in
+            let top = s.labelBand > 0 ? s.labelBand : labelGap
+            return CGRect(x: s.x, y: s.y - top, width: s.width, height: s.height + top)
+        }
+        rects += headers.map(\.rect)
+        let minX = rects.map(\.minX).min()!, maxX = rects.map(\.maxX).max()!
+        let minY = rects.map(\.minY).min()!, maxY = rects.map(\.maxY).max()!
         let w = maxX - minX, h = maxY - minY
         zoom = max(0.05, min(1, (bounds.width - 80) / w, (bounds.height - 60) / h))
         pan = CGPoint(x: 40 - minX * zoom + max(0, (bounds.width - 80 - w * zoom) / 2), y: 30 - minY * zoom)
