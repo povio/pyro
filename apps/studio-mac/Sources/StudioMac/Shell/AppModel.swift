@@ -97,6 +97,11 @@ final class AppModel: ObservableObject {
     @Published var lastRefresh: Date?
     @Published var output: [String: [String]] = [:]
     @Published var toast: String?
+    /// What the open mode is looking at, for Cmd K ("Test mode: plan x, step 2").
+    var modeContext: String?
+    /// Test and Demo mode models, made when the workspace has a canvas.
+    var testMode: E2eModel?
+    var demoMode: DemoModel?
     /// The canvas of Design mode: made when the first dev server runs, then pointed at the next URL.
     @Published var design: StudioModel?
     private var designKey: String?
@@ -491,6 +496,7 @@ final class AppModel: ObservableObject {
         }
         design?.rootPath = w.path
         design?.writeRoot = w.path
+        syncModes()
     }
 
     /// Design shows a row of frames for each variant of the current workspace, served by that variant's own dev server.

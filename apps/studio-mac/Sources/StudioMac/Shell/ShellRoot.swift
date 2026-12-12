@@ -65,6 +65,12 @@ struct ModeArea: View {
                 if model.design == nil || model.current?.devServer.status != .running {
                     DesignPrompt(model: model)
                 }
+            } else if model.tab == .test, let t = model.testMode {
+                TestMode(m: t)
+            } else if model.tab == .demo, let d = model.demoMode {
+                DemoMode(m: d)
+            } else if model.tab == .test || model.tab == .demo {
+                NeedsApp(tab: model.tab)
             } else {
                 NotBuilt(tab: model.tab)
             }
@@ -80,6 +86,17 @@ struct NotBuilt: View {
         VStack(spacing: 6) {
             Text(tab.rawValue).font(.system(size: 16, weight: .semibold))
             Text("Not built yet in the Mac app. Design is the mode that works today.").font(T.sm).foregroundStyle(T.muted)
+        }
+    }
+}
+
+/// Test and Demo run against the app on the canvas: they wait for a dev server.
+struct NeedsApp: View {
+    let tab: StudioTab
+    var body: some View {
+        VStack(spacing: 6) {
+            Text(tab.rawValue).font(.system(size: 16, weight: .semibold))
+            Text("Start the workspace's dev server in Design first; \(tab.rawValue) uses the same running app.").font(T.sm).foregroundStyle(T.muted)
         }
     }
 }

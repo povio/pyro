@@ -77,7 +77,7 @@ final class AssistantModel: ObservableObject {
     // MARK: Asking
 
     func context() -> AskContext {
-        guard let d = app?.design else { return AskContext(selection: nil, pendingEditIntentsJson: nil, route: nil, state: nil, note: nil) }
+        guard let d = app?.design else { return AskContext(selection: nil, pendingEditIntentsJson: nil, route: nil, state: nil, note: app?.modeContext) }
         var sel: SelectionContext?
         if let h = d.selection {
             let i = d.inspection
@@ -88,7 +88,7 @@ final class AssistantModel: ObservableObject {
             sel = SelectionContext(element: describe(h), component: i?.components.first, sourceFile: file, sourceLine: src?.line, matchedRule: nil, text: nil)
         }
         let pending = d.pending.isEmpty ? nil : d.studio?.editPendingJson()
-        return AskContext(selection: sel, pendingEditIntentsJson: pending, route: nil, state: nil, note: nil)
+        return AskContext(selection: sel, pendingEditIntentsJson: pending, route: nil, state: nil, note: app?.tab == .test || app?.tab == .demo ? app?.modeContext : nil)
     }
 
     func describe(_ h: HitInfo) -> String {

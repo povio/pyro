@@ -136,13 +136,25 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     private(set) var url: String
 
     convenience init(arguments: [String]) {
-        let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }.filter { arg in !(arguments.firstIndex(of: arg).map { $0 > 0 && ["--statestest", "--flowstest", "--inputtest"].contains(arguments[$0 - 1]) } ?? false) }
+        let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }.filter { arg in !(arguments.firstIndex(of: arg).map { $0 > 0 && ["--statestest", "--flowstest", "--inputtest", "--e2etest", "--demotest"].contains(arguments[$0 - 1]) } ?? false) }
         var url = rest.first ?? "http://127.0.0.1:5301/"
         var writetest: String?
         var statestest: String?
         var structuretest: String?
         var flowstest: String?
         var inputtest: String?
+        var e2etest: String?
+        var demotest: String?
+        if let i = arguments.firstIndex(of: "--e2etest"), i + 1 < arguments.count {
+            e2etest = arguments[i + 1]
+            try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
+            url = E2eTestServer.start()
+        }
+        if let i = arguments.firstIndex(of: "--demotest"), i + 1 < arguments.count {
+            demotest = arguments[i + 1]
+            try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
+            url = E2eTestServer.start()
+        }
         if let i = arguments.firstIndex(of: "--inputtest"), i + 1 < arguments.count {
             inputtest = arguments[i + 1]
             try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
@@ -173,6 +185,16 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         if structuretest != nil { rootPath = structuretest }
         self.statestest = statestest
         if inputtest != nil { Thread.detachNewThread { InputTestRun(model: self).run() } }
+        if let e2etest {
+            rootPath = e2etest
+            states.attach(worktree: e2etest)
+            Thread.detachNewThread { E2eTestRun(model: self, dir: e2etest).run() }
+        }
+        if let demotest {
+            rootPath = demotest
+            states.attach(worktree: demotest)
+            Thread.detachNewThread { DemoTestRun(model: self, dir: demotest).run() }
+        }
         if let flowstest {
             rootPath = flowstest
             states.attach(worktree: flowstest)

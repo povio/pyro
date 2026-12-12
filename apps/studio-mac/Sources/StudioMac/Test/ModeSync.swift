@@ -1,0 +1,23 @@
+import Foundation
+
+extension AppModel {
+    /// Test and Demo mode follow the current workspace: their models are made when it has a canvas, and made again
+    /// when another workspace becomes current.
+    func syncModes() {
+        guard let w = current, let wpath = w.path, let design else { return }
+        let base = (ProcessInfo.processInfo.environment["PYRO_STUDIO_DATA"] ?? NSHomeDirectory() + "/Library/Application Support/Pyro Studio") + "/modes/\(w.project)/\(w.id)"
+        let url = design.url
+        if testMode?.worktree != wpath {
+            let e = E2eModel(worktree: wpath, dataDir: base + "/e2e")
+            e.studio = design; e.app = self
+            testMode = e
+            demoMode?.closeStage()
+            let d = DemoModel(worktree: wpath, dataDir: base + "/demos")
+            d.app = self
+            d.attach(studio: design)
+            demoMode = d
+        }
+        testMode?.setDevURL(url)
+        demoMode?.core.setAppUrl(url: url)
+    }
+}
