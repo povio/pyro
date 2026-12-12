@@ -104,7 +104,7 @@ struct WorkList: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack { Text(rowLabel(r)).font(r["card"].exists && !r["card"].b && !r["ticket"].exists ? T.xs : T.mono).foregroundStyle(T.accentInk); Spacer(); Text(r["column"].s).font(T.xxs).foregroundStyle(T.muted) }
                         Text(r["title"].s).font(T.sm).lineLimit(2).multilineTextAlignment(.leading)
-                        if r["plan"].exists { Text("Plan \(r["plan"][0].i) of \(r["plan"][1].i) built").font(T.xxs).foregroundStyle(T.muted) }
+                        if let p = boards.planProgress[k] ?? (r["plan"].exists ? (r["plan"][0].i, r["plan"][1].i) : nil) { Text("\(p.0) of \(p.1) planned changes built").font(T.xxs).foregroundStyle(T.muted) }
                     }
                     .padding(8).frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 7).fill(boards.selected == k ? T.press : Color.clear))

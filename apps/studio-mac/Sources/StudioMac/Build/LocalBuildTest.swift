@@ -101,6 +101,8 @@ struct LocalBuildTest {
             let v = b.compare["verdicts"].a
             guard v.count == 1, v[0]["detected"].s == "built" else { return "verdicts \(b.compare.text()) \(b.error ?? "")" }
             guard b.compare["extra"].a.contains(where: { $0["path"].s.contains("Footer") }) else { return "extra \(b.compare["extra"].text())" }
+            let side = b.items.first { $0["key"].s == key }
+            guard let planned = side?["plan"], planned[0].i == b.compare["done"].i, planned[1].i == b.compare["total"].i, b.planProgress[key]?.0 == b.compare["done"].i else { return "sidebar plan \(side?["plan"].text() ?? "none") disagrees with Compare \(b.compare["done"].i) of \(b.compare["total"].i)" }
             shot("local-build-compare", .build)
             return nil
         }

@@ -12,7 +12,14 @@ use crate::boards::BoardsHub;
 use crate::workspace::Workspace;
 
 use super::brief::read_brief;
-use super::plan::{read_plan, ChangeStatus};
+use super::compare::{compare, gather_evidence};
+use super::plan::{read_plan, ChangePlan};
+
+/// Plan progress as the Compare tab shows it: changes the workspace has evidence for, of all changes (not the plan's own marks).
+fn plan_progress(dir: &std::path::Path, base: &str, plan: &ChangePlan) -> (u32, u32) {
+    let c = compare(plan, &gather_evidence(dir, base, vec![]));
+    (c.done, c.total)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +89,7 @@ pub fn local_work_item(ws: &Workspace, local: &[ThreadInfo]) -> WorkItem {
     let key = crate::overview::local_key(ws);
     let brief = worktree.as_ref().and_then(|p| read_brief(p, &key));
     let plan = worktree.as_ref().and_then(|p| read_plan(p, &key));
+    let progress = plan.as_ref().zip(worktree.as_ref()).map(|(p, dir)| plan_progress(dir, &ws.base, p));
     WorkItem {
         title: ws.title.clone(),
         column: if ws.status == crate::workspace::WorkspaceStatus::Parked { "Parked".into() } else { "Active".into() },
@@ -91,7 +99,7 @@ pub fn local_work_item(ws: &Workspace, local: &[ThreadInfo]) -> WorkItem {
         worktree,
         has_brief: brief.is_some(),
         criteria: brief.map(|b| (b.criteria.iter().filter(|c| c.done).count() as u32, b.criteria.len() as u32)),
-        plan: plan.map(|p| (p.changes.iter().filter(|c| c.status == ChangeStatus::Built).count() as u32, p.changes.len() as u32)),
+        plan: progress,
         threads: thread_refs(local, Some(ws.id.as_str()), None),
         card: false,
         key,
@@ -114,6 +122,7 @@ pub fn work_item(hub: &BoardsHub, project: &str, overview: &BoardOverview, card:
     let worktree = ws.as_ref().and_then(|w| w.path.clone()).map(PathBuf::from);
     let brief = worktree.as_ref().and_then(|p| read_brief(p, &card.key));
     let plan = worktree.as_ref().and_then(|p| read_plan(p, &card.key));
+    let progress = plan.as_ref().zip(worktree.as_ref()).map(|(p, dir)| plan_progress(dir, ws.as_ref().map(|w| w.base.as_str()).unwrap_or("main"), p));
     WorkItem {
         key: card.key.clone(),
         title: card.title.clone(),
@@ -124,7 +133,7 @@ pub fn work_item(hub: &BoardsHub, project: &str, overview: &BoardOverview, card:
         worktree,
         has_brief: brief.is_some(),
         criteria: brief.map(|b| (b.criteria.iter().filter(|c| c.done).count() as u32, b.criteria.len() as u32)),
-        plan: plan.map(|p| (p.changes.iter().filter(|c| c.status == ChangeStatus::Built).count() as u32, p.changes.len() as u32)),
+        plan: progress,
         threads: thread_refs(local, ws.as_ref().map(|w| w.id.as_str()), runs.get(&card.key)),
         card: true,
     }

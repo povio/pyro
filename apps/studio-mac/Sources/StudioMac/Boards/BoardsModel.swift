@@ -29,6 +29,8 @@ final class BoardsModel: ObservableObject {
     @Published var link: J = J(nil)
     @Published var overview: J = J(nil)
     @Published var items: [J] = []
+    /// Plan progress (built, planned) per work item from the last Compare: what the Build sidebar shows, so it never disagrees with the Compare tab.
+    @Published var planProgress: [String: (Int, Int)] = [:]
     /// Overview without a board: `{rows, waiting}` of the project's workspaces (the core's `local_overview`).
     @Published var local: J = J(nil)
     @Published var linkSheet = false
@@ -271,6 +273,7 @@ final class BoardsModel: ObservableObject {
         let planText = await offMainOr(nil) { (try? b.plan(project: pid, card: key)) ?? nil }
         plan = J(text: planText)
         compare = J(text: await offMainOr(nil) { try? b.compare(project: pid, card: key, passingE2e: []) })
+        if compare.exists { planProgress[key] = (compare["done"].i, compare["total"].i) } else { planProgress[key] = nil }
         if let ws = workspace(of: key) {
             map = J(text: await offMainOr(nil) { try? b.map(project: pid, workspace: ws.id) })
             dialect = await offMainOr("postgres") { (try? b.dialect(project: pid, card: key)) ?? "postgres" }
