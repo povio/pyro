@@ -32,7 +32,7 @@ final class DemoTestRun: StatesTestRun {
     override func run() {
         setvbuf(stdout, nil, _IOLBF, 0)
         guard waitUI(20, { c.core != nil }) else { step("States object for the worktree", false, "none"); exit(1) }
-        let shots = ProcessInfo.processInfo.environment["E2E_SHOTS"] ?? "/tmp/demotest-shots"
+        let shots = ProcessInfo.processInfo.environment["E2E_SHOTS"] ?? (ProcessInfo.processInfo.environment["STUDIO_SHOTS"].map { $0 + "/demotest" } ?? "/tmp/demotest-shots")
         try? FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
         _ = shell(dir, ["init", "-q", "-b", "main"])
         try? "<button id=add>Add</button>\n".write(toFile: dir + "/app.html", atomically: true, encoding: .utf8)

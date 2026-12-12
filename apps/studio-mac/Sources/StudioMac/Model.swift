@@ -492,7 +492,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 }
             }
             if let us = hoverUs { print(String(format: "selftest: last hover hit test %.0f us", us)) }
-            canvas?.snapshot(to: "/tmp/studio-mac-selftest.png")
+            canvas?.snapshot(to: shotPath("studio-mac-selftest.png"))
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(0) }
             return
         }

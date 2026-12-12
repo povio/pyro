@@ -17,9 +17,9 @@ enum WriteTestServer {
         p.currentDirectoryURL = URL(fileURLWithPath: dir)
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        try? p.run()
+        do { try p.run() } catch { print("writetest: the dev server did not start in \(dir): \(error)"); return "" }
         process = p
-        atexit { WriteTestServer.process?.terminate() }
+        atexit { if let p = WriteTestServer.process, p.isRunning { p.terminate() } }
         let url = "http://127.0.0.1:\(port)/"
         for _ in 0..<150 {
             let sem = DispatchSemaphore(value: 0)

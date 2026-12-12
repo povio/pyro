@@ -134,7 +134,7 @@ private final class StructureTestRun {
              "\(items.filter { $0.kind == "primitive" }.count) primitives; components: \(items.filter { $0.kind == "component" }.map { "\($0.label) (\($0.group); \($0.props.map(\.name).joined(separator: ", ")))" }.joined(separator: "; "))")
         main { model.states.leftTab = "insert" }
         Thread.sleep(forTimeInterval: 0.6)
-        snap("/tmp/structuretest-insert.png")
+        snap(shotPath("structuretest-insert.png"))
         main { model.states.leftTab = "layers" }
 
         let h0 = settled()
@@ -149,7 +149,7 @@ private final class StructureTestRun {
         step("palette drag over a flex row: target is the row, index 1, a line", t?.parent == row && t?.index == 1 && t?.indicatorKind == "line" && t?.layout == "flex-row",
              "parent \(t?.parent ?? []) index \(t?.index ?? 99) \(t?.indicatorKind ?? "-") \(t?.layout ?? "-"); label \"\(label(t))\"")
         Thread.sleep(forTimeInterval: 0.5)
-        snap("/tmp/structuretest-drag-flex.png")
+        snap(shotPath("structuretest-drag-flex.png"))
         var r = edit { done in model.endDrag(commit: true, done: done) }
         _ = wait(10) { js("document.getElementById('row').children.length") == "4" }
         step("drop inserts the <button> at index 1", js("document.getElementById('row').children.length") == "4" && js("document.getElementById('row').children[1].tagName") == "\"BUTTON\"" && js("document.getElementById('row').children[1].id") == "\"\"",
@@ -165,7 +165,7 @@ private final class StructureTestRun {
         step("drag in a grid: target is the grid, a cell before #card-b", t?.parent == cards && t?.layout == "grid" && t?.index == 1,
              "parent \(t?.parent ?? []) index \(t?.index ?? 99) \(t?.indicatorKind ?? "-") \(t?.layout ?? "-"); label \"\(label(t))\"")
         Thread.sleep(forTimeInterval: 0.5)
-        snap("/tmp/structuretest-drag-grid.png")
+        snap(shotPath("structuretest-drag-grid.png"))
         r = edit { done in model.endDrag(commit: true, done: done) }
         _ = wait(10) { js("document.getElementById('cards').children[1].id") == "\"card-d\"" }
         step("drop reorders the cards: a, d, b, c", js("[...document.getElementById('cards').children].map(e=>e.id).join(',')") == "\"card-a,card-d,card-b,card-c\"", js("[...document.getElementById('cards').children].map(e=>e.id).join(',')"))
@@ -216,7 +216,7 @@ private final class StructureTestRun {
         Thread.sleep(forTimeInterval: 1.0)
         let shot = Process()
         shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        shot.arguments = ["-x", "/tmp/structuretest-changes.png"]
+        shot.arguments = ["-x", shotPath("structuretest-changes.png")]
         try? shot.run(); shot.waitUntilExit()
         main { model.changesOpen = false }
         let s7 = tree()
@@ -304,7 +304,7 @@ private final class StructureTestRun {
             }
             let shown = main { model.drag?.refusal }
             step("dragging into a {children} container shows why it cannot be saved, before the drop", (shown ?? "").contains("children") && worst < 4, "parent \(t?.parent ?? []); \(shown ?? "no refusal"); first move \(String(format: "%.1f", first)) ms incl. drag setup, worst later core drag_target call \(String(format: "%.2f", worst)) ms")
-            main { model.canvas?.snapshot(to: "/tmp/structuretest-refusal.png") }
+            main { model.canvas?.snapshot(to: shotPath("structuretest-refusal.png")) }
             Thread.sleep(forTimeInterval: 0.5)
             main { model.cancelDrag() }
         } else { step("dragging into a {children} container shows why it cannot be saved, before the drop", false, "no #panel") }

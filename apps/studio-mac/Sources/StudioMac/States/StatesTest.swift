@@ -203,7 +203,7 @@ class StatesTestRun {
 
         main { c.leftTab = "states"; c.selected = "home-error"; model.canvas?.fitAll() }
         Thread.sleep(forTimeInterval: 1.0)
-        main { model.canvas?.snapshot(to: "/tmp/statestest-editor.png") }
+        main { model.canvas?.snapshot(to: shotPath("statestest-editor.png")) }
 
         // 4. Interact and reset.
         let target = slots.first { $0.state == "home" && $0.size == "Desktop" }!
@@ -222,7 +222,7 @@ class StatesTestRun {
         let value = eval(target.id, "document.getElementById('q').value")
         step("interact mode: click + text reach the page, badge counts them", counted && value == "\"typed in interact mode\"", "count \(main { c.counts[target.id] ?? 0 }), value \(value)")
         let typed = settled(target.id)
-        main { c.leftTab = "layers"; model.canvas?.snapshot(to: "/tmp/statestest-badge.png") }
+        main { c.leftTab = "layers"; model.canvas?.snapshot(to: shotPath("statestest-badge.png")) }
         step("typing changed the pixels", typed != before)
         let tReset = CACurrentMediaTime()
         main { c.reset(target.id) }
@@ -278,7 +278,7 @@ class StatesTestRun {
         print("statestest: \(failures == 0 ? "ALL PASS" : "\(failures) FAILED") in \(ms(t0, CACurrentMediaTime()))")
         main { c.leftTab = "layers"; model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 0.5)
-        main { model.canvas?.snapshot(to: "/tmp/statestest-matrix.png") }
+        main { model.canvas?.snapshot(to: shotPath("statestest-matrix.png")) }
         Thread.sleep(forTimeInterval: 1.0)
         main { c.shutdown() }
         exit(failures == 0 ? 0 : 1)
@@ -340,7 +340,7 @@ class StatesTestRun {
         Thread.sleep(forTimeInterval: 1.2)
         let held = (main { model.studio?.editBefore() }) ?? []
         step("Split has the before pixels of both kinds", held.filter { $0.frame >= 1000 }.count == state.count && held.filter { $0.frame < 1000 }.count == live.count && held.allSatisfy { $0.surface != 0 }, "\(held.count) held")
-        main { model.canvas?.snapshot(to: "/tmp/statestest-split.png") }
+        main { model.canvas?.snapshot(to: shotPath("statestest-split.png")) }
         main { model.setViewMode(.after) }
         Thread.sleep(forTimeInterval: 1.0)
 
@@ -365,7 +365,7 @@ class StatesTestRun {
         step("Reset to state + edit_maintain keeps the pending override", back && main { model.editInfo.changes } == 1)
         main { c.leftTab = "layers"; model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 0.8)
-        main { model.canvas?.snapshot(to: "/tmp/statestest-state-selected.png") }
+        main { model.canvas?.snapshot(to: shotPath("statestest-state-selected.png")) }
 
         // Reset to state on every State frame at once, with the edit pending and the selection on:
         // each comes back with the override (the registry's fresh list, `edit_maintain`, the 100 ms

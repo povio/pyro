@@ -93,7 +93,7 @@ extension StudioModel {
             let afterStyle = hashes()
             let changed = slots.filter { afterStyle[$0.id] != start[$0.id] }.count
             say("pixels differ from start in \(changed) of \(slots.count) frames after the style edits")
-            canvas?.snapshot(to: "/tmp/studio-mac-edit-design.png")
+            canvas?.snapshot(to: shotPath("studio-mac-edit-design.png"))
             phaseTokens(start: start)
         }
     }
@@ -128,7 +128,7 @@ extension StudioModel {
         say("pending changes: \(editInfo.changes) (style + token keys), undo steps available")
         panelTab = .tokens
         refreshTokens()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in canvas?.snapshot(to: "/tmp/studio-mac-edit-tokens.png"); panelTab = .design }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in canvas?.snapshot(to: shotPath("studio-mac-edit-tokens.png")); panelTab = .design }
         var n = 0
         func undo() {
             if editInfo.canUndo && n < 100 {
@@ -155,7 +155,7 @@ extension StudioModel {
             say("redo: \(editInfo.changes) changes back, canUndo \(editInfo.canUndo)")
             setViewMode(.split)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
-                canvas?.snapshot(to: "/tmp/studio-mac-edit-split.png")
+                canvas?.snapshot(to: shotPath("studio-mac-edit-split.png"))
                 setViewMode(.before)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
                     let now = hashes()
@@ -183,7 +183,7 @@ extension StudioModel {
             say("forced dark on \(target.name): frames whose pixels changed: \(changed.joined(separator: " | "))")
             let ok = changed.count == 1 && changed[0] == target.name
             panelTab = .design
-            canvas?.snapshot(to: "/tmp/studio-mac-edit-dark.png")
+            canvas?.snapshot(to: shotPath("studio-mac-edit-dark.png"))
             say(ok ? "PASS" : "FAIL only the forced frame should change")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(ok ? 0 : 1) }
         }

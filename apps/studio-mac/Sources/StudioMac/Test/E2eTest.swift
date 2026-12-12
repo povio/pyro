@@ -19,8 +19,9 @@ func renderOffscreen(_ view: some View, size: CGSize, to path: String) {
 /// The page `--e2etest` serves: the button says Add until `renamed` is set.
 enum E2eTestServer {
     nonisolated(unsafe) static var renamed = false
+    nonisolated(unsafe) static var labelOverride: String?
     static func page() -> String {
-        let label = renamed ? "Create" : "Add"
+        let label = labelOverride ?? (renamed ? "Create" : "Add")
         return """
         <!doctype html><meta charset=utf-8><title>Pandas</title>
         <style>body{font:16px sans-serif;margin:16px;background:#fff;color:#111}li{padding:4px 8px;margin:2px;background:#cfc;list-style:none}button{padding:8px 16px;background:#ddd;border:0}dialog{padding:24px;background:#ffe}</style>
@@ -121,7 +122,7 @@ final class E2eTestRun: StatesTestRun {
     override func run() {
         setvbuf(stdout, nil, _IOLBF, 0)
         guard waitUI(20, { c.core != nil }) else { step("States object for the worktree", false, "none"); exit(1) }
-        let shots = ProcessInfo.processInfo.environment["E2E_SHOTS"] ?? "/tmp/e2etest-shots"
+        let shots = ProcessInfo.processInfo.environment["E2E_SHOTS"] ?? (ProcessInfo.processInfo.environment["STUDIO_SHOTS"].map { $0 + "/e2etest" } ?? "/tmp/e2etest-shots")
         try? FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
         // The fixture is a git repository on a feature branch.
         _ = shell(dir, ["init", "-q", "-b", "main"])

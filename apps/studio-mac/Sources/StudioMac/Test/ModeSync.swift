@@ -21,3 +21,10 @@ extension AppModel {
         demoMode?.core.setAppUrl(url: url)
     }
 }
+
+/// Where a test mode writes its pictures: `$STUDIO_SHOTS` (run-tests.sh gives every run its own folder), else `/tmp`.
+func shotPath(_ name: String) -> String {
+    let dir = ProcessInfo.processInfo.environment["STUDIO_SHOTS"] ?? "/tmp"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    return dir + "/" + name
+}

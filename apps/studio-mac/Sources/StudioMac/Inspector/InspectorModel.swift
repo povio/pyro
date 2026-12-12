@@ -227,7 +227,7 @@ extension StudioModel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
             print("inspecttest: selection after drag: \(selectedPaths.count) elements")
             optionChanged(true)
-            canvas?.snapshot(to: "/tmp/studio-mac-inspect.png")
+            canvas?.snapshot(to: shotPath("studio-mac-inspect.png"))
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { print("inspecttest: PASS"); exit(0) }
         }
     }

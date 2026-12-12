@@ -131,7 +131,7 @@ final class FlowsTestRun: StatesTestRun {
             }
         }
         Thread.sleep(forTimeInterval: 0.5)
-        main { model.canvas?.snapshot(to: "/tmp/flowstest-inspector.png") }
+        main { model.canvas?.snapshot(to: shotPath("flowstest-inspector.png")) }
         main { model.panelTab = .design }
         var linkAdd: String?
         var gotA = false
@@ -157,7 +157,7 @@ final class FlowsTestRun: StatesTestRun {
         step("validation finds nothing wrong with the 3-node flow", main { f.issues.isEmpty }, "\(main { f.issues.map(\.message) })")
         main { model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 1.2)
-        main { model.canvas?.snapshot(to: "/tmp/flowstest-flow.png") }
+        main { model.canvas?.snapshot(to: shotPath("flowstest-flow.png")) }
 
         // 4. New State from here: a derived State, a node and a link in one step.
         let heading = rectOf(startFrame, "input")
@@ -191,7 +191,7 @@ final class FlowsTestRun: StatesTestRun {
         step("the step list grows live while recording", grew, "\(main { f.steps.map(\.text) })")
         main { model.canvas?.fit(frame: startFrame) }
         Thread.sleep(forTimeInterval: 1.0)
-        main { model.canvas?.snapshot(to: "/tmp/flowstest-recorder.png") }
+        main { model.canvas?.snapshot(to: shotPath("flowstest-recorder.png")) }
         main { f.stopRecording() }
         let stopped = wait(10) { f.recorded != nil }
         step("Stop ends the recording and keeps the steps", stopped && main { f.recording } == nil && main { f.recorded?.rows.count ?? 0 } >= 2, "\(main { f.recorded?.rows.map(\.text) ?? [] })")
@@ -228,7 +228,7 @@ final class FlowsTestRun: StatesTestRun {
             main {
                 if let n = f.currentNode, nodesSeen.last != n { nodesSeen.append(n) }
                 steps = max(steps, f.playLog.filter { $0.kind == "step" }.count)
-                if f.playing, f.currentNode != nil, !sawStrip { sawStrip = true; model.canvas?.snapshot(to: "/tmp/flowstest-play.png") }
+                if f.playing, f.currentNode != nil, !sawStrip { sawStrip = true; model.canvas?.snapshot(to: shotPath("flowstest-play.png")) }
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
@@ -276,7 +276,7 @@ final class FlowsTestRun: StatesTestRun {
         step("Diff: every frame has its own diff, its boxes inside the frame", main { model.diffs.count == 3 && model.diffs.allSatisfy { d in let sl = model.allSlots.first { $0.id == d.frame }!; return d.boxes.allSatisfy { CGRect(x: 0, y: 0, width: sl.width, height: sl.height).contains($0) } } }, "\(main { model.diffs.map { "\($0.name) \(String(format: "%.2f", $0.percent))%" } })")
         main { model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 1.0)
-        main { model.canvas?.snapshot(to: "/tmp/flowstest-diff.png") }
+        main { model.canvas?.snapshot(to: shotPath("flowstest-diff.png")) }
         var md: String?
         var mdDone = false
         Task { md = await model.reviewMarkdown(worktree: dir, key: "flowstest", attachImages: false); mdDone = true }
@@ -292,7 +292,7 @@ final class FlowsTestRun: StatesTestRun {
         step("a State that is gone is flagged on its node", wait(10) { !f.issues.isEmpty }, "\(main { f.issues.map { "\($0.kind): \($0.message)" } })")
         main { model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 1.0)
-        main { model.canvas?.snapshot(to: "/tmp/flowstest-issues.png") }
+        main { model.canvas?.snapshot(to: shotPath("flowstest-issues.png")) }
         _ = flagged
 
         print(failures == 0 ? "flowstest: ALL PASS" : "flowstest: \(failures) FAILED")
