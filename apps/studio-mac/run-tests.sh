@@ -97,6 +97,7 @@ run_with_timeout() {
   perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
 }
 
+rm -rf "$HERE/.last-failures"
 ROWS=(); FAILS=0
 for m in "${MODES[@]}"; do
   A=$(args_for "$m")
