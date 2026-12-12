@@ -3,6 +3,19 @@ import type { BrowserContext, Page } from './engine';
 
 export const baseURL = process.env.APP_URL ?? 'http://localhost:3000';
 
+/** Sets a control the way a State does (a script, not typing), so a control in a closed dialog works too. */
+async function setField(page: Page, selector: string, value: string | boolean | string[]): Promise<void> {
+  await page.evaluate(([sel, v]) => {
+    const el = document.querySelector(sel as string) as (HTMLInputElement & HTMLSelectElement) | null;
+    if (!el) return;
+    if (typeof v === 'boolean') el.checked = v;
+    else if (Array.isArray(v)) for (const o of Array.from(el.options)) o.selected = v.includes(o.value);
+    else el.value = v;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }, [selector, value] as const);
+}
+
 export interface StateSetup {
   name: string;
   route: string;

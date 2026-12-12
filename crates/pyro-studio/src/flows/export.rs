@@ -357,12 +357,12 @@ fn setup_code(s: &State, worktree: &Path) -> Vec<String> {
     out.push(format!("await page.goto({});", ts_str(s.route.as_deref().unwrap_or("/"))));
     out.push("await page.waitForLoadState('networkidle');".into());
     for (sel, v) in &s.ui.forms {
-        let l = format!("page.locator({})", ts_str(sel));
-        out.push(match v {
-            FormValue::Text(t) => format!("await {l}.fill({});", ts_str(t)),
-            FormValue::Checked(b) => format!("await {l}.setChecked({b});"),
-            FormValue::Many(vs) => format!("await {l}.selectOption({});", serde_json::to_string(vs).expect("json").replace('"', "'")),
-        });
+        let value = match v {
+            FormValue::Text(t) => serde_json::json!(t),
+            FormValue::Checked(b) => serde_json::json!(b),
+            FormValue::Many(vs) => serde_json::json!(vs),
+        };
+        out.push(format!("await setField(page, {}, {});", ts_str(sel), lit(&value, "")));
     }
     for st in &s.steps {
         out.push(step_code(st));
@@ -402,6 +402,7 @@ pub fn states_ts(states: &std::collections::HashMap<String, State>, worktree: &P
     let mut o = String::from(HEADER);
     o.push_str("import type { BrowserContext, Page } from './engine';\n\n");
     o.push_str("export const baseURL = process.env.APP_URL ?? 'http://localhost:3000';\n\n");
+    o.push_str("/** Sets a control the way a State does (a script, not typing), so a control in a closed dialog works too. */\nasync function setField(page: Page, selector: string, value: string | boolean | string[]): Promise<void> {\n  await page.evaluate(([sel, v]) => {\n    const el = document.querySelector(sel as string) as (HTMLInputElement & HTMLSelectElement) | null;\n    if (!el) return;\n    if (typeof v === 'boolean') el.checked = v;\n    else if (Array.isArray(v)) for (const o of Array.from(el.options)) o.selected = v.includes(o.value);\n    else el.value = v;\n    el.dispatchEvent(new Event('input', { bubbles: true }));\n    el.dispatchEvent(new Event('change', { bubbles: true }));\n  }, [selector, value] as const);\n}\n\n");
     o.push_str("export interface StateSetup {\n  name: string;\n  route: string;\n  /** Context options of the State: viewport, colour scheme, locale ... (for `test.use`). */\n  use: Record<string, unknown>;\n  /** Puts the page in this State. */\n  setup(page: Page, context: BrowserContext): Promise<void>;\n}\n\n");
     o.push_str("export const states: Record<string, StateSetup> = {\n");
     for id in ids {
