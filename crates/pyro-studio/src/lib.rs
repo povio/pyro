@@ -16,6 +16,10 @@ mod ffi;
 #[cfg(target_os = "macos")]
 mod surface;
 #[cfg(unix)]
+pub mod states;
+#[cfg(target_os = "macos")]
+mod states_ffi;
+#[cfg(unix)]
 pub mod workspace;
 #[cfg(target_os = "macos")]
 mod workspace_ffi;

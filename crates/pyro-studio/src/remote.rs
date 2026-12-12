@@ -204,9 +204,13 @@ fn read_message(reader: &mut BufReader<TcpStream>, conn: &std::sync::Weak<Conn>)
     }
 }
 
+/// A server's recent stderr lines.
+pub type LogBuf = Arc<Mutex<std::collections::VecDeque<String>>>;
+
 /// A `pyro serve --fork` server and the States registered on it.
 pub struct Server {
-    child: Child,
+    child: Mutex<Child>,
+    pid: u32,
     port: u16,
     control: Arc<Conn>,
     next_frame: AtomicU64,
@@ -215,19 +219,46 @@ pub struct Server {
 impl Server {
     /// Starts `bin serve --fork` on a free port and connects to it.
     pub fn spawn(bin: &Path) -> Result<Server, String> {
+        Server::spawn_logged(bin, None)
+    }
+
+    /// As [`Server::spawn`], with the server's stderr lines kept in `log` (newest last, 500 at
+    /// most) and the server in a process group of its own, so that the whole tree (templates
+    /// and forks) can be signalled at once. The server also watches this process
+    /// (`PYRO_PARENT_PID`) and leaves when it dies.
+    pub fn spawn_logged(bin: &Path, log: Option<LogBuf>) -> Result<Server, String> {
+        use std::os::unix::process::CommandExt;
         let port = TcpListener::bind(("127.0.0.1", 0))
             .and_then(|l| l.local_addr())
             .map_err(|e| format!("no free port: {e}"))?
             .port();
-        let child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string(), "--fork", "--cdp-max-connections", "64"])
             // The server leaves with this process, also when it is killed.
             .env("PYRO_PARENT_PID", std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(if std::env::var_os("PYRO_STUDIO_SERVER_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() })
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
+            .stderr(if log.is_some() {
+                Stdio::piped()
+            } else if std::env::var_os("PYRO_STUDIO_SERVER_STDERR").is_some() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .process_group(0);
+        let mut child = command.spawn().map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
+        if let (Some(log), Some(stderr)) = (log, child.stderr.take()) {
+            let _ = std::thread::Builder::new().name("pyro-studio-server-log".into()).spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let mut l = log.lock().unwrap();
+                    if l.len() >= 500 {
+                        l.pop_front();
+                    }
+                    l.push_back(line);
+                }
+            });
+        }
         let mut server_child = Some(child);
         let deadline = Instant::now() + Duration::from_secs(15);
         let control = loop {
@@ -250,7 +281,8 @@ impl Server {
         if caps["fork"] != json!(true) {
             return Err("the pyro binary has no fork mode".into());
         }
-        Ok(Server { child, port, control, next_frame: AtomicU64::new(1) })
+        let pid = child.id();
+        Ok(Server { child: Mutex::new(child), pid, port, control, next_frame: AtomicU64::new(1) })
     }
 
     /// Registers a State as a profile and waits until it is ready: the app at `url` booted at
@@ -262,6 +294,21 @@ impl Server {
         base: Option<u64>,
         setup: Value,
     ) -> Result<u64, String> {
+        let id = self.register_profile(url, viewport, base, setup, &[])?;
+        self.wait_profile(id, Duration::from_secs(90))?;
+        Ok(id)
+    }
+
+    /// Registers a profile and returns at once: it boots in the template ([`Server::wait_profile`]
+    /// says when). `init_scripts` run before the document's own scripts in every page.
+    pub fn register_profile(
+        &self,
+        url: &str,
+        viewport: (u32, u32),
+        base: Option<u64>,
+        setup: Value,
+        init_scripts: &[String],
+    ) -> Result<u64, String> {
         let mut profile = json!({ "url": url, "viewport": { "width": viewport.0, "height": viewport.1 } });
         if let Some(base) = base {
             profile["base"] = json!(base);
@@ -269,18 +316,41 @@ impl Server {
         if setup.as_array().is_some_and(|s| !s.is_empty()) {
             profile["setup"] = setup;
         }
+        if !init_scripts.is_empty() {
+            profile["initScripts"] = json!(init_scripts);
+        }
         let registered = self.control.call("Pyro.registerPreparedPage", profile, None)?;
-        let id = registered["profileId"].as_u64().ok_or("no profileId")?;
-        let deadline = Instant::now() + Duration::from_secs(90);
+        registered["profileId"].as_u64().ok_or_else(|| "no profileId".to_owned())
+    }
+
+    /// Waits until profile `id` is ready; the error of a failed one is the server's text
+    /// (`setup step <i> (<step>): <reason>`).
+    pub fn wait_profile(&self, id: u64, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
         loop {
             let status = self.control.call("Pyro.preparedProfileStatus", json!({ "profileId": id }), None)?;
             match status["state"].as_str() {
-                Some("ready") => return Ok(id),
-                Some("failed") => return Err(format!("State {id} failed: {}", status["error"].as_str().unwrap_or(""))),
-                _ if Instant::now() > deadline => return Err(format!("State {id} is still booting")),
-                _ => std::thread::sleep(Duration::from_millis(5)),
+                Some("ready") => return Ok(()),
+                Some("failed") => return Err(status["error"].as_str().unwrap_or("failed").to_owned()),
+                _ if Instant::now() > deadline => return Err(format!("profile {id} is still booting")),
+                _ => std::thread::sleep(Duration::from_millis(3)),
             }
         }
+    }
+
+    /// Retires a profile (it must not be the base of one that is still registered).
+    pub fn unregister_profile(&self, id: u64) {
+        let _ = self.control.call("Pyro.unregisterPreparedPage", json!({ "profileId": id }), None);
+    }
+
+    /// Whether the server process still runs.
+    pub fn alive(&self) -> bool {
+        matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
+    /// The server's process id (and its process group's).
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     /// Opens a frame of `state` at `spec`'s size (its `url` is the State's): a fork of the
@@ -354,17 +424,26 @@ impl Drop for Server {
         self.control.close();
         // SAFETY: a signal to our own child. SIGTERM: the server ends its templates and forks.
         unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
         }
+        // `killpg` below reaches what the server left behind (it is a group leader).
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if matches!(self.child.get_mut().unwrap().try_wait(), Ok(Some(_))) {
+                // SAFETY: the group this server led; stragglers (forks) end with it.
+                unsafe {
+                    libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // SAFETY: the group is the one this server leads.
+        unsafe {
+            libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = self.child.get_mut().unwrap().kill();
+        let _ = self.child.get_mut().unwrap().wait();
     }
 }
 
@@ -470,6 +549,17 @@ impl RemoteFrame {
     pub fn insert_text(&self, text: &str) -> Result<(), String> {
         self.caused();
         self.conn.call("Input.insertText", json!({ "text": text }), Some(&self.session)).map(|_| ())
+    }
+
+    /// Runs `Pyro.run` steps in the page (`{"keyboard": {"press": "Enter"}}`, ...); the result.
+    pub fn run(&self, steps: Value) -> Result<Value, String> {
+        self.caused();
+        self.conn.call("Pyro.run", json!({ "steps": steps, "timeout": 5000 }), Some(&self.session))
+    }
+
+    /// A key or chord (`Enter`, `Shift+Tab`) at the focused element.
+    pub fn press(&self, key: &str) -> Result<(), String> {
+        self.run(json!([{ "keyboard": { "press": key, "settle": false } }])).map(|_| ())
     }
 
     /// Evaluates `expression` in the page; its value, by value.
