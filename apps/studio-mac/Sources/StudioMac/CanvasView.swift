@@ -574,11 +574,6 @@ final class CanvasNSView: NSView {
                 press = nil
                 return
             }
-            if model.states.isStateFrame(slot.id) {
-                model.states.notice = "Select works on Live frames"
-                press = nil
-                return
-            }
             // A press on a selected element drags it; on anything else (or with ⌘ held) it starts a rubber band.
             let extend = event.modifierFlags.contains(.shift)
             let dragPath = extend || event.modifierFlags.contains(.command) ? nil : draggablePath(frame: slot.id, at: p)

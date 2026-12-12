@@ -234,7 +234,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     func loaded(frame: UInt32, ok: Bool) {
         DispatchQueue.main.async { [self] in
             if states.isStateFrame(frame) {
-                if !ok { states.openErrors[frame] = "its page is too large to show"; canvas?.updateOverlays() }
+                if !ok { states.openErrors[frame] = "its page is too large to show"; canvas?.updateOverlays() } else { maintainEdits() }
                 return
             }
             loadedCount += 1
@@ -293,7 +293,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     /// The element under the pointer, for the hover outline. One hit test at a time; the newest
     /// point waits.
     func hover(frame: UInt32, at p: CGPoint) {
-        guard let studio, !states.isStateFrame(frame) else { return }
+        guard let studio else { return }
         if hoverBusy {
             hoverNext = (frame, p)
             return
@@ -318,7 +318,6 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     func select(frame: UInt32, at p: CGPoint, extend: Bool = false) {
         guard let studio else { return }
-        if states.isStateFrame(frame) { states.notice = "Select works on Live frames"; return }
         commands.async { [self] in
             let hit = studio.hitTest(frame: frame, x: p.x, y: p.y)
             DispatchQueue.main.async { [self] in
@@ -334,7 +333,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             canvas?.showSelection([:])
             return
         }
-        let ids = slots.map(\.id)
+        let ids = allSlots.map(\.id)
         let paths = selectedPaths
         commands.async { [self] in
             var rects: [UInt32: [CGRect]] = [:]

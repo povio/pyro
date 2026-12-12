@@ -489,7 +489,11 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
         guard let core else { return }
         if !keepCount { counts[frame] = 0 }
         inputQueue.async { [weak self] in
-            do { try core.resetFrame(frame: frame) } catch {
+            do {
+                try core.resetFrame(frame: frame)
+                // The reset page lost the overrides of the edit session: put them back.
+                DispatchQueue.main.async { self?.model?.maintainEdits() }
+            } catch {
                 DispatchQueue.main.async { self?.notice = "Could not reset: \(error)"; self?.model?.canvas?.updateOverlays() }
             }
         }
