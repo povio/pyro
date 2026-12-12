@@ -16,7 +16,7 @@ pub mod server;
 pub mod store;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -249,6 +249,7 @@ impl StatesCore {
             sink: SharedSink(Arc::new(Mutex::new(sink))),
             remote: Mutex::new(None),
             interactions: AtomicU64::new(0),
+            pressed: AtomicBool::new(false),
         };
         let remote = live.connect()?;
         *live.remote.lock().unwrap() = Some(remote);
@@ -267,6 +268,8 @@ pub struct LiveFrame {
     sink: SharedSink,
     remote: Mutex<Option<RemoteFrame>>,
     interactions: AtomicU64,
+    /// A forced `Active` state holds the pointer button down.
+    pub(crate) pressed: AtomicBool,
 }
 
 impl LiveFrame {
@@ -323,6 +326,52 @@ impl LiveFrame {
     /// Evaluates a script in the page (not an interaction: it is for reading, and for tests).
     pub fn eval(&self, expression: &str) -> Result<Value, String> {
         self.with(|r| r.eval(expression))
+    }
+
+    /// The frame's viewport in CSS px.
+    pub fn viewport(&self) -> (u32, u32) {
+        (self.spec.width, self.spec.height)
+    }
+
+    /// A read-only script (inspection): its value as JSON text, as `Engine::query` gives it. What an
+    /// earlier edit changed is painted first (waits for that frame, at most 100 ms).
+    pub fn query_json(&self, source: &str) -> Result<String, String> {
+        self.with(|r| {
+            r.flush();
+            r.evaluate_json(source, false)
+        })
+    }
+
+    /// As [`LiveFrame::query_json`] without waiting for pending paints (for what does not lay out).
+    pub fn query_json_now(&self, source: &str) -> Result<String, String> {
+        self.with(|r| r.evaluate_json(source, false))
+    }
+
+    /// A script that may change the page (an edit): the frame that follows is its effect.
+    pub fn edit_json(&self, source: &str) -> Result<String, String> {
+        self.with(|r| r.evaluate_json(source, true))
+    }
+
+    /// A pointer event that is not the user's (forced states): not an interaction.
+    pub(crate) fn pointer(&self, kind: Mouse, x: f64, y: f64) -> Result<(), String> {
+        self.with(|r| r.mouse(kind, x, y, 0.0, 0.0))
+    }
+
+    pub fn set_scheme(&self, dark: bool) -> Result<(), String> {
+        self.with(|r| r.set_scheme(dark))
+    }
+
+    /// Waits until the frame an earlier edit caused is painted (at most 100 ms).
+    pub fn flush(&self) {
+        let _ = self.with(|r| {
+            r.flush();
+            Ok(())
+        });
+    }
+
+    /// Dirty tiles against whole viewports since the frame was opened or reset.
+    pub fn render_stats(&self) -> Option<crate::engine::RenderStats> {
+        self.remote.lock().unwrap().as_ref().map(|r| r.stats())
     }
 
     /// How many clicks, key presses, texts and wheel events the page took since it was opened

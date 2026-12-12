@@ -28,7 +28,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Engine, FrameId};
+use crate::engine::FrameId;
+use crate::host::FrameHost;
 
 /// CSS px of the frame's viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -158,7 +159,7 @@ pub struct Guide {
     pub px: f64,
 }
 
-fn q<T: for<'de> Deserialize<'de>>(engine: &Engine, frame: FrameId, script: String) -> Result<T, String> {
+fn q<T: for<'de> Deserialize<'de>>(engine: &dyn FrameHost, frame: FrameId, script: String) -> Result<T, String> {
     let json = engine.query(frame, script)?;
     serde_json::from_str(&json).map_err(|e| format!("unexpected inspector answer ({e}): {}", &json[..json.len().min(200)]))
 }
@@ -171,17 +172,17 @@ fn js<T: Serialize>(v: &T) -> String {
 const RESOLVE: &str = "let el=document.documentElement;for(const i of p){el=el&&el.children[i];}if(!el)return null;";
 
 /// The element tree of the page (without `<head>`, scripts and styles), in document order.
-pub fn layers(engine: &Engine, frame: FrameId) -> Result<Vec<Layer>, String> {
+pub fn layers(engine: &dyn FrameHost, frame: FrameId) -> Result<Vec<Layer>, String> {
     q(engine, frame, LAYERS_JS.to_string())
 }
 
 /// Changes when the DOM or the styles of the frame do: refetch `layers` then.
-pub fn generation(engine: &Engine, frame: FrameId) -> Option<u64> {
+pub fn generation(engine: &dyn FrameHost, frame: FrameId) -> Option<u64> {
     engine.generation(frame)
 }
 
 /// Rectangles of many elements in one call (`None` for a path that names nothing here).
-pub fn rects(engine: &Engine, frame: FrameId, paths: &[Vec<u32>]) -> Result<Vec<Option<Rect>>, String> {
+pub fn rects(engine: &dyn FrameHost, frame: FrameId, paths: &[Vec<u32>]) -> Result<Vec<Option<Rect>>, String> {
     let script = format!(
         "(function(ps){{return ps.map(p=>{{{RESOLVE}const r=el.getBoundingClientRect();return {{x:r.x,y:r.y,w:r.width,h:r.height}}}})}})({})",
         js(&paths)
@@ -190,12 +191,12 @@ pub fn rects(engine: &Engine, frame: FrameId, paths: &[Vec<u32>]) -> Result<Vec<
 }
 
 /// The deepest elements wholly inside `rect` (viewport CSS px), for a drag selection.
-pub fn nodes_in_rect(engine: &Engine, frame: FrameId, rect: Rect) -> Result<Vec<Vec<u32>>, String> {
+pub fn nodes_in_rect(engine: &dyn FrameHost, frame: FrameId, rect: Rect) -> Result<Vec<Vec<u32>>, String> {
     q(engine, frame, format!("({NODES_IN_RECT_JS})({})", js(&rect)))
 }
 
 /// The content box of the element `path` names (the area its children lay out in).
-pub fn content_box(engine: &Engine, frame: FrameId, path: &[u32]) -> Result<Option<Rect>, String> {
+pub fn content_box(engine: &dyn FrameHost, frame: FrameId, path: &[u32]) -> Result<Option<Rect>, String> {
     let script = format!(
         "(function(p){{{RESOLVE}const cs=getComputedStyle(el),r=el.getBoundingClientRect(),n=k=>parseFloat(cs.getPropertyValue(k))||0;const l=n('border-left-width')+n('padding-left'),t=n('border-top-width')+n('padding-top');return {{x:r.x+l,y:r.y+t,w:r.width-l-n('border-right-width')-n('padding-right'),h:r.height-t-n('border-bottom-width')-n('padding-bottom')}}}})({})",
         js(&path)
@@ -205,7 +206,7 @@ pub fn content_box(engine: &Engine, frame: FrameId, path: &[u32]) -> Result<Opti
 
 /// Box model, computed values, matched rules and component source of the element `path` names.
 /// `root` (the workspace folder) only makes paths relative for display; absolute paths do not need it.
-pub fn inspect(engine: &Engine, frame: FrameId, path: &[u32]) -> Result<Inspection, String> {
+pub fn inspect(engine: &dyn FrameHost, frame: FrameId, path: &[u32]) -> Result<Inspection, String> {
     #[derive(Deserialize)]
     struct Raw {
         tag: String,

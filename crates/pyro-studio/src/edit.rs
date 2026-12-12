@@ -28,7 +28,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::engine::Forced;
-use crate::engine::{Engine, FrameId};
+use crate::engine::FrameId;
+use crate::host::FrameHost;
 use crate::inspect::Source;
 
 /// Where a token's value applies.
@@ -60,7 +61,7 @@ pub struct Target {
 
 impl Target {
     /// Reads the locator of the element `path` names in `frame`.
-    pub fn locate(engine: &Engine, frame: FrameId, path: &[u32], source: Option<Source>) -> Result<Target, String> {
+    pub fn locate(engine: &dyn FrameHost, frame: FrameId, path: &[u32], source: Option<Source>) -> Result<Target, String> {
         #[derive(Deserialize)]
         struct Raw {
             tag: String,
@@ -287,6 +288,9 @@ pub enum View {
 pub struct Report {
     /// Per frame: operations that found their element, and those that did not.
     pub frames: Vec<(FrameId, u32, u32)>,
+    /// Frames that could not be asked at all (closed, the page is gone): they are in `frames`
+    /// with every operation missing; this says why.
+    pub skipped: Vec<(FrameId, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -372,7 +376,7 @@ impl EditSession {
 
     /// Applies `intents` as one undo step to every frame. `coalesce`: join the previous step when
     /// it edited the same keys (one scrub of a field is one step).
-    pub fn apply(&mut self, engine: &Engine, intents: Vec<EditIntent>, coalesce: bool) -> Result<Report, String> {
+    pub fn apply(&mut self, engine: &dyn FrameHost, intents: Vec<EditIntent>, coalesce: bool) -> Result<Report, String> {
         if intents.is_empty() {
             return Ok(Report::default());
         }
@@ -454,14 +458,14 @@ impl EditSession {
         }
     }
 
-    pub fn undo(&mut self, engine: &Engine) -> Result<Report, String> {
+    pub fn undo(&mut self, engine: &dyn FrameHost) -> Result<Report, String> {
         let Some(step) = self.undo.pop() else { return Ok(Report::default()) };
         let r = self.walk(engine, &step, true);
         self.redo.push(step);
         r
     }
 
-    pub fn redo(&mut self, engine: &Engine) -> Result<Report, String> {
+    pub fn redo(&mut self, engine: &dyn FrameHost) -> Result<Report, String> {
         let Some(step) = self.redo.pop() else { return Ok(Report::default()) };
         let r = self.walk(engine, &step, false);
         self.undo.push(step);
@@ -469,7 +473,7 @@ impl EditSession {
     }
 
     /// Moves the changes to the step's `before` (backwards) or `after`, and the frames with them.
-    fn walk(&mut self, engine: &Engine, step: &Step, backwards: bool) -> Result<Report, String> {
+    fn walk(&mut self, engine: &dyn FrameHost, step: &Step, backwards: bool) -> Result<Report, String> {
         let mut gone: Vec<Change> = Vec::new();
         for (key, before, after) in &step.entries {
             let (from, to) = if backwards { (after, before) } else { (before, after) };
@@ -489,7 +493,7 @@ impl EditSession {
     }
 
     /// Drops the override `id` (an undoable step).
-    pub fn revert(&mut self, engine: &Engine, id: u64) -> Result<Report, String> {
+    pub fn revert(&mut self, engine: &dyn FrameHost, id: u64) -> Result<Report, String> {
         let Some(c) = self.changes.iter().find(|c| c.id == id).cloned() else { return Ok(Report::default()) };
         let key = change_key(&c);
         let step = vec![(key.clone(), Some(c.clone()), None)];
@@ -511,7 +515,7 @@ impl EditSession {
     /// Takes the overrides of changes `ids` off the pages without restoring the originals: the
     /// source was rewritten, and the page (after HMR) shows the new values itself. The changes stay
     /// in `pending` until `forget`, so `restore` can put them back if the page did not follow.
-    pub fn release(&mut self, engine: &Engine, ids: &[u64]) -> Result<Report, String> {
+    pub fn release(&mut self, engine: &dyn FrameHost, ids: &[u64]) -> Result<Report, String> {
         let ops: Vec<serde_json::Value> = self.changes.iter().filter(|c| ids.contains(&c.id)).map(|c| {
             let mut o = op(c, true);
             o["kind"] = match &c.intent {
@@ -527,14 +531,22 @@ impl EditSession {
         let script = format!("(function(ops){{{PRELUDE}{RELEASE}}})({})", json(&ops));
         let mut report = Report::default();
         for (&f, a) in self.frames.iter().zip(engine.eval_many(self.frames.clone(), script)) {
-            let v: (u32, u32) = serde_json::from_str(&a?).map_err(|e| e.to_string())?;
-            report.frames.push((f, v.0, v.1));
+            match a {
+                Ok(a) => {
+                    let v: (u32, u32) = serde_json::from_str(&a).map_err(|e| e.to_string())?;
+                    report.frames.push((f, v.0, v.1));
+                }
+                Err(e) => {
+                    report.frames.push((f, 0, ids.len() as u32));
+                    report.skipped.push((f, e));
+                }
+            }
         }
         Ok(report)
     }
 
     /// Puts released overrides back on the pages.
-    pub fn restore(&mut self, engine: &Engine, ids: &[u64]) -> Result<Report, String> {
+    pub fn restore(&mut self, engine: &dyn FrameHost, ids: &[u64]) -> Result<Report, String> {
         let keys: Vec<String> = self.changes.iter().filter(|c| ids.contains(&c.id) && !c.intent.is_structural()).map(change_key).collect();
         let ops = self.ops_for_keys(&keys);
         self.run(engine, &self.frames.clone(), &ops)
@@ -550,32 +562,33 @@ impl EditSession {
 
     /// The computed value, class list, text, attribute or token value a change shows on the page
     /// now: what `release` is verified against.
-    pub fn read_back(&self, engine: &Engine, ids: &[u64]) -> Result<Vec<(u64, Option<String>)>, String> {
+    pub fn read_back(&self, engine: &dyn FrameHost, ids: &[u64]) -> Result<Vec<(u64, Option<String>)>, String> {
         let list: Vec<&Change> = self.changes.iter().filter(|c| ids.contains(&c.id)).collect();
-        let Some(&frame) = self.frames.first() else { return Ok(Vec::new()) };
+        if self.frames.is_empty() {
+            return Ok(Vec::new());
+        }
         let asks: Vec<serde_json::Value> = list.iter().map(|c| read_op(&c.intent)).collect();
-        let script = format!("(function(ops){{{PRELUDE}return ops.map(o=>{{if(!o)return null;if(o.kind==='token')return getComputedStyle(document.documentElement).getPropertyValue(o.name).trim();const e=find(o.t);if(!e)return null;switch(o.kind){{case 'style':return getComputedStyle(e).getPropertyValue(o.prop);case 'class':return e.getAttribute('class')||'';case 'text':return e.textContent;case 'attr':return e.getAttribute(o.name);}}return null}})}})({})", json(&asks));
-        let vals: Vec<Option<String>> = serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())?;
+        let vals = self.read_first(engine, &asks)?;
         Ok(list.iter().map(|c| c.id).zip(vals).collect())
     }
 
     /// Takes the structure previews off the pages (last in, first out) but keeps the changes:
     /// React owns the DOM, and a re-render that finds nodes where it did not put them fails, so
     /// write-back calls this before the files are written. `resume_structure` puts them back.
-    pub fn suspend_structure(&mut self, engine: &Engine) -> Result<Report, String> {
+    pub fn suspend_structure(&mut self, engine: &dyn FrameHost) -> Result<Report, String> {
         let mut ops: Vec<serde_json::Value> = self.changes.iter().filter(|c| c.intent.is_structural()).map(|c| op(c, false)).collect();
         ops.reverse();
         self.run(engine, &self.frames.clone(), &ops)
     }
 
-    pub fn resume_structure(&mut self, engine: &Engine) -> Result<Report, String> {
+    pub fn resume_structure(&mut self, engine: &dyn FrameHost) -> Result<Report, String> {
         let ops: Vec<serde_json::Value> = self.changes.iter().filter(|c| c.intent.is_structural()).map(|c| op(c, true)).collect();
         self.run(engine, &self.frames.clone(), &ops)
     }
 
     /// Whether a structure change is on the page of `frame` and still where it put things.
     /// `Some(false)`: a re-render clobbered it (`reapply` puts it back).
-    pub fn structure_intact(&self, engine: &Engine, frame: FrameId) -> Option<bool> {
+    pub fn structure_intact(&self, engine: &dyn FrameHost, frame: FrameId) -> Option<bool> {
         if !self.changes.iter().any(|c| c.intent.is_structural()) {
             return None;
         }
@@ -586,7 +599,7 @@ impl EditSession {
     }
 
     /// Drops every override and the undo history.
-    pub fn clear(&mut self, engine: &Engine) -> Result<Report, String> {
+    pub fn clear(&mut self, engine: &dyn FrameHost) -> Result<Report, String> {
         let ops = self.ops_for_all(false);
         self.changes.clear();
         self.undo.clear();
@@ -596,7 +609,7 @@ impl EditSession {
     }
 
     /// Before: the originals in every frame; After and Split: the overrides.
-    pub fn set_view(&mut self, engine: &Engine, view: View) -> Result<Report, String> {
+    pub fn set_view(&mut self, engine: &dyn FrameHost, view: View) -> Result<Report, String> {
         let was = self.view;
         self.view = view;
         if (was == View::Before) == (view == View::Before) {
@@ -610,7 +623,7 @@ impl EditSession {
 
     /// Frames whose page no longer carries the session's overrides (reloaded, or the element was
     /// replaced). Cheap: only frames whose render stamp moved are asked.
-    pub fn maintain(&mut self, engine: &Engine) -> Vec<FrameId> {
+    pub fn maintain(&mut self, engine: &dyn FrameHost) -> Vec<FrameId> {
         let mut lost = Vec::new();
         if self.changes.is_empty() && self.forced.is_empty() || self.view == View::Before {
             return lost;
@@ -629,7 +642,7 @@ impl EditSession {
     }
 
     /// Puts every override, and the forced states, back on `frames`.
-    pub fn reapply(&mut self, engine: &Engine, frames: &[FrameId]) -> Result<Report, String> {
+    pub fn reapply(&mut self, engine: &dyn FrameHost, frames: &[FrameId]) -> Result<Report, String> {
         let ops = self.ops_for_all(true);
         let report = self.run(engine, frames, &ops)?;
         for &f in frames {
@@ -647,7 +660,7 @@ impl EditSession {
     // MARK: Forced states
 
     /// Forces `state` on the element `path` names in `frame`.
-    pub fn force_state(&mut self, engine: &Engine, frame: FrameId, path: Vec<u32>, state: Forced) -> bool {
+    pub fn force_state(&mut self, engine: &dyn FrameHost, frame: FrameId, path: Vec<u32>, state: Forced) -> bool {
         let ok = engine.force(frame, path.clone(), state);
         let entry = self.forced.entry(frame).or_insert((path.clone(), Forcing { state: Forced::None, dark: None }));
         entry.0 = path;
@@ -656,7 +669,7 @@ impl EditSession {
     }
 
     /// Dark or light in `frame`; `None` goes back to the page's own.
-    pub fn set_dark(&mut self, engine: &Engine, frame: FrameId, dark: Option<bool>) {
+    pub fn set_dark(&mut self, engine: &dyn FrameHost, frame: FrameId, dark: Option<bool>) {
         self.apply_dark(engine, frame, dark);
         let entry = self.forced.entry(frame).or_insert((Vec::new(), Forcing { state: Forced::None, dark: None }));
         entry.1.dark = dark;
@@ -666,7 +679,7 @@ impl EditSession {
         self.forced.get(&frame).map(|f| f.1)
     }
 
-    fn apply_dark(&mut self, engine: &Engine, frame: FrameId, dark: Option<bool>) {
+    fn apply_dark(&mut self, engine: &dyn FrameHost, frame: FrameId, dark: Option<bool>) {
         let strategy = self.dark_strategy(engine, frame);
         engine.set_scheme(frame, dark == Some(true));
         let script = format!(
@@ -678,7 +691,7 @@ impl EditSession {
     }
 
     /// How the page's stylesheets switch to dark (read once).
-    pub fn dark_strategy(&mut self, engine: &Engine, frame: FrameId) -> DarkStrategy {
+    pub fn dark_strategy(&mut self, engine: &dyn FrameHost, frame: FrameId) -> DarkStrategy {
         if let Some(s) = &self.strategy {
             return s.clone();
         }
@@ -691,7 +704,7 @@ impl EditSession {
 
     /// The design tokens of `frame`'s page, as of now (an overridden token shows its new value in
     /// `resolved` and `changed`).
-    pub fn tokens(&self, engine: &Engine, frame: FrameId) -> Result<Vec<Token>, String> {
+    pub fn tokens(&self, engine: &dyn FrameHost, frame: FrameId) -> Result<Vec<Token>, String> {
         #[derive(Deserialize)]
         struct Raw {
             name: String,
@@ -722,7 +735,7 @@ impl EditSession {
     // MARK: Operations
 
     /// The old values of the keys the session has not seen, read once from the first frame.
-    fn read_olds(&self, engine: &Engine, intents: &[EditIntent]) -> Result<Vec<Option<String>>, String> {
+    fn read_olds(&self, engine: &dyn FrameHost, intents: &[EditIntent]) -> Result<Vec<Option<String>>, String> {
         let mut asks = Vec::new();
         for i in intents {
             let key = i.key();
@@ -735,9 +748,36 @@ impl EditSession {
         if asks.iter().all(serde_json::Value::is_null) {
             return Ok(vec![None; intents.len()]);
         }
-        let Some(&frame) = self.frames.first() else { return Ok(vec![None; intents.len()]) };
+        self.read_first(engine, &asks)
+    }
+
+    /// Answers `asks` (`read_op`s) from the first frame that has each element: the frame the
+    /// session lists first may be a State frame that lacks it.
+    fn read_first(&self, engine: &dyn FrameHost, asks: &[serde_json::Value]) -> Result<Vec<Option<String>>, String> {
         let script = format!("(function(ops){{{PRELUDE}return ops.map(o=>{{if(!o)return null;if(o.kind==='token')return getComputedStyle(document.documentElement).getPropertyValue(o.name).trim();const e=find(o.t);if(!e)return null;switch(o.kind){{case 'style':return getComputedStyle(e).getPropertyValue(o.prop);case 'class':return e.getAttribute('class')||'';case 'text':return e.textContent;case 'attr':return e.getAttribute(o.name);}}return null}})}})({})", json(&asks));
-        serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())
+        let mut out: Vec<Option<String>> = vec![None; asks.len()];
+        let mut first_error = None;
+        for (n, &frame) in self.frames.iter().enumerate() {
+            let vals: Result<Vec<Option<String>>, String> = engine.query(frame, script.clone()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string()));
+            match vals {
+                Ok(vals) => {
+                    for (slot, v) in out.iter_mut().zip(vals) {
+                        if slot.is_none() {
+                            *slot = v;
+                        }
+                    }
+                }
+                Err(e) if n == 0 => first_error = Some(e),
+                Err(_) => {}
+            }
+            if asks.iter().zip(&out).all(|(a, o)| a.is_null() || o.is_some()) {
+                return Ok(out);
+            }
+        }
+        match first_error {
+            Some(e) if out.iter().all(Option::is_none) => Err(e),
+            _ => Ok(out),
+        }
     }
 
     fn ops_for_keys(&self, keys: &[String]) -> Vec<serde_json::Value> {
@@ -828,19 +868,33 @@ impl EditSession {
         serde_json::json!({"kind":"token","name":name,"inline":inline,"rules":rules})
     }
 
-    fn run(&self, engine: &Engine, frames: &[FrameId], ops: &[serde_json::Value]) -> Result<Report, String> {
+    fn run(&self, engine: &dyn FrameHost, frames: &[FrameId], ops: &[serde_json::Value]) -> Result<Report, String> {
         if ops.is_empty() {
             return Ok(Report::default());
         }
         let script = format!("(function(ops){{{PRELUDE}{STRUCT_JS}{RUN}}})({})", json(&ops));
         let answers = engine.eval_many(frames.to_vec(), script);
         let mut report = Report::default();
+        let mut first_error = None;
         for (&f, a) in frames.iter().zip(answers) {
-            let a = a?;
-            let v: (u32, u32) = serde_json::from_str(&a).map_err(|e| format!("{e}: {a}"))?;
-            report.frames.push((f, v.0, v.1));
+            match a {
+                Ok(a) => {
+                    let v: (u32, u32) = serde_json::from_str(&a).map_err(|e| format!("{e}: {a}"))?;
+                    report.frames.push((f, v.0, v.1));
+                }
+                // A frame that cannot answer (a State frame closed meanwhile) is skipped and
+                // reported; the others still got the edit.
+                Err(e) => {
+                    report.frames.push((f, 0, ops.len() as u32));
+                    report.skipped.push((f, e.clone()));
+                    first_error.get_or_insert(e);
+                }
+            }
         }
-        Ok(report)
+        match first_error {
+            Some(e) if report.skipped.len() == frames.len() => Err(e),
+            _ => Ok(report),
+        }
     }
 }
 

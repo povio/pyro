@@ -24,7 +24,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{EditIntent, NodeSpec, Target};
-use crate::engine::{Engine, FrameId};
+use crate::engine::FrameId;
+use crate::host::FrameHost;
 use crate::inspect::Source;
 
 // ───────────────────────────── geometry snapshot ─────────────────────────────
@@ -274,7 +275,7 @@ pub struct DragSession {
 
 impl DragSession {
     /// Reads the geometry (one script, one layout). `dragged`: the path of the element being moved.
-    pub fn begin(engine: &Engine, frame: FrameId, dragged: Option<Vec<u32>>) -> Result<DragSession, String> {
+    pub fn begin(engine: &dyn FrameHost, frame: FrameId, dragged: Option<Vec<u32>>) -> Result<DragSession, String> {
         let json = engine.query(frame, GEOMETRY_JS.to_string())?;
         DragSession::from_json(&json, dragged)
     }
@@ -481,7 +482,7 @@ pub enum PathOp {
 /// Turns `op` into the intent, naming elements as the session does (locator and, when the
 /// inspector found one, source). `before` is read from the DOM: the child that sits at `index`
 /// once the moved element has left.
-pub fn intent_from_op(engine: &Engine, frame: FrameId, op: &PathOp, sources: &HashMap<Vec<u32>, Source>) -> Result<EditIntent, String> {
+pub fn intent_from_op(engine: &dyn FrameHost, frame: FrameId, op: &PathOp, sources: &HashMap<Vec<u32>, Source>) -> Result<EditIntent, String> {
     let t = |p: &Vec<u32>| Target::locate(engine, frame, p, sources.get(p).cloned());
     let before_of = |parent: &[u32], index: u32, skip: Option<&Vec<u32>>| -> Result<Option<Target>, String> {
         let script = format!(

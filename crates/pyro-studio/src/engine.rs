@@ -6,10 +6,11 @@
 //! [`Sink`]. There is no frame callback in Pyro yet, so "would look different" is the same poll
 //! of render stamps that the screencast uses.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,46 @@ pub trait Sink: Send + 'static {
     /// On the browser thread: copy what you need, `rgba` is reused for the next frame.
     fn frame(&self, update: &FrameUpdate, rgba: &[u8]);
     fn loaded(&self, frame: FrameId, ok: bool);
+}
+
+/// What a frame's renders were so far: how often a dirty tile was enough.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderStats {
+    /// Frames delivered to the sink.
+    pub frames: u64,
+    /// Of those, dirty tiles.
+    pub tiles: u64,
+    /// Of those, the whole viewport.
+    pub fulls: u64,
+    pub last_full: bool,
+    pub last_paint_ms: f64,
+    pub last_raster_ms: f64,
+}
+
+/// The render stats of every frame of one source (an engine, a States object).
+#[derive(Default)]
+pub struct StatsBook(Mutex<HashMap<FrameId, RenderStats>>);
+
+impl StatsBook {
+    pub fn record(&self, u: &FrameUpdate) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let s = m.entry(u.frame).or_default();
+        s.frames += 1;
+        if u.full {
+            s.fulls += 1;
+        } else {
+            s.tiles += 1;
+        }
+        s.last_full = u.full;
+        s.last_paint_ms = u.paint_ms;
+        s.last_raster_ms = u.raster_ms;
+    }
+    pub fn get(&self, frame: FrameId) -> Option<RenderStats> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&frame).copied()
+    }
+    pub fn forget(&self, frame: FrameId) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +163,9 @@ enum Cmd {
     Query(FrameId, String, Sender<Result<String, String>>),
     /// What a frame's render stamp is now: changes whenever its DOM or styles do.
     Stamp(FrameId, Sender<Option<u64>>),
+    /// Paints what earlier commands changed (so that a question about the layout cannot make the
+    /// paint a full one); answers when it has.
+    Flush(Sender<()>),
     Shutdown,
 }
 
@@ -131,6 +175,7 @@ pub struct Engine {
     wake: Arc<AtomicBool>,
     handle: LoopHandle<Browser>,
     thread: Option<JoinHandle<()>>,
+    stats: Arc<StatsBook>,
 }
 
 impl Engine {
@@ -147,16 +192,18 @@ impl Engine {
             pyro_js::configure_process();
         });
         let (tx, rx) = mpsc::channel();
+        let stats = Arc::new(StatsBook::default());
+        let thread_stats = stats.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let wake = Arc::new(AtomicBool::new(false));
         let thread_wake = wake.clone();
         let thread = std::thread::Builder::new()
             .name("pyro-studio-browser".into())
             .stack_size(STACK_BYTES)
-            .spawn(move || run(rx, thread_wake, ready_tx, sink))
+            .spawn(move || run(rx, thread_wake, ready_tx, sink, thread_stats))
             .map_err(|e| e.to_string())?;
         let handle = ready_rx.recv().map_err(|_| "the browser thread stopped while starting".to_string())??;
-        Ok(Engine { tx, wake, handle, thread: Some(thread) })
+        Ok(Engine { tx, wake, handle, thread: Some(thread), stats })
     }
 
     fn send(&self, cmd: Cmd) {
@@ -227,6 +274,14 @@ impl Engine {
     pub fn eval(&self, frame: FrameId, source: String) -> Result<String, String> {
         self.ask(|r| Cmd::Eval(frame, source, r)).unwrap_or_else(|| Err("the engine stopped".into()))
     }
+    /// How `frame`'s renders went (tiles against full viewports).
+    pub fn render_stats(&self, frame: FrameId) -> Option<RenderStats> {
+        self.stats.get(frame)
+    }
+    /// Paints what earlier commands changed and returns.
+    pub fn flush(&self) {
+        let _ = self.ask(Cmd::Flush);
+    }
 }
 
 impl Drop for Engine {
@@ -292,6 +347,7 @@ struct State {
     frames: Vec<Frame>,
     next: FrameId,
     sink: Box<dyn Sink>,
+    stats: Arc<StatsBook>,
 }
 
 fn run(
@@ -299,6 +355,7 @@ fn run(
     wake: Arc<AtomicBool>,
     ready: SyncSender<Result<LoopHandle<Browser>, String>>,
     sink: Box<dyn Sink>,
+    stats: Arc<StatsBook>,
 ) {
     let thread = match pyro_cdp::engine::EngineHost::prepare_thread() {
         Ok(t) => t,
@@ -308,7 +365,7 @@ fn run(
         }
     };
     let _ = ready.send(Ok(thread.handle()));
-    let mut s = State { thread, frames: Vec::new(), next: 1, sink };
+    let mut s = State { thread, frames: Vec::new(), next: 1, sink, stats };
     loop {
         loop {
             match rx.try_recv() {
@@ -350,7 +407,7 @@ impl State {
     fn command(&mut self, cmd: Cmd) {
         // A question about the layout syncs it, and a paint that finds the layout already synced
         // repaints the whole viewport: paint what an earlier command changed first.
-        if matches!(cmd, Cmd::HitTest(..) | Cmd::Rect(..) | Cmd::Query(..)) && self.frames.iter().any(|f| f.cause.is_some()) {
+        if matches!(cmd, Cmd::HitTest(..) | Cmd::Rect(..) | Cmd::Query(..) | Cmd::Flush(..)) && self.frames.iter().any(|f| f.cause.is_some()) {
             self.render();
         }
         match cmd {
@@ -360,6 +417,7 @@ impl State {
             Cmd::Close(id) => {
                 if let Some(i) = self.frames.iter().position(|f| f.id == id) {
                     let f = self.frames.remove(i);
+                    self.stats.forget(id);
                     self.thread.browser.close_page(f.page);
                 }
             }
@@ -402,12 +460,7 @@ impl State {
                 let _ = reply.send(rect);
             }
             Cmd::SetStyle { frames, path, property, value, reply } => {
-                let source = format!(
-                    "(function(p,k,v){{let e=document.documentElement;for(const i of p){{e=e.children[i];if(!e)return 0}}e.style.setProperty(k,v);return 1}})({},{},{})",
-                    serde_json::to_string(&path).unwrap_or_default(),
-                    serde_json::to_string(&property).unwrap_or_default(),
-                    serde_json::to_string(&value).unwrap_or_default(),
-                );
+                let source = set_style_script(&path, &property, &value);
                 let mut n = 0;
                 for id in frames {
                     if self.eval(id, &source).is_ok_and(|v| v == "1") {
@@ -449,6 +502,9 @@ impl State {
                     let (a, b, c) = dom.render_stamp();
                     a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ c.rotate_left(17)
                 }));
+            }
+            Cmd::Flush(reply) => {
+                let _ = reply.send(());
             }
             Cmd::Shutdown => {}
         }
@@ -634,6 +690,7 @@ impl State {
                 raster_ms,
                 since_cause_ms: f.cause.take().map(ms),
             };
+            self.stats.record(&update);
             self.sink.frame(&update, &image.data);
             let _ = f.raster.recycle.send(image.data);
         }
@@ -707,6 +764,16 @@ impl RasterThread {
             .map_err(|e| e.to_string())?;
         Ok(RasterThread { tx, rx, recycle })
     }
+}
+
+/// The script that sets an inline style on the element `path` names (1 when it did, 0 when not).
+pub fn set_style_script(path: &[u32], property: &str, value: &str) -> String {
+    format!(
+        "(function(p,k,v){{let e=document.documentElement;for(const i of p){{e=e.children[i];if(!e)return 0}}e.style.setProperty(k,v);return 1}})({},{},{})",
+        serde_json::to_string(path).unwrap_or_default(),
+        serde_json::to_string(property).unwrap_or_default(),
+        serde_json::to_string(value).unwrap_or_default(),
+    )
 }
 
 fn ms(since: Instant) -> f64 {

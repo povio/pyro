@@ -11,7 +11,7 @@ use super::adapter::Options;
 use super::tailwind::{parse_color, px_of};
 use super::{format_files, plan, FormatReport, WritePlan};
 use crate::edit::{Change, EditIntent, EditSession};
-use crate::engine::Engine;
+use crate::host::FrameHost;
 
 #[derive(Clone, Debug)]
 pub struct Verified {
@@ -38,11 +38,11 @@ pub struct Outcome {
 /// The page's render stamp: it moves whenever the DOM or styles change, which after the write
 /// is HMR (a re-render, a swapped stylesheet) or a reload. The session's own overrides were
 /// applied before the stamp was first read.
-fn count(engine: &Engine, frame: crate::engine::FrameId) -> i64 {
+fn count(engine: &dyn FrameHost, frame: crate::engine::FrameId) -> i64 {
     engine.generation(frame).map_or(-2, |g| g as i64)
 }
 
-pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &Options, timeout: Duration) -> Outcome {
+pub fn apply(session: &Mutex<EditSession>, engine: &dyn FrameHost, root: &Path, opts: &Options, timeout: Duration) -> Outcome {
     let lock = || session.lock().unwrap_or_else(|e| e.into_inner());
     let (changes, frames) = {
         let s = lock();

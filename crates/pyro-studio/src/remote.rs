@@ -19,12 +19,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::engine::{FrameId, FrameSpec, FrameUpdate, Mouse, Sink};
+use crate::engine::{FrameId, FrameSpec, FrameUpdate, Mouse, Sink, StatsBook};
 
 /// The fork's `copyMs` of each frame's latest event (`FrameUpdate::raster_ms` has it folded in).
 static LAST_COPY_MS: std::sync::LazyLock<Mutex<HashMap<FrameId, f64>>> = std::sync::LazyLock::new(Mutex::default);
@@ -44,6 +44,9 @@ const MAX_FRAME_BYTES: u64 = 512 * 1024 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a command may take to change its frame's pixels and still count as their cause.
 const CAUSE_EXPIRES: Duration = Duration::from_millis(100);
+
+/// When the oldest command that should change a frame's pixels ran, until a frame answers it.
+type Cause = (Mutex<Option<Instant>>, Condvar);
 
 type OnEvent = Box<dyn FnMut(&Conn, &Value) + Send>;
 
@@ -387,8 +390,9 @@ impl Server {
         let n = self.next_frame.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("pyro-studio-{}-{n}.frame", std::process::id()));
         let map = Arc::new(Mutex::new(Arc::new(Map::create(&path, SHM_HEADER + capacity_px.unwrap_or(width * height) * 4)?)));
-        let cause: Arc<Mutex<Option<Instant>>> = Arc::default();
-        let (reader_map, reader_cause) = (map.clone(), cause.clone());
+        let cause: Arc<Cause> = Arc::default();
+        let stats = Arc::new(StatsBook::default());
+        let (reader_map, reader_cause, reader_stats) = (map.clone(), cause.clone(), stats.clone());
         let mut grown = 0u32;
         let on_event: OnEvent = Box::new(move |conn, message| {
             let p = &message["params"];
@@ -397,9 +401,13 @@ impl Server {
                     let current = reader_map.lock().unwrap().clone();
                     if let Some((update, pixels)) = current.frame(frame, p) {
                         LAST_COPY_MS.lock().unwrap().insert(frame, p["copyMs"].as_f64().unwrap_or(0.0));
-                        let since = reader_cause.lock().unwrap().take().map(|t| t.elapsed());
+                        let since = reader_cause.0.lock().unwrap().take().map(|t| t.elapsed());
                         let since_cause_ms = since.filter(|d| *d <= CAUSE_EXPIRES).map(|d| d.as_secs_f64() * 1000.0);
-                        sink.frame(&FrameUpdate { since_cause_ms, ..update }, pixels);
+                        let update = FrameUpdate { since_cause_ms, ..update };
+                        reader_stats.record(&update);
+                        sink.frame(&update, pixels);
+                        // A question that waited for this frame to be painted may go on.
+                        reader_cause.1.notify_all();
                     }
                     // The fork writes the next frame only now.
                     let _ = conn.send("Page.screencastFrameAck", json!({ "sessionId": p["sessionId"] }), message["sessionId"].as_str());
@@ -464,7 +472,7 @@ impl Server {
             marks.push(("screencast", t.elapsed()));
             eprintln!("pyro-studio: frame {frame} of State {state}: {marks:?}");
         }
-        Ok(RemoteFrame { conn, session, cause, _map: map })
+        Ok(RemoteFrame { conn, session, cause, stats, frame, _map: map })
     }
 }
 
@@ -572,13 +580,35 @@ impl Drop for Map {
 pub struct RemoteFrame {
     conn: Arc<Conn>,
     session: String,
-    cause: Arc<Mutex<Option<Instant>>>,
+    cause: Arc<Cause>,
+    stats: Arc<StatsBook>,
+    frame: FrameId,
     _map: Arc<Mutex<Arc<Map>>>,
 }
 
 impl RemoteFrame {
     fn caused(&self) {
-        *self.cause.lock().unwrap() = Some(Instant::now());
+        *self.cause.0.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// Waits until the frame a command caused has been delivered (at most until the command stops
+    /// counting as its cause). A question about the layout asked before that makes the fork's
+    /// paint a full one instead of a dirty tile, as in-process frames paint pending changes first.
+    pub fn flush(&self) {
+        let mut g = self.cause.0.lock().unwrap();
+        while let Some(t) = *g {
+            let age = t.elapsed();
+            if age >= CAUSE_EXPIRES {
+                *g = None;
+                return;
+            }
+            g = self.cause.1.wait_timeout(g, CAUSE_EXPIRES - age).unwrap().0;
+        }
+    }
+
+    /// How this fork's frames went so far.
+    pub fn stats(&self) -> crate::engine::RenderStats {
+        self.stats.get(self.frame).unwrap_or_default()
     }
 
     /// A pointer event at `(x, y)` CSS px of the viewport (`dx`, `dy`: a wheel's deltas).
@@ -592,6 +622,14 @@ impl RemoteFrame {
         self.caused();
         let params = json!({ "type": kind, "x": x, "y": y, "button": button, "clickCount": 1, "deltaX": dx, "deltaY": dy });
         self.conn.call("Input.dispatchMouseEvent", params, Some(&self.session)).map(|_| ())
+    }
+
+    /// `prefers-color-scheme` (and `light-dark()`) of the page: dark or the default light.
+    pub fn set_scheme(&self, dark: bool) -> Result<(), String> {
+        self.caused();
+        let value = if dark { "dark" } else { "light" };
+        let params = json!({ "media": "", "features": [{ "name": "prefers-color-scheme", "value": value }] });
+        self.conn.call("Emulation.setEmulatedMedia", params, Some(&self.session)).map(|_| ())
     }
 
     /// Types `text` into the focused element.
@@ -614,6 +652,32 @@ impl RemoteFrame {
     /// Evaluates `expression` in the page; its value, by value.
     pub fn eval(&self, expression: &str) -> Result<Value, String> {
         self.caused();
+        self.evaluate(expression)
+    }
+
+    /// As [`RemoteFrame::eval`] for a read: the script is not the cause of a frame.
+    pub fn query(&self, expression: &str) -> Result<Value, String> {
+        self.evaluate(expression)
+    }
+
+    /// The same script's value as the in-process engine gives it: JSON text, `undefined` when it has none.
+    pub fn evaluate_json(&self, expression: &str, causes: bool) -> Result<String, String> {
+        if causes {
+            self.caused();
+        }
+        let params = json!({ "expression": expression, "returnByValue": true });
+        let mut r = self.conn.call("Runtime.evaluate", params, Some(&self.session))?;
+        if let Some(e) = r.get("exceptionDetails") {
+            return Err(format!("the script threw: {}", e["exception"]["description"].as_str().unwrap_or("")));
+        }
+        let result = &mut r["result"];
+        if result["type"] == "undefined" {
+            return Ok("undefined".into());
+        }
+        Ok(result["value"].take().to_string())
+    }
+
+    fn evaluate(&self, expression: &str) -> Result<Value, String> {
         let params = json!({ "expression": expression, "returnByValue": true });
         let mut r = self.conn.call("Runtime.evaluate", params, Some(&self.session))?;
         if let Some(e) = r.get("exceptionDetails") {

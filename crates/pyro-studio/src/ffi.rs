@@ -1,4 +1,5 @@
-//! What the Swift shell sees (UniFFI). Thin: every call goes to `engine`.
+//! What the Swift shell sees (UniFFI). Thin: every call goes to `engine` (Live frames) or, for a
+//! frame that `States` opened, to its fork (State frames): see `frames`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,6 +8,8 @@ use std::time::Instant;
 use crate::writeback;
 use crate::edit::{self, EditIntent, EditSession, Scope, Target};
 use crate::engine::{self, Engine, FrameId, FrameSpec, FrameUpdate, Sink};
+use crate::frames::{Holder, Host, Remotes};
+use crate::host::FrameHost;
 use crate::inspect;
 use crate::surface::Surface;
 
@@ -201,7 +204,7 @@ pub trait FrameListener: Send + Sync {
 /// Surfaces a frame's pixels rotate through, so the one on screen is not written to.
 const POOL: usize = 3;
 
-struct Surfaces {
+pub(crate) struct Surfaces {
     listener: Arc<dyn FrameListener>,
     pools: Mutex<HashMap<FrameId, (Vec<Surface>, usize)>>,
     /// Each frame's pixels from before the session's first edit (Split draws them).
@@ -209,6 +212,10 @@ struct Surfaces {
 }
 
 impl Surfaces {
+    pub(crate) fn new(listener: Arc<dyn FrameListener>) -> Arc<Surfaces> {
+        Arc::new(Surfaces { listener, pools: Mutex::new(HashMap::new()), held: Mutex::new(HashMap::new()) })
+    }
+
     /// Keeps the surface `frame` shows now as its "before" picture: it leaves the rotation, so
     /// later frames are written elsewhere.
     fn hold(&self, frame: FrameId) -> bool {
@@ -224,7 +231,19 @@ impl Surfaces {
     }
 }
 
-struct SinkOf(Arc<Surfaces>);
+impl Holder for Surfaces {
+    fn hold(&self, frame: FrameId) -> bool {
+        Surfaces::hold(self, frame)
+    }
+    fn held(&self) -> Vec<(FrameId, u64)> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(f, s)| (*f, s.pointer())).collect()
+    }
+    fn release(&self, frame: FrameId) {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);
+    }
+}
+
+pub(crate) struct SinkOf(pub(crate) Arc<Surfaces>);
 
 impl Sink for SinkOf {
     fn frame(&self, u: &FrameUpdate, rgba: &[u8]) {
@@ -281,8 +300,11 @@ impl Sink for Surfaces {
 
 #[derive(uniffi::Object)]
 pub struct Studio {
-    engine: Engine,
+    /// Live frames (`host.engine`) and, through `remotes`, the State frames `States` opened.
+    host: Host,
     surfaces: Arc<Surfaces>,
+    /// The Live frames, in the order they were opened.
+    live: Mutex<Vec<FrameId>>,
     session: Mutex<EditSession>,
     /// Component sources the inspector found, by element path (they ride along in edit targets).
     sources: Mutex<HashMap<Vec<u32>, inspect::Source>>,
@@ -392,14 +414,15 @@ fn err(message: String) -> StudioError {
     StudioError::Engine { message }
 }
 
-#[uniffi::export]
 impl Studio {
-    #[uniffi::constructor]
-    pub fn new(listener: Arc<dyn FrameListener>) -> Result<Arc<Studio>, StudioError> {
-        let surfaces = Arc::new(Surfaces { listener, pools: Mutex::new(HashMap::new()), held: Mutex::new(HashMap::new()) });
+    /// A Studio over the State frames of `remotes` (`Remotes::shared()` for the app: `States`
+    /// objects make their frames known there; a test makes its own).
+    pub fn with_remotes(listener: Arc<dyn FrameListener>, remotes: Arc<Remotes>) -> Result<Arc<Studio>, StudioError> {
+        let surfaces = Surfaces::new(listener);
         let engine = Engine::start(Box::new(SinkOf(surfaces.clone()))).map_err(|message| StudioError::Engine { message })?;
         Ok(Arc::new(Studio {
-            engine,
+            host: Host::new(engine, remotes),
+            live: Mutex::new(Vec::new()),
             surfaces,
             session: Mutex::new(EditSession::new(Vec::new())),
             writing: std::sync::atomic::AtomicBool::new(false),
@@ -408,29 +431,37 @@ impl Studio {
         }))
     }
 
+    /// This Studio's registry of State frames.
+    pub fn remotes(&self) -> &Arc<Remotes> {
+        &self.host.remotes
+    }
+}
+
+#[uniffi::export]
+impl Studio {
+    #[uniffi::constructor]
+    pub fn new(listener: Arc<dyn FrameListener>) -> Result<Arc<Studio>, StudioError> {
+        Studio::with_remotes(listener, Remotes::shared())
+    }
+
     /// Opens `url` in a new frame of `width` x `height` CSS px.
     pub fn open(&self, url: String, width: u32, height: u32, scale: f64, mobile: bool) -> Result<u32, StudioError> {
-        let id = self.engine.open(FrameSpec { url, width, height, scale, mobile }).map_err(|message| StudioError::Engine { message })?;
-        let mut s = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let mut frames = s.frames().to_vec();
-        frames.push(id);
-        s.set_frames(frames);
+        let id = self.host.engine.open(FrameSpec { url, width, height, scale, mobile }).map_err(|message| StudioError::Engine { message })?;
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).push(id);
         Ok(id)
     }
 
     pub fn close(&self, frame: u32) {
-        self.engine.close(frame);
-        let mut s = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let frames = s.frames().iter().copied().filter(|f| *f != frame).collect();
-        s.set_frames(frames);
+        self.host.engine.close(frame);
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| *f != frame);
     }
 
     pub fn navigate(&self, frame: u32, url: String) {
-        self.engine.navigate(frame, url);
+        self.host.engine.navigate(frame, url);
     }
 
     pub fn resize(&self, frame: u32, width: u32, height: u32, scale: f64) {
-        self.engine.resize(frame, width, height, scale);
+        self.host.engine.resize(frame, width, height, scale);
     }
 
     /// `x`, `y` in CSS px of the frame's viewport; `dx`, `dy` only for a wheel.
@@ -441,15 +472,15 @@ impl Studio {
             MouseEvent::Up => engine::Mouse::Up,
             MouseEvent::Wheel => engine::Mouse::Wheel,
         };
-        self.engine.mouse(frame, kind, x, y, dx, dy);
+        self.host.engine.mouse(frame, kind, x, y, dx, dy);
     }
 
     pub fn text(&self, frame: u32, text: String) {
-        self.engine.text(frame, text);
+        self.host.engine.text(frame, text);
     }
 
     pub fn hit_test(&self, frame: u32, x: f64, y: f64) -> Option<HitInfo> {
-        self.engine.hit_test(frame, x, y).map(|h| HitInfo {
+        self.host.hit_test(frame, x, y).map(|h| HitInfo {
             tag: h.tag,
             id: h.id,
             classes: h.classes,
@@ -464,44 +495,48 @@ impl Studio {
 
     /// Where the element `path` names is in `frame` now.
     pub fn rect(&self, frame: u32, path: Vec<u32>) -> Option<RectInfo> {
-        self.engine.rect(frame, path).map(|(x, y, width, height)| RectInfo { x, y, width, height })
+        self.host.rect(frame, path).map(|(x, y, width, height)| RectInfo { x, y, width, height })
     }
 
     /// Sets an inline style on the element `path` names in each of `frames`; how many had it.
     pub fn set_style(&self, frames: Vec<u32>, path: Vec<u32>, property: String, value: String) -> u32 {
-        self.engine.set_style(frames, path, property, value)
+        let source = engine::set_style_script(&path, &property, &value);
+        let (remote, live): (Vec<u32>, Vec<u32>) = frames.into_iter().partition(|f| self.host.remotes.contains(*f));
+        let mut n = if live.is_empty() { 0 } else { self.host.engine.set_style(live, path, property, value) };
+        n += self.host.eval_many(remote, source).into_iter().filter(|r| r.as_deref() == Ok("1")).count() as u32;
+        n
     }
 
     /// The element tree of the frame's page.
     pub fn layers(&self, frame: u32) -> Result<Vec<LayerInfo>, StudioError> {
-        let layers = inspect::layers(&self.engine, frame).map_err(|message| StudioError::Engine { message })?;
+        let layers = inspect::layers(&self.host, frame).map_err(|message| StudioError::Engine { message })?;
         Ok(layers.into_iter().map(|l| LayerInfo { path: l.path, depth: l.depth, tag: l.tag, id: l.id, classes: l.classes, text: l.text, children: l.children }).collect())
     }
 
     /// Changes when the frame's DOM or styles do.
     pub fn generation(&self, frame: u32) -> Option<u64> {
-        inspect::generation(&self.engine, frame)
+        inspect::generation(&self.host, frame)
     }
 
     /// Border boxes (viewport CSS px) of many elements in one call.
     pub fn rects(&self, frame: u32, paths: Vec<Vec<u32>>) -> Vec<Option<RectInfo>> {
-        match inspect::rects(&self.engine, frame, &paths) {
+        match inspect::rects(&self.host, frame, &paths) {
             Ok(v) => v.into_iter().map(|r| r.map(ir)).collect(),
             Err(_) => paths.iter().map(|_| None).collect(),
         }
     }
 
     pub fn content_rect(&self, frame: u32, path: Vec<u32>) -> Option<RectInfo> {
-        inspect::content_box(&self.engine, frame, &path).ok().flatten().map(ir)
+        inspect::content_box(&self.host, frame, &path).ok().flatten().map(ir)
     }
 
     /// The deepest elements wholly inside the rectangle (viewport CSS px).
     pub fn nodes_in_rect(&self, frame: u32, x: f64, y: f64, width: f64, height: f64) -> Vec<Vec<u32>> {
-        inspect::nodes_in_rect(&self.engine, frame, inspect::Rect { x, y, w: width, h: height }).unwrap_or_default()
+        inspect::nodes_in_rect(&self.host, frame, inspect::Rect { x, y, w: width, h: height }).unwrap_or_default()
     }
 
     pub fn inspect(&self, frame: u32, path: Vec<u32>) -> Result<InspectInfo, StudioError> {
-        let i = inspect::inspect(&self.engine, frame, &path).map_err(|message| StudioError::Engine { message })?;
+        let i = inspect::inspect(&self.host, frame, &path).map_err(|message| StudioError::Engine { message })?;
         if let Some(src) = &i.component.source {
             self.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone(), src.clone());
         }
@@ -540,18 +575,34 @@ impl Studio {
     }
 
     pub fn eval(&self, frame: u32, source: String) -> Result<String, StudioError> {
-        self.engine.eval(frame, source).map_err(|message| StudioError::Engine { message })
+        self.host.eval(frame, source).map_err(|message| StudioError::Engine { message })
     }
 }
 
 impl Studio {
+    /// The edit session, over every frame on the canvas: the Live frames in the order they were
+    /// opened, then the State frames that are open.
     fn session(&self) -> std::sync::MutexGuard<'_, EditSession> {
-        self.session.lock().unwrap_or_else(|e| e.into_inner())
+        let mut s = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut frames = self.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        frames.extend(self.host.remotes.ids());
+        if s.frames() != frames.as_slice() {
+            s.set_frames(frames);
+        }
+        s
+    }
+
+    /// Keeps the surface `frame` shows now as its "before" picture (Live or State frame).
+    fn hold(&self, frame: FrameId) -> bool {
+        match self.host.remotes.get(frame) {
+            Some(r) => r.holder.is_some_and(|h| h.hold(frame)),
+            None => self.surfaces.hold(frame),
+        }
     }
 
     fn targets(&self, frame: u32, paths: &[Vec<u32>]) -> Result<Vec<Target>, StudioError> {
         let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        paths.iter().map(|p| Target::locate(&self.engine, frame, p, sources.get(p).cloned()).map_err(err)).collect()
+        paths.iter().map(|p| Target::locate(&self.host, frame, p, sources.get(p).cloned()).map_err(err)).collect()
     }
 
     /// Applies `intents`; the first edit of a session keeps every frame's current pixels as "before".
@@ -560,10 +611,10 @@ impl Studio {
         if s.pending().is_empty() {
             let frames = s.frames().to_vec();
             for f in frames {
-                self.surfaces.hold(f);
+                self.hold(f);
             }
         }
-        let r = s.apply(&self.engine, intents, coalesce).map_err(err)?;
+        let r = s.apply(&self.host, intents, coalesce).map_err(err)?;
         Ok(result(&s, r))
     }
 }
@@ -621,32 +672,37 @@ impl Studio {
     pub fn edit_structure(&self, frame: u32, op_json: String) -> Result<EditResult, StudioError> {
         let op: crate::structure::PathOp = serde_json::from_str(&op_json).map_err(|e| err(e.to_string()))?;
         let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let intent = crate::structure::intent_from_op(&self.engine, frame, &op, &sources).map_err(err)?;
+        let intent = crate::structure::intent_from_op(&self.host, frame, &op, &sources).map_err(err)?;
         self.edit(vec![intent], false)
     }
 
     pub fn edit_undo(&self) -> Result<EditResult, StudioError> {
         let mut s = self.session();
-        let r = s.undo(&self.engine).map_err(err)?;
+        let r = s.undo(&self.host).map_err(err)?;
         Ok(result(&s, r))
     }
 
     pub fn edit_redo(&self) -> Result<EditResult, StudioError> {
         let mut s = self.session();
-        let r = s.redo(&self.engine).map_err(err)?;
+        let r = s.redo(&self.host).map_err(err)?;
         Ok(result(&s, r))
     }
 
     pub fn edit_revert(&self, id: u64) -> Result<EditResult, StudioError> {
         let mut s = self.session();
-        let r = s.revert(&self.engine, id).map_err(err)?;
+        let r = s.revert(&self.host, id).map_err(err)?;
         Ok(result(&s, r))
     }
 
     pub fn edit_clear(&self) -> Result<EditResult, StudioError> {
         let mut s = self.session();
-        let r = s.clear(&self.engine).map_err(err)?;
+        let r = s.clear(&self.host).map_err(err)?;
         self.surfaces.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for (f, remote) in self.host.remotes.all() {
+            if let Some(h) = remote.holder {
+                h.release(f);
+            }
+        }
         Ok(result(&s, r))
     }
 
@@ -657,7 +713,7 @@ impl Studio {
     pub fn edit_view(&self, mode: ViewMode) -> Result<EditResult, StudioError> {
         let mut s = self.session();
         let r = s
-            .set_view(&self.engine, match mode {
+            .set_view(&self.host, match mode {
                 ViewMode::Before => edit::View::Before,
                 ViewMode::After => edit::View::After,
                 ViewMode::Split => edit::View::Split,
@@ -704,7 +760,7 @@ impl Studio {
 
     /// The page's design tokens as `frame` shows them.
     pub fn edit_tokens(&self, frame: u32) -> Result<Vec<TokenInfo>, StudioError> {
-        let tokens = self.session().tokens(&self.engine, frame).map_err(err)?;
+        let tokens = self.session().tokens(&self.host, frame).map_err(err)?;
         Ok(tokens
             .into_iter()
             .map(|t| TokenInfo {
@@ -731,12 +787,12 @@ impl Studio {
             StateForce::FocusVisible => edit::Forced::FocusVisible,
             StateForce::Active => edit::Forced::Active,
         };
-        self.session().force_state(&self.engine, frame, path, state)
+        self.session().force_state(&self.host, frame, path, state)
     }
 
     /// Dark (`Some(true)`), light, or the page's own (`None`) in one frame.
     pub fn edit_dark(&self, frame: u32, dark: Option<bool>) {
-        self.session().set_dark(&self.engine, frame, dark);
+        self.session().set_dark(&self.host, frame, dark);
     }
 
     pub fn edit_forcing(&self, frame: u32) -> ForcingInfo {
@@ -764,12 +820,18 @@ impl Studio {
         }
         let mut s = self.session();
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        for f in s.maintain(&self.engine) {
+        for f in s.maintain(&self.host) {
             waiting.insert(f, 0);
+        }
+        // A State frame opened or reset since (a fresh fork): it has none of the overrides.
+        for f in self.host.remotes.take_fresh() {
+            if !s.pending().is_empty() || s.forcing(f).is_some() {
+                waiting.insert(f, 0);
+            }
         }
         let mut ready = Vec::new();
         for (&f, last) in waiting.iter_mut() {
-            let now = self.engine.generation(f).unwrap_or(0);
+            let now = self.host.generation(f).unwrap_or(0);
             if now == *last {
                 ready.push(f);
             }
@@ -777,10 +839,10 @@ impl Studio {
         }
         for f in &ready {
             waiting.remove(f);
-            self.surfaces.hold(*f);
+            self.hold(*f);
         }
         if !ready.is_empty() {
-            let _ = s.reapply(&self.engine, &ready);
+            let _ = s.reapply(&self.host, &ready);
         }
         ready
     }
@@ -792,7 +854,13 @@ impl Studio {
 
     /// Each frame's pixels from before the first edit.
     pub fn edit_before(&self) -> Vec<BeforeInfo> {
-        self.surfaces.held.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(f, s)| BeforeInfo { frame: *f, surface: s.pointer() }).collect()
+        let mut held: HashMap<FrameId, u64> = self.surfaces.held.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(f, s)| (*f, s.pointer())).collect();
+        for (_, remote) in self.host.remotes.all() {
+            if let Some(h) = remote.holder {
+                held.extend(h.held());
+            }
+        }
+        held.into_iter().map(|(frame, surface)| BeforeInfo { frame, surface }).collect()
     }
 }
 
@@ -932,7 +1000,8 @@ impl Studio {
     pub fn writeback_apply(&self, root: String, choices: Vec<ChoiceInfo>, token_files: Vec<String>, timeout_ms: u32) -> WriteResultInfo {
         use std::sync::atomic::Ordering;
         self.writing.store(true, Ordering::Relaxed);
-        let o = writeback::roundtrip::apply(&self.session, &self.engine, std::path::Path::new(&root), &write_options(choices, token_files), std::time::Duration::from_millis(u64::from(timeout_ms)));
+        drop(self.session());
+        let o = writeback::roundtrip::apply(&self.session, &self.host, std::path::Path::new(&root), &write_options(choices, token_files), std::time::Duration::from_millis(u64::from(timeout_ms)));
         self.writing.store(false, Ordering::Relaxed);
         WriteResultInfo {
             plan: plan_info(&o.plan),

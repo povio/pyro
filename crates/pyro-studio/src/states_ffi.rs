@@ -15,16 +15,14 @@
 //! module documentation for the format, the merge rules and one example): `get_state`,
 //! `update_state` and `resolve_state` carry whole States, the lists carry `StateInfo`.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
-use crate::engine::{FrameId, FrameSpec, FrameUpdate, Mouse, Sink};
-use crate::ffi::{FrameInfo, FrameListener, MouseEvent};
+use crate::engine::{FrameSpec, Mouse};
+use crate::ffi::{FrameListener, MouseEvent, SinkOf, Studio, Surfaces};
+use crate::frames::{Holder, Remotes};
 use crate::states::model::{Part, State};
 use crate::states::{LiveFrame, ServerStatus, StateStatus, StatesCore, StatesListener};
-use crate::surface::Surface;
 
 #[derive(Debug, uniffi::Error)]
 pub enum StatesError {
@@ -89,69 +87,27 @@ pub fn state_parts() -> Vec<String> {
     Part::ALL.iter().map(|p| p.name().to_owned()).collect()
 }
 
-const POOL: usize = 3;
-
-/// Writes each frame into a rotating `IOSurface` and tells the canvas's `FrameListener`.
-struct Surfaces {
-    listener: Arc<dyn FrameListener>,
-    pools: Mutex<HashMap<FrameId, (Vec<Surface>, usize)>>,
-}
-
-struct SinkOf(Arc<Surfaces>);
-
-impl Sink for SinkOf {
-    fn frame(&self, u: &FrameUpdate, rgba: &[u8]) {
-        let t = Instant::now();
-        let pointer = {
-            let mut pools = self.0.pools.lock().unwrap_or_else(|e| e.into_inner());
-            let (pool, next) = pools.entry(u.frame).or_default();
-            if pool.first().is_some_and(|s| s.width != u.width || s.height != u.height) {
-                pool.clear();
-            }
-            if pool.len() < POOL {
-                let Some(s) = Surface::new(u.width, u.height) else { return };
-                pool.push(s);
-                *next = pool.len() - 1;
-            } else {
-                *next = (*next + 1) % POOL;
-            }
-            let s = &pool[*next];
-            s.write_rgba(rgba);
-            s.pointer()
-        };
-        let copy_ms = t.elapsed().as_secs_f64() * 1000.0;
-        self.0.listener.frame(FrameInfo {
-            frame: u.frame,
-            seq: u.seq,
-            width: u.width,
-            height: u.height,
-            surface: pointer,
-            damage_x: u.damage.0,
-            damage_y: u.damage.1,
-            damage_width: u.damage.2,
-            damage_height: u.damage.3,
-            full: u.full,
-            paint_ms: u.paint_ms,
-            raster_ms: u.raster_ms,
-            copy_ms,
-            since_cause_ms: u.since_cause_ms.map(|ms| ms + copy_ms),
-        });
-    }
-    fn loaded(&self, frame: FrameId, ok: bool) {
-        self.0.listener.loaded(frame, ok);
-    }
-}
-
 /// The States of one workspace: stored in its worktree, built as fork profiles, opened as frames.
 /// Make one per workspace; `shutdown` it (or drop it) when the workspace closes.
 #[derive(uniffi::Object)]
 pub struct States {
     core: Arc<StatesCore>,
     surfaces: Arc<Surfaces>,
-    frames: Mutex<HashMap<FrameId, Arc<LiveFrame>>>,
+    frames: Mutex<std::collections::HashMap<u32, Arc<LiveFrame>>>,
+    /// Where `Studio` finds this object's frames (select, inspect and edit work on them).
+    remotes: Arc<Remotes>,
 }
 
 impl States {
+    fn build(worktree: String, pyro: Option<String>, frames: Arc<dyn FrameListener>, remotes: Arc<Remotes>) -> Arc<States> {
+        Arc::new(States {
+            core: StatesCore::new(&PathBuf::from(worktree), pyro.map(PathBuf::from)),
+            surfaces: Surfaces::new(frames),
+            frames: Mutex::default(),
+            remotes,
+        })
+    }
+
     fn frame(&self, frame: u32) -> Result<Arc<LiveFrame>, StatesError> {
         self.frames.lock().unwrap().get(&frame).cloned().ok_or_else(|| failed(format!("no open frame {frame}")))
     }
@@ -164,11 +120,15 @@ impl States {
     /// `frames` hears the pixels of every frame this object opens.
     #[uniffi::constructor]
     pub fn new(worktree: String, pyro: Option<String>, frames: Arc<dyn FrameListener>) -> Arc<States> {
-        Arc::new(States {
-            core: StatesCore::new(&PathBuf::from(worktree), pyro.map(PathBuf::from)),
-            surfaces: Arc::new(Surfaces { listener: frames, pools: Mutex::default() }),
-            frames: Mutex::default(),
-        })
+        States::build(worktree, pyro, frames, Remotes::shared())
+    }
+
+    /// As `new`, with the frames made known to `studio` explicitly (its registry): for an app that
+    /// has more than one `Studio`. `new` uses the process-wide registry `Studio::new` uses too, so
+    /// an app with one of each needs no call to this.
+    #[uniffi::constructor]
+    pub fn new_attached(worktree: String, pyro: Option<String>, frames: Arc<dyn FrameListener>, studio: Arc<Studio>) -> Arc<States> {
+        States::build(worktree, pyro, frames, studio.remotes().clone())
     }
 
     /// Who hears about States changed on disk, build status and the fork server. None removes it.
@@ -266,7 +226,9 @@ impl States {
 
     /// Closes every frame and stops the fork server.
     pub fn shutdown(&self) {
-        self.frames.lock().unwrap().clear();
+        for (f, _) in self.frames.lock().unwrap().drain() {
+            self.remotes.unregister(f);
+        }
         self.core.shutdown();
     }
 
@@ -290,14 +252,19 @@ impl States {
     pub fn open_frame(&self, frame: u32, state: String, width: u32, height: u32, scale: f64, mobile: bool, min_interval_ms: f64) -> Result<(), StatesError> {
         let spec = FrameSpec { url: String::new(), width, height, scale, mobile };
         let live = self.core.open(&state, spec, frame, min_interval_ms, Box::new(SinkOf(self.surfaces.clone()))).map_err(failed)?;
-        self.frames.lock().unwrap().insert(frame, Arc::new(live));
+        let live = Arc::new(live);
+        self.frames.lock().unwrap().insert(frame, live.clone());
+        self.remotes.register(frame, live, Some(self.surfaces.clone() as Arc<dyn Holder>));
         Ok(())
     }
 
     /// Reset to state: a fresh fork of the frame's State in the same frame; the interaction
     /// count goes to zero.
     pub fn reset_frame(&self, frame: u32) -> Result<(), StatesError> {
-        self.frame(frame)?.reset().map_err(failed)
+        self.frame(frame)?.reset().map_err(failed)?;
+        // A fresh fork has none of the edit session's overrides: `Studio.edit_maintain` puts them back.
+        self.remotes.mark_fresh(frame);
+        Ok(())
     }
 
     /// Clicks, key presses, texts and wheel events since the frame was opened or reset.
@@ -331,6 +298,7 @@ impl States {
 
     pub fn close_frame(&self, frame: u32) {
         if let Some(f) = self.frames.lock().unwrap().remove(&frame) {
+            self.remotes.unregister(frame);
             f.close();
         }
     }

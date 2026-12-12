@@ -5,6 +5,9 @@
 pub mod assistant;
 pub mod edit;
 pub mod engine;
+#[cfg(unix)]
+pub mod frames;
+pub mod host;
 pub mod inspect;
 pub mod palette;
 #[cfg(unix)]
@@ -19,13 +22,13 @@ pub mod remote;
 #[cfg(target_os = "macos")]
 mod assistant_ffi;
 #[cfg(target_os = "macos")]
-mod ffi;
+pub mod ffi;
 #[cfg(target_os = "macos")]
 mod surface;
 #[cfg(unix)]
 pub mod states;
 #[cfg(target_os = "macos")]
-mod states_ffi;
+pub mod states_ffi;
 #[cfg(unix)]
 pub mod workspace;
 #[cfg(target_os = "macos")]
