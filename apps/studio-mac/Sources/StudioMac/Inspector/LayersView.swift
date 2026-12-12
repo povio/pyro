@@ -58,6 +58,9 @@ struct LayersView: View {
             }
         }
         .background(T.panel)
+        .focusable()
+        .onKeyPress(.delete) { model.selectedPaths.isEmpty ? .ignored : { model.deleteSelected(); return .handled }() }
+        .onKeyPress(.deleteForward) { model.selectedPaths.isEmpty ? .ignored : { model.deleteSelected(); return .handled }() }
     }
 
     private func revealAncestors(of path: [UInt32]) {
@@ -92,11 +95,47 @@ struct LayersView: View {
         .frame(height: 22)
         .background(primary ? T.accentSoft : (selected ? T.accentSoft.opacity(0.6) : (model.layerHover == l.path ? T.hover : Color.clear)))
         .overlay(alignment: .leading) { if primary { Rectangle().fill(T.accent).frame(width: 2) } }
+        .overlay { dropMark(l) }
         .contentShape(Rectangle())
         .onTapGesture { model.layerRowTapped(l, extend: NSEvent.modifierFlags.contains(.shift)) }
+        .onDrag {
+            if !model.selectedPaths.contains(l.path) { model.layerRowTapped(l, extend: false) }
+            model.dragPayload = .element(l.path)
+            return NSItemProvider(object: "pyro-layer:\(model.key(l.path))" as NSString)
+        }
+        .onDrop(of: [.plainText], delegate: LayerRowDrop(model: model, layer: l))
+        .contextMenu { menu(l) }
         .onHover { inside in
             if inside { model.hoverLayer(l.path) } else if model.layerHover == l.path { model.hoverLayer(nil) }
         }
+    }
+
+    /// Where a dragged row or palette entry would land: a line above or below the row, or the row outlined for "inside".
+    @ViewBuilder private func dropMark(_ l: LayerInfo) -> some View {
+        if let d = model.layerDrop, d.path == l.path {
+            switch d.zone {
+            case .before: VStack { Rectangle().fill(T.accent).frame(height: 2); Spacer() }
+            case .after: VStack { Spacer(); Rectangle().fill(T.accent).frame(height: 2) }
+            case .inside: RoundedRectangle(cornerRadius: 3).stroke(T.accent, lineWidth: 1.5).background(T.accent.opacity(0.12))
+            }
+        }
+    }
+
+    @ViewBuilder private func menu(_ l: LayerInfo) -> some View {
+        Button("Duplicate  ⌘D") { prime(l); model.duplicateSelected() }
+        Button("Wrap in div  ⌥⌘G") { prime(l); model.wrapSelected() }
+        Button("Unwrap  ⇧⌘G") { prime(l); model.unwrapSelected() }.disabled(l.children == 0)
+        Button("Extract component…") { prime(l); model.askExtract() }
+        Divider()
+        Button("Move up  ⌘[") { prime(l); model.moveSelected(by: -1) }
+        Button("Move down  ⌘]") { prime(l); model.moveSelected(by: 1) }
+        Divider()
+        Button("Delete  ⌫", role: .destructive) { prime(l); model.deleteSelected() }
+    }
+
+    /// A menu acts on the selection; a row outside it becomes the selection first.
+    private func prime(_ l: LayerInfo) {
+        if !model.selectedPaths.contains(l.path) { model.choose(path: l.path, frame: model.selectionFrame ?? model.layersFrame ?? 0, extend: false) }
     }
 
     private func toggle(_ l: LayerInfo) {

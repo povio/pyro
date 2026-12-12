@@ -106,6 +106,19 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     @Published var writeBusy = false
     @Published var writeMessage: String?
     var lastSurface: [UInt32: IOSurfaceRef] = [:]
+    // Structure edits (see Design/Structure.swift).
+    let structure = StructureEditor()
+    @Published var palette: [PaletteItem] = []
+    @Published var drag: DragState?
+    @Published var layerDrop: LayerDropZone?
+    @Published var structureNote: String?
+    @Published var changesOpen = false
+    @Published var extractRequest: ExtractRequest?
+    var dragPayload: DragSource?
+    var dragGeneration = 0
+    var noteTick = 0
+    var structuretest: String?
+    static weak var active: StudioModel?
     /// Self-test: each frame's updates in order, F a full repaint and t a dirty tile.
     var seq: [UInt32: String] = [:]
     private(set) var url: String
@@ -115,6 +128,11 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         var url = rest.first ?? "http://127.0.0.1:5301/"
         var writetest: String?
         var statestest: String?
+        var structuretest: String?
+        if let i = arguments.firstIndex(of: "--structuretest"), i + 1 < arguments.count {
+            structuretest = arguments[i + 1]
+            url = WriteTestServer.start(dir: arguments[i + 1])
+        }
         if let i = arguments.firstIndex(of: "--statestest"), i + 1 < arguments.count {
             statestest = arguments[i + 1]
             try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
@@ -126,7 +144,9 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         }
         self.init(url: url, selftest: arguments.contains("--selftest"), inspecttest: arguments.contains("--inspecttest"), edittest: arguments.contains("--edittest"))
         self.writetest = writetest
-        self.writeRoot = writetest
+        self.writeRoot = writetest ?? structuretest
+        self.structuretest = structuretest
+        if structuretest != nil { rootPath = structuretest }
         self.statestest = statestest
         if let statestest {
             rootPath = statestest
@@ -225,6 +245,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 if inspecttest { runInspectTest() }
                 if edittest { runEditTest() }
                 if writetest != nil { runWriteTest() }
+                if structuretest != nil { runStructureTest() }
                 editReloaded()
                 refreshLayers(force: true)
             }
@@ -321,7 +342,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 let r = studio.rects(frame: id, paths: paths)
                 rects[id] = r.compactMap { $0.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) } }
             }
-            DispatchQueue.main.async { [self] in canvas?.showSelection(rects) }
+            DispatchQueue.main.async { [self] in canvas?.showSelection(rects, paths: paths) }
         }
     }
 

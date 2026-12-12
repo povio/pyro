@@ -14,7 +14,7 @@ struct DesignWorkbench: View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 2) {
-                    ForEach([("layers", "Layers"), ("states", "States")], id: \.0) { tab in
+                    ForEach([("layers", "Layers"), ("insert", "Insert"), ("states", "States")], id: \.0) { tab in
                         Button { states.leftTab = tab.0 } label: {
                             Text(tab.1).font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(states.leftTab == tab.0 ? T.ink : T.muted)
@@ -25,7 +25,11 @@ struct DesignWorkbench: View {
                     Spacer()
                 }.padding(.horizontal, 8).frame(height: 38).background(T.panel)
                 Divider().overlay(T.line)
-                if states.leftTab == "layers" { LayersView(model: studio) } else { StatesPanel(states: states) }
+                switch states.leftTab {
+                case "layers": LayersView(model: studio)
+                case "insert": InsertPanel(model: studio)
+                default: StatesPanel(states: states)
+                }
             }.frame(width: 240)
             Divider().overlay(T.line)
             VStack(spacing: 0) {
@@ -34,6 +38,7 @@ struct DesignWorkbench: View {
                 PageBar(states: states, model: studio)
                 Divider().overlay(T.line)
                 CanvasView(model: studio)
+                    .overlay(alignment: .bottom) { StructureToast(model: studio) }
             }
             Divider().overlay(T.line)
             Group {
@@ -42,6 +47,8 @@ struct DesignWorkbench: View {
         }
         .background(T.panel)
         .environment(\.colorScheme, .dark)
+        .onAppear { StudioModel.active = studio }
+        .sheet(item: $studio.extractRequest) { ExtractSheet(model: studio, request: $0) }
         // The panel's fields use ⌘Z for their own text; these are the session's.
         .background(
             Group {
@@ -84,8 +91,6 @@ struct RightPanel: View {
 /// states of the selection per frame.
 struct DesignToolbar: View {
     @ObservedObject var model: StudioModel
-    @State private var showChanges = false
-
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -103,7 +108,7 @@ struct DesignToolbar: View {
                 .disabled(model.editInfo.changes == 0)
                 .help("Before: the page as it was. After: with your edits. Split: both, per frame.")
                 Spacer()
-                Button { showChanges.toggle() } label: {
+                Button { model.changesOpen.toggle() } label: {
                     HStack(spacing: 5) {
                         Circle().fill(model.editInfo.changes > 0 ? T.accent : T.faint).frame(width: 7, height: 7)
                         Text(model.editInfo.changes == 0 ? "No changes" : "\(model.editInfo.changes) change\(model.editInfo.changes == 1 ? "" : "s")")
@@ -114,7 +119,7 @@ struct DesignToolbar: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line))
                 }
                 .buttonStyle(.plain).disabled(model.editInfo.changes == 0)
-                .popover(isPresented: $showChanges, arrowEdge: .bottom) { ChangesList(model: model) }
+                .popover(isPresented: $model.changesOpen, arrowEdge: .bottom) { ChangesList(model: model) }
             }
             .padding(.horizontal, 12).frame(height: 40)
             if !model.selectedPaths.isEmpty {
@@ -194,6 +199,15 @@ struct ChangesList: View {
                     ForEach(model.pending, id: \.id) { c in
                         HStack(alignment: .top, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
+                              if let words = model.describe(c) {
+                                HStack(spacing: 6) {
+                                    Text("structure").font(T.xxs).foregroundStyle(T.faint)
+                                    Text(words).font(.system(size: 11.5, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+                                }
+                                if model.isComponentInsert(c) {
+                                    Text("Shown as a dashed placeholder until Save writes it and the page reloads with the real component.").font(.system(size: 10.5)).foregroundStyle(T.muted).fixedSize(horizontal: false, vertical: true)
+                                }
+                              } else {
                                 HStack(spacing: 6) {
                                     Text(c.kind).font(T.xxs).foregroundStyle(T.faint)
                                     Text(c.target.isEmpty ? c.property : "\(c.target)  \(c.property)").font(.system(size: 11.5, weight: .medium, design: .monospaced)).lineLimit(1)
@@ -204,6 +218,7 @@ struct ChangesList: View {
                                     Text(c.new.isEmpty ? "unset" : c.new).foregroundStyle(T.okInk)
                                 }
                                 .font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                              }
                                 if let f = c.file, let l = c.line {
                                     Text("\(model.shortPath(f)):\(l)").font(.system(size: 10, design: .monospaced)).foregroundStyle(T.blueInk)
                                 }

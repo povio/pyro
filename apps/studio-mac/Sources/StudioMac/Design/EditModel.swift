@@ -9,14 +9,14 @@ enum PanelTab: String, CaseIterable, Identifiable {
 /// Live editing, from the app's side: every change goes through the core's edit session, which
 /// applies it to all frames in one command and keeps undo, redo and the list of pending changes.
 extension StudioModel {
-    private var editFrame: UInt32 { selectionFrame ?? layersFrame ?? slots.last?.id ?? 0 }
+    var editFrame: UInt32 { selectionFrame ?? layersFrame ?? slots.last?.id ?? 0 }
 
-    private func expectPixels() {
+    func expectPixels() {
         editStart = CACurrentMediaTime()
         editPending = Set(slots.map(\.id))
     }
 
-    private func finish(_ r: Result<EditResult, Error>) {
+    func finish(_ r: Result<EditResult, Error>) {
         switch r {
         case .success(let e):
             editInfo = e

@@ -29,10 +29,18 @@ final class CanvasNSView: NSView {
     private let selectionLayer = CAShapeLayer()
     private let bandLayer = CAShapeLayer()
     private let guideLayer = CAShapeLayer()
+    // Drag and drop: the indicator, the container's outline and the label of the place.
+    private let dropLine = CAShapeLayer()
+    private let dropBox = CAShapeLayer()
+    private let dropParent = CAShapeLayer()
+    private var dropLabel: CATextLayer?
+    private var selectionBoxes: [UInt32: [(path: [UInt32], rect: CGRect)]] = [:]
     private var guideLabels: [CATextLayer] = []
     /// A press on a frame in Select mode: becomes a rubber band once the pointer moves.
-    private var press: (slot: FrameSlot, start: CGPoint, world: CGPoint, extend: Bool)?
+    private var press: (slot: FrameSlot, start: CGPoint, world: CGPoint, extend: Bool, dragPath: [UInt32]?)?
     private var banding = false
+    /// An element is being dragged from the canvas (a press on a selected element, moved past a small threshold).
+    private var dragging = false
     private var zoom: CGFloat = 0.5
     private var pan = CGPoint(x: 40, y: 70)
     private var fitted = false
@@ -65,6 +73,19 @@ final class CanvasNSView: NSView {
         }
         world.addSublayer(bandLayer)
         world.addSublayer(guideLayer)
+        let accent = NSColor(calibratedRed: 1, green: 0.35, blue: 0.12, alpha: 1)
+        dropLine.fillColor = accent.cgColor
+        dropLine.strokeColor = nil
+        dropBox.fillColor = accent.withAlphaComponent(0.12).cgColor
+        dropBox.strokeColor = accent.cgColor
+        dropParent.fillColor = nil
+        dropParent.strokeColor = accent.withAlphaComponent(0.8).cgColor
+        dropParent.lineDashPattern = [6, 4]
+        for l in [dropParent, dropBox, dropLine] {
+            l.actions = ["path": NSNull(), "lineWidth": NSNull(), "lineDashPattern": NSNull(), "hidden": NSNull()]
+            world.addSublayer(l)
+        }
+        registerForDraggedTypes([.string])
         rebuild(fit: false)
         applyTransform()
     }
@@ -233,6 +254,10 @@ final class CanvasNSView: NSView {
         selectionLayer.lineWidth = 2.5 / zoom
         bandLayer.lineWidth = 1 / zoom
         guideLayer.lineWidth = 1 / zoom
+        dropBox.lineWidth = 2 / zoom
+        dropParent.lineWidth = 1.5 / zoom
+        dropParent.lineDashPattern = [NSNumber(value: Double(6 / zoom)), NSNumber(value: Double(4 / zoom))]
+        if let d = model.drag { showDrag(d) }
         for l in guideLabels { l.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom)) }
         CATransaction.commit()
         updateOverlays()
@@ -304,7 +329,9 @@ final class CanvasNSView: NSView {
         hoverLayer.path = CGPath(rect: CGRect(x: slot.x + hit.x, y: slot.y + hit.y, width: hit.width, height: hit.height), transform: nil)
     }
 
-    func showSelection(_ rects: [UInt32: [CGRect]]) {
+    func showSelection(_ rects: [UInt32: [CGRect]], paths: [[UInt32]] = []) {
+        selectionBoxes = [:]
+        for (id, list) in rects where list.count == paths.count { selectionBoxes[id] = Array(zip(paths, list)).map { (path: $0.0, rect: $0.1) } }
         let path = CGMutablePath()
         for slot in model.allSlots {
             for r in rects[slot.id] ?? [] {
@@ -374,6 +401,74 @@ final class CanvasNSView: NSView {
         guideLayer.path = path
         CATransaction.commit()
     }
+
+    /// The selected element whose box holds the point `p` (CSS px inside `frame`): the smallest one.
+    func draggablePath(frame: UInt32, at p: CGPoint) -> [UInt32]? {
+        selectionBoxes[frame]?.filter { $0.rect.contains(p) }.min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }?.path
+    }
+
+    /// The drop indicator: a line between siblings, or the container highlighted; the container's outline and the label.
+    func showDrag(_ d: DragState?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let d, let t = d.target, let slot = model.slots.first(where: { $0.id == d.frame }) else {
+            for l in [dropLine, dropBox, dropParent] { l.path = nil }
+            dropLabel?.isHidden = true
+            return
+        }
+        let ox = slot.x - d.scroll.x, oy = slot.y - d.scroll.y
+        let r = CGRect(x: ox + t.x, y: oy + t.y, width: t.width, height: t.height)
+        dropLine.path = nil
+        dropBox.path = nil
+        let thick = 5 / zoom
+        if t.indicatorKind == "line" {
+            dropLine.path = CGPath(roundedRect: CGRect(x: r.minX - (r.width < r.height ? thick / 2 : 0), y: r.minY - (r.width < r.height ? 0 : thick / 2), width: r.width < r.height ? thick : r.width, height: r.width < r.height ? r.height : thick), cornerWidth: thick / 2, cornerHeight: thick / 2, transform: nil)
+        } else {
+            dropBox.path = CGPath(rect: r, transform: nil)
+        }
+        if let pr = d.parentRect {
+            dropParent.path = CGPath(rect: pr.offsetBy(dx: slot.x, dy: slot.y), transform: nil)
+        } else {
+            dropParent.path = nil
+        }
+        let label = dropLabel ?? makeBadge(color: NSColor(calibratedRed: 0.85, green: 0.28, blue: 0.08, alpha: 0.95))
+        dropLabel = label
+        label.alignmentMode = .center
+        label.anchorPoint = CGPoint(x: 0, y: 1)
+        var text = model.dropLabel(t)
+        let box = d.parentRect.map { $0.offsetBy(dx: slot.x, dy: slot.y) } ?? r
+        label.backgroundColor = (d.refusal == nil ? NSColor(calibratedRed: 0.85, green: 0.28, blue: 0.08, alpha: 0.95) : NSColor(calibratedRed: 0.55, green: 0.12, blue: 0.1, alpha: 0.95)).cgColor
+        if let why = d.refusal { text += "  ·  not saved: \(why)" }
+        label.string = text
+        let width = min(CGFloat(text.count) * 6.2 + 14, 520)
+        label.fontSize = 11
+        label.bounds = CGRect(x: 0, y: 0, width: width, height: 20)
+        label.position = CGPoint(x: max(box.minX, slot.x) + 4 / zoom, y: max(box.minY, slot.y) + 18 / zoom)
+        label.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
+        label.isHidden = false
+    }
+
+    // MARK: Drops from the Insert palette
+
+    private func paletteDrop(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard model.mode == .select || model.mode == .interact else { return [] }
+        guard let text = sender.draggingPasteboard.string(forType: .string), text.hasPrefix("pyro-palette:") else { return [] }
+        let w = worldPoint(at: convert(sender.draggingLocation, from: nil))
+        guard let (slot, p) = model.slot(at: w), !model.states.isStateFrame(slot.id) else { model.dragMove(frame: nil, at: nil); return [] }
+        if model.drag == nil, case .palette(let item)? = model.dragPayload {
+            model.beginDrag(frame: slot.id, source: .palette(item))
+        }
+        model.dragMove(frame: slot.id, at: p)
+        return model.drag?.target == nil ? [] : .copy
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { paletteDrop(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { paletteDrop(sender) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { if model.drag?.isInsert == true { model.cancelDrag() } }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { model.endDrag(commit: true) }
+
+    private func worldPoint(at p: CGPoint) -> CGPoint { CGPoint(x: (p.x - pan.x) / zoom, y: (p.y - pan.y) / zoom) }
 
     /// The canvas as it is composited, for the selftest.
     func snapshot(to path: String) {
@@ -449,8 +544,12 @@ final class CanvasNSView: NSView {
                 press = nil
                 return
             }
-            press = (slot, p, worldPoint(event), event.modifierFlags.contains(.shift))
+            // A press on a selected element drags it; on anything else (or with ⌘ held) it starts a rubber band.
+            let extend = event.modifierFlags.contains(.shift)
+            let dragPath = extend || event.modifierFlags.contains(.command) ? nil : draggablePath(frame: slot.id, at: p)
+            press = (slot, p, worldPoint(event), extend, dragPath)
             banding = false
+            dragging = false
         case .interact:
             focused = slot.id
             model.states.focusedFrame = slot.id
@@ -469,6 +568,17 @@ final class CanvasNSView: NSView {
                 return
             }
             let w = worldPoint(event)
+            if let path = press.dragPath, !banding {
+                if !dragging && hypot(w.x - press.world.x, w.y - press.world.y) * zoom > 6 {
+                    dragging = true
+                    model.beginDrag(frame: press.slot.id, source: .element(path))
+                }
+                if dragging {
+                    let inside = CGRect(x: press.slot.x, y: press.slot.y, width: press.slot.width, height: press.slot.height).contains(w)
+                    model.dragMove(frame: inside ? press.slot.id : nil, at: inside ? CGPoint(x: w.x - press.slot.x, y: w.y - press.slot.y) : nil)
+                }
+                return
+            }
             if !banding && hypot(w.x - press.world.x, w.y - press.world.y) * zoom > 4 { banding = true }
             if banding {
                 // Kept inside the frame it started in.
@@ -484,6 +594,11 @@ final class CanvasNSView: NSView {
             model.mouse(.up, frame: slot.id, at: p)
         } else if model.mode == .select, let press {
             self.press = nil
+            if dragging {
+                dragging = false
+                model.endDrag(commit: true)
+                return
+            }
             if banding {
                 banding = false
                 bandLayer.path = nil
@@ -506,6 +621,17 @@ final class CanvasNSView: NSView {
     private var focused: UInt32?
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, model.drag != nil {
+            // Escape cancels a drag; the rest of the gesture is ignored.
+            model.cancelDrag()
+            dragging = false
+            press = nil
+            return
+        }
+        if model.mode == .select, [51, 117].contains(event.keyCode), !model.selectedPaths.isEmpty, !event.modifierFlags.contains(.command) {
+            model.deleteSelected()
+            return
+        }
         guard model.mode == .interact, let focused, !event.modifierFlags.contains(.command) else { super.keyDown(with: event); return }
         if model.states.isStateFrame(focused) {
             let named: [UInt16: String] = [36: "Enter", 76: "Enter", 48: "Tab", 51: "Backspace", 117: "Delete", 53: "Escape", 123: "ArrowLeft", 124: "ArrowRight", 125: "ArrowDown", 126: "ArrowUp"]

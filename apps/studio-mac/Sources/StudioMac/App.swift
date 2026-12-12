@@ -28,7 +28,7 @@ struct Launch {
             let a = args[i]
             switch a {
             case "--selftest", "--inspecttest", "--edittest": spike = true
-            case "--writetest", "--statestest": spike = true; i += 1
+            case "--writetest", "--statestest", "--structuretest": spike = true; i += 1
             case "--assistanttest": assistanttest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
@@ -50,6 +50,7 @@ struct StudioApp: App {
         WindowGroup(launch.spike ? "Pyro Studio: engine spike" : "Pyro Studio") {
             if launch.spike { SpikeRoot() } else { ShellHost(launch: launch) }
         }
+        .commands { StructureCommands() }
     }
 }
 
