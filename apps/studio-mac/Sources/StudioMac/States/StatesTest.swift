@@ -211,9 +211,16 @@ final class StatesTestRun {
         step("typing changed the pixels", typed != before)
         let tReset = CACurrentMediaTime()
         main { c.reset(target.id) }
+        // The first poll that shows the reset pixels is the user-visible time; `settled` below only confirms they stay.
+        var tPixels = 0.0
+        let pollEnd = CACurrentMediaTime() + 5
+        while CACurrentMediaTime() < pollEnd {
+            if hash(target.id) == before { tPixels = CACurrentMediaTime(); break }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
         _ = wait(20) { (c.counts[target.id] ?? 1) == 0 }
         let resetHash = settled(target.id)
-        step("Reset to state: count 0, pixels equal the ones after open", resetHash == before && eval(target.id, "document.getElementById('q').value") == "\"\"", "reset → settled \(ms(tReset, CACurrentMediaTime()))")
+        step("Reset to state: count 0, pixels equal the ones after open", resetHash == before && eval(target.id, "document.getElementById('q').value") == "\"\"", "reset → pixels \(tPixels > 0 ? ms(tReset, tPixels) : "never") (the stability check adds its own 0.5 s: settled at \(ms(tReset, CACurrentMediaTime())))")
 
         // 5. Editing the base reloads the frames of derived States.
         let derived = desktop[3]
