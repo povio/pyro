@@ -278,7 +278,7 @@ final class CanvasNSView: NSView {
             guard let a = nodeSlot(link.from), let b = nodeSlot(link.to) else { continue }
             var start = CGPoint(x: a.x + a.width, y: a.y + min(a.height / 2, 160))
             if let box = flows.boxes[link.id] {
-                let r = box.offsetBy(dx: a.x, dy: a.y)
+                let r = model.toFrame(box, a.id).offsetBy(dx: a.x, dy: a.y)
                 elements.addRoundedRect(in: r.insetBy(dx: -3, dy: -3), cornerWidth: 4, cornerHeight: 4)
                 start = CGPoint(x: r.maxX, y: r.midY)
             }
@@ -522,7 +522,8 @@ final class CanvasNSView: NSView {
             hoverLayer.path = nil
             return
         }
-        hoverLayer.path = CGPath(rect: CGRect(x: slot.x + hit.x, y: slot.y + hit.y, width: hit.width, height: hit.height), transform: nil)
+        let hr = model.toFrame(CGRect(x: hit.x, y: hit.y, width: hit.width, height: hit.height), frame)
+        hoverLayer.path = CGPath(rect: hr.offsetBy(dx: slot.x, dy: slot.y), transform: nil)
     }
 
     func showSelection(_ rects: [UInt32: [CGRect]], paths: [[UInt32]] = []) {

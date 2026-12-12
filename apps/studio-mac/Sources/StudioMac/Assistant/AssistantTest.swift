@@ -148,6 +148,47 @@ struct AssistantTest {
             let html = (try? String(contentsOfFile: wsPath + "/index.html", encoding: .utf8)) ?? ""
             return html.contains("Hello Studio") ? nil : "the kept variant's change is not in the parent: \(html)"
         }
+        // Two variants edit the same line differently: the second Keep ends in a conflict and the conflict dialog opens.
+        // `abort` gives the update up (the parent is as it was); otherwise the person picks and Continue finishes it.
+        func conflictRound(_ label: String, abort: Bool) async throws -> String? {
+            guard let parent = model.ws(wid, in: pid) else { return "no parent" }
+            _ = try await model.doSave(parent, message: "before \(label)")
+            let runs = try await ai.askVariants(provider: .claudeCode, text: "make a variant (\(label))", n: 2)
+            await model.reload(pid)
+            let kids = model.list.filter { $0.kind == .variant && $0.parent == wid }
+            guard kids.count == 2, runs.count == 2 else { return "children: \(kids.count)" }
+            guard await wait({ runs.allSatisfy { ai.thread($0.thread)?.status == .idle } }) else { return "variant threads still running" }
+            for (i, k) in kids.enumerated() {
+                try "<!doctype html><title>t</title><h1 id=\"title\">\(label) \(i + 1)</h1>\n".write(toFile: (k.path ?? "") + "/index.html", atomically: true, encoding: .utf8)
+                _ = try await model.doSave(k, message: "\(label) \(i + 1)")
+            }
+            await ai.keep(kids[0])
+            await model.reload(pid)
+            guard model.dialog == nil else { return "the first Keep opened a dialog: \(String(describing: model.dialog))" }
+            let mid = (try? String(contentsOfFile: wsPath + "/index.html", encoding: .utf8)) ?? ""
+            guard mid.contains("\(label) 1") else { return "the first Keep did not land: \(mid)" }
+            await ai.keep(kids[1])
+            guard case .conflicts(let cw, let list, _)? = model.dialog, cw.id == wid, !list.isEmpty else { return "no conflict dialog after the second Keep: \(String(describing: model.dialog)) \(model.alert?.message ?? "")" }
+            guard model.ws(wid, in: pid)?.conflicts.isEmpty == false else { return "the parent shows no conflicts" }
+            if abort {
+                try await model.doAbort(cw)
+                model.dialog = nil
+                let text = (try? String(contentsOfFile: wsPath + "/index.html", encoding: .utf8)) ?? ""
+                guard model.ws(wid, in: pid)?.conflicts.isEmpty == true, text.contains("\(label) 1"), !text.contains("<<<<<<<") else { return "after abort: conflicts \(model.ws(wid, in: pid)?.conflicts.count ?? -1), file \(text)" }
+            } else {
+                let r = try await model.doResolve(cw, list.map { ($0.path, Resolution.keepMine) })
+                model.dialog = nil
+                await model.reload(pid)
+                let text = (try? String(contentsOfFile: wsPath + "/index.html", encoding: .utf8)) ?? ""
+                guard r.outcome != .conflicts, model.ws(wid, in: pid)?.conflicts.isEmpty == true, !text.contains("<<<<<<<") else { return "after Continue: outcome \(r.outcome), file \(text)" }
+            }
+            // The variants that did not finish are cleaned up either way.
+            for k in model.list.filter({ $0.kind == .variant && $0.parent == wid }) { await ai.discard(k) }
+            await model.reload(pid)
+            return nil
+        }
+        await step("a Keep that ends in a conflict opens the conflict dialog and Continue finishes it") { try await conflictRound("conflict-finish", abort: false) }
+        await step("a Keep that ends in a conflict can be given up with Abort") { try await conflictRound("conflict-abort", abort: true) }
         await step("the action log has the user's and the agent's actions") {
             let log = ai.core.actionLog(limit: 100)
             let agent = log.filter { if case .agent = $0.actor { return true }; return false }.count

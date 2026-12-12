@@ -15,6 +15,8 @@ struct Confirm: Identifiable {
     var label: String
     var destructive = false
     var run: @MainActor () async -> Void
+    /// What No does, when it is more than closing the question.
+    var onCancel: (@MainActor () async -> Void)?
 }
 
 enum ShellDialog: Identifiable {

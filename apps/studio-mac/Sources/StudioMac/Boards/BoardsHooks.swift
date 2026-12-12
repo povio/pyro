@@ -59,12 +59,19 @@ extension AppModel {
             return nil
         } catch {
             if boardsCode(error) == "ConsentNeeded" {
-                dialog = .confirm(Confirm(title: "Move cards on this board?", message: actionWords(error), label: "Yes, move cards") { [weak self] in await self?.moveCard(trigger, w, confirm: true) })
+                dialog = .confirm(Confirm(title: "Move cards on this board?", message: actionWords(error), label: "Yes, move cards", run: { [weak self] in await self?.moveCard(trigger, w, confirm: true) },
+                                          onCancel: { [weak self] in self?.declineMoves(w.project) }))
             } else {
                 say("The card was not moved: \(actionWords(error))")
             }
             return nil
         }
+    }
+
+    /// "No" to the consent question is remembered as moves off for the board (the switch is in the Overview's board menu).
+    func declineMoves(_ pid: String) {
+        startBoards().setMoves(project: pid, on: false)
+        say("Cards will not be moved on this board. You can turn it on in the board's menu in Overview.")
     }
 
     // MARK: Build events

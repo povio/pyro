@@ -11,6 +11,19 @@ struct ShellTest {
 
     init(model: AppModel, repo: String, screenshot: String?) { self.model = model; self.repo = repo; self.screenshot = screenshot }
 
+
+    nonisolated(unsafe) static var ghDir = ""
+    /// Before the model exists (the core reads PATH once): a fake `gh` that records what it is asked, never the real service.
+    static func prepareGh() {
+        let bin = NSTemporaryDirectory() + "shelltest-gh-\(getpid())"
+        try? FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+        let gh = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\ncase \"$1 $2\" in\n  \"pr view\") if [ -f \"$0.state\" ]; then echo '{\"number\":7,\"url\":\"https://github.com/acme/app/pull/7\",\"title\":\"t\",\"state\":\"OPEN\",\"isDraft\":false,\"reviewDecision\":\"\",\"statusCheckRollup\":[]}'; else echo 'no pull requests found' >&2; exit 1; fi ;;\n  \"pr create\") echo OPEN > \"$0.state\"; printf '%s\\n' \"$@\" > \"$0.args\"; echo https://github.com/acme/app/pull/7 ;;\n  *) echo \"unexpected: $*\" >&2; exit 2 ;;\nesac\n"
+        try? gh.write(toFile: bin + "/gh", atomically: true, encoding: .utf8)
+        chmod(bin + "/gh", 0o755)
+        setenv("PATH", bin + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"), 1)
+        ghDir = bin
+    }
+
     func run() async {
         setvbuf(stdout, nil, _IOLBF, 0)
         print("shelltest: starting on \(repo)")
@@ -78,6 +91,35 @@ struct ShellTest {
                 model.drawerOpen = false
             }
             return d.url == model.current?.devServer.url ? nil : "canvas on \(d.url)"
+        }
+        await step("Share with before/after captures puts the text summary in the pull request; attaching images pushes the review branch to the local origin") {
+            let bin = Self.ghDir
+            guard let d = model.design, let w = model.ws(wid, in: pid), let frame = d.slots.last?.id, let engine = d.studio else { return "no canvas" }
+            guard let hit = engine.hitTest(frame: frame, x: 20, y: 30) else { return "nothing at 20,30" }
+            d.selection = hit; d.selectedPaths = [hit.path]; d.refreshSelection()
+            d.editStyle("background-color", "rgb(200, 30, 30)", coalesce: false)
+            guard await wait("an edit pending", seconds: 10, { model.pendingEdits > 0 }) else { return "no pending edit" }
+            let off = await model.shareBody(w, text: "Why: test", includeCaptures: false, attachImages: false)
+            guard off == "Why: test" else { return "captures off still changed the body: \(off)" }
+            let body = await model.shareBody(w, text: "Why: test", includeCaptures: true, attachImages: false)
+            guard body.hasPrefix("Why: test\n\n"), body.count > 40, !body.contains("raw.githubusercontent") else { return "text summary missing or has images: \(body)" }
+            print("  review section: " + body.split(separator: "\n").prefix(3).joined(separator: " | "))
+            // Attaching images pushes `pyro-studio-review` to the origin (a local bare repository here).
+            let withImages = await model.shareBody(w, text: "", includeCaptures: true, attachImages: true)
+            let remote = try await offMain { () -> String in
+                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/git"); p.arguments = ["-C", w.path ?? "", "ls-remote", "--heads", "origin", "pyro-studio-review"]
+                let pipe = Pipe(); p.standardOutput = pipe; try p.run(); p.waitUntilExit()
+                return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            }
+            guard remote.contains("pyro-studio-review") else { return "the review branch was not pushed to origin (body: \(withImages.prefix(120)))" }
+            // And the whole path: Share sends the summary as the pull request's description.
+            if let now = model.ws(wid, in: pid), !now.changedFiles.isEmpty { _ = try await model.doSave(now, message: nil) }
+            let pr: PullRequest
+            do { pr = try await model.doShare(w, title: "Shell share", body: body, draft: false) } catch { return "\(error); gh calls: " + ((try? String(contentsOfFile: bin + "/gh.log", encoding: .utf8)) ?? "none") }
+            let args = (try? String(contentsOfFile: bin + "/gh.args", encoding: .utf8)) ?? ""
+            model.design?.editClearAll()
+            if pr.number != 7 { print("  gh calls: " + ((try? String(contentsOfFile: bin + "/gh.log", encoding: .utf8)) ?? "")) }
+            return pr.number == 7 && args.contains("Why: test") && args.contains(String(body.split(separator: "\n").last ?? "")) ? nil : "gh got: \(args.prefix(300))"
         }
         await step("park refuses unsaved changes (Ask)") {
             try "<h1>edited again</h1>".write(toFile: wsPath + "/index.html", atomically: true, encoding: .utf8)

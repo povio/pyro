@@ -86,7 +86,10 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     var editPending: Set<UInt32> = []
     private var hoverBusy = false
     private var hoverNext: (UInt32, CGPoint)?
-    private var loadedCount = 0
+    /// Loads each live frame still owes: one per open and one per navigation. A reload while an earlier load is in
+    /// flight owes two, so the frames count as loaded when the last answer is in, not when a number happens to match.
+    private var pendingLoads: [UInt32: Int] = [:]
+    private var loadedCount: Int { slots.filter { (pendingLoads[$0.id] ?? 0) == 0 }.count }
     private let selftest: Bool
     @Published var needsInput = false
     // Edit session state (see Design/EditModel.swift).
@@ -130,6 +133,34 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     var dragGeneration = 0
     var noteTick = 0
     var structuretest: String?
+    /// Frames opened for a mode's own pane (Test mode's snapshot replay): not on the canvas, not part of the load count.
+    var detachedFrames: Set<UInt32> = []
+    /// The width each frame's page lays out at (`innerWidth`, read once after it loads). A mobile page without a
+    /// viewport meta lays out at 980 px inside a 390 px frame and is shown scaled down; its boxes come in layout px.
+    var layoutWidth: [UInt32: CGFloat] = [:]
+    /// Frame px per layout px: 1 unless the page lays out wider than its frame.
+    func layoutScale(_ frame: UInt32) -> CGFloat {
+        guard let w = layoutWidth[frame], let slot = allSlots.first(where: { $0.id == frame }), w > slot.width + 0.5 else { return 1 }
+        return slot.width / w
+    }
+    func toFrame(_ r: CGRect, _ frame: UInt32) -> CGRect { let k = layoutScale(frame); return k == 1 ? r : CGRect(x: r.minX * k, y: r.minY * k, width: r.width * k, height: r.height * k) }
+    func toLayout(_ p: CGPoint, _ frame: UInt32) -> CGPoint { let k = layoutScale(frame); return k == 1 ? p : CGPoint(x: p.x / k, y: p.y / k) }
+
+    /// One eval per loaded frame (live frames and State frames): the layout width its boxes are measured in.
+    func readLayoutWidth(_ frame: UInt32) {
+        let state = states.isStateFrame(frame)
+        let live = studio, core = states.core
+        commands.async { [self] in
+            let r = state ? (try? core?.frameEval(frame: frame, source: "window.innerWidth")) : (try? live?.eval(frame: frame, source: "window.innerWidth"))
+            guard let r, let w = Double(r.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))) else { return }
+            DispatchQueue.main.async { [self] in
+                guard layoutWidth[frame] != CGFloat(w) else { return }
+                layoutWidth[frame] = CGFloat(w)
+                canvas?.updateOverlays()
+                if !selectedPaths.isEmpty { refreshSelection() }
+            }
+        }
+    }
     static weak var active: StudioModel?
     /// Self-test: each frame's updates in order, F a full repaint and t a dirty tile.
     var seq: [UInt32: String] = [:]
@@ -223,6 +254,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 x += CGFloat(w) + 80
             }
             status = "Loading \(url)"
+            for sl in slots { pendingLoads[sl.id] = 1 }
             expectedLoads = slots.count
         } catch {
             status = "The engine did not start: \(error)"
@@ -234,7 +266,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         guard let studio else { return }
         self.url = url
         states.appURLChanged(url)
-        loadedCount = 0
+        for sl in slots { pendingLoads[sl.id, default: 0] += 1 }
         status = "Loading \(url)"
         selection = nil
         selectedPaths = []
@@ -287,12 +319,14 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     func loaded(frame: UInt32, ok: Bool) {
         DispatchQueue.main.async { [self] in
             if states.isStateFrame(frame) {
-                if !ok { states.openErrors[frame] = "its page is too large to show"; canvas?.updateOverlays() } else { maintainEdits() }
+                if !ok { states.openErrors[frame] = "its page is too large to show"; canvas?.updateOverlays() } else { maintainEdits(); readLayoutWidth(frame) }
                 return
             }
-            if variantSlots.contains(where: { $0.id == frame }) { canvas?.updateOverlays(); return }
-            loadedCount += 1
+            if variantSlots.contains(where: { $0.id == frame }) { readLayoutWidth(frame); canvas?.updateOverlays(); return }
+            if detachedFrames.contains(frame) { return }
+            if slots.contains(where: { $0.id == frame }) { pendingLoads[frame] = max(0, (pendingLoads[frame] ?? 1) - 1) }
             status = ok ? "Loaded \(loadedCount) of \(slots.count)" : "A frame could not load \(url)"
+            readLayoutWidth(frame)
             if loadedCount == expectedLoads {
                 status = url
                 if selftest { runSelftest() }
@@ -321,16 +355,18 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             if event != .move { states.bump(frame) }
             // Recording: the recorder hears of the event before the page does, and sees what it did after.
             let flows = states.flows
+            let lp = toLayout(p, frame)
             states.input(frame) { core in
-                flows.beforeInput(frame) { try $0.recordMouse(frame: frame, event: event, x: p.x, y: p.y) }
-                try core.frameMouse(frame: frame, event: event, x: p.x, y: p.y, dx: dx, dy: dy)
+                flows.beforeInput(frame) { try $0.recordMouse(frame: frame, event: event, x: lp.x, y: lp.y) }
+                try core.frameMouse(frame: frame, event: event, x: lp.x, y: lp.y, dx: dx, dy: dy)
                 if event != .move && event != .wheel { flows.afterInput(frame) }
             }
             return
         }
         guard let studio else { return }
         if event != .move { states.bump(frame) }
-        commands.async { studio.mouse(frame: frame, event: event, x: p.x, y: p.y, dx: dx, dy: dy) }
+        let lp = toLayout(p, frame)
+        commands.async { studio.mouse(frame: frame, event: event, x: lp.x, y: lp.y, dx: dx, dy: dy) }
     }
 
     func text(_ text: String, frame: UInt32) {
@@ -369,9 +405,10 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
             return
         }
         hoverBusy = true
+        let lp = toLayout(p, frame)
         commands.async { [self] in
             let t = CACurrentMediaTime()
-            let hit = studio.hitTest(frame: frame, x: p.x, y: p.y)
+            let hit = studio.hitTest(frame: frame, x: lp.x, y: lp.y)
             let us = (CACurrentMediaTime() - t) * 1e6
             DispatchQueue.main.async { [self] in
                 hoverUs = us
@@ -388,8 +425,9 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     func select(frame: UInt32, at p: CGPoint, extend: Bool = false) {
         guard let studio else { return }
+        let lp = toLayout(p, frame)
         commands.async { [self] in
-            let hit = studio.hitTest(frame: frame, x: p.x, y: p.y)
+            let hit = studio.hitTest(frame: frame, x: lp.x, y: lp.y)
             DispatchQueue.main.async { [self] in
                 guard let hit else { if !extend { clearSelection() }; return }
                 choose(path: hit.path, frame: frame, extend: extend, hit: hit)
@@ -411,7 +449,10 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 let r = studio.rects(frame: id, paths: paths)
                 rects[id] = r.compactMap { $0.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) } }
             }
-            DispatchQueue.main.async { [self] in canvas?.showSelection(rects, paths: paths) }
+            DispatchQueue.main.async { [self] in
+                for (id, list) in rects where layoutScale(id) != 1 { rects[id] = list.map { toFrame($0, id) } }
+                canvas?.showSelection(rects, paths: paths)
+            }
         }
     }
 

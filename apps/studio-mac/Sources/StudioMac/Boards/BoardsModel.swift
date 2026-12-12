@@ -105,6 +105,7 @@ final class BoardsModel: ObservableObject {
         signedIn = tokens.signedIn
         let b = boards
         link = J(text: await offMainOr(nil) { b.linkedBoard(project: pid) })
+        movesEnabled = (moveConfig(project: pid)?.config["enabled"] as? Bool) ?? true
         guard signedIn else { overview = J(nil); items = []; return }
         if !isLinked {
             do { boardList = J(text: try await offMain { try b.listBoards() }).a; error = nil } catch { handle(error) }
@@ -154,6 +155,25 @@ final class BoardsModel: ObservableObject {
         } catch { self.error = "Sign-in did not finish: \(words(error))" }
     }
 
+    // MARK: Card moves on this board (the switch)
+
+    /// Studio moves cards on the linked board (the board's `moves.json`: off after a "no" to the first question).
+    @Published var movesEnabled = true
+
+    func moveConfig(project pid: String) -> (key: String, config: [String: Any])? {
+        guard let key = J(text: boards.linkedBoard(project: pid))["key"].opt else { return nil }
+        let c = (try? JSONSerialization.jsonObject(with: Data(boards.moveConfig(board: key).utf8))) as? [String: Any] ?? [:]
+        return (key, c)
+    }
+
+    func setMoves(project pid: String, on: Bool) {
+        guard let r = moveConfig(project: pid) else { return }
+        var c = r.config
+        c["enabled"] = on
+        try? boards.setMoveConfig(board: r.key, configJson: jsonText(c))
+        if project == pid { movesEnabled = on }
+    }
+
     func signOut() { tokens.signOut(); signedIn = false; overview = J(nil); items = [] }
 
     func linkBoard(_ board: J) async {
@@ -194,9 +214,9 @@ final class BoardsModel: ObservableObject {
             await app.reload(pid)
             if r["consent_needed"].exists {
                 let w = workspace(of: key)
-                app.dialog = .confirm(Confirm(title: "Move cards on this board?", message: r["consent_needed"].s, label: "Yes, move cards") { [weak self] in
+                app.dialog = .confirm(Confirm(title: "Move cards on this board?", message: r["consent_needed"].s, label: "Yes, move cards", run: { [weak self] in
                     if let w { await self?.app?.moveCard("start_work", w, confirm: true) }
-                })
+                }, onCancel: { [weak self] in self?.app?.declineMoves(pid) }))
             } else if r["move"]["moved"].b {
                 toastMove(r["move"])
             }

@@ -48,7 +48,8 @@ extension StudioModel {
     func select(rect: CGRect, frame: UInt32, extend: Bool) {
         guard let studio else { return }
         commands.async { [self] in
-            let found = studio.nodesInRect(frame: frame, x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+            let k = layoutScale(frame)
+            let found = studio.nodesInRect(frame: frame, x: rect.minX / k, y: rect.minY / k, width: rect.width / k, height: rect.height / k)
             DispatchQueue.main.async { [self] in
                 if extend { for p in found where !selectedPaths.contains(p) { selectedPaths.append(p) } } else { selectedPaths = found }
                 selectionFrame = frame
@@ -75,7 +76,7 @@ extension StudioModel {
             for id in ids {
                 if let r = studio.rects(frame: id, paths: [path]).first ?? nil { rects[id] = CGRect(x: r.x, y: r.y, width: r.width, height: r.height) }
             }
-            DispatchQueue.main.async { [self] in if layerHover == path { canvas?.showHoverRects(rects) } }
+            DispatchQueue.main.async { [self] in if layerHover == path { canvas?.showHoverRects(rects.reduce(into: [:]) { $0[$1.key] = toFrame($1.value, $1.key) }) } }
         }
     }
 
@@ -228,7 +229,38 @@ extension StudioModel {
             print("inspecttest: selection after drag: \(selectedPaths.count) elements")
             optionChanged(true)
             canvas?.snapshot(to: shotPath("studio-mac-inspect.png"))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { print("inspecttest: PASS"); exit(0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                commands.async { [self] in mobileNoMetaCheck(studio) }
+            }
         }
+    }
+
+    /// A mobile frame on a page without a viewport meta: the page lays out at 980 px inside the 390 px frame, the core's
+    /// boxes and hit tests are in layout px, and the app maps them through `layoutScale`.
+    private func mobileNoMetaCheck(_ studio: Studio) {
+        func fail(_ m: String) -> Never { print("inspecttest: FAIL mobile page without a viewport meta: \(m)"); exit(1) }
+        let file = NSTemporaryDirectory() + "inspecttest-nometa-\(getpid()).html"
+        try? "<!doctype html><body style=\"margin:0\"><div id=a style=\"position:absolute;left:490px;top:100px;width:200px;height:100px;background:red\"></div><div id=b style=\"position:absolute;left:10px;top:10px;width:100px;height:50px;background:blue\"></div></body>".write(toFile: file, atomically: true, encoding: .utf8)
+        guard let f = try? studio.openDetached(url: "file://" + file, width: 390, height: 844, scale: 1, mobile: true) else { fail("could not open a frame") }
+        DispatchQueue.main.sync { detachedFrames.insert(f) }
+        var ready = false
+        for _ in 0..<100 where !ready { ready = (try? studio.eval(frame: f, source: "!!document.getElementById('a')")) == "true"; if !ready { Thread.sleep(forTimeInterval: 0.1) } }
+        guard ready else { fail("the page did not load") }
+        let w = Double((try? studio.eval(frame: f, source: "window.innerWidth")) ?? "") ?? 0
+        let k = w > 390 ? 390 / w : 1
+        let hit = studio.hitTest(frame: f, x: 550, y: 120)
+        let rect = studio.rects(frame: f, paths: [[1, 0]]).first ?? nil
+        print(String(format: "inspecttest: no-meta mobile frame: innerWidth %.0f, scale %.3f, hit at layout 550,120 is #%@, #a box %@", w, k, hit?.id ?? "none", rect.map { String(format: "%.0f,%.0f %.0fx%.0f", $0.x, $0.y, $0.width, $0.height) } ?? "none"))
+        guard w > 390 else { fail("the layout width is \(w), not wider than the frame: nothing to map") }
+        guard hit?.id == "a" else { fail("the core's hit test is not in layout px (hit #\(hit?.id ?? "none"))") }
+        guard let r = rect, abs(r.x - 490) < 1, abs(r.width - 200) < 1 else { fail("the core's boxes are not in layout px") }
+        // The app's mapping: the box drawn in the frame is the layout box scaled; a click in the frame maps back.
+        let drawn = CGRect(x: r.x * k, y: r.y * k, width: r.width * k, height: r.height * k)
+        guard drawn.maxX <= 390.5, abs(drawn.minX - 490 * k) < 0.5 else { fail("the mapped box is outside the frame: \(drawn)") }
+        let back = studio.hitTest(frame: f, x: Double(drawn.midX) / k, y: Double(drawn.midY) / k)
+        guard back?.id == "a" else { fail("a click on the drawn box does not map back to #a (hit #\(back?.id ?? "none"))") }
+        studio.close(frame: f)
+        print("inspecttest: PASS")
+        exit(0)
     }
 }

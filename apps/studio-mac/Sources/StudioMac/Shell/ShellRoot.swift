@@ -79,24 +79,12 @@ struct ModeArea: View {
                 OverviewView(model: model, boards: model.boards)
             } else if model.tab == .build {
                 BuildView(model: model, boards: model.boards)
-            } else if model.tab == .backend {
-                BackendView(model: model, b: model.backendModel)
             } else {
-                NotBuilt(tab: model.tab)
+                BackendView(model: model, b: model.backendModel)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(T.canvas)
-    }
-}
-
-struct NotBuilt: View {
-    let tab: StudioTab
-    var body: some View {
-        VStack(spacing: 6) {
-            Text(tab.rawValue).font(.system(size: 16, weight: .semibold))
-            Text("Not built yet in the Mac app. Design is the mode that works today.").font(T.sm).foregroundStyle(T.muted)
-        }
     }
 }
 

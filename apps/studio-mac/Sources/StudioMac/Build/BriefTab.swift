@@ -71,8 +71,10 @@ struct BriefTab: View {
                             HStack { TextField("state:pricing-annual or flow:checkout", text: Binding(get: { form.links[i] }, set: { form.links[i] = $0 })).textFieldStyle(.roundedBorder).font(T.mono)
                                 Button { form.links.remove(at: i) } label: { Image(systemName: "minus.circle") }.buttonStyle(.shellGhost) }
                         }
-                        Menu("Link a State") {
-                            ForEach((model.design?.states.states ?? []).map(\.id), id: \.self) { n in Button(n) { form.links.append("state:\(n)") } }
+                        Menu("Link a State or flow") {
+                            let states = (model.design?.states.states ?? []).map(\.id), flows = (model.design?.states.flows.list ?? []).map(\.id)
+                            if !states.isEmpty { Section("States") { ForEach(states, id: \.self) { n in Button(n) { form.links.append("state:\(n)") } } } }
+                            if !flows.isEmpty { Section("Flows") { ForEach(flows, id: \.self) { n in Button(n) { form.links.append("flow:\(n)") } } } }
                             Button("Type one") { form.links.append("") }
                         }.menuStyle(.borderlessButton).fixedSize()
                     }

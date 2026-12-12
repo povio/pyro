@@ -5,6 +5,14 @@ extension AppModel {
     /// Live edits of the canvas that are not in code yet.
     var pendingEdits: Int { design?.pending.count ?? 0 }
 
+    /// The pull request's description: the person's text and, with captures on and edits on the canvas, the review section
+    /// (a text summary of which screens changed; with `attachImages` the pictures are pushed to the review branch first).
+    func shareBody(_ ws: Workspace, text: String, includeCaptures: Bool, attachImages: Bool) async -> String {
+        guard includeCaptures, pendingEdits > 0, let d = design, let path = ws.path,
+              let md = await d.reviewMarkdown(worktree: path, key: ws.id, attachImages: attachImages) else { return text }
+        return text.isEmpty ? md : text + "\n\n" + md
+    }
+
     /// Save: with canvas edits pending the plan comes first; refusals stop in the Save sheet.
     func save(_ w: Workspace) async {
         guard w.id == current?.id, pendingEdits > 0, let d = design else { await commitAndPush(w); return }

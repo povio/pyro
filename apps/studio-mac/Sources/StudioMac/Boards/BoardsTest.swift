@@ -110,6 +110,22 @@ struct BoardsTest {
             guard b.overview["groups"].a.map({ $0["name"].s }).contains("In progress") else { return "groups \(b.overview["groups"].a.map { $0["name"].s })" }
             return nil
         }
+        await step("saying no to the consent question is remembered: moves off, not asked again, the switch turns them on") {
+            await b.startWork(card: "PYRO-2")
+            guard case .confirm(let c)? = model.dialog, let no = c.onCancel else { return "no consent question with a way to decline: \(String(describing: model.dialog))" }
+            await no()
+            model.dialog = nil
+            guard !b.movesEnabled else { return "moves are still on after no" }
+            guard fake.columnOf(card: "PYRO-2") == "c-todo" else { return "the card moved after no" }
+            guard let w = b.workspace(of: "PYRO-2") else { return "no workspace for PYRO-2" }
+            _ = await model.moveCard("share", w)
+            guard model.dialog == nil else { return "asked again after no" }
+            b.setMoves(project: b.project ?? "", on: true)
+            guard b.movesEnabled, b.moveConfig(project: b.project ?? "")?.config["consent"] as? Bool != true else { return "the switch did not turn moves on without consent" }
+            try await model.doDiscard(w, confirm: true)
+            await model.settleHooks()
+            return nil
+        }
         await step("Start work on a card asks first, then moves it, assigns it, links the branch, and offers Undo") {
             await b.startWork(card: "PYRO-1")
             guard case .confirm(let c)? = model.dialog, c.message.contains("Studio will move cards on") else { return "no consent question: \(String(describing: model.dialog)) \(model.alert?.message ?? "")" }

@@ -103,11 +103,7 @@ struct ShareDialog: View {
                     model.dialog = nil
                     await model.attempt("Could not share") { _ in
                         // The captures come from the edit session, which Save ends: take them first.
-                        var body = text
-                        if includeCaptures, model.pendingEdits > 0, let d = model.design, let path = ws.path,
-                           let md = await d.reviewMarkdown(worktree: path, key: ws.id, attachImages: attachImages) {
-                            body = body.isEmpty ? md : body + "\n\n" + md
-                        }
+                        let body = await model.shareBody(ws, text: text, includeCaptures: includeCaptures, attachImages: attachImages)
                         if unsaved > 0 {
                             let r = try await model.doSave(ws, message: nil)
                             if r.push == .pullFirst { model.dialog = .pullFirst(ws, incoming: Int(ws.incoming)); return }
@@ -150,7 +146,7 @@ struct ConfirmDialog: View {
         DialogFrame(title: confirm.title) {
             Text(confirm.message).font(T.sm).foregroundStyle(T.muted).fixedSize(horizontal: false, vertical: true)
         } buttons: {
-            Button("Cancel") { model.dialog = nil }.buttonStyle(.shell).keyboardShortcut(.cancelAction)
+            Button("Cancel") { model.dialog = nil; if let c = confirm.onCancel { Task { await c() } } }.buttonStyle(.shell).keyboardShortcut(.cancelAction)
             Button(confirm.label) { model.dialog = nil; Task { await confirm.run() } }
                 .buttonStyle(confirm.destructive ? ShellButtonStyle(kind: .danger) : ShellButtonStyle(kind: .primary)).keyboardShortcut(.defaultAction)
         }

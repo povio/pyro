@@ -110,6 +110,8 @@ struct Controls: View {
                 .pickerStyle(.segmented).labelsHidden().fixedSize().onChange(of: boards.group) { _, _ in Task { await boards.reload() } }
             Button { Task { await boards.reload() } } label: { Image(systemName: boards.loading ? "arrow.triangle.2.circlepath" : "arrow.clockwise") }.buttonStyle(.shellGhost).help("Refresh from Boards")
             Menu {
+                Toggle("Studio moves cards on this board", isOn: Binding(get: { boards.movesEnabled }, set: { on in boards.project.map { boards.setMoves(project: $0, on: on) } }))
+                Divider()
                 Button("Unlink this board") { Task { await boards.unlink() } }
                 Button("Sign out of Boards") { boards.signOut() }
             } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize()

@@ -72,6 +72,7 @@ struct ShellHost: View {
 
     init(launch: Launch) {
         self.launch = launch
+        if launch.shelltest != nil { ShellTest.prepareGh() }
         if launch.assistanttest != nil { _ = AssistantTest.prepareEnvironment() }
         if let d = launch.boardstest { _ = AssistantTest.prepareEnvironment(); _ = BoardsTest.prepare(dir: d) }
         if let d = launch.backendtest { _ = BackendTest.prepare(dir: d) }
