@@ -55,8 +55,12 @@ struct StageView: View {
     }
 
     func click(_ p: CGPoint) {
-        guard let core = studio.states.core else { return }
         let f = frame
+        if studio.detachedFrames.contains(f), let engine = studio.studio {
+            studio.commands.async { engine.mouse(frame: f, event: .move, x: p.x, y: p.y, dx: 0, dy: 0); engine.mouse(frame: f, event: .down, x: p.x, y: p.y, dx: 0, dy: 0); engine.mouse(frame: f, event: .up, x: p.x, y: p.y, dx: 0, dy: 0) }
+            return
+        }
+        guard let core = studio.states.core else { return }
         studio.states.input(f) { c in
             try c.frameMouse(frame: f, event: .move, x: p.x, y: p.y, dx: 0, dy: 0)
             try c.frameMouse(frame: f, event: .down, x: p.x, y: p.y, dx: 0, dy: 0)

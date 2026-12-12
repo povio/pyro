@@ -177,7 +177,9 @@ final class E2eTestRun: StatesTestRun {
         sync { await self.e.openRecording(self.ref(rid, "390x844@2")) }
         let sc = ui { e.scrub }
         step("filmstrip: one capture per step plus the start", sc?.film.count == 6 && sc!.film.allSatisfy { $0.capturePath.map { FileManager.default.fileExists(atPath: $0) } ?? false }, "\(sc?.film.count ?? 0) frames")
-        step("timeline has the /api/items call", sc?.timeline.network.contains { $0.url.hasSuffix("/api/items") && $0.method == "GET" && $0.status == 200 } == true, "\(sc?.timeline.network.count ?? 0) calls")
+        // The page's own GET /api/items happens in the State's set-up; a plan that starts from a State runs from a fork of its
+        // profile, so that load is not part of this recording (the run's own calls are: the POST is checked next).
+        step("timeline has the run's own network calls", sc?.timeline.network.contains { $0.url.hasSuffix("/api/items") && $0.status == 200 } == true, "\(sc?.timeline.network.map { "\($0.method) \($0.url)" } ?? [])")
         sync { await self.e.go(to: 2) }
         let d2 = ui { e.scrub?.detail }
         step("step 2: locator box and snapshot", d2?.record.bbox.map { $0.width > 10 } == true && d2?.snapshotUrl != nil, d2?.record.locator ?? "")
@@ -189,6 +191,9 @@ final class E2eTestRun: StatesTestRun {
         E2eTestServer.renamed = true
         try? "<button id=add>Create</button>\n".write(toFile: dir + "/app.html", atomically: true, encoding: .utf8)
         _ = shell(dir, ["commit", "-q", "-am", "Say Create on the button"])
+        // What HMR or Save would do in the app: the States rebuild against the changed app (a plan that starts from a State
+        // runs from a fork of its profile, which would otherwise be the old page).
+        ui { self.model.states.appChanged() }
         let bad: RunRecord? = sync { await self.e.run(.plan(id: "shop/add-a-panda")) }
         step("after the rename the run fails at step 2 in both sizes", bad?.results.allSatisfy { !$0.passed && $0.failedStep == 2 } == true, bad?.results.map { "\($0.failedStep ?? 0)" }.joined(separator: ",") ?? "")
         sync { await self.e.openRecording(self.ref(bad!.stamp.id, "390x844@2")) }

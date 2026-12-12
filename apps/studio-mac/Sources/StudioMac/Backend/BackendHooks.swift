@@ -52,6 +52,7 @@ extension AppModel {
         do {
             let r = J(text: try await offMain { try backend.sharePreview(root: root, workspace: wid, pullRequest: n, branch: branch, createFrom: nil, waitSeconds: wait) })
             backendModel.previews[wid] = r
+            syncPreview()
             backendModel.shareProgress = nil
             say(r["url"].exists ? "Preview ready: \(r["url"].s)" : r["message"].s)
         } catch { say("No Robodev preview: \(boardsWords(error))") }

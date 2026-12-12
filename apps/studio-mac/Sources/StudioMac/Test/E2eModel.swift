@@ -77,7 +77,9 @@ struct Scrub {
 final class E2eModel: ObservableObject {
     let core: E2e
     let worktree: String
-    weak var studio: StudioModel?
+    weak var studio: StudioModel? { didSet { attachStates() } }
+    /// Plans that start from a State run from a fork of its profile: the core needs the app's own `States`.
+    func attachStates() { if let s = studio?.states.core { core.attachStates(states: s) } }
     weak var app: AppModel?
     @Published var entries: [PlanEntry] = []
     @Published var statuses: [String: PlanStatus] = [:]
@@ -302,6 +304,7 @@ final class E2eModel: ObservableObject {
     func go(to i: Int) async {
         guard var s = scrub, !s.film.isEmpty else { return }
         s.index = max(0, min(i, s.film.count - 1))
+        if s.index != scrub?.index { closeSnapshot() }
         scrub = s
         if s.index > 0 {
             let core = core, ref = s.ref, n = UInt32(s.index)
@@ -337,6 +340,29 @@ final class E2eModel: ObservableObject {
 
     /// Opens the step's DOM snapshot in a frame, without running the app.
     func openSnapshot() -> String? { scrub?.detail?.snapshotUrl }
+
+    /// The step's DOM snapshot replayed in a Live frame of the canvas's engine, at the plan's own size (shown inside the scrubber).
+    @Published var snapshotCSS = CGSize(width: 1280, height: 800)
+    @Published var snapshotNote: String?
+    func showSnapshot() {
+        closeSnapshot()
+        guard let u = openSnapshot(), let s = scrub, let model = studio, let engine = model.studio else { snapshotNote = "This step has no snapshot."; return }
+        snapshotURL = u
+        let css = cssSize(s.ref.size)
+        do {
+            let id = try engine.openDetached(url: u, width: UInt32(css.w), height: UInt32(css.h), scale: 1, mobile: false)
+            model.detachedFrames.insert(id)
+            snapshotCSS = CGSize(width: css.w, height: css.h)
+            snapshotFrame = id
+            snapshotNote = nil
+        } catch { snapshotNote = "The snapshot did not open: \(error)" }
+    }
+    func closeSnapshot() {
+        guard let f = snapshotFrame else { return }
+        snapshotFrame = nil
+        studio?.detachedFrames.remove(f)
+        if let engine = studio?.studio { studio?.commands.async { engine.close(frame: f) } }
+    }
 }
 
 func e2eWords(_ e: Error) -> String {

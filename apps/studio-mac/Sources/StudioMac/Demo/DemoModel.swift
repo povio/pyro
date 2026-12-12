@@ -42,6 +42,7 @@ final class DemoModel: ObservableObject {
     @Published var lang = "en"
     @Published var chips: [Int: [FocusChip]] = [:]
     @Published var stageFrame: UInt32?
+    private var coreStage: CGSize?
     @Published var picking = false
     var pickAction: String?
     @Published var notice: String?
@@ -133,6 +134,7 @@ final class DemoModel: ObservableObject {
         guard let t = try? core.getDemo(id: id), let o = (try? JSONSerialization.jsonObject(with: Data(t.utf8))) as? JSON else { return }
         if NSDictionary(dictionary: o).isEqual(to: doc) { return }
         doc = o
+        refreshStageSize(id)
         if let first = languages.first, !languages.contains(lang) { lang = first }
         stepIndex = min(stepIndex, max(0, steps.count - 1))
     }
@@ -161,9 +163,16 @@ final class DemoModel: ObservableObject {
             d["steps"] = s
         }
     }
+    /// The size the core opens this demo's frames at (its viewport); a step's own size still overrides it. Asked again
+    /// whenever the demo is read or written, so a changed viewport reaches the stage.
+    func refreshStageSize(_ id: String? = nil) {
+        guard let id = id ?? selected else { return }
+        coreStage = (try? core.demoStageSize(id: id)).map { CGSize(width: Double($0.width), height: Double($0.height)) }
+    }
+
     func save() {
         guard let data = try? JSONSerialization.data(withJSONObject: doc), let t = String(data: data, encoding: .utf8) else { return }
-        do { _ = try core.updateDemo(json: t); rows = core.listDemos(query: query, wpm: 150) } catch { fail("Could not save the demo", error) }
+        do { _ = try core.updateDemo(json: t); rows = core.listDemos(query: query, wpm: 150); refreshStageSize() } catch { fail("Could not save the demo", error) }
     }
 
     func addStep(state: String, label: String = "New step") {
@@ -202,7 +211,7 @@ final class DemoModel: ObservableObject {
             guard let o = j as? JSON, let w = (o["width"] as? NSNumber)?.doubleValue, let h = (o["height"] as? NSNumber)?.doubleValue else { return nil }
             return CGSize(width: w, height: h)
         }
-        return dims(step?["size"]) ?? dims(doc["viewport"]) ?? CGSize(width: 1440, height: 900)
+        return dims(step?["size"]) ?? coreStage ?? dims(doc["viewport"]) ?? CGSize(width: 1440, height: 900)
     }
 
     /// Opens (or reuses) the frame that shows the selected step's State.
@@ -332,7 +341,12 @@ final class DemoModel: ObservableObject {
         guard let id = selected else { return }
         let core = core, s = sink()
         busy = "Checking for changes"; defer { busy = nil }
-        do { check = try await offMain { try core.checkDemo(id: id, progress: s) }; reload() } catch { fail("Could not check the demo", error) }
+        do {
+            let c = try await offMain { try core.checkDemo(id: id, progress: s) }
+            check = c
+            // The check answers with the library row as it is now: no second listing.
+            if let i = rows.firstIndex(where: { $0.id == id }) { rows[i] = c.row } else { reload() }
+        } catch { fail("Could not check the demo", error) }
     }
 
     func runExport() async {

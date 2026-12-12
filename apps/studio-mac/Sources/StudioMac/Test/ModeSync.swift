@@ -19,6 +19,15 @@ extension AppModel {
         }
         testMode?.setDevURL(url)
         demoMode?.core.setAppUrl(url: url)
+        syncPreview()
+    }
+
+    /// The PR preview target of Test mode: the preview environment Backend's Share made for this workspace's pull request.
+    /// (The Boards card carries no preview link of its own: its `preview_url` is the dev server's.)
+    func syncPreview() {
+        guard let w = current, let t = testMode else { return }
+        let url = backendModel.previews[w.id]?["url"].opt
+        if t.previewURL != url { t.setPreviewURL(url) }
     }
 }
 

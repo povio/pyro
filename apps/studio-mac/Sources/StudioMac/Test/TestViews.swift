@@ -360,12 +360,19 @@ struct ScrubView: View {
                     if m.runs.contains(where: { $0.results.contains { $0.plan == s.ref.plan && $0.size != s.ref.size && $0.recorded } }) {
                         ForEach(otherSizes(s), id: \.self) { sz in Button(sz) { Task { await m.openRecording(RecordingRef(run: s.ref.run, plan: s.ref.plan, size: sz)) } }.buttonStyle(.shellSmall) }
                     }
-                    Button("Open snapshot") { openSnapshot(s) }.buttonStyle(.shell).disabled(s.index == 0)
+                    if m.snapshotFrame != nil { Button("Back to capture") { m.closeSnapshot() }.buttonStyle(.shell) }
+                    else { Button("Open snapshot") { m.showSnapshot() }.buttonStyle(.shell).disabled(s.index == 0 || m.studio == nil) }
                 }.padding(10)
                 Divider().overlay(T.line)
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        CaptureView(path: s.film[safe: s.index]?.capturePath, bbox: s.film[safe: s.index]?.bbox, size: s.ref.size).background(Color.black.opacity(0.3))
+                        if let f = m.snapshotFrame, let st = m.studio {
+                            // The step's DOM as a live page of the engine: select, scroll and inspect it like the app.
+                            StageView(studio: st, frame: f, css: m.snapshotCSS).padding(10).background(Color.black.opacity(0.3))
+                        } else {
+                            CaptureView(path: s.film[safe: s.index]?.capturePath, bbox: s.film[safe: s.index]?.bbox, size: s.ref.size).background(Color.black.opacity(0.3))
+                        }
+                        if let n = m.snapshotNote { Text(n).font(T.xs).foregroundStyle(T.badInk) }
                         Filmstrip(m: m, s: s)
                         Slider(value: Binding(get: { Double(s.index) }, set: { v in Task { await m.go(to: Int(v.rounded())) } }), in: 0...Double(max(1, s.film.count - 1)), step: 1).padding(.horizontal, 12)
                         TimelineView(m: m, s: s)
@@ -381,11 +388,6 @@ struct ScrubView: View {
         }
     }
     func otherSizes(_ s: Scrub) -> [String] { m.runs.first { $0.stamp.id == s.ref.run }.map { Array(Set($0.results.filter { $0.plan == s.ref.plan && $0.recorded }.map(\.size))).sorted() } ?? [] }
-    func openSnapshot(_ s: Scrub) {
-        guard let u = m.openSnapshot() else { return }
-        m.snapshotURL = u
-        if let url = URL(string: u) { NSWorkspace.shared.open(url) }
-    }
 }
 
 

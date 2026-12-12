@@ -143,7 +143,7 @@ final class DemoTestRun: StatesTestRun {
         _ = shell(dir, ["commit", "-q", "-am", "Say Add panda on the button"])
         ui { d.core.appChanged() }
         sync { await self.d.runCheck() }
-        step("after the rename: check says stale with a reason", ui { d.check?.stale } == true && !(ui { d.check?.reasons } ?? []).isEmpty && ui { d.rows.first?.status } == "stale", (ui { d.check?.reasons } ?? []).joined(separator: "; "))
+        step("after the rename: check says stale and the reason is the rename", ui { d.check?.stale } == true && (ui { d.check?.reasons } ?? []).contains { $0.contains("renamed") } && ui { d.rows.first?.status } == "stale", (ui { d.check?.reasons } ?? []).joined(separator: "; "))
         let st = status()
         step("the demo file is an unsaved change of the workspace", st.contains(".pyro-studio/demos/Onboarding/add-a-panda.json"), st.split(separator: "\n").prefix(4).joined(separator: ", "))
         step("Cmd K context names the demo and step", ui { d.stepIndex = 1; return d.contextLine.contains("add-a-panda") && d.contextLine.contains("Open the dialog") }, ui { d.contextLine })
