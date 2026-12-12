@@ -6,6 +6,10 @@ pub mod assistant;
 #[cfg(unix)]
 pub mod demos;
 pub mod edit;
+#[cfg(unix)]
+pub mod e2e;
+#[cfg(target_os = "macos")]
+mod e2e_ffi;
 pub mod engine;
 pub mod flows;
 #[cfg(unix)]
