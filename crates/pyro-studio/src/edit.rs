@@ -579,7 +579,7 @@ impl EditSession {
         if !self.changes.iter().any(|c| c.intent.is_structural()) {
             return None;
         }
-        let v = engine.query(frame, "(function(){const R=window.__pyroEdit;if(!R||!R.struct)return 0;for(const [k,v] of R.struct){if(!v.ok())return 2;}return R.struct.size?1:0})()".to_string()).ok()?;
+        let v = engine.query(frame, "(function(){const R=window.__pyroEdit;if(!R||!R.struct||!R.struct.size)return 0;return R.structOk&&!R.structOk()?2:1})()".to_string()).ok()?;
         let want = self.changes.iter().filter(|c| c.intent.is_structural()).count();
         let _ = want;
         Some(v.trim() == "1")
@@ -964,6 +964,16 @@ const RUN: &str = r#"
 const R=window.__pyroEdit||(window.__pyroEdit={orig:new Map(),rules:new Map()});
 if(!R.rules)R.rules=new Map();
 let found=0,missing=0;
+(function(){
+  // When the whole session is replayed and a re-render disturbed what the structure operations
+  // placed, take them all off (last in, first out) so the replay starts from the page's own DOM.
+  const S=R.struct;if(!S||!S.size||!R.structOk||R.structOk())return;
+  const so=ops.filter(o=>o.kind==='struct'&&o.set);
+  if(![...S.keys()].every(k=>so.some(o=>o.key===k)))return;
+  const recs=[...S.entries()].reverse();
+  for(const [k,r] of recs){try{r.undo();}catch(_){}S.delete(k);}
+  R.snap=new Map();
+})();
 function rebuild(){
   let s=document.getElementById('__pyro-edit-tokens');
   const css=[...R.rules.values()].flat().join('\n');
@@ -1033,51 +1043,65 @@ function sBuild(s){
 }
 function sAt(parent,idx,node){const k=parent.children[idx];if(k)parent.insertBefore(node,k);else parent.appendChild(node);}
 function sOrder(list){return list.slice().sort((a,b)=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1);}
+function sSnap(){
+  // Where every node a structure operation touched is now: what a re-render would disturb.
+  const S=R.struct;const snap=new Map();
+  if(S)for(const v of S.values())for(const n of v.nodes)snap.set(n,n.parentNode);
+  R.snap=snap;
+}
+function sOk(){
+  if(!R.snap)return true;
+  for(const [n,p] of R.snap){if(n.parentNode!==p)return false;}
+  return true;
+}
 function structOp(o){
   const S=R.struct||(R.struct=new Map());
+  R.structOk=sOk;
   const had=S.get(o.key);
   if(had){
-    if(o.set&&had.ok())return true;
+    if(o.set&&sOk())return true;
     try{had.undo();}catch(_){}
     S.delete(o.key);
+    sSnap();
     if(!o.set)return true;
   }
   if(!o.set)return true;
   let rec=null;
-  if(o.op==='noop'){rec={undo(){},ok:()=>true};}
+  if(o.op==='noop'){rec={undo(){},nodes:[]};}
   else if(o.op==='insert'){
     const p=find(o.t);if(!p)return false;
     const n=sBuild(o.spec);n.setAttribute('data-pyro-preview','1');sAt(p,o.index,n);
-    rec={undo(){n.remove();},ok:()=>n.isConnected&&n.parentNode===p};
+    rec={undo(){n.remove();},nodes:[n]};
   }else if(o.op==='move'||o.op==='reorder'){
     const n=find(o.t);if(!n)return false;
     const np=o.op==='move'?find(o.p):n.parentNode;if(!np||n.contains(np))return false;
     const op=n.parentNode,nx=n.nextSibling;
     n.remove();sAt(np,o.index,n);
-    rec={undo(){op.insertBefore(n,nx&&nx.parentNode===op?nx:null);},ok:()=>n.isConnected&&n.parentNode===np};
+    rec={undo(){op.insertBefore(n,nx&&nx.parentNode===op?nx:null);},nodes:[n]};
   }else if(o.op==='wrap'){
     const ts=sOrder(o.ts.map(find).filter(Boolean));if(!ts.length||ts.length!==o.ts.length)return false;
     const w=sBuild(o.spec);w.setAttribute('data-pyro-preview','1');
     const olds=ts.map(t=>({p:t.parentNode,n:t.nextSibling}));
     ts[0].parentNode.insertBefore(w,ts[0]);
     for(const t of ts)w.appendChild(t);
-    rec={undo(){for(let i=ts.length-1;i>=0;i--){const x=olds[i];x.p.insertBefore(ts[i],x.n&&x.n.parentNode===x.p?x.n:null);}w.remove();},ok:()=>w.isConnected&&ts.every(t=>t.parentNode===w)};
+    rec={undo(){for(let i=ts.length-1;i>=0;i--){const x=olds[i];x.p.insertBefore(ts[i],x.n&&x.n.parentNode===x.p?x.n:null);}w.remove();},nodes:[w,...ts]};
   }else if(o.op==='unwrap'){
     const w=find(o.t);if(!w||!w.parentNode)return false;
     const p=w.parentNode,nx=w.nextSibling,kids=[...w.childNodes];
     for(const k of kids)p.insertBefore(k,w);
     w.remove();
-    rec={undo(){p.insertBefore(w,nx&&nx.parentNode===p?nx:null);for(const k of kids)w.appendChild(k);},ok:()=>!w.isConnected&&kids.every(k=>k.parentNode===p)};
+    rec={undo(){p.insertBefore(w,nx&&nx.parentNode===p?nx:null);for(const k of kids)w.appendChild(k);},nodes:[w,...kids]};
   }else if(o.op==='delete'){
     const n=find(o.t);if(!n||!n.parentNode)return false;
     const p=n.parentNode,nx=n.nextSibling;n.remove();
-    rec={undo(){p.insertBefore(n,nx&&nx.parentNode===p?nx:null);},ok:()=>!n.isConnected};
+    rec={undo(){p.insertBefore(n,nx&&nx.parentNode===p?nx:null);},nodes:[n]};
   }else if(o.op==='duplicate'){
     const n=find(o.t);if(!n||!n.parentNode)return false;
     const c=n.cloneNode(true);c.setAttribute('data-pyro-preview','1');n.after(c);
-    rec={undo(){c.remove();},ok:()=>c.isConnected};
+    rec={undo(){c.remove();},nodes:[c]};
   }else return false;
   S.set(o.key,rec);
+  sSnap();
   return true;
 }
 "#;
@@ -1111,7 +1135,7 @@ return [n,0];
 "#;
 
 /// `"ok"` while this page still carries what the session applied.
-const CHECK_JS: &str = r#"(function(){const R=window.__pyroEdit;if(!R)return 'lost';if(R.struct)for(const [k,v] of R.struct){if(!v.ok())return 'stale';}for(const [k,v] of R.orig){if(!v.el.isConnected)return 'stale';if(v.exp&&v.el.style.getPropertyValue(v.exp[0])!==v.exp[1])return 'stale';}return 'ok';})()"#;
+const CHECK_JS: &str = r#"(function(){const R=window.__pyroEdit;if(!R)return 'lost';if(R.struct&&R.structOk&&!R.structOk())return 'stale';for(const [k,v] of R.orig){if(!v.el.isConnected)return 'stale';if(v.exp&&v.el.style.getPropertyValue(v.exp[0])!==v.exp[1])return 'stale';}return 'ok';})()"#;
 
 const DARK_JS: &str = r#"(function(){
 const s={class:false,attr:null,media:false,light_dark:false};

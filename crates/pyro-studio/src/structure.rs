@@ -54,6 +54,9 @@ struct RawContainer {
     /// Padding plus border, top right bottom left.
     pad: [f64; 4],
     rtl: bool,
+    /// Has text of its own.
+    #[serde(default)]
+    tx: bool,
     c: Vec<RawChild>,
 }
 
@@ -71,7 +74,7 @@ function walk(e,path){
   const ent={p:path,t:e.tagName.toLowerCase(),r:rect(e),d:cs.display,fd:cs.flexDirection,fw:cs.flexWrap,gc:cs.gridTemplateColumns,gr:cs.gridTemplateRows,
     gx:px(cs.columnGap),gy:px(cs.rowGap),gaf:cs.gridAutoFlow,
     pad:[px(cs.paddingTop)+px(cs.borderTopWidth),px(cs.paddingRight)+px(cs.borderRightWidth),px(cs.paddingBottom)+px(cs.borderBottomWidth),px(cs.paddingLeft)+px(cs.borderLeftWidth)],
-    rtl:cs.direction==='rtl',c:[]};
+    rtl:cs.direction==='rtl',tx:[...e.childNodes].some(n=>n.nodeType===3&&n.data.trim()!==''),c:[]};
   const kids=e.children;
   for(let i=0;i<kids.length;i++){
     const k=kids[i],kc=getComputedStyle(k);
@@ -174,6 +177,7 @@ struct Container {
     kids: Vec<Flow>,
     /// DOM children including out-of-flow ones.
     total: u32,
+    has_text: bool,
 }
 
 fn tracks(spec: &str) -> Option<Vec<f64>> {
@@ -226,12 +230,12 @@ impl Container {
             }
         }
         let _ = (col_starts, row_starts);
-        Container { path: raw.p, tag: raw.t, rect, content, layout, cols, rows, gap: (raw.gx, raw.gy), col_major: raw.gaf.starts_with("column"), kids, total: raw.c.len() as u32 }
+        Container { path: raw.p, tag: raw.t, rect, content, layout, cols, rows, gap: (raw.gx, raw.gy), col_major: raw.gaf.starts_with("column"), kids, total: raw.c.len() as u32, has_text: raw.tx }
     }
 
     /// The container's own box as a fraction of what a pointer must be inside to pick it.
     fn is_text_leaf(&self) -> bool {
-        self.total == 0 && matches!(self.tag.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "a" | "button" | "label" | "strong" | "em" | "b" | "i" | "small" | "code" | "li" | "td" | "th" | "dt" | "dd" | "legend")
+        self.total == 0 && (self.has_text || matches!(self.tag.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "button" | "label" | "a" | "li" | "td" | "th" | "dt" | "dd" | "legend"))
     }
 
     /// Track start offsets (page coordinates) along x and y.

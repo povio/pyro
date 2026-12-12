@@ -210,12 +210,15 @@ fn declare(types: &mut Types, d: &Declaration, src: &str) {
         Declaration::TSInterfaceDeclaration(i) => {
             types.map.insert(i.id.name.to_string(), members(&i.body.body, src));
         }
-        Declaration::TSTypeAliasDeclaration(a) => {
-            if let TSType::TSTypeLiteral(l) = &a.type_annotation {
-                types.map.insert(a.id.name.to_string(), members(&l.members, src));
-            }
-        }
+        Declaration::TSTypeAliasDeclaration(a) => alias(types, a, src),
         _ => {}
+    }
+}
+
+fn alias(types: &mut Types, a: &TSTypeAliasDeclaration, src: &str) {
+    let m = type_members(&a.type_annotation, src, types, &mut false);
+    if !m.is_empty() {
+        types.map.insert(a.id.name.to_string(), m);
     }
 }
 
@@ -226,11 +229,7 @@ fn read_types(body: &[Statement], src: &str) -> Types {
             Statement::TSInterfaceDeclaration(i) => {
                 types.map.insert(i.id.name.to_string(), members(&i.body.body, src));
             }
-            Statement::TSTypeAliasDeclaration(a) => {
-                if let TSType::TSTypeLiteral(l) = &a.type_annotation {
-                    types.map.insert(a.id.name.to_string(), members(&l.members, src));
-                }
-            }
+            Statement::TSTypeAliasDeclaration(a) => alias(&mut types, a, src),
             Statement::ExportNamedDeclaration(e) => {
                 if let Some(d) = &e.declaration {
                     declare(&mut types, d, src);
