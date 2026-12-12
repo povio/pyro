@@ -370,6 +370,15 @@ impl Flows {
         Ok(())
     }
 
+    /// Auto layout: forgets every node's saved place; the canvas lays the nodes out in layers again.
+    pub fn reset_layout(&self, flow: String) -> Result<(), FlowsError> {
+        let mut f = self.flow(&flow)?;
+        f.reset_layout();
+        self.store.update(f).map_err(failed)?;
+        self.changed(vec![flow]);
+        Ok(())
+    }
+
     pub fn remove_node(&self, flow: String, state: String) -> Result<(), FlowsError> {
         let mut f = self.flow(&flow)?;
         f.remove_node(&state);

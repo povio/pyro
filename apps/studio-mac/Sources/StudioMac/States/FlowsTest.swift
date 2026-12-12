@@ -88,7 +88,8 @@ final class FlowsTestRun: StatesTestRun {
         step("a Flow page for a new flow", !fid.isEmpty && main { c.page?.name } == "Flow: Add an item", "flow \(fid)")
         main { [start, added, empty].forEach { f.addNode($0) } }
         step("three nodes: one frame per State, laid out at the saved positions", wait(10) { c.stateSlots.count == 3 }
-            && main { c.stateSlots.map(\.x) } == main { (f.doc?.nodes ?? []).map { CGFloat($0.x) } }
+            && main { c.stateSlots.map(\.x) } == main { (f.doc.map { d in d.positions(width: 390, height: 844) } ?? [:]).isEmpty ? [] : (f.doc?.nodes ?? []).map { n in CGFloat(f.doc!.positions(width: 390, height: 844)[n.state]!.x) } }
+            && main { Set(c.stateSlots.map { Int($0.y) }).count } == 3
             && main { Set(c.stateSlots.map(\.size)) } == ["Phone"], "\(main { c.stateSlots.map { "\($0.name)@\(Int($0.x)),\(Int($0.y))" } })")
         let pixels = wait(90) { c.stateSlots.allSatisfy { c.firstPixels[$0.id] != nil } }
         step("pixels in all three node frames", pixels, "\(main { c.stateSlots.count }) frames")
@@ -155,6 +156,20 @@ final class FlowsTestRun: StatesTestRun {
         func near(_ a: CGRect, _ b: CGRect) -> Bool { abs(a.minX - b.minX) < 2 && abs(a.minY - b.minY) < 2 && abs(a.width - b.width) < 2 && abs(a.height - b.height) < 2 }
         step("each arrow starts at its element's box in the source frame", boxesOK && near(b1, addBox) && near(b2, clearBox), "add \(b1) vs \(addBox); clear \(b2) vs \(clearBox)")
         step("validation finds nothing wrong with the 3-node flow", main { f.issues.isEmpty }, "\(main { f.issues.map(\.message) })")
+        // Auto layout: layers left to right from the start, no two nodes (with their name strip) intersect, labels sit clear of nodes.
+        main { f.autoLayout() }
+        _ = wait(10) { c.stateSlots.count == 3 && (f.doc?.nodes.allSatisfy { !$0.placed } ?? false) }
+        Thread.sleep(forTimeInterval: 0.8)
+        let laid = main { c.stateSlots.map { s in (s, CGRect(x: s.x, y: s.y - 34, width: s.width, height: s.height + 34)) } }
+        var overlaps: [String] = []
+        for i in laid.indices { for j in laid.indices where j > i && laid[i].1.intersects(laid[j].1) { overlaps.append("\(laid[i].0.name) x \(laid[j].0.name)") } }
+        step("after Auto layout no two nodes intersect", laid.count == 3 && overlaps.isEmpty, "\(laid.map { "\($0.0.name)@\(Int($0.0.x)),\(Int($0.0.y))" }) \(overlaps)")
+        let sx = laid.first { $0.0.state == start }!.0.x
+        step("the start node is leftmost and each link's target is one column to its right", laid.allSatisfy { sx <= $0.0.x } && laid.filter { $0.0.state == added || $0.0.state == empty }.allSatisfy { $0.0.x > sx + 390 }, "start x \(sx)")
+        main { model.canvas?.updateOverlays() }
+        let labelRects = main { model.canvas?.flowLabelRects ?? [:] }
+        let labelHits = labelRects.filter { l in laid.contains { $0.1.intersects(l.value) } }.map(\.key)
+        step("every link label sits clear of every node", labelRects.count == 2 && labelHits.isEmpty, "\(labelRects.count) labels, on a node: \(labelHits)")
         main { model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 1.2)
         main { model.canvas?.snapshot(to: shotPath("flowstest-flow.png")) }
@@ -192,6 +207,7 @@ final class FlowsTestRun: StatesTestRun {
         main { model.canvas?.fit(frame: startFrame) }
         Thread.sleep(forTimeInterval: 1.0)
         main { model.canvas?.snapshot(to: shotPath("flowstest-recorder.png")) }
+        step("while the frame has interactions its link boxes are hidden (arrows from the frame edge)", main { model.canvas?.flowElementBoxCount } == 0, "\(main { model.canvas?.flowElementBoxCount ?? -1 }) boxes drawn")
         main { f.stopRecording() }
         let stopped = wait(10) { f.recorded != nil }
         step("Stop ends the recording and keeps the steps", stopped && main { f.recording } == nil && main { f.recorded?.rows.count ?? 0 } >= 2, "\(main { f.recorded?.rows.map(\.text) ?? [] })")
@@ -201,6 +217,7 @@ final class FlowsTestRun: StatesTestRun {
         // Link to… from a second recording, on the frame back at its State.
         main { c.resetFrame(startFrame, keepCount: false) }
         Thread.sleep(forTimeInterval: 1.5)
+        step("after Reset to state the link boxes are drawn again", wait(10) { (model.canvas?.flowElementBoxCount ?? 0) >= 2 }, "\(main { model.canvas?.flowElementBoxCount ?? -1 }) boxes")
         main { f.startRecording(frame: startFrame) }
         main {
             model.mouse(.down, frame: startFrame, at: CGPoint(x: addBox.midX, y: addBox.midY))

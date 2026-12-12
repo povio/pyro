@@ -69,6 +69,8 @@ struct FlowBar: View {
                     Menu {
                         ForEach(doc.nodes, id: \.state) { n in Menu(states.name(n.state)) { Button("Remove from flow", role: .destructive) { flows.removeNode(n.state) } } }
                         Divider()
+                        Button("Auto layout") { flows.autoLayout() }
+                        Divider()
                         ForEach(doc.links) { l in Button("Remove link: \(states.name(l.from)) → \(states.name(l.to)), \(l.label)", role: .destructive) { flows.removeLink(l.id) } }
                     } label: { Text("Edit").font(.system(size: 12)) }.menuStyle(.borderlessButton).fixedSize()
                     Spacer()

@@ -46,6 +46,10 @@ fn version_one() -> u32 {
     FORMAT_VERSION
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -96,6 +100,9 @@ pub struct Node {
     pub x: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub y: f64,
+    /// The user put the node here (by dragging it). A node that was not placed gets the automatic layered layout.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub placed: bool,
 }
 
 /// An edge: doing `action` at `element` in State `from` leads to State `to`.
@@ -193,7 +200,7 @@ impl Flow {
         if self.has_node(state) {
             return;
         }
-        self.nodes.push(Node { state: state.into(), x, y });
+        self.nodes.push(Node { state: state.into(), x, y, placed: false });
         if self.start.is_empty() {
             self.start = state.into();
         }
@@ -205,9 +212,19 @@ impl Flow {
             Some(n) => {
                 n.x = x;
                 n.y = y;
+                n.placed = true;
                 true
             }
             None => false,
+        }
+    }
+
+    /// Forgets where the user put the nodes: the canvas lays them out again.
+    pub fn reset_layout(&mut self) {
+        for n in &mut self.nodes {
+            n.placed = false;
+            n.x = 0.0;
+            n.y = 0.0;
         }
     }
 

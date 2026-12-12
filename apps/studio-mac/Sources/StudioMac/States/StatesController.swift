@@ -404,10 +404,12 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
         if let f = page.flow {
             // A Flow page: one frame per node, at the node's place.
             guard let size = page.sizes.first, flows.doc?.id == f else { return [] }
+            let places = flows.doc?.positions(width: Double(size.width), height: Double(size.height)) ?? [:]
             return (flows.doc?.nodes ?? []).map { n in
                 let key = "\(n.state)|\(size.name)"
                 if frameKeys[key] == nil { frameKeys[key] = nextFrame; nextFrame += 1 }
-                return FrameSlot(id: frameKeys[key]!, name: name(n.state), width: CGFloat(size.width), height: CGFloat(size.height), x: CGFloat(n.x), y: CGFloat(n.y), state: n.state, size: size.name, mobile: size.mobile)
+                let at = places[n.state] ?? CGPoint(x: n.x, y: n.y)
+                return FrameSlot(id: frameKeys[key]!, name: name(n.state), width: CGFloat(size.width), height: CGFloat(size.height), x: at.x, y: at.y, state: n.state, size: size.name, mobile: size.mobile)
             }
         }
         // A grid: each row is as tall as its tallest frame plus a band for the labels above it and a gap below;
@@ -544,7 +546,7 @@ final class StatesController: ObservableObject, StatesListener, @unchecked Senda
             do {
                 try core.resetFrame(frame: frame)
                 // The reset page lost the overrides of the edit session: put them back.
-                DispatchQueue.main.async { self?.model?.maintainEdits() }
+                DispatchQueue.main.async { self?.model?.maintainEdits(); self?.flows.refreshBoxes() }
             } catch {
                 DispatchQueue.main.async { self?.notice = "Could not reset: \(error)"; self?.model?.canvas?.updateOverlays() }
             }

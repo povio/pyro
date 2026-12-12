@@ -8,6 +8,8 @@ struct FlowNodeDoc: Equatable {
     var state: String
     var x: Double
     var y: Double
+    /// The user put the node here; otherwise the layered layout does.
+    var placed = false
 }
 
 struct FlowLinkDoc: Identifiable, Equatable {
@@ -34,10 +36,68 @@ struct FlowDoc: Equatable {
         self.id = id
         name = o["name"] as? String ?? id
         start = o["start"] as? String ?? ""
-        nodes = (o["nodes"] as? [[String: Any]] ?? []).map { FlowNodeDoc(state: $0["state"] as? String ?? "", x: ($0["x"] as? NSNumber)?.doubleValue ?? 0, y: ($0["y"] as? NSNumber)?.doubleValue ?? 0) }
+        nodes = (o["nodes"] as? [[String: Any]] ?? []).map { FlowNodeDoc(state: $0["state"] as? String ?? "", x: ($0["x"] as? NSNumber)?.doubleValue ?? 0, y: ($0["y"] as? NSNumber)?.doubleValue ?? 0, placed: $0["placed"] as? Bool ?? false) }
         links = (o["links"] as? [[String: Any]] ?? []).map { l in
             FlowLinkDoc(id: l["id"] as? String ?? "", from: l["from"] as? String ?? "", to: l["to"] as? String ?? "", action: l["action"] as? String ?? "click", value: l["value"] as? String, element: describeTarget(l["element"] as? [String: Any] ?? [:]))
         }
+    }
+}
+
+extension FlowDoc {
+    /// Horizontal space between two columns of nodes: room for the arrows' labels.
+    static let columnGap: Double = 420
+    /// Vertical space between two nodes of a column.
+    static let rowGap: Double = 200
+
+    /// The layered layout for frames of `width` x `height`: the start node on the left, each link's target one column to
+    /// the right of its source, siblings stacked with a gap; links back to an earlier column do not move anything.
+    func autoPositions(width: Double, height: Double) -> [String: CGPoint] {
+        var layer: [String: Int] = [:]
+        var order: [String] = []   // discovery order
+        func walk(from root: String) {
+            guard layer[root] == nil else { return }
+            layer[root] = 0
+            order.append(root)
+            var queue = [root]
+            while !queue.isEmpty {
+                let u = queue.removeFirst()
+                for l in links where l.from == u && nodes.contains(where: { $0.state == l.to }) && layer[l.to] == nil {
+                    layer[l.to] = layer[u]! + 1
+                    order.append(l.to)
+                    queue.append(l.to)
+                }
+            }
+        }
+        if nodes.contains(where: { $0.state == start }) { walk(from: start) }
+        for n in nodes { walk(from: n.state) }   // what the start does not reach follows in its own tree
+        // Within a column: by the position of the source in its column, then discovery.
+        var columns: [Int: [String]] = [:]
+        for s in order { columns[layer[s]!, default: []].append(s) }
+        var out: [String: CGPoint] = [:]
+        let pitch = height + Self.rowGap
+        var lined = Set<String>()
+        for c in columns.keys.sorted() {
+            var nextY = 0.0
+            for s in columns[c]! {
+                var y = nextY
+                // The first child of a node lines up with it.
+                if let parent = links.first(where: { $0.to == s && layer[$0.from] == c - 1 })?.from, !lined.contains(parent), let py = out[parent]?.y {
+                    lined.insert(parent)
+                    y = max(y, py)
+                }
+                out[s] = CGPoint(x: Double(c) * (width + Self.columnGap), y: y)
+                nextY = y + pitch
+            }
+        }
+        return out
+    }
+
+    /// Where each node is: its saved place when the user put it there, otherwise the layered layout.
+    func positions(width: Double, height: Double) -> [String: CGPoint] {
+        let auto = autoPositions(width: width, height: height)
+        var out: [String: CGPoint] = [:]
+        for n in nodes { out[n.state] = n.placed ? CGPoint(x: n.x, y: n.y) : (auto[n.state] ?? CGPoint(x: n.x, y: n.y)) }
+        return out
     }
 }
 
@@ -198,9 +258,19 @@ final class FlowsController: ObservableObject, FlowsListener, PlayEvents, @unche
         guard var d = doc, let i = d.nodes.firstIndex(where: { $0.state == state }) else { return }
         d.nodes[i].x = Double(p.x)
         d.nodes[i].y = Double(p.y)
+        d.nodes[i].placed = true
         doc = d
         states?.relayoutLabels()
         if commit, let core { do { try core.placeNode(flow: d.id, state: state, x: Double(p.x), y: Double(p.y)) } catch { notice = "\(error)" } }
+    }
+
+    /// Edit > Auto layout: every node goes where the layered layout puts it.
+    func autoLayout() {
+        guard let core, let d = doc else { return }
+        do { try core.resetLayout(flow: d.id) } catch { notice = "\(error)" }
+        load(d.id)
+        states?.relayoutLabels()
+        states?.model?.canvas?.fitAll(page: true)
     }
 
     func removeLink(_ id: String) {

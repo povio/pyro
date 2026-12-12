@@ -49,6 +49,12 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
     private let flowElements = CAShapeLayer()
     private let flowProblems = CAShapeLayer()
     private let flowActive = CAShapeLayer()
+    private let flowArrowsDim = CAShapeLayer()
+    private let flowHeadsDim = CAShapeLayer()
+    /// Where each link's label is, in world units (after the last update).
+    private(set) var flowLabelRects: [String: CGRect] = [:]
+    /// How many link source boxes are drawn.
+    private(set) var flowElementBoxCount = 0
     private var flowLabels: [String: CATextLayer] = [:]
     private var problemBadges: [String: CATextLayer] = [:]
     /// A node being dragged by its label: the State and where inside the label the pointer took it.
@@ -94,6 +100,16 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
         flowHeads.strokeColor = nil
         flowHeads.actions = ["path": NSNull(), "fillColor": NSNull()]
         world.addSublayer(flowHeads)
+        for l in [flowArrowsDim, flowHeadsDim] {
+            l.opacity = 0.3
+            l.actions = ["path": NSNull(), "lineWidth": NSNull()]
+            world.addSublayer(l)
+        }
+        flowArrowsDim.fillColor = nil
+        flowArrowsDim.strokeColor = NSColor.systemBlue.cgColor
+        flowArrowsDim.lineWidth = 2.5
+        flowHeadsDim.fillColor = NSColor.systemBlue.cgColor
+        flowHeadsDim.strokeColor = nil
         world.addSublayer(bandLayer)
         world.addSublayer(guideLayer)
         let accent = NSColor(calibratedRed: 1, green: 0.35, blue: 0.12, alpha: 1)
@@ -318,7 +334,7 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
     private func updateFlow() {
         let flows = model.states.flows
         guard model.states.page?.flow != nil, let doc = flows.doc else {
-            for l in [flowArrows, flowHeads, flowElements, flowProblems, flowActive] { l.path = nil }
+            for l in [flowArrows, flowHeads, flowElements, flowProblems, flowActive, flowArrowsDim, flowHeadsDim] { l.path = nil }
             flowLabels.values.forEach { $0.isHidden = true }
             problemBadges.values.forEach { $0.isHidden = true }
             return
@@ -327,47 +343,97 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let arrows = CGMutablePath(), heads = CGMutablePath(), elements = CGMutablePath(), problems = CGMutablePath()
+        let dimArrows = CGMutablePath(), dimHeads = CGMutablePath()
         let broken = Set(flows.issues.map(\.subject))
         var seen = Set<String>()
+        var labelRects: [String: CGRect] = [:]
+        var backCount = 0, boxCount = 0
+        let blue = NSColor(calibratedRed: 0.1, green: 0.3, blue: 0.75, alpha: 0.95)
         for link in doc.links {
             guard let a = nodeSlot(link.from), let b = nodeSlot(link.to) else { continue }
-            var start = CGPoint(x: a.x + a.width, y: a.y + min(a.height / 2, 160))
-            if let box = flows.boxes[link.id] {
-                let r = model.toFrame(box, a.id).offsetBy(dx: a.x, dy: a.y)
-                elements.addRoundedRect(in: r.insetBy(dx: -3, dy: -3), cornerWidth: 4, cornerHeight: 4)
-                start = CGPoint(x: r.maxX, y: r.midY)
+            let frameA = CGRect(x: a.x, y: a.y, width: a.width, height: a.height), frameB = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
+            // Once the page took input since its State (or is being recorded) its elements moved: the link's box is stale.
+            let interacting = (model.states.counts[a.id] ?? 0) > 0 || flows.recording == a.id
+            let elementBox: CGRect? = interacting ? nil : flows.boxes[link.id].map { model.toFrame($0, a.id).offsetBy(dx: a.x, dy: a.y) }
+            if let r = elementBox { boxCount += 1; elements.addRoundedRect(in: r.insetBy(dx: -3, dy: -3), cornerWidth: 4, cornerHeight: 4) }
+            let side = CGFloat(min(frameA.height / 2, 160)), sideB = CGFloat(min(frameB.height / 2, 160))
+            let forward = frameB.minX >= frameA.maxX - 1, backward = frameB.maxX <= frameA.minX + 1
+            var start: CGPoint, end: CGPoint, c1: CGPoint, c2: CGPoint
+            if link.from == link.to {
+                start = elementBox.map { CGPoint(x: $0.maxX, y: $0.midY) } ?? CGPoint(x: frameA.maxX, y: frameA.minY + side)
+                end = CGPoint(x: frameA.maxX, y: start.y + 120)
+                c1 = CGPoint(x: frameA.maxX + 160, y: start.y - 40); c2 = CGPoint(x: frameA.maxX + 160, y: end.y + 40)
+            } else if forward {
+                start = elementBox.map { CGPoint(x: $0.maxX, y: $0.midY) } ?? CGPoint(x: frameA.maxX, y: frameA.minY + side)
+                end = CGPoint(x: frameB.minX, y: frameB.minY + sideB)
+                let bend = max(70, min(abs(end.x - frameA.maxX) / 2, 260))
+                c1 = CGPoint(x: max(start.x, frameA.maxX) + bend, y: start.y); c2 = CGPoint(x: end.x - bend, y: end.y)
+            } else if backward {
+                // Back to an earlier column: out of the right side, under both frames, into the target's right edge.
+                backCount += 1
+                start = elementBox.map { CGPoint(x: $0.maxX, y: $0.midY) } ?? CGPoint(x: frameA.maxX, y: frameA.minY + side)
+                end = CGPoint(x: frameB.maxX, y: frameB.minY + sideB + 60)
+                let low = max(frameA.maxY, frameB.maxY) + 110 + CGFloat(backCount) * 60
+                let cy = start.y + (low - start.y) * 4 / 3
+                c1 = CGPoint(x: frameA.maxX + 220, y: cy); c2 = CGPoint(x: frameB.maxX + 220, y: end.y + (low - end.y) * 4 / 3)
+            } else {
+                // Above or below: bottom edge to top edge (or the reverse), straight down or up.
+                let down = frameB.minY >= frameA.minY
+                start = elementBox.map { CGPoint(x: $0.midX, y: down ? $0.maxY : $0.minY) } ?? CGPoint(x: frameA.midX, y: down ? frameA.maxY : frameA.minY)
+                end = CGPoint(x: frameB.midX, y: down ? frameB.minY : frameB.maxY)
+                let bend = max(60, abs(end.y - start.y) / 3)
+                c1 = CGPoint(x: start.x, y: start.y + (down ? bend : -bend)); c2 = CGPoint(x: end.x, y: end.y + (down ? -bend : bend))
             }
-            let forward = b.x >= a.x + a.width - 1
-            var end = forward ? CGPoint(x: b.x, y: b.y + min(b.height / 2, 160)) : CGPoint(x: b.x + b.width, y: b.y + min(b.height / 2, 160) + 40)
-            if link.from == link.to { end = CGPoint(x: a.x + a.width, y: start.y + 90) }
-            let bend = max(70, min(abs(end.x - start.x) / 2, 260))
-            let c1 = CGPoint(x: start.x + bend, y: start.y), c2 = CGPoint(x: end.x + (forward || link.from == link.to ? -bend : bend), y: end.y)
             let path = CGMutablePath()
             path.move(to: start)
             path.addCurve(to: end, control1: c1, control2: c2)
-            (broken.contains(link.id) ? problems : arrows).addPath(path)
+            let isBroken = broken.contains(link.id)
+            (isBroken ? problems : (interacting ? dimArrows : arrows)).addPath(path)
             // The head, pointing along the end of the curve.
             let dir = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
             let len = max(1, hypot(dir.x, dir.y)), ux = dir.x / len, uy = dir.y / len
             let hs = 16 / zoom
-            heads.move(to: end)
-            heads.addLine(to: CGPoint(x: end.x - ux * hs - uy * hs * 0.45, y: end.y - uy * hs + ux * hs * 0.45))
-            heads.addLine(to: CGPoint(x: end.x - ux * hs + uy * hs * 0.45, y: end.y - uy * hs - ux * hs * 0.45))
-            heads.closeSubpath()
+            let hp = interacting && !isBroken ? dimHeads : heads
+            hp.move(to: end)
+            hp.addLine(to: CGPoint(x: end.x - ux * hs - uy * hs * 0.45, y: end.y - uy * hs + ux * hs * 0.45))
+            hp.addLine(to: CGPoint(x: end.x - ux * hs + uy * hs * 0.45, y: end.y - uy * hs - ux * hs * 0.45))
+            hp.closeSubpath()
             seen.insert(link.id)
-            let label = flowLabels[link.id] ?? makeBadge(color: NSColor(calibratedRed: 0.1, green: 0.3, blue: 0.75, alpha: 0.95))
+            // The label sits at the middle of the longest stretch of the curve that is outside both frames.
+            func point(_ t: CGFloat) -> CGPoint {
+                let u = 1 - t
+                return CGPoint(x: u*u*u*start.x + 3*u*u*t*c1.x + 3*u*t*t*c2.x + t*t*t*end.x, y: u*u*u*start.y + 3*u*u*t*c1.y + 3*u*t*t*c2.y + t*t*t*end.y)
+            }
+            let pad: CGFloat = 4
+            let blocked = [frameA, frameB].map { CGRect(x: $0.minX - pad, y: $0.minY - 34 / zoom, width: $0.width + 2 * pad, height: $0.height + 34 / zoom + pad) }
+            var best: (Int, Int) = (-1, -1), runStart = -1
+            let steps = 60
+            for i in 0...steps + 1 {
+                let free = i <= steps && !blocked.contains { $0.contains(point(CGFloat(i) / CGFloat(steps))) }
+                if free { if runStart < 0 { runStart = i } }
+                else if runStart >= 0 { if best.0 < 0 || (i - 1 - runStart) > (best.1 - best.0) { best = (runStart, i - 1) }; runStart = -1 }
+            }
+            let mid = best.0 >= 0 ? point(CGFloat(best.0 + best.1) / 2 / CGFloat(steps)) : point(0.5)
+            let freeW = best.0 >= 0 ? abs(point(CGFloat(best.1) / CGFloat(steps)).x - point(CGFloat(best.0) / CGFloat(steps)).x) : 200
+            let label = flowLabels[link.id] ?? makeBadge(color: blue)
             flowLabels[link.id] = label
             label.alignmentMode = .center
             label.fontSize = 11
             label.string = link.label
-            label.backgroundColor = (broken.contains(link.id) ? NSColor.systemRed : NSColor(calibratedRed: 0.1, green: 0.3, blue: 0.75, alpha: 0.95)).cgColor
+            label.backgroundColor = (isBroken ? NSColor.systemRed : blue).cgColor
+            label.opacity = interacting && !isBroken ? 0.45 : 1
             label.truncationMode = .end
+            label.zPosition = 10
             label.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            label.bounds = CGRect(x: 0, y: 0, width: min(CGFloat(link.label.count) * 6.4 + 16, 300), height: 20)
-            let mid = CGPoint(x: (start.x + 3 * c1.x + 3 * c2.x + end.x) / 8, y: (start.y + 3 * c1.y + 3 * c2.y + end.y) / 8)
+            let wanted = CGFloat(link.label.count) * 6.4 + 16
+            let room = max(80, min(300, freeW * zoom - 16))
+            let w = min(wanted, room)
+            label.isWrapped = wanted > room
+            label.bounds = CGRect(x: 0, y: 0, width: w, height: wanted > room ? 34 : 20)
             label.position = mid
             label.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
             label.isHidden = false
+            labelRects[link.id] = CGRect(x: mid.x - w / zoom / 2, y: mid.y - label.bounds.height / zoom / 2, width: w / zoom, height: label.bounds.height / zoom)
         }
         for (id, l) in flowLabels where !seen.contains(id) { l.isHidden = true }
         // Problems on nodes.
@@ -389,7 +455,12 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
             shownProblems.insert(issue.subject)
         }
         for (id, l) in problemBadges where !shownProblems.contains(id) { l.isHidden = true }
+        flowLabelRects = labelRects
+        flowElementBoxCount = boxCount
         flowArrows.path = arrows
+        flowArrowsDim.path = dimArrows
+        flowHeadsDim.path = dimHeads
+        flowArrowsDim.lineWidth = 2.5 / zoom
         flowHeads.path = heads
         flowElements.path = elements
         flowProblems.path = problems
