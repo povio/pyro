@@ -400,7 +400,10 @@ fn resolve_stack_in(origin: &str, stack: &[String]) -> Option<(Source, String)> 
         }
         let full = if url.starts_with("http") { url.clone() } else { format!("{origin}{url}") };
         let text = fetch(&full)?;
-        return original_position(&text, line, col).map(|s| (s, full));
+        return strict_call_at(&text, line.saturating_sub(1).max(1), col)
+            .or_else(|| strict_call_at(&text, line, col))
+            .or_else(|| original_position(&text, line, col))
+            .map(|s| (s, full));
     }
     None
 }
@@ -501,6 +504,120 @@ pub fn parse_frame(frame: &str) -> Option<(String, u32, u32)> {
     let line = it.next()?.parse().ok()?;
     let url = it.next()?.to_owned();
     Some((url, line, col))
+}
+
+/// The 0-based byte offset of `line`:`col` (1-based, columns in characters) in `text`.
+fn offset_of(text: &str, line: u32, col: u32) -> Option<usize> {
+    let mut offset = 0;
+    for (i, l) in text.split_inclusive('\n').enumerate() {
+        if i + 1 == line as usize {
+            return Some(offset + l.char_indices().nth(col.saturating_sub(1) as usize).map_or(l.len(), |(b, _)| b));
+        }
+        offset += l.len();
+    }
+    None
+}
+
+/// The call whose callee (`jsxDEV`, `_jsxDEV`, `jsx`, `jsxs`) ends exactly at `line`:`col`, which is
+/// where JavaScriptCore puts a call's frame. JavaScriptCore as embedded here numbers the lines of a
+/// served module one too high, so the caller also tries `line - 1`; an exact callee match keeps
+/// that from picking the wrong element.
+fn strict_call_at(text: &str, line: u32, col: u32) -> Option<Source> {
+    let at = offset_of(text, line, col)?;
+    // The frame names the callee's last character, or the open paren after it.
+    for open in [at + 1, at] {
+        let callee = text.get(..open)?;
+        if text[open..].starts_with('(') && ["jsxDEV", "jsxs", "jsx"].iter().any(|n| callee.ends_with(n)) {
+            let mut src = source_of_call(text, open)?;
+            // The literal's line is the position in the file the JSX transform saw, which a
+            // plugin that runs first (Vite 6 + plugin-react 4) has already moved. The module's own
+            // source map says where the element really is.
+            let callee_len = ["jsxDEV", "jsxs", "jsx"].iter().find(|n| callee.ends_with(*n)).map_or(0, |n| n.len());
+            if let Some((l, c)) = mapped_position(text, open - callee_len) {
+                src.line = l;
+                src.column = c;
+            }
+            return Some(src);
+        }
+    }
+    None
+}
+
+/// Where byte `offset` of a served module came from, by the module's inline source map
+/// (`//# sourceMappingURL=data:...;base64,...`). 1-based line and column.
+fn mapped_position(text: &str, offset: usize) -> Option<(u32, u32)> {
+    let tag = "//# sourceMappingURL=data:application/json;base64,";
+    let b64 = text[text.rfind(tag)? + tag.len()..].lines().next()?.trim();
+    let json: serde_json::Value = serde_json::from_slice(&base64_decode(b64)?).ok()?;
+    let mappings = json.get("mappings")?.as_str()?;
+    let gen_line = text[..offset].matches('\n').count();
+    let gen_col = text[..offset].rsplit('\n').next()?.chars().count() as i64;
+    let (mut src_line, mut src_col) = (0i64, 0i64);
+    let mut found = None;
+    for (li, line) in mappings.split(';').enumerate() {
+        let mut col = 0i64;
+        for seg in line.split(',').filter(|s| !s.is_empty()) {
+            let v = vlq(seg)?;
+            col += *v.first()?;
+            if v.len() >= 4 {
+                src_line += v[2];
+                src_col += v[3];
+                if li == gen_line && col <= gen_col {
+                    found = Some((src_line, src_col));
+                }
+            }
+        }
+        if li >= gen_line {
+            break;
+        }
+    }
+    found.map(|(l, c)| (l as u32 + 1, c as u32 + 1))
+}
+
+/// The numbers of one source-map segment (base64 variable-length quantities).
+fn vlq(seg: &str) -> Option<Vec<i64>> {
+    let (mut out, mut value, mut shift) = (Vec::new(), 0i64, 0u32);
+    for ch in seg.bytes() {
+        let d = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as i64;
+        value |= (d & 31) << shift;
+        if d & 32 != 0 {
+            shift += 5;
+        } else {
+            out.push(if value & 1 == 1 { -(value >> 1) } else { value >> 1 });
+            value = 0;
+            shift = 0;
+        }
+    }
+    Some(out)
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u32);
+    for ch in s.bytes().take_while(|c| *c != b'=') {
+        let d = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | d;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// The `{fileName, lineNumber, columnNumber}` of the `jsxDEV(` call a frame of `text` points at.
