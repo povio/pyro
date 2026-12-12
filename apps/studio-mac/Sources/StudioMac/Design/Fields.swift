@@ -74,6 +74,41 @@ struct NumField: View {
     }
 }
 
+/// Opens the system colour panel for one swatch at a time and passes its changes on.
+final class ColorPanelBridge: NSObject {
+    static let shared = ColorPanelBridge()
+    private var handler: ((NSColor) -> Void)?
+    func show(_ color: NSColor, _ handler: @escaping (NSColor) -> Void) {
+        let panel = NSColorPanel.shared
+        self.handler = nil
+        panel.showsAlpha = true
+        panel.color = color
+        panel.setTarget(self)
+        panel.setAction(#selector(changed(_:)))
+        self.handler = handler
+        panel.orderFront(nil)
+    }
+    @objc private func changed(_ panel: NSColorPanel) { handler?(panel.color) }
+}
+
+/// A fixed 24 pt swatch (the system colour well's label area is wider than its slot); a click opens the colour panel.
+struct Swatch: View {
+    let color: NSColor?
+    let onChange: (NSColor) -> Void
+    var body: some View {
+        Button { ColorPanelBridge.shared.show(color ?? .white, onChange) } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 5).fill(Color.white)
+                if let color, color.alphaComponent > 0 { RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: color)) }
+                else { Path { p in p.move(to: CGPoint(x: 20, y: 4)); p.addLine(to: CGPoint(x: 4, y: 20)) }.stroke(Color.red, lineWidth: 1.5) }
+            }
+            .frame(width: 24, height: 24)
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(T.lineStrong))
+        }
+        .buttonStyle(.plain).frame(width: 24, height: 24).help("Choose a colour")
+    }
+}
+
 /// A colour well and a hex field; `token` names the design token the value comes from.
 struct ColorField: View {
     let value: String?
@@ -86,11 +121,7 @@ struct ColorField: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            ColorPicker("", selection: Binding(
-                get: { Color(nsColor: value.flatMap(Css.nsColor) ?? .clear) },
-                set: { onChange(Css.hex(of: NSColor($0))) }
-            ), supportsOpacity: true)
-            .labelsHidden().frame(width: 28)
+            Swatch(color: value.flatMap(Css.nsColor)) { onChange(Css.hex(of: $0)) }
             if let token {
                 HStack(spacing: 3) {
                     Image(systemName: "circle.hexagongrid.fill").font(.system(size: 9))

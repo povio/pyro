@@ -89,10 +89,7 @@ struct TokenValue: View {
     var body: some View {
         HStack(spacing: 6) {
             if isColor {
-                ColorPicker("", selection: Binding(
-                    get: { Color(nsColor: token.resolved.flatMap(Css.nsColor) ?? Css.nsColor(token.value) ?? .clear) },
-                    set: { onChange(Css.hex(of: NSColor($0))) }
-                ), supportsOpacity: true).labelsHidden().frame(width: 28)
+                Swatch(color: token.resolved.flatMap(Css.nsColor) ?? Css.nsColor(token.value)) { onChange(Css.hex(of: $0)) }
             }
             TextField("value", text: $text)
                 .textFieldStyle(.plain).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(T.ink)
