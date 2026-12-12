@@ -383,6 +383,8 @@ final class CanvasNSView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    /// The click that brings the window forward also acts on the canvas.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func layout() {
         super.layout()
@@ -669,6 +671,14 @@ final class CanvasNSView: NSView {
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { paletteDrop(sender) }
     override func draggingExited(_ sender: NSDraggingInfo?) { if model.drag?.isInsert == true { model.cancelDrag() } }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { model.endDrag(commit: true) }
+
+    /// Where the CSS point `p` of `frame` is on screen, in the coordinates CGEvent posts at (origin top left of the main display).
+    func screenPoint(frame: UInt32, at p: CGPoint) -> CGPoint? {
+        guard let slot = model.allSlots.first(where: { $0.id == frame }), let window else { return nil }
+        let inView = CGPoint(x: pan.x + (slot.x + p.x) * zoom, y: pan.y + (slot.y + p.y) * zoom)
+        let screen = window.convertPoint(toScreen: convert(inView, to: nil))
+        return CGPoint(x: screen.x, y: (NSScreen.screens.first?.frame.height ?? 0) - screen.y)
+    }
 
     private func worldPoint(at p: CGPoint) -> CGPoint { CGPoint(x: (p.x - pan.x) / zoom, y: (p.y - pan.y) / zoom) }
 

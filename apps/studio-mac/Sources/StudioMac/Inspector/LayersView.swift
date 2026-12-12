@@ -104,6 +104,11 @@ struct LayersView: View {
             return NSItemProvider(object: "pyro-layer:\(model.key(l.path))" as NSString)
         }
         .onDrop(of: [.plainText], delegate: LayerRowDrop(model: model, layer: l))
+        .background(GeometryReader { g in
+            Color.clear
+                .onAppear { model.layerRowFrames[model.key(l.path)] = g.frame(in: .global) }
+                .onChange(of: g.frame(in: .global)) { _, f in model.layerRowFrames[model.key(l.path)] = f }
+        })
         .contextMenu { menu(l) }
         .onHover { inside in
             if inside { model.hoverLayer(l.path) } else if model.layerHover == l.path { model.hoverLayer(nil) }

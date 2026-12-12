@@ -97,6 +97,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     @Published var diffOn = false
     /// The device pixels each frame's content fills (its surface can be larger).
     var frameSize: [UInt32: CGSize] = [:]
+    /// Each Layers row's frame in the window's content (for --inputtest).
+    var layerRowFrames: [String: CGRect] = [:]
     @Published var diffs: [FrameDiff] = []
     @Published var diffBusy = false
     @Published var reviewOpen = false
@@ -140,6 +142,12 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         var statestest: String?
         var structuretest: String?
         var flowstest: String?
+        var inputtest: String?
+        if let i = arguments.firstIndex(of: "--inputtest"), i + 1 < arguments.count {
+            inputtest = arguments[i + 1]
+            try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
+            url = FlowsTestServer.start()
+        }
         if let i = arguments.firstIndex(of: "--flowstest"), i + 1 < arguments.count {
             flowstest = arguments[i + 1]
             try? FileManager.default.createDirectory(atPath: arguments[i + 1], withIntermediateDirectories: true)
@@ -164,6 +172,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         self.structuretest = structuretest
         if structuretest != nil { rootPath = structuretest }
         self.statestest = statestest
+        if inputtest != nil { Thread.detachNewThread { InputTestRun(model: self).run() } }
         if let flowstest {
             rootPath = flowstest
             states.attach(worktree: flowstest)
