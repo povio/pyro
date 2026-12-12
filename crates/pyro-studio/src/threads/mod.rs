@@ -12,6 +12,7 @@ pub mod fake;
 pub mod model;
 pub mod orchestrator;
 pub mod project;
+pub mod providers;
 pub mod session;
 pub mod store;
 
