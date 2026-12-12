@@ -55,9 +55,8 @@ extension StudioModel {
                 guard let bp0 = try? review.captureSurfacePng(surface: b), let ap0 = try? review.captureSurfacePng(surface: aPtr),
                       let bp = cropPNG(bp0, to: content), let ap = cropPNG(ap0, to: content),
                       let d = try? review.diffPngs(before: bp, after: ap, threshold: 0) else { continue }
-                let scale = max(1, (content?.width ?? CGFloat(IOSurfaceGetWidth(a))) / max(1, slot.width))
                 out.append(FrameDiff(frame: slot.id, name: slot.name, percent: d.percent, changedPixels: d.changedPixels,
-                                     boxes: d.boxes.map { CGRect(x: CGFloat($0.x) / scale, y: CGFloat($0.y) / scale, width: CGFloat($0.width) / scale, height: CGFloat($0.height) / scale) },
+                                     boxes: StudioModel.diffBoxes(d.boxes.map { CGRect(x: CGFloat($0.x), y: CGFloat($0.y), width: CGFloat($0.width), height: CGFloat($0.height)) }, surfaceWidth: content?.width ?? CGFloat(IOSurfaceGetWidth(a)), slotWidth: slot.width),
                                      sizeChanged: d.sizeChanged, before: bp, after: ap, diffPNG: d.diffPng))
             }
             DispatchQueue.main.async { [self] in diffBusy = false; done(out) }

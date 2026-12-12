@@ -146,6 +146,20 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         return slot.width / w
     }
     func toFrame(_ r: CGRect, _ frame: UInt32) -> CGRect { let k = layoutScale(frame); return k == 1 ? r : CGRect(x: r.minX * k, y: r.minY * k, width: r.width * k, height: r.height * k) }
+    /// A spacing guide's two ends in frame px (the core measures in layout px; the label keeps the layout distance).
+    static func guideEnds(_ g: GuideInfo, scale k: CGFloat) -> (CGPoint, CGPoint) {
+        (CGPoint(x: g.x1 * k, y: g.y1 * k), CGPoint(x: g.x2 * k, y: g.y2 * k))
+    }
+    /// The drop indicator's box in frame px, relative to the frame (target and scroll are in layout px).
+    static func dropRect(_ t: DropInfo, scroll: CGPoint, scale k: CGFloat) -> CGRect {
+        CGRect(x: (t.x - scroll.x) * k, y: (t.y - scroll.y) * k, width: t.width * k, height: t.height * k)
+    }
+    /// Review diff boxes: the core reports them in the capture's pixels; the frame shows that capture scaled to its own width,
+    /// so a page laid out wider than its frame (no viewport meta on a mobile frame) still gets boxes in frame px.
+    static func diffBoxes(_ boxes: [CGRect], surfaceWidth: CGFloat, slotWidth: CGFloat) -> [CGRect] {
+        let scale = max(1, surfaceWidth / max(1, slotWidth))
+        return boxes.map { CGRect(x: $0.minX / scale, y: $0.minY / scale, width: $0.width / scale, height: $0.height / scale) }
+    }
     func toLayout(_ p: CGPoint, _ frame: UInt32) -> CGPoint { let k = layoutScale(frame); return k == 1 ? p : CGPoint(x: p.x / k, y: p.y / k) }
 
     /// One eval per loaded frame (live frames and State frames): the layout width its boxes are measured in.

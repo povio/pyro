@@ -583,7 +583,8 @@ final class CanvasNSView: NSView {
         for (i, l) in guideLabels.enumerated() {
             guard i < guides.count else { l.isHidden = true; continue }
             let g = guides[i]
-            let a = CGPoint(x: slot.x + g.x1, y: slot.y + g.y1), b = CGPoint(x: slot.x + g.x2, y: slot.y + g.y2)
+            let ends = StudioModel.guideEnds(g, scale: model.layoutScale(slot.id))
+            let a = CGPoint(x: slot.x + ends.0.x, y: slot.y + ends.0.y), b = CGPoint(x: slot.x + ends.1.x, y: slot.y + ends.1.y)
             path.move(to: a)
             path.addLine(to: b)
             // End caps.
@@ -617,8 +618,8 @@ final class CanvasNSView: NSView {
             dropLabel?.isHidden = true
             return
         }
-        let ox = slot.x - d.scroll.x, oy = slot.y - d.scroll.y
-        let r = CGRect(x: ox + t.x, y: oy + t.y, width: t.width, height: t.height)
+        // The core measures in layout px; a page wider than its frame (mobile, no viewport meta) is shown scaled down.
+        let r = StudioModel.dropRect(t, scroll: d.scroll, scale: model.layoutScale(d.frame)).offsetBy(dx: slot.x, dy: slot.y)
         dropLine.path = nil
         dropHalo.path = nil
         dropBox.path = nil
@@ -634,7 +635,7 @@ final class CanvasNSView: NSView {
             dropBox.path = CGPath(rect: r, transform: nil)
         }
         if let pr = d.parentRect {
-            dropParent.path = CGPath(rect: pr.offsetBy(dx: slot.x, dy: slot.y), transform: nil)
+            dropParent.path = CGPath(rect: model.toFrame(pr, d.frame).offsetBy(dx: slot.x, dy: slot.y), transform: nil)
         } else {
             dropParent.path = nil
         }
@@ -643,7 +644,7 @@ final class CanvasNSView: NSView {
         label.alignmentMode = .center
         label.anchorPoint = CGPoint(x: 0, y: 1)
         var text = model.dropLabel(t)
-        let box = d.parentRect.map { $0.offsetBy(dx: slot.x, dy: slot.y) } ?? r
+        let box = d.parentRect.map { model.toFrame($0, d.frame).offsetBy(dx: slot.x, dy: slot.y) } ?? r
         label.backgroundColor = (d.refusal == nil ? NSColor(calibratedRed: 0.85, green: 0.28, blue: 0.08, alpha: 0.95) : NSColor(calibratedRed: 0.55, green: 0.12, blue: 0.1, alpha: 0.95)).cgColor
         if let why = d.refusal { text += "  ·  not saved: \(why.count > 96 ? String(why.prefix(96)) + "…" : why)" }
         label.string = text

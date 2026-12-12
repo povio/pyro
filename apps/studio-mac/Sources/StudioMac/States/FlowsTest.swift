@@ -274,6 +274,10 @@ final class FlowsTestRun: StatesTestRun {
         let inside = sd.map { d in d.boxes.allSatisfy { $0.insetBy(dx: -4, dy: -4).intersects(target) } } ?? false
         step("Diff: the changed region's box covers the edited element, nothing else", gotDiffs && covers && inside && (sd?.percent ?? 0) > 0, "sizeChanged \(sd?.sizeChanged ?? false) before \(NSImage(data: sd?.before ?? Data())?.size ?? .zero) after \(NSImage(data: sd?.after ?? Data())?.size ?? .zero) diff \(NSImage(data: sd?.diffPNG ?? Data())?.size ?? .zero) boxes \(sd?.boxes ?? []) element \(target) \(String(format: "%.3f", sd?.percent ?? 0))%")
         step("Diff: every frame has its own diff, its boxes inside the frame", main { model.diffs.count == 3 && model.diffs.allSatisfy { d in let sl = model.allSlots.first { $0.id == d.frame }!; return d.boxes.allSatisfy { CGRect(x: 0, y: 0, width: sl.width, height: sl.height).contains($0) } } }, "\(main { model.diffs.map { "\($0.name) \(String(format: "%.2f", $0.percent))%" } })")
+        // A page without a viewport meta on a mobile frame lays out at 980 px inside 390: a changed region at layout x 490..690
+        // must end up inside the frame.
+        let nm = StudioModel.diffBoxes([CGRect(x: 490, y: 100, width: 200, height: 100)], surfaceWidth: 980, slotWidth: 390)
+        step("Diff boxes on a 980 px layout in a 390 px frame (no viewport meta) land inside the frame", nm.count == 1 && CGRect(x: 0, y: 0, width: 390, height: 844).contains(nm[0]) && abs(nm[0].minX - 195) < 0.5, "\(nm)")
         main { model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 1.0)
         main { model.canvas?.snapshot(to: shotPath("flowstest-diff.png")) }

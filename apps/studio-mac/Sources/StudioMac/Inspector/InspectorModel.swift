@@ -259,6 +259,15 @@ extension StudioModel {
         guard drawn.maxX <= 390.5, abs(drawn.minX - 490 * k) < 0.5 else { fail("the mapped box is outside the frame: \(drawn)") }
         let back = studio.hitTest(frame: f, x: Double(drawn.midX) / k, y: Double(drawn.midY) / k)
         guard back?.id == "a" else { fail("a click on the drawn box does not map back to #a (hit #\(back?.id ?? "none"))") }
+        // Spacing guides between #b and #a are measured in layout px: the label keeps the layout distance (380), the ends are
+        // drawn in frame px.
+        if let b = studio.rects(frame: f, paths: [[1, 1]]).first ?? nil {
+            let gs = spacingGuides(selected: b, other: r, parentContent: nil)
+            guard let g = gs.first(where: { abs($0.y1 - $0.y2) < 0.5 }) else { fail("no horizontal guide between #b and #a: \(gs)") }
+            let ends = StudioModel.guideEnds(g, scale: CGFloat(k))
+            guard abs(g.px - 380) < 1, abs(max(ends.0.x, ends.1.x) - 490 * k) < 0.5, max(ends.0.x, ends.1.x) <= 390 else { fail("guide ends \(ends) label \(g.px)") }
+            print(String(format: "inspecttest: no-meta spacing guide: label %.0f px, ends x %.1f..%.1f in the 390 px frame", g.px, min(ends.0.x, ends.1.x), max(ends.0.x, ends.1.x)))
+        } else { fail("no box for #b") }
         studio.close(frame: f)
         print("inspecttest: PASS")
         exit(0)

@@ -309,6 +309,14 @@ private final class StructureTestRun {
             main { model.cancelDrag() }
         } else { step("dragging into a {children} container shows why it cannot be saved, before the drop", false, "no #panel") }
 
+        // The drop indicator on a page without a viewport meta on a mobile frame: the core's target is in layout px (980 wide),
+        // the frame shows it at 390/980.
+        do {
+            let k: CGFloat = 390 / 980
+            let target = DropInfo(parent: [1], index: 1, before: nil, indicatorKind: "line", x: 490, y: 300, width: 200, height: 4, layout: "flex-column", previewOnly: nil)
+            let r = StudioModel.dropRect(target, scroll: CGPoint(x: 0, y: 100), scale: k)
+            step("drop indicator on a no-meta mobile frame is scaled into the frame", abs(r.minX - 195) < 0.5 && abs(r.minY - 200 * k) < 0.5 && abs(r.width - 200 * k) < 0.5 && r.maxX <= 390, "\(r)")
+        }
         print("structuretest: \(failures == 0 ? "ALL PASS" : "\(failures) FAILED")")
         exit(failures == 0 ? 0 : 1)
     }

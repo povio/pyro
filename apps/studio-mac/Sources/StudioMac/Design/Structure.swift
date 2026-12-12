@@ -124,7 +124,8 @@ extension StudioModel {
         }
         d.last = p
         if d.ready {
-            let t = structure.dragTarget(x: p.x + d.scroll.x, y: p.y + d.scroll.y)
+            let lp = toLayout(p, frame)
+            let t = structure.dragTarget(x: lp.x + d.scroll.x, y: lp.y + d.scroll.y)
             let parentChanged = t?.parent != d.target?.parent
             d.target = t
             d.refusal = t?.previewOnly
