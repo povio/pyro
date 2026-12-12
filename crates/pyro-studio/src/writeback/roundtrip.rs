@@ -76,8 +76,35 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
     let start = Instant::now();
     let mut last = (before, Instant::now());
     let mut moved = false;
+    // A text-only edit changes nothing the render stamp can see: the override already put the new
+    // text in the DOM, so HMR re-rendering to the same text moves nothing. For those, look at
+    // the element itself: drop the overrides now and then, and when the page shows the written
+    // value without them, the page has the source.
+    let text_only = !ids.is_empty() && ids.iter().all(|id| changes.iter().find(|c| c.id == *id).is_some_and(|c| matches!(c.intent, EditIntent::SetText { .. })));
+    let mut last_probe = Instant::now();
     while start.elapsed() < timeout {
         std::thread::sleep(Duration::from_millis(100));
+        if text_only && !moved && last_probe.elapsed() > Duration::from_millis(800) {
+            last_probe = Instant::now();
+            let mut s = lock();
+            let _ = s.release(engine, &ids);
+            let now = s.read_back(engine, &ids).unwrap_or_default();
+            let all = expected.iter().all(|(id, exp)| {
+                let act = now.iter().find(|n| n.0 == *id).and_then(|n| n.1.clone());
+                let intent = changes.iter().find(|c| c.id == *id).map(|c| &c.intent);
+                same(intent, exp.as_deref(), act.as_deref())
+            });
+            if !all {
+                let _ = s.restore(engine, &ids);
+            }
+            drop(s);
+            if all {
+                moved = true;
+                break;
+            }
+            last = (count(engine, frame), Instant::now());
+            continue;
+        }
         let n = count(engine, frame);
         if n != last.0 {
             last = (n, Instant::now());

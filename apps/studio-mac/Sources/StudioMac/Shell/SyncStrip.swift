@@ -103,7 +103,7 @@ struct ChangesDrawer: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("Changes").font(.system(size: 13, weight: .semibold))
-                Text("\(ws.changedFiles.count)").font(T.xs).foregroundStyle(T.muted)
+                Text("\(ws.changedFiles.count + (ws.current ? model.pendingEdits : 0))").font(T.xs).foregroundStyle(T.muted)
                 Spacer()
                 if !ws.changedFiles.isEmpty {
                     Button("Discard all") { model.askDiscardChanges(ws, paths: []) }.buttonStyle(.shellSmall)
@@ -114,7 +114,17 @@ struct ChangesDrawer: View {
             Divider().overlay(T.line)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if ws.changedFiles.isEmpty {
+                    if ws.current, model.pendingEdits > 0 {
+                        HStack(spacing: 8) {
+                            Image(systemName: "paintbrush.pointed").foregroundStyle(T.accentInk)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(plural(model.pendingEdits, "edit") + " on the canvas").font(T.sm)
+                                Text("On the page only: Save writes them to your code.").font(T.xs).foregroundStyle(T.muted)
+                            }
+                        }.padding(12)
+                        Divider().overlay(T.line)
+                    }
+                    if ws.changedFiles.isEmpty && !(ws.current && model.pendingEdits > 0) {
                         Text(ws.status == .parked ? "Parked: nothing is checked out." : "No unsaved changes.").font(T.xs).foregroundStyle(T.faint).padding(12)
                     }
                     ForEach(ws.changedFiles, id: \.path) { f in FileRow(model: model, ws: ws, file: f) }

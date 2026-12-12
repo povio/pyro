@@ -5,7 +5,7 @@ import SwiftUI
 /// preview, the scope choice for shared components, and the apply itself (core: `writeback`).
 extension StudioModel {
     /// Tokens whose CSS file the Tokens tab knows, as `name=file` for the core.
-    private var tokenFiles: [String] {
+    var tokenFiles: [String] {
         tokens.compactMap { t in t.file.map { "\(t.name)=\(shortPath($0))" } }
     }
 
@@ -16,6 +16,29 @@ extension StudioModel {
         commands.async { [self] in
             let plan = studio.writebackPlan(root: root, choices: choices, tokenFiles: files)
             DispatchQueue.main.async { [self] in writePlan = plan }
+        }
+    }
+
+    /// The plan against the current choices, once computed (the Save flow waits for it).
+    func planAsync() async -> WritePlanInfo? {
+        await withCheckedContinuation { cont in
+            guard let studio, let root = writeRoot else { cont.resume(returning: nil); return }
+            let choices = Array(writeChoices.values), files = tokenFiles
+            commands.async {
+                let plan = studio.writebackPlan(root: root, choices: choices, tokenFiles: files)
+                DispatchQueue.main.async { [self] in writePlan = plan }
+                cont.resume(returning: plan)
+            }
+        }
+    }
+
+    /// Apply to code, and the result when it is done (nil when it could not start).
+    func applyAsync(timeoutMs: UInt32 = 20000) async -> WriteResultInfo? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.main.async { [self] in
+                if writeBusy || writeRoot == nil { cont.resume(returning: nil); return }
+                applyToCode(timeoutMs: timeoutMs) { cont.resume(returning: $0) }
+            }
         }
     }
 

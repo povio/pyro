@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 
@@ -24,6 +25,7 @@ enum ShellDialog: Identifiable {
     case conflicts(Workspace, [Conflict], fromBase: Bool)
     case pullFirst(Workspace, incoming: Int)
     case cloneRepo
+    case saveEdits(Workspace)
 
     var id: String {
         switch self {
@@ -34,6 +36,7 @@ enum ShellDialog: Identifiable {
         case .conflicts(let w, _, _): "conflicts-\(w.id)"
         case .pullFirst(let w, _): "pull-\(w.id)"
         case .cloneRepo: "clone"
+        case .saveEdits(let w): "saveedits-\(w.id)"
         }
     }
 }
@@ -87,6 +90,7 @@ final class AppModel: ObservableObject {
     /// The canvas of Design mode: made when the first dev server runs, then pointed at the next URL.
     @Published var design: StudioModel?
     private var designKey: String?
+    private var designSub: AnyCancellable?
     private var listener: Listener?
     private var timers: [Timer] = []
 
@@ -198,7 +202,10 @@ final class AppModel: ObservableObject {
         await reload(pid)
     }
 
-    func select(_ w: Workspace) async { await attempt("Could not switch") { _ in try await self.doSelect(w.id) } }
+    func select(_ w: Workspace) async {
+        if w.id != current?.id, await askAboutEdits("Switch", { await self.select(w) }) { return }
+        await attempt("Could not switch") { _ in try await self.doSelect(w.id) }
+    }
 
     func doSave(_ w: Workspace, message: String?) async throws -> SaveResult {
         let core = core, pid = w.project, wid = w.id
@@ -207,7 +214,7 @@ final class AppModel: ObservableObject {
         return r
     }
 
-    func save(_ w: Workspace) async {
+    func commitAndPush(_ w: Workspace) async {
         await attempt("Could not save") { _ in
             let r = try await self.doSave(w, message: nil)
             switch r.push {
@@ -265,6 +272,7 @@ final class AppModel: ObservableObject {
     }
 
     func park(_ w: Workspace, _ choice: UnsavedChoice = .ask) async {
+        if w.id == current?.id, await askAboutEdits("Park", { await self.park(w, choice) }) { return }
         await attempt("Could not park") { _ in try await self.doPark(w, choice) }
     }
 
@@ -283,6 +291,10 @@ final class AppModel: ObservableObject {
     }
 
     func askDiscard(_ w: Workspace) {
+        if w.id == current?.id, pendingEdits > 0 {
+            Task { _ = await askAboutEdits("Discard", { self.askDiscard(w) }) }
+            return
+        }
         dialog = .confirm(Confirm(title: "Discard \(w.title)?", message: "Its worktree and local branch are deleted and its dev server stops. The branch on GitHub and any pull request stay.", label: "Discard", destructive: true) {
             await self.attempt("Could not discard") { confirm in try await self.doDiscard(w, confirm: confirm); self.say("Discarded \(w.title)") }
         })
@@ -440,8 +452,13 @@ final class AppModel: ObservableObject {
         let k = "\(w.project)/\(w.id)@\(url)"
         guard k != designKey else { return }
         designKey = k
-        if let design { design.reload(url: url) } else { design = StudioModel(url: url) }
+        if let design { design.reload(url: url) } else {
+            design = StudioModel(url: url)
+            // The shell's buttons count edits that are only on the page: redraw when they change.
+            designSub = design?.$pending.sink { [weak self] _ in self?.objectWillChange.send() }
+        }
         design?.rootPath = w.path
+        design?.writeRoot = w.path
     }
 
     // MARK: Listener (main actor)

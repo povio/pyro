@@ -265,7 +265,7 @@ struct ActionButtons: View {
     let compact: Bool
 
     var body: some View {
-        let unsaved = ws.changedFiles.count
+        let unsaved = ws.changedFiles.count + (ws.current ? model.pendingEdits : 0)
         let isBase = ws.kind == .base
         let live = ws.status == .active
         let open = ws.pullRequest.flatMap { $0.state == .open ? $0 : nil }

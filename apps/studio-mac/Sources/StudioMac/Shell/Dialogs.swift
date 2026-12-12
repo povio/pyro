@@ -13,6 +13,7 @@ struct DialogHost: View {
         case .conflicts(let w, let c, let fromBase): ConflictDialog(model: model, ws: w, conflicts: c, fromBase: fromBase)
         case .pullFirst(let w, let n): PullFirstDialog(model: model, ws: w, incoming: n)
         case .cloneRepo: CloneDialog(model: model)
+        case .saveEdits(let w): if let d = model.design { SaveEditsDialog(model: model, studio: d, ws: w) }
         }
     }
 }
