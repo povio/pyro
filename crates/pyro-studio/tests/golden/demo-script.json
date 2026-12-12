@@ -1,0 +1,60 @@
+{
+  "title": {
+    "en": "Add a panda",
+    "sl": "Dodaj panda"
+  },
+  "languages": [
+    {
+      "code": "en",
+      "voice": "en-US-AndrewNeural",
+      "label": "English"
+    },
+    {
+      "code": "sl",
+      "voice": "sl-SI-PetraNeural",
+      "label": "Slovenščina"
+    }
+  ],
+  "scenes": [
+    {
+      "card": {
+        "en": "Add a panda",
+        "sl": "Dodaj panda"
+      },
+      "text": {
+        "en": "A short tour.",
+        "sl": "Kratek ogled."
+      }
+    },
+    {
+      "shot": "s1-before",
+      "region": [
+        0,
+        0,
+        100,
+        50
+      ],
+      "page": "home",
+      "step": "1 · Open the dialog",
+      "text": {
+        "en": "Press Add to open the dialog.",
+        "sl": "Pritisnite Dodaj."
+      }
+    },
+    {
+      "shot": "s1",
+      "region": [
+        32,
+        160,
+        152,
+        228
+      ],
+      "page": "home",
+      "step": "1 · Open the dialog",
+      "text": {
+        "en": "Press Add to open the dialog.",
+        "sl": "Pritisnite Dodaj."
+      }
+    }
+  ]
+}

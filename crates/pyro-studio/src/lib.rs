@@ -3,6 +3,8 @@
 
 #[cfg(unix)]
 pub mod assistant;
+#[cfg(unix)]
+pub mod demos;
 pub mod edit;
 pub mod engine;
 pub mod flows;
