@@ -137,6 +137,13 @@ pub struct TargetInfo {
     pub updated: String,
 }
 
+/// The page size of a demo's stage, CSS px: what a live playback and every capture open frames at.
+#[derive(uniffi::Record)]
+pub struct StageSize {
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(uniffi::Record)]
 pub struct CheckInfo {
     pub demo: String,
@@ -417,6 +424,14 @@ impl Demos {
     /// Library rows, optionally only those matching `query` (title, description, folder, labels, narration).
     pub fn list_demos(&self, query: String, wpm: f64) -> Vec<DemoRow> {
         self.store.library(&query, &self.context(), wpm).into_iter().map(row).collect()
+    }
+
+    /// The size the demo's pages open at (its `viewport`; a step's own `size` overrides it, and
+    /// each `step-entered` event reports the size of its step). A stage sized from this shows
+    /// the page as it will be captured.
+    pub fn demo_stage_size(&self, id: String) -> Result<StageSize, DemosError> {
+        let d = self.demo(&id)?;
+        Ok(StageSize { width: d.viewport.width, height: d.viewport.height })
     }
 
     pub fn folders(&self) -> Vec<String> {

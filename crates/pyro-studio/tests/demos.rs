@@ -450,6 +450,44 @@ mod object {
         fn progress(&self, _: ProgressInfo) {}
     }
 
+    /// The stage is the demo's own size: the Demos object reports it, every step announces it,
+    /// and the frames a demo opens are laid out at it (not at the 1440 x 900 default).
+    #[test]
+    fn frames_open_at_the_demos_own_size() {
+        let Some(env) = env("stage") else { return };
+        let host: Arc<dyn DemoHost> = Arc::new(CoreDemoHost::new(env.core.clone()));
+        let (add, name) = tags(&host);
+        let url = env.core.server_status().app_url.unwrap();
+        let demos = Demos::new(env.worktree.to_string_lossy().into_owned(), find_pyro().ok().map(|p| p.to_string_lossy().into_owned()));
+        demos.set_app_url(Some(url));
+        let created = demos.create_demo("Sized".into(), "".into()).unwrap();
+        let mut d = demo(add, name);
+        d.id = created.id.clone();
+        d.viewport = Size { width: 480, height: 360 };
+        d.steps[2].size = Some(Size { width: 320, height: 480 });
+        demos.update_demo(pyro_studio::demos::model::to_file_text(&d)).unwrap();
+        let stage = demos.demo_stage_size(created.id.clone()).unwrap();
+        assert_eq!((stage.width, stage.height), (480, 360));
+        assert_ne!((stage.width, stage.height), (1440, 900));
+        let player = Player::new(host.clone(), d.clone(), PlayerOptions::default(), Arc::new(|_| {}));
+        let first = player.start().unwrap();
+        assert_eq!((first.width, first.height), (480, 360), "the step announces its size");
+        let third = player.jump(2).unwrap();
+        assert_eq!((third.width, third.height), (320, 480), "a step's own size wins");
+        player.close();
+        for (step, (w, h)) in [(0usize, (480u32, 360u32)), (2, (320, 480))] {
+            let size = d.size_of(&d.steps[step]);
+            let f = host.open(&d.steps[step].state, size.width, size.height, 1.0, 0x6000_0010 + step as u32).unwrap();
+            pyro_studio::flows::play::wait_idle(f.as_ref(), Duration::from_secs(3));
+            let v = f.eval("[innerWidth, innerHeight]").unwrap();
+            assert_eq!(v, serde_json::json!([w, h]), "the page is laid out at the step's size");
+            let img = f.settled(Duration::from_millis(300), Duration::from_secs(5)).expect("a picture");
+            assert_eq!((img.width, img.height), (w, h), "the pictures are the step's size");
+        }
+        demos.shutdown();
+        env.core.shutdown();
+    }
+
     /// Rename the focused button in the app, tell `Demos`, check: the step is stale because the
     /// button was renamed (found by the accessible fallback), not because it could not be replayed;
     /// an unchanged app is checked again without building the States; the library row is in the answer.
