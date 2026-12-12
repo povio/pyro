@@ -60,6 +60,14 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
     };
     // What the overrides show now, and the page's HMR counter.
     let expected = lock().read_back(engine, &ids).unwrap_or_default();
+    // Structure previews: what the page's tree looks like with them, and then without them. React
+    // owns the DOM, and an update that finds nodes where it did not put them fails, so the
+    // previews come off before the files are written; HMR then brings the real thing.
+    let struct_ids: Vec<u64> = ids.iter().copied().filter(|id| changes.iter().find(|c| c.id == *id).is_some_and(|c| c.intent.is_structural())).collect();
+    let expected_tree = if struct_ids.is_empty() { None } else { engine.query(frame, TREE_JS.to_string()).ok() };
+    if !struct_ids.is_empty() {
+        let _ = lock().suspend_structure(engine);
+    }
     let before = count(engine, frame);
 
     match the_plan.apply() {
@@ -67,6 +75,9 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
         Err(e) => {
             out.error = Some(e);
             out.kept = ids;
+            if !struct_ids.is_empty() {
+                let _ = lock().resume_structure(engine);
+            }
             return out;
         }
     }
@@ -116,6 +127,9 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
     let _ = before;
     out.hmr = moved;
     if !moved {
+        if !struct_ids.is_empty() {
+            let _ = lock().resume_structure(engine);
+        }
         out.kept = ids;
         out.error = Some("The files are written, but the page did not take the new source in time (is the dev server running with HMR?). The overrides stay so the page still shows the edit.".into());
         return out;
@@ -128,6 +142,9 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
     let mut ok_ids = Vec::new();
     let mut bad = Vec::new();
     for (id, exp) in &expected {
+        if struct_ids.contains(id) {
+            continue;
+        }
         let act = now.iter().find(|n| n.0 == *id).and_then(|n| n.1.clone());
         let kind = changes.iter().find(|c| c.id == *id).map(|c| &c.intent);
         let ok = same(kind, exp.as_deref(), act.as_deref());
@@ -138,12 +155,49 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
             bad.push(*id);
         }
     }
+    if let Some(exp) = &expected_tree {
+        let act = engine.query(frame, TREE_JS.to_string()).ok();
+        let ok = act.as_deref().is_some_and(|a| tree_matches(exp, a));
+        for id in &struct_ids {
+            out.verified.push(Verified { change: *id, ok, expected: Some(exp.clone()), actual: act.clone() });
+            if ok {
+                ok_ids.push(*id);
+            } else {
+                bad.push(*id);
+            }
+        }
+    }
     s.forget(&ok_ids);
     if !bad.is_empty() {
         let _ = s.restore(engine, &bad);
     }
     out.kept = bad;
     out
+}
+
+/// The page's element tree as `[tag, own text, [children]]`; a component placeholder is `["*"]`.
+pub const TREE_JS: &str = "(function(){const w=e=>{if(e.hasAttribute('data-pyro-placeholder'))return ['*'];const t=[...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').replace(/\\s+/g,' ').trim();return [e.tagName.toLowerCase(),t,[...e.children].filter(c=>!['SCRIPT','STYLE','TEMPLATE'].includes(c.tagName)).map(w)]};return w(document.body)})()";
+
+/// Whether the tree after HMR is the tree the preview showed (a placeholder matches any element).
+pub fn tree_matches(expected: &str, actual: &str) -> bool {
+    fn same(e: &serde_json::Value, a: &serde_json::Value) -> bool {
+        let (Some(e), Some(a)) = (e.as_array(), a.as_array()) else { return false };
+        if e.first().and_then(|t| t.as_str()) == Some("*") {
+            return true;
+        }
+        if e.len() < 3 || a.len() < 3 || e[0] != a[0] || e[1] != a[1] {
+            return false;
+        }
+        let (ec, ac) = (e[2].as_array(), a[2].as_array());
+        match (ec, ac) {
+            (Some(ec), Some(ac)) => ec.len() == ac.len() && ec.iter().zip(ac).all(|(x, y)| same(x, y)),
+            _ => false,
+        }
+    }
+    match (serde_json::from_str::<serde_json::Value>(expected), serde_json::from_str::<serde_json::Value>(actual)) {
+        (Ok(e), Ok(a)) => same(&e, &a),
+        _ => false,
+    }
 }
 
 /// Whether two page values are the same thing (colours and lengths compare by value).
