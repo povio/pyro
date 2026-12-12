@@ -180,7 +180,10 @@ final class CanvasNSView: NSView {
         defer { CATransaction.commit() }
         for slot in model.allSlots {
             guard let label = labelLayers[slot.id] else { continue }
-            label.string = slot.name
+            // A narrow frame gets a shorter label ("Phone 390") instead of an elided one.
+            let narrow = slot.width * zoom < 130
+            let short = slot.name.split(separator: " ", omittingEmptySubsequences: true).prefix(2).joined(separator: " ")
+            label.string = narrow ? short : slot.name
             label.bounds = CGRect(x: 0, y: 0, width: max(20, slot.width * zoom), height: 18)
             label.position = CGPoint(x: slot.x, y: slot.y - 4 / zoom)
             label.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))

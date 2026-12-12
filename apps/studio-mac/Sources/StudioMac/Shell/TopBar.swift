@@ -1,30 +1,60 @@
 import SwiftUI
 
+/// The top bar adapts to its width. Priorities, first to last to give way:
+/// 0 everything; 1 icon-only Update and Sign off; 2 mode tabs become a menu, the dev server chip is its dot and port, and the
+/// secondary actions (Update, Sign off) move into an overflow menu; 3 the switcher shrinks to its icon. Save and Share keep their labels.
 struct TopBar: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        HStack(spacing: 6) {
-            Button { model.goHome() } label: { Logo() }.buttonStyle(.plain).help("All projects")
-            ProjectMenu(model: model)
-            Rectangle().fill(T.line).frame(width: 1, height: 18)
-            if let w = model.current { SwitcherButton(model: model, ws: w) }
-            Spacer(minLength: 8)
-            ModeTabs(model: model)
-            Spacer(minLength: 8)
-            Button { model.assistant.spotlight = true } label: { Label("\u{2318}K", systemImage: "sparkles") }.buttonStyle(.shellSmall).help("Ask the assistant")
-            Button { model.assistant.panelOpen.toggle() } label: { Image(systemName: "sidebar.right") }.buttonStyle(.shellGhost).help("Threads")
-            if let w = model.current {
-                DevChip(model: model, ws: w)
-                ViewThatFits(in: .horizontal) {
-                    ActionButtons(model: model, ws: w, compact: false).fixedSize()
-                    ActionButtons(model: model, ws: w, compact: true).fixedSize()
-                }
-            }
+        ViewThatFits(in: .horizontal) {
+            bar(level: 0)
+            bar(level: 1)
+            bar(level: 2)
+            bar(level: 3)
         }
         .padding(.horizontal, 12).frame(height: 44)
         .background(T.panel)
         .overlay(alignment: .bottom) { Rectangle().fill(T.line).frame(height: 1) }
+    }
+
+    private func bar(level: Int) -> some View {
+        HStack(spacing: 6) {
+            Button { model.goHome() } label: { Logo() }.buttonStyle(.plain).help("All projects")
+            ProjectMenu(model: model)
+            Rectangle().fill(T.line).frame(width: 1, height: 18)
+            if let w = model.current { SwitcherButton(model: model, ws: w, maxWidth: level >= 3 ? 120 : 220) }
+            Spacer(minLength: 8)
+            if level >= 2 { ModeMenu(model: model) } else { ModeTabs(model: model) }
+            Spacer(minLength: 8)
+            Button { model.assistant.spotlight = true } label: {
+                if level >= 2 { Image(systemName: "sparkles") } else { Label("\u{2318}K", systemImage: "sparkles") }
+            }.buttonStyle(.shellSmall).help("Ask the assistant (\u{2318}K)")
+            Button { model.assistant.panelOpen.toggle() } label: { Image(systemName: "sidebar.right") }.buttonStyle(.shellGhost).help("Threads")
+            if let w = model.current {
+                DevChip(model: model, ws: w, compact: level >= 2).fixedSize()
+                ActionButtons(model: model, ws: w, compact: level >= 1, overflow: level >= 2).fixedSize()
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The mode tabs when there is no room for them: the current mode, and the others in a menu.
+struct ModeMenu: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        Menu {
+            ForEach(StudioTab.allCases) { t in
+                Button { model.assistant.user("set_mode", ["mode": t.rawValue.lowercased()]) } label: { Label(t.rawValue, systemImage: model.tab == t ? "checkmark" : "") }
+            }
+        } label: {
+            Text(model.tab.rawValue).font(.system(size: 13, weight: .medium))
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
+        .padding(.horizontal, 8).frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 6).fill(T.press))
+        .help("Mode")
     }
 }
 
@@ -46,7 +76,7 @@ struct ProjectMenu: View {
         } label: {
             Text(model.project?.name ?? "").font(.system(size: 13, weight: .semibold)).lineLimit(1)
         }
-        .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
+        .menuStyle(.borderlessButton).menuIndicator(.visible).frame(maxWidth: 160).fixedSize()
     }
 }
 
@@ -87,6 +117,7 @@ private func name(_ w: Workspace) -> String {
 struct SwitcherButton: View {
     @ObservedObject var model: AppModel
     let ws: Workspace
+    var maxWidth: CGFloat = 220
     @State private var open = false
     var body: some View {
         Button { open.toggle() } label: {
@@ -96,7 +127,7 @@ struct SwitcherButton: View {
                 if ws.status == .parked { Pill(text: "parked", tone: .warn) }
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(T.muted)
             }
-            .padding(.horizontal, 8).frame(height: 28).frame(maxWidth: 220)
+            .padding(.horizontal, 8).frame(height: 28).frame(maxWidth: maxWidth)
             .background(RoundedRectangle(cornerRadius: 6).fill(open ? T.press : T.panel2))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line))
         }
@@ -202,6 +233,7 @@ struct SwitcherRow: View {
 struct DevChip: View {
     @ObservedObject var model: AppModel
     let ws: Workspace
+    var compact = false
     @State private var open = false
 
     private var parts: (String, Tone) {
@@ -219,12 +251,12 @@ struct DevChip: View {
         Button { open.toggle(); Task { await model.loadOutput(ws) } } label: {
             HStack(spacing: 5) {
                 Dot(tone: parts.1)
-                Text(parts.0).font(T.xs).foregroundStyle(T.ink)
+                Text(compact ? (ws.devServer.port.map { ":\($0)" } ?? "") : parts.0).font(T.xs).foregroundStyle(T.ink).lineLimit(1)
             }
             .padding(.horizontal, 8).frame(height: 26)
             .background(Capsule().fill(T.panel2)).overlay(Capsule().stroke(T.line))
         }
-        .buttonStyle(.plain).disabled(ws.status == .parked)
+        .buttonStyle(.plain).disabled(ws.status == .parked).help(parts.0)
         .popover(isPresented: $open, arrowEdge: .bottom) { DevPopover(model: model, ws: ws) }
     }
 }
@@ -274,6 +306,7 @@ struct ActionButtons: View {
     @ObservedObject var model: AppModel
     let ws: Workspace
     let compact: Bool
+    var overflow = false
 
     var body: some View {
         let unsaved = ws.changedFiles.count + (ws.current ? model.pendingEdits : 0)
@@ -282,12 +315,14 @@ struct ActionButtons: View {
         let open = ws.pullRequest.flatMap { $0.state == .open ? $0 : nil }
         let canShare = live && !isBase && ws.kind != .variant && (unsaved > 0 || ws.ahead > 0 || ws.unpushed > 0)
         HStack(spacing: 6) {
+            if !overflow {
             Button { Task { await model.updateFromBase(ws) } } label: {
                 if compact { Image(systemName: "arrow.down.to.line") }
                 else { Label("Update from \(ws.base)", systemImage: "arrow.down.to.line") }
             }
             .buttonStyle(.shell).disabled(isBase || !live)
             .help(ws.behind > 0 ? "\(ws.base) has \(ws.behind) new commits" : "Bring \(ws.base) into this branch")
+            }
 
             Button { Task { await model.save(ws) } } label: {
                 HStack(spacing: 5) {
@@ -307,11 +342,19 @@ struct ActionButtons: View {
                     .buttonStyle(unsaved == 0 && canShare ? ShellButtonStyle(kind: .primary) : ShellButtonStyle()).disabled(!canShare)
                     .help(canShare ? "Open a pull request for review" : isBase ? "\(ws.base) is what everyone already has" : "Nothing is saved on this branch yet")
             }
+            if !overflow {
             Button { model.askSignOff(ws) } label: {
                 if compact { Image(systemName: "checkmark.seal") } else { Label("Sign off", systemImage: "checkmark.seal") }
             }
                 .buttonStyle(.shell).disabled(open == nil)
                 .help(open == nil ? "Share first: sign off merges the pull request" : "Approve and merge into \(ws.base)")
+            } else {
+                Menu {
+                    Button("Update from \(ws.base)") { Task { await model.updateFromBase(ws) } }.disabled(isBase || !live)
+                    Button("Sign off") { model.askSignOff(ws) }.disabled(open == nil)
+                } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Update from \(ws.base), Sign off")
+            }
         }
     }
 }

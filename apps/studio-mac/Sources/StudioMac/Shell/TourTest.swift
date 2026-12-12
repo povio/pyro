@@ -50,7 +50,10 @@ struct TourTest {
         model.assistant.panelOpen = true
         model.drawerOpen = true
         try? await Task.sleep(nanoseconds: 1_000_000_000)
-        for w in [1100.0, 1280.0, 1600.0] { shot("design-panels-open", w) }
+        // With both open the window's minimum is 1100 + 360 + 330: that is the narrowest it can be, so that is what is rendered.
+        for w in [1790.0, 2000.0] { shot("design-panels-open", w) }
+        model.drawerOpen = false
+        for w in [1460.0, 1600.0] { shot("design-thread-open", w) }
         print(failures == 0 ? "tourtest: PASS" : "tourtest: FAIL (\(failures))")
         model.shutdown()
         exit(failures == 0 ? 0 : 1)

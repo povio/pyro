@@ -101,35 +101,13 @@ struct RightPanel: View {
 /// states of the selection per frame.
 struct DesignToolbar: View {
     @ObservedObject var model: StudioModel
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Picker("Mode", selection: $model.mode) { ForEach(Mode.allCases) { Text($0.rawValue).tag($0) } }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 150)
-                Divider().frame(height: 18).overlay(T.line)
-                iconButton("arrow.uturn.backward", help: "Undo (⌘Z)", enabled: model.editInfo.canUndo) { model.editUndo() }
-                iconButton("arrow.uturn.forward", help: "Redo (⇧⌘Z)", enabled: model.editInfo.canRedo) { model.editRedo() }
-                Picker("View", selection: Binding(get: { model.viewChoice }, set: { model.viewChoice = $0 })) {
-                    ForEach(ViewChoice.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 250)
-                .disabled(model.editInfo.changes == 0)
-                .help("Before: the page as it was. After: with your edits. Split: both, per frame. Diff: what changed, boxed, with the percentage.")
-                Button("Review") { model.reviewOpen = true; model.refreshDiffs() }.buttonStyle(.shellSmall).disabled(model.editInfo.changes == 0)
-                    .help("Every State and size on this page: before, after and diff")
-                Spacer()
-                Button { model.changesOpen.toggle() } label: {
-                    HStack(spacing: 5) {
-                        Circle().fill(model.editInfo.changes > 0 ? T.accent : T.faint).frame(width: 7, height: 7)
-                        Text(model.editInfo.changes == 0 ? "No changes" : "\(model.editInfo.changes) change\(model.editInfo.changes == 1 ? "" : "s")")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .padding(.horizontal, 10).frame(height: 26)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(T.panel2))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line))
-                }
-                .buttonStyle(.plain).disabled(model.editInfo.changes == 0)
-                .popover(isPresented: $model.changesOpen, arrowEdge: .bottom) { ChangesList(model: model) }
+            // Wide: every control. Narrow: the view choice and Review fold into menus.
+            ViewThatFits(in: .horizontal) {
+                row(compact: false)
+                row(compact: true)
             }
             .padding(.horizontal, 12).frame(height: 40)
             if !model.selectedPaths.isEmpty {
@@ -139,6 +117,49 @@ struct DesignToolbar: View {
         }
         .background(T.panel)
         .foregroundStyle(T.ink)
+    }
+
+    private func row(compact: Bool) -> some View {
+        HStack(spacing: 10) {
+            Picker("Mode", selection: $model.mode) { ForEach(Mode.allCases) { Text($0.rawValue).tag($0) } }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 150)
+            Divider().frame(height: 18).overlay(T.line)
+            iconButton("arrow.uturn.backward", help: "Undo (⌘Z)", enabled: model.editInfo.canUndo) { model.editUndo() }
+            iconButton("arrow.uturn.forward", help: "Redo (⇧⌘Z)", enabled: model.editInfo.canRedo) { model.editRedo() }
+            if compact {
+                Menu {
+                    Picker("View", selection: Binding(get: { model.viewChoice }, set: { model.viewChoice = $0 })) {
+                        ForEach(ViewChoice.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Divider()
+                    Button("Review…") { model.reviewOpen = true; model.refreshDiffs() }
+                } label: { Text(model.viewChoice.rawValue).font(.system(size: 12, weight: .medium)) }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(model.editInfo.changes == 0)
+                    .help("View: Before, After, Split, Diff; Review")
+            } else {
+                Picker("View", selection: Binding(get: { model.viewChoice }, set: { model.viewChoice = $0 })) {
+                    ForEach(ViewChoice.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 250)
+                .disabled(model.editInfo.changes == 0)
+                .help("Before: the page as it was. After: with your edits. Split: both, per frame. Diff: what changed, boxed, with the percentage.")
+                Button("Review") { model.reviewOpen = true; model.refreshDiffs() }.buttonStyle(.shellSmall).disabled(model.editInfo.changes == 0)
+                    .help("Every State and size on this page: before, after and diff")
+            }
+            Spacer(minLength: 4)
+            Button { model.changesOpen.toggle() } label: {
+                HStack(spacing: 5) {
+                    Circle().fill(model.editInfo.changes > 0 ? T.accent : T.faint).frame(width: 7, height: 7)
+                    Text(model.editInfo.changes == 0 ? "No changes" : "\(model.editInfo.changes) change\(model.editInfo.changes == 1 ? "" : "s")")
+                        .font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize()
+                }
+                .padding(.horizontal, 10).frame(height: 26)
+                .background(RoundedRectangle(cornerRadius: 6).fill(T.panel2))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line))
+            }
+            .buttonStyle(.plain).disabled(model.editInfo.changes == 0)
+            .popover(isPresented: $model.changesOpen, arrowEdge: .bottom) { ChangesList(model: model) }
+        }
     }
 
     private func iconButton(_ name: String, help: String, enabled: Bool, _ action: @escaping () -> Void) -> some View {
@@ -151,6 +172,10 @@ struct DesignToolbar: View {
     }
 
     private var statesStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) { statesRow }.frame(height: 30)
+    }
+
+    private var statesRow: some View {
         HStack(spacing: 12) {
             Text("States").font(.system(size: 11, weight: .semibold)).foregroundStyle(T.muted).textCase(.uppercase)
             ForEach(model.slots) { slot in
