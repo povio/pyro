@@ -83,6 +83,14 @@ pub fn apply(session: &Mutex<EditSession>, engine: &dyn FrameHost, root: &Path, 
     }
     out.format = format_files(root, &out.written);
 
+    // Plain files served as they are: nothing tells the page, so reload it here.
+    let static_only = out.written.iter().all(|f| f.extension().is_some_and(|e| matches!(e.to_str(), Some("html" | "htm" | "css"))));
+    let manual = static_only && super::detect::detect(root).reload == super::detect::Reload::None;
+    let mut reloaded = false;
+    if manual {
+        reloaded = reload_frames(engine, &frames, timeout);
+    }
+
     // Wait for the page to take the source, then for it to be quiet.
     let start = Instant::now();
     let mut last = (before, Instant::now());
@@ -93,7 +101,7 @@ pub fn apply(session: &Mutex<EditSession>, engine: &dyn FrameHost, root: &Path, 
     // value without them, the page has the source.
     let text_only = !ids.is_empty() && ids.iter().all(|id| changes.iter().find(|c| c.id == *id).is_some_and(|c| matches!(c.intent, EditIntent::SetText { .. })));
     let mut last_probe = Instant::now();
-    while start.elapsed() < timeout {
+    while !manual && start.elapsed() < timeout {
         std::thread::sleep(Duration::from_millis(100));
         if text_only && !moved && last_probe.elapsed() > Duration::from_millis(800) {
             last_probe = Instant::now();
@@ -125,6 +133,11 @@ pub fn apply(session: &Mutex<EditSession>, engine: &dyn FrameHost, root: &Path, 
         }
     }
     let _ = before;
+    // A dev server that does not reload by itself: when the files are plain HTML/CSS, reload here.
+    if !moved && !manual && static_only {
+        reloaded = reload_frames(engine, &frames, timeout);
+    }
+    let moved = moved || reloaded;
     out.hmr = moved;
     if !moved {
         if !struct_ids.is_empty() {
@@ -173,6 +186,36 @@ pub fn apply(session: &Mutex<EditSession>, engine: &dyn FrameHost, root: &Path, 
     }
     out.kept = bad;
     out
+}
+
+/// Loads each frame's page again and waits until it is ready; whether any frame was reloaded.
+/// The edit session's overrides do not survive it, which is the point: what is shown is the file.
+pub fn reload_frames(engine: &dyn FrameHost, frames: &[crate::engine::FrameId], timeout: Duration) -> bool {
+    let mut any = false;
+    let mut pending = Vec::new();
+    for &f in frames {
+        let Ok(url) = engine.query(f, "location.href".into()) else { continue };
+        let url: String = serde_json::from_str(&url).unwrap_or_default();
+        if url.is_empty() || engine.eval(f, "window.__pyroReload=1;0".into()).is_err() {
+            continue;
+        }
+        if engine.navigate(f, url) {
+            pending.push(f);
+            any = true;
+        }
+    }
+    let start = Instant::now();
+    for f in pending {
+        while start.elapsed() < timeout.min(Duration::from_secs(20)) {
+            std::thread::sleep(Duration::from_millis(80));
+            if engine.query(f, "typeof window.__pyroReload==='undefined'&&document.readyState==='complete'".into()).is_ok_and(|v| v == "true") {
+                break;
+            }
+        }
+    }
+    // A moment for layout and the first paint.
+    std::thread::sleep(Duration::from_millis(150));
+    any
 }
 
 /// The page's element tree as `[tag, own text, [children]]`; a component placeholder is `["*"]`.

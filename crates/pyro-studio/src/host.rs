@@ -48,6 +48,12 @@ pub trait FrameHost: Send + Sync {
     /// Paints what earlier edits changed before returning (every question does this itself;
     /// this is for a caller that wants the pixels now).
     fn flush(&self, frame: FrameId);
+
+    /// Loads `url` in the frame again (a reload after write-back when nothing reloads the page
+    /// itself). `false` for a frame that cannot (State frames run in another process).
+    fn navigate(&self, _frame: FrameId, _url: String) -> bool {
+        false
+    }
 }
 
 impl FrameHost for Engine {
@@ -80,5 +86,9 @@ impl FrameHost for Engine {
     }
     fn flush(&self, _frame: FrameId) {
         Engine::flush(self);
+    }
+    fn navigate(&self, frame: FrameId, url: String) -> bool {
+        Engine::navigate(self, frame, url);
+        true
     }
 }

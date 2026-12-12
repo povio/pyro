@@ -94,6 +94,10 @@ pub struct Declaration {
     pub name: String,
     pub value: String,
     pub important: bool,
+    /// Another declaration of the same property wins the cascade for this element (set by
+    /// [`inspect`]; the declaration is struck through in the style panel).
+    #[serde(default)]
+    pub overridden: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,6 +114,13 @@ pub struct Rule {
     /// Wrapping at-rules, outermost first (`@media (min-width: 768px)`, `@layer utilities`).
     pub at: Vec<String>,
     pub index: u32,
+    /// `(ids, classes, types)` of the matching selector; `(0,0,0)` for the style attribute.
+    pub specificity: (u32, u32, u32),
+    /// Position in the cascade: stylesheet order, then rule order; later wins a tie. The style
+    /// attribute is `u32::MAX`.
+    pub order: u32,
+    /// The `@layer` the rule is in, when it is in one.
+    pub layer: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -134,6 +145,8 @@ pub struct ComponentInfo {
     pub inferred: bool,
     /// Where each component of `chain` is used (parallel to `chain`).
     pub used_at: Vec<Option<Source>>,
+    /// Why `source` is empty, in plain words (plain HTML pages: the element is made by a script).
+    pub source_note: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +232,10 @@ pub fn inspect(engine: &dyn FrameHost, frame: FrameId, path: &[u32]) -> Result<I
         origin: String,
         chain: Vec<RawComponent>,
         host: Vec<String>,
+        #[serde(default)]
+        href: String,
+        #[serde(default)]
+        text: String,
     }
     #[derive(Deserialize)]
     struct RawRule {
@@ -226,6 +243,8 @@ pub fn inspect(engine: &dyn FrameHost, frame: FrameId, path: &[u32]) -> Result<I
         rule: RuleFields,
         text: String,
         sheet_id: Option<String>,
+        #[serde(default)]
+        order: u32,
     }
     #[derive(Deserialize)]
     struct RuleFields {
@@ -246,14 +265,19 @@ pub fn inspect(engine: &dyn FrameHost, frame: FrameId, path: &[u32]) -> Result<I
     let mut rules = Vec::new();
     for r in raw.rules {
         let (file, line) = locate_rule(r.sheet_id.as_deref(), &r.rule.selector, &r.text);
-        rules.push(Rule { selector: r.rule.selector, declarations: r.rule.declarations, origin: r.rule.origin, sheet: r.rule.sheet, file, line, at: r.rule.at, index: r.rule.index });
+        let inline = r.rule.origin == "inline";
+        let spec = if inline { (0, 0, 0) } else { selector_specificity(&r.rule.selector) };
+        let layer = r.rule.at.iter().rev().find_map(|a| a.strip_prefix("@layer ").map(str::to_string));
+        rules.push(Rule { selector: r.rule.selector, declarations: r.rule.declarations, origin: r.rule.origin, sheet: r.rule.sheet, file, line, at: r.rule.at, index: r.rule.index, specificity: spec, order: if inline { u32::MAX } else { r.order }, layer });
     }
+    mark_overridden(&mut rules);
     let resolve = |stack: &[String]| resolve_stack(&raw.origin, stack);
     let mut component = ComponentInfo {
         chain: raw.chain.iter().map(|c| c.name.clone()).collect(),
         source: resolve(&raw.host),
         inferred: false,
         used_at: raw.chain.iter().map(|c| resolve(&c.stack)).collect(),
+        source_note: None,
     };
     if component.source.is_none() {
         if let Some(first) = raw.chain.first() {
@@ -265,7 +289,128 @@ pub fn inspect(engine: &dyn FrameHost, frame: FrameId, path: &[u32]) -> Result<I
             }
         }
     }
+    if component.source.is_none() && raw.chain.is_empty() {
+        match html_source(&raw.href, path, &raw.tag, &raw.id, &raw.classes, &raw.text) {
+            Ok(src) => component.source = Some(src),
+            Err(why) => component.source_note = Some(why),
+        }
+    }
     Ok(Inspection { tag: raw.tag, id: raw.id, classes: raw.classes, boxes: raw.boxes, computed: raw.computed, rules, component, scroll: raw.scroll })
+}
+
+/// Specificity of the selector a rule matched with (one of a list when it is a list: the most
+/// specific of the parts, as the browser takes it for a given element it matched).
+fn selector_specificity(selector: &str) -> (u32, u32, u32) {
+    crate::writeback::css_src::split_list(selector).iter().map(|s| crate::writeback::css_src::specificity_of(s)).max().unwrap_or((0, 0, 0))
+}
+
+/// Marks, per property, every declaration but the cascade's winner as overridden: importance,
+/// then layer (an unlayered rule beats a layered one, a later layer beats an earlier one; reversed
+/// for `!important`), then the style attribute, specificity and order. Shorthands are compared
+/// with themselves only (`padding` against `padding`, not against `padding-left`).
+pub fn mark_overridden(rules: &mut [Rule]) {
+    // Layers rank by the first rule that is in them.
+    let mut layers: Vec<(String, u32)> = Vec::new();
+    for r in rules.iter() {
+        if let Some(l) = &r.layer {
+            match layers.iter_mut().find(|x| x.0 == *l) {
+                Some(x) => x.1 = x.1.min(r.order),
+                None => layers.push((l.clone(), r.order)),
+            }
+        }
+    }
+    layers.sort_by_key(|x| x.1);
+    let total = layers.len() as u32 + 1;
+    let key = |r: &Rule, important: bool| -> (u8, u32, u8, (u32, u32, u32), u32) {
+        let rank = r.layer.as_ref().and_then(|l| layers.iter().position(|x| x.0 == *l)).map(|i| i as u32);
+        let layer = match (important, rank) {
+            (false, None) => total,
+            (false, Some(i)) => i,
+            (true, None) => 0,
+            (true, Some(i)) => total - i,
+        };
+        let inline = u8::from(r.origin == "inline");
+        // For normal declarations the style attribute outranks every layer; for `!important` it also does.
+        if inline == 1 {
+            (u8::from(important), u32::MAX, 1, r.specificity, r.order)
+        } else {
+            (u8::from(important), layer, 0, r.specificity, r.order)
+        }
+    };
+    let mut best: HashMap<String, (usize, usize, (u8, u32, u8, (u32, u32, u32), u32))> = HashMap::new();
+    for (ri, r) in rules.iter().enumerate() {
+        for (di, d) in r.declarations.iter().enumerate() {
+            let k = key(r, d.important);
+            let e = best.entry(d.name.clone()).or_insert((ri, di, k));
+            if k > e.2 {
+                *e = (ri, di, k);
+            }
+        }
+    }
+    for (ri, r) in rules.iter_mut().enumerate() {
+        for (di, d) in r.declarations.iter_mut().enumerate() {
+            d.overridden = best.get(&d.name).is_some_and(|b| (b.0, b.1) != (ri, di));
+        }
+    }
+}
+
+// MARK: Plain HTML source
+
+/// The `.html` source position of the element `path` names, found by parsing the page's own
+/// file (read from disk for `file:` pages, from the server otherwise) with a spans-preserving
+/// parser and matching by DOM path, id, classes and text. A dev server's injected scripts are
+/// taken out first so the positions are the file's. `Err` says why the element has no source.
+pub fn html_source(href: &str, path: &[u32], tag: &str, id: &str, classes: &str, text: &str) -> Result<Source, String> {
+    let (served, file) = if let Some(f) = href.strip_prefix("file://") {
+        let f = f.split(['?', '#']).next().unwrap_or(f);
+        (std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, f.to_string())
+    } else if let Some(rest) = href.strip_prefix("http://") {
+        let url_path = rest.split_once('/').map_or("/", |(_, p)| p);
+        let url_path = format!("/{}", url_path.split(['?', '#']).next().unwrap_or(""));
+        let text = fetch_fresh(href.split(['#']).next().unwrap_or(href)).ok_or("the page's HTML could not be fetched from the server")?;
+        let file = if url_path.ends_with('/') { format!("{}index.html", url_path.trim_start_matches('/')) } else { url_path.trim_start_matches('/').to_string() };
+        (text, file)
+    } else {
+        return Err("this page is not served over http or from a file".into());
+    };
+    let clean = strip_injected(&served);
+    let doc = crate::writeback::html_src::Doc::parse(&clean);
+    let cls: Vec<String> = classes.split_whitespace().map(str::to_string).collect();
+    match doc.locate(path, tag, id, &cls, text, None) {
+        Ok(n) => {
+            let (line, column) = doc.line_col(doc.nodes[n].open.0);
+            Ok(Source { file, line, column, inferred: false })
+        }
+        Err(_) => Err(format!("this <{tag}> is not in the page's HTML file: a script creates it")),
+    }
+}
+
+/// Removes what a dev server adds to the page it serves (`/@vite/client`, the React refresh
+/// preamble), with the line it sits on when it is alone there.
+pub fn strip_injected(html: &str) -> String {
+    let mut out = html.to_string();
+    let mut from = 0;
+    while let Some(i) = out[from..].find("<script") {
+        let start = from + i;
+        let Some(end_rel) = out[start..].find("</script>") else { break };
+        let end = start + end_rel + "</script>".len();
+        let block = &out[start..end];
+        let injected = block.contains("/@vite/client") || block.contains("/@react-refresh") || block.contains("__vite_plugin_react_preamble_installed__");
+        if injected {
+            let ls = out[..start].rfind('\n').map_or(0, |p| p + 1);
+            let own_line = out[ls..start].trim().is_empty() && out[end..].split('\n').next().is_some_and(|r| r.trim().is_empty());
+            let (s, mut e) = if own_line { (ls, (out[end..].find('\n').map_or(out.len(), |p| end + p + 1))) } else { (start, end) };
+            // Vite leaves an empty line after the script it prepends to the head.
+            if own_line && out[e..].starts_with('\n') {
+                e += 1;
+            }
+            out.replace_range(s..e, "");
+            from = s;
+        } else {
+            from = end;
+        }
+    }
+    out
 }
 
 /// Spacing guides between the box of `selected` and the box of `other`; with no `other`, from
@@ -732,6 +877,20 @@ fn fetch(url: &str) -> Option<String> {
     Some(text)
 }
 
+/// A fetch that never uses the cache (a page's HTML changes with every Save).
+fn fetch_fresh(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
+    let addr = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
+    let mut s = TcpStream::connect(&addr).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    write!(s, "GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: text/html\r\nConnection: close\r\n\r\n").ok()?;
+    let mut body = Vec::new();
+    s.read_to_end(&mut body).ok()?;
+    let at = body.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    Some(String::from_utf8_lossy(&body[at..]).into_owned())
+}
+
 /// Where the editor opens: `vscode://file/<abs path>:<line>:<column>`.
 pub fn editor_url(file: &str, line: u32, column: u32) -> String {
     let encoded: String = file.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
@@ -805,7 +964,7 @@ function walkRules(list,sheet,sname,sid,at,counter){
     counter.i++;
     if(rule.selectorText!==undefined&&rule.style){
       const sels=splitSel(rule.selectorText).filter(matchSel);
-      if(sels.length)rules.push({selector:sels.join(', '),declarations:declsOf(rule.style),origin:'author',sheet:sname,sheet_id:sid,at:at.slice(),index:counter.i,text:rule.cssText||''});
+      if(sels.length)rules.push({selector:sels.join(', '),declarations:declsOf(rule.style),origin:'author',sheet:sname,sheet_id:sid,at:at.slice(),index:counter.i,order:counter.base+counter.i,text:rule.cssText||''});
     }
     if(rule.cssRules&&rule.cssRules.length){
       let label=null;
@@ -821,7 +980,7 @@ function walkRules(list,sheet,sname,sid,at,counter){
 }
 sheets.forEach((s,i)=>{let list;try{list=s.cssRules;}catch(e){return;}if(!list)return;
   const o=s.ownerNode;const dev=o&&o.getAttribute&&o.getAttribute('data-vite-dev-id');
-  walkRules(list,s,sheetName(s,i),dev||null,[],{i:0});});
+  walkRules(list,s,sheetName(s,i),dev||null,[],{i:0,base:i*100000});});
 rules.reverse();
 const inline=el.getAttribute('style');
 if(inline&&el.style&&el.style.length)rules.unshift({selector:'element.style',declarations:declsOf(el.style),origin:'inline',sheet:'style attribute',sheet_id:null,at:[],index:0,text:''});
@@ -849,12 +1008,42 @@ try{
 }catch(e){}
 return {tag:el.tagName.toLowerCase(),id:el.id||'',classes:typeof el.className==='string'?el.className:(el.getAttribute('class')||''),
   boxes:{margin_box:mb,border_box:bb,padding_box:pb,content_box:cb,margin:m,border:b,padding:pd},
-  computed,rules,scroll:[window.scrollX||0,window.scrollY||0],origin:location.origin,chain,host};
+  computed,rules,scroll:[window.scrollX||0,window.scrollY||0],origin:location.origin,chain,host,href:location.href,text:[...el.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').replace(/\s+/g,' ').trim()};
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_server_injections_are_taken_out() {
+        let served = "<head>\n  <script type=\"module\" src=\"/@vite/client\"></script>\n\n  <meta charset=\"utf-8\">\n</head>\n<body><script type=\"module\" src=\"/main.js\"></script></body>\n";
+        assert_eq!(strip_injected(served), "<head>\n  <meta charset=\"utf-8\">\n</head>\n<body><script type=\"module\" src=\"/main.js\"></script></body>\n");
+    }
+
+    fn rule(selector: &str, decls: &[(&str, bool)], spec: (u32, u32, u32), order: u32, layer: Option<&str>, inline: bool) -> Rule {
+        Rule { selector: selector.into(), declarations: decls.iter().map(|(n, i)| Declaration { name: (*n).into(), value: "1".into(), important: *i, overridden: false }).collect(), origin: if inline { "inline" } else { "author" }.into(), sheet: "s".into(), file: None, line: None, at: vec![], index: 0, specificity: spec, order: if inline { u32::MAX } else { order }, layer: layer.map(str::to_string) }
+    }
+
+    #[test]
+    fn the_cascade_marks_what_loses() {
+        // Specificity beats order; the style attribute beats both; `!important` beats the attribute;
+        // an unlayered rule beats a layered one whatever its specificity.
+        let mut rules = vec![
+            rule("el", &[("color", false)], (0, 0, 0), 0, None, true),
+            rule("#a", &[("color", false), ("margin", false)], (1, 0, 0), 5, None, false),
+            rule(".a", &[("color", true), ("margin", false)], (0, 1, 0), 9, None, false),
+            rule("#b", &[("margin", false), ("top", false)], (1, 0, 0), 12, Some("ui"), false),
+            rule("p", &[("top", false)], (0, 0, 1), 3, None, false),
+        ];
+        mark_overridden(&mut rules);
+        let o = |r: usize, d: usize| rules[r].declarations[d].overridden;
+        assert!(o(0, 0) && o(1, 0) && !o(2, 0), "important wins colour");
+        // margin: `#a` (1,0,0) beats `.a` (0,1,0), and the layered `#b` loses to both.
+        assert!(!o(1, 1) && o(2, 1) && o(3, 0));
+        // top: unlayered `p` beats layered `#b`.
+        assert!(o(3, 1) && !o(4, 0));
+    }
 
     #[test]
     fn frames_parse() {

@@ -1,6 +1,7 @@
 //! The component palette: what the designer can insert. Exported React components of the project
 //! (name, file, props read from the TypeScript props type or the destructuring, whether it takes
-//! children), grouped by folder, plus HTML primitives with Tailwind starter classes.
+//! children), grouped by folder, plus HTML primitives (with Tailwind starter classes only in a
+//! project that uses Tailwind).
 //!
 //! [`PaletteCache::scan`] parses a file only when its modification time changed since the last
 //! scan, so calling it on every file-change event is cheap. Each entry makes the [`NodeSpec`] to
@@ -125,6 +126,8 @@ impl PaletteCache {
     pub fn scan(&mut self, root: &Path) -> Palette {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let files = project_files(&root, &["tsx", "jsx"]);
+        // Starter classes are Tailwind utilities: only a project that has Tailwind gets them.
+        let tailwind = crate::writeback::detect::detect(&root).tailwind.is_some();
         self.parsed_last = 0;
         self.files.retain(|f, _| files.contains(f));
         let mut components = Vec::new();
@@ -140,8 +143,27 @@ impl PaletteCache {
             components.extend(self.files[&f].1.iter().cloned());
         }
         components.sort_by(|a, b| (a.group.as_str(), a.name.as_str()).cmp(&(b.group.as_str(), b.name.as_str())));
-        Palette { components, primitives: primitives() }
+        Palette { components, primitives: if tailwind { primitives() } else { primitives_plain() } }
     }
+}
+
+/// The HTML primitives without classes, for projects that do not use Tailwind (plain HTML/CSS,
+/// CSS modules): the designer styles them afterwards, and the style edits go to the CSS.
+pub fn primitives_plain() -> Vec<Primitive> {
+    let el = |id: &str, label: &str, spec: NodeSpec| Primitive { id: id.into(), label: label.into(), spec };
+    let attrs = |tag: &str, text: &str, a: &[(&str, &str)]| NodeSpec::Element { tag: tag.into(), classes: vec![], text: text.into(), attrs: a.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), children: vec![] };
+    let li = |t: &str| NodeSpec::element("li", "", t);
+    vec![
+        el("div", "Box", NodeSpec::element("div", "", "")),
+        el("section", "Section", NodeSpec::element("section", "", "")),
+        el("button", "Button", NodeSpec::element("button", "", "Button")),
+        el("input", "Input", attrs("input", "", &[("type", "text"), ("placeholder", "Text")])),
+        el("img", "Image", attrs("img", "", &[("src", "https://placehold.co/160x160"), ("alt", "")])),
+        el("heading", "Heading", NodeSpec::element("h2", "", "Heading")),
+        el("text", "Text", NodeSpec::element("p", "", "Text")),
+        el("link", "Link", attrs("a", "Link", &[("href", "#")])),
+        el("list", "List", NodeSpec::Element { tag: "ul".into(), classes: vec![], text: String::new(), attrs: vec![], children: vec![li("Item one"), li("Item two")] }),
+    ]
 }
 
 pub fn primitives() -> Vec<Primitive> {
