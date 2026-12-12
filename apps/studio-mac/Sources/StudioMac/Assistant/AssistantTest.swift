@@ -44,6 +44,12 @@ struct AssistantTest {
             _ = try await model.doSave(w, message: "page")
             let up = await wait { model.current?.devServer.status == .running }
             guard up, let d = Optional(await wait(seconds: 30) { model.design != nil }), d else { return "dev server \(String(describing: model.current?.devServer.status)); canvas \(model.design != nil)" }
+            // The race this removes: the dev server (python http.server) is up before the test writes index.html, so
+            // the canvas could load the directory listing (an <h1> without the id) and the selection steps later found
+            // that page. Load the page again now that the file is there, and wait for it to be the one on show.
+            guard let d = model.design else { return "no canvas" }
+            d.reload(url: d.url)
+            guard await wait(seconds: 60, { d.status == d.url && !d.slots.isEmpty }) else { return "the canvas did not finish loading: \(d.status)" }
             return nil
         }
         await step("providers are detected without running a model") {
@@ -82,9 +88,6 @@ struct AssistantTest {
         }
         await step("the Swift host answers select_element and get_selection") {
             guard await wait(seconds: 30, { (model.design?.slots.count ?? 0) > 0 }) else { return "no canvas frames" }
-            // The page needs to be rendered before there is something to select.
-            _ = await wait(seconds: 30) { model.design?.status == model.design?.url }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
             let sel = try await ai.perform("select_element", ["selector": "h1"], actor: .agent(thread: thread))
             let got = try await ai.perform("get_selection", [:], actor: .agent(thread: thread))
             guard let o = (try? JSONSerialization.jsonObject(with: Data(got.utf8))) as? [String: Any] else { return "answer: \(got)" }
@@ -96,7 +99,7 @@ struct AssistantTest {
             return undone.contains("ok") ? nil : "undo: \(undone)"
         }
         await step("Save with an edit that cannot be written opens the sheet with the refusal; the spotlight opens") {
-            let intents = "[{\"type\":\"set_style\",\"target\":{\"path\":[1,0],\"tag\":\"h1\",\"id\":\"title\",\"classes\":[],\"data_src\":null,\"source\":null,\"text\":\"Hello\"},\"property\":\"padding\",\"value\":\"24px\"}]"
+            let intents = "[{\"type\":\"set_style\",\"target\":{\"path\":[1,0],\"tag\":\"h1\",\"id\":\"ghost-heading\",\"classes\":[\"not-in-any-file\"],\"data_src\":null,\"source\":null,\"text\":\"A heading no file contains\"},\"property\":\"padding\",\"value\":\"24px\"}]"
             let r = try await ai.perform("apply_edit_intents", ["intents": try JSONSerialization.jsonObject(with: Data(intents.utf8))], actor: .agent(thread: thread))
             guard await wait(seconds: 10, { model.pendingEdits > 0 }) else { return "no pending edit after apply_edit_intents: \(r)" }
             guard let w = model.current else { return "no workspace" }

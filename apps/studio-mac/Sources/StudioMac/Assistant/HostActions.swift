@@ -29,9 +29,18 @@ extension AppModel {
         case "select_element":
             var path: [UInt32]?
             if let sel = params["selector"] as? String {
-                let found: [LayerInfo]?? = await onStudio(d) { try? $0.layers(frame: frame) }
-                let layers: [LayerInfo] = (found ?? nil) ?? []
-                path = layers.first { selectorMatches(sel, $0) }?.path
+                // A frame that is still loading has no elements yet (or the ones of the page before): look again
+                // until every frame has loaded, then once more, instead of answering from half a page.
+                var tries = 0
+                while true {
+                    let loading = d.status != d.url
+                    let found: [LayerInfo]?? = await onStudio(d) { try? $0.layers(frame: frame) }
+                    let layers: [LayerInfo] = (found ?? nil) ?? []
+                    path = layers.first { selectorMatches(sel, $0) }?.path
+                    if path != nil || (!loading && tries >= 1) || tries >= 100 { break }
+                    tries += 1
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
                 if path == nil { return bad("No element matches \(sel) in this frame.") }
             } else if let x = (params["x"] as? NSNumber)?.doubleValue, let y = (params["y"] as? NSNumber)?.doubleValue {
                 let hit = await onStudio(d) { $0.hitTest(frame: frame, x: x, y: y) }
