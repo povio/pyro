@@ -178,7 +178,7 @@ final class InputTestRun {
         func global(_ r: CGRect, _ fx: CGFloat, _ fy: CGFloat) -> CGPoint {
             main {
                 let w = NSApp.windows.first!
-                let content = w.contentLayoutRect
+                let content = w.contentView?.frame ?? w.contentLayoutRect   // the hosting view spans the window now (no title bar row)
                 let inWindow = CGPoint(x: content.minX + r.minX + r.width * fx, y: content.maxY - (r.minY + r.height * fy))
                 let s = w.convertPoint(toScreen: inWindow)
                 return CGPoint(x: s.x, y: (NSScreen.screens.first?.frame.height ?? 0) - s.y)
