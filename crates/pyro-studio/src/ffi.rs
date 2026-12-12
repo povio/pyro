@@ -616,6 +616,15 @@ impl Studio {
         self.edit(intents, coalesce)
     }
 
+    /// Applies one structural gesture (insert, move, wrap, delete…) written as a `PathOp` in
+    /// JSON: element paths in `frame` become targets with the sources the inspector found.
+    pub fn edit_structure(&self, frame: u32, op_json: String) -> Result<EditResult, StudioError> {
+        let op: crate::structure::PathOp = serde_json::from_str(&op_json).map_err(|e| err(e.to_string()))?;
+        let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let intent = crate::structure::intent_from_op(&self.engine, frame, &op, &sources).map_err(err)?;
+        self.edit(vec![intent], false)
+    }
+
     pub fn edit_undo(&self) -> Result<EditResult, StudioError> {
         let mut s = self.session();
         let r = s.undo(&self.engine).map_err(err)?;
@@ -669,6 +678,7 @@ impl Studio {
                     EditIntent::SetText { .. } => "text",
                     EditIntent::SetAttribute { .. } => "attribute",
                     EditIntent::SetToken { .. } => "token",
+                    _ => "structure",
                 };
                 let source = c.intent.target().and_then(|t| t.source.as_ref());
                 ChangeInfo {
