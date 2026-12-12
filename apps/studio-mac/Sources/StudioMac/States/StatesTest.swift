@@ -55,7 +55,8 @@ enum StatesTestServer {
                     let req = String(decoding: buf[0..<max(0, n)], as: UTF8.self)
                     let path = req.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
                     let isApi = path.hasPrefix("/api/items")
-                    let body = isApi ? #"[{"name":"Panda"},{"name":"Red panda"}]"# : page
+                    let isBare = path.hasPrefix("/bare")
+                    let body = isApi ? #"[{"name":"Panda"},{"name":"Red panda"}]"# : (isBare ? "<!doctype html><title>Bare</title><h1>Bare page</h1>" : page)
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: \(isApi ? "application/json" : "text/html; charset=utf-8")\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n"
                     let out = Array((head + body).utf8)
                     _ = out.withUnsafeBufferPointer { write(c, $0.baseAddress, $0.count) }
@@ -116,6 +117,18 @@ final class StatesTestRun {
             Thread.sleep(forTimeInterval: 0.1)
             let h = hash(frame)
             if h == last { stable += 1; if stable >= 4 { return h } } else { stable = 0; last = h }
+        }
+        return last
+    }
+
+    /// The hashes of `frames` once none of them has changed for 400 ms (one wait for all, not one per frame).
+    func settledAll(_ frames: [UInt32]) -> [UInt32: UInt64] {
+        var last = Dictionary(uniqueKeysWithValues: frames.map { ($0, hash($0)) })
+        var stable = 0
+        for _ in 0..<80 {
+            Thread.sleep(forTimeInterval: 0.1)
+            let now = Dictionary(uniqueKeysWithValues: frames.map { ($0, hash($0)) })
+            if now == last { stable += 1; if stable >= 4 { return now } } else { stable = 0; last = now }
         }
         return last
     }
@@ -222,6 +235,9 @@ final class StatesTestRun {
         let resetHash = settled(target.id)
         step("Reset to state: count 0, pixels equal the ones after open", resetHash == before && eval(target.id, "document.getElementById('q').value") == "\"\"", "reset → pixels \(tPixels > 0 ? ms(tReset, tPixels) : "never") (the stability check adds its own 0.5 s: settled at \(ms(tReset, CACurrentMediaTime())))")
 
+        // 4b. Select, inspect and edit on State frames, through the same model calls as Live frames.
+        statesEditPhase(target: target, desktop: desktop, slots: slots)
+
         // 5. Editing the base reloads the frames of derived States.
         let derived = desktop[3]
         let tEdit = CACurrentMediaTime()
@@ -254,7 +270,7 @@ final class StatesTestRun {
             defer { c2.detach() }
             return (c2.pages.count, c2.pages.first?.rows ?? [], c2.activePage)
         }
-        step("reopened model restores the page layout", again.0 == 1 && again.1 == ids && again.2 == "matrix", "\(again)")
+        step("reopened model restores the page layout", again.0 == 1 && again.1 == ids + ["bare"] && again.2 == "matrix", "\(again)")
 
         step("app URL was handed to the States", main { c.server?.appUrl == app || c.core != nil })
         print("statestest: \(failures == 0 ? "ALL PASS" : "\(failures) FAILED") in \(ms(t0, CACurrentMediaTime()))")
@@ -264,6 +280,126 @@ final class StatesTestRun {
         Thread.sleep(forTimeInterval: 1.0)
         main { c.shutdown() }
         exit(failures == 0 ? 0 : 1)
+    }
+
+    func center(_ frame: UInt32, _ css: String) -> CGPoint {
+        let raw = eval(frame, "(() => { const r = document.querySelector('\(css)').getBoundingClientRect(); return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]) })()")
+        let inner = (try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed)) as? String ?? "[0,0]"
+        let a = (try? JSONSerialization.jsonObject(with: Data(inner.utf8)) as? [Double]) ?? [0, 0]
+        return CGPoint(x: a[0], y: a[1])
+    }
+
+    func evalAny(_ frame: UInt32, _ js: String) -> String {
+        if frame >= 1000 { return eval(frame, js) }
+        return (try? model.studio?.eval(frame: frame, source: js)) ?? "?"
+    }
+
+    func statesEditPhase(target: FrameSlot, desktop: [FrameSlot], slots stateSlots: [FrameSlot]) {
+        // A State whose page has no #st: the edit is reported skipped there.
+        _ = make("Bare", base: nil) { $0.set(["route"], "/bare") }
+        main { c.editPage { $0.rows.append("bare") } }
+        let bare = wait(60) { c.stateSlots.filter { $0.state == "bare" }.allSatisfy { c.firstPixels[$0.id] != nil } && c.stateSlots.count == 15 }
+        step("a State without the element is on the page", bare, "\(main { c.stateSlots.count }) State frames")
+        let state = main { c.stateSlots }
+        let live = main { model.slots }
+        let all = live + state
+        let withEl = all.filter { !($0.state == "bare") }
+        Thread.sleep(forTimeInterval: 1.0)
+        let start = settledAll(all.map(\.id))
+
+        // Select by hit-test on a State frame; the inspector fills.
+        main { model.mode = .select }
+        let p = center(target.id, "#st")
+        main { model.select(frame: target.id, at: p) }
+        let selected = wait(10) { model.selectedPaths.count == 1 && model.inspection != nil && model.selectionFrame == target.id }
+        step("State frame: select by hit-test", selected, "path \(main { model.selectedPaths })")
+        let insp = main { model.inspection }
+        step("State frame: inspector has box model, a computed value and a matched rule", (insp?.borderBox.width ?? 0) > 100 && insp?.computed.first { $0.name == "background-color" } != nil && (insp?.rules.contains { $0.selector.contains("#st") } ?? false), "box \(insp.map { "\($0.borderBox.width)x\($0.borderBox.height)" } ?? "none"), \(insp?.rules.count ?? 0) rules, bg \(insp?.computed.first { $0.name == "background-color" }?.value ?? "-")")
+
+        // A style edit lands in every frame that has the element: 3 Live + 12 State; 3 Bare skip it.
+        main { model.editStyle("background-color", "rgb(255, 0, 0)", coalesce: false) }
+        let edited = wait(15) { model.editInfo.changes == 1 }
+        Thread.sleep(forTimeInterval: 1.0)
+        let bgs = withEl.map { evalAny($0.id, "getComputedStyle(document.getElementById('st')).backgroundColor") }
+        let (applied, missing) = main { (model.editInfo.applied, model.editInfo.missing) }
+        step("style edit lands in every Live and State frame that has the element", edited && Set(bgs) == ["\"rgb(255, 0, 0)\""], "\(withEl.count) frames, \(Set(bgs))")
+        step("a State without the element is reported skipped", applied == withEl.count && missing == 3, "applied \(applied), missing \(missing)")
+        let nowH = settledAll(withEl.map(\.id))
+        let changedPx = withEl.filter { nowH[$0.id] != start[$0.id] }.count
+        step("pixels changed in those frames", changedPx == withEl.count, "\(changedPx) of \(withEl.count)")
+
+        // Before / After / Split.
+        main { model.setViewMode(.before) }
+        Thread.sleep(forTimeInterval: 1.2)
+        let beforeH = settledAll(all.map(\.id))
+        let beforeOK = all.allSatisfy { beforeH[$0.id] == start[$0.id] }
+        step("Before shows every frame as it started (Live and State)", beforeOK)
+        main { model.setViewMode(.split) }
+        Thread.sleep(forTimeInterval: 1.2)
+        let held = (main { model.studio?.editBefore() }) ?? []
+        step("Split has the before pixels of both kinds", held.filter { $0.frame >= 1000 }.count == state.count && held.filter { $0.frame < 1000 }.count == live.count && held.allSatisfy { $0.surface != 0 }, "\(held.count) held")
+        main { model.canvas?.snapshot(to: "/tmp/statestest-split.png") }
+        main { model.setViewMode(.after) }
+        Thread.sleep(forTimeInterval: 1.0)
+
+        // Undo returns every frame to its start pixels.
+        main { model.editUndo() }
+        _ = wait(15) { model.editInfo.changes == 0 }
+        Thread.sleep(forTimeInterval: 1.0)
+        let undoH = settledAll(all.map(\.id))
+        step("undo returns every frame to its start pixels", all.allSatisfy { undoH[$0.id] == start[$0.id] })
+
+        // Reset to state keeps the pending override.
+        main { model.editStyle("background-color", "rgb(0, 0, 255)", coalesce: false) }
+        _ = wait(15) { model.editInfo.changes == 1 }
+        Thread.sleep(forTimeInterval: 0.8)
+        main { c.reset(target.id) }
+        var back = false
+        let end = Date().addingTimeInterval(15)
+        while Date() < end {
+            if eval(target.id, "getComputedStyle(document.getElementById('st')).backgroundColor") == "\"rgb(0, 0, 255)\"" { back = true; break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        step("Reset to state + edit_maintain keeps the pending override", back && main { model.editInfo.changes } == 1)
+        main { c.leftTab = "layers"; model.canvas?.fitAll(page: true) }
+        Thread.sleep(forTimeInterval: 0.8)
+        main { model.canvas?.snapshot(to: "/tmp/statestest-state-selected.png") }
+
+        // Reset to state on every State frame at once, with the edit pending and the selection on:
+        // each comes back with the override (the registry's fresh list, `edit_maintain`, the 100 ms
+        // paint wait and the frames' own locks all at work together).
+        let withEdit = state.filter { $0.state != "bare" }
+        for round in 0..<2 {
+            main { for f in state { c.reset(f.id) } }
+            var ok = false
+            let until = Date().addingTimeInterval(40)
+            while Date() < until && !ok {
+                ok = withEdit.allSatisfy { eval($0.id, "getComputedStyle(document.getElementById('st')).backgroundColor") == "\"rgb(0, 0, 255)\"" }
+                if !ok { Thread.sleep(forTimeInterval: 0.2) }
+            }
+            step("Reset to state on all \(state.count) State frames at once (round \(round + 1)): every override comes back", ok && main { model.editInfo.changes } == 1)
+        }
+        // Structural move by drag on a State frame (a preview): #b goes before #st.
+        main { model.clearSelection() }
+        let b = center(target.id, "#b"), st = center(target.id, "#st")
+        let pathB = (try? JSONSerialization.jsonObject(with: Data(((try? model.studio?.eval(frame: target.id, source: "JSON.stringify((()=>{const p=[];let n=document.getElementById('b');while(n.parentElement){p.unshift([...n.parentElement.children].indexOf(n));n=n.parentElement}return p})())")) ?? "\"[]\"").utf8), options: .fragmentsAllowed)).flatMap { $0 as? String }.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [Int] }.map { $0.map(UInt32.init) } ?? []
+        _ = b
+        var dragged = false
+        main { model.beginDrag(frame: target.id, source: .element(pathB)) { dragged = true } }
+        _ = wait(10) { dragged && (model.drag?.ready ?? false) }
+        main { model.dragMove(frame: target.id, at: CGPoint(x: st.x, y: st.y - 4)) }
+        let tgt = main { model.drag?.target }
+        step("drag over a State frame finds a drop target", tgt != nil, "\(tgt.map { "parent \($0.parent) index \($0.index) \($0.layout)" } ?? "none")")
+        var result: Result<EditResult, Error>?
+        var doneFlag = false
+        main { model.endDrag(commit: true) { result = $0; doneFlag = true } }
+        _ = wait(10) { doneFlag }
+        Thread.sleep(forTimeInterval: 1.0)
+        let order = withEl.map { evalAny($0.id, "document.body.children[1].id") }
+        step("a structural move by drag applies to every frame with the element", (try? result?.get()) != nil && Set(order) == ["\"b\""], "\(Set(order))")
+        step("the move is in the pending changes (Save writes it from there)", main { model.pending.contains { $0.kind == "structure" } })
+        main { model.editClearAll() }
+        Thread.sleep(forTimeInterval: 1.0)
     }
 
     func waitForText(_ frame: UInt32, _ text: String, _ seconds: Double) -> Bool {
