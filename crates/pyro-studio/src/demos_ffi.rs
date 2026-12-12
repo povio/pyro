@@ -392,6 +392,13 @@ impl Demos {
         *self.states.lock().unwrap() = Some(states);
     }
 
+    /// The app changed under the headless States (HMR, a new commit): the next check, export, render or record builds the States again.
+    pub fn app_changed(&self) {
+        if let Some(c) = self.headless.lock().unwrap().as_ref() {
+            c.bump_generation();
+        }
+    }
+
     /// The running app the headless States load (check, export, render, record).
     pub fn set_app_url(&self, url: Option<String>) {
         *self.app_url.lock().unwrap() = url;

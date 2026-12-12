@@ -138,9 +138,10 @@ final class DemoTestRun: StatesTestRun {
         let rec = ui { d.recorded }
         step("record a motion clip", rec.map { $0.frames > 0 && FileManager.default.fileExists(atPath: $0.file) } == true, rec.map { "\($0.frames) frames \($0.width)x\($0.height) \($0.encoder)" } ?? "none")
         // Rename the focused button: the demo goes stale.
-        E2eTestServer.renamed = true
-        try? "<button id=add>Create</button>\n".write(toFile: dir + "/app.html", atomically: true, encoding: .utf8)
-        _ = shell(dir, ["commit", "-q", "-am", "Say Create on the button"])
+        E2eTestServer.labelOverride = "Add panda"
+        try? "<button id=add>Add panda</button>\n".write(toFile: dir + "/app.html", atomically: true, encoding: .utf8)
+        _ = shell(dir, ["commit", "-q", "-am", "Say Add panda on the button"])
+        ui { d.core.appChanged() }
         sync { await self.d.runCheck() }
         step("after the rename: check says stale with a reason", ui { d.check?.stale } == true && !(ui { d.check?.reasons } ?? []).isEmpty && ui { d.rows.first?.status } == "stale", (ui { d.check?.reasons } ?? []).joined(separator: "; "))
         let st = status()
