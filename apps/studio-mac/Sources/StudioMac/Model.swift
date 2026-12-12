@@ -91,6 +91,8 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     private var pendingLoads: [UInt32: Int] = [:]
     private var loadedCount: Int { slots.filter { (pendingLoads[$0.id] ?? 0) == 0 }.count }
     private let selftest: Bool
+    var editT0: UInt64 = 0
+    var traceRows: [[UInt64]] = []
     @Published var needsInput = false
     // Edit session state (see Design/EditModel.swift).
     @Published var panelTab: PanelTab = .design
@@ -164,6 +166,9 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     static weak var active: StudioModel?
     /// Self-test: each frame's updates in order, F a full repaint and t a dirty tile.
     var seq: [UInt32: String] = [:]
+    private let pendingFramesLock = NSLock()
+    private var pendingFrames: [(FrameInfo, IOSurfaceRef, UInt64)] = []
+    private var pendingScheduled = false
     private(set) var url: String
 
     convenience init(arguments: [String]) {
@@ -285,8 +290,37 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         guard let raw = UnsafeRawPointer(bitPattern: UInt(info.surface)) else { return }
         // Retained here: the core reuses its surfaces a few frames later.
         let surface = Unmanaged<IOSurfaceRef>.fromOpaque(raw).takeUnretainedValue()
+        let arrived = traceNowNs()
+        // One main-thread hop for every frame that is waiting: a block per frame let the main run loop do its
+        // SwiftUI and Core Animation work between frames, and the last frame of an edit reached the layer
+        // 8-15 ms after the first (measured with --selftest's stage table).
+        pendingFramesLock.lock()
+        pendingFrames.append((info, surface, arrived))
+        pendingFramesLock.unlock()
+    }
+
+    /// The core delivered every frame of a render pass (browser thread).
+    func framesDone() {
+        pendingFramesLock.lock()
+        let schedule = !pendingScheduled && !pendingFrames.isEmpty
+        if schedule { pendingScheduled = true }
+        pendingFramesLock.unlock()
+        guard schedule else { return }
         DispatchQueue.main.async { [self] in
-            canvas?.show(frame: info.frame, surface: surface)
+            pendingFramesLock.lock()
+            let batch = pendingFrames
+            pendingFrames = []
+            pendingScheduled = false
+            pendingFramesLock.unlock()
+            let mainStart = traceNowNs()
+            // The pixels first, then the bookkeeping the interface observes.
+            for (info, surface, _) in batch { canvas?.show(frame: info.frame, surface: surface) }
+            for (info, surface, arrived) in batch { deliver(info: info, surface: surface, arrived: arrived, mainStart: mainStart) }
+        }
+    }
+
+    private func deliver(info: FrameInfo, surface: IOSurfaceRef, arrived: UInt64, mainStart: UInt64) {
+        do {
             frameSize[info.frame] = CGSize(width: CGFloat(info.width), height: CGFloat(info.height))
             if states.isStateFrame(info.frame) {
                 lastSurface[info.frame] = surface
@@ -308,6 +342,10 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 let ms = (CACurrentMediaTime() - start) * 1000
                 editStart = nil
                 editMs = ms
+                if selftest, editT0 != 0 {
+                    let m = traceMarks()
+                    traceRows.append(m + [editT0, arrived, mainStart, traceNowNs()])
+                }
                 editSamples.append(ms)
                 if editSamples.count > 200 { editSamples.removeFirst() }
             }
@@ -462,6 +500,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         let ids = slots.map(\.id)
         let paths = selectedPaths
         editStart = CACurrentMediaTime()
+        editT0 = traceNowNs()
         editPending = Set(ids)
         commands.async {
             for path in paths { _ = studio.setStyle(frames: ids, path: path, property: property, value: value) }
@@ -517,6 +556,31 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
         }
     }
 
+    /// Per-stage p50 over the edits: where the milliseconds between the Swift call and the pixels on the main thread go.
+    private func printStageTable() {
+        // Row layout: the core's marks (see engine::trace), then t0, listener arrival of the last frame, main-thread start, main-thread done.
+        let names = ["Swift call -> FFI (commands queue hop)", "FFI -> browser thread dequeues the command", "edit script runs", "reply -> render pass starts",
+                     "paint (every frame)", "raster threads (wait)", "first sink -> last sink done (surface copy + listener)", "last frame: listener -> main thread starts", "main thread: show + stats + selection"]
+        func d(_ r: [UInt64], _ a: Int, _ b: Int) -> Double { r[b] >= r[a] ? Double(r[b] - r[a]) / 1e6 : 0 }
+        let n = 10   // marks count
+        var cols = [[Double]](repeating: [], count: names.count + 1)
+        for r in traceRows where r.count >= n + 4 {
+            let t0 = r[n], arrived = r[n + 1], ms = r[n + 2], done = r[n + 3]
+            let vals: [Double] = [
+                r[0] >= t0 ? Double(r[0] - t0) / 1e6 : 0,
+                d(r, 0, 1), d(r, 1, 2), d(r, 2, 4), d(r, 4, 5), d(r, 5, 6), d(r, 7, 8),
+                ms >= arrived ? Double(ms - arrived) / 1e6 : 0,
+                done >= ms ? Double(done - ms) / 1e6 : 0,
+                Double(done - t0) / 1e6,
+            ]
+            for (i, v) in vals.enumerated() { cols[i].append(v) }
+        }
+        func p50(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.sorted()[a.count / 2] }
+        print("selftest: per-stage p50 over \(cols[0].count) edits (ms)")
+        for (i, name) in names.enumerated() { print(String(format: "selftest:   %6.2f  %@", p50(cols[i]), name)) }
+        print(String(format: "selftest:   %6.2f  total (last frame on the main thread)", p50(cols[names.count])))
+    }
+
     private func step(_ i: Int) {
         let colors = ["rgb(220, 31, 38)", "rgb(20, 110, 220)", "rgb(16, 150, 90)", "rgb(240, 170, 0)"]
         if i == 30 {
@@ -525,6 +589,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 print("selftest: no edit reached the pixels of all frames")
                 exit(1)
             }
+            printStageTable()
             print(String(format: "selftest: style edit -> all %d frames on the main thread: n=%d p50 %.1f ms  p95 %.1f ms  max %.1f ms", slots.count, v.count, v[v.count / 2], v[min(v.count - 1, v.count * 95 / 100)], v[v.count - 1]))
             for s in slots {
                 if let st = stats[s.id] {

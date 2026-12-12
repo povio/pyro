@@ -44,6 +44,7 @@ impl FrameListener for Listener {
     fn frame(&self, _: FrameInfo) {
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
+    fn frames_done(&self) {}
     fn loaded(&self, _: u32, ok: bool) {
         if ok {
             self.loaded.fetch_add(1, Ordering::Relaxed);

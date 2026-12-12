@@ -24,6 +24,51 @@ use pyro_webapi::PageDom;
 
 pub type FrameId = u32;
 
+/// Stage timestamps of the latest edit (nanoseconds on the monotonic clock the app also reads
+/// through [`trace::now_ns`]), for `--selftest`'s per-stage table. A few relaxed atomic stores.
+pub mod trace {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub const STAGES: usize = 10;
+    pub const FFI_ENTER: usize = 0;
+    pub const DEQUEUED: usize = 1;
+    pub const SCRIPT_DONE: usize = 2;
+    pub const FFI_RETURN: usize = 3;
+    pub const RENDER_START: usize = 4;
+    pub const PAINT_DONE: usize = 5;
+    pub const RASTER_DONE: usize = 6;
+    pub const SINK_START: usize = 7;
+    pub const SINK_DONE: usize = 8;
+    static MARKS: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+    }
+
+    /// Nanoseconds on `CLOCK_UPTIME_RAW`, the clock `CACurrentMediaTime` reads.
+    pub fn now_ns() -> u64 {
+        // SAFETY: a plain libc call.
+        unsafe { clock_gettime_nsec_np(8) }
+    }
+    pub fn mark(stage: usize) {
+        MARKS[stage].store(now_ns(), Ordering::Relaxed);
+    }
+    /// Keeps the latest of a stage that happens once per frame.
+    pub fn mark_max(stage: usize) {
+        MARKS[stage].fetch_max(now_ns(), Ordering::Relaxed);
+    }
+    /// Keeps the first mark of a stage since the last edit command was taken.
+    pub fn mark_first(stage: usize) {
+        // After the command was taken (the stage's own earlier marks are older than that).
+        let after = MARKS[DEQUEUED].load(Ordering::Relaxed);
+        if MARKS[stage].load(Ordering::Relaxed) < after {
+            mark(stage);
+        }
+    }
+    pub fn marks() -> Vec<u64> {
+        MARKS.iter().map(|m| m.load(Ordering::Relaxed)).collect()
+    }
+}
+
 /// The browser thread's stack, as `pyro serve` gives its browser threads.
 const STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Longest the loop runs before looking for frames to render.
@@ -63,6 +108,10 @@ pub trait Sink: Send + 'static {
     /// On the browser thread: copy what you need, `rgba` is reused for the next frame.
     fn frame(&self, update: &FrameUpdate, rgba: &[u8]);
     fn loaded(&self, frame: FrameId, ok: bool);
+    /// A render pass starts: the frames it delivers are one batch.
+    fn pass_begin(&self) {}
+    /// The pass delivered every frame it had.
+    fn pass_end(&self) {}
 }
 
 /// What a frame's renders were so far: how often a dirty tile was enough.
@@ -460,6 +509,7 @@ impl State {
                 let _ = reply.send(rect);
             }
             Cmd::SetStyle { frames, path, property, value, reply } => {
+                trace::mark(trace::DEQUEUED);
                 let source = set_style_script(&path, &property, &value);
                 let mut n = 0;
                 for id in frames {
@@ -468,6 +518,7 @@ impl State {
                         self.caused(id);
                     }
                 }
+                trace::mark(trace::SCRIPT_DONE);
                 let _ = reply.send(n);
             }
             Cmd::Eval(id, source, reply) => {
@@ -622,6 +673,7 @@ impl State {
     /// the same time, each on its frame's thread, so that an edit of every frame costs the
     /// slowest frame, not their sum.
     fn render(&mut self) {
+        trace::mark_first(trace::RENDER_START);
         let mut jobs: Vec<Job> = Vec::new();
         for i in 0..self.frames.len() {
             let page = self.frames[i].page;
@@ -648,6 +700,7 @@ impl State {
             let t0 = Instant::now();
             let paint = pyro_layout::paint_viewport_capture(&dom.dom.borrow(), &dom.layout(), None, &visited, dom.document_now_ms());
             let paint_ms = ms(t0);
+            trace::mark_max(trace::PAINT_DONE);
             let now = look(&dom);
             match paint {
                 // No layout yet.
@@ -666,6 +719,10 @@ impl State {
             if let Some(paint) = job.paint.take() {
                 job.sent = self.frames[job.index].raster.tx.send(paint).is_ok();
             }
+        }
+        let any = !jobs.is_empty();
+        if any {
+            self.sink.pass_begin();
         }
         for job in jobs {
             let f = &mut self.frames[job.index];
@@ -690,9 +747,15 @@ impl State {
                 raster_ms,
                 since_cause_ms: f.cause.take().map(ms),
             };
+            trace::mark_max(trace::RASTER_DONE);
+            trace::mark_first(trace::SINK_START);
             self.stats.record(&update);
             self.sink.frame(&update, &image.data);
+            trace::mark_max(trace::SINK_DONE);
             let _ = f.raster.recycle.send(image.data);
+        }
+        if any {
+            self.sink.pass_end();
         }
     }
 }

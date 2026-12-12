@@ -209,6 +209,8 @@ pub enum MouseEvent {
 pub trait FrameListener: Send + Sync {
     fn frame(&self, info: FrameInfo);
     fn loaded(&self, frame: u32, ok: bool);
+    /// Every `frame` call since the last `frames_done` belongs together (one render pass): show them in one go.
+    fn frames_done(&self);
 }
 
 /// Surfaces a frame's pixels rotate through, so the one on screen is not written to.
@@ -219,11 +221,13 @@ pub(crate) struct Surfaces {
     pools: Mutex<HashMap<FrameId, (Vec<Surface>, usize)>>,
     /// Each frame's pixels from before the session's first edit (Split draws them).
     held: Mutex<HashMap<FrameId, Surface>>,
+    /// Inside an engine render pass: `frames_done` waits for its end.
+    in_pass: std::sync::atomic::AtomicBool,
 }
 
 impl Surfaces {
     pub(crate) fn new(listener: Arc<dyn FrameListener>) -> Arc<Surfaces> {
-        Arc::new(Surfaces { listener, pools: Mutex::new(HashMap::new()), held: Mutex::new(HashMap::new()) })
+        Arc::new(Surfaces { listener, pools: Mutex::new(HashMap::new()), held: Mutex::new(HashMap::new()), in_pass: std::sync::atomic::AtomicBool::new(false) })
     }
 
     /// Keeps the surface `frame` shows now as its "before" picture: it leaves the rotation, so
@@ -261,6 +265,13 @@ impl Sink for SinkOf {
     }
     fn loaded(&self, frame: FrameId, ok: bool) {
         self.0.loaded(frame, ok);
+    }
+    fn pass_begin(&self) {
+        self.0.in_pass.store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn pass_end(&self) {
+        self.0.in_pass.store(false, std::sync::atomic::Ordering::Release);
+        self.0.listener.frames_done();
     }
 }
 
@@ -301,6 +312,9 @@ impl Sink for Surfaces {
             copy_ms,
             since_cause_ms: u.since_cause_ms.map(|ms| ms + copy_ms),
         });
+        if !self.in_pass.load(std::sync::atomic::Ordering::Acquire) {
+            self.listener.frames_done();
+        }
     }
 
     fn loaded(&self, frame: FrameId, ok: bool) {
@@ -516,10 +530,12 @@ impl Studio {
 
     /// Sets an inline style on the element `path` names in each of `frames`; how many had it.
     pub fn set_style(&self, frames: Vec<u32>, path: Vec<u32>, property: String, value: String) -> u32 {
+        engine::trace::mark(engine::trace::FFI_ENTER);
         let source = engine::set_style_script(&path, &property, &value);
         let (remote, live): (Vec<u32>, Vec<u32>) = frames.into_iter().partition(|f| self.host.remotes.contains(*f));
         let mut n = if live.is_empty() { 0 } else { self.host.engine.set_style(live, path, property, value) };
         n += self.host.eval_many(remote, source).into_iter().filter(|r| r.as_deref() == Ok("1")).count() as u32;
+        engine::trace::mark(engine::trace::FFI_RETURN);
         n
     }
 
@@ -1046,4 +1062,16 @@ impl Studio {
 #[uniffi::export]
 pub fn detect_stack_summary(root: String) -> String {
     crate::writeback::detect::detect(std::path::Path::new(&root)).summary()
+}
+
+/// Nanoseconds on the monotonic clock `CACurrentMediaTime` reads (the selftest's stage table).
+#[uniffi::export]
+pub fn trace_now_ns() -> u64 {
+    engine::trace::now_ns()
+}
+
+/// The core's stage timestamps of the latest edit (see `engine::trace`).
+#[uniffi::export]
+pub fn trace_marks() -> Vec<u64> {
+    engine::trace::marks()
 }
