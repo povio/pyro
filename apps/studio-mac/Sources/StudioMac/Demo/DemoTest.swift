@@ -144,6 +144,12 @@ final class DemoTestRun: StatesTestRun {
         ui { d.core.appChanged() }
         sync { await self.d.runCheck() }
         step("after the rename: check says stale and the reason is the rename", ui { d.check?.stale } == true && (ui { d.check?.reasons } ?? []).contains { $0.contains("renamed") } && ui { d.rows.first?.status } == "stale", (ui { d.check?.reasons } ?? []).joined(separator: "; "))
+        ui { d.stepIndex = 1; d.ensureStage() }
+        _ = waitUI(60) { d.stageFrame.map { model.lastSurface[$0] != nil } ?? false }
+        Thread.sleep(forTimeInterval: 1.5)
+        ui { renderOffscreen(DemoMode(m: self.d), size: CGSize(width: 1500, height: 860), to: shots + "/demo-stale.png") }
+        print("screenshot: \(shots)/demo-stale.png")
+        ui { d.closeStage() }
         let st = status()
         step("the demo file is an unsaved change of the workspace", st.contains(".pyro-studio/demos/Onboarding/add-a-panda.json"), st.split(separator: "\n").prefix(4).joined(separator: ", "))
         step("Cmd K context names the demo and step", ui { d.stepIndex = 1; return d.contextLine.contains("add-a-panda") && d.contextLine.contains("Open the dialog") }, ui { d.contextLine })

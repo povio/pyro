@@ -76,6 +76,9 @@ struct ShellTest {
             let ok = await wait("running") { model.current?.devServer.status == .running }
             guard ok, let url = model.current?.devServer.url else { return "status \(String(describing: model.current?.devServer.status)) \(model.current?.devServer.message ?? "")" }
             let body = try await offMain { try String(contentsOf: URL(string: url)!, encoding: .utf8) }
+            if let w2 = model.current, let shot = screenshot {
+                renderOffscreen(DevPopover(model: model, ws: w2).padding(8), size: CGSize(width: 420, height: 360), to: shot + "/dev-popover.png")
+            }
             return body.contains("Hello from the shell test") ? nil : "\(url) did not serve the file"
         }
         await step("design canvas loads the workspace's server") {
@@ -83,11 +86,9 @@ struct ShellTest {
             guard await wait("loaded", seconds: 30, { d.status == d.url }) else { return "canvas status: \(d.status)" }
             if let shot = screenshot {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                NSApp.windows.first?.makeKeyAndOrderFront(nil)
                 model.drawerOpen = true
                 try? await Task.sleep(nanoseconds: 800_000_000)
-                if let n = NSApp.windows.first(where: { $0.isVisible })?.windowNumber { _ = shell("/usr/sbin/screencapture", ["-x", "-o", "-l", String(n), shot]) }
-                print("screenshot: \(shot)")
+                renderShell(model, to: shot + "/design-with-drawer.png", size: CGSize(width: 1500, height: 860))
                 model.drawerOpen = false
             }
             return d.url == model.current?.devServer.url ? nil : "canvas on \(d.url)"
@@ -114,6 +115,7 @@ struct ShellTest {
             guard remote.contains("pyro-studio-review") else { return "the review branch was not pushed to origin (body: \(withImages.prefix(120)))" }
             // And the whole path: Share sends the summary as the pull request's description.
             if let now = model.ws(wid, in: pid), !now.changedFiles.isEmpty { _ = try await model.doSave(now, message: nil) }
+            if let shot = screenshot { model.dialog = .share(w); try? await Task.sleep(nanoseconds: 500_000_000); renderShell(model, to: shot + "/share-sheet.png"); model.dialog = nil }
             let pr: PullRequest
             do { pr = try await model.doShare(w, title: "Shell share", body: body, draft: false) } catch { return "\(error); gh calls: " + ((try? String(contentsOfFile: bin + "/gh.log", encoding: .utf8)) ?? "none") }
             let args = (try? String(contentsOfFile: bin + "/gh.args", encoding: .utf8)) ?? ""
@@ -129,6 +131,11 @@ struct ShellTest {
             await model.reload(pid)
             guard v.kind == .variant, v.parent == wid else { return "variant \(v.kind) parent \(v.parent ?? "none")" }
             guard StartWorkDialog.parentChoices(model.list).contains(where: { $0.id == v.id }) else { return "a variant is not offered as a parent" }
+            if let shot = screenshot {
+                renderOffscreen(Switcher(model: model, close: {}).padding(8), size: CGSize(width: 460, height: 420), to: shot + "/switcher-variant.png")
+                model.dialog = .conflicts(v, [Conflict(path: "src/pricing.tsx", kind: .bothChanged, description: "Both main and this workspace changed src/pricing.tsx in the same place.", places: 2), Conflict(path: "public/logo.svg", kind: .deletedByThem, description: "main deleted public/logo.svg and this workspace changed it.", places: 0)], fromBase: true)
+                renderShell(model, to: shot + "/conflict-two-files.png")
+            }
             model.dialog = .startWork(carryBase: false)
             renderOffscreen(StartWorkDialog(model: model, carryBase: false, title: "Try a bolder hero", parent: wid), size: CGSize(width: 560, height: 560), to: "\(screenshot ?? NSTemporaryDirectory())/start-work-sheet.png")
             model.dialog = nil
@@ -140,6 +147,7 @@ struct ShellTest {
             try "<h1>edited again</h1>".write(toFile: wsPath + "/index.html", atomically: true, encoding: .utf8)
             await model.reload(pid)
             guard let w = model.current else { return "no workspace" }
+            if let shot = screenshot { model.dialog = .unsavedPark(w, count: 1); try? await Task.sleep(nanoseconds: 400_000_000); renderShell(model, to: shot + "/unsaved-park.png"); model.dialog = nil }
             do { try await model.doPark(w, .ask); return "park went through with unsaved changes" }
             catch WorkspaceError.UnsavedChanges(_, let n) { return n >= 1 ? nil : "count \(n)" }
         }
@@ -147,6 +155,7 @@ struct ShellTest {
             guard let w = model.current else { return "no workspace" }
             try await model.doPark(w, .save)
             let now = model.ws(wid, in: pid)
+            if let shot = screenshot { renderOffscreen(Switcher(model: model, close: {}).padding(8), size: CGSize(width: 460, height: 420), to: shot + "/switcher-parked.png") }
             return now?.status == .parked && now?.devServer.status == .stopped ? nil : "status \(String(describing: now?.status)), server \(String(describing: now?.devServer.status))"
         }
         await step("resume") {

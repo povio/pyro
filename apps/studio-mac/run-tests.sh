@@ -81,7 +81,7 @@ args_for() {
   case "$1" in
     selftest|inspecttest|edittest) echo "--$1 $DEV_URL" ;;
     shelltest) mkrepo "$RUN/shell" && echo "--shelltest $RUN/shell/repo --data-dir $RUN/shell/data --screenshot $STUDIO_SHOTS/shell" ;;
-    assistanttest) mkrepo "$RUN/assistant" && echo "--assistanttest $RUN/assistant/repo --data-dir $RUN/assistant/data" ;;
+    assistanttest) mkrepo "$RUN/assistant" && echo "--assistanttest $RUN/assistant/repo --data-dir $RUN/assistant/data --screenshot $STUDIO_SHOTS/assistant" ;;
     writetest) echo "--writetest $RUN/wt-app" ;;
     structuretest) echo "--structuretest $RUN/st-app" ;;
     statestest) echo "--statestest $RUN/states" ;;
@@ -92,7 +92,7 @@ args_for() {
     localbuildtest) mkrepo "$RUN/localbuild" && echo "--localbuildtest $RUN/localbuild/repo --data-dir $RUN/localbuild/data --screenshot $STUDIO_SHOTS/localbuild" ;;
     boardstest) echo "--boardstest $RUN/boards --screenshot $STUDIO_SHOTS/boards" ;;
     tourtest) mkrepo "$RUN/tour" && echo "--tourtest $RUN/tour/repo --data-dir $RUN/tour/data --screenshot $STUDIO_SHOTS/tour" ;;
-    backendtest) echo "--backendtest $RUN/backend" ;;
+    backendtest) echo "--backendtest $RUN/backend --screenshot $STUDIO_SHOTS/backend" ;;
   esac
 }
 

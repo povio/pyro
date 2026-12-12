@@ -116,7 +116,7 @@ struct RunBar: View {
                 ForEach(E2eModel.sizeChoices, id: \.spec) { c in
                     Toggle(c.name, isOn: Binding(get: { m.sizes.contains(c.spec) }, set: { if $0 { m.sizes.insert(c.spec) } else if m.sizes.count > 1 { m.sizes.remove(c.spec) } })).toggleStyle(.button).controlSize(.small)
                 }
-                Picker("", selection: $target) { Text("Dev server").tag("dev"); Text(m.previewURL == nil ? "PR preview (none yet)" : "PR preview").tag("preview") }.labelsHidden().frame(width: 120).controlSize(.small)
+                Picker("", selection: $target) { Text("Dev server").tag("dev"); Text(m.previewURL == nil ? "Preview (none yet)" : "Preview").tag("preview") }.labelsHidden().frame(width: 120).controlSize(.small)
                 if m.running { Button("Stop") { m.stop() }.buttonStyle(.shellDanger) }
                 else if let id = m.selected {
                     Button("Run this plan") { Task { _ = await m.run(.plan(id: id), target: target == "preview" ? m.previewURL.map { RunTarget(kind: .preview, url: $0) } : nil) } }.buttonStyle(.shellPrimary)
@@ -378,7 +378,7 @@ struct ScrubView: View {
                         TimelineView(m: m, s: s)
                     }
                     Divider().overlay(T.line)
-                    StepInfo(m: m, s: s).frame(width: 340)
+                    StepInfo(m: m, s: s).frame(width: 400)
                 }
             }
             .background { Group {
@@ -476,28 +476,35 @@ struct FixPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("What went wrong").font(T.xxs).foregroundStyle(T.faint).textCase(.uppercase)
             Text(d.summary).font(T.sm)
-            VStack(alignment: .leading, spacing: 2) { ForEach(d.evidence, id: \.self) { Text("\u{2022} \($0)").font(T.xs).foregroundStyle(T.muted) } }
-            if let c = d.candidate { Text("Closest now: \(c.role ?? "element") \u{201C}\(c.name)\u{201D}. \(c.why)").font(T.xs).foregroundStyle(T.muted) }
-            if let c = d.commit, let sha = c.sha { Text("\(c.certain ? "Changed in" : "Maybe changed in") \(sha.prefix(9)) \(c.subject ?? "")").font(T.xs).foregroundStyle(T.blueInk) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { actions }
+                VStack(alignment: .leading, spacing: 6) { actions }
+            }
             if let p = m.patch {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(p.description).font(T.xs)
                     ForEach(p.oldCode, id: \.self) { Text("- \($0)").font(T.mono).foregroundStyle(T.badInk) }
                     ForEach(p.newCode, id: \.self) { Text("+ \($0)").font(T.mono).foregroundStyle(T.okInk) }
                     HStack { Button("Apply and re-run") { Task { await m.applyPatch(thenRerun: true) } }.buttonStyle(.shellPrimary); Button("Cancel") { m.patch = nil }.buttonStyle(.shell) }
-                }.padding(8).background(T.field)
-            }
-            HStack(spacing: 6) {
-                if d.updateTest != nil { Button("Update test") { m.showPatch() }.buttonStyle(.shellPrimary) }
-                Button("Fix the app instead") { fixApp() }.buttonStyle(.shell)
-                Button("Mark flaky") { flaky.toggle() }.buttonStyle(.shell)
+                }.padding(8).frame(maxWidth: .infinity, alignment: .leading).background(T.field)
             }
             if flaky {
                 ShellTextField(placeholder: "Why", text: $reason)
                 Stepper("Retries: \(retries)", value: $retries, in: 1...5).font(T.xs)
                 Button("Mark flaky") { m.setFlaky(reason: reason, retries: retries); flaky = false }.buttonStyle(.shellSmall)
             }
+            VStack(alignment: .leading, spacing: 2) { ForEach(d.evidence, id: \.self) { Text("\u{2022} \($0)").font(T.xs).foregroundStyle(T.muted) } }
+            if let c = d.candidate { Text("Closest now: \(c.role ?? "element") \u{201C}\(c.name)\u{201D}. \(c.why)").font(T.xs).foregroundStyle(T.muted) }
+            if let c = d.commit, let sha = c.sha { Text("\(c.certain ? "Changed in" : "Maybe changed in") \(sha.prefix(9)) \(c.subject ?? "")").font(T.xs).foregroundStyle(T.blueInk) }
         }.padding(10).background(RoundedRectangle(cornerRadius: 6).fill(T.badSoft)).overlay(RoundedRectangle(cornerRadius: 6).stroke(T.badLine))
+    }
+    @ViewBuilder var actions: some View {
+        if d.updateTest != nil {
+            if m.patch == nil { Button("Update test") { m.showPatch() }.buttonStyle(.shellPrimary) }
+            else { Button("Update test") { m.showPatch() }.buttonStyle(.shell) }
+        }
+        Button("Fix the app instead") { fixApp() }.buttonStyle(.shell).lineLimit(1).fixedSize()
+        Button("Mark flaky") { flaky.toggle() }.buttonStyle(.shell).lineLimit(1).fixedSize()
     }
     func fixApp() {
         guard let f = d.fixApp, let ai = m.app?.assistant else { m.notice = "The assistant is not available here."; return }

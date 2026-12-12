@@ -6,7 +6,8 @@ import SwiftUI
 struct Spotlight: View {
     @ObservedObject var model: AppModel
     @ObservedObject var ai: AssistantModel
-    @State private var text = ""
+    nonisolated(unsafe) static var testQuery = ""
+    @State private var text = Spotlight.testQuery
     @State private var provider: ProviderKind = .claudeCode
     @State private var variants = false
     @State private var count = 2
@@ -84,7 +85,7 @@ struct Spotlight: View {
                     }.menuStyle(.borderlessButton).fixedSize()
                     if let why = ai.unavailable(provider) { Text(why).font(T.xs).foregroundStyle(T.warnInk).lineLimit(1) }
                     Spacer()
-                    Picker("", selection: $variants) { Text("Run here").tag(false); Text("Try as variants").tag(true) }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    Picker("", selection: $variants) { Text("One answer").tag(false); Text("Try as variants").tag(true) }.pickerStyle(.segmented).labelsHidden().fixedSize()
                     if variants { Stepper("\(count)", value: $count, in: 2...4).font(T.sm).fixedSize() }
                     Button(busy ? "Starting…" : variants ? "Try as \(count) variants" : "Run here") { go() }
                         .buttonStyle(.shellPrimary).disabled(busy || text.trimmingCharacters(in: .whitespaces).isEmpty || ai.unavailable(provider) != nil)
@@ -265,7 +266,8 @@ struct MessageRow: View {
     @ObservedObject var model: AppModel
     let m: ThreadMessage
     let workspace: Workspace?
-    @State private var open = false
+    nonisolated(unsafe) static var expandForTest = false
+    @State private var open = MessageRow.expandForTest
 
     var body: some View {
         switch m.role {

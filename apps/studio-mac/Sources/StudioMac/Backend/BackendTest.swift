@@ -156,15 +156,31 @@ struct BackendTest {
             let fm = FileManager.default
             let dst = a.path! + "/robodev/migrations/0001_add_notes_pinned.sql"
             try fm.copyItem(atPath: Self.fixture + "/robodev/migrations/0001_add_notes_pinned.sql", toPath: dst)
+            // Two tables with foreign keys, in this test's own copy only (the shared fixture is untouched).
+            try """
+            CREATE TABLE "tags" (
+              "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+              "name" text NOT NULL
+            );
+            CREATE TABLE "note_tags" (
+              "note_id" uuid NOT NULL REFERENCES "notes" ("id") ON DELETE CASCADE,
+              "tag_id" uuid NOT NULL REFERENCES "tags" ("id") ON DELETE CASCADE,
+              PRIMARY KEY ("note_id", "tag_id")
+            );
+            """.write(toFile: a.path! + "/robodev/migrations/0002_add_tags.sql", atomically: true, encoding: .utf8)
             await bm.refreshAll()
             let pending = bm.migrations["rows"].a.filter { $0["status"].s == "pending" }.map { $0["name"].s }
-            guard pending == ["0001_add_notes_pinned.sql"] else { return "pending \(pending): \(bm.migrations.text())" }
+            guard pending == ["0001_add_notes_pinned.sql", "0002_add_tags.sql"] else { return "pending \(pending): \(bm.migrations.text())" }
             await snap("schema-pending", .schema)
             bm.schemaView = 1
             await snap("schema-er", .schema)
             bm.schemaView = 0
             await bm.apply(through: nil, confirm: false)
             guard bm.error == nil else { return bm.error }
+            await bm.refreshAll()
+            bm.schemaView = 1
+            await snap("schema-er-relations", .schema)
+            bm.schemaView = 0
             guard has(a.id, "notes", "pinned") == true else { return "A has no pinned column: \(String(describing: has(a.id, "notes", "pinned")))" }
             guard has(b.id, "notes", "pinned") == false else { return "B changed" }
             guard has("main", "notes", "pinned") == false else { return "base changed (\(String(describing: has("main", "notes", "pinned"))))" }
@@ -340,11 +356,8 @@ struct BackendTest {
     }
 
     @MainActor func snapshot(_ path: String) async {
-        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         try? await Task.sleep(nanoseconds: 900_000_000)
-        guard let win = NSApp.windows.first(where: { $0.isVisible }), let view = win.contentView else { return }
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-        view.cacheDisplay(in: view.bounds, to: rep)
-        if let data = rep.representation(using: .png, properties: [:]) { try? data.write(to: URL(fileURLWithPath: path)); print("  screenshot \(path) (offscreen cacheDisplay)") }
+        renderOffscreen(ShellRoot(model: model), size: CGSize(width: 1400, height: 860), to: path)
+        print("  screenshot \(path)")
     }
 }

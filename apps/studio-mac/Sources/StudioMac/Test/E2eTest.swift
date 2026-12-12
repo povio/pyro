@@ -201,10 +201,18 @@ final class E2eTestRun: StatesTestRun {
         let dg = ui { e.scrub?.diagnosis }
         step("diagnosis names the rename and the commit", dg?.kind == .renamed && dg!.summary.contains("\"Add\"") && dg!.summary.contains("\"Create\"") && dg?.commit?.subject == "Say Create on the button", dg?.summary ?? "none")
         step("the scrubber opened on the failed step", ui { e.scrub?.index } == 2)
-        ui { e.showPatch() }
-        step("Update test shows the patch", ui { e.patch?.newSentence } == "Click Create", ui { e.patch?.newCode.joined() } ?? "")
         ui { renderOffscreen(TestMode(m: self.e), size: CGSize(width: 1380, height: 820), to: shots + "/scrub-failed.png") }
         print("screenshot: \(shots)/scrub-failed.png")
+        ui { e.showPatch() }
+        step("Update test shows the patch", ui { e.patch?.newSentence } == "Click Create", ui { e.patch?.newCode.joined() } ?? "")
+        ui { renderOffscreen(TestMode(m: self.e), size: CGSize(width: 1380, height: 820), to: shots + "/scrub-failed-patch.png") }
+        print("screenshot: \(shots)/scrub-failed-patch.png")
+        ui { e.showSnapshot() }
+        _ = waitUI(8) { e.snapshotFrame != nil && c.firstPixels[e.snapshotFrame!] != nil }
+        Thread.sleep(forTimeInterval: 0.5)
+        ui { renderOffscreen(TestMode(m: self.e), size: CGSize(width: 1380, height: 820), to: shots + "/scrub-snapshot.png") }
+        print("screenshot: \(shots)/scrub-snapshot.png")
+        ui { e.closeSnapshot() }
         step("Fix the app instead hands over the evidence", ui { e.fixAppAsk() }?.contains("Click Add") == true)
         sync { await self.e.applyPatch(thenRerun: true) }
         step("Update test applied and re-run: passes", ui { e.statusWords("shop/add-a-panda").text == "passing" && e.plan?.steps[1].sentence == "Click Create" }, ui { e.statusWords("shop/add-a-panda").text })

@@ -37,3 +37,15 @@ func shotPath(_ name: String) -> String {
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     return dir + "/" + name
 }
+
+/// Offscreen picture of what a person would see: the open dialog (sheets do not render offscreen, so the dialog is drawn
+/// on its own, centred), otherwise the whole window.
+@MainActor
+func renderShell(_ model: AppModel, to path: String, size: CGSize = CGSize(width: 1500, height: 860)) {
+    if let d = model.dialog {
+        renderOffscreen(DialogHost(model: model, dialog: d).foregroundStyle(T.ink).frame(maxWidth: .infinity, maxHeight: .infinity), size: CGSize(width: 760, height: 760), to: path)
+    } else {
+        renderOffscreen(ShellRoot(model: model), size: size, to: path)
+    }
+    print("screenshot: \(path)")
+}

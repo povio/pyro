@@ -79,7 +79,7 @@ struct AssistantTest {
             try? await Task.sleep(nanoseconds: 600_000_000)
             if box.value != nil { return "the action ran before approval" }
             guard let a = ai.approvals.first, a.action == "discard_changes" else { return "approval for \(ai.approvals.first?.action ?? "none")" }
-            if let shot = screenshot { await snap(ai, shot + "/thread-approval.png") }
+            if let shot = screenshot { MessageRow.expandForTest = true; await snap(ai, shot + "/thread-approval.png"); MessageRow.expandForTest = false }
             ai.approve(a)
             let r = await task.value
             guard r == "done" else { return r }
@@ -107,11 +107,19 @@ struct AssistantTest {
             guard case .saveEdits = model.dialog else { return "no Save sheet; dialog \(String(describing: model.dialog))" }
             try? await Task.sleep(nanoseconds: 600_000_000)
             if let shot = screenshot { await snap(ai, shot + "/save-sheet.png") }
+            if let shot = screenshot, let d = model.design {
+                model.dialog = nil
+                renderOffscreen(ChangesList(model: d).padding(10), size: CGSize(width: 420, height: 460), to: shot + "/changes-refused.png")
+                print("screenshot: \(shot)/changes-refused.png")
+                model.dialog = .saveEdits(w)
+            }
             model.dialog = nil
+            Spotlight.testQuery = "save"
             ai.spotlight = true
             try? await Task.sleep(nanoseconds: 600_000_000)
             if let shot = screenshot { await snap(ai, shot + "/spotlight.png") }
             ai.spotlight = false
+            Spotlight.testQuery = ""
             model.design?.editClearAll()
             return nil
         }
@@ -170,6 +178,7 @@ struct AssistantTest {
             await ai.keep(kids[1])
             guard case .conflicts(let cw, let list, _)? = model.dialog, cw.id == wid, !list.isEmpty else { return "no conflict dialog after the second Keep: \(String(describing: model.dialog)) \(model.alert?.message ?? "")" }
             guard model.ws(wid, in: pid)?.conflicts.isEmpty == false else { return "the parent shows no conflicts" }
+            if let shot = screenshot, !abort { await snap(ai, shot + "/conflict-dialog.png") }
             if abort {
                 try await model.doAbort(cw)
                 model.dialog = nil
@@ -226,16 +235,8 @@ struct AssistantTest {
 
     private func snap(_ ai: AssistantModel, _ path: String) async {
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        ai.panelOpen = true
-        if let t = ai.threads.first { ai.openThread = t.id }
-        NSApp.windows.first?.makeKeyAndOrderFront(nil)
+        if model.dialog == nil { ai.panelOpen = true; if let t = ai.threads.first { ai.openThread = t.id } }
         try? await Task.sleep(nanoseconds: 1_000_000_000)
-        if let n = NSApp.windows.first(where: { $0.isVisible })?.windowNumber {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            p.arguments = ["-x", "-o", "-l", String(n), path]
-            try? p.run(); p.waitUntilExit()
-        }
-        print("screenshot: \(path)")
+        renderShell(model, to: path)
     }
 }

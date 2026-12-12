@@ -259,7 +259,7 @@ struct ExportPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button("Export for feature-video") { Task { await m.runExport() } }.buttonStyle(.shell)
-                Button("Render video") { Task { await m.runRender() } }.buttonStyle(.shellPrimary).disabled(!m.skillFound)
+                Button("Render video") { Task { await m.runRender() } }.buttonStyle(.shell).disabled(!m.skillFound)
                 Button("Record motion clip") { Task { await m.runRecord() } }.buttonStyle(.shell)
                 Spacer()
                 if let b = m.busy { ProgressView().controlSize(.small); Text("\(b)\(m.progress.map { " \u{2014} \($0.stage) \($0.done)/\($0.total)" } ?? "")").font(T.xs).foregroundStyle(T.muted) }
