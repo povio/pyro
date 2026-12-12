@@ -442,7 +442,7 @@ final class CanvasNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        guard let d, let t = d.target, let slot = model.slots.first(where: { $0.id == d.frame }) else {
+        guard let d, let t = d.target, let slot = model.allSlots.first(where: { $0.id == d.frame }) else {
             for l in [dropLine, dropBox, dropParent] { l.path = nil }
             dropLabel?.isHidden = true
             return

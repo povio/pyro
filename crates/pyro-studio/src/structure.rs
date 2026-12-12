@@ -58,6 +58,16 @@ struct RawContainer {
     /// Has text of its own.
     #[serde(default)]
     tx: bool,
+    /// What a locator needs of the container: id, classes, `data-pyro-src` of it or its nearest
+    /// ancestor, its own text.
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    cl: Vec<String>,
+    #[serde(default)]
+    ds: Option<String>,
+    #[serde(default)]
+    tt: String,
     c: Vec<RawChild>,
 }
 
@@ -75,7 +85,7 @@ function walk(e,path){
   const ent={p:path,t:e.tagName.toLowerCase(),r:rect(e),d:cs.display,fd:cs.flexDirection,fw:cs.flexWrap,gc:cs.gridTemplateColumns,gr:cs.gridTemplateRows,
     gx:px(cs.columnGap),gy:px(cs.rowGap),gaf:cs.gridAutoFlow,
     pad:[px(cs.paddingTop)+px(cs.borderTopWidth),px(cs.paddingRight)+px(cs.borderRightWidth),px(cs.paddingBottom)+px(cs.borderBottomWidth),px(cs.paddingLeft)+px(cs.borderLeftWidth)],
-    rtl:cs.direction==='rtl',tx:[...e.childNodes].some(n=>n.nodeType===3&&n.data.trim()!==''),c:[]};
+    rtl:cs.direction==='rtl',tx:[...e.childNodes].some(n=>n.nodeType===3&&n.data.trim()!==''),id:e.id||'',cl:[...e.classList],ds:(function(){const s=e.closest('[data-pyro-preview]')?{getAttribute:()=>'pyro-preview'}:e.closest('[data-pyro-src]');return s?s.getAttribute('data-pyro-src'):null})(),tt:[...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').replace(/\s+/g,' ').trim(),c:[]};
   const kids=e.children;
   for(let i=0;i<kids.length;i++){
     const k=kids[i],kc=getComputedStyle(k);
@@ -167,6 +177,8 @@ struct Flow {
 
 struct Container {
     path: Vec<u32>,
+    /// The locator write-back's drop check names the container by (no source: see `DragSession::sources`).
+    target: Target,
     tag: String,
     rect: Rect,
     content: Rect,
@@ -231,7 +243,7 @@ impl Container {
             }
         }
         let _ = (col_starts, row_starts);
-        Container { path: raw.p, tag: raw.t, rect, content, layout, cols, rows, gap: (raw.gx, raw.gy), col_major: raw.gaf.starts_with("column"), kids, total: raw.c.len() as u32, has_text: raw.tx }
+        Container { target: Target { path: raw.p.clone(), tag: raw.t.clone(), id: raw.id, classes: raw.cl, data_src: raw.ds, source: None, text: raw.tt }, path: raw.p, tag: raw.t, rect, content, layout, cols, rows, gap: (raw.gx, raw.gy), col_major: raw.gaf.starts_with("column"), kids, total: raw.c.len() as u32, has_text: raw.tx }
     }
 
     /// The container's own box as a fraction of what a pointer must be inside to pick it.
@@ -269,6 +281,8 @@ pub struct DragSession {
     /// The element being moved (None: a new node from the palette).
     dragged: Option<Vec<u32>>,
     verdicts: HashMap<Vec<u32>, Option<String>>,
+    /// Component sources the inspector found, by element path: they ride along in the locators.
+    sources: HashMap<Vec<u32>, Source>,
     /// Pick the nearest container write-back accepts instead of marking the refused one.
     pub skip_refused: bool,
 }
@@ -282,7 +296,14 @@ impl DragSession {
 
     pub fn from_json(json: &str, dragged: Option<Vec<u32>>) -> Result<DragSession, String> {
         let raw: Vec<RawContainer> = serde_json::from_str(json).map_err(|e| format!("unexpected geometry ({e})"))?;
-        Ok(DragSession { containers: raw.into_iter().map(Container::from).collect(), dragged, verdicts: HashMap::new(), skip_refused: false })
+        Ok(DragSession { containers: raw.into_iter().map(Container::from).collect(), dragged, verdicts: HashMap::new(), sources: HashMap::new(), skip_refused: false })
+    }
+
+    /// What the inspector knows of where elements are written (an ancestor's source helps the
+    /// drop check find the container). Earlier verdicts are dropped.
+    pub fn set_sources(&mut self, sources: HashMap<Vec<u32>, Source>) {
+        self.sources = sources;
+        self.verdicts.clear();
     }
 
     pub fn containers(&self) -> usize {
@@ -296,6 +317,11 @@ impl DragSession {
     /// The drop target under the pointer (page coordinates). `check` answers why write-back would
     /// refuse a container (None: fine); answers are kept per container for the whole drag.
     pub fn at(&mut self, x: f64, y: f64, check: &mut dyn FnMut(&[u32]) -> Option<String>) -> Option<DropTarget> {
+        self.at_target(x, y, &mut |t| check(&t.path))
+    }
+
+    /// As [`DragSession::at`], the check gets the container's locator (tag, id, classes, source).
+    pub fn at_target(&mut self, x: f64, y: f64, check: &mut dyn FnMut(&Target) -> Option<String>) -> Option<DropTarget> {
         // Candidates that contain the pointer, deepest first.
         let mut cands: Vec<usize> = (0..self.containers.len()).filter(|&i| {
             let c = &self.containers[i];
@@ -314,7 +340,9 @@ impl DragSession {
             let verdict = match self.verdicts.get(&c.path) {
                 Some(v) => v.clone(),
                 None => {
-                    let v = check(&c.path);
+                    let mut t = c.target.clone();
+                    t.source = self.sources.get(&c.path).cloned();
+                    let v = check(&t);
                     self.verdicts.insert(c.path.clone(), v.clone());
                     v
                 }

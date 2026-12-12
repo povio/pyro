@@ -54,6 +54,15 @@ pub struct DropInfo {
     pub preview_only: Option<String>,
 }
 
+/// Where the inspector found the element `path` written.
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct KnownSource {
+    pub path: Vec<u32>,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct PlanFile {
     pub file: String,
@@ -83,6 +92,13 @@ pub struct StructureEditor {
 struct DragState {
     session: DragSession,
     checker: Option<DropChecker>,
+}
+
+/// The check could not tell where the container is written (no source known, no unique tag, classes
+/// and text): that says nothing about the place, so the drag shows no verdict. A drop there is
+/// planned with the source the inspector knows by then, and Save explains if it still cannot.
+fn place_unknown(reason: &str) -> bool {
+    reason.starts_with("The inspector did not find where this element is written") || reason.starts_with("The source position is only a guess")
 }
 
 #[uniffi::export]
@@ -134,11 +150,9 @@ impl StructureEditor {
         let mut g = self.drag.lock().unwrap_or_else(|e| e.into_inner());
         let st = g.as_mut()?;
         let DragState { session, checker } = st;
-        let t = session.at(x, y, &mut |_path| {
-            // Without an element locator for the container the check cannot name it.
-            let _ = checker;
-            None
-        })?;
+        // The adapter's cheap check, once per container for the whole drag (the session keeps the
+        // verdicts); a container's locator comes from the geometry snapshot.
+        let t = session.at_target(x, y, &mut |container| checker.as_ref().and_then(|c| c.refusal(container)).filter(|r| !place_unknown(r)))?;
         Some(DropInfo {
             parent: t.parent,
             index: t.index,
@@ -154,6 +168,15 @@ impl StructureEditor {
             layout: t.layout,
             preview_only: t.preview_only,
         })
+    }
+
+    /// Where the inspector found elements written (`Studio.known_sources`): the drop check finds a
+    /// container by its source when the page carries no `data-pyro-src`. Call once after `drag_begin`.
+    pub fn drag_set_sources(&self, sources: Vec<KnownSource>) {
+        let mut g = self.drag.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = g.as_mut() {
+            st.session.set_sources(sources.into_iter().map(|s| (s.path, crate::inspect::Source { file: s.file, line: s.line, column: s.column, inferred: false })).collect());
+        }
     }
 
     pub fn drag_end(&self) {

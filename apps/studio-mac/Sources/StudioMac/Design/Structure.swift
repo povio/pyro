@@ -92,7 +92,11 @@ extension StudioModel {
             let geo = try? studio.eval(frame: frame, source: script)
             let scroll = (try? studio.eval(frame: frame, source: "[window.scrollX||0,window.scrollY||0]")).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [Double] } ?? [0, 0]
             var ok = false
-            if let geo { ok = (try? structure.dragBegin(geometryJson: geo, dragged: dragged, projectRoot: root)) != nil }
+            if let geo {
+                ok = (try? structure.dragBegin(geometryJson: geo, dragged: dragged, projectRoot: root)) != nil
+                // Where the inspector found elements written helps the drop check name a container.
+                if ok { structure.dragSetSources(sources: studio.knownSources()) }
+            }
             DispatchQueue.main.async { [self] in
                 guard gen == dragGeneration, var d = drag else { return }
                 if ok {

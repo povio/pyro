@@ -526,6 +526,12 @@ impl Studio {
         }
     }
 
+    /// Where the inspector found elements written so far, by element path.
+    pub fn known_sources(&self) -> Vec<crate::structure_ffi::KnownSource> {
+        let m = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter().map(|(p, s)| crate::structure_ffi::KnownSource { path: p.clone(), file: s.file.clone(), line: s.line, column: s.column }).collect()
+    }
+
     pub fn content_rect(&self, frame: u32, path: Vec<u32>) -> Option<RectInfo> {
         inspect::content_box(&self.host, frame, &path).ok().flatten().map(ir)
     }

@@ -17,7 +17,7 @@ pub mod structure;
 #[cfg(target_os = "macos")]
 mod ffi_error;
 #[cfg(target_os = "macos")]
-mod structure_ffi;
+pub mod structure_ffi;
 pub mod writeback;
 #[cfg(unix)]
 pub mod remote;
