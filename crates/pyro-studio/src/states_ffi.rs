@@ -106,6 +106,11 @@ pub struct States {
 }
 
 impl States {
+    /// The workspace's States, for the objects built on them (`E2e.attach_states`).
+    pub(crate) fn core(&self) -> Arc<StatesCore> {
+        self.core.clone()
+    }
+
     fn build(worktree: String, pyro: Option<String>, frames: Arc<dyn FrameListener>, remotes: Arc<Remotes>) -> Arc<States> {
         Arc::new(States {
             core: StatesCore::new(&PathBuf::from(worktree), pyro.map(PathBuf::from)),

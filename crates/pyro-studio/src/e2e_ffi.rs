@@ -94,6 +94,14 @@ impl E2e {
         Arc::new(E2e { core: E2eCore::new(&PathBuf::from(worktree), &PathBuf::from(data_dir), pyro.map(PathBuf::from)) })
     }
 
+    /// The workspace's `States` object: a plan that starts from a State then runs from a fork of the
+    /// State's profile on its fork server (the run builds the State first) instead of replaying its
+    /// set-up in every test. Without it, or when the run's target is not the States' app URL, plans
+    /// replay their set-up as before.
+    pub fn attach_states(&self, states: Arc<crate::states_ffi::States>) {
+        self.core.attach_states(states.core());
+    }
+
     pub fn set_listener(&self, listener: Option<Arc<dyn E2eListener>>) {
         self.core.set_listener(listener);
     }

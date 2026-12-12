@@ -55,6 +55,15 @@ impl Sink for SharedSink {
     }
 }
 
+/// A State's fork profile on the running fork server (see [`StatesCore::fork_start`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkStart {
+    /// The server's WebSocket endpoint.
+    pub endpoint: String,
+    /// The State's profile id on it.
+    pub profile: u64,
+}
+
 /// The States of one workspace.
 pub struct StatesCore {
     worktree: PathBuf,
@@ -227,6 +236,20 @@ impl StatesCore {
 
     pub fn status(&self, id: &str) -> Option<StateStatus> {
         self.mat.status(id)
+    }
+
+    /// The workspace's dev server URL the States load (`set_app_url`).
+    pub fn app_url(&self) -> Option<String> {
+        self.server.app_url()
+    }
+
+    /// Where a client forks State `id`: the running fork server's endpoint and the State's profile
+    /// id, when the State is built (`materialize`) on the server that is running now. A client
+    /// connects to `endpoint?profile=<profile>` and takes the page (`Pyro.acquirePreparedPage`).
+    pub fn fork_start(&self, id: &str) -> Option<ForkStart> {
+        let profile = self.mat.profile(id)?;
+        let (server, epoch) = self.server.server().ok()?;
+        (self.mat.built_epoch() == Some(epoch)).then(|| ForkStart { endpoint: server.ws_url(), profile })
     }
 
     /// Opens a frame of State `id`: a fork of its profile at `spec`'s size (`spec.url` is

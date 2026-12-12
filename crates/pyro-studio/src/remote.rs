@@ -355,6 +355,11 @@ impl Server {
         matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
 
+    /// The server's CDP endpoint (a client opens a profile's fork as `<this>?profile=<id>`).
+    pub fn ws_url(&self) -> String {
+        format!("ws://127.0.0.1:{}/", self.port)
+    }
+
     /// The server's process id (and its process group's).
     pub fn pid(&self) -> u32 {
         self.pid

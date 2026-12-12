@@ -12,20 +12,17 @@
 //! The copy adds the size (`test.use({ viewport, deviceScaleFactor })`), `baseURL`, and calls
 //! the recorder between steps ([`super::recording`]). Every run is stamped ([`RunStamp`]).
 //!
-//! **Starting from a State.** A spec that starts from a State still replays its set-up
-//! (`states[..].setup(page, context)`: mocks, storage, a load, forms, steps) in every test; forking
-//! the State's fork profile would replace all of it (measured on the fixture, see
-//! `tests/e2e_qa.rs`: about 60 ms of set-up against about 11 ms for a fork). The drop-in cannot
-//! take a profile today, in three ways: (1) `BootSpec` (`packages/pyro/src/wright/browser.ts`,
-//! `Browser._profile` / `_attachPage`) always *registers* a profile of its own from
-//! `{ url, initScripts, cookies, viewport, pool }`, with no `profileId` to acquire, no `base`
-//! and no `setup`, and the server answers an equal definition with the profile already booted, so
-//! a State with set-up can never be matched by definition; (2) a profile's fork is served on a
-//! connection opened as `ws://host:port/?profile=<id>`, while the drop-in takes one `PYRO_WS` for
-//! the whole worker; (3) a page taken from a profile is never given the test's viewport
-//! (`setUp(page, fresh = false)` skips `Emulation.setDeviceMetricsOverride`). Until
-//! `BootSpec` takes a profile id (and the viewport is applied to a taken page), the set-up path
-//! stays as it is.
+//! **Starting from a State.** A spec that starts from a State replays its set-up
+//! (`states[..].setup(page, context)`: mocks, storage, a load, forms, steps) in every test when it
+//! runs anywhere else (plain Playwright, Pyro without Studio): the spec in the repository keeps
+//! that call. When the run has the workspace's States ([`super::E2eCore::attach_states`]) and the
+//! State is built on its fork server, the run's copy of the spec does not replay it: the job gets
+//! the server's endpoint (`PYRO_WS`) and the State's profile id (`test.use({ pyroProfile })`, see
+//! `website/docs/playwright/boot-pools.md`), and each test's page is a fork of the State's prepared
+//! page, at the test's size. Measured on the fixture (`tests/e2e_qa.rs`): a State's set-up costs a
+//! test about 62 ms replayed against about 12 ms for a fork, and a State that signs in through a
+//! 300 ms response about 320 ms against 3 ms (set-up of a test, from its start to the page being in the
+//! State); 20 plans in two sizes run in 5.4 s replayed and 1.5 s forked.
 //!
 //! History lives in `<data dir>/e2e/<workspace key>/runs/<run id>/` (`run.json` and one
 //! recording folder per job); the repository stays clean.
@@ -413,6 +410,9 @@ pub struct Instrument<'a> {
     pub out_dir: &'a Path,
     pub wright: Option<&'a Path>,
     pub action_timeout_ms: u64,
+    /// The State's profile on the fork server of the job: the page is a fork of it, so the State's
+    /// `setup(page, context)` call is not replayed.
+    pub fork_profile: Option<u64>,
 }
 
 /// The run's copy of a spec: absolute imports, the size, and the recorder calls.
@@ -421,10 +421,14 @@ pub fn instrument(text: &str, i: &Instrument) -> Result<String, String> {
     let start = lines.iter().position(|l| l.trim_start().starts_with("test(") && l.contains("=>") && l.trim_end().ends_with('{')).ok_or("the spec has no `test('...', async ({ page }) => {` line, so it cannot be recorded")?;
     let end = lines.iter().rposition(|l| *l == "});").filter(|e| *e > start).ok_or("the spec's test does not end with `});` at the left margin")?;
     let mut out: Vec<String> = Vec::new();
+    let mut replaced = false;
     for (k, l) in lines.iter().enumerate() {
         if k == start {
             out.push(format!("import {{ recorder }} from {};", ts_str(&i.recorder.to_string_lossy())));
             out.push(format!("test.use({{ viewport: {{ width: {}, height: {} }}, deviceScaleFactor: {}, baseURL: process.env.APP_URL, actionTimeout: {} }});", i.size.width, i.size.height, i.size.scale, i.action_timeout_ms));
+            if let Some(profile) = i.fork_profile {
+                out.push(format!("test.use({{ pyroProfile: {profile} }});"));
+            }
             out.push(format!("(expect as any).configure?.({{ timeout: {} }});", i.action_timeout_ms));
             out.push((*l).to_owned());
             out.push(format!("  const __rec = await recorder(page, {}, {}, {});", ts_str(&i.out_dir.to_string_lossy()), ts_str(i.plan), ts_str(&i.size.name())));
@@ -458,6 +462,11 @@ pub fn instrument(text: &str, i: &Instrument) -> Result<String, String> {
                 }
             }
         } else if k > start && k < end {
+            if i.fork_profile.is_some() && !replaced && line.trim_start().starts_with("await states[") && line.trim_end().ends_with("].setup(page, context);") {
+                replaced = true;
+                out.push("  // (the page is a fork of the State's profile: its set-up is already done)".into());
+                continue;
+            }
             if let Some(r) = line.trim_start().strip_prefix("// step ") {
                 if let Some((n, sentence)) = r.split_once(": ") {
                     if let Ok(n) = n.trim().parse::<u32>() {
@@ -482,6 +491,15 @@ pub struct Job {
     pub size: Size,
     pub spec_text: String,
     pub spec_dir: PathBuf,
+    /// The State this plan starts from, as a fork on the fork server (none: the spec replays its set-up).
+    pub fork: Option<JobFork>,
+}
+
+/// A State's profile on a fork server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobFork {
+    pub endpoint: String,
+    pub profile: u64,
 }
 
 pub struct RunOptions {
@@ -513,7 +531,7 @@ fn run_job(job: &Job, o: &RunOptions, run_dir: &Path, bun: &Path, wright: Option
     let work = run_dir.join("work");
     let recorder = work.join("recorder.ts");
     let copy = work.join(format!("{folder}.spec.ts"));
-    let text = match instrument(&job.spec_text, &Instrument { plan: &job.plan, size: &job.size, spec_dir: &job.spec_dir, recorder: &recorder, out_dir: &out_dir, wright, action_timeout_ms: o.action_timeout_ms }) {
+    let text = match instrument(&job.spec_text, &Instrument { plan: &job.plan, size: &job.size, spec_dir: &job.spec_dir, recorder: &recorder, out_dir: &out_dir, wright, action_timeout_ms: o.action_timeout_ms, fork_profile: job.fork.as_ref().map(|f| f.profile) }) {
         Ok(t) => t,
         Err(e) => return fail(e, false),
     };
@@ -538,6 +556,9 @@ fn run_job(job: &Job, o: &RunOptions, run_dir: &Path, bun: &Path, wright: Option
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    if let Some(f) = &job.fork {
+        cmd.env("PYRO_WS", &f.endpoint);
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -729,13 +750,17 @@ mod tests {
     fn instrumenting_a_spec() {
         let spec = "import { test, expect } from '@povio/pyro/test';\nimport { states } from '../../../.pyro-studio/playwright/states';\n\ntest.use(states['home'].use);\n\ntest('T', async ({ page, context }) => {\n  // start: state home\n  await states['home'].setup(page, context);\n  // step 1: Click Add\n  await page.getByRole('button', { name: 'Add' }).click();\n  // step 2: See Bamboo\n  await expect(page.getByText('Bamboo')).toBeVisible();\n  // step 3: Press Enter\n  await page.keyboard.press('Enter');\n});\n\n// pyro-studio-sync: {}\n";
         let size = Size::parse("480x360").unwrap();
-        let t = instrument(spec, &Instrument { plan: "shop/a", size: &size, spec_dir: Path::new("/w/tests/e2e/shop"), recorder: Path::new("/r/recorder.ts"), out_dir: Path::new("/r/out"), wright: Some(Path::new("/p/wright/index.ts")), action_timeout_ms: 4000 }).unwrap();
+        let t = instrument(spec, &Instrument { plan: "shop/a", size: &size, spec_dir: Path::new("/w/tests/e2e/shop"), recorder: Path::new("/r/recorder.ts"), out_dir: Path::new("/r/out"), wright: Some(Path::new("/p/wright/index.ts")), action_timeout_ms: 4000, fork_profile: None }).unwrap();
         assert!(t.contains("from '/p/wright/index.ts'") && t.contains("from '/w/.pyro-studio/playwright/states'"), "{t}");
         assert!(t.contains("await __rec.begin(1, 'Click Add', () => page.getByRole('button', { name: 'Add' }), \"page.getByRole('button', { name: 'Add' })\");") || t.contains("await __rec.begin(1,"), "{t}");
         assert!(t.contains("await __rec.begin(2, 'See Bamboo', () => page.getByText('Bamboo')"));
         assert!(t.contains("await __rec.begin(3, 'Press Enter');"));
+        assert!(t.contains("await states['home'].setup(page, context);") && !t.contains("pyroProfile"), "replayed without a fork: {t}");
+        let forked = instrument(spec, &Instrument { plan: "shop/a", size: &size, spec_dir: Path::new("/w/tests/e2e/shop"), recorder: Path::new("/r/recorder.ts"), out_dir: Path::new("/r/out"), wright: Some(Path::new("/p/wright/index.ts")), action_timeout_ms: 4000, fork_profile: Some(7) }).unwrap();
+        assert!(forked.contains("test.use({ pyroProfile: 7 });") && !forked.contains("].setup(page, context);\n"), "{forked}");
+        assert!(forked.contains("await __rec.begin(1, 'Click Add'"), "{forked}");
         assert!(t.contains("viewport: { width: 480, height: 360 }") && t.contains("catch (e) { await __rec.fail(e); throw e; }"));
-        assert!(instrument("test.skip();\n", &Instrument { plan: "a", size: &size, spec_dir: Path::new("/"), recorder: Path::new("/r"), out_dir: Path::new("/o"), wright: None, action_timeout_ms: 1 }).is_err());
+        assert!(instrument("test.skip();\n", &Instrument { plan: "a", size: &size, spec_dir: Path::new("/"), recorder: Path::new("/r"), out_dir: Path::new("/o"), wright: None, action_timeout_ms: 1, fork_profile: None }).is_err());
         assert_eq!(locator_of("await page.getByLabel('Name').fill('x'); // unresolved").as_deref(), Some("page.getByLabel('Name')"));
         assert_eq!(locator_of("await expect(page.getByText('a')).not.toBeChecked();").as_deref(), Some("page.getByText('a')"));
         assert_eq!(locator_of("await page.goto('/x');"), None);

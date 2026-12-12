@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +27,13 @@ use pyro_studio::states::server::find_pyro;
 use pyro_studio::states::{Phase, StatesCore};
 
 static RENAMED: AtomicBool = AtomicBool::new(false);
+/// Documents of `/account` the fixture server served: a State that loads it costs one per replay.
+static ACCOUNT_HITS: AtomicUsize = AtomicUsize::new(0);
+
+const ACCOUNT: &str = r#"<!doctype html><meta charset=utf-8><title>Account</title><h1>Account</h1>
+<form id=f><label>User <input id=user></label> <button type=submit>Sign in</button></form><p id=welcome></p>
+<script>document.getElementById('f').addEventListener('submit',(e)=>{e.preventDefault();
+fetch('/api/signin',{method:'POST',body:document.getElementById('user').value}).then(r=>r.json()).then(j=>{document.getElementById('welcome').textContent='Welcome '+j.name});});</script>"#;
 
 fn page() -> String {
     let label = if RENAMED.load(Ordering::SeqCst) { "Create" } else { "Add" };
@@ -66,6 +73,12 @@ fn handle(mut s: TcpStream) {
     let (method, path) = (it.next().unwrap_or("GET"), it.next().unwrap_or("/"));
     let (ctype, body) = if path.starts_with("/api/items") {
         ("application/json", if method == "POST" { "{}".to_owned() } else { r#"[{"name":"Panda"},{"name":"Red panda"}]"#.to_owned() })
+    } else if path.starts_with("/api/signin") {
+        std::thread::sleep(Duration::from_millis(300));
+        ("application/json", r#"{"name":"Bamboo"}"#.to_owned())
+    } else if path.starts_with("/account") {
+        ACCOUNT_HITS.fetch_add(1, Ordering::SeqCst);
+        ("text/html; charset=utf-8", ACCOUNT.to_owned())
     } else if path.starts_with("/about") {
         ("text/html; charset=utf-8", ABOUT.to_owned())
     } else {
@@ -317,8 +330,8 @@ fn unused(_: Plan) {}
 
 /// What a State's set-up costs a test today (the spec's `states[..].setup(page, context)`: mocks,
 /// storage, a load, forms, a click, a dialog, all replayed per test), against forking the State's
-/// profile, which has all of it done. The drop-in cannot take a profile yet (see the `fork_start`
-/// note in `e2e::run`), so the run still sets up; this prints both numbers.
+/// profile, which has all of it done (a run with the States attached takes the fork, see
+/// `a_plan_from_a_state_runs_from_a_fork_of_its_profile`); this prints both numbers.
 #[test]
 fn a_states_setup_per_test_against_a_fork_of_its_profile() {
     let Ok(bin) = find_pyro() else {
@@ -377,6 +390,150 @@ fn a_states_setup_per_test_against_a_fork_of_its_profile() {
         assert_eq!(f.eval("document.querySelector('#name').value").unwrap(), "Bamboo");
     }
     eprintln!("State set-up per test, replayed by the spec: {setup_ms:?} ms; a fork of the State's profile: {fork_ms:.1?} ms");
+    states.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ───────────────────────────── a run from a fork of the State ─────────────────────────────
+
+/// A State that signs in (a form, a click, a response the mock delays by 300 ms), and 20 plans
+/// that start from it, run in two sizes: replayed by each test (no States attached to the run),
+/// then from a fork of the State's profile (States attached). Counts the documents the fixture
+/// server served, and measures the set-up of each test and the run.
+#[test]
+fn a_plan_from_a_state_runs_from_a_fork_of_its_profile() {
+    let Ok(bin) = find_pyro() else {
+        eprintln!("SKIPPED: no pyro binary");
+        return;
+    };
+    if pyro_studio::e2e::run::find_bun().is_err() {
+        eprintln!("SKIPPED: bun is not installed");
+        return;
+    }
+    const PLANS: usize = 20;
+    RENAMED.store(false, Ordering::SeqCst);
+    let origin = serve_app();
+    let root = std::env::temp_dir().join(format!("pyro-e2e-fork-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let wt = root.join("app");
+    std::fs::create_dir_all(&wt).unwrap();
+    git(&wt, &["init", "-q", "-b", "main"]);
+    std::fs::write(wt.join("app.html"), "x\n").unwrap();
+    git(&wt, &["add", "app.html"]);
+    git(&wt, &["commit", "-q", "-m", "The app"]);
+
+    let states = StatesCore::new(&wt, Some(bin.clone()));
+    states.set_app_url(Some(&format!("{origin}/")));
+    let mut signed = states.create("Signed in", None).unwrap();
+    signed.route = Some("/account".into());
+    signed.environment.viewport = Some(Viewport { width: 480, height: 360 });
+    signed.network = vec![Mock {
+        matcher: MockMatch { method: Some("POST".into()), url: "/api/signin".into(), regex: false },
+        respond: Some(Respond { status: Some(200), json: Some(serde_json::json!({"name": "Bamboo"})), ..Respond::default() }),
+        delay_ms: Some(300),
+        ..Mock::default()
+    }];
+    signed.steps = vec![
+        Step::Fill { target: Target { label: Some("User".into()), ..Target::default() }, value: "bamboo".into() },
+        Step::Click { target: Target { role: Some("button".into()), name: Some("Sign in".into()), ..Target::default() } },
+        Step::Wait { target: Some(Target { text: Some("Welcome Bamboo".into()), ..Target::default() }), ms: None },
+    ];
+    states.update(signed).unwrap();
+    let built = states.materialize(None);
+    assert!(built.iter().all(|s| s.phase == Phase::Ready), "{built:?}");
+    assert_eq!(ACCOUNT_HITS.load(Ordering::SeqCst), 1, "the State's page loaded once, to build the profile");
+
+    let e2e = E2eCore::new(&wt, &root.join("data"), Some(bin.clone()));
+    e2e.set_dev_url(Some(origin.clone()));
+    let cap = Capturer::new();
+    let frame = states.open("signed-in", FrameSpec { url: String::new(), width: 480, height: 360, scale: 1.0, mobile: false }, 1, 0.0, Box::new(cap.clone())).unwrap();
+    assert!(cap.wait_after(0, Duration::from_secs(20)), "no pixels");
+    for i in 0..PLANS {
+        let plan = e2e.create_plan("Shop", &format!("Account {i}"), "", Start::State { id: "signed-in".into() }, vec![], vec!["See Welcome Bamboo".into()]).unwrap();
+        let compiled = e2e.compile_plan(&plan.id, Some(&frame as &dyn PageIo)).unwrap();
+        assert!(compiled.iter().all(|c| c.status == pyro_studio::e2e::compile::CompileStatus::Resolved), "{compiled:?}");
+    }
+    frame.close();
+    let spec = e2e.spec_text("shop/account-0").unwrap();
+    assert!(spec.contains("await states['signed-in'].setup(page, context);") && !spec.contains("pyroProfile"), "the spec in the repository stays portable:\n{spec}");
+
+    let req = RunRequest { scope: Scope::All, sizes: vec!["480x360".into(), "390x844@2".into()], target: None, concurrency: 4 };
+    let work_of = |run: &str| walk_find(&root.join("data"), run).map(|d| d.join("work")).unwrap();
+    let copy_of = |run: &str| std::fs::read_to_string(work_of(run).join(format!("{}.spec.ts", pyro_studio::e2e::recording::folder_name("shop/account-0", "480x360")))).unwrap();
+
+    // Without the States: every test replays the set-up (and loads /account).
+    let before = ACCOUNT_HITS.load(Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    let replayed = e2e.run(&req).unwrap();
+    let replayed_total = t.elapsed();
+    let replayed_hits = ACCOUNT_HITS.load(Ordering::SeqCst) - before;
+    assert_eq!(replayed.results.len(), PLANS * 2);
+    assert!(replayed.results.iter().all(|r| r.passed), "{:?}", replayed.results.iter().filter(|r| !r.passed).collect::<Vec<_>>());
+    assert!(replayed_hits >= PLANS * 2, "{replayed_hits} loads of /account for {} tests", PLANS * 2);
+    assert!(copy_of(&replayed.stamp.id).contains("await states['signed-in'].setup(page, context);") && !copy_of(&replayed.stamp.id).contains("pyroProfile"));
+
+    // With them: the same plans, from a fork of the State's profile. The server serves no /account at all.
+    e2e.attach_states(states.clone());
+    let before = ACCOUNT_HITS.load(Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    let forked = e2e.run(&req).unwrap();
+    let forked_total = t.elapsed();
+    let forked_hits = ACCOUNT_HITS.load(Ordering::SeqCst) - before;
+    assert_eq!(forked.results.len(), PLANS * 2);
+    assert!(forked.results.iter().all(|r| r.passed && r.recorded), "{:?}", forked.results.iter().filter(|r| !r.passed).collect::<Vec<_>>());
+    assert_eq!(forked_hits, 0, "the State's set-up is not replayed: the server never saw /account again");
+    let copy = copy_of(&forked.stamp.id);
+    assert!(copy.contains("pyroProfile") && !copy.contains("states['signed-in'].setup(page, context);\n"), "{copy}");
+    assert_eq!(ACCOUNT_HITS.load(Ordering::SeqCst), 1 + replayed_hits, "one load of the State's page besides the replayed run's: the profile's");
+    eprintln!("20 plans x 2 sizes: replayed {replayed_total:.1?} ({replayed_hits} loads of /account), from a fork {forked_total:.1?} ({forked_hits} loads)");
+
+    // Another target than the States' app URL replays (the profiles hold the States' app).
+    let other = RunRequest { target: Some(pyro_studio::e2e::run::RunTarget { kind: pyro_studio::e2e::run::TargetKind::Custom, url: format!("{origin}/?x") }), scope: Scope::Plan { id: "shop/account-0".into() }, sizes: vec!["480x360".into()], concurrency: 1 };
+    let r = e2e.run(&other).unwrap();
+    assert!(r.results.iter().all(|r| r.passed), "{:?}", r.results);
+    assert!(!copy_of(&r.stamp.id).contains("pyroProfile"));
+
+    // The set-up of each test, from the test's start to the page being in the State: 20 tests per size.
+    pyro_studio::e2e::run::write_support_files(&wt, &pyro_studio::states::Store::open(&wt).all()).unwrap();
+    let wright = pyro_studio::e2e::run::find_wright(&wt).expect("the drop-in");
+    let fork = states.fork_start("signed-in").expect("the State is built");
+    let spec = format!(
+        "import {{ test as base, expect }} from {w:?};\nimport {{ states }} from {s:?};\n\
+         const test = base.extend<{{ t0: number }}>({{ t0: [async ({{}}, use) => {{ await use(performance.now()); }}, {{ auto: true }}] }});\n\
+         test.use({{ viewport: {{ width: Number(process.env.W), height: Number(process.env.H) }}, baseURL: process.env.APP_URL, ...(process.env.FORK ? {{ pyroProfile: Number(process.env.FORK) }} : {{}}) }});\n\
+         const times: number[] = [];\n\
+         for (let i = 0; i < {PLANS}; i++) test(`t${{i}}`, async ({{ page, context, t0 }}) => {{\n\
+           if (!process.env.FORK) await states['signed-in'].setup(page, context);\n\
+           times.push(performance.now() - t0);\n\
+           await expect(page.getByText('Welcome Bamboo')).toBeVisible();\n\
+         }});\n\
+         test.afterAll(() => {{ console.log('SETUP_MS ' + JSON.stringify(times)); }});\n",
+        w = wright.to_string_lossy(),
+        s = wt.join(".pyro-studio/playwright/states").to_string_lossy(),
+    );
+    let measure = root.join("measure.spec.ts");
+    std::fs::write(&measure, spec).unwrap();
+    let bun = pyro_studio::e2e::run::find_bun().unwrap();
+    let mut report = Vec::new();
+    for (w, h) in [(480u32, 360u32), (390, 844)] {
+        for forked in [false, true] {
+            let mut cmd = Command::new(&bun);
+            cmd.current_dir(&wt).args(["test", "--timeout", "60000"]).arg(&measure).env("W", w.to_string()).env("H", h.to_string()).env("APP_URL", &origin).env("PYRO_BIN", &bin);
+            if forked {
+                cmd.env("PYRO_WS", &fork.endpoint).env("FORK", fork.profile.to_string());
+            }
+            let o = cmd.output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "{text}");
+            let line = text.lines().find_map(|l| l.strip_prefix("SETUP_MS ")).unwrap_or_else(|| panic!("no timings in:\n{text}"));
+            let mut ms: Vec<f64> = serde_json::from_str(line).unwrap();
+            assert_eq!(ms.len(), PLANS);
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let (p50, mean) = (ms[ms.len() / 2], ms.iter().sum::<f64>() / ms.len() as f64);
+            report.push(format!("{w}x{h} {}: set-up per test p50 {p50:.0} ms, mean {mean:.0} ms, max {:.0} ms", if forked { "fork  " } else { "replay" }, ms[ms.len() - 1]));
+        }
+    }
+    eprintln!("State set-up per test (20 tests per size):\n{}", report.join("\n"));
     states.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

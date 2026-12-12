@@ -19,6 +19,7 @@ pub mod run;
 pub mod spec;
 pub mod store;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -124,6 +125,8 @@ pub struct E2eCore {
     /// Runs counted for a plan's status.
     status_window: usize,
     retention: Mutex<usize>,
+    /// The workspace's States: a plan that starts from one forks its profile (see `run`).
+    states: Mutex<Option<Arc<crate::states::StatesCore>>>,
 }
 
 fn invalid<T>(m: impl Into<String>) -> Result<T> {
@@ -147,6 +150,7 @@ impl E2eCore {
             cancel: Arc::new(AtomicBool::new(false)),
             status_window: 10,
             retention: Mutex::new(20),
+            states: Mutex::new(None),
         })
     }
 
@@ -169,6 +173,32 @@ impl E2eCore {
     /// Runs kept per plan (default 20).
     pub fn set_retention(&self, n: u32) {
         *self.retention.lock().unwrap_or_else(|e| e.into_inner()) = n.max(1) as usize;
+    }
+
+    /// The workspace's States. With them, a plan that starts from a State runs from a fork of
+    /// the State's profile on their fork server (the State is built first, when it is not) instead
+    /// of replaying its set-up in every test; without them, or when the State cannot be forked,
+    /// the run replays as before.
+    pub fn attach_states(&self, states: Arc<crate::states::StatesCore>) {
+        *self.states.lock().unwrap_or_else(|e| e.into_inner()) = Some(states);
+    }
+
+    /// The fork of each State the plans in `plans` start from, for a run against `target`.
+    fn fork_starts(&self, plans: &[String], target: &RunTarget) -> HashMap<String, crate::states::ForkStart> {
+        let Some(states) = self.states.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return HashMap::new() };
+        // The profiles hold the app at the States' own URL: any other target replays.
+        let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
+        if !states.app_url().is_some_and(|u| same(&u, &target.url)) {
+            return HashMap::new();
+        }
+        let mut ids: Vec<String> = plans.iter().filter_map(|p| self.plan(p).ok()).filter_map(|p| if let Start::State { id } = p.start { Some(id) } else { None }).collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        states.materialize(Some(&ids));
+        ids.into_iter().filter_map(|id| states.fork_start(&id).map(|f| (id, f))).collect()
     }
 
     pub fn library(&self) -> &Library {
@@ -367,7 +397,13 @@ impl E2eCore {
             needs_states |= text.contains(".pyro-studio/playwright/states");
             let dir = self.lib.spec_path(id).parent().map(Path::to_owned).unwrap_or_else(|| self.lib.dir());
             for s in &sizes {
-                jobs.push(run::Job { plan: plan.id.clone(), size: s.clone(), spec_text: text.clone(), spec_dir: dir.clone() });
+                jobs.push(run::Job { plan: plan.id.clone(), size: s.clone(), spec_text: text.clone(), spec_dir: dir.clone(), fork: None });
+            }
+        }
+        let forks = self.fork_starts(&plans, &target);
+        for j in &mut jobs {
+            if let Ok(Plan { start: Start::State { id }, .. }) = self.plan(&j.plan) {
+                j.fork = forks.get(&id).map(|f| run::JobFork { endpoint: f.endpoint.clone(), profile: f.profile });
             }
         }
         if needs_states {
