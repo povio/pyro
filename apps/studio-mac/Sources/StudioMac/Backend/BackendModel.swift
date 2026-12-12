@@ -119,9 +119,9 @@ final class BackendModel: ObservableObject {
     var envClass: String { isLocal ? "local" : envRow["class"].s }
     var readOnlyReason: String {
         switch envClass {
-        case "production": "Production is read-only in Studio. Change it by merging a pull request."
-        case "staging": "Staging is read-only in Studio. Change it by merging a pull request."
-        case "preview": "Previews are read-only in Studio. Push to the branch and the pull request updates it."
+        case "production": "Production is read-only in Studio. It changes when work is signed off."
+        case "staging": "Staging is read-only in Studio. It changes when work is signed off."
+        case "preview": "Previews are read-only in Studio. Save your work and the preview updates."
         default: "This environment is read-only in Studio."
         }
     }
@@ -220,7 +220,7 @@ final class BackendModel: ObservableObject {
         guard let c = ctx else { return }
         let core = core
         _ = await run { try core.rollback(workspaceDir: c.dir, projectKey: c.pid, workspace: c.wid, baseWorkspace: c.baseId, keepThrough: keep, confirm: true) }
-        applyNote = "Rebuilt from base. The branch's migrations are pending again."
+        applyNote = "Rebuilt from base. This workspace's migrations are pending again."
         await loadSchema()
     }
 

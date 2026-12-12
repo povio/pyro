@@ -264,8 +264,8 @@ final class AppModel: ObservableObject {
             let r = try await self.doSave(w, message: nil)
             switch r.push {
             case .pullFirst: self.dialog = .pullFirst(w, incoming: Int(w.incoming))
-            case .failed: self.alert = AlertInfo(title: "Saved, but not pushed", message: r.pushMessage ?? "The changes are saved here and not on GitHub yet.")
-            case .noRemote: self.say("Saved \(r.files) \(r.files == 1 ? "file" : "files") (no remote to push to)")
+            case .failed: self.alert = AlertInfo(title: "Saved, but not online yet", message: r.pushMessage ?? "The changes are saved here and not on GitHub yet.")
+            case .noRemote: self.say("Saved \(r.files) \(r.files == 1 ? "file" : "files") (no online copy to send to)")
             default: self.say(r.commit == nil ? "Nothing new to save" : "Saved \(r.files) \(r.files == 1 ? "file" : "files")")
             }
         }
@@ -299,7 +299,7 @@ final class AppModel: ObservableObject {
             let r = try await self.doUpdate(w)
             switch r.outcome {
             case .upToDate: self.say("Already up to date with \(w.base)")
-            case .updated: self.say("Brought in \(r.commits) \(r.commits == 1 ? "commit" : "commits") from \(w.base)")
+            case .updated: self.say("Brought in \(r.commits) \(r.commits == 1 ? "change" : "changes") from \(w.base)")
             case .conflicts: self.dialog = .conflicts(w, r.conflicts, fromBase: true)
             }
         }
@@ -389,8 +389,8 @@ final class AppModel: ObservableObject {
 
     func askSignOff(_ w: Workspace) {
         let pr = w.pullRequest
-        dialog = .confirm(Confirm(title: "Sign off \(w.title)?", message: "Approves \(pr.map { "#\($0.number)" } ?? "the pull request") and merges it into \(w.base). The workspace, its branch and its dev server are then removed.", label: "Sign off") {
-            await self.attempt("Could not sign off") { confirm in let p = try await self.doSignOff(w, confirm: confirm); self.say("Merged #\(p.number) into \(w.base)") }
+        dialog = .confirm(Confirm(title: "Sign off \(w.title)?", message: "Approves \(pr.map { "#\($0.number)" } ?? "the review") and brings the work into \(w.base). The workspace and its dev server are then removed.", label: "Sign off") {
+            await self.attempt("Could not sign off") { confirm in let p = try await self.doSignOff(w, confirm: confirm); self.say("Signed off #\(p.number); it is in \(w.base)") }
         })
     }
 

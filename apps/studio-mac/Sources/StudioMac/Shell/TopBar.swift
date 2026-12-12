@@ -151,7 +151,7 @@ struct Switcher: View {
                     header("Base")
                     ForEach(model.list.filter { $0.kind == .base }, id: \.id) { row($0, indent: 0) }
                     header("Work")
-                    if roots.isEmpty { Text("Nothing started. Start work to make a branch.").font(T.xs).foregroundStyle(T.faint).padding(.horizontal, 8).padding(.vertical, 4) }
+                    if roots.isEmpty { Text("Nothing started. Start work to make a workspace.").font(T.xs).foregroundStyle(T.faint).padding(.horizontal, 8).padding(.vertical, 4) }
                     ForEach(roots, id: \.id) { r in
                         row(r, indent: 0)
                         ForEach(live.filter { $0.kind == .variant && $0.parent == r.id }, id: \.id) { row($0, indent: 1) }
@@ -321,7 +321,7 @@ struct ActionButtons: View {
                 else { Label("Update from \(ws.base)", systemImage: "arrow.down.to.line") }
             }
             .buttonStyle(.shell).disabled(isBase || !live)
-            .help(ws.behind > 0 ? "\(ws.base) has \(ws.behind) new commits" : "Bring \(ws.base) into this branch")
+            .help(ws.behind > 0 ? "\(ws.base) has \(ws.behind) new changes" : "Bring \(ws.base) into this workspace")
             }
 
             Button { Task { await model.save(ws) } } label: {
@@ -336,18 +336,18 @@ struct ActionButtons: View {
             if let pr = open {
                 Button { if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) } } label: {
                     HStack(spacing: 5) { Image(systemName: "arrow.triangle.pull"); Text("#\(pr.number)"); Dot(tone: checkTone(pr.checks)) }
-                }.buttonStyle(.shell).help("Open the pull request on GitHub")
+                }.buttonStyle(.shell).help("Open the review on GitHub")
             } else {
                 Button("Share") { model.dialog = .share(ws) }
                     .buttonStyle(unsaved == 0 && canShare ? ShellButtonStyle(kind: .primary) : ShellButtonStyle()).disabled(!canShare)
-                    .help(canShare ? "Open a pull request for review" : isBase ? "\(ws.base) is what everyone already has" : "Nothing is saved on this branch yet")
+                    .help(canShare ? "Share this workspace for review" : isBase ? "\(ws.base) is what everyone already has" : "Nothing is saved in this workspace yet")
             }
             if !overflow {
             Button { model.askSignOff(ws) } label: {
                 if compact { Image(systemName: "checkmark.seal") } else { Label("Sign off", systemImage: "checkmark.seal") }
             }
                 .buttonStyle(.shell).disabled(open == nil)
-                .help(open == nil ? "Share first: sign off merges the pull request" : "Approve and merge into \(ws.base)")
+                .help(open == nil ? "Share first: you can sign off once it is shared" : "Approve and bring into \(ws.base)")
             } else {
                 Menu {
                     Button("Update from \(ws.base)") { Task { await model.updateFromBase(ws) } }.disabled(isBase || !live)

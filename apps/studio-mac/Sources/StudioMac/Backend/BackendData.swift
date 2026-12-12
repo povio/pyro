@@ -68,7 +68,7 @@ struct DataSection: View {
                     }
                 }
                 HStack {
-                    Text("\(b.page["total"].i) rows").font(T.xs).foregroundStyle(T.muted)
+                    Text(plural(Int(b.page["total"].i), "row")).font(T.xs).foregroundStyle(T.muted)
                     Spacer()
                     Button("Previous") { b.offset = max(0, b.offset - 50); Task { await b.loadPage() } }.buttonStyle(.shellSmall).disabled(b.offset == 0)
                     Text("\(b.offset + 1)-\(min(b.offset + 50, b.page["total"].i))").font(T.xs).foregroundStyle(T.muted)

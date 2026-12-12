@@ -18,7 +18,7 @@ struct SyncStrip: View {
         var out: [StripItem] = []
         let base = ws.base
         if ws.status == .parked {
-            out.append(StripItem(id: "parked", tone: .warn, icon: "pause.circle", text: "Parked. The branch is kept; its worktree and running app are freed.", action: ("Resume", { Task { await model.resume(ws) } })))
+            out.append(StripItem(id: "parked", tone: .warn, icon: "pause.circle", text: "Parked. Your work is kept; its folder and running app are freed.", action: ("Resume", { Task { await model.resume(ws) } })))
             return out
         }
         if ws.updateInProgress {
@@ -26,16 +26,16 @@ struct SyncStrip: View {
         }
         if ws.kind == .base {
             if ws.changedFiles.isEmpty {
-                out.append(StripItem(id: "base", tone: .neutral, icon: "lock", text: "\(base) is read-only. Your first change starts a branch.", action: ("Start work", { model.dialog = .startWork(carryBase: false) })))
+                out.append(StripItem(id: "base", tone: .neutral, icon: "lock", text: "\(base) is read-only. Start work to make changes.", action: ("Start work", { model.dialog = .startWork(carryBase: false) })))
             } else {
                 out.append(StripItem(id: "base-edits", tone: .warn, icon: "lock", text: "\(base) is read-only, and has \(plural(ws.changedFiles.count, "unsaved change")).", action: ("Move to a new branch", { model.dialog = .startWork(carryBase: true) })))
             }
         }
         if ws.behind > 0 && ws.kind != .base {
-            out.append(StripItem(id: "behind", tone: .info, icon: "arrow.down.to.line", text: "\(base) moved: \(plural(Int(ws.behind), "new commit")).", action: ("Update from \(base)", { Task { await model.updateFromBase(ws) } })))
+            out.append(StripItem(id: "behind", tone: .info, icon: "arrow.down.to.line", text: "\(base) moved: \(plural(Int(ws.behind), "new change")).", action: ("Update from \(base)", { Task { await model.updateFromBase(ws) } })))
         }
         if ws.incoming > 0 {
-            out.append(StripItem(id: "incoming", tone: .info, icon: "person.2", text: "A teammate pushed \(plural(Int(ws.incoming), "commit")) to this branch.", action: ("Pull", { Task { await model.pull(ws) } })))
+            out.append(StripItem(id: "incoming", tone: .info, icon: "person.2", text: "A teammate saved \(plural(Int(ws.incoming), "change")) to this workspace.", action: ("Pull", { Task { await model.pull(ws) } })))
         }
         if let pr = ws.pullRequest, pr.state == .merged {
             out.append(StripItem(id: "merged", tone: .ok, icon: "checkmark.circle", text: "Merged into \(base) as #\(pr.number).", action: nil))
@@ -130,7 +130,7 @@ struct ChangesDrawer: View {
                     ForEach(ws.changedFiles, id: \.path) { f in FileRow(model: model, ws: ws, file: f) }
                     if let pr = ws.pullRequest { PullRequestBox(pr: pr).padding(12) }
                     else if ws.kind != .base {
-                        Text(ws.published ? "On GitHub. No pull request yet." : "Not on GitHub yet: Save pushes the branch.").font(T.xs).foregroundStyle(T.faint).padding(12)
+                        Text(ws.published ? "Shared online. Not shared for review yet." : "Not online yet: Save puts it there.").font(T.xs).foregroundStyle(T.faint).padding(12)
                     }
                 }
             }

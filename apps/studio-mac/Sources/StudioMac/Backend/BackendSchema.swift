@@ -152,7 +152,7 @@ struct MigrationsPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Migrations on this branch").font(.system(size: 13, weight: .semibold))
+                Text("Migrations in this workspace").font(.system(size: 13, weight: .semibold))
                 if b.migrations.isNull { Text("This project has not turned on migrations (no robodev/migrations folder).").font(T.xs).foregroundStyle(T.muted) }
                 if let n = b.applyNote { Text(n).font(T.xs).foregroundStyle(T.okInk) }
                 ForEach(b.migrations["errors"].a + b.migrations["problems"].a, id: \.id) { e in Text(e.s).font(T.xs).foregroundStyle(T.badInk) }
@@ -175,7 +175,7 @@ struct MigrationsPanel: View {
                     Button("Apply all pending") { Task { await b.apply(through: nil, confirm: false) } }.buttonStyle(.shellPrimary).disabled(pending.isEmpty)
                     Button("Roll back…") { b.askRollback() }.buttonStyle(.shell)
                 }
-                Text("Applying changes this workspace's database only. Rollback rebuilds the database from base and applies the branch's migrations again.").font(T.xs).foregroundStyle(T.faint)
+                Text("Applying changes this workspace's database only. Rollback rebuilds the database from base and applies this workspace's migrations again.").font(T.xs).foregroundStyle(T.faint)
                 if b.drift["drifted"].b {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("The database differs from its migrations", systemImage: "exclamationmark.triangle.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(T.warnInk)
@@ -187,7 +187,7 @@ struct MigrationsPanel: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack { Text(g.name).font(T.mono); Pill(text: "unsaved change", tone: .accent) }
                         Text(g.sql).font(T.mono).textSelection(.enabled).padding(8).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 6).fill(T.field))
-                        Text("Written into the branch's migrations folder. Save it with the rest of your work.").font(T.xs).foregroundStyle(T.faint)
+                        Text("Written into this workspace's migrations folder. Save it with the rest of your work.").font(T.xs).foregroundStyle(T.faint)
                     }
                 }
                 Divider().overlay(T.line)

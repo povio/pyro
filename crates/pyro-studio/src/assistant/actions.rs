@@ -722,7 +722,7 @@ pub fn register_workspace_actions(bus: &ActionBus, manager: Arc<Manager>) {
         ),
         WRITE,
     );
-    d("save", "Save: commit all unsaved changes of the workspace and push the branch.", schema(&[PW, WS, ("message", "string", "Commit message; written from the changed files when omitted.")], &[]), WRITE);
+    d("save", "Save: save all unsaved changes of the workspace and put them online.", schema(&[PW, WS, ("message", "string", "Name of this save; written from the changed files when omitted.")], &[]), WRITE);
     d("share", "Share: push the branch and open (or return) a pull request.", schema(&[PW, WS, ("title", "string", "Pull request title."), ("body", "string", "Pull request description."), ("draft", "boolean", "Open as a draft.")], &[]), ASK);
     d(
         "sign_off",

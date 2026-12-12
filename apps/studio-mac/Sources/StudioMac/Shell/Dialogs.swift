@@ -81,7 +81,7 @@ struct StartWorkDialog: View {
             if baseEdits > 0 && parent.isEmpty {
                 Toggle("Carry the \(plural(baseEdits, "unsaved change")) in \(model.project?.baseBranch ?? "main") into it", isOn: $carryBase).toggleStyle(.checkbox).font(T.sm)
             }
-            Text(parent.isEmpty ? "A new branch from \(model.project?.baseBranch ?? "main") as GitHub has it, in its own worktree." : "A variant branches from that workspace's branch; keep it or discard it later.").font(T.xs).foregroundStyle(T.muted)
+            Text(parent.isEmpty ? "A new workspace from \(model.project?.baseBranch ?? "main") as it is online now, in its own folder." : "A variant branches from that workspace's branch; keep it or discard it later.").font(T.xs).foregroundStyle(T.muted)
         } buttons: {
             Button("Cancel") { model.dialog = nil }.buttonStyle(.shell).keyboardShortcut(.cancelAction)
             Button(working ? "Starting…" : "Start work") {
@@ -122,13 +122,13 @@ struct ShareDialog: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle("Include before/after captures", isOn: $includeCaptures).toggleStyle(.checkbox).font(T.sm)
                     Text("Adds a summary of which screens changed, and by how much, to the description.").font(T.xs).foregroundStyle(T.muted)
-                    Toggle("Attach images (pushes them to the `pyro-studio-review` branch)", isOn: $attachImages).toggleStyle(.checkbox).font(T.sm).disabled(!includeCaptures)
+                    Toggle("Attach images (uploads them next to your work)", isOn: $attachImages).toggleStyle(.checkbox).font(T.sm).disabled(!includeCaptures)
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("What happens").font(.system(size: 12, weight: .semibold))
                 if unsaved > 0 { Text("Your \(plural(unsaved, "unsaved change")) are saved first.").font(T.xs).foregroundStyle(T.muted) }
-                Text("The branch is pushed and a pull request opens into \(ws.kind == .variant ? ws.parent ?? ws.base : ws.base). If one is open already, you get that one.").font(T.xs).foregroundStyle(T.muted)
+                Text("Your work goes online and opens for review into \(ws.kind == .variant ? ws.parent ?? ws.base : ws.base). If it is open already, you get that one.").font(T.xs).foregroundStyle(T.muted)
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 8).fill(T.panel2)).overlay(RoundedRectangle(cornerRadius: 8).stroke(T.line))
@@ -160,7 +160,7 @@ struct UnsavedParkDialog: View {
     let count: Int
     var body: some View {
         DialogFrame(title: count == 1 ? "Save your change before parking?" : "Save your \(count) changes before parking?") {
-            Text("Parking keeps the branch and frees its worktree and dev server. Unsaved changes would not survive without a save.").font(T.sm).foregroundStyle(T.muted)
+            Text("Parking keeps your work and frees its folder and dev server. Unsaved changes would not survive without a save.").font(T.sm).foregroundStyle(T.muted)
             VStack(alignment: .leading, spacing: 0) {
                 ForEach((model.ws(ws.id, in: ws.project) ?? ws).changedFiles.prefix(8), id: \.path) { f in
                     Text(f.path).font(T.mono).foregroundStyle(T.muted).padding(.horizontal, 8).padding(.vertical, 3)
@@ -195,7 +195,7 @@ struct PullFirstDialog: View {
     let ws: Workspace
     let incoming: Int
     var body: some View {
-        DialogFrame(title: "A teammate pushed to this branch") {
+        DialogFrame(title: "A teammate saved to this workspace") {
             Text("Your changes are saved here. GitHub has \(incoming > 0 ? plural(incoming, "commit") : "commits") of someone else on this branch, so your save was not pushed. Pull them in first, then Save again.")
                 .font(T.sm).foregroundStyle(T.muted).fixedSize(horizontal: false, vertical: true)
         } buttons: {
@@ -245,8 +245,8 @@ struct ConflictDialog: View {
     }
 
     var body: some View {
-        DialogFrame(title: fromBase ? "Conflicts with \(ws.base)" : "Conflicts with what was pushed", width: 560) {
-            Text("Nothing is lost. Pick what to keep in each file, then continue, or abort to leave the branch as it was.").font(T.sm).foregroundStyle(T.muted)
+        DialogFrame(title: fromBase ? "Conflicts with \(ws.base)" : "Conflicts with a teammate's changes", width: 560) {
+            Text("Nothing is lost. Pick what to keep in each file, then continue, or abort to leave the workspace as it was.").font(T.sm).foregroundStyle(T.muted)
             VStack(spacing: 0) {
                 ForEach(conflicts, id: \.path) { c in
                     VStack(alignment: .leading, spacing: 6) {
@@ -271,7 +271,7 @@ struct ConflictDialog: View {
         } buttons: {
             Button("Abort update") {
                 working = true
-                Task { model.dialog = nil; await model.attempt("Could not abort") { _ in try await model.doAbort(ws); model.say("Update given up; the branch is as it was") } }
+                Task { model.dialog = nil; await model.attempt("Could not abort") { _ in try await model.doAbort(ws); model.say("Update given up; the workspace is as it was") } }
             }.buttonStyle(.shell).disabled(working)
             Button("Decide later") { model.dialog = nil }.buttonStyle(.shell).keyboardShortcut(.cancelAction)
             Button(working ? "Continuing…" : "Continue") {

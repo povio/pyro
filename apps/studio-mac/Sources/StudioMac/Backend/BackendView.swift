@@ -161,7 +161,7 @@ struct EnvironmentsSection: View {
                 if let w = b.ctx.flatMap({ c in b.previews[c.wid] }) { PreviewCard(report: w) }
                 else if let step = b.shareProgress { HStack { ProgressView().controlSize(.small); Text(step).font(T.sm) }.padding(12).background(RoundedRectangle(cornerRadius: 8).fill(T.panel)) }
                 Text("Environments").font(.system(size: 14, weight: .semibold))
-                Text("Robodev deploys when a pull request merges, so Studio has no promote button. Staging and production are read-only here.").font(T.xs).foregroundStyle(T.muted)
+                Text("Robodev deploys when work is signed off, so Studio has no promote button. Staging and production are read-only here.").font(T.xs).foregroundStyle(T.muted)
                 ForEach(b.envRows, id: \.id) { r in
                     HStack(spacing: 12) {
                         Dot(tone: r["class"].s == "production" ? .bad : r["class"].s == "staging" ? .warn : r["class"].s == "local" ? .ok : .info)
@@ -175,7 +175,7 @@ struct EnvironmentsSection: View {
                             }
                             Text(r["url"].s.isEmpty ? "No dev server running" : r["url"].s).font(T.mono).foregroundStyle(T.muted)
                             HStack(spacing: 10) {
-                                if let br = r["branch"].opt { Text("branch \(br)").font(T.xs).foregroundStyle(T.faint) }
+                                if let br = r["branch"].opt { Text("workspace \(br)").font(T.xs).foregroundStyle(T.faint) }
                                 if let at = r["last_deploy_at"].opt { Text("last deploy \(at) \(r["last_deploy_status"].s)").font(T.xs).foregroundStyle(T.faint) }
                                 if r["databases"].a.count > 0 { Text("databases: \(r["databases"].a.map(\.s).joined(separator: ", "))").font(T.xs).foregroundStyle(T.faint) }
                             }
@@ -194,7 +194,7 @@ struct PreviewCard: View {
     let report: J
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack { Image(systemName: "eye").foregroundStyle(T.okInk); Text("This workspace's pull request preview").font(.system(size: 13, weight: .semibold)); Pill(text: report["name"].s, mono: true); Pill(text: report["state"].s, tone: report["state"].s == "ready" ? .ok : .warn) }
+            HStack { Image(systemName: "eye").foregroundStyle(T.okInk); Text("This workspace's preview").font(.system(size: 13, weight: .semibold)); Pill(text: report["name"].s, mono: true); Pill(text: report["state"].s, tone: report["state"].s == "ready" ? .ok : .warn) }
             if let u = report["url"].opt, let url = URL(string: u) { Link(u, destination: url).font(T.mono) }
             Text(report["message"].s).font(T.xs).foregroundStyle(T.muted)
             let rows = report["migrations"]["rows"].a
