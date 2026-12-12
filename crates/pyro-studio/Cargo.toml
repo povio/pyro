@@ -25,6 +25,7 @@ libc = "0.2"
 uniffi = { version = "0.33", features = ["cli"] }
 # The codecs the pyro binary has: pyro-media does not build without one.
 pyro-media = { workspace = true, features = ["av1", "h264", "vpx"] }
+png = "0.18"
 oxc_parser = "0.75.0"
 oxc_allocator = "0.75.0"
 oxc_ast = "0.75.0"

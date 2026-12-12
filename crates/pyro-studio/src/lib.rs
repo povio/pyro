@@ -5,11 +5,13 @@
 pub mod assistant;
 pub mod edit;
 pub mod engine;
+pub mod flows;
 #[cfg(unix)]
 pub mod frames;
 pub mod host;
 pub mod inspect;
 pub mod palette;
+pub mod review;
 #[cfg(unix)]
 pub mod structure;
 #[cfg(target_os = "macos")]
@@ -29,6 +31,10 @@ mod surface;
 pub mod states;
 #[cfg(target_os = "macos")]
 pub mod states_ffi;
+#[cfg(target_os = "macos")]
+mod flows_ffi;
+#[cfg(target_os = "macos")]
+mod review_ffi;
 #[cfg(unix)]
 pub mod workspace;
 #[cfg(target_os = "macos")]
