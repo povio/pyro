@@ -48,7 +48,7 @@ struct ThreadsTest {
             big.append(["step": "file_change", "path": "src/file-\(i).ts", "summary": "@@ -1 +1 @@\n-const v = \(i)\n+const v = \(i + 1)\n"])
         }
         big.append(["step": "finish", "input_tokens": 9, "output_tokens": 9])
-        let story = (0..<150).map { "Line \($0) of the story. " + ($0 % 5 == 4 ? "\n\n" : "") }
+        let story = (0..<400).map { "Line \($0) of the story. " + ($0 % 5 == 4 ? "\n\n" : "") }
         let slowA: [[String: Any]] = [["step": "text", "chunks": story, "delay_ms": 25], ["step": "finish", "input_tokens": 1, "output_tokens": 1]]
         let slowB: [[String: Any]] = [["step": "write_file", "path": "slow.txt", "content": "slow\n"], ["step": "text", "chunks": story, "delay_ms": 25], ["step": "finish"]]
         let models: [[String: Any]] = [["id": "gemini-x", "name": "Gemini X"], ["id": "gemini-y", "name": "Gemini Y"]]
@@ -404,11 +404,11 @@ struct ThreadsTest {
             let live = items(s, .assistant).last!
             guard !live.done, s.status == "running" else { return "the message is not live" }
             shot("midstream", thread: a)
-            guard s.running, !live.done, live.text.count < 150 * 26 else { return "the story ended before the render" }
+            guard s.running, !live.done, live.text.count < 400 * 26 else { return "the story ended before the render" }
             t.interrupt(a)
             guard await wait({ s.status == "idle" && s.runs.count == runs + 1 }) else { return "Stop did not end the run: \(s.status)" }
             guard s.runs.last?.status == "interrupted", footers(s).last?.status == "interrupted" else { return "run \(String(describing: s.runs.last?.status))" }
-            guard live.text.count < 150 * 26 else { return "the whole text arrived" }
+            guard live.text.count < 400 * 26 else { return "the whole text arrived" }
             guard s.rows.contains(where: { if case .block(let bl) = $0 { bl.owner == live.id } else { false } }) else { return "the interrupted message lost its rows" }
             return nil
         }

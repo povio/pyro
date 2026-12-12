@@ -11,11 +11,14 @@
 //! write lock, and `GIT_OPTIONAL_LOCKS=0` for reads.
 
 use std::collections::HashSet;
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::workspace::git::{default_signals, is_read_only, repo_lock, tool_path, Out};
+
+static DIFFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Checkpoints {
     git: String,
@@ -156,7 +159,8 @@ impl Checkpoints {
         let top = self.toplevel(cwd).ok_or_else(|| format!("{} is not in a git repository any more.", cwd.display()))?;
         let to = match to_ref {
             Some(r) => r.to_string(),
-            None => self.snapshot_tree(&top, "diff")?,
+            // Its own temporary index each time: several diffs may run at once (every run footer asks for one).
+            None => self.snapshot_tree(&top, &format!("diff{}", DIFFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))?,
         };
         let out = self.run(&top, &["diff", "--no-color", "--no-ext-diff", "--no-renames", from_ref, &to, "--"], &[], None);
         if !out.ok {
@@ -241,6 +245,26 @@ mod tests {
         // temp dirs are not inside a repository on a normal machine; skip if this one is.
         if Checkpoints::default().toplevel(&dir).is_none() {
             assert_eq!(Checkpoints::default().create(&dir, "t", 1).unwrap(), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diffs_asked_at_once_do_not_share_a_temporary_index() {
+        let dir = std::env::temp_dir().join(format!("pst-ckpt-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        let c = std::sync::Arc::new(Checkpoints::default());
+        let r = c.create(&dir, "t1", 1).unwrap().unwrap();
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let handles: Vec<_> = (0..8).map(|_| { let (c, d, r) = (c.clone(), dir.clone(), r.clone()); std::thread::spawn(move || c.diff(&d, &r, None).unwrap()) }).collect();
+        for h in handles {
+            let out = h.join().unwrap();
+            assert!(out.contains("-one") && out.contains("+two"), "{out}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
