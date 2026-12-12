@@ -25,9 +25,12 @@ pub struct Options {
     pub choices: HashMap<u64, Choice>,
     /// Token name to the CSS file (relative to the project) it was read from, when known.
     pub token_files: HashMap<String, String>,
+    /// Plain HTML/CSS: an element with no rule of its own gets a `style` attribute instead of a
+    /// class rule in the stylesheet.
+    pub html_style_attribute: bool,
 }
 
-/// Turns changes into edits of one kind of project. Phase 9 adds a second implementation.
+/// Turns changes into edits of one kind of project. [`super::html_css::HtmlCss`] is the second.
 pub trait Adapter {
     fn name(&self) -> &'static str;
     /// Whether this adapter writes this kind of change.

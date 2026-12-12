@@ -8,11 +8,15 @@
 //! text outside the hunks is never touched, so formatting stays byte for byte. After apply, the
 //! project's own formatter (prettier or biome) runs on the touched files, when it has one.
 //!
-//! Two adapters exist: [`react_tailwind::ReactTailwind`] (JSX in `.tsx/.jsx`, Tailwind v4
-//! utilities) for element edits and [`theme_css::ThemeCss`] for tokens. A second framework adapter
-//! (phase 9) implements the same trait.
+//! Adapters: [`react_tailwind::ReactTailwind`] and [`structure::ReactStructure`] (JSX in
+//! `.tsx/.jsx`, Tailwind v4 utilities), [`html_css::HtmlCss`] (plain `.html` and its CSS, phase 9)
+//! and [`theme_css::ThemeCss`] for tokens. [`detect`] chooses per project and per change.
 
 pub mod adapter;
+pub mod css_src;
+pub mod detect;
+pub mod html_css;
+pub mod html_src;
 pub mod react_tailwind;
 pub mod roundtrip;
 pub mod structure;
@@ -100,6 +104,14 @@ pub enum RefusalKind {
     Unsupported,
     /// The token is not declared in any CSS file of the project.
     NoTheme,
+    /// The element is made by a script: it is not in the HTML file.
+    Script,
+    /// The rule that decides the value is in a third-party stylesheet.
+    ThirdParty,
+    /// An `!important` declaration decides the value.
+    Important,
+    /// The file is minified: an edit would rewrite its one long line.
+    Minified,
 }
 
 /// An edit that is not written, and why.
@@ -212,17 +224,30 @@ impl WritePlan {
     }
 }
 
-/// Plans every change with the adapters that handle it.
+/// Plans every change with the adapter the project and the change's file call for
+/// ([`detect::route`]).
 pub fn plan(changes: &[Change], root: &Path, opts: &Options) -> WritePlan {
-    let adapters: [&dyn Adapter; 3] = [&structure::ReactStructure, &react_tailwind::ReactTailwind, &theme_css::ThemeCss];
+    let stack = detect::detect(root);
+    let adapters: [&dyn Adapter; 4] = [&structure::ReactStructure, &react_tailwind::ReactTailwind, &theme_css::ThemeCss, &html_css::HtmlCss];
     let mut plan = WritePlan::default();
-    for a in adapters {
-        let mine: Vec<Change> = changes.iter().filter(|c| a.handles(c)).cloned().collect();
+    let mut routed: Vec<(usize, &Change)> = Vec::new();
+    for c in changes {
+        match detect::route(c, &stack) {
+            detect::Route::Adapter(name) => {
+                if let Some(i) = adapters.iter().position(|a| a.name() == name) {
+                    routed.push((i, c));
+                }
+            }
+            detect::Route::Refuse(reason) => plan.refusals.push(Refusal { change: c.id, kind: RefusalKind::Unsupported, reason, at: None, choices: vec![] }),
+        }
+    }
+    for (i, a) in adapters.iter().enumerate() {
+        let mine: Vec<Change> = routed.iter().filter(|(k, c)| *k == i && a.handles(c)).map(|(_, c)| (*c).clone()).collect();
         if mine.is_empty() {
             continue;
         }
         let mut sub = a.plan(&mine, root, opts);
-        if !plan.edits.is_empty() && a.name() != "react-structure" {
+        if !plan.edits.is_empty() && a.name() != "react-structure" && a.name() != "html-css" {
             // Structure edits move the code the other edits' positions refer to: a file both
             // touch is written for the structure now and for the rest on the next Save.
             let taken: Vec<PathBuf> = plan.edits.iter().map(|e| e.file.clone()).collect();
