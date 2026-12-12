@@ -150,6 +150,21 @@ impl Checkpoints {
         Ok(())
     }
 
+    /// The unified diff from a checkpoint to another one (`to_ref`), or to the files as they are
+    /// now (None). Text only; binary files show as "Binary files differ".
+    pub fn diff(&self, cwd: &Path, from_ref: &str, to_ref: Option<&str>) -> Result<String, String> {
+        let top = self.toplevel(cwd).ok_or_else(|| format!("{} is not in a git repository any more.", cwd.display()))?;
+        let to = match to_ref {
+            Some(r) => r.to_string(),
+            None => self.snapshot_tree(&top, "diff")?,
+        };
+        let out = self.run(&top, &["diff", "--no-color", "--no-ext-diff", "--no-renames", from_ref, &to, "--"], &[], None);
+        if !out.ok {
+            return Err(format!("git diff failed: {}", out.problem()));
+        }
+        Ok(out.stdout)
+    }
+
     /// Removes the refs of checkpoints `from_number` and later (all of them with 0).
     pub fn drop_refs(&self, cwd: &Path, thread: &str, from_number: u32) {
         let Some(top) = self.toplevel(cwd) else { return };

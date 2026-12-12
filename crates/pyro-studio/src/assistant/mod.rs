@@ -373,6 +373,13 @@ impl AssistantCore {
         Ok(())
     }
 
+    /// Starts the tool socket if it is not open (as the first ask does) and says how a session
+    /// reaches it: the `studio-mcp` program and the socket. For `crate::threads`.
+    pub fn mcp_bridge(&self) -> Result<(PathBuf, PathBuf), AssistantError> {
+        self.ensure_mcp()?;
+        Ok((self.mcp_binary.clone(), self.socket.clone()))
+    }
+
     fn mcp_config_for(&self, thread: &str) -> Result<(PathBuf, (String, Vec<String>)), AssistantError> {
         let command = mcp::server_command(&self.mcp_binary, &self.socket, thread);
         let cfg = McpConfig { servers: [("studio".to_string(), McpServerEntry { command: command.0.clone(), args: command.1.clone() })].into() };

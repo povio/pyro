@@ -203,6 +203,25 @@ impl Orchestrator {
         rows
     }
 
+    /// The unified diff of what run `run` changed: from the files at its start (its checkpoint)
+    /// to the start of the next run, or to the files as they are now when it is the last one.
+    /// Empty when the run has no checkpoint (checkpoints are off, or the folder is no
+    /// repository). Git runs without the global lock.
+    pub fn turn_diff(&self, thread: &str, run: &str) -> Result<String, Refusal> {
+        let (cwd, from, to) = {
+            let st = lock(&self.inner.state);
+            let t = st.threads.get(thread).ok_or_else(|| Refusal::new("This thread does not exist."))?;
+            if !t.proj.runs.iter().any(|r| r.id == run) {
+                return Err(Refusal::new("This thread has no such run."));
+            }
+            let p = &t.proj;
+            let Some(mine) = p.checkpoints.iter().find(|c| c.run == run) else { return Ok(String::new()) };
+            let next = p.checkpoints.iter().filter(|c| c.number > mine.number).min_by_key(|c| c.number);
+            (p.cwd.clone(), mine.git_ref.clone(), next.map(|c| c.git_ref.clone()))
+        };
+        self.inner.ckpt.diff(Path::new(&cwd), &from, to.as_deref()).map_err(|e| Refusal::new(format!("Could not read the changes: {e}")))
+    }
+
     /// The stored events of a thread after `after` (0 for all).
     pub fn events_after(&self, thread: &str, after: Sequence) -> Vec<Stored> {
         lock(&self.inner.state).threads.get(thread).map(|t| t.log.iter().filter(|s| s.seq > after).cloned().collect()).unwrap_or_default()

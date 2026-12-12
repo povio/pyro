@@ -272,6 +272,14 @@ impl ActionBus {
         *self.sink.write().unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
+    /// Adds a second source of defaults: asked when the one already set knows nothing about the
+    /// thread (the threads of `crate::threads` are not in the assistant's own store).
+    pub fn chain_defaults(&self, extra: Defaults) {
+        let mut slot = self.defaults.write().unwrap_or_else(|e| e.into_inner());
+        let first = slot.take();
+        *slot = Some(Arc::new(move |thread| first.as_ref().and_then(|f| f(thread)).or_else(|| extra(thread))));
+    }
+
     /// Where an agent's `project` and `workspace` default to, by thread id.
     pub fn set_defaults(&self, defaults: Option<Defaults>) {
         *self.defaults.write().unwrap_or_else(|e| e.into_inner()) = defaults;

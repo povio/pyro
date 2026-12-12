@@ -447,7 +447,30 @@ impl ThreadProjection {
             queued: self.queue.len() as u32,
             archived: self.archived,
             updated_at: self.updated_at,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            mode: self.mode,
+            preview: self.preview(),
         }
+    }
+
+    /// The last finished message, flattened to one short line (a streaming reply is not shown
+    /// until it is done, so the preview changes once per message, not once per word).
+    pub fn preview(&self) -> String {
+        for item in self.items.iter().rev() {
+            if let ItemBody::UserMessage { text, .. } | ItemBody::AssistantText { text, done: true } = &item.body {
+                let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if one.is_empty() {
+                    continue;
+                }
+                let mut short: String = one.chars().take(120).collect();
+                if one.chars().count() > 120 {
+                    short.push('…');
+                }
+                return short;
+            }
+        }
+        String::new()
     }
 }
 
@@ -463,6 +486,15 @@ pub struct ThreadSummary {
     pub queued: u32,
     pub archived: bool,
     pub updated_at: u64,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub mode: RuntimeMode,
+    /// The last finished message on one line.
+    #[serde(default)]
+    pub preview: String,
 }
 
 /// Why a command was not carried out, in words for a person.
