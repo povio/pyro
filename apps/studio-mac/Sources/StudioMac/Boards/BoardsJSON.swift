@@ -32,6 +32,7 @@ func boardsWords(_ e: Error) -> String {
 
 func boardsCode(_ e: Error) -> String {
     if let b = e as? BoardsFfiError, case .Failed(let c, _) = b { return c }
+    if let b = e as? BackendFfiError, case .Failed(let c, _) = b { return c }
     if let a = e as? ActionError, case .Failed(let c, _) = a { return c }
     return ""
 }

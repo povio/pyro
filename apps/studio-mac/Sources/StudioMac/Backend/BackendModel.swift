@@ -111,7 +111,7 @@ final class BackendModel: ObservableObject {
     }
 
     var isRobodev: Bool { app.map { $0.projectId.map($0.isRobodev) ?? false } ?? false }
-    var project: J { ctx.map { J(text: core.detectProject(root: $0.root)) } ?? J(nil) }
+    var project: J { ctx.map { J(text: core.detectProject(root: $0.dir)) } ?? J(nil) }
     var isLocal: Bool { env == "local" }
     var envRow: J { envRows.first { $0["name"].s == env } ?? J(nil) }
     /// Staging, production and previews: Studio reads them and never writes.

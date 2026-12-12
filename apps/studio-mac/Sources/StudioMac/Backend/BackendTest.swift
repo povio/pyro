@@ -160,6 +160,9 @@ struct BackendTest {
             let pending = bm.migrations["rows"].a.filter { $0["status"].s == "pending" }.map { $0["name"].s }
             guard pending == ["0001_add_notes_pinned.sql"] else { return "pending \(pending): \(bm.migrations.text())" }
             await snap("schema-pending", .schema)
+            bm.schemaView = 1
+            await snap("schema-er", .schema)
+            bm.schemaView = 0
             await bm.apply(through: nil, confirm: false)
             guard bm.error == nil else { return bm.error }
             guard has(a.id, "notes", "pinned") == true else { return "A has no pinned column: \(String(describing: has(a.id, "notes", "pinned")))" }
@@ -293,6 +296,31 @@ struct BackendTest {
             await snap("production-readonly", .schema)
             await bm.select(env: "local")
             return nil
+        }
+        await step("Projects home: list Robodev projects, create asks first, an unlinked repo can be linked") {
+            await bm.listProjects()
+            guard bm.projectsList.map({ $0["name"].s }).sorted() == ["Acme", "Other"] else { return "projects \(bm.projectsList.map { $0["name"].s })" }
+            let before = fake.requests().filter { $0.hasPrefix("POST /v1/projects") }.count
+            _ = await bm.createProject(name: "Brand New", confirm: false)
+            guard case .confirm(let c)? = model.dialog else { return "no confirmation dialog: \(bm.error ?? "")" }
+            guard fake.requests().filter({ $0.hasPrefix("POST /v1/projects") }).count == before else { return "created before the answer" }
+            await c.run()
+            model.dialog = nil
+            await bm.listProjects()
+            guard bm.projectsList.contains(where: { $0["name"].s == "Brand New" }) else { return "not created: \(bm.error ?? "")" }
+            // a plain repository (no link file) opened as a project, then linked to a Robodev project
+            let plain = dir + "/plain"
+            try? FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true)
+            Self.sh(plain, ["init", "-q", "-b", "main"]); try "x".write(toFile: plain + "/a.txt", atomically: true, encoding: .utf8)
+            Self.sh(plain, ["add", "."]); Self.sh(plain, ["commit", "-q", "-m", "x"])
+            let p2 = try await model.doOpenProject(folder: plain)
+            await model.open(project: p2.id)
+            guard !model.isRobodev(p2.id) else { return "plain repo detected as Robodev" }
+            await snap("backend-not-robodev")
+            await bm.link(projectId: "prj_demo", apiUrl: fake.url())
+            guard model.isRobodev(p2.id) else { return "link did not take: \(bm.error ?? "")" }
+            await bm.unlink()
+            return model.isRobodev(p2.id) ? "unlink did not take" : nil
         }
         await step("no request left the machine for the real services") {
             let reqs = fake.requests()
