@@ -131,24 +131,53 @@ final class CanvasNSView: NSView {
             l.frame = CGRect(x: slot.x, y: slot.y, width: slot.width, height: slot.height)
             let label = labelLayers[slot.id] ?? CATextLayer()
             if labelLayers[slot.id] == nil {
-                label.font = NSFont.systemFont(ofSize: 30, weight: .medium)
-                label.fontSize = 30
+                label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+                label.fontSize = 12
                 label.contentsScale = 4
                 label.truncationMode = .end
+                label.anchorPoint = CGPoint(x: 0, y: 1)
+                label.actions = ["position": NSNull(), "bounds": NSNull(), "transform": NSNull(), "string": NSNull()]
                 world.addSublayer(label)
                 labelLayers[slot.id] = label
             }
             label.string = slot.name
             label.foregroundColor = NSColor.secondaryLabelColor.cgColor
-            label.frame = CGRect(x: slot.x, y: slot.y - labelGap - 8, width: slot.width, height: 38)
         }
+        layoutLabels()
         updateOverlays()
         if fit { fitAll() }
     }
 
-    /// Zoom and pan so that every frame of the page is in view.
-    func fitAll() {
-        let slots = model.allSlots
+    /// Frame labels keep one size on screen (12 pt) and are elided to the frame's width.
+    private func layoutLabels() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for slot in model.allSlots {
+            guard let label = labelLayers[slot.id] else { continue }
+            label.string = slot.name
+            label.bounds = CGRect(x: 0, y: 0, width: max(20, slot.width * zoom), height: 18)
+            label.position = CGPoint(x: slot.x, y: slot.y - 4 / zoom)
+            label.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
+        }
+    }
+
+    /// Zoom and pan to the frames of the selected State's row when a State is selected on a page; otherwise to the whole page.
+    func fitAll(page: Bool = false) {
+        var slots = model.allSlots
+        if !page, let sel = model.states.selected, model.states.activePage != livePageId {
+            let row = slots.filter { $0.state == sel }
+            if !row.isEmpty { slots = row }
+        }
+        fit(slots)
+    }
+
+    /// Zoom to one frame.
+    func fit(frame: UInt32) {
+        if let s = model.allSlots.first(where: { $0.id == frame }) { fit([s]) }
+    }
+
+    private func fit(_ slots: [FrameSlot]) {
         guard bounds.width > 100, !slots.isEmpty else { return }
         let minX = slots.map(\.x).min()!, maxX = slots.map { $0.x + $0.width }.max()!
         let minY = slots.map(\.y).min()! - labelGap, maxY = slots.map { $0.y + $0.height }.max()!
@@ -258,6 +287,7 @@ final class CanvasNSView: NSView {
         dropParent.lineWidth = 1.5 / zoom
         dropParent.lineDashPattern = [NSNumber(value: Double(6 / zoom)), NSNumber(value: Double(4 / zoom))]
         if let d = model.drag { showDrag(d) }
+        layoutLabels()
         for l in guideLabels { l.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom)) }
         CATransaction.commit()
         updateOverlays()
@@ -539,6 +569,11 @@ final class CanvasNSView: NSView {
         switch model.mode {
         case .select:
             model.states.focusedFrame = slot.id
+            if event.clickCount == 2, model.states.isStateFrame(slot.id) {
+                fit(frame: slot.id)
+                press = nil
+                return
+            }
             if model.states.isStateFrame(slot.id) {
                 model.states.notice = "Select works on Live frames"
                 press = nil

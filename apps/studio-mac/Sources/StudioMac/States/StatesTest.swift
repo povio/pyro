@@ -258,7 +258,7 @@ final class StatesTestRun {
 
         step("app URL was handed to the States", main { c.server?.appUrl == app || c.core != nil })
         print("statestest: \(failures == 0 ? "ALL PASS" : "\(failures) FAILED") in \(ms(t0, CACurrentMediaTime()))")
-        main { c.leftTab = "layers"; model.canvas?.fitAll() }
+        main { c.leftTab = "layers"; model.canvas?.fitAll(page: true) }
         Thread.sleep(forTimeInterval: 0.5)
         main { model.canvas?.snapshot(to: "/tmp/statestest-matrix.png") }
         Thread.sleep(forTimeInterval: 1.0)

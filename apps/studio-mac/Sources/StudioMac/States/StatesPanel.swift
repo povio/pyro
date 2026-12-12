@@ -178,7 +178,10 @@ struct PageBar: View {
             }
             Spacer()
             if let n = states.notice { Text(n).font(T.xxs).foregroundStyle(T.warnInk).lineLimit(1) }
-            Button { model.canvas?.fitAll() } label: { Label("Fit", systemImage: "arrow.up.left.and.down.right.magnifyingglass").font(.system(size: 12)) }.buttonStyle(.plain).help("Zoom to fit")
+            Button { model.canvas?.fitAll() } label: { Label("Fit", systemImage: "arrow.up.left.and.down.right.magnifyingglass").font(.system(size: 12)) }.buttonStyle(.plain).help(states.selected != nil && states.activePage != livePageId ? "Zoom to the selected State's row (double-click a frame to zoom to it)" : "Zoom to fit")
+            if states.selected != nil && states.activePage != livePageId {
+                Button { model.canvas?.fitAll(page: true) } label: { Text("Fit page").font(.system(size: 12)) }.buttonStyle(.plain).help("Zoom to the whole page")
+            }
             Button { states.resetFocused() } label: { Label("Reset to state", systemImage: "arrow.counterclockwise").font(.system(size: 12)) }
                 .buttonStyle(.plain).help("Reset the frame you last used to its State (⇧⌘R)")
         }
