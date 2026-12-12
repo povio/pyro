@@ -15,6 +15,7 @@
 pub mod adapter;
 pub mod react_tailwind;
 pub mod roundtrip;
+pub mod structure;
 pub mod tailwind;
 pub mod theme_css;
 
@@ -190,7 +191,17 @@ impl WritePlan {
             if e.hunks.is_empty() {
                 continue;
             }
-            let now = std::fs::read_to_string(&e.file).map_err(|x| format!("{}: {x}", e.file.display()))?;
+            let now = match std::fs::read_to_string(&e.file) {
+                Ok(t) => t,
+                // A new file (extract component): nothing there, nothing planned over.
+                Err(x) if x.kind() == std::io::ErrorKind::NotFound && e.base.is_empty() => {
+                    if let Some(dir) = e.file.parent() {
+                        std::fs::create_dir_all(dir).map_err(|x| format!("{}: {x}", dir.display()))?;
+                    }
+                    String::new()
+                }
+                Err(x) => return Err(format!("{}: {x}", e.file.display())),
+            };
             if now != e.base {
                 return Err(format!("{} changed since the plan was made; plan again", e.file.display()));
             }
@@ -203,13 +214,27 @@ impl WritePlan {
 
 /// Plans every change with the adapters that handle it.
 pub fn plan(changes: &[Change], root: &Path, opts: &Options) -> WritePlan {
-    let adapters: [&dyn Adapter; 2] = [&react_tailwind::ReactTailwind, &theme_css::ThemeCss];
+    let adapters: [&dyn Adapter; 3] = [&structure::ReactStructure, &react_tailwind::ReactTailwind, &theme_css::ThemeCss];
     let mut plan = WritePlan::default();
     for a in adapters {
         let mine: Vec<Change> = changes.iter().filter(|c| a.handles(c)).cloned().collect();
-        if !mine.is_empty() {
-            plan.merge(a.plan(&mine, root, opts));
+        if mine.is_empty() {
+            continue;
         }
+        let mut sub = a.plan(&mine, root, opts);
+        if !plan.edits.is_empty() && a.name() != "react-structure" {
+            // Structure edits move the code the other edits' positions refer to: a file both
+            // touch is written for the structure now and for the rest on the next Save.
+            let taken: Vec<PathBuf> = plan.edits.iter().map(|e| e.file.clone()).collect();
+            let (clash, keep): (Vec<FileEdit>, Vec<FileEdit>) = sub.edits.into_iter().partition(|e| taken.contains(&e.file));
+            sub.edits = keep;
+            for e in clash {
+                for id in e.intents {
+                    sub.refusals.push(Refusal { change: id, kind: RefusalKind::Unsupported, reason: format!("{} is rewritten by a structure edit in the same Save, which moves the code this edit points at. Save again: it is written next.", e.file.display()), at: None, choices: vec![] });
+                }
+            }
+        }
+        plan.merge(sub);
     }
     plan
 }
@@ -350,7 +375,7 @@ pub fn unified_diff(name: &str, old: &str, new: &str) -> String {
 }
 
 /// Files under `root` with one of `exts`, skipping dependency and build folders.
-pub(crate) fn project_files(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
+pub fn project_files(root: &Path, exts: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {

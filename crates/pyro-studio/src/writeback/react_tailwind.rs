@@ -413,17 +413,17 @@ impl Project {
         Project { root, files, theme }
     }
 
-    fn file(&self, p: &Path) -> Option<&Parsed> {
+    pub(crate) fn file(&self, p: &Path) -> Option<&Parsed> {
         self.files.iter().find(|(f, _)| f == p).map(|(_, x)| x)
     }
 
-    fn place(&self, file: &Path, at: usize) -> Place {
+    pub(crate) fn place(&self, file: &Path, at: usize) -> Place {
         let (line, column) = self.file(file).map_or((1, 1), |p| line_col(&p.src, at));
         Place { file: rel(&self.root, file), line, column }
     }
 
     /// The parsed file `name` (a path, a `file://` URL or a dev-server path like `/src/App.tsx`) is.
-    fn resolve(&self, name: &str) -> Option<&PathBuf> {
+    pub(crate) fn resolve(&self, name: &str) -> Option<&PathBuf> {
         let n = name.strip_prefix("file://").unwrap_or(name);
         let n = n.split(['?', '#']).next().unwrap_or(n);
         let exact = self.files.iter().find(|(f, _)| f.to_str() == Some(n));
@@ -443,7 +443,7 @@ impl Project {
     }
 
     /// Usages of the component `name`: `(file, element index)`.
-    fn usages(&self, name: &str) -> Vec<(&PathBuf, usize)> {
+    pub(crate) fn usages(&self, name: &str) -> Vec<(&PathBuf, usize)> {
         let mut out = Vec::new();
         for (f, p) in &self.files {
             for (i, e) in p.els.iter().enumerate() {
@@ -456,7 +456,7 @@ impl Project {
     }
 
     /// The element a target is, or why not.
-    fn locate(&self, t: &Target) -> Result<(PathBuf, usize), (RefusalKind, String, Option<Place>)> {
+    pub(crate) fn locate(&self, t: &Target) -> Result<(PathBuf, usize), (RefusalKind, String, Option<Place>)> {
         let tag_ok = |e: &El| e.tag.eq_ignore_ascii_case(&t.tag) && e.intrinsic();
         if let Some(s) = t.source.as_ref().filter(|s| !s.inferred) {
             let Some(file) = self.resolve(&s.file) else {
@@ -560,7 +560,7 @@ impl Adapter for ReactTailwind {
     }
 
     fn handles(&self, change: &Change) -> bool {
-        change.intent.target().is_some()
+        change.intent.target().is_some() && !change.intent.is_structural()
     }
 
     fn plan(&self, changes: &[Change], root: &Path, opts: &Options) -> WritePlan {
@@ -717,7 +717,7 @@ impl Adapter for ReactTailwind {
                     a.remove.extend(remove.iter().cloned());
                     a.notes.push((c.id, format!("class list: {}{}", c.new, note_extra.as_ref().map_or(String::new(), |n| format!("; {n}")))));
                 }
-                EditIntent::SetToken { .. } => {}
+                _ => {}
             }
         }
 
@@ -791,7 +791,7 @@ fn src_of(p: &Parsed, s: usize, e: usize) -> &str {
     &p.src[s..e]
 }
 
-fn camel(prop: &str) -> String {
+pub(crate) fn camel(prop: &str) -> String {
     let mut out = String::new();
     let mut up = false;
     for c in prop.chars() {
@@ -808,7 +808,7 @@ fn camel(prop: &str) -> String {
 }
 
 /// HTML attribute names in JSX spelling.
-fn jsx_attr_name(n: &str) -> String {
+pub(crate) fn jsx_attr_name(n: &str) -> String {
     match n {
         "for" => "htmlFor".into(),
         "tabindex" => "tabIndex".into(),
@@ -826,11 +826,11 @@ fn jsx_attr_name(n: &str) -> String {
 
 // ───────────────────────────── text and attributes ─────────────────────────────
 
-fn needs_expression(text: &str) -> bool {
+pub(crate) fn needs_expression(text: &str) -> bool {
     text.contains(['{', '}', '<', '>', '&']) || text.contains('\n')
 }
 
-fn js_string(text: &str) -> String {
+pub(crate) fn js_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 

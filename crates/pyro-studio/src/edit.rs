@@ -71,7 +71,7 @@ impl Target {
             text: String,
         }
         let script = format!(
-            "(function(p){{let e=document.documentElement;for(const i of p){{e=e&&e.children[i]}}if(!e)return null;const s=e.closest('[data-pyro-src]');return {{tag:e.tagName.toLowerCase(),id:e.id||'',classes:[...e.classList],data_src:s?s.getAttribute('data-pyro-src'):null,text:[...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').replace(/\\s+/g,' ').trim()}}}})({})",
+            "(function(p){{let e=document.documentElement;for(const i of p){{e=e&&e.children[i]}}if(!e)return null;const s=e.closest('[data-pyro-preview]')?{{getAttribute:()=>'pyro-preview'}}:e.closest('[data-pyro-src]');return {{tag:e.tagName.toLowerCase(),id:e.id||'',classes:[...e.classList],data_src:s?s.getAttribute('data-pyro-src'):null,text:[...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').replace(/\\s+/g,' ').trim()}}}})({})",
             json(&path)
         );
         let raw: Option<Raw> = serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())?;
@@ -108,14 +108,114 @@ pub enum EditIntent {
     SetAttribute { target: Target, name: String, value: Option<String> },
     /// A design token (a custom property such as `--color-accent`).
     SetToken { name: String, value: String, scope: Scope },
+    // ── Structure (phase 8). `index` counts the parent's child *elements*; for `Move` and
+    // `Reorder` it is the position after the moved element left its old place. `before` is the
+    // sibling element that follows the node after the edit (None: it is the last child): the
+    // anchor write-back uses when the DOM children and the JSX children do not line up.
+    /// Puts a new node into `parent` at `index`.
+    Insert { parent: Target, index: u32, node: NodeSpec, #[serde(default)] before: Option<Target> },
+    Move { target: Target, new_parent: Target, index: u32, #[serde(default)] before: Option<Target> },
+    /// A `Move` within the element's own parent.
+    Reorder { target: Target, index: u32, #[serde(default)] before: Option<Target> },
+    /// Puts `targets` (siblings) into a new `wrapper` that takes the place of the first.
+    Wrap { targets: Vec<Target>, wrapper: NodeSpec },
+    /// Replaces the element by its children.
+    Unwrap { target: Target },
+    Delete { target: Target },
+    /// A copy right after the element.
+    Duplicate { target: Target },
+    /// Siblings become a new component `name` (in `file`, relative to the project, or the same file).
+    ExtractComponent { targets: Vec<Target>, name: String, #[serde(default)] file: Option<String> },
+}
+
+/// A prop written on a component usage: `name="value"`, or `name={value}` when `expr`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prop {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub expr: bool,
+}
+
+/// A node to insert: an HTML element or a component of the project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NodeSpec {
+    Element {
+        tag: String,
+        #[serde(default)]
+        classes: Vec<String>,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        attrs: Vec<(String, String)>,
+        #[serde(default)]
+        children: Vec<NodeSpec>,
+    },
+    Component {
+        name: String,
+        /// File of the component, relative to the project (`src/components/Card.tsx`).
+        file: String,
+        /// `export default` (else a named export).
+        #[serde(default)]
+        default_export: bool,
+        #[serde(default)]
+        props: Vec<Prop>,
+        /// Text between the tags, when the component takes children.
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        children: Vec<NodeSpec>,
+    },
+}
+
+impl NodeSpec {
+    pub fn element(tag: &str, classes: &str, text: &str) -> NodeSpec {
+        NodeSpec::Element { tag: tag.into(), classes: classes.split_whitespace().map(str::to_string).collect(), text: text.into(), attrs: vec![], children: vec![] }
+    }
+    pub fn label(&self) -> String {
+        match self {
+            NodeSpec::Element { tag, .. } => format!("<{tag}>"),
+            NodeSpec::Component { name, .. } => format!("<{name}>"),
+        }
+    }
+}
+
+/// Which kind of change an intent is (for lists): edits of one element, or of the structure.
+pub fn is_structural(i: &EditIntent) -> bool {
+    matches!(i, EditIntent::Insert { .. } | EditIntent::Move { .. } | EditIntent::Reorder { .. } | EditIntent::Wrap { .. } | EditIntent::Unwrap { .. } | EditIntent::Delete { .. } | EditIntent::Duplicate { .. } | EditIntent::ExtractComponent { .. })
+}
+
+/// The key a change has in the session: structure edits never replace one another.
+pub(crate) fn change_key(c: &Change) -> String {
+    if is_structural(&c.intent) {
+        format!("struct|{}", c.id)
+    } else {
+        c.intent.key()
+    }
 }
 
 impl EditIntent {
     pub fn target(&self) -> Option<&Target> {
         match self {
             EditIntent::SetStyle { target, .. } | EditIntent::SetClass { target, .. } | EditIntent::SetText { target, .. } | EditIntent::SetAttribute { target, .. } => Some(target),
-            EditIntent::SetToken { .. } => None,
+            _ => None,
         }
+    }
+
+    /// Every element the intent names (the one of an element edit, the several of a structure edit).
+    pub fn targets(&self) -> Vec<&Target> {
+        match self {
+            EditIntent::Insert { parent, .. } => vec![parent],
+            EditIntent::Move { target, new_parent, .. } => vec![target, new_parent],
+            EditIntent::Reorder { target, .. } | EditIntent::Unwrap { target } | EditIntent::Delete { target } | EditIntent::Duplicate { target } => vec![target],
+            EditIntent::Wrap { targets, .. } | EditIntent::ExtractComponent { targets, .. } => targets.iter().collect(),
+            _ => self.target().into_iter().collect(),
+        }
+    }
+
+    pub fn is_structural(&self) -> bool {
+        is_structural(self)
     }
 
     /// What two intents share when the later one replaces the earlier.
@@ -126,6 +226,7 @@ impl EditIntent {
             EditIntent::SetText { target, .. } => format!("text|{}", target.path_key()),
             EditIntent::SetAttribute { target, name, .. } => format!("attr|{}|{name}", target.path_key()),
             EditIntent::SetToken { name, scope, .. } => format!("token|{name}|{scope:?}"),
+            _ => "struct|".into(),
         }
     }
 
@@ -137,6 +238,14 @@ impl EditIntent {
             EditIntent::SetText { text, .. } => text.clone(),
             EditIntent::SetAttribute { value, .. } => value.clone().unwrap_or_default(),
             EditIntent::SetToken { value, .. } => value.clone(),
+            EditIntent::Insert { node, index, .. } => format!("insert {} at {index}", node.label()),
+            EditIntent::Move { target, index, .. } => format!("move {} to {index}", target.label()),
+            EditIntent::Reorder { target, index, .. } => format!("move {} to {index}", target.label()),
+            EditIntent::Wrap { targets, wrapper } => format!("wrap {} element(s) in {}", targets.len(), wrapper.label()),
+            EditIntent::Unwrap { target } => format!("unwrap {}", target.label()),
+            EditIntent::Delete { target } => format!("delete {}", target.label()),
+            EditIntent::Duplicate { target } => format!("duplicate {}", target.label()),
+            EditIntent::ExtractComponent { name, targets, .. } => format!("extract {} element(s) as <{name}>", targets.len()),
         }
     }
 
@@ -148,6 +257,7 @@ impl EditIntent {
             EditIntent::SetText { .. } => "text".into(),
             EditIntent::SetAttribute { name, .. } => format!("[{name}]"),
             EditIntent::SetToken { name, .. } => name.clone(),
+            _ => "structure".into(),
         }
     }
 }
@@ -269,6 +379,12 @@ impl EditSession {
         let olds = self.read_olds(engine, &intents)?;
         let mut entries = Vec::new();
         for (intent, old) in intents.into_iter().zip(olds) {
+            if intent.is_structural() {
+                let id = self.take_id();
+                let after = Change { id, new: intent.new_value(), intent, old: None };
+                entries.push((format!("struct|{id}"), None, Some(after)));
+                continue;
+            }
             let key = intent.key();
             let before = self.changes.iter().find(|c| c.intent.key() == key).cloned();
             let intent = match (&before, intent) {
@@ -327,7 +443,7 @@ impl EditSession {
     }
 
     fn set_change(&mut self, key: &str, change: Option<Change>) {
-        let at = self.changes.iter().position(|c| c.intent.key() == key);
+        let at = self.changes.iter().position(|c| change_key(c) == key);
         match (at, change) {
             (Some(i), Some(c)) => self.changes[i] = c,
             (Some(i), None) => {
@@ -364,7 +480,7 @@ impl EditSession {
         }
         let keys: Vec<String> = step.entries.iter().map(|e| e.0.clone()).collect();
         let mut ops = self.ops_for_keys(&keys);
-        ops.extend(gone.iter().filter(|c| !matches!(c.intent, EditIntent::SetToken { .. })).map(|c| op(c, false)));
+        ops.extend(gone.iter().rev().filter(|c| !matches!(c.intent, EditIntent::SetToken { .. })).map(|c| op(c, false)));
         if self.view == View::Before {
             // The frames show the originals; the change list moved on without them.
             return Ok(Report::default());
@@ -375,7 +491,7 @@ impl EditSession {
     /// Drops the override `id` (an undoable step).
     pub fn revert(&mut self, engine: &Engine, id: u64) -> Result<Report, String> {
         let Some(c) = self.changes.iter().find(|c| c.id == id).cloned() else { return Ok(Report::default()) };
-        let key = c.intent.key();
+        let key = change_key(&c);
         let step = vec![(key.clone(), Some(c.clone()), None)];
         self.set_change(&key, None);
         self.undo.push(Step { entries: step });
@@ -402,7 +518,7 @@ impl EditSession {
                 EditIntent::SetToken { .. } => "token".into(),
                 _ => o["kind"].clone(),
             };
-            o["key"] = c.intent.key().into();
+            o["key"] = change_key(c).into();
             o
         }).collect();
         if ops.is_empty() {
@@ -419,7 +535,7 @@ impl EditSession {
 
     /// Puts released overrides back on the pages.
     pub fn restore(&mut self, engine: &Engine, ids: &[u64]) -> Result<Report, String> {
-        let keys: Vec<String> = self.changes.iter().filter(|c| ids.contains(&c.id)).map(|c| c.intent.key()).collect();
+        let keys: Vec<String> = self.changes.iter().filter(|c| ids.contains(&c.id) && !c.intent.is_structural()).map(change_key).collect();
         let ops = self.ops_for_keys(&keys);
         self.run(engine, &self.frames.clone(), &ops)
     }
@@ -441,6 +557,32 @@ impl EditSession {
         let script = format!("(function(ops){{{PRELUDE}return ops.map(o=>{{if(!o)return null;if(o.kind==='token')return getComputedStyle(document.documentElement).getPropertyValue(o.name).trim();const e=find(o.t);if(!e)return null;switch(o.kind){{case 'style':return getComputedStyle(e).getPropertyValue(o.prop);case 'class':return e.getAttribute('class')||'';case 'text':return e.textContent;case 'attr':return e.getAttribute(o.name);}}return null}})}})({})", json(&asks));
         let vals: Vec<Option<String>> = serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())?;
         Ok(list.iter().map(|c| c.id).zip(vals).collect())
+    }
+
+    /// Takes the structure previews off the pages (last in, first out) but keeps the changes:
+    /// React owns the DOM, and a re-render that finds nodes where it did not put them fails, so
+    /// write-back calls this before the files are written. `resume_structure` puts them back.
+    pub fn suspend_structure(&mut self, engine: &Engine) -> Result<Report, String> {
+        let mut ops: Vec<serde_json::Value> = self.changes.iter().filter(|c| c.intent.is_structural()).map(|c| op(c, false)).collect();
+        ops.reverse();
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    pub fn resume_structure(&mut self, engine: &Engine) -> Result<Report, String> {
+        let ops: Vec<serde_json::Value> = self.changes.iter().filter(|c| c.intent.is_structural()).map(|c| op(c, true)).collect();
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    /// Whether a structure change is on the page of `frame` and still where it put things.
+    /// `Some(false)`: a re-render clobbered it (`reapply` puts it back).
+    pub fn structure_intact(&self, engine: &Engine, frame: FrameId) -> Option<bool> {
+        if !self.changes.iter().any(|c| c.intent.is_structural()) {
+            return None;
+        }
+        let v = engine.query(frame, "(function(){const R=window.__pyroEdit;if(!R||!R.struct)return 0;for(const [k,v] of R.struct){if(!v.ok())return 2;}return R.struct.size?1:0})()".to_string()).ok()?;
+        let want = self.changes.iter().filter(|c| c.intent.is_structural()).count();
+        let _ = want;
+        Some(v.trim() == "1")
     }
 
     /// Drops every override and the undo history.
@@ -608,7 +750,7 @@ impl EditSession {
                     ops.push(self.token_op(&name));
                     tokens.push(name);
                 }
-            } else if let Some(c) = self.changes.iter().find(|c| &c.intent.key() == key) {
+            } else if let Some(c) = self.changes.iter().find(|c| &change_key(c) == key) {
                 ops.push(op(c, true));
             }
         }
@@ -627,6 +769,10 @@ impl EditSession {
             } else {
                 ops.push(op(c, on));
             }
+        }
+        if !on {
+            // Structure comes off last-in first-out.
+            ops.reverse();
         }
         ops
     }
@@ -686,7 +832,7 @@ impl EditSession {
         if ops.is_empty() {
             return Ok(Report::default());
         }
-        let script = format!("(function(ops){{{PRELUDE}{RUN}}})({})", json(&ops));
+        let script = format!("(function(ops){{{PRELUDE}{STRUCT_JS}{RUN}}})({})", json(&ops));
         let answers = engine.eval_many(frames.to_vec(), script);
         let mut report = Report::default();
         for (&f, a) in frames.iter().zip(answers) {
@@ -708,25 +854,51 @@ fn target_json(t: &Target) -> serde_json::Value {
 
 fn read_op(i: &EditIntent) -> serde_json::Value {
     match i {
+        i if i.is_structural() => serde_json::Value::Null,
         EditIntent::SetStyle { target, property, .. } => serde_json::json!({"kind":"style","t":target_json(target),"prop":property}),
         EditIntent::SetClass { target, .. } => serde_json::json!({"kind":"class","t":target_json(target)}),
         EditIntent::SetText { target, .. } => serde_json::json!({"kind":"text","t":target_json(target)}),
         EditIntent::SetAttribute { target, name, .. } => serde_json::json!({"kind":"attr","t":target_json(target),"name":name}),
         EditIntent::SetToken { name, .. } => serde_json::json!({"kind":"token","name":name}),
+        _ => serde_json::Value::Null,
     }
 }
 
 /// The operation that puts a change on (or, `on` false, takes it off) a page. Tokens go through
 /// `token_op`, which needs every change of the name.
 fn op(c: &Change, on: bool) -> serde_json::Value {
-    let (set, key) = (on, c.intent.key());
+    let (set, key) = (on, change_key(c));
+    if c.intent.is_structural() {
+        return struct_op(c, on, key);
+    }
     match &c.intent {
         EditIntent::SetStyle { target, property, value } => serde_json::json!({"kind":"style","set":set,"key":key,"t":target_json(target),"prop":property,"value":value}),
         EditIntent::SetClass { target, add, remove } => serde_json::json!({"kind":"class","set":set,"key":key,"t":target_json(target),"add":add,"remove":remove}),
         EditIntent::SetText { target, text } => serde_json::json!({"kind":"text","set":set,"key":key,"t":target_json(target),"text":text}),
         EditIntent::SetAttribute { target, name, value } => serde_json::json!({"kind":"attr","set":set,"key":key,"t":target_json(target),"name":name,"value":value}),
         EditIntent::SetToken { name, value, .. } => serde_json::json!({"kind":"token","name":name,"inline":if on { Some(value.clone()) } else { None },"rules":[]}),
+        _ => serde_json::Value::Null,
     }
+}
+
+/// The operation of a structure change (see `STRUCT_JS`).
+fn struct_op(c: &Change, on: bool, key: String) -> serde_json::Value {
+    let t = target_json;
+    let body = match &c.intent {
+        EditIntent::Insert { parent, index, node, .. } => serde_json::json!({"op":"insert","t":t(parent),"index":index,"spec":node}),
+        EditIntent::Move { target, new_parent, index, .. } => serde_json::json!({"op":"move","t":t(target),"p":t(new_parent),"index":index}),
+        EditIntent::Reorder { target, index, .. } => serde_json::json!({"op":"reorder","t":t(target),"index":index}),
+        EditIntent::Wrap { targets, wrapper } => serde_json::json!({"op":"wrap","ts":targets.iter().map(t).collect::<Vec<_>>(),"spec":wrapper}),
+        EditIntent::Unwrap { target } => serde_json::json!({"op":"unwrap","t":t(target)}),
+        EditIntent::Delete { target } => serde_json::json!({"op":"delete","t":t(target)}),
+        EditIntent::Duplicate { target } => serde_json::json!({"op":"duplicate","t":t(target)}),
+        _ => serde_json::json!({"op":"noop"}),
+    };
+    let mut o = body;
+    o["kind"] = "struct".into();
+    o["set"] = on.into();
+    o["key"] = key.into();
+    o
 }
 
 /// `a` and `b` of `light-dark(a, b)`.
@@ -800,6 +972,7 @@ function rebuild(){
   if(s.textContent!==css)s.textContent=css;
 }
 for(const o of ops){
+  if(o.kind==='struct'){const r=structOp(o);if(r)found++;else missing++;continue;}
   if(o.kind==='token'){
     const root=document.documentElement,k='token|'+o.name;
     if(!R.orig.has(k))R.orig.set(k,{el:root,prev:root.style.getPropertyValue(o.name)});
@@ -838,6 +1011,77 @@ for(const o of ops){
 return [found,missing];
 "#;
 
+/// Structure operations on the live DOM (kind `struct`). Each applied operation leaves a record
+/// in `R.struct` (by change key) with `undo()` and `ok()`: `ok` is false once something else
+/// (a React re-render) moved or removed what the operation put there. Applying an operation whose
+/// record is still `ok` does nothing, so replaying the whole session is safe.
+const STRUCT_JS: &str = r#"
+function sBuild(s){
+  if(s.kind==='component'){
+    const d=document.createElement('div');
+    d.setAttribute('data-pyro-placeholder',s.name);
+    d.style.cssText='display:block;min-height:24px;padding:8px 12px;border:1px dashed #8a8a8a;border-radius:6px;background:rgba(120,120,255,.08);color:#667;font:12px/16px ui-monospace,monospace';
+    d.textContent='\u2039'+s.name+'\u203a'+(s.text?' '+s.text:'');
+    return d;
+  }
+  const e=document.createElement(s.tag);
+  for(const c of s.classes||[])e.classList.add(c);
+  for(const [k,v] of s.attrs||[])e.setAttribute(k,v);
+  if(s.text)e.appendChild(document.createTextNode(s.text));
+  for(const c of s.children||[])e.appendChild(sBuild(c));
+  return e;
+}
+function sAt(parent,idx,node){const k=parent.children[idx];if(k)parent.insertBefore(node,k);else parent.appendChild(node);}
+function sOrder(list){return list.slice().sort((a,b)=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1);}
+function structOp(o){
+  const S=R.struct||(R.struct=new Map());
+  const had=S.get(o.key);
+  if(had){
+    if(o.set&&had.ok())return true;
+    try{had.undo();}catch(_){}
+    S.delete(o.key);
+    if(!o.set)return true;
+  }
+  if(!o.set)return true;
+  let rec=null;
+  if(o.op==='noop'){rec={undo(){},ok:()=>true};}
+  else if(o.op==='insert'){
+    const p=find(o.t);if(!p)return false;
+    const n=sBuild(o.spec);n.setAttribute('data-pyro-preview','1');sAt(p,o.index,n);
+    rec={undo(){n.remove();},ok:()=>n.isConnected&&n.parentNode===p};
+  }else if(o.op==='move'||o.op==='reorder'){
+    const n=find(o.t);if(!n)return false;
+    const np=o.op==='move'?find(o.p):n.parentNode;if(!np||n.contains(np))return false;
+    const op=n.parentNode,nx=n.nextSibling;
+    n.remove();sAt(np,o.index,n);
+    rec={undo(){op.insertBefore(n,nx&&nx.parentNode===op?nx:null);},ok:()=>n.isConnected&&n.parentNode===np};
+  }else if(o.op==='wrap'){
+    const ts=sOrder(o.ts.map(find).filter(Boolean));if(!ts.length||ts.length!==o.ts.length)return false;
+    const w=sBuild(o.spec);w.setAttribute('data-pyro-preview','1');
+    const olds=ts.map(t=>({p:t.parentNode,n:t.nextSibling}));
+    ts[0].parentNode.insertBefore(w,ts[0]);
+    for(const t of ts)w.appendChild(t);
+    rec={undo(){for(let i=ts.length-1;i>=0;i--){const x=olds[i];x.p.insertBefore(ts[i],x.n&&x.n.parentNode===x.p?x.n:null);}w.remove();},ok:()=>w.isConnected&&ts.every(t=>t.parentNode===w)};
+  }else if(o.op==='unwrap'){
+    const w=find(o.t);if(!w||!w.parentNode)return false;
+    const p=w.parentNode,nx=w.nextSibling,kids=[...w.childNodes];
+    for(const k of kids)p.insertBefore(k,w);
+    w.remove();
+    rec={undo(){p.insertBefore(w,nx&&nx.parentNode===p?nx:null);for(const k of kids)w.appendChild(k);},ok:()=>!w.isConnected&&kids.every(k=>k.parentNode===p)};
+  }else if(o.op==='delete'){
+    const n=find(o.t);if(!n||!n.parentNode)return false;
+    const p=n.parentNode,nx=n.nextSibling;n.remove();
+    rec={undo(){p.insertBefore(n,nx&&nx.parentNode===p?nx:null);},ok:()=>!n.isConnected};
+  }else if(o.op==='duplicate'){
+    const n=find(o.t);if(!n||!n.parentNode)return false;
+    const c=n.cloneNode(true);c.setAttribute('data-pyro-preview','1');n.after(c);
+    rec={undo(){c.remove();},ok:()=>c.isConnected};
+  }else return false;
+  S.set(o.key,rec);
+  return true;
+}
+"#;
+
 /// Forgets overrides without restoring: the source holds them now.
 const RELEASE: &str = r#"
 const R=window.__pyroEdit;
@@ -867,7 +1111,7 @@ return [n,0];
 "#;
 
 /// `"ok"` while this page still carries what the session applied.
-const CHECK_JS: &str = r#"(function(){const R=window.__pyroEdit;if(!R)return 'lost';for(const [k,v] of R.orig){if(!v.el.isConnected)return 'stale';if(v.exp&&v.el.style.getPropertyValue(v.exp[0])!==v.exp[1])return 'stale';}return 'ok';})()"#;
+const CHECK_JS: &str = r#"(function(){const R=window.__pyroEdit;if(!R)return 'lost';if(R.struct)for(const [k,v] of R.struct){if(!v.ok())return 'stale';}for(const [k,v] of R.orig){if(!v.el.isConnected)return 'stale';if(v.exp&&v.el.style.getPropertyValue(v.exp[0])!==v.exp[1])return 'stale';}return 'ok';})()"#;
 
 const DARK_JS: &str = r#"(function(){
 const s={class:false,attr:null,media:false,light_dark:false};

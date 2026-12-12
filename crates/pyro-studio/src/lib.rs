@@ -6,6 +6,13 @@ pub mod assistant;
 pub mod edit;
 pub mod engine;
 pub mod inspect;
+pub mod palette;
+#[cfg(unix)]
+pub mod structure;
+#[cfg(target_os = "macos")]
+mod ffi_error;
+#[cfg(target_os = "macos")]
+mod structure_ffi;
 pub mod writeback;
 #[cfg(unix)]
 pub mod remote;
