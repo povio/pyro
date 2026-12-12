@@ -186,7 +186,10 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
             let tokens = slot.name.split(separator: " ", omittingEmptySubsequences: true)
             var text = slot.name, lines = 1
             if narrow {
-                if let dot = slot.name.range(of: " · ") {
+                if screenW < 70, let dot = slot.name.range(of: " · ") {
+                    // A dense matrix: one short line (the size), so labels never reach into the row above.
+                    text = slot.name[dot.upperBound...].split(separator: " ").first.map(String.init) ?? slot.name
+                } else if let dot = slot.name.range(of: " · ") {
                     text = String(slot.name[..<dot.lowerBound]) + "\n" + (slot.name[dot.upperBound...].split(separator: " ").first.map(String.init) ?? "")
                     lines = 2
                 } else {

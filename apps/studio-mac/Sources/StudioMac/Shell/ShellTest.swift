@@ -77,7 +77,7 @@ struct ShellTest {
             guard ok, let url = model.current?.devServer.url else { return "status \(String(describing: model.current?.devServer.status)) \(model.current?.devServer.message ?? "")" }
             let body = try await offMain { try String(contentsOf: URL(string: url)!, encoding: .utf8) }
             if let w2 = model.current, let shot = screenshot {
-                renderOffscreen(DevPopover(model: model, ws: w2).padding(8), size: CGSize(width: 420, height: 360), to: shot + "/dev-popover.png")
+                renderOffscreen(DevPopover(model: model, ws: w2).padding(8), size: CGSize(width: 460, height: 400), to: shot + "/dev-popover.png")
             }
             return body.contains("Hello from the shell test") ? nil : "\(url) did not serve the file"
         }

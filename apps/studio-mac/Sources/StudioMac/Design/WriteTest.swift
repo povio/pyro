@@ -79,6 +79,13 @@ extension StudioModel {
                 say("plan: \(plan.edits.count) files, \(plan.refusals.count) refusal(s)")
                 for r in plan.refusals { say("  refused #\(r.change) [\(r.kind)]: \(r.reason)") }
 
+                // The changes list with the scope choice for the edit in a loop (what a person sees before Apply to code).
+                DispatchQueue.main.sync { [self] in
+                    pending = pend
+                    writePlan = plan
+                    editInfo = studio.editState()
+                    renderOffscreen(ChangesList(model: self).padding(10), size: CGSize(width: 420, height: 980), to: shotPath("writetest-changes-scope-choice.png"))
+                }
                 let r = studio.writebackApply(root: root, choices: [], tokenFiles: [], timeoutMs: 20000)
                 say("applied: \(summary(r))")
                 say("formatter: \(r.formatter ?? "none in this project")\(r.formatError.map { " (error: \($0))" } ?? "")")

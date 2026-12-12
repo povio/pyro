@@ -324,13 +324,15 @@ struct ActionButtons: View {
             .help(ws.behind > 0 ? "\(ws.base) has \(ws.behind) new changes" : "Bring \(ws.base) into this workspace")
             }
 
+            // One accent button per screen: while an agent action waits for Approve, or Build has its own primary (Approve plan, Save plan), those are the primary ones.
+            let quiet = model.assistant.approvals.isEmpty && model.tab != .build
             Button { Task { await model.save(ws) } } label: {
                 HStack(spacing: 5) {
                     Text("Save")
                     if unsaved > 0 { Text("\(unsaved)").font(.system(size: 11)).padding(.horizontal, 5).background(Capsule().fill(.white.opacity(0.25))) }
                 }
             }
-            .buttonStyle(unsaved > 0 ? ShellButtonStyle(kind: .primary) : ShellButtonStyle()).disabled(unsaved == 0 && ws.unpushed == 0 || isBase || !live)
+            .buttonStyle(unsaved > 0 && quiet ? ShellButtonStyle(kind: .primary) : ShellButtonStyle()).disabled(unsaved == 0 && ws.unpushed == 0 || isBase || !live)
             .help(isBase ? "\(ws.base) is read-only" : unsaved > 0 ? "Save your changes" : "Nothing to save")
 
             if let pr = open {
@@ -339,7 +341,7 @@ struct ActionButtons: View {
                 }.buttonStyle(.shell).help("Open the review on GitHub")
             } else {
                 Button("Share") { model.dialog = .share(ws) }
-                    .buttonStyle(unsaved == 0 && canShare ? ShellButtonStyle(kind: .primary) : ShellButtonStyle()).disabled(!canShare)
+                    .buttonStyle(unsaved == 0 && canShare && quiet ? ShellButtonStyle(kind: .primary) : ShellButtonStyle()).disabled(!canShare)
                     .help(canShare ? "Share this workspace for review" : isBase ? "\(ws.base) is what everyone already has" : "Nothing is saved in this workspace yet")
             }
             if !overflow {
