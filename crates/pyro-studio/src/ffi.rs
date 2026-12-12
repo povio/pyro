@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::writeback;
 use crate::edit::{self, EditIntent, EditSession, Scope, Target};
 use crate::engine::{self, Engine, FrameId, FrameSpec, FrameUpdate, Sink};
 use crate::inspect;
@@ -287,6 +288,8 @@ pub struct Studio {
     sources: Mutex<HashMap<Vec<u32>, inspect::Source>>,
     /// Frames that lost their overrides (reloaded) and wait for the page to settle.
     waiting: Mutex<HashMap<FrameId, u64>>,
+    /// Apply to code is waiting for HMR: `edit_maintain` leaves the page alone meanwhile.
+    writing: std::sync::atomic::AtomicBool,
 }
 
 #[derive(uniffi::Enum)]
@@ -399,6 +402,7 @@ impl Studio {
             engine,
             surfaces,
             session: Mutex::new(EditSession::new(Vec::new())),
+            writing: std::sync::atomic::AtomicBool::new(false),
             sources: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
         }))
@@ -745,6 +749,9 @@ impl Studio {
     /// Call after frames change: puts the overrides back on a page that was reloaded (once it has
     /// settled, with its clean pixels kept as the new "before"). The frames it re-applied.
     pub fn edit_maintain(&self) -> Vec<u32> {
+        if self.writing.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
         let mut s = self.session();
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         for f in s.maintain(&self.engine) {
@@ -776,5 +783,156 @@ impl Studio {
     /// Each frame's pixels from before the first edit.
     pub fn edit_before(&self) -> Vec<BeforeInfo> {
         self.surfaces.held.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(f, s)| BeforeInfo { frame: *f, surface: s.pointer() }).collect()
+    }
+}
+
+// MARK: Write-back
+
+/// A place in the project (`file` relative to the project folder).
+#[derive(uniffi::Record, Clone)]
+pub struct PlaceInfo {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// What the designer chose for a change that reaches more than one element: `all` writes where
+/// the element is defined (loop body, component); otherwise `place` is the usage to write on.
+#[derive(uniffi::Record)]
+pub struct ChoiceInfo {
+    pub change: u64,
+    pub all: bool,
+    pub place: Option<PlaceInfo>,
+}
+
+#[derive(uniffi::Record)]
+pub struct WriteEditInfo {
+    pub file: String,
+    pub changes: Vec<u64>,
+    pub diff: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct WriteRefusalInfo {
+    pub change: u64,
+    /// `repeated`, `shared`, `from_props`, `conditional`, `spread`, `dynamic`, `not_found`, `inferred`, `unsupported`, `no_theme`.
+    pub kind: String,
+    pub reason: String,
+    pub at: Option<PlaceInfo>,
+    pub choices: Vec<PlaceInfo>,
+}
+
+#[derive(uniffi::Record)]
+pub struct WriteNoteInfo {
+    pub change: u64,
+    pub text: String,
+    pub at: Option<PlaceInfo>,
+}
+
+#[derive(uniffi::Record)]
+pub struct WritePlanInfo {
+    pub edits: Vec<WriteEditInfo>,
+    pub refusals: Vec<WriteRefusalInfo>,
+    pub notes: Vec<WriteNoteInfo>,
+}
+
+#[derive(uniffi::Record)]
+pub struct WriteVerifyInfo {
+    pub change: u64,
+    pub ok: bool,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct WriteResultInfo {
+    pub plan: WritePlanInfo,
+    /// Absolute paths written.
+    pub written: Vec<String>,
+    /// `prettier`, `biome` or none.
+    pub formatter: Option<String>,
+    pub format_error: Option<String>,
+    pub hmr: bool,
+    pub verified: Vec<WriteVerifyInfo>,
+    /// Changes whose overrides are still live.
+    pub kept: Vec<u64>,
+    pub error: Option<String>,
+}
+
+fn place_info(p: &writeback::Place) -> PlaceInfo {
+    PlaceInfo { file: p.file.clone(), line: p.line, column: p.column }
+}
+
+fn plan_info(plan: &writeback::WritePlan) -> WritePlanInfo {
+    let diffs = plan.preview();
+    WritePlanInfo {
+        edits: plan
+            .edits
+            .iter()
+            .map(|e| WriteEditInfo { file: e.file.to_string_lossy().into_owned(), changes: e.intents.clone(), diff: diffs.iter().find(|d| d.file == e.file).map(|d| d.diff.clone()).unwrap_or_default() })
+            .collect(),
+        refusals: plan
+            .refusals
+            .iter()
+            .map(|r| WriteRefusalInfo {
+                change: r.change,
+                kind: serde_json::to_value(r.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
+                reason: r.reason.clone(),
+                at: r.at.as_ref().map(place_info),
+                choices: r.choices.iter().map(place_info).collect(),
+            })
+            .collect(),
+        notes: plan.notes.iter().map(|n| WriteNoteInfo { change: n.change, text: n.text.clone(), at: n.at.as_ref().map(place_info) }).collect(),
+    }
+}
+
+fn write_options(choices: Vec<ChoiceInfo>, token_files: Vec<String>) -> writeback::Options {
+    let mut o = writeback::Options::default();
+    for c in choices {
+        let choice = match (c.all, c.place) {
+            (_, Some(p)) => writeback::Choice::Instance(writeback::Place { file: p.file, line: p.line, column: p.column }),
+            (true, None) => writeback::Choice::AllInstances,
+            (false, None) => continue,
+        };
+        o.choices.insert(c.change, choice);
+    }
+    // `name=file` pairs of tokens whose file the Tokens tab knows.
+    for t in token_files {
+        if let Some((n, f)) = t.split_once('=') {
+            o.token_files.insert(n.to_string(), f.to_string());
+        }
+    }
+    o
+}
+
+/// Write-back (docs/plans/design-tool.md section 5): the pending changes as edits of the code in
+/// `root` (the workspace's folder). Blocks (reads files, runs the formatter, waits for HMR): off
+/// the main thread.
+#[uniffi::export]
+impl Studio {
+    /// What Apply to code would write (a unified diff per file) and what it would refuse, and why.
+    /// Writes nothing.
+    pub fn writeback_plan(&self, root: String, choices: Vec<ChoiceInfo>, token_files: Vec<String>) -> WritePlanInfo {
+        let changes = self.session().pending();
+        plan_info(&writeback::plan(&changes, std::path::Path::new(&root), &write_options(choices, token_files)))
+    }
+
+    /// Writes the plan, formats the touched files, waits up to `timeout_ms` for HMR, drops the
+    /// overrides that are in the code now and checks the page shows the same.
+    pub fn writeback_apply(&self, root: String, choices: Vec<ChoiceInfo>, token_files: Vec<String>, timeout_ms: u32) -> WriteResultInfo {
+        use std::sync::atomic::Ordering;
+        self.writing.store(true, Ordering::Relaxed);
+        let o = writeback::roundtrip::apply(&self.session, &self.engine, std::path::Path::new(&root), &write_options(choices, token_files), std::time::Duration::from_millis(u64::from(timeout_ms)));
+        self.writing.store(false, Ordering::Relaxed);
+        WriteResultInfo {
+            plan: plan_info(&o.plan),
+            written: o.written.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+            formatter: o.format.tool,
+            format_error: o.format.error,
+            hmr: o.hmr,
+            verified: o.verified.into_iter().map(|v| WriteVerifyInfo { change: v.change, ok: v.ok, expected: v.expected, actual: v.actual }).collect(),
+            kept: o.kept,
+            error: o.error,
+        }
     }
 }

@@ -116,6 +116,9 @@ pub struct Source {
     pub file: String,
     pub line: u32,
     pub column: u32,
+    /// The position was guessed (the first `<tag>` in the component's definition), not read from a stack.
+    #[serde(default)]
+    pub inferred: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -256,6 +259,9 @@ pub fn inspect(engine: &Engine, frame: FrameId, path: &[u32]) -> Result<Inspecti
             let parent = resolve_stack_in(&raw.origin, &first.stack).map(|(_, url)| url);
             component.source = parent.and_then(|u| infer_host_source(&raw.origin, &u, &first.name, &raw.tag));
             component.inferred = component.source.is_some();
+            if let Some(s) = component.source.as_mut() {
+                s.inferred = true;
+            }
         }
     }
     Ok(Inspection { tag: raw.tag, id: raw.id, classes: raw.classes, boxes: raw.boxes, computed: raw.computed, rules, component, scroll: raw.scroll })
@@ -572,7 +578,7 @@ fn source_of_call(text: &str, open: usize) -> Option<Source> {
         let s = p + "_jsxFileName = \"".len();
         text[s..].find('"').map(|e| text[s..s + e].to_owned())
     })?;
-    Some(Source { file, line, column })
+    Some(Source { file, line, column, inferred: false })
 }
 
 fn fetch(url: &str) -> Option<String> {
@@ -760,7 +766,7 @@ mod tests {
     fn jsx_position_from_transformed_module() {
         let text = "var _jsxFileName = \"/p/main.tsx\";\nx(_jsxDEV(App, {\n\tbar: _jsxDEV(TopBar, {}, void 0, false, {\n\t\tfileName: _jsxFileName,\n\t\tlineNumber: 10,\n\t\tcolumnNumber: 15\n\t}, this)\n}, void 0, false, {\n\tfileName: _jsxFileName,\n\tlineNumber: 9,\n\tcolumnNumber: 5\n}, this));\n";
         // The outer call (line 2, at `_jsxDEV(`) and the inner (line 3).
-        assert_eq!(original_position(text, 2, 4), Some(Source { file: "/p/main.tsx".into(), line: 9, column: 5 }));
-        assert_eq!(original_position(text, 3, 9), Some(Source { file: "/p/main.tsx".into(), line: 10, column: 15 }));
+        assert_eq!(original_position(text, 2, 4), Some(Source { file: "/p/main.tsx".into(), line: 9, column: 5, inferred: false }));
+        assert_eq!(original_position(text, 3, 9), Some(Source { file: "/p/main.tsx".into(), line: 10, column: 15, inferred: false }));
     }
 }

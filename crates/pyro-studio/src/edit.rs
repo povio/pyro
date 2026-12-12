@@ -52,6 +52,10 @@ pub struct Target {
     pub data_src: Option<String>,
     /// Where the element's JSX is written, when the inspector found it.
     pub source: Option<Source>,
+    /// The element's own text (collapsed whitespace): with tag and classes it identifies an
+    /// element the inspector could not place in the source.
+    #[serde(default)]
+    pub text: String,
 }
 
 impl Target {
@@ -63,14 +67,16 @@ impl Target {
             id: String,
             classes: Vec<String>,
             data_src: Option<String>,
+            #[serde(default)]
+            text: String,
         }
         let script = format!(
-            "(function(p){{let e=document.documentElement;for(const i of p){{e=e&&e.children[i]}}if(!e)return null;const s=e.closest('[data-pyro-src]');return {{tag:e.tagName.toLowerCase(),id:e.id||'',classes:[...e.classList],data_src:s?s.getAttribute('data-pyro-src'):null}}}})({})",
+            "(function(p){{let e=document.documentElement;for(const i of p){{e=e&&e.children[i]}}if(!e)return null;const s=e.closest('[data-pyro-src]');return {{tag:e.tagName.toLowerCase(),id:e.id||'',classes:[...e.classList],data_src:s?s.getAttribute('data-pyro-src'):null,text:[...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').replace(/\\s+/g,' ').trim()}}}})({})",
             json(&path)
         );
         let raw: Option<Raw> = serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())?;
         let raw = raw.ok_or("the element is not in this frame")?;
-        Ok(Target { path: path.to_vec(), tag: raw.tag, id: raw.id, classes: raw.classes, data_src: raw.data_src, source })
+        Ok(Target { path: path.to_vec(), tag: raw.tag, id: raw.id, classes: raw.classes, data_src: raw.data_src, source, text: raw.text })
     }
 
     /// A short name for lists: `button#save.primary`.
@@ -382,6 +388,59 @@ impl EditSession {
             return Ok(Report::default());
         }
         self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    // MARK: Write-back
+
+    /// Takes the overrides of changes `ids` off the pages without restoring the originals: the
+    /// source was rewritten, and the page (after HMR) shows the new values itself. The changes stay
+    /// in `pending` until `forget`, so `restore` can put them back if the page did not follow.
+    pub fn release(&mut self, engine: &Engine, ids: &[u64]) -> Result<Report, String> {
+        let ops: Vec<serde_json::Value> = self.changes.iter().filter(|c| ids.contains(&c.id)).map(|c| {
+            let mut o = op(c, true);
+            o["kind"] = match &c.intent {
+                EditIntent::SetToken { .. } => "token".into(),
+                _ => o["kind"].clone(),
+            };
+            o["key"] = c.intent.key().into();
+            o
+        }).collect();
+        if ops.is_empty() {
+            return Ok(Report::default());
+        }
+        let script = format!("(function(ops){{{PRELUDE}{RELEASE}}})({})", json(&ops));
+        let mut report = Report::default();
+        for (&f, a) in self.frames.iter().zip(engine.eval_many(self.frames.clone(), script)) {
+            let v: (u32, u32) = serde_json::from_str(&a?).map_err(|e| e.to_string())?;
+            report.frames.push((f, v.0, v.1));
+        }
+        Ok(report)
+    }
+
+    /// Puts released overrides back on the pages.
+    pub fn restore(&mut self, engine: &Engine, ids: &[u64]) -> Result<Report, String> {
+        let keys: Vec<String> = self.changes.iter().filter(|c| ids.contains(&c.id)).map(|c| c.intent.key()).collect();
+        let ops = self.ops_for_keys(&keys);
+        self.run(engine, &self.frames.clone(), &ops)
+    }
+
+    /// Drops changes `ids` from the list for good (they are in the source now). The undo history
+    /// goes with them: it could not undo what was written.
+    pub fn forget(&mut self, ids: &[u64]) {
+        self.changes.retain(|c| !ids.contains(&c.id));
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    /// The computed value, class list, text, attribute or token value a change shows on the page
+    /// now: what `release` is verified against.
+    pub fn read_back(&self, engine: &Engine, ids: &[u64]) -> Result<Vec<(u64, Option<String>)>, String> {
+        let list: Vec<&Change> = self.changes.iter().filter(|c| ids.contains(&c.id)).collect();
+        let Some(&frame) = self.frames.first() else { return Ok(Vec::new()) };
+        let asks: Vec<serde_json::Value> = list.iter().map(|c| read_op(&c.intent)).collect();
+        let script = format!("(function(ops){{{PRELUDE}return ops.map(o=>{{if(!o)return null;if(o.kind==='token')return getComputedStyle(document.documentElement).getPropertyValue(o.name).trim();const e=find(o.t);if(!e)return null;switch(o.kind){{case 'style':return getComputedStyle(e).getPropertyValue(o.prop);case 'class':return e.getAttribute('class')||'';case 'text':return e.textContent;case 'attr':return e.getAttribute(o.name);}}return null}})}})({})", json(&asks));
+        let vals: Vec<Option<String>> = serde_json::from_str(&engine.query(frame, script)?).map_err(|e| e.to_string())?;
+        Ok(list.iter().map(|c| c.id).zip(vals).collect())
     }
 
     /// Drops every override and the undo history.
@@ -777,6 +836,34 @@ for(const o of ops){
   }
 }
 return [found,missing];
+"#;
+
+/// Forgets overrides without restoring: the source holds them now.
+const RELEASE: &str = r#"
+const R=window.__pyroEdit;
+if(!R)return [0,0];
+let n=0;
+function rebuild(){
+  let s=document.getElementById('__pyro-edit-tokens');
+  const css=R.rules?[...R.rules.values()].flat().join('\n'):'';
+  if(!css){if(s)s.remove();return;}
+  if(s&&s.textContent!==css)s.textContent=css;
+}
+for(const o of ops){
+  if(o.kind==='token'){
+    document.documentElement.style.removeProperty(o.name);
+    if(R.rules)R.rules.delete(o.name);
+    R.orig.delete('token|'+o.name);
+    rebuild();n++;continue;
+  }
+  const reg=R.orig.get(o.key);
+  if(o.kind==='style'){
+    const e=reg?reg.el:find(o.t);
+    if(e){e.style.removeProperty(o.prop);if(!(reg&&reg.had)&&!e.style.length)e.removeAttribute('style');}
+  }
+  R.orig.delete(o.key);n++;
+}
+return [n,0];
 "#;
 
 /// `"ok"` while this page still carries what the session applied.

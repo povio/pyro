@@ -4,6 +4,7 @@
 pub mod edit;
 pub mod engine;
 pub mod inspect;
+pub mod writeback;
 #[cfg(unix)]
 pub mod remote;
 #[cfg(target_os = "macos")]
