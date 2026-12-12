@@ -260,7 +260,7 @@ fn forces_states_and_dark_per_frame() {
 
 #[test]
 fn intents_serialize_for_write_back() {
-    let t = Target { path: vec![1, 0], tag: "div".into(), id: "c1".into(), classes: vec!["card".into()], data_src: Some("src/a.tsx:3:5".into()), source: None };
+    let t = Target { path: vec![1, 0], tag: "div".into(), id: "c1".into(), classes: vec!["card".into()], data_src: Some("src/a.tsx:3:5".into()), source: None, text: String::new() };
     let i = EditIntent::SetToken { name: "--brand".into(), value: "#fff".into(), scope: Scope::Dark };
     assert_eq!(serde_json::to_string(&i).unwrap(), r##"{"type":"set_token","name":"--brand","value":"#fff","scope":"dark"}"##);
     let j = serde_json::to_string(&EditIntent::SetClass { target: t, add: vec!["a".into()], remove: vec![] }).unwrap();

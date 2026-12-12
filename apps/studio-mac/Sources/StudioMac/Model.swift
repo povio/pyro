@@ -280,10 +280,26 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     // MARK: Selftest
 
+    /// Runs `body` once the frame's page has rendered its app (a cold dev server serves the modules
+    /// for seconds): polls the layers until there are `minLayers`, at most 40 s.
+    func afterPageLoaded(studio: Studio, frame: UInt32, minLayers: Int = 40, _ body: @escaping () -> Void) {
+        let started = Date()
+        func poll() {
+            commands.async {
+                let n = (try? studio.layers(frame: frame))?.count ?? 0
+                DispatchQueue.main.async {
+                    if n >= minLayers || Date().timeIntervalSince(started) > 40 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: body) }
+                    else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: poll) }
+                }
+            }
+        }
+        poll()
+    }
+
     /// `--selftest`: picks an element, edits it 30 times and prints what the app measured.
     private func runSelftest() {
         guard let studio, let desktop = slots.last else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+        afterPageLoaded(studio: studio, frame: desktop.id) { [self] in
             commands.async { [self] in
                 var hit: HitInfo?
                 search: for y in stride(from: 40.0, to: 400.0, by: 12.0) {

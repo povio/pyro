@@ -180,7 +180,7 @@ extension StudioModel {
     func runInspectTest() {
         guard let studio, let desktop = slots.last else { return }
         setvbuf(stdout, nil, _IOLBF, 0)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [self] in
+        afterPageLoaded(studio: studio, frame: desktop.id) { [self] in
             commands.async { [self] in
                 func fail(_ m: String) -> Never { print("inspecttest: FAIL \(m)"); exit(1) }
                 let layers = (try? studio.layers(frame: desktop.id)) ?? []
