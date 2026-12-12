@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@theme {
+  --color-brand: #336699;
+  --color-ink: #16181d;
+}
+
+body {
+  margin: 0;
+  font-family: sans-serif;
+}

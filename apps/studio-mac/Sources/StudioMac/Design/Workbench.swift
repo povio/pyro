@@ -145,14 +145,24 @@ struct DesignToolbar: View {
 /// What Save would write: each change, old to new, with where its element is in source.
 struct ChangesList: View {
     @ObservedObject var model: StudioModel
+    @State private var showDiff = false
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("\(model.pending.count) pending change\(model.pending.count == 1 ? "" : "s")").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button("Revert all") { model.editClearAll() }.buttonStyle(.shellSmall)
+                if model.writeRoot != nil {
+                    Button("Preview diff") { showDiff = true }.buttonStyle(.shellSmall).disabled((model.writePlan?.edits ?? []).isEmpty)
+                    Button(model.writeBusy ? "Writing…" : "Apply to code") { model.applyToCode() }.buttonStyle(.shellSmall).disabled(model.writeBusy || (model.writePlan?.edits ?? []).isEmpty)
+                }
             }
             .padding(12)
+            .onAppear { model.refreshWritePlan() }
+            .sheet(isPresented: $showDiff) { DiffSheet(model: model) }
+            if let m = model.writeMessage {
+                Text(m).font(.system(size: 11)).foregroundStyle(T.muted).padding(.horizontal, 12).padding(.bottom, 8).fixedSize(horizontal: false, vertical: true)
+            }
             Divider().overlay(T.line)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -172,6 +182,7 @@ struct ChangesList: View {
                                 if let f = c.file, let l = c.line {
                                     Text("\(model.shortPath(f)):\(l)").font(.system(size: 10, design: .monospaced)).foregroundStyle(T.blueInk)
                                 }
+                                WriteStatus(model: model, change: c)
                             }
                             Spacer(minLength: 4)
                             Button { model.editRevert(c.id) } label: { Image(systemName: "arrow.uturn.backward.circle").font(.system(size: 13)) }

@@ -286,15 +286,16 @@ impl Adapter for ThemeCss {
                     f.blocks.iter().find(|b| b.is_light_root() && b.decls.iter().any(|d| d.name == name)).or_else(|| f.blocks.iter().find(|b| b.is_light_root() && b.prelude.starts_with("@theme"))).or_else(|| f.blocks.iter().find(|b| b.is_light_root()))
                 };
                 match target {
-                    Some(b) => {
+                    Some(b) if !(dark && matches!(scope, Scope::Both)) => {
                         inserts.push((fi, b.close, vec![format!("{name}: {};", normalise_like(&old, value))], c.id));
                         wrote = true;
                     }
+                    None if dark && matches!(scope, Scope::Both) => {}
                     None if dark => {
                         inserts.push((fi, usize::MAX, vec![format!(".dark {{\n  {name}: {};\n}}", normalise_like(&old, value))], c.id));
                         wrote = true;
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             if wrote {

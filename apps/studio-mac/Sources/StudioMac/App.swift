@@ -25,6 +25,7 @@ struct Launch {
             let a = args[i]
             switch a {
             case "--selftest", "--inspecttest", "--edittest": spike = true
+            case "--writetest": spike = true; i += 1
             case "--shelltest": shelltest = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--data-dir": dataDir = i + 1 < args.count ? args[i + 1] : nil; i += 1
             case "--screenshot": screenshot = i + 1 < args.count ? args[i + 1] : nil; i += 1

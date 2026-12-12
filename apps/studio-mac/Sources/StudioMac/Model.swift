@@ -81,6 +81,14 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
     var lastEdit: (key: String, at: CFTimeInterval)?
     var tokensTick = 0
     let edittest: Bool
+    /// `--writetest <app-dir>`: the app folder (also the write-back root).
+    var writetest: String?
+    // Write-back state (see Design/WriteBack.swift).
+    @Published var writeRoot: String?
+    @Published var writePlan: WritePlanInfo?
+    @Published var writeChoices: [UInt64: ChoiceInfo] = [:]
+    @Published var writeBusy = false
+    @Published var writeMessage: String?
     var lastSurface: [UInt32: IOSurfaceRef] = [:]
     /// Self-test: each frame's updates in order, F a full repaint and t a dirty tile.
     var seq: [UInt32: String] = [:]
@@ -88,7 +96,15 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
 
     convenience init(arguments: [String]) {
         let rest = arguments.dropFirst().filter { !$0.hasPrefix("--") }
-        self.init(url: rest.first ?? "http://127.0.0.1:5301/", selftest: arguments.contains("--selftest"), inspecttest: arguments.contains("--inspecttest"), edittest: arguments.contains("--edittest"))
+        var url = rest.first ?? "http://127.0.0.1:5301/"
+        var writetest: String?
+        if let i = arguments.firstIndex(of: "--writetest"), i + 1 < arguments.count {
+            writetest = arguments[i + 1]
+            url = WriteTestServer.start(dir: arguments[i + 1])
+        }
+        self.init(url: url, selftest: arguments.contains("--selftest"), inspecttest: arguments.contains("--inspecttest"), edittest: arguments.contains("--edittest"))
+        self.writetest = writetest
+        self.writeRoot = writetest
     }
 
     /// The shell's canvas: the frames open on `url` and `reload(url:)` points them elsewhere later.
@@ -168,6 +184,7 @@ final class StudioModel: ObservableObject, FrameListener, @unchecked Sendable {
                 if selftest { runSelftest() }
                 if inspecttest { runInspectTest() }
                 if edittest { runEditTest() }
+                if writetest != nil { runWriteTest() }
                 editReloaded()
                 refreshLayers(force: true)
             }

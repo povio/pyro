@@ -347,6 +347,10 @@ fn tokens_edit_the_declaration_in_its_scope_or_add_it() {
     // Unknown token.
     let plan = f.plan(&[tok(1, "--nope", "1", Scope::Both)], &Options::default());
     assert_eq!(plan.refusals[0].kind, RefusalKind::NoTheme);
+    // Both with no dark declaration changes the light one only.
+    std::fs::write(f.dir.join("src/index.css"), "@theme {\n  --color-a: #111;\n}\n").unwrap();
+    let plan = f.plan(&[tok(1, "--color-a", "#333", Scope::Both)], &Options::default());
+    assert_eq!(f.result(&plan, "src/index.css"), "@theme {\n  --color-a: #333333;\n}\n");
     // A new .dark block when the file has none.
     std::fs::write(f.dir.join("src/index.css"), "@theme {\n  --color-a: #111;\n}\n").unwrap();
     let plan = f.plan(&[tok(1, "--color-a", "#222", Scope::Dark)], &Options::default());

@@ -35,9 +35,12 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
-/// Counts what the Vite client logs (`hot updated`, `page reload`, `css hot updated`) on the page.
-const HOOK_JS: &str = r#"(function(){const H=window.__pyroHmr||(window.__pyroHmr={n:0});if(!H.hooked){H.hooked=true;for(const k of ['debug','log','info']){const o=console[k].bind(console);console[k]=function(...a){try{if(typeof a[0]==='string'&&a[0].indexOf('[vite]')===0&&/(updated|reload)/.test(a[0]))H.n++;}catch(_){}return o(...a)}}}return H.n})()"#;
-const COUNT_JS: &str = "window.__pyroHmr?window.__pyroHmr.n:-1";
+/// The page's render stamp: it moves whenever the DOM or styles change, which after the write
+/// is HMR (a re-render, a swapped stylesheet) or a reload. The session's own overrides were
+/// applied before the stamp was first read.
+fn count(engine: &Engine, frame: crate::engine::FrameId) -> i64 {
+    engine.generation(frame).map_or(-2, |g| g as i64)
+}
 
 pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &Options, timeout: Duration) -> Outcome {
     let lock = || session.lock().unwrap_or_else(|e| e.into_inner());
@@ -57,7 +60,6 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
     };
     // What the overrides show now, and the page's HMR counter.
     let expected = lock().read_back(engine, &ids).unwrap_or_default();
-    let _ = engine.eval_many(frames.clone(), HOOK_JS.to_string());
     let before = count(engine, frame);
 
     match the_plan.apply() {
@@ -72,14 +74,14 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
 
     // Wait for the page to take the source, then for it to be quiet.
     let start = Instant::now();
-    let mut last = (count(engine, frame), Instant::now());
+    let mut last = (before, Instant::now());
     let mut moved = false;
     while start.elapsed() < timeout {
         std::thread::sleep(Duration::from_millis(100));
         let n = count(engine, frame);
         if n != last.0 {
             last = (n, Instant::now());
-            moved = true;
+            moved = n != before || moved;
         } else if moved && last.1.elapsed() > Duration::from_millis(600) {
             break;
         }
@@ -115,10 +117,6 @@ pub fn apply(session: &Mutex<EditSession>, engine: &Engine, root: &Path, opts: &
     }
     out.kept = bad;
     out
-}
-
-fn count(engine: &Engine, frame: crate::engine::FrameId) -> i64 {
-    engine.query(frame, COUNT_JS.to_string()).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(-2)
 }
 
 /// Whether two page values are the same thing (colours and lengths compare by value).

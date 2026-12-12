@@ -573,11 +573,19 @@ fn source_of_call(text: &str, open: usize) -> Option<Source> {
     };
     let line = num("lineNumber:")?;
     let column = num("columnNumber:")?;
-    // `fileName: _jsxFileName` names a variable the module sets once at its top.
-    let file = text.find("_jsxFileName = \"").and_then(|p| {
-        let s = p + "_jsxFileName = \"".len();
+    // `fileName: _jsxFileName` names a variable the module sets once at its top; esbuild's
+    // dev runtime writes `fileName: "/abs/App.tsx"` inline just before `lineNumber`.
+    let inline = text[at.saturating_sub(400)..at].rfind("fileName: \"").map(|p| {
+        let s = at.saturating_sub(400) + p + "fileName: \"".len();
         text[s..].find('"').map(|e| text[s..s + e].to_owned())
-    })?;
+    });
+    let file = match inline.flatten() {
+        Some(f) => f,
+        None => text.find("_jsxFileName = \"").and_then(|p| {
+            let s = p + "_jsxFileName = \"".len();
+            text[s..].find('"').map(|e| text[s..s + e].to_owned())
+        })?,
+    };
     Some(Source { file, line, column, inferred: false })
 }
 
