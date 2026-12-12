@@ -15,7 +15,11 @@ struct BuildView: View {
                 else { Text(boards.items.isEmpty ? "Start work in Design to get a work item here." : "Pick a work item.").font(T.sm).foregroundStyle(T.muted).frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
         }
-        .task(id: model.projectId) { await boards.load() }
+        .task(id: model.projectId) {
+            await boards.load()
+            // Land on the first work item rather than an empty pane.
+            if boards.selected == nil, let f = boards.items.first(where: { $0["workspace"].exists }) { boards.selected = f["key"].s; await boards.loadItem(f["key"].s) }
+        }
         .onChange(of: workspaceSignature(model.list)) { _, _ in Task { await boards.loadLocal() } }
         .sheet(isPresented: $boards.linkSheet) { BoardsConnectSheet(boards: boards) }
     }
