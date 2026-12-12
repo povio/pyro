@@ -476,3 +476,25 @@ fn one_session_across_live_and_state_frames_and_reapply_after_reset() {
         assert_eq!(q(host, f, "document.querySelector('h1').textContent"), "\"Title\"");
     }
 }
+
+#[test]
+fn structure_drag_geometry_and_gestures_agree_between_live_and_state_frames() {
+    use pyro_studio::structure::{intent_from_op, DragSession, PathOp};
+    let Some(mut fx) = Fixture::new() else { return };
+    let live = fx.live();
+    let state = fx.state("home");
+    let host: &dyn FrameHost = &fx.host;
+    let mut drops = Vec::new();
+    for f in [live, state] {
+        let mut d = DragSession::begin(host, f, Some(vec![1, 0])).unwrap();
+        assert!(d.containers() > 1);
+        let mut ok = |_: &[u32]| None;
+        // Below the card, in the body: a drop between its children.
+        drops.push((d.containers(), format!("{:?}", d.at(300.0, 200.0, &mut ok))));
+        let op = PathOp::Insert { parent: vec![1], index: 1, node: NodeSpec::element("section", "new", "Hi") };
+        let intent = intent_from_op(host, f, &op, &HashMap::new()).unwrap();
+        assert!(matches!(&intent, EditIntent::Insert { parent, index: 1, .. } if parent.tag == "body"), "{intent:?}");
+    }
+    assert!(drops[0].1.contains("Some"), "{drops:?}");
+    assert_eq!(drops[0], drops[1], "drop targets agree between the kinds");
+}

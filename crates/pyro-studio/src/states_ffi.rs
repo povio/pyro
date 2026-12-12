@@ -7,6 +7,13 @@
 //! call them off the main thread. The object is safe to call from several threads. Listener
 //! callbacks come from the core's threads.
 //!
+//! Select, inspect and edit: a frame opened here is also known to `Studio` (the same frame id
+//! works in `Studio.hit_test`, `layers`, `inspect`, `rects`, `edit_*`, `edit_force`, `edit_dark`,
+//! `edit_before` ...), through one registry both objects use (`frames::Remotes::shared`), or
+//! the explicit `States.new_attached(.., studio)`. An edit session spans the Live frames and the
+//! State frames; `reset_frame` and `open_frame` mark the frame for `Studio.edit_maintain`, which
+//! puts the pending overrides back on the fresh fork.
+//!
 //! Frames: a frame of a State delivers its pixels to the same `FrameListener` as `Studio`'s
 //! in-process frames (an `IOSurface` per update), so the canvas draws both alike. Frame ids
 //! are the caller's: pick them from the same counter as `Studio.open` so they never collide.
