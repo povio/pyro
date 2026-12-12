@@ -212,13 +212,7 @@ private final class StructureTestRun {
         step("the changes list says what happened in plain words", wordsOk, "\(words.count) rows")
         let comp = main { model.pending.first { model.isComponentInsert($0) } }
         step("the component insert row says it is a placeholder", comp != nil)
-        main { model.changesOpen = true }
-        Thread.sleep(forTimeInterval: 1.0)
-        let shot = Process()
-        shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        shot.arguments = ["-x", shotPath("structuretest-changes.png")]
-        try? shot.run(); shot.waitUntilExit()
-        main { model.changesOpen = false }
+        main { renderOffscreen(ChangesList(model: model).padding(10), size: CGSize(width: 420, height: 520), to: shotPath("structuretest-changes.png")) }
         let s7 = tree()
         let h7 = settled()
 

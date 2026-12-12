@@ -50,6 +50,9 @@ trap cleanup EXIT
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 port_taken() { lsof -ti "tcp:$1" -sTCP:LISTEN >/dev/null 2>&1; }
 
+# No test may capture the real screen (it caught the user's other windows): renders go through renderOffscreen.
+if grep -rnE 'screencapture|CGWindowListCreateImage|CGDisplayCreateImage|SCScreenshotManager|ScreenCaptureKit' "$HERE/Sources" "$HERE"/*.sh --include='*.swift' --include='*.sh' | grep -v 'run-tests.sh' ; then echo "FAIL: screen capture API in the sources (use renderOffscreen)"; exit 2; fi
+
 want() { local m; for m in "${MODES[@]}"; do [ "$m" = "$1" ] && return 0; done; return 1; }
 
 # A fresh git repository with a bare origin: $1 = folder (made here), the repo is $1/repo.
