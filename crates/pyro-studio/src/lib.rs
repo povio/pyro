@@ -1,12 +1,16 @@
 //! Pyro Studio's core (engine spike): Pyro embedded in-process, driving live frames of an app
 //! for an interactive canvas. `engine` is the Rust surface; `ffi` is what Swift sees (UniFFI).
 
+#[cfg(unix)]
+pub mod assistant;
 pub mod edit;
 pub mod engine;
 pub mod inspect;
 pub mod writeback;
 #[cfg(unix)]
 pub mod remote;
+#[cfg(target_os = "macos")]
+mod assistant_ffi;
 #[cfg(target_os = "macos")]
 mod ffi;
 #[cfg(target_os = "macos")]
