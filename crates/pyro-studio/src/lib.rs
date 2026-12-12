@@ -4,6 +4,8 @@
 #[cfg(unix)]
 pub mod assistant;
 #[cfg(unix)]
+pub mod backend;
+#[cfg(unix)]
 pub mod boards;
 #[cfg(unix)]
 pub mod build;
@@ -35,6 +37,8 @@ pub mod writeback;
 pub mod remote;
 #[cfg(target_os = "macos")]
 mod assistant_ffi;
+#[cfg(target_os = "macos")]
+mod backend_ffi;
 #[cfg(target_os = "macos")]
 mod boards_ffi;
 #[cfg(target_os = "macos")]

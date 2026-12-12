@@ -1,0 +1,17 @@
+base differs from this branch in 7 ways.
+- Remove the link from `notes` (author_id) to `authors`.
+- Drop index `notes_pinned_idx` on `notes`.
+- Add column `notes.legacy` (text, optional).
+- Change the type of `notes.text` from character varying(500) to text.
+- Drop column `notes.author_id` and the data in it.
+- Drop column `notes.pinned` and the data in it.
+- Drop table `authors` and all its rows.
+
+-- SQL
+ALTER TABLE "notes" DROP CONSTRAINT "notes_author_id_fkey";
+DROP INDEX "notes_pinned_idx";
+ALTER TABLE "notes" ADD COLUMN "legacy" text;
+ALTER TABLE "notes" ALTER COLUMN "text" TYPE text;
+ALTER TABLE "notes" DROP COLUMN "author_id";
+ALTER TABLE "notes" DROP COLUMN "pinned";
+DROP TABLE "authors";
