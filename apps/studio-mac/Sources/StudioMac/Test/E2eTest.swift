@@ -4,6 +4,7 @@ import SwiftUI
 /// Renders a SwiftUI view offscreen to a PNG (used when the screen is locked and a window capture would be black).
 @MainActor
 func renderOffscreen(_ view: some View, size: CGSize, to path: String) {
+    try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
     let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height).background(T.canvas).preferredColorScheme(.dark))
     host.frame = CGRect(origin: .zero, size: size)
     let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)

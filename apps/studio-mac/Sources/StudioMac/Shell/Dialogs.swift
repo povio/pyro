@@ -20,15 +20,35 @@ struct DialogHost: View {
 
 struct StartWorkDialog: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var boards: BoardsModel
     @State var carryBase: Bool
     @State private var title = ""
     @State private var ticket = ""
+    @State private var parent = ""
     @State private var runDev = true
     @State private var working = false
 
-    init(model: AppModel, carryBase: Bool) { self.model = model; _carryBase = State(initialValue: carryBase) }
+    init(model: AppModel, carryBase: Bool, title: String = "", ticket: String = "", parent: String = "") {
+        self.model = model; self.boards = model.boards; _carryBase = State(initialValue: carryBase)
+        _title = State(initialValue: title); _ticket = State(initialValue: ticket); _parent = State(initialValue: parent)
+    }
 
     private var baseEdits: Int { model.list.first { $0.kind == .base }?.changedFiles.count ?? 0 }
+
+    /// The workspaces a variant can branch from: any that is not the base.
+    static func parentChoices(_ list: [Workspace]) -> [Workspace] { list.filter { $0.kind != .base } }
+
+    /// Cards of the linked board that match what was typed (key or title), best first, at most `limit`.
+    static func ticketMatches(_ cards: [J], _ query: String, limit: Int = 6) -> [J] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let hit = cards.filter { q.isEmpty || $0["key"].s.localizedCaseInsensitiveContains(q) || $0["title"].s.localizedCaseInsensitiveContains(q) }
+        return Array(hit.sorted { $0["key"].s.lowercased().hasPrefix(q.lowercased()) && !$1["key"].s.lowercased().hasPrefix(q.lowercased()) }.prefix(limit))
+    }
+
+    private var suggestions: [J] {
+        guard boards.isLinked, parent.isEmpty, !ticket.isEmpty, !boards.overview["cards"].a.contains(where: { $0["key"].s.caseInsensitiveCompare(ticket) == .orderedSame }) else { return [] }
+        return Self.ticketMatches(boards.overview["cards"].a, ticket)
+    }
 
     var body: some View {
         DialogFrame(title: "Start work") {
@@ -37,19 +57,36 @@ struct StartWorkDialog: View {
                 ShellTextField(placeholder: "Onboarding checklist", text: $title)
             }
             VStack(alignment: .leading, spacing: 4) {
-                FieldLabel(text: "Ticket (optional)")
-                ShellTextField(placeholder: "ACME-160", text: $ticket, mono: true)
+                FieldLabel(text: boards.isLinked ? "Ticket (optional): search the board's cards" : "Ticket (optional)")
+                ShellTextField(placeholder: boards.isLinked ? "ACME-160 or part of a title" : "ACME-160", text: $ticket, mono: true).disabled(!parent.isEmpty).opacity(parent.isEmpty ? 1 : 0.5)
+                if !suggestions.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(suggestions, id: \.id) { c in
+                            Button { ticket = c["key"].s; if title.isEmpty { title = c["title"].s } } label: {
+                                HStack(spacing: 8) { Text(c["key"].s).font(T.mono).foregroundStyle(T.accentInk); Text(c["title"].s).font(T.sm).lineLimit(1); Spacer(); Text(c["column"].s).font(T.xxs).foregroundStyle(T.muted) }
+                                    .padding(.horizontal, 8).padding(.vertical, 5).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }.background(RoundedRectangle(cornerRadius: 6).fill(T.panel2)).overlay(RoundedRectangle(cornerRadius: 6).stroke(T.line))
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                FieldLabel(text: "A variant of (optional)")
+                Picker("", selection: $parent) {
+                    Text("Nothing: new work from \(model.project?.baseBranch ?? "main")").tag("")
+                    ForEach(Self.parentChoices(model.list), id: \.id) { Text($0.title + ($0.ticket.map { "  (\($0))" } ?? "")).tag($0.id) }
+                }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
             }
             Toggle("Start the dev server", isOn: $runDev).toggleStyle(.checkbox).font(T.sm)
-            if baseEdits > 0 {
+            if baseEdits > 0 && parent.isEmpty {
                 Toggle("Carry the \(plural(baseEdits, "unsaved change")) in \(model.project?.baseBranch ?? "main") into it", isOn: $carryBase).toggleStyle(.checkbox).font(T.sm)
             }
-            Text("A new branch from \(model.project?.baseBranch ?? "main") as GitHub has it, in its own worktree.").font(T.xs).foregroundStyle(T.muted)
+            Text(parent.isEmpty ? "A new branch from \(model.project?.baseBranch ?? "main") as GitHub has it, in its own worktree." : "A variant branches from that workspace's branch; keep it or discard it later.").font(T.xs).foregroundStyle(T.muted)
         } buttons: {
             Button("Cancel") { model.dialog = nil }.buttonStyle(.shell).keyboardShortcut(.cancelAction)
             Button(working ? "Starting…" : "Start work") {
                 working = true
-                let input = StartWork(title: title.trimmingCharacters(in: .whitespaces), ticket: ticket.isEmpty ? nil : ticket.trimmingCharacters(in: .whitespaces), parent: nil, carryBaseEdits: carryBase && baseEdits > 0, startDevServer: runDev)
+                let input = StartWork(title: title.trimmingCharacters(in: .whitespaces), ticket: ticket.isEmpty || !parent.isEmpty ? nil : ticket.trimmingCharacters(in: .whitespaces), parent: parent.isEmpty ? nil : parent, carryBaseEdits: carryBase && baseEdits > 0 && parent.isEmpty, startDevServer: runDev)
                 Task { model.dialog = nil; await model.start(input) }
             }
             .buttonStyle(.shellPrimary).keyboardShortcut(.defaultAction).disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || working)

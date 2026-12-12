@@ -110,6 +110,17 @@ struct BoardsTest {
             guard b.overview["groups"].a.map({ $0["name"].s }).contains("In progress") else { return "groups \(b.overview["groups"].a.map { $0["name"].s })" }
             return nil
         }
+        await step("Start work sheet: the ticket picker searches the linked board's cards by key and title") {
+            let cards = b.overview["cards"].a
+            let byKey = StartWorkDialog.ticketMatches(cards, "PYRO-2").map { $0["key"].s }
+            guard byKey.first == "PYRO-2" else { return "by key: \(byKey)" }
+            let t = cards.first!["title"].s
+            let byTitle = StartWorkDialog.ticketMatches(cards, String(t.prefix(5)).lowercased()).map { $0["key"].s }
+            guard byTitle.contains(cards.first!["key"].s) else { return "by title: \(byTitle)" }
+            guard StartWorkDialog.ticketMatches(cards, "zzzz-no-such").isEmpty, StartWorkDialog.ticketMatches(cards, "").count == min(6, cards.count) else { return "empty/none cases" }
+            if let dir = screenshot { renderOffscreen(StartWorkDialog(model: model, carryBase: false, ticket: "PYRO"), size: CGSize(width: 560, height: 600), to: dir + "/start-work-linked.png") }
+            return nil
+        }
         await step("saying no to the consent question is remembered: moves off, not asked again, the switch turns them on") {
             await b.startWork(card: "PYRO-2")
             guard case .confirm(let c)? = model.dialog, let no = c.onCancel else { return "no consent question with a way to decline: \(String(describing: model.dialog))" }

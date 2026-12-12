@@ -121,6 +121,21 @@ struct ShellTest {
             if pr.number != 7 { print("  gh calls: " + ((try? String(contentsOfFile: bin + "/gh.log", encoding: .utf8)) ?? "")) }
             return pr.number == 7 && args.contains("Why: test") && args.contains(String(body.split(separator: "\n").last ?? "")) ? nil : "gh got: \(args.prefix(300))"
         }
+        await step("Start work sheet: the parent picker offers non-base workspaces and a variant is made of the chosen one") {
+            await model.reload(pid)
+            let choices = StartWorkDialog.parentChoices(model.list)
+            guard choices.contains(where: { $0.id == wid }), !choices.contains(where: { $0.kind == .base }) else { return "choices \(choices.map(\.id))" }
+            let v = try await model.doStart(StartWork(title: "Shell variant", ticket: nil, parent: wid, carryBaseEdits: false, startDevServer: false))
+            await model.reload(pid)
+            guard v.kind == .variant, v.parent == wid else { return "variant \(v.kind) parent \(v.parent ?? "none")" }
+            guard StartWorkDialog.parentChoices(model.list).contains(where: { $0.id == v.id }) else { return "a variant is not offered as a parent" }
+            model.dialog = .startWork(carryBase: false)
+            renderOffscreen(StartWorkDialog(model: model, carryBase: false, title: "Try a bolder hero", parent: wid), size: CGSize(width: 560, height: 560), to: "\(screenshot ?? NSTemporaryDirectory())/start-work-sheet.png")
+            model.dialog = nil
+            if let fresh = model.ws(v.id, in: pid) { try await model.doDiscard(fresh, confirm: true) }
+            if let back = model.list.first(where: { $0.id == wid }) { await model.select(back) }
+            return nil
+        }
         await step("park refuses unsaved changes (Ask)") {
             try "<h1>edited again</h1>".write(toFile: wsPath + "/index.html", atomically: true, encoding: .utf8)
             await model.reload(pid)
