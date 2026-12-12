@@ -687,3 +687,51 @@ fn save_finishes_when_the_host_ignores_sigterm() {
     let saved = rx.recv_timeout(Duration::from_secs(30)).expect("save did not finish").unwrap();
     assert_eq!(saved.push, PushOutcome::Pushed);
 }
+
+#[test]
+fn keep_a_variant_merges_it_into_its_parent_and_discards_it() {
+    let f = Fixture::new();
+    let (parent, parent_dir) = f.start("Cards", None);
+    let variant = f.manager.start_work(f.project.clone(), StartWork { title: "Dense".into(), parent: Some(parent.clone()), ..Default::default() }).unwrap();
+    let vdir = PathBuf::from(variant.path.clone().unwrap());
+    // Unsaved in the variant, and unsaved in the parent (it must stay unsaved).
+    write(&vdir, "pricing.txt", "title: Pricing\npadding: 4\ncolor: blue\n");
+    write(&parent_dir, "notes.txt", "parent scratch\n");
+    let result = f.manager.keep_variant(f.project.clone(), variant.id.clone()).unwrap();
+    assert_eq!((result.outcome, result.commits), (UpdateOutcome::Updated, 1));
+    assert_eq!(read(&parent_dir, "pricing.txt"), "title: Pricing\npadding: 4\ncolor: blue\n");
+    assert_eq!(read(&parent_dir, "notes.txt"), "parent scratch\n");
+    let ids: Vec<String> = f.manager.list_workspaces(f.project.clone()).unwrap().into_iter().map(|w| w.id).collect();
+    assert_eq!(ids, vec!["main".to_string(), parent.clone()]);
+    assert!(!vdir.exists());
+    assert!(git(&f.repo, &["branch", "--list", &variant.branch]).is_empty());
+    assert_eq!(f.manager.project(f.project.clone()).unwrap().current_workspace, parent);
+    // A workspace that is not a variant cannot be kept; neither can a variant of base.
+    assert!(matches!(f.manager.keep_variant(f.project.clone(), parent.clone()), Err(WorkspaceError::Invalid { .. })));
+    let of_base = f.manager.start_work(f.project.clone(), StartWork { title: "Of main".into(), parent: Some("main".into()), ..Default::default() }).unwrap();
+    assert_eq!(of_base.kind, WorkspaceKind::Scratch);
+}
+
+#[test]
+fn keep_a_conflicting_variant_stops_in_the_parent_and_keeps_the_variant() {
+    let f = Fixture::new();
+    let (parent, parent_dir) = f.start("Cards", None);
+    let variant = f.manager.start_work(f.project.clone(), StartWork { title: "Dense".into(), parent: Some(parent.clone()), ..Default::default() }).unwrap();
+    let vdir = PathBuf::from(variant.path.clone().unwrap());
+    write(&parent_dir, "pricing.txt", "title: Pricing\npadding: 24\ncolor: blue\n");
+    f.manager.save(f.project.clone(), parent.clone(), Some("Parent padding".into())).unwrap();
+    write(&vdir, "pricing.txt", "title: Pricing\npadding: 4\ncolor: blue\n");
+    let result = f.manager.keep_variant(f.project.clone(), variant.id.clone()).unwrap();
+    assert_eq!(result.outcome, UpdateOutcome::Conflicts);
+    assert_eq!(result.conflicts.len(), 1);
+    assert_eq!(result.conflicts[0].path, "pricing.txt");
+    assert!(f.ws(&parent).update_in_progress);
+    // The variant is still there, its work committed.
+    assert!(vdir.exists());
+    assert_eq!(f.ws(&variant.id).changed_files.len(), 0);
+    // Resolve in favour of the variant, finish, then discard the variant.
+    f.manager.resolve_conflict(f.project.clone(), parent.clone(), "pricing.txt".into(), Resolution::TakeTheirs).unwrap();
+    f.manager.continue_update(f.project.clone(), parent.clone()).unwrap();
+    assert_eq!(read(&parent_dir, "pricing.txt"), "title: Pricing\npadding: 4\ncolor: blue\n");
+    f.manager.discard(f.project.clone(), variant.id.clone(), true).unwrap();
+}

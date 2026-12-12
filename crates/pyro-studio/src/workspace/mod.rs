@@ -1514,6 +1514,48 @@ impl Manager {
         self.workspace(project, workspace)
     }
 
+    /// Keep: lands a variant in its parent workspace. The variant's unsaved changes are
+    /// committed on its branch first, then its branch is merged into the parent's (unsaved
+    /// changes in the parent stay unsaved). A clean merge discards the variant (worktree,
+    /// dev server and branch) and makes the parent the current workspace. On a conflict
+    /// nothing is lost and nothing is discarded: the result has the same shape as
+    /// `update_from_base`'s (`outcome` is `Conflicts`, the parent is `update_in_progress`);
+    /// finish with `resolve_conflict` and `continue_update` on the parent, then `discard` the
+    /// variant, or `abort_update` to give up. A variant of the base workspace cannot be kept
+    /// from here (base is read-only): share it as a pull request instead.
+    pub fn keep_variant(&self, project: String, variant: String) -> Result<UpdateResult> {
+        let (p, meta, dir) = self.live(&project, &variant)?;
+        if meta.kind != WorkspaceKind::Variant {
+            return Err(invalid(format!("\"{}\" is not a variant, so there is nothing to keep into a parent.", meta.title)));
+        }
+        let parent_id = meta.parent.clone().unwrap_or_else(|| BASE_WORKSPACE.into());
+        if parent_id == BASE_WORKSPACE {
+            return Err(WorkspaceError::BaseIsReadOnly { message: format!("\"{}\" is a variant of {}, which is read-only. Share it as a pull request instead.", meta.title, p.base_branch) });
+        }
+        let (_, parent, parent_dir) = self.live(&project, &parent_id)?;
+        if self.tools.merging(&dir) {
+            return Err(WorkspaceError::Conflicts { message: "An update is stopped on conflicts in the variant. Finish or abort it first.".into(), files: self.conflicts_in(&dir, "").into_iter().map(|c| c.path).collect() });
+        }
+        let files = self.tools.status(&dir);
+        if !files.is_empty() {
+            self.progress(&p.id, &meta.id, "Saving the variant");
+            self.tools.git(&dir, &["add", "-A"])?;
+            self.tools.git(&dir, &["commit", "-m", &Self::default_message(&files)])?;
+        }
+        self.progress(&p.id, &parent.id, &format!("Keeping \"{}\"", meta.title));
+        let result = self.merge_in(&p, &parent, &parent_dir, &meta.branch, &meta.title, &format!("Keep \"{}\"", meta.title))?;
+        if result.outcome != UpdateOutcome::Conflicts {
+            self.discard(project.clone(), variant, true)?;
+            self.update(|store| {
+                if let Some(x) = store.projects.iter_mut().find(|x| x.id == project) {
+                    x.current_workspace = Some(parent_id.clone());
+                }
+            })?;
+        }
+        self.changed(&project);
+        Ok(result)
+    }
+
     // ───────────────────────────── park, resume, discard ─────────────────────────────
 
     /// Park: keeps the branch; stops the dev server and frees the worktree. Unsaved changes

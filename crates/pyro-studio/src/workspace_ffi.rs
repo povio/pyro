@@ -24,7 +24,15 @@ use crate::workspace::{
 /// `carry_base_edits`.
 #[derive(uniffi::Object)]
 pub struct Workspaces {
-    manager: Manager,
+    manager: Arc<Manager>,
+}
+
+impl Workspaces {
+    /// The manager behind this object, for the assistant to share (one store, one set of dev
+    /// servers).
+    pub(crate) fn manager(&self) -> Arc<Manager> {
+        self.manager.clone()
+    }
 }
 
 #[uniffi::export]
@@ -34,7 +42,7 @@ impl Workspaces {
     /// `~/Library/Application Support/PyroStudio`. Tests pass a temporary folder.
     #[uniffi::constructor]
     pub fn new(data_dir: Option<String>) -> Arc<Workspaces> {
-        Arc::new(Workspaces { manager: Manager::new(Options { data_dir: data_dir.map(PathBuf::from), git: None, gh: None }) })
+        Arc::new(Workspaces { manager: Arc::new(Manager::new(Options { data_dir: data_dir.map(PathBuf::from), git: None, gh: None })) })
     }
 
     /// Who hears about changes (see `WorkspaceListener`). Replaces the previous listener;
@@ -175,6 +183,17 @@ impl Workspaces {
     /// a clean update a branch that is on GitHub is pushed again.
     pub fn update_from_base(&self, project: String, workspace: String) -> Result<UpdateResult, WorkspaceError> {
         self.manager.update_from_base(project, workspace)
+    }
+
+    /// Keep: lands a variant in its parent workspace. Unsaved changes in the variant are
+    /// committed first, then its branch is merged into the parent's. Clean: the variant is
+    /// discarded (worktree, dev server, branch) and the parent becomes current. On a conflict
+    /// nothing is lost or discarded: `outcome` is `Conflicts` and the parent is
+    /// `update_in_progress` (finish with `resolve_conflict` and `continue_update` on the
+    /// parent, then `discard` the variant; or `abort_update`). A variant of base is refused
+    /// (`BaseIsReadOnly`): share it as a pull request.
+    pub fn keep_variant(&self, project: String, variant: String) -> Result<UpdateResult, WorkspaceError> {
+        self.manager.keep_variant(project, variant)
     }
 
     /// Pull: brings a teammate's commits on this same branch into the workspace
