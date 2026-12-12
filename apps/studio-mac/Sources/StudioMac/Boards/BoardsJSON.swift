@@ -17,11 +17,17 @@ struct J: Identifiable {
     var exists: Bool { !isNull }
     var id: String { v is String || v is NSNumber ? s : "\(text().hashValue)" }
     var raw: Any { v ?? NSNull() }
-    func text() -> String { (try? JSONSerialization.data(withJSONObject: v ?? [:], options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}" }
+    /// JSON text of the value. `JSONSerialization` raises an Objective-C exception (which AppKit swallows, abandoning the task that
+    /// called it) for a top-level scalar or null, so only containers go through it.
+    func text() -> String {
+        guard let v, JSONSerialization.isValidJSONObject(v) else { return v is NSNull || v == nil ? "null" : (v as? String).map { "\"\($0)\"" } ?? "\(v!)" }
+        return (try? JSONSerialization.data(withJSONObject: v, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
 }
 
 func jsonText(_ o: Any) -> String {
-    (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    guard JSONSerialization.isValidJSONObject(o) else { return "{}" }
+    return (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 }
 
 func boardsWords(_ e: Error) -> String {

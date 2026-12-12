@@ -228,6 +228,8 @@ struct BoardsTest {
             let v = b.compare["verdicts"].a
             guard v.count == 1, v[0]["detected"].s == "built" else { return "verdicts \(b.compare.text())" }
             guard b.compare["extra"].a.contains(where: { $0["path"].s.contains("Footer") }) else { return "extra \(b.compare["extra"].text())" }
+            // The sidebar rows come from `reload()` (the 5 s timer or a board change): ask for a fresh one instead of reading whichever the last was.
+            await b.reload()
             let side = b.items.first { $0["key"].s == "PYRO-1" }
             guard let planned = side?["plan"], planned[0].i == b.compare["done"].i, planned[1].i == b.compare["total"].i, b.planProgress["PYRO-1"]?.0 == b.compare["done"].i else { return "sidebar plan \(side?["plan"].text() ?? "none") disagrees with Compare \(b.compare["done"].i) of \(b.compare["total"].i)" }
             await snap("build-compare-drift", .build)
