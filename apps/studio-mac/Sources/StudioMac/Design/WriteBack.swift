@@ -104,7 +104,7 @@ struct WriteStatus: View {
                                     ForEach(Array(r.choices.enumerated()), id: \.offset) { _, p in
                                         Button("\(p.file):\(p.line)") { model.chooseScope(change.id, all: false, place: p) }
                                     }
-                                }.menuStyle(.borderlessButton).fixedSize()
+                                }.menuStyle(.button).buttonStyle(.shellSmall).fixedSize()
                             }
                         }
                     }

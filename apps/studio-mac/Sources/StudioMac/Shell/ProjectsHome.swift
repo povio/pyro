@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 
 struct ProjectsHome: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var chrome = WindowChrome.shared
     @State private var openRobodev = false
     @State private var newRobodev = false
 
@@ -16,7 +18,8 @@ struct ProjectsHome: View {
                 Button { model.dialog = .cloneRepo } label: { Label("Clone from GitHub", systemImage: "arrow.down.circle") }.buttonStyle(.shell)
                 Button { model.openFolderPanel() } label: { Label("Open folder", systemImage: "folder") }.buttonStyle(.shellPrimary)
             }
-            .padding(.leading, 20 + TopBar.trafficLights).padding(.trailing, 20).frame(height: 52)
+            .padding(.leading, 20 + chrome.trafficLights).padding(.trailing, 20).frame(height: 52)
+            .background(WindowDragRegion())
             Divider().overlay(T.line)
             if model.projects.isEmpty {
                 VStack(spacing: 8) {

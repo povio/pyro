@@ -1,10 +1,38 @@
+import AppKit
 import SwiftUI
 
 /// The top bar adapts to its width. Priorities, first to last to give way:
 /// 0 everything; 1 icon-only Update and Sign off; 2 mode tabs become a menu, the dev server chip is its dot and port, and the
 /// secondary actions (Update, Sign off) move into an overflow menu; 3 the switcher shrinks to its icon. Save and Share keep their labels.
+/// Whether the window is full screen: its close, minimise and zoom buttons are gone then, and so is the gap kept for them.
+@MainActor
+final class WindowChrome: ObservableObject {
+    static let shared = WindowChrome()
+    @Published private(set) var fullScreen = false
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.fullScreen = true } }
+        nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.fullScreen = false } }
+    }
+    /// The room the bar leaves at its left for the traffic lights.
+    var trafficLights: CGFloat { fullScreen ? 0 : TopBar.trafficLights }
+}
+
+/// An empty stretch of the bar that moves the window (the title bar is hidden, so the bar is what a person drags); a double click zooms it.
+struct WindowDragRegion: NSViewRepresentable {
+    final class V: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 { window?.zoom(nil) } else { window?.performDrag(with: event) }
+        }
+    }
+    func makeNSView(context: Context) -> NSView { V() }
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
 struct TopBar: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var chrome = WindowChrome.shared
     /// The window's close, minimise and zoom buttons sit in the top left of the bar.
     static let trafficLights: CGFloat = 70
 
@@ -15,7 +43,8 @@ struct TopBar: View {
             bar(level: 2)
             bar(level: 3)
         }
-        .padding(.leading, 12 + Self.trafficLights).padding(.trailing, 12).frame(height: 44)
+        .padding(.leading, 12 + chrome.trafficLights).padding(.trailing, 12).frame(height: 44)
+        .background(WindowDragRegion())
         .background(T.panel)
         .overlay(alignment: .bottom) { Rectangle().fill(T.line).frame(height: 1) }
     }

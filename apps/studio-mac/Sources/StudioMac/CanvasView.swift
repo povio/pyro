@@ -312,9 +312,10 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
             if n > 0 {
                 let t = badgeLayers[slot.id] ?? makeBadge(color: NSColor.systemOrange)
                 if badgeLayers[slot.id] == nil { badgeLayers[slot.id] = t; t.alignmentMode = .center }
-                t.string = "\(n) interaction\(n == 1 ? "" : "s")  ·  Reset to state"
+                let compact = Self.badgeIsCompact(slot, zoom: zoom)
+                t.string = compact ? "↺ \(n)" : "\(n) interaction\(n == 1 ? "" : "s")  ·  Reset to state"
                 t.anchorPoint = CGPoint(x: 1, y: 0)
-                t.bounds = CGRect(x: 0, y: 0, width: Self.badgeWidth, height: Self.badgeHeight)
+                t.bounds = CGRect(x: 0, y: 0, width: Self.badgeWidth(slot, zoom: zoom), height: Self.badgeHeight)
                 t.position = CGPoint(x: slot.x + slot.width - 6 / zoom, y: slot.y + 6 / zoom)
                 t.setAffineTransform(inverse)
                 t.isHidden = false
@@ -447,9 +448,11 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
             b.fontSize = 11
             b.alignmentMode = .left
             b.truncationMode = .end
-            b.anchorPoint = CGPoint(x: 0, y: 1)
+            // At the top of the node (below the interaction badge when there is one): the bottom edge is often outside the view.
+            let below = (model.states.counts[slot.id] ?? 0) > 0 ? 28.0 : 6.0
+            b.anchorPoint = CGPoint(x: 0, y: 0)
             b.bounds = CGRect(x: 0, y: 0, width: min(slot.width * zoom - 12, 360), height: 20)
-            b.position = CGPoint(x: slot.x + 6 / zoom, y: slot.y + slot.height - 6 / zoom)
+            b.position = CGPoint(x: slot.x + 6 / zoom, y: slot.y + below / zoom)
             b.setAffineTransform(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
             b.isHidden = false
             shownProblems.insert(issue.subject)
@@ -481,7 +484,10 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
         return model.allSlots.first { w.x >= $0.x && w.x <= $0.x + $0.width && w.y >= $0.y - 30 / zoom && w.y < $0.y }
     }
 
-    static let badgeWidth: CGFloat = 190, badgeHeight: CGFloat = 22
+    static let fullBadgeWidth: CGFloat = 190, compactBadgeWidth: CGFloat = 46, badgeHeight: CGFloat = 22
+    /// A narrow frame gets an icon and the count: the full words would hang off its left edge.
+    static func badgeIsCompact(_ slot: FrameSlot, zoom: CGFloat) -> Bool { slot.width * zoom - 12 < fullBadgeWidth }
+    static func badgeWidth(_ slot: FrameSlot, zoom: CGFloat) -> CGFloat { badgeIsCompact(slot, zoom: zoom) ? min(compactBadgeWidth, max(30, slot.width * zoom - 12)) : fullBadgeWidth }
 
     private func makeBadge(color: NSColor) -> CATextLayer {
         let t = CATextLayer()
@@ -500,7 +506,8 @@ final class CanvasNSView: NSView, NSTextFieldDelegate {
     private func badge(at p: CGPoint) -> UInt32? {
         for slot in model.allSlots where (model.states.counts[slot.id] ?? 0) > 0 {
             let right = pan.x + (slot.x + slot.width) * zoom - 6, top = pan.y + slot.y * zoom + 6
-            if CGRect(x: right - Self.badgeWidth, y: top, width: Self.badgeWidth, height: Self.badgeHeight).contains(p) { return slot.id }
+            let w = Self.badgeWidth(slot, zoom: zoom)
+            if CGRect(x: right - w, y: top, width: w, height: Self.badgeHeight).contains(p) { return slot.id }
         }
         return nil
     }
