@@ -357,10 +357,10 @@ fn demos_end_to_end() {
     env.core.shutdown();
 }
 
-/// The app changed under the States: restart the fork server and build them again.
+/// The app changed under the States: a new generation builds them again (no shutdown: the fork
+/// server stays, and the root and every State are rebuilt on it).
 fn app_changes(env: &Env, mode: u8) {
     env.renamed.store(mode, Ordering::SeqCst);
-    env.core.shutdown();
     env.core.bump_generation();
     let built = env.core.materialize(None);
     assert!(built.iter().all(|s| s.phase == Phase::Ready), "{built:?}");
@@ -435,4 +435,78 @@ fn real_render(host: &Arc<dyn DemoHost>, env: &Env, store: &DemoStore) {
     }
     assert!(r.render.outputs.iter().any(|f| f.file_name().unwrap() == "add-a-panda.mp4"));
     assert_eq!(store.status("add-a-panda", &StatusContext::default()).map(|s| s.kind()), Some("up-to-date"));
+}
+
+// ───────────────────────────── the Demos object (what Swift calls) ─────────────────────────────
+
+#[cfg(target_os = "macos")]
+mod object {
+    use super::*;
+    use pyro_studio::demos_ffi::{DemoProgress, Demos, ProgressInfo};
+    use std::time::Instant;
+
+    struct Quiet;
+    impl DemoProgress for Quiet {
+        fn progress(&self, _: ProgressInfo) {}
+    }
+
+    /// Rename the focused button in the app, tell `Demos`, check: the step is stale because the
+    /// button was renamed (found by the accessible fallback), not because it could not be replayed;
+    /// an unchanged app is checked again without building the States; the library row is in the answer.
+    #[test]
+    fn check_after_the_app_changed_reports_the_rename_and_reuses_the_states() {
+        let Some(env) = env("object") else { return };
+        let host: Arc<dyn DemoHost> = Arc::new(CoreDemoHost::new(env.core.clone()));
+        let (add, name) = tags(&host);
+        let url = env.core.server_status().app_url.unwrap();
+        let bin = find_pyro().ok().map(|p| p.to_string_lossy().into_owned());
+        let demos = Demos::new(env.worktree.to_string_lossy().into_owned(), bin);
+        demos.set_app_url(Some(url));
+        let created = demos.create_demo("Add a panda".into(), "Onboarding".into()).unwrap();
+        let mut d = demo(add, name);
+        d.id = created.id.clone();
+        demos.update_demo(pyro_studio::demos::model::to_file_text(&d)).unwrap();
+        let out = tmp("object-export");
+        demos.export_demo(created.id.clone(), out.to_string_lossy().into_owned(), 1.0, Arc::new(Quiet)).unwrap();
+
+        let t = Instant::now();
+        let first = demos.check_demo(created.id.clone(), Arc::new(Quiet)).unwrap();
+        let first_ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(!first.stale, "{:?}", first.reasons);
+        let t = Instant::now();
+        let second = demos.check_demo(created.id.clone(), Arc::new(Quiet)).unwrap();
+        let second_ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(!second.stale, "{:?}", second.reasons);
+        assert_eq!(second.row.status, "up-to-date");
+        eprintln!("check_demo, unchanged app: first {first_ms:.0} ms, again {second_ms:.0} ms; host builds so far: {}", demos.headless_builds());
+        assert_eq!(demos.headless_builds(), 1, "the headless States were built once, not on every call");
+
+        // The app was reloaded and is the same: nothing is stale, and the library says so.
+        demos.app_changed();
+        let same = demos.check_demo(created.id.clone(), Arc::new(Quiet)).unwrap();
+        assert!(!same.stale, "{:?}", same.reasons);
+        assert_eq!(same.row.status, "up-to-date", "{:?}", same.row.status_detail);
+        assert_eq!(demos.headless_builds(), 2);
+
+        env.renamed.store(2, Ordering::SeqCst);
+        demos.app_changed();
+        let t = Instant::now();
+        let stale = demos.check_demo(created.id.clone(), Arc::new(Quiet)).unwrap();
+        eprintln!("check_demo after the rename: {:.0} ms: {:?}", t.elapsed().as_secs_f64() * 1000.0, stale.reasons);
+        assert!(stale.stale);
+        assert!(stale.reasons.iter().any(|r| r.contains("renamed (matched by fallback)")), "{:?}", stale.reasons);
+        assert!(stale.reasons.iter().all(|r| !r.contains("could not be replayed")), "{:?}", stale.reasons);
+        // The row in the answer is the library's row; asking for the list gives the same, at once.
+        assert_eq!(stale.row.status, "stale");
+        assert!(stale.row.status_detail.contains("renamed (matched by fallback)"), "{}", stale.row.status_detail);
+        let t = Instant::now();
+        let rows = demos.list_demos(String::new(), 0.0);
+        let list_ms = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("list_demos after the check: {list_ms:.0} ms");
+        assert_eq!(rows.iter().find(|r| r.id == created.id).unwrap().status, "stale");
+        assert!(list_ms < 500.0, "the library does not wait for a build: {list_ms} ms");
+        assert_eq!(demos.headless_builds(), 3, "one build for each new app generation, none for a check of the same one");
+        demos.shutdown();
+        env.core.shutdown();
+    }
 }

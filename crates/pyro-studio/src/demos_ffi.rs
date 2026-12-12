@@ -142,6 +142,8 @@ pub struct CheckInfo {
     pub demo: String,
     pub stale: bool,
     pub reasons: Vec<String>,
+    /// The demo's library row as it is now, with the status this check found: no second call is needed.
+    pub row: DemoRow,
 }
 
 #[derive(uniffi::Record)]
@@ -303,6 +305,8 @@ pub struct Demos {
     app_url: Mutex<Option<String>>,
     headless: Mutex<Option<Arc<StatesCore>>>,
     player: Mutex<Option<Arc<Player>>>,
+    /// How many times building the headless States did work (not every State cached).
+    builds: std::sync::atomic::AtomicU32,
 }
 
 impl Demos {
@@ -332,6 +336,9 @@ impl Demos {
         core.set_app_url(Some(&url));
         core.rescan();
         let built = core.materialize(None);
+        if built.iter().any(|s| !s.cached) {
+            self.builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(bad) = built.iter().find(|s| s.phase != Phase::Ready) {
             return Err(failed(format!("State {:?} is not ready: {}", bad.id, bad.message)));
         }
@@ -380,6 +387,7 @@ impl Demos {
             app_url: Mutex::default(),
             headless: Mutex::default(),
             player: Mutex::default(),
+            builds: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -570,8 +578,9 @@ impl Demos {
         let (_, host) = self.host()?;
         let r = check(&host, &demo, 1.0, &ToProgress(progress)).map_err(failed)?;
         self.store.set_check_result(&id, r.reasons.clone());
+        let row = self.row_of(&id)?;
         self.changed(vec![id.clone()]);
-        Ok(CheckInfo { demo: id, stale: r.stale, reasons: r.reasons })
+        Ok(CheckInfo { demo: id, stale: r.stale, reasons: r.reasons, row })
     }
 
     /// Writes the feature-video work directory (`script.json`, `shots/`) into `out_dir` and stores
@@ -628,6 +637,11 @@ impl Demos {
         o.scale = if scale > 0.0 { scale } else { 1.0 };
         let r = record_demo(&host, &demo, &o, &ToProgress(progress)).map_err(failed)?;
         Ok(RecordInfo { file: r.file.to_string_lossy().into(), frames: r.frames, fps: r.fps, width: r.width, height: r.height, seconds: r.seconds, encoder: r.encoder })
+    }
+
+    /// How many times the headless States were built (a call that found them all cached does not count).
+    pub fn headless_builds(&self) -> u32 {
+        self.builds.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stops the headless States (the app is closing the workspace).

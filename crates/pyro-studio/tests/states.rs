@@ -394,6 +394,7 @@ fn an_app_change_rebuilds_without_a_shutdown_and_a_killed_server_recovers() {
     core.update(dlg).unwrap();
     assert!(core.materialize(None).iter().all(|s| s.phase == Phase::Ready));
     assert_eq!(open_text(&core, "home", 1).unwrap(), "one");
+    let hashes_before: Vec<String> = core.materialize(None).iter().map(|s| s.hash.clone()).collect();
 
     for (n, version) in ["two", "three"].iter().enumerate() {
         *page.lock().unwrap() = version_page(version);
@@ -402,6 +403,8 @@ fn an_app_change_rebuilds_without_a_shutdown_and_a_killed_server_recovers() {
         let built = core.materialize(None);
         eprintln!("rebuild after the app changed ({version}): {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
         assert!(built.iter().all(|s| s.phase == Phase::Ready && !s.cached), "{built:?}");
+        let hashes: Vec<String> = built.iter().map(|s| s.hash.clone()).collect();
+        assert_eq!(hashes, hashes_before, "a State's hash is its content: the app changing does not change it");
         assert_eq!(open_text(&core, "home", 10 + n as FrameId).unwrap(), *version);
         assert_eq!(open_text(&core, "home-dark", 20 + n as FrameId).unwrap(), *version);
     }

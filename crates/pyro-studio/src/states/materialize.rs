@@ -69,7 +69,11 @@ pub struct StateStatus {
 pub type OnStatus<'a> = &'a (dyn Fn(&StateStatus) + Sync);
 
 struct Built {
+    /// What the build depends on, the app generation included: equal means the profile can be kept.
     hash: u64,
+    /// What the State is, without the generation: the hash the status shows (an app change alone
+    /// does not make a State, or what was rendered from it, a different State).
+    content: u64,
     profile: u64,
     status: StateStatus,
 }
@@ -674,6 +678,7 @@ impl Materializer {
         self.built_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
         // The root profile: the app, loaded once.
         let root_hash = hash_of(&[app_url.as_bytes(), &generation.to_le_bytes(), &COMPILER.to_le_bytes()]);
+        let root_content = hash_of(&[app_url.as_bytes(), &COMPILER.to_le_bytes()]);
         let root = match cache.root {
             Some((h, p)) if h == root_hash => Ok(p),
             old => {
@@ -718,6 +723,7 @@ impl Materializer {
             struct Pending {
                 id: String,
                 hash: u64,
+                content: u64,
                 labels: Vec<(&'static str, String)>,
                 profile: u64,
                 started: Instant,
@@ -729,11 +735,15 @@ impl Materializer {
                     None => Some((root_hash, root)),
                     Some(b) => cache.states.get(b).filter(|x| x.status.phase == Phase::Ready).map(|x| (x.hash, x.profile)),
                 };
+                let base_content = match &stored.base {
+                    None => root_content,
+                    Some(b) => cache.states.get(b).map_or(0, |x| x.content),
+                };
                 let Some((base_hash, base_profile)) = base_hash_profile else {
                     let b = stored.base.clone().unwrap_or_default();
                     let s = status(&id, Phase::Failed, "base", format!("the base State {b:?} is not ready"), 0.0, false, 0);
                     emit(&s, 0);
-                    cache.states.insert(id.clone(), Built { hash: 0, profile: 0, status: s.clone() });
+                    cache.states.insert(id.clone(), Built { hash: 0, content: 0, profile: 0, status: s.clone() });
                     results.push(s);
                     continue;
                 };
@@ -752,20 +762,25 @@ impl Materializer {
                 // own (no `base`): it boots the app with the scripts and replays its whole
                 // effective State.
                 let standalone = init_script(&effective.environment).is_some();
-                let (base_hash, base_profile) = if standalone { (root_hash, root) } else { (base_hash, base_profile) };
+                let (base_hash, base_profile, base_content) = if standalone { (root_hash, root, root_content) } else { (base_hash, base_profile, base_content) };
                 let full = State { base: None, ..effective.clone() };
                 let plan = match compile(if standalone { &full } else { stored }, &effective, &app_url, worktree) {
                     Ok(p) => p,
                     Err((part, msg)) => {
                         let s = status(&id, Phase::Failed, part, msg, 0.0, false, 0);
                         emit(&s, 0);
-                        cache.states.insert(id.clone(), Built { hash: 0, profile: 0, status: s.clone() });
+                        cache.states.insert(id.clone(), Built { hash: 0, content: 0, profile: 0, status: s.clone() });
                         results.push(s);
                         continue;
                     }
                 };
                 let hash = hash_of(&[
                     &base_hash.to_le_bytes(),
+                    serde_json::to_string(&json!([plan.setup, plan.init_scripts, plan.viewport])).unwrap_or_default().as_bytes(),
+                    &plan.files,
+                ]);
+                let content = hash_of(&[
+                    &base_content.to_le_bytes(),
                     serde_json::to_string(&json!([plan.setup, plan.init_scripts, plan.viewport])).unwrap_or_default().as_bytes(),
                     &plan.files,
                 ]);
@@ -779,7 +794,7 @@ impl Materializer {
                         continue;
                     }
                 }
-                let s = status(&id, Phase::Building, "", String::new(), 0.0, false, hash);
+                let s = status(&id, Phase::Building, "", String::new(), 0.0, false, content);
                 emit(&s, 0);
                 let started = Instant::now();
                 // A State of its own (no base) has the root's definition plus its scripts: the
@@ -795,12 +810,12 @@ impl Materializer {
                                 cache.retired.push(old.profile);
                             }
                         }
-                        pending.push(Pending { id, hash, labels: plan.labels, profile, started });
+                        pending.push(Pending { id, hash, content, labels: plan.labels, profile, started });
                     }
                     Err(e) => {
-                        let s = status(&id, Phase::Failed, "app", e, 0.0, false, hash);
+                        let s = status(&id, Phase::Failed, "app", e, 0.0, false, content);
                         emit(&s, 0);
-                        cache.states.insert(id.clone(), Built { hash, profile: 0, status: s.clone() });
+                        cache.states.insert(id.clone(), Built { hash, content, profile: 0, status: s.clone() });
                         results.push(s);
                     }
                 }
@@ -821,16 +836,16 @@ impl Materializer {
             });
             for (p, r, ms) in waited {
                 let s = match r {
-                    Ok(()) => status(&p.id, Phase::Ready, "", String::new(), ms, false, p.hash),
+                    Ok(()) => status(&p.id, Phase::Ready, "", String::new(), ms, false, p.content),
                     Err(e) => {
                         let (step, reason) = parse_failure(&e);
                         let (part, what) = step.and_then(|i| p.labels.get(i)).map_or(("app", String::new()), |(part, l)| (*part, l.clone()));
                         let message = if what.is_empty() { reason } else { format!("{what}: {reason}") };
-                        status(&p.id, Phase::Failed, part, message, ms, false, p.hash)
+                        status(&p.id, Phase::Failed, part, message, ms, false, p.content)
                     }
                 };
                 emit(&s, if s.phase == Phase::Ready { p.profile } else { 0 });
-                cache.states.insert(p.id.clone(), Built { hash: p.hash, profile: p.profile, status: s.clone() });
+                cache.states.insert(p.id.clone(), Built { hash: p.hash, content: p.content, profile: p.profile, status: s.clone() });
                 results.push(s);
             }
         }
