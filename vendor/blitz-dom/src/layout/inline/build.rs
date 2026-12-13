@@ -1620,6 +1620,7 @@ fn build_inline_layout_with(
     }
     // pyro: the annotations' own layouts, now that the builder has let go of the contexts. They
     // take room in their lines: the spans that hold them are built again with it.
+    let mut ruby_levels: std::collections::HashMap<NodeId, (Option<NodeId>, bool)> = std::collections::HashMap::new();
     let built: Vec<(TextAnnotation, NodeId, Option<usize>, Option<NodeId>)> = std::mem::take(&mut annotations.found)
         .into_iter()
         .filter_map(|(node_id, kind, holder, base_idx, base_node)| {
@@ -1631,17 +1632,35 @@ fn build_inline_layout_with(
                 TextAnnotationKind::Ruby { base } => text_layout.text.get(base.clone()),
                 _ => None,
             };
+            let prev_ruby_under = if matches!(kind, TextAnnotationKind::Ruby { .. }) {
+                let container = nodes[node_id]
+                    .parent
+                    .filter(|&p| nodes[p].data.is_element_with_tag_name(&local_name!("rtc")) || nodes[p].display_style().is_some_and(|d| d == Display::PyroRubyTextContainer))
+                    .unwrap_or(holder);
+                ruby_levels.get(&holder).map(|&(last_container, last_under)| (last_container == Some(container), last_under))
+            } else {
+                None
+            };
+            let annotation = build_annotation(
+                nodes,
+                layout_ctx,
+                font_ctx,
+                scale,
+                node_id,
+                kind,
+                fl_holder.as_deref(),
+                base_text,
+                prev_ruby_under,
+            )?;
+            if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
+                let container = nodes[node_id]
+                    .parent
+                    .filter(|&p| nodes[p].data.is_element_with_tag_name(&local_name!("rtc")) || nodes[p].display_style().is_some_and(|d| d == Display::PyroRubyTextContainer))
+                    .unwrap_or(holder);
+                ruby_levels.insert(holder, (Some(container), annotation.under));
+            }
             Some((
-                build_annotation(
-                    nodes,
-                    layout_ctx,
-                    font_ctx,
-                    scale,
-                    node_id,
-                    kind,
-                    fl_holder.as_deref(),
-                    base_text,
-                )?,
+                annotation,
                 holder,
                 base_idx,
                 base_node,
@@ -1736,6 +1755,7 @@ fn build_inline_layout_with(
         kind: TextAnnotationKind,
         first_line_holder: Option<&style::properties::ComputedValues>,
         base_text: Option<&str>,
+        prev_ruby_under: Option<(bool, bool)>,
     ) -> Option<TextAnnotation> {
         use style::values::specified::text::RubyPosition;
         let node = &nodes[node_id];
@@ -1817,7 +1837,12 @@ fn build_inline_layout_with(
                             .map(|parent| parent.get_inherited_text().ruby_position)
                     })
                     .unwrap_or(itext.ruby_position);
-                let under = matches!(position, RubyPosition::Under | RubyPosition::AlternateUnder);
+                let under = match (position, prev_ruby_under) {
+                    (_, Some((true, same_level_under))) => same_level_under,
+                    (RubyPosition::AlternateOver | RubyPosition::AlternateUnder, Some((false, prev_under))) => !prev_under,
+                    (RubyPosition::Under | RubyPosition::AlternateUnder, _) => true,
+                    _ => false,
+                };
                 let (mut layout, _) = builder.build();
                 // Resolve definite sizes on InFlow inline boxes inside `<rt>` (e.g. `<rt><div style="width: 160px; height: 20px"></div></rt>`).
                 if !node.data.is_element_with_tag_name(&local_name!("rtc")) {
