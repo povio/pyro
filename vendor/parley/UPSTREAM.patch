@@ -1548,7 +1548,7 @@ index fdb826c..fa860b8 100644
 +    }
  }
 diff --git a/src/layout/alignment.rs b/src/layout/alignment.rs
-index 5f7bf13..30d2c00 100644
+index 5f7bf13..3a8ad94 100644
 --- a/src/layout/alignment.rs
 +++ b/src/layout/alignment.rs
 @@ -73,10 +73,18 @@ pub(crate) fn align<B: Brush>(
@@ -1663,7 +1663,7 @@ index 5f7bf13..30d2c00 100644
              }
              (Alignment::Justify, _) => {
                  // Justified alignment doesn't have any effect if free_space is negative or zero
-@@ -129,11 +210,13 @@ pub(crate) fn align<B: Brush>(
+@@ -129,11 +210,28 @@ pub(crate) fn align<B: Brush>(
                      continue;
                  }
  
@@ -1675,7 +1675,22 @@ index 5f7bf13..30d2c00 100644
 +                // justified; otherwise fall back to start-align (left for LTR, right for RTL).
                  if line.num_justification_opportunities == 0 {
 -                    if is_rtl {
-+                    if is_last_line && options.last_line_alignment == Some(Alignment::Justify) {
++                    let justify_disabled = layout.line_items[line.item_range.clone()]
++                        .iter()
++                        .all(|item| {
++                            item.kind != super::data::LayoutItemKind::TextRun
++                                || layout
++                                    .shaped_text
++                                    .run_slice(item.index as u32)
++                                    .narrow(item.shaped_cluster_range.clone())
++                                    .characters()
++                                    .iter()
++                                    .all(|c| c.flags.is_no_justify())
++                        });
++                    if is_last_line
++                        && options.last_line_alignment == Some(Alignment::Justify)
++                        && !justify_disabled
++                    {
 +                        line.metrics.offset += snapped_free_space() * 0.5;
 +                    } else if is_rtl {
                          line.metrics.offset += free_space;

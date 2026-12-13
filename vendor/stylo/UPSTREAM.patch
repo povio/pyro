@@ -1079,8 +1079,21 @@ diff -ruN a/context.rs b/context.rs
              element_context.opaque_parent(),
 diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
 --- a/counter_style/mod.rs	2026-11-11 19:55:57
-+++ b/counter_style/mod.rs	2026-11-29 16:23:34
-@@ -260,22 +260,7 @@
++++ b/counter_style/mod.rs	2026-12-13 14:30:52
+@@ -116,6 +116,12 @@
+             CounterStyle::Name(CustomIdent(ref n)) => n == name,
+             _ => false,
+         }
++    }
++}
++
++impl crate::values::generics::position::IsTreeScoped for CounterStyle {
++    fn is_tree_scoped(&self) -> bool {
++        matches!(self, Self::Name(_)) && !self.is_bullet()
+     }
+ }
+ 
+@@ -260,22 +266,7 @@
      location: SourceLocation,
  ) -> Result<CounterStyleRule, ParseError> {
      let start = input.current_source_location();
@@ -1104,7 +1117,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
      let error = match *rule.resolved_system() {
          ref system @ System::Cyclic
          | ref system @ System::Fixed { .. }
-@@ -329,6 +314,27 @@
+@@ -329,6 +320,27 @@
  // Implements the special checkers for some setters.
  // See <https://drafts.csswg.org/css-counter-styles/#the-csscounterstylerule-interface>
  impl CounterStyleRule {
@@ -1132,7 +1145,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
      fn empty(name: CustomIdent, source_location: SourceLocation) -> Self {
          Self {
              name,
-@@ -506,7 +512,7 @@
+@@ -506,7 +518,7 @@
  
  /// <https://drafts.csswg.org/css-counter-styles/#typedef-symbol>
  #[derive(
@@ -1141,7 +1154,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  )]
  #[repr(u8)]
  pub enum Symbol {
-@@ -514,13 +520,27 @@
+@@ -514,13 +526,27 @@
      String(crate::OwnedStr),
      /// <custom-ident>
      Ident(CustomIdent),
@@ -1173,7 +1186,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
          match *input.next()? {
              Token::QuotedString(ref s) => Ok(Symbol::String(s.as_ref().to_owned().into())),
              Token::Ident(ref s) => Ok(Symbol::Ident(CustomIdent::from_ident(s, &[])?)),
-@@ -593,8 +613,10 @@
+@@ -593,8 +619,10 @@
              if let (CounterBound::Integer(s), CounterBound::Integer(e)) = (&start, &end) {
                  // Rejects calc expressions that cannot be resolved at parse time,
                  // since @counter-style descriptors require concrete values.
@@ -1186,7 +1199,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
                  if s.is_none() || e.is_none() || s.unwrap() > e.unwrap() {
                      return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
                  }
-@@ -624,7 +646,7 @@
+@@ -624,7 +652,7 @@
          let min_length = Integer::parse_non_negative(context, input)?;
          // Rejects calc expressions that cannot be resolved at parse time,
          // since @counter-style descriptors require concrete values.
@@ -1195,7 +1208,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          let pad_with = pad_with.or_else(|_| Symbol::parse(context, input))?;
-@@ -674,13 +696,15 @@
+@@ -674,13 +702,15 @@
  impl Parse for AdditiveSymbols {
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          let tuples = Vec::<AdditiveTuple>::parse(context, input)?;
@@ -1213,7 +1226,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
          {
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
-@@ -721,15 +745,14 @@
+@@ -721,15 +751,14 @@
      Numbers,
      /// words
      Words,
@@ -1231,7 +1244,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
          let result = input.try_parse(|input| {
              let ident = input.expect_ident().map_err(|_| ())?;
              match_ignore_ascii_case! { ident,
-@@ -737,18 +760,10 @@
+@@ -737,18 +766,10 @@
                  "bullets" => Ok(SpeakAs::Bullets),
                  "numbers" => Ok(SpeakAs::Numbers),
                  "words" => Ok(SpeakAs::Words),
@@ -1472,7 +1485,7 @@ diff -ruN a/device/mod.rs b/device/mod.rs
          self.used_root_font_size.store(true, Ordering::Relaxed);
 diff -ruN a/device/servo.rs b/device/servo.rs
 --- a/device/servo.rs	2026-11-14 22:08:19
-+++ b/device/servo.rs	2026-12-08 16:48:37
++++ b/device/servo.rs	2026-12-13 15:26:41
 @@ -33,12 +33,37 @@
  use parking_lot::RwLock;
  use servo_arc::Arc;
@@ -1737,13 +1750,13 @@ diff -ruN a/device/servo.rs b/device/servo.rs
      pub fn forced_colors(&self) -> ForcedColors {
 -        ForcedColors::None
 +        self.extra.media_data.forced_colors
-+    }
-+
+     }
+ 
 +    /// Set the [`ForcedColors`] value on this [`Device`].
 +    pub fn set_forced_colors(&mut self, forced_colors: ForcedColors) {
 +        self.extra.media_data.forced_colors = forced_colors;
-     }
- 
++    }
++
      /// Returns the default background color.
      pub fn default_background_color(&self) -> AbsoluteColor {
 -        AbsoluteColor::WHITE
@@ -1851,6 +1864,15 @@ diff -ruN a/device/servo.rs b/device/servo.rs
                  SystemColor::Buttontext => srgb(0, 0, 0),
                  SystemColor::Canvas
                  // Deprecated system colors (CSS Color 4) mapped to Canvas.
+@@ -483,7 +675,7 @@
+                 | SystemColor::Inactivecaptiontext => srgb(109, 109, 109),
+                 SystemColor::Highlight => srgb(0, 65, 198),
+                 SystemColor::Highlighttext => srgb(0, 0, 0),
+-                SystemColor::Mark => srgb(255, 235, 59),
++                SystemColor::Mark => srgb(255, 255, 0),
+                 SystemColor::Marktext => srgb(0, 0, 0),
+                 SystemColor::Selecteditem => srgb(0, 102, 204),
+                 SystemColor::Selecteditemtext => srgb(255, 255, 255),
 diff -ruN a/dom.rs b/dom.rs
 --- a/dom.rs	2026-11-11 19:55:57
 +++ b/dom.rs	2026-12-09 05:08:09
@@ -30587,8 +30609,17 @@ diff -ruN a/values/generics/mod.rs b/values/generics/mod.rs
  pub struct GreaterThanOrEqualToOne<T>(pub T);
 diff -ruN a/values/generics/position.rs b/values/generics/position.rs
 --- a/values/generics/position.rs	2026-11-11 19:55:57
-+++ b/values/generics/position.rs	2026-11-23 06:58:46
-@@ -380,8 +380,9 @@
++++ b/values/generics/position.rs	2026-12-13 14:30:52
+@@ -81,6 +81,8 @@
+         self.value == other.value
+     }
+ }
++
++impl<T: IsTreeScoped + Eq> Eq for TreeScoped<T> {}
+ 
+ impl<T> TreeScoped<T> {
+     /// Creates a new `TreeScoped` value.
+@@ -380,8 +382,9 @@
  /// as well as `LengthPercentageOrAuto | AnchorFunction`. This increases
  /// the size of the style struct, which would not be great.
  /// On the other hand, we trade for code duplication, so... :(
@@ -36807,8 +36838,101 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
              .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))
 diff -ruN a/values/specified/list.rs b/values/specified/list.rs
 --- a/values/specified/list.rs	2026-11-11 19:55:57
-+++ b/values/specified/list.rs	2026-11-19 19:52:43
-@@ -149,6 +149,9 @@
++++ b/values/specified/list.rs	2026-12-13 14:30:52
+@@ -7,6 +7,7 @@
+ use crate::counter_style::{CounterStyle, CounterStyleParsingFlags};
+ use crate::derives::*;
+ use crate::parser::{Parse, ParserContext};
++use crate::values::generics::position::TreeScoped;
+ use cssparser::{Parser, Token};
+ use style_traits::{ParseError, StyleParseErrorKind};
+ 
+@@ -18,7 +19,6 @@
+     MallocSizeOf,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToComputedValue,
+     ToCss,
+     ToResolvedValue,
+     ToShmem,
+@@ -26,25 +26,39 @@
+ )]
+ #[repr(transparent)]
+ #[typed(todo_derive_fields)]
+-pub struct ListStyleType(pub CounterStyle);
++pub struct ListStyleType(pub TreeScoped<CounterStyle>);
+ 
++impl crate::values::computed::ToComputedValue for ListStyleType {
++    type ComputedValue = Self;
++
++    #[inline]
++    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self {
++        Self(self.0.to_computed_value(context))
++    }
++
++    #[inline]
++    fn from_computed_value(computed: &Self) -> Self {
++        Self(crate::values::computed::ToComputedValue::from_computed_value(&computed.0))
++    }
++}
++
+ impl ListStyleType {
+     /// Initial specified value for `list-style-type`.
+     #[inline]
+     pub fn disc() -> Self {
+-        Self(CounterStyle::disc())
++        Self(TreeScoped::with_default_level(CounterStyle::disc()))
+     }
+ 
+     /// none value.
+     #[inline]
+     pub fn none() -> Self {
+-        Self(CounterStyle::None)
++        Self(TreeScoped::with_default_level(CounterStyle::None))
+     }
+ 
+     /// Returns whether `self` is a particular identifier.
+     #[inline]
+     pub fn is_name(&self, n: &crate::Atom) -> bool {
+-        self.0.is_name(n)
++        self.0.value.is_name(n)
+     }
+ 
+     /// Convert from gecko keyword to list-style-type.
+@@ -60,7 +74,7 @@
+             return Self::none();
+         }
+ 
+-        Self(CounterStyle::Name(CustomIdent(match v8 {
++        Self(TreeScoped::with_default_level(CounterStyle::Name(CustomIdent(match v8 {
+             structs::ListStyle_Disc => atom!("disc"),
+             structs::ListStyle_Circle => atom!("circle"),
+             structs::ListStyle_Square => atom!("square"),
+@@ -70,20 +84,20 @@
+             structs::ListStyle_LowerAlpha => atom!("lower-alpha"),
+             structs::ListStyle_UpperAlpha => atom!("upper-alpha"),
+             _ => unreachable!("Unknown counter style keyword value"),
+-        })))
++        }))))
+     }
+ 
+     /// Is this a bullet? (i.e. `list-style-type: disc|circle|square|disclosure-closed|disclosure-open`)
+     #[inline]
+     pub fn is_bullet(&self) -> bool {
+-        self.0.is_bullet()
++        self.0.value.is_bullet()
+     }
+ }
+ 
+ impl Parse for ListStyleType {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         let flags = CounterStyleParsingFlags::ALLOW_NONE | CounterStyleParsingFlags::ALLOW_STRING;
+-        Ok(Self(CounterStyle::parse(context, input, flags)?))
++        Ok(Self(TreeScoped::with_default_level(CounterStyle::parse(context, input, flags)?)))
+     }
+ }
+ 
+@@ -149,6 +163,9 @@
      QuoteList(QuoteList),
      /// auto (use lang-dependent quote marks)
      Auto,
@@ -36818,7 +36942,7 @@ diff -ruN a/values/specified/list.rs b/values/specified/list.rs
  }
  
  impl Parse for Quotes {
-@@ -159,6 +162,12 @@
+@@ -159,6 +176,12 @@
          {
              return Ok(Quotes::Auto);
          }

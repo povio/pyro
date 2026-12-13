@@ -3179,7 +3179,7 @@ index 86f630aa..45e5cc51 100644
      let keyword_width = if known_dimensions.width.is_none() {
          resolve_sizing_keyword(size_style.width, Some(stretch_size.width), Some(area_size.width), |val, basis| {
 diff --git a/src/compute/flexbox.rs b/src/compute/flexbox.rs
-index a8dbbcf2..8d56c781 100644
+index a8dbbcf2..766699f4 100644
 --- a/src/compute/flexbox.rs
 +++ b/src/compute/flexbox.rs
 @@ -3,6 +3,7 @@ use crate::compute::common::alignment::{
@@ -4830,7 +4830,7 @@ index a8dbbcf2..8d56c781 100644
 +                            constants,
 +                            main_content_box_inset,
 +                        );
-+                        f32_max(f32_min(size, main_axis_available_space + main_content_box_inset), min_content_size)
++                        f32_max(main_axis_available_space + main_content_box_inset, min_content_size)
 +                    } else {
 +                        f32_max(size, main_axis_available_space)
 +                    }
@@ -10062,7 +10062,7 @@ index 00000000..73664f62
 +    Some((count as u16, one(non_repeating + count * repeat_len)))
 +}
 diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
-index f0109c6e..cb02a7a4 100644
+index f0109c6e..b309c3bd 100644
 --- a/src/compute/grid/mod.rs
 +++ b/src/compute/grid/mod.rs
 @@ -36,15 +36,23 @@ pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine, MAX_GRID_TRACKS
@@ -11270,7 +11270,7 @@ index f0109c6e..cb02a7a4 100644
      for (index, item) in items.iter_mut().enumerate() {
          // Tracks are stored in logical order. In RTL the physical offsets are assigned
          // right-to-left, so an item's physical left edge is derived from its logical end
-@@ -739,25 +1421,109 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -739,25 +1421,148 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                  columns[item.column_indexes.end as usize].offset
              },
          };
@@ -11343,12 +11343,45 @@ index f0109c6e..cb02a7a4 100644
 +                        .then(|| item.baseline_group_is_end(AbstractAxis::Block)),
 +                    },
 +                };
-+                align_and_position_item(
++                let (extra_width, prefix_collapsed) = if table_rows {
++                    let mut extra = 0.0f32;
++                    let mut prefix = 0.0f32;
++                    let mut seen_visible = false;
++                    let start = item.column_indexes.start as usize + 1;
++                    let end = item.column_indexes.end as usize;
++                    let count = end.saturating_sub(start);
++                    for step in 0..count {
++                        let idx = if direction.is_rtl() { end - 1 - step } else { start + step };
++                        let track = &columns[idx];
++                        if track.collapse_after_sizing && track.is_collapsed {
++                            extra += track.collapsed_size;
++                            if !seen_visible {
++                                prefix += track.collapsed_size;
++                            }
++                        } else if !track.is_collapsed {
++                            seen_visible = true;
++                        }
++                    }
++                    (extra, prefix)
++                } else {
++                    (0.0, 0.0)
++                };
++                let layout_grid_area = if extra_width > 0.0 {
++                    let offset = if direction.is_rtl() { prefix_collapsed } else { -prefix_collapsed };
++                    tree.set_table_cell_collapsed_offset(node, item.node, offset);
++                    Rect { right: grid_area.right + extra_width, ..grid_area }
++                } else {
++                    if table_rows {
++                        tree.set_table_cell_collapsed_offset(node, item.node, 0.0);
++                    }
++                    grid_area
++                };
++                let mut placed = align_and_position_item(
 +                    tree,
 +                    item.node,
 +                    index as u32,
-+                    grid_area,
-+                    Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top },
++                    layout_grid_area,
++                    Size { width: layout_grid_area.right - layout_grid_area.left, height: layout_grid_area.bottom - layout_grid_area.top },
 +                    container_alignment_styles,
 +                    baseline,
 +                    item.width_unfloored,
@@ -11360,7 +11393,13 @@ index f0109c6e..cb02a7a4 100644
 +                    #[cfg(feature = "content_size")]
 +                    &overflow_container,
 +                    &mut item.oof_candidates,
-+                )
++                );
++                if extra_width > 0.0 {
++                    placed.layout.size.width = grid_area.right - grid_area.left;
++                    placed.layout.location.x = grid_area.left;
++                    tree.set_unrounded_layout(item.node, &placed.layout);
++                }
++                placed
 +            }
 +        };
          #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
@@ -11398,7 +11437,7 @@ index f0109c6e..cb02a7a4 100644
  
          #[cfg(feature = "content_size")]
          {
-@@ -765,6 +1531,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -765,6 +1570,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          }
      }
  
@@ -11423,7 +11462,7 @@ index f0109c6e..cb02a7a4 100644
      // Position hidden and absolutely positioned children, merging in the candidates bubbled out
      // of in-flow children's subtrees (`items` is sorted by `source_order`, i.e. child index)
      let mut order = items.len() as u32;
-@@ -798,8 +1582,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -798,8 +1621,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          // (`compute_oof_layout`), which lays out those for which this grid is the containing
          // block after this algorithm has run (resolving their grid areas from the detailed grid
          // info recorded below).
@@ -11434,7 +11473,7 @@ index f0109c6e..cb02a7a4 100644
              let item_direction = child_style.direction();
              let justify_self = child_style.justify_self().unwrap_or(justify_items).resolve_self_relative(
                  item_direction,
-@@ -815,7 +1599,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -815,7 +1638,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              // coinciding with the grid's content edges (grid placement does not apply when the
              // grid is not the containing block).
              // https://www.w3.org/TR/css-grid-1/#static-position
@@ -11444,7 +11483,7 @@ index f0109c6e..cb02a7a4 100644
                  resolve_static_position_grid_area(
                      &child_style,
                      &name_resolver,
-@@ -841,22 +1626,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -841,22 +1665,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              };
              drop(child_style);
  
@@ -11490,7 +11529,7 @@ index f0109c6e..cb02a7a4 100644
              });
  
              order += 1;
-@@ -865,27 +1660,62 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -865,27 +1699,62 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
  
      let absolute_position_area = container_border_box - padding_box_inset.sum_axes();
      let absolute_position_offset = Point { x: padding_box_inset.left, y: padding_box_inset.top };
@@ -11563,7 +11602,7 @@ index f0109c6e..cb02a7a4 100644
  
      let oof_positioning_area =
          Some(OofPositioningArea { size: absolute_position_area, offset: absolute_position_offset });
-@@ -897,12 +1727,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -897,12 +1766,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              let client_width =
                  (container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
              let overflow_rect = if is_scroll_container {
@@ -11584,7 +11623,7 @@ index f0109c6e..cb02a7a4 100644
              } else {
                  item_overflow_rect
                      .union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
-@@ -921,30 +1753,158 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -921,30 +1792,158 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          };
          #[cfg(not(feature = "content_size"))]
          let mut output = LayoutOutput::from_outer_size(container_border_box);
@@ -11753,7 +11792,7 @@ index f0109c6e..cb02a7a4 100644
      };
  
      // A scroll container's own padding at the end of the content is part of its scrollable
-@@ -954,12 +1914,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -954,12 +1953,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let scrollable_overflow_rect = {
          let client_width = (container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
          let overflow_rect = if is_scroll_container {
@@ -11774,7 +11813,7 @@ index f0109c6e..cb02a7a4 100644
          } else {
              item_overflow_rect.union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
          };
-@@ -976,13 +1938,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -976,13 +1977,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let mut output = LayoutOutput::from_sizes_and_baselines(
          container_border_box,
          scrollable_overflow_rect,
@@ -11862,7 +11901,7 @@ index f0109c6e..cb02a7a4 100644
  /// Resolve the static-position rectangle (the grid area determined by the grid-placement
  /// properties) for an out-of-flow child of a positioned grid container.
  ///
-@@ -1298,6 +2333,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
+@@ -1298,6 +2372,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
      /// [`DetailedGridTracksInfo::iter_line_names`] for indices relative to the full grid
      /// (including implicit tracks). Empty if the grid has no named lines.
      pub line_names: GridLineNames<S>,
@@ -11873,7 +11912,7 @@ index f0109c6e..cb02a7a4 100644
  }
  
  impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
-@@ -1337,6 +2376,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1337,6 +2415,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              collapsed_tracks,
              empty_axis_line,
              line_names,
@@ -11881,7 +11920,7 @@ index f0109c6e..cb02a7a4 100644
          }
      }
  
-@@ -1380,6 +2420,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1380,6 +2459,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              out.write_char(']')
          }
  
@@ -11898,7 +11937,7 @@ index f0109c6e..cb02a7a4 100644
          if self.positions.is_empty() {
              return out.write_str("none");
          }
-@@ -1425,6 +2475,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1425,6 +2514,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
  /// This matches the Chrome and Firefox's format as of 2nd Jan 2024.
  #[derive(Debug, Clone, PartialEq)]
  pub struct DetailedGridItemsInfo {
@@ -11907,7 +11946,7 @@ index f0109c6e..cb02a7a4 100644
      /// row-start with 1-indexed grid line numbers
      pub row_start: u16,
      /// row-end with 1-indexed grid line numbers
-@@ -1447,6 +2499,7 @@ impl DetailedGridItemsInfo {
+@@ -1447,6 +2538,7 @@ impl DetailedGridItemsInfo {
          }
  
          DetailedGridItemsInfo {
@@ -11915,7 +11954,7 @@ index f0109c6e..cb02a7a4 100644
              row_start: to_one_indexed_grid_line(grid_item.row_indexes.start),
              row_end: to_one_indexed_grid_line(grid_item.row_indexes.end),
              column_start: to_one_indexed_grid_line(grid_item.column_indexes.start),
-@@ -1454,3 +2507,187 @@ impl DetailedGridItemsInfo {
+@@ -1454,3 +2546,187 @@ impl DetailedGridItemsInfo {
          }
      }
  }
@@ -12105,10 +12144,10 @@ index f0109c6e..cb02a7a4 100644
 +}
 diff --git a/src/compute/grid/subgrid.rs b/src/compute/grid/subgrid.rs
 new file mode 100644
-index 00000000..522af637
+index 00000000..9d6bc044
 --- /dev/null
 +++ b/src/compute/grid/subgrid.rs
-@@ -0,0 +1,1336 @@
+@@ -0,0 +1,1384 @@
 +//! pyro: subgrids (css-grid-2 §9).
 +//!
 +//! A grid item whose `grid-template-columns` or `grid-template-rows` is `subgrid`, and which is no
@@ -12464,9 +12503,57 @@ index 00000000..522af637
 +    let align_items = style.align_items();
 +    let justify_items = style.justify_items();
 +    let flow = style.grid_auto_flow();
++    let lanes = style.grid_lanes();
 +    drop(style);
 +
 +    let child_count = tree.child_count(node);
++    if let Some(lanes) = lanes {
++        let gaxis = lanes.stacking_axis.other_axis();
++        let g_count = subgrid_track_count(Some(context), gaxis);
++        let track_count = g_count.unwrap_or_else(|| explicit.get_abs(gaxis)).max(1) as i16;
++        let s_line = Line { start: OriginZeroLine(0), end: OriginZeroLine(1) };
++        let set_axes = |item: &mut GridItem, g_line: Line<OriginZeroLine>| match gaxis {
++            AbsoluteAxis::Horizontal => {
++                item.column = g_line;
++                item.row = s_line;
++            }
++            AbsoluteAxis::Vertical => {
++                item.row = g_line;
++                item.column = s_line;
++            }
++        };
++        let mut items: Vec<GridItem> = Vec::with_capacity(child_count);
++        for (index, child) in tree.child_ids(node).enumerate() {
++            let child_style = tree.get_grid_child_style(child);
++            if child_style.box_generation_mode() == BoxGenerationMode::None || child_style.position().is_out_of_flow() {
++                continue;
++            }
++            let (placement, subgrid) = child_placement(tree, child, &child_style, &names, explicit);
++            let gp = placement.get(gaxis);
++            let mut item = GridItem::new_with_style_and_order(child, child_style, align_items, justify_items, index as u16);
++            item.subgrid = subgrid;
++            if gp.is_definite() {
++                let mut lines = gp.resolve_definite_grid_lines();
++                if let Some(count) = g_count {
++                    lines = clamp_to_subgrid(lines, count);
++                }
++                set_axes(&mut item, lines);
++                items.push(item);
++            } else {
++                let span = (gp.indefinite_span().max(1) as i16).min(track_count);
++                for start in 0..=(track_count - span).max(0) {
++                    let mut vitem = item.clone();
++                    set_axes(&mut vitem, Line { start: OriginZeroLine(start), end: OriginZeroLine(start + span) });
++                    items.push(vitem);
++                }
++            }
++        }
++        if !items.is_empty() {
++            clamp_items(&mut items, context);
++        }
++        return (items, names);
++    }
++
 +    let mut items: Vec<GridItem> = Vec::with_capacity(child_count);
 +    let mut placements: Vec<ItemPlacement> = Vec::with_capacity(child_count);
 +    for (index, child) in tree.child_ids(node).enumerate() {
@@ -18788,7 +18875,7 @@ index 983e40d2..c61cca9e 100644
      }
  }
 diff --git a/src/tree/traits.rs b/src/tree/traits.rs
-index 7d4adf22..d97c0cc8 100644
+index 7d4adf22..a3a04a61 100644
 --- a/src/tree/traits.rs
 +++ b/src/tree/traits.rs
 @@ -188,6 +188,55 @@ pub trait LayoutPartialTree: TraversePartialTree {
@@ -19070,7 +19157,7 @@ index 7d4adf22..d97c0cc8 100644
  #[cfg(feature = "grid")]
  /// Extends [`LayoutPartialTree`] with getters for the styles required for CSS Grid layout
  pub trait LayoutGridContainer: LayoutPartialTree {
-@@ -344,6 +562,96 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -344,6 +562,100 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_>;
  
@@ -19139,6 +19226,10 @@ index 7d4adf22..d97c0cc8 100644
 +    /// called in a table without them: the tree resets the offset of a cell that stops being aligned itself.
 +    fn set_table_cell_baseline_offset(&mut self, _node_id: NodeId, _child_node_id: NodeId, _offset: f32) {}
 +
++    /// pyro: horizontal content shift for a table cell spanning a collapsed column (`visibility: collapse`)
++    /// before its first visible column (CSS 2.1 § 17.5.5).
++    fn set_table_cell_collapsed_offset(&mut self, _node_id: NodeId, _child_node_id: NodeId, _offset: f32) {}
++
 +    /// pyro: a baseline-aligned cell's baseline from the top of its border box, laid out with `inputs` (its
 +    /// columns' width), without any offset set for it: its first line box's (or row's), else the bottom of its
 +    /// content box when it has content; `None` for a cell without content (it takes no part). The default:
@@ -19167,7 +19258,7 @@ index 7d4adf22..d97c0cc8 100644
      /// Set the node's detailed grid information
      ///
      /// Implementing this method is optional. Doing so allows you to access details about the the grid such as
-@@ -351,6 +659,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -351,6 +663,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: DetailedGridInfo<Self::CustomIdent>) {
          debug_log!("LayoutGridContainer::set_detailed_grid_info called");
      }
@@ -19190,7 +19281,7 @@ index 7d4adf22..d97c0cc8 100644
  }
  
  #[cfg(feature = "block_layout")]
-@@ -373,6 +697,218 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
+@@ -373,6 +701,218 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_>;
  
@@ -19409,7 +19500,7 @@ index 7d4adf22..d97c0cc8 100644
      /// Compute the specified node's size or full layout given the specified constraints
      #[cfg(feature = "block_layout")]
      fn compute_block_child_layout(
-@@ -403,6 +939,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -403,6 +943,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          sizing_mode: SizingMode,
          axis: AbsoluteAxis,
          vertical_margins_are_collapsible: Line<bool>,
@@ -19442,7 +19533,7 @@ index 7d4adf22..d97c0cc8 100644
      ) -> f32 {
          self.compute_child_layout(
              node_id,
-@@ -415,6 +977,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -415,6 +981,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: axis.into(),
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -19450,7 +19541,7 @@ index 7d4adf22..d97c0cc8 100644
              },
          )
          .size
-@@ -444,6 +1007,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -444,6 +1011,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -19458,7 +19549,7 @@ index 7d4adf22..d97c0cc8 100644
              },
          )
          .size
-@@ -459,6 +1023,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -459,6 +1027,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          available_space: Size<AvailableSpace>,
          sizing_mode: SizingMode,
          vertical_margins_are_collapsible: Line<bool>,
@@ -19489,7 +19580,7 @@ index 7d4adf22..d97c0cc8 100644
      ) -> LayoutOutput {
          self.compute_child_layout(
              node_id,
-@@ -471,6 +1059,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -471,6 +1063,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::PerformLayout,
                  vertical_margins_are_collapsible,

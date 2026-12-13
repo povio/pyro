@@ -5672,7 +5672,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  /// A short-lived struct which holds a bunch of parameters for rendering a scene so
  /// that we don't have to pass them down as parameters
  pub struct BlitzDomPainter<'dom, 'a> {
-@@ -124,19 +170,166 @@
+@@ -124,19 +170,169 @@
      pub(crate) initial_y: f64,
      /// The id of the document's root element (cached to avoid re-resolving it for every element)
      pub(crate) root_element_id: Option<NodeId>,
@@ -5818,6 +5818,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +    /// pyro: the element whose negative `z-index` children are painted before its clip, each in
 +    /// it unless it escapes it (`ElementCx::escapes_own_clip`).
 +    pub(crate) neg_z_outside_clip_of: std::cell::Cell<Option<NodeId>>,
++    /// pyro: `(first_line_root, first_line_id)` inherited into a float nested inside an inline
++    /// element on the first line of `first_line_root`.
++    pub(crate) inherited_first_line: std::cell::Cell<Option<(NodeId, NodeId)>>,
 +    /// pyro: the element whose positioned-level children (and those with a positive `z-index`)
 +    /// are being left for after its outline (`ElementCx::defers_positioned`).
 +    pub(crate) positioned_after_outline_of: std::cell::Cell<Option<NodeId>>,
@@ -5839,7 +5842,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  }
  
  impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
-@@ -150,14 +343,75 @@
+@@ -150,14 +346,75 @@
          initial_y: f64,
          custom_widget_scenes: &'a CustomWidgetSceneMap,
      ) -> Self {
@@ -5920,7 +5923,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
          Self {
              dom,
-@@ -167,23 +421,105 @@
+@@ -167,23 +424,106 @@
              initial_x,
              initial_y,
              root_element_id,
@@ -5981,6 +5984,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            escape_owner: std::cell::Cell::new(None),
 +            neg_z_outside_clip_of: std::cell::Cell::new(None),
 +            positioned_after_outline_of: std::cell::Cell::new(None),
++            inherited_first_line: std::cell::Cell::new(None),
 +            three_d: Default::default(),
 +            device_pixels: None,
              custom_widget_scenes,
@@ -6026,7 +6030,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if self.dom.has_pending_critical_resources() {
              return;
          }
-@@ -198,53 +534,70 @@
+@@ -198,53 +538,70 @@
              return;
          };
          let root_id = root_element.id;
@@ -6137,7 +6141,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          self.render_element(
              scene,
              root_id,
-@@ -255,6 +608,22 @@
+@@ -255,6 +612,22 @@
              viewport_clip_rect,
          );
  
@@ -6160,7 +6164,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1181 +657,11797 @@
+@@ -288,1181 +661,11868 @@
          }
      }
  
@@ -6759,11 +6763,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                    &effect_layer_clip,
 -                    filter,
 -                    backdrop_filter,
-+                    Affine::IDENTITY,
-+                    &rect,
-+                    None,
-+                    None,
-                     |scene| {
+-                    |scene| {
 -                        if paints_own_box {
 -                            cx.draw_background(scene);
 -                            cx.draw_inset_box_shadow(scene);
@@ -6790,6 +6790,11 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                            1.0, // opacity
 -                            cx.transform,
 -                            clip,
++                    Affine::IDENTITY,
++                    &rect,
++                    None,
++                    None,
++                    |scene| {
 +                        scene.fill(
 +                            Fill::NonZero,
 +                            Affine::IDENTITY,
@@ -7563,7 +7568,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            || style.writing_mode.is_vertical()
 +        {
 +            return Affine::IDENTITY;
-         }
++        }
 +        let parent_vertical = node
 +            .layout_parent
 +            .get()
@@ -7580,7 +7585,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        let text_width = text.layout.width() as f64 / text.layout.scale().max(f32::EPSILON) as f64;
 +        if box_width <= 0.0 || text_width <= box_width {
 +            return Affine::IDENTITY;
-+        }
+         }
 +        // An overflowing line starts at its start edge: the right one in right-to-left text.
 +        let scale = box_width / text_width;
 +        let start = if style.writing_mode.is_bidi_ltr() { 0.0 } else { (box_width - text_width) * self.scale };
@@ -9258,6 +9263,10 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                // Offset cx.transform in order to draw our contents scrolled (content_position stays
 +                // relative to the element's own origin).
 +                cx.transform = self.scrolled_transform(node, cx.transform);
++                let collapsed_offset = node.layout_data().table_collapsed_offset;
++                if collapsed_offset != 0.0 {
++                    cx.transform = cx.transform * Affine::translate((f64::from(collapsed_offset) * self.scale, 0.0));
++                }
 +                // pyro: an `<svg>` paints whatever its own visibility: what in it is visible
 +                // (`visibility: visible` on a child, a filter's region) is (usvg drops the hidden
 +                // shapes; WPT filter-effects `svg-visibility-hidden-element-with-filter-002`).
@@ -12863,7 +12872,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        let outer_cut = std::mem::replace(&mut draw_text_context.cut, *cut);
 +                        draw_text_context.text_shift = text_shift;
 +                        draw_text_context.line_tops = tops;
-+                        draw_text_context.first_line = text_layout.first_line;
++                        let (fl, fl_root) = match text_layout.first_line {
++                            Some(fl) => (Some(fl), None),
++                            None => match self.context.inherited_first_line.get() {
++                                Some((root, fl)) => (Some(fl), Some(root)),
++                                None => (None, None),
++                            },
++                        };
++                        draw_text_context.first_line = fl;
++                        draw_text_context.first_line_root = fl_root;
 +                        crate::text::stroke_text(
 +                            scene,
 +                            std::iter::once(line),
@@ -12879,6 +12896,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        draw_text_context.text_shift = 0.0;
 +                        draw_text_context.line_tops = None;
 +                        draw_text_context.first_line = None;
++                        draw_text_context.first_line_root = None;
 +                        draw_text_context.cut = outer_cut;
 +                    }
 +                }
@@ -12927,7 +12945,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
 +            draw_text_context.text_shift = text_shift;
 +            draw_text_context.line_tops = tops;
-+            draw_text_context.first_line = text_layout.first_line;
++            let (fl, fl_root) = match text_layout.first_line {
++                Some(fl) => (Some(fl), None),
++                None => match self.context.inherited_first_line.get() {
++                    Some((root, fl)) => (Some(fl), Some(root)),
++                    None => (None, None),
++                },
++            };
++            draw_text_context.first_line = fl;
++            draw_text_context.first_line_root = fl_root;
 +            let options = TextPaintOptions {
 +                scale: self.scale,
 +                brush_override: None,
@@ -13088,6 +13114,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            draw_text_context.text_shift = 0.0;
 +            draw_text_context.line_tops = None;
 +            draw_text_context.first_line = None;
++            draw_text_context.first_line_root = None;
 +            drop(draw_text_context);
 +            // pyro: ruby annotations and emphasis marks, over the text of each line.
 +            if !text_layout.annotations.is_empty() {
@@ -15120,6 +15147,8 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        {
 +            return;
 +        }
++        let saved_fl = self.float_inherited_first_line(child_id)
++            .map(|inherited| self.context.inherited_first_line.replace(Some(inherited)));
 +        match self.context.early_break_action(child_id) {
 +            EarlyBreakAction::None | EarlyBreakAction::EnterAncestor => {
 +                self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
@@ -15145,6 +15174,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                self.context.layer_manager.maybe_pop_layer(scene, pushed);
 +                *self.context.early_break_clip.borrow_mut() = saved;
 +            }
++        }
++        if let Some(prev) = saved_fl {
++            self.context.inherited_first_line.set(prev);
 +        }
 +    }
 +
@@ -15955,6 +15987,50 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        self.draw_marker(scene, content_position);
 +        self.draw_inline_layout(scene, content_position);
 +        self.context.layer_manager.maybe_pop_layer(scene, eb_inline);
++    }
++
++    /// pyro: `(first_line_root, first_line_id)` when `child_id` is a float nested inside an
++    /// inline element on the first line of its nearest block container ancestor. Direct float
++    /// children of a block container are excluded (CSS 2.1 §5.12.1).
++    fn float_inherited_first_line(&self, child_id: NodeId) -> Option<(NodeId, NodeId)> {
++        let dom = self.context.dom.as_ref();
++        let tree = dom.tree();
++        let child = tree.get(child_id)?;
++        let is_float = child.primary_styles().is_some_and(|s| s.clone_float().is_floating());
++        if !is_float {
++            return None;
++        }
++        let immediate_parent = child.parent?;
++        let mut cur = Some(immediate_parent);
++        let mut stepped_inline = false;
++        while let Some(id) = cur {
++            let node = tree.get(id)?;
++            if node
++                .primary_styles()
++                .map(|s| s.clone_display())
++                .is_some_and(|d| d.is_inline_flow() || d.is_ruby_type() || d.is_contents())
++            {
++                stepped_inline = true;
++                cur = node.parent;
++            } else {
++                break;
++            }
++        }
++        let block_id = cur.filter(|_| stepped_inline)?;
++        let block_el = tree.get(block_id)?.element_data()?;
++        let text_layout = block_el.inline_layout_data.as_deref();
++        let fl_id = text_layout.and_then(|tl| tl.first_line).or_else(|| block_el.first_line())?;
++        let on_line_0 = match text_layout.and_then(|tl| tl.layout.lines().next().map(|l| (tl, l))) {
++            None => true,
++            Some((tl, line)) => {
++                let line_0_end = line.text_range().end;
++                tl.layout
++                    .inline_boxes()
++                    .find(|b| b.id == child_id.as_u64())
++                    .map_or_else(|| tl.layout.len() <= 1, |b| b.index <= line_0_end)
++            }
++        };
++        on_line_0.then_some((block_id, fl_id))
 +    }
 +
 +    fn draw_after_flow_foreground(&self, scene: &mut impl PaintScene, parent_style_transform: Affine, clip_rect: Rect, content_position: Point, outer_outlines: bool) {
@@ -33825,7 +33901,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Reusable scratch storage for drawing text across all inline formatting contexts in a
  /// document. The vectors are cleared between uses without releasing their allocations.
  #[derive(Default)]
-@@ -253,499 +666,2790 @@
+@@ -253,499 +666,2799 @@
      stack: Vec<DecorationStackEntry>,
      path_scratch: Vec<NodeId>,
      deco_boxes: Vec<LineDecoration>,
@@ -33871,6 +33947,9 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    /// its content were in an inline box of that style, the elements on it with their styles on
 +    /// the first line (`BaseDocument::first_line_style`, found once per `stroke_text`).
 +    pub(crate) first_line: Option<NodeId>,
++    /// pyro: when `first_line` is inherited from an outer `::first-line` block into a float
++    /// nested inside an inline element on that first line, the outer block's `NodeId`.
++    pub(crate) first_line_root: Option<NodeId>,
 +    /// pyro: when `Some(true)`, only draw the first line (`text_range().start == 0`); when
 +    /// `Some(false)`, only draw subsequent lines.
 +    pub(crate) line_filter: Option<bool>,
@@ -35175,6 +35254,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +        run_filter,
 +        positioned_pass,
 +        first_line,
++        first_line_root,
 +        line_filter,
 +        first_line_styles,
 +        highlighting,
@@ -35200,9 +35280,11 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    let line_filter = *line_filter;
 +    // pyro: the first line of the root's layout (an ellipsis has none), and its styles.
 +    let first_line = (*first_line).filter(|_| layout.is_some());
++    let first_line_root = *first_line_root;
++    let fl_root = first_line_root.unwrap_or(inline_root_id);
 +    // Where its box goes on a run's path: inside the root, or inside the element an anonymous
 +    // root's content is in (`BaseDocument::first_line_parent`).
-+    let first_line_parent = first_line.map(|_| doc.first_line_parent(inline_root_id));
++    let first_line_parent = first_line.map(|_| doc.first_line_parent(fl_root));
 +    first_line_styles.clear();
 +    let mut stack_first_line = false;
 +    let highlighting = *highlighting;
@@ -35246,7 +35328,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            continue;
 +        }
 +        // pyro: the first line has the `::first-line` box in its stack (see below).
-+        let on_first_line = first_line.filter(|_| line.text_range().start == 0);
++        let on_first_line = first_line.filter(|_| first_line_root.is_some() || line.text_range().start == 0);
 +        if on_first_line.is_some() != stack_first_line {
 +            stack.clear();
 +            stack_first_line = on_first_line.is_some();
@@ -35407,12 +35489,15 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            }
 +            path_scratch.reverse();
 +            // pyro: on the first line, the `::first-line` box is inside the root, around the rest.
-+            if let Some(first_line) = on_first_line
-+                && let Some(index) = path_scratch
++            if let Some(first_line) = on_first_line {
++                if first_line_root.is_some() {
++                    path_scratch.insert(0, first_line);
++                } else if let Some(index) = path_scratch
 +                    .iter()
 +                    .position(|&id| id == inline_root_id || Some(id) == first_line_parent)
-+            {
-+                path_scratch.insert(index + 1, first_line);
++                {
++                    path_scratch.insert(index + 1, first_line);
++                }
 +            }
 +
 +            let shared = stack
@@ -35423,8 +35508,8 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            stack.truncate(shared);
 +            for &node_id in &path_scratch[shared..] {
 +                // pyro: on the first line, each with its style there.
-+                let first_line_style = on_first_line.filter(|_| node_id != inline_root_id).and_then(|first_line| {
-+                    doc.first_line_style(inline_root_id, first_line, node_id, first_line_styles)
++                let first_line_style = on_first_line.filter(|_| node_id != fl_root).and_then(|first_line| {
++                    doc.first_line_style(fl_root, first_line, node_id, first_line_styles)
 +                });
 +                stack.push(match first_line_style {
 +                    Some(style) => decoration_entry_of(node_id, &style),
@@ -37077,7 +37162,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  }
  
  /// Draw selection highlight rectangles for the given byte range in a layout.
-@@ -753,7 +3457,7 @@
+@@ -753,7 +3466,7 @@
  pub(crate) fn draw_text_selection(
      scene: &mut impl PaintScene,
      layout: &Layout<TextBrush>,
@@ -37086,7 +37171,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      selection_start: usize,
      selection_end: usize,
  ) {
-@@ -761,12 +3465,54 @@
+@@ -761,12 +3474,54 @@
      let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
      let selection = Selection::new(anchor, focus);
  
@@ -37143,7 +37228,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Approximates macOS font smoothing (stem dilation). CoreGraphics dilates each side by an amount
  /// in device pixels that grows with the device ppem up to 0.3px (fitted to Safari's ink at 9-72px
  /// and 1x-3x scale), and keeps dilating at large sizes, so there is no ppem cutoff. glifo applies
-@@ -804,3 +3550,384 @@
+@@ -804,3 +3559,384 @@
      }
      prev.1
  }
