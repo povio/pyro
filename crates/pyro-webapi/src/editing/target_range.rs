@@ -353,12 +353,16 @@ pub(super) fn deletion_plan(
         && !is_text(dom, caret.0)
         && layout_block_of(page, dom, p.0, host) != layout_block_of(page, dom, caret.0, host)
     {
-        let prev = deep_backward(dom, caret);
-        if prev != caret
-            && layout_block_of(page, dom, prev.0, host) == layout_block_of(page, dom, caret.0, host)
-            && !is_layout_block(page, dom, prev.0)
-        {
-            p = prev;
+        if super::placeholder_block_in(page, dom, caret.0) {
+            p = caret;
+        } else {
+            let prev = deep_backward(dom, caret);
+            if prev != caret
+                && layout_block_of(page, dom, prev.0, host) == layout_block_of(page, dom, caret.0, host)
+                && !is_layout_block(page, dom, prev.0)
+            {
+                p = prev;
+            }
         }
     }
     let mut normalized = caret;
@@ -900,7 +904,9 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
                 || (block != host && trailing_collapsed_only(sibling)))
         {
             if !backward {
-                let after = if block != host {
+                let after = if block != host
+                    && !dom.next_sibling(sibling).ok().flatten().is_some_and(|n| is_layout_block(page, dom, n))
+                {
                     dom.parent(block).ok().flatten().zip(dom.index_in_parent(block).ok()).map(|(p, i)| (p, i + 1))
                 } else {
                     let mut cur = sibling;
