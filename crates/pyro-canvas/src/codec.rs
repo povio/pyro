@@ -355,6 +355,24 @@ pub fn decode_wide_gamut_bitmap(
         }
         _ => {}
     }
+    if looks_like_svg(bytes) {
+        if let Some(p3_svg) = pyro_raster::rewrite_svg_display_p3(bytes, false) {
+            let decoder = SVG_DECODER.get()?;
+            let (srgb_rgba, sw, sh, srgb_charge) = decoder(bytes, None, page)?;
+            let (p3_rgba, pw, ph, p3_charge) = decoder(&p3_svg, None, page)?;
+            let mut srgb_bmp = crate::Bitmap::new(crate::pixmap_from_premultiplied(srgb_rgba, sw, sh)?)?;
+            srgb_bmp.page_charge = Some(std::sync::Arc::new(srgb_charge));
+            let mut p3_bmp = crate::Bitmap::new(crate::pixmap_from_premultiplied(p3_rgba, pw, ph)?)?;
+            p3_bmp.page_charge = Some(std::sync::Arc::new(p3_charge));
+            return Some(WideGamutBitmap {
+                pixmap: srgb_bmp,
+                space: DecodedColorSpace::Srgb,
+                display_p3: Some(p3_bmp),
+                float_pixels: None,
+            });
+        }
+        return None;
+    }
     if bytes.starts_with(b"\xff\xd8\xff") {
         if let Some((srgb, p3)) = decode_cmyk_jpeg_srgb_and_p3(bytes, oriented, page) {
             return Some(WideGamutBitmap {

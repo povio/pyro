@@ -1209,6 +1209,91 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
     None
 }
 
+/// Rewrites CSS Color 4 `color(display-p3 r g b [/ a])` in an SVG document to `rgb(...)` /
+/// `rgba(...)` in sRGB (`to_srgb = true`) or Display-P3 (`to_srgb = false`) for `usvg`.
+pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
+    if !source.windows(10).any(|w| w.eq_ignore_ascii_case(b"display-p3")) {
+        return None;
+    }
+    let text = std::str::from_utf8(source).ok()?;
+    let lower = text.to_ascii_lowercase();
+    let parse_chan = |tok: &str| -> Option<f64> {
+        if tok.eq_ignore_ascii_case("none") {
+            return Some(0.0);
+        }
+        if let Some(pct) = tok.strip_suffix('%') {
+            pct.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v / 100.0)
+        } else {
+            tok.parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+    };
+    let srgb_to_lin = |c: f64| {
+        let a = c.abs();
+        if a <= 0.04045 { c / 12.92 } else { c.signum() * ((a + 0.055) / 1.055).powf(2.4) }
+    };
+    let lin_to_u8 = |l: f64| {
+        let l = l.clamp(0.0, 1.0);
+        let s = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut changed = false;
+    while let Some(rel) = lower[pos..].find("color(") {
+        let start = pos + rel;
+        let Some(end_rel) = text[start + 6..].find(')') else { break };
+        let end = start + 6 + end_rel;
+        let inner = text[start + 6..end].trim();
+        let (rgb_part, alpha_part) = match inner.split_once('/') {
+            Some((l, a)) => (l.trim(), Some(a.trim())),
+            None => (inner, None),
+        };
+        let mut parts = rgb_part.split_whitespace();
+        let replaced = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(cs), Some(rs), Some(gs), Some(bs), None) if cs.eq_ignore_ascii_case("display-p3") => {
+                if let (Some(r), Some(g), Some(b)) = (parse_chan(rs), parse_chan(gs), parse_chan(bs)) {
+                    let (ro, go, bo) = if to_srgb {
+                        let (rl, gl, bl) = (srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b));
+                        (
+                            lin_to_u8(1.2249401 * rl - 0.2249402 * gl),
+                            lin_to_u8(-0.0420569 * rl + 1.0420571 * gl),
+                            lin_to_u8(-0.0196376 * rl - 0.0786361 * gl + 1.0982736 * bl),
+                        )
+                    } else {
+                        (
+                            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        )
+                    };
+                    if let Some(a_str) = alpha_part {
+                        parse_chan(a_str).map(|a| format!("rgba({ro}, {go}, {bo}, {})", a.clamp(0.0, 1.0)))
+                    } else {
+                        Some(format!("rgb({ro}, {go}, {bo})"))
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(rep) = replaced {
+            out.push_str(&text[pos..start]);
+            out.push_str(&rep);
+            pos = end + 1;
+            changed = true;
+        } else {
+            out.push_str(&text[pos..start + 6]);
+            pos = start + 6;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[pos..]);
+    Some(out.into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
