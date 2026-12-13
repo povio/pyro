@@ -396,6 +396,7 @@ pub struct PageDom {
     /// re-clamp is queued for the next frame (`layout_api::clamp_scrolls`).
     pub(crate) scroll_clamp: Cell<(Option<u64>, bool)>,
     pub(crate) pending_focus_fixup: Cell<bool>,
+    pub(crate) submit_behaviors: RefCell<FxHashMap<NodeId, Rc<crate::internals::SubmitButtonBehaviorState>>>,
     pub(crate) mutations: crate::mutation_observer::BindingState,
     /// `<img>` `currentSrc` between a relevant mutation and the microtask it queues
     /// (`html::current_src_checkpoint`).
@@ -1908,6 +1909,7 @@ impl PageDom {
             cv_auto_check: Default::default(),
             scroll_clamp: Default::default(),
             pending_focus_fixup: Cell::new(false),
+            submit_behaviors: RefCell::new(FxHashMap::default()),
             fetch_state: Default::default(),
             xhr_state: Default::default(),
             file_readers: Default::default(),

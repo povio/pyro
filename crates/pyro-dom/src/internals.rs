@@ -31,6 +31,7 @@ pub(crate) struct InternalsStore {
 #[derive(Default)]
 struct ElementInternalsData {
     attached: bool,
+    submit_behavior: bool,
     /// `CustomStateSet`, in insertion order.
     states: Vec<Atom>,
     face: Option<FaceState>,
@@ -97,6 +98,22 @@ impl Dom {
     pub fn attach_internals(&mut self, el: NodeId) -> DomResult<bool> {
         let (_, data) = self.internals_entry(el)?;
         Ok(!std::mem::replace(&mut data.attached, true))
+    }
+
+    pub fn set_has_submit_behavior(&mut self, el: NodeId) -> DomResult<()> {
+        let (_, data) = self.internals_entry(el)?;
+        data.submit_behavior = true;
+        Ok(())
+    }
+
+    pub fn has_submit_behavior(&self, el: NodeId) -> bool {
+        let Ok(i) = self.check(el) else { return false };
+        self.has_submit_behavior_idx(i)
+    }
+
+    pub(crate) fn has_submit_behavior_idx(&self, i: u32) -> bool {
+        !self.internals.map.is_empty()
+            && self.internals.map.get(&i).is_some_and(|d| d.submit_behavior && d.face.is_some())
     }
 
     // ----- custom states ------------------------------------------------

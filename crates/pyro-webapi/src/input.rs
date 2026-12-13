@@ -744,6 +744,13 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
     {
         return true;
     }
+    if dom.is_connected(el).unwrap_or(false)
+        && !dom.is_disabled(el).unwrap_or(true)
+        && dom.has_submit_behavior(el)
+        && dom.is_form_associated(el)
+    {
+        return true;
+    }
     dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && option_base_listbox(layout, dom, el).is_some_and(|s| !dom.is_disabled(s).unwrap_or(true))
@@ -1235,7 +1242,7 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
         Some("geolocation" | "install" | "usermedia" | "camera" | "microphone") => true,
         Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
         Some("summary") => dom.is_details_summary(el),
-        _ => svg_link_href(dom, el).is_some(),
+        _ => svg_link_href(dom, el).is_some() || (dom.has_submit_behavior(el) && dom.is_form_associated(el)),
     }
 }
 
@@ -1298,7 +1305,7 @@ fn is_submit_button(dom: &Dom, el: NodeId) -> bool {
     match local(dom, el).as_deref() {
         Some("input") => matches!(dom.input_type(el), Ok(InputType::Submit | InputType::Image)),
         Some("button") => crate::popover::button_is_submit(dom, el),
-        _ => false,
+        _ => dom.has_submit_behavior(el) && dom.is_form_associated(el),
     }
 }
 
@@ -1801,7 +1808,26 @@ fn run_activation_behavior(
             }
             true
         }
-        _ => false,
+        _ => {
+            let (submit, disabled, form) = {
+                let dom = page.dom.borrow();
+                let submit = dom.has_submit_behavior(el) && dom.is_form_associated(el);
+                let disabled = submit
+                    && (dom.is_disabled(el).unwrap_or(false)
+                        || page.submit_behaviors.borrow().get(&el).is_some_and(|b| b.disabled.get()));
+                let form = if submit && !disabled { dom.face_form(el) } else { None };
+                (submit, disabled, form)
+            };
+            if !submit {
+                return false;
+            }
+            if !disabled {
+                if let Some(f) = form {
+                    submit_form(page, f, Some(el), true);
+                }
+            }
+            true
+        }
     }
 }
 
@@ -1927,7 +1953,7 @@ fn space_clickable(dom: &Dom, el: NodeId) -> bool {
                 | InputType::Reset
                 | InputType::Button)
         ),
-        _ => false,
+        _ => dom.has_submit_behavior(el) && dom.is_form_associated(el),
     }
 }
 
@@ -2126,7 +2152,10 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
         let novalidate = {
             let dom = page.dom.borrow();
             dom.has_attribute(form, "novalidate").unwrap_or(false)
-                || submitter.is_some_and(|s| dom.has_attribute(s, "formnovalidate").unwrap_or(false))
+                || submitter.is_some_and(|s| {
+                    dom.has_attribute(s, "formnovalidate").unwrap_or(false)
+                        || page.submit_behaviors.borrow().get(&s).is_some_and(|b| b.form_no_validate.get())
+                })
         };
         // Validating the form gives its controls user validity, so the
         // invalid ones match `:user-invalid` from here on.
@@ -2161,7 +2190,7 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     } else {
         true
     };
-    let dialog = proceed && crate::popover::is_dialog_method(&page.dom.borrow(), form, submitter);
+    let dialog = proceed && crate::popover::is_dialog_method(page, form, submitter);
     if dialog {
         crate::popover::submit_dialog(page, form, submitter);
     } else if proceed {
@@ -4426,7 +4455,7 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
                 keyboard_click(page, target);
                 return;
             }
-            let action = implicit_submission(&page.dom.borrow(), target);
+            let action = implicit_submission(page, &page.dom.borrow(), target);
             match action {
                 ImplicitSubmission::Click(b) => element_click(page, b),
                 ImplicitSubmission::Submit(f) => submit_form(page, f, None, true),
@@ -4440,7 +4469,11 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
             click_with_trust(page, target, true);
         }
         Some("summary" | "details") => keyboard_click(page, target),
-        _ if svg_link_href(&page.dom.borrow(), target).is_some() => click_with_trust(page, target, true),
+        _ if svg_link_href(&page.dom.borrow(), target).is_some()
+            || (page.dom.borrow().has_submit_behavior(target) && page.dom.borrow().is_form_associated(target)) =>
+        {
+            click_with_trust(page, target, true);
+        }
         _ => {}
     }
 }
@@ -4465,22 +4498,22 @@ fn blocks_implicit_submission(ty: InputType) -> bool {
 /// implicit submission submits the form when it is the only such field.
 /// Other inputs (checkboxes, radios, ...) click the first enabled submit
 /// button and never submit without one.
-fn implicit_submission(dom: &Dom, field: NodeId) -> ImplicitSubmission {
+fn implicit_submission(page: &PageDom, dom: &Dom, field: NodeId) -> ImplicitSubmission {
     let Some(form) = dom.form_owner(field).ok().flatten() else { return ImplicitSubmission::Nothing };
     let Ok(controls) = dom.owned_form_elements(form) else { return ImplicitSubmission::Nothing };
     let trigger = dom.input_type(field).is_ok_and(blocks_implicit_submission);
     let mut blocking = 0;
     for n in controls {
-        let Some(name) = local(dom, n) else { continue };
-        if !matches!(name.as_str(), "input" | "button") { continue; }
         if is_submit_button(dom, n) {
-            if !dom.is_disabled(n).unwrap_or(false) {
+            let disabled = dom.is_disabled(n).unwrap_or(false)
+                || page.submit_behaviors.borrow().get(&n).is_some_and(|b| b.disabled.get());
+            if !disabled {
                 return ImplicitSubmission::Click(n);
             }
             if trigger {
                 return ImplicitSubmission::Nothing;
             }
-        } else if name == "input" && dom.input_type(n).is_ok_and(blocks_implicit_submission) {
+        } else if local(dom, n).as_deref() == Some("input") && dom.input_type(n).is_ok_and(blocks_implicit_submission) {
             blocking += 1;
         }
     }

@@ -1574,8 +1574,8 @@ pub(crate) fn submit_dialog(page: &Rc<PageDom>, form: NodeId, submitter: Option<
 }
 
 /// Whether `form`'s submission (with `submitter`) uses `method=dialog`.
-pub(crate) fn is_dialog_method(dom: &Dom, form: NodeId, submitter: Option<NodeId>) -> bool {
-    crate::formdata::is_dialog_method(dom, form, submitter)
+pub(crate) fn is_dialog_method(page: &PageDom, form: NodeId, submitter: Option<NodeId>) -> bool {
+    crate::formdata::is_dialog_method(page, form, submitter)
 }
 
 /// The `HTMLDialogElement` members.
@@ -1643,6 +1643,7 @@ fn is_submit_button(dom: &Dom, el: NodeId) -> bool {
         return button_is_submit(dom, el);
     }
     matches!(dom.input_type(el), Ok(InputType::Submit | InputType::Image))
+        || (dom.has_submit_behavior(el) && dom.is_form_associated(el))
 }
 
 /// A reset button: `<input type=reset>` or `<button type=reset>`.
