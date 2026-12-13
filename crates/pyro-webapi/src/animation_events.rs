@@ -462,7 +462,15 @@ const ENDED: u32 = u32::MAX;
 /// (ms) on, replacing those planned before, as [`plan_animation`] does for an animation: one its
 /// time reached already fires now (a transition sought or finished by script, WPT
 /// `inherit-background-color-transition`), a later one when its time gets there at `rate`.
-fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted: bool, planned: &mut Vec<Planned>) {
+fn plan_transition(
+    t: &mut Timeline,
+    local: f64,
+    rate: f64,
+    held: bool,
+    scripted: bool,
+    timing: Option<(f64, f64, f64)>,
+    planned: &mut Vec<Planned>,
+) {
     t.last_local_ms = Some(local);
     let was_canceled = t.canceled;
     t.canceled = false;
@@ -471,9 +479,14 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
     if !t.live.get() {
         return;
     }
-    let (delay, duration) = (t.delay_ms, t.duration_ms);
+    let (delay, active, end_delay) = timing.unwrap_or((t.delay_ms, t.duration_ms, 0.0));
+    let end = (delay + active + end_delay).max(0.0);
+    let before_active = delay.min(end).max(0.0);
+    let active_after = (delay + active).min(end).max(0.0);
+    let start_elapsed = active.min((-delay).max(0.0));
+    let end_elapsed = active.min((active_after - delay).max(0.0));
     if was_canceled && scripted {
-        let run_elapsed = (-delay).max(0.0);
+        let run_elapsed = start_elapsed;
         let scheduled_ms = if rate != 0.0 { (delay + run_elapsed - local) / rate } else { 0.0 };
         planned.push(Planned {
             el: t.el,
@@ -526,10 +539,9 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
         }
     };
     if scripted {
-        let end = delay + duration;
-        let phase = if local > end || (local == end && rate >= 0.0) {
+        let phase = if local > active_after || (local == active_after && rate >= 0.0) {
             2
-        } else if local < delay || (local == delay && rate < 0.0) {
+        } else if local < before_active || (local == before_active && rate < 0.0) {
             0
         } else {
             1
@@ -554,12 +566,13 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
                 t.ended.set(false);
             }
             if start {
-                let start_elapsed = if was == 2 { duration } else { (-delay).max(0.0) };
-                planned.push(event("transitionstart", 0.0, start_elapsed, 1));
+                let elapsed = if was == 2 { end_elapsed } else { start_elapsed };
+                planned.push(event("transitionstart", 0.0, elapsed, 1));
             }
             if finish {
                 t.ended_before.set(phase == 0);
-                planned.push(event("transitionend", 0.0, if phase == 2 { duration } else { 0.0 }, ENDED));
+                let elapsed = if phase == 2 { end_elapsed } else { active.min((before_active - delay).max(0.0)) };
+                planned.push(event("transitionend", 0.0, elapsed, ENDED));
             }
         }
     }
@@ -570,19 +583,22 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
     if scripted {
         t.ended_before.set(rate < 0.0);
         if rate < 0.0 {
-            if !held && local > delay {
-                planned.push(event("transitionend", (local - delay) / -rate, 0.0, ENDED));
+            if !held && local > before_active {
+                let elapsed = active.min((before_active - delay).max(0.0));
+                planned.push(event("transitionend", (local - before_active) / -rate, elapsed, ENDED));
             }
             return;
         }
     }
     if progress < 1 {
-        if let Some(at_ms) = at(delay) {
-            planned.push(event("transitionstart", at_ms, (-delay).max(0.0), 1));
+        if let Some(at_ms) = at(before_active) {
+            planned.push(event("transitionstart", at_ms, start_elapsed, 1));
         }
     }
-    if let Some(at_ms) = at(delay + duration) {
-        planned.push(event("transitionend", at_ms, duration, ENDED));
+    if active_after.is_finite() {
+        if let Some(at_ms) = at(active_after) {
+            planned.push(event("transitionend", at_ms, end_elapsed, ENDED));
+        }
     }
 }
 
@@ -1279,7 +1295,22 @@ fn flush_script_events(page: &Rc<PageDom>) {
                         _ => None,
                     };
                     if let Some(local) = local {
-                        plan_transition(t, local, rate, hold.is_some(), true, &mut planned);
+                        let effect_timing = state
+                            .scripted
+                            .try_borrow()
+                            .ok()
+                            .and_then(|s| {
+                                s.values().find(|e| e.css_id() == Some(id)).map(|e| {
+                                    let tm = e.effect_timing();
+                                    let active = if tm.duration > 0.0 && tm.iterations > 0.0 {
+                                        tm.duration * tm.iterations
+                                    } else {
+                                        0.0
+                                    };
+                                    (tm.delay, active, tm.end_delay)
+                                })
+                            });
+                        plan_transition(t, local, rate, hold.is_some(), true, effect_timing, &mut planned);
                     }
                 }
                 continue;

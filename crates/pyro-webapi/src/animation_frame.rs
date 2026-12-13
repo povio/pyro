@@ -301,6 +301,10 @@ fn scroll_bounds(page: &PageDom, r: &ScrollRef, s: &Scripted) -> (bool, bool) {
 }
 
 impl Scripted {
+    pub(crate) fn effect_timing(&self) -> &Timing {
+        &self.timing
+    }
+
     /// The current time at `now`: on a progress-based timeline, from the scroll position.
     fn current_on(&self, page: &PageDom, now: f64) -> Option<f64> {
         let Some(r) = &self.scroll else { return self.current(now) };
