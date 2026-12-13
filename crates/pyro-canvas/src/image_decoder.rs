@@ -13,6 +13,7 @@ pub enum ImageType {
     Jpeg,
     Gif,
     Webp,
+    Jxl,
 }
 
 impl ImageType {
@@ -25,6 +26,8 @@ impl ImageType {
             Some(Self::Gif)
         } else if mime.eq_ignore_ascii_case("image/webp") {
             Some(Self::Webp)
+        } else if mime.eq_ignore_ascii_case("image/jxl") {
+            Some(Self::Jxl)
         } else {
             None
         }
@@ -105,6 +108,7 @@ fn track(kind: ImageType, bytes: &[u8], finished: bool, index: u32) -> Result<Op
         ImageType::Png => png_track(bytes, finished),
         ImageType::Gif => gif_track(bytes, finished, index),
         ImageType::Webp => webp_track(bytes, finished, index),
+        ImageType::Jxl => jxl_track(bytes, finished, index),
         ImageType::Jpeg => {
             signature(bytes, &[0xff, 0xd8])?;
             let (w, h, orientation) = match pyro_raster::jpeg_geometry(bytes) {
@@ -350,6 +354,18 @@ fn webp_track(bytes: &[u8], finished: bool, index: u32) -> Result<Option<Track>,
     Ok(Some(Track { metadata, ready }))
 }
 
+fn jxl_track(bytes: &[u8], finished: bool, index: u32) -> Result<Option<Track>, String> {
+    let Some(track) = pyro_raster::jxl_track(bytes, finished)? else {
+        return Ok(None);
+    };
+    let mut metadata = Metadata::still(track.width, track.height, track.orientation)?;
+    metadata.animated = track.animated;
+    metadata.frame_count = u32::try_from(track.frames.len()).map_err(|_| "too many JPEG XL frames")?;
+    metadata.repetition_count = track.repetition_count;
+    let ready = track.frames.get(index as usize).copied();
+    Ok(Some(Track { metadata, ready }))
+}
+
 /// Decode one complete frame. A pending frame in an unfinished stream
 /// returns None. The optional target size is a codec hint; these paths
 /// produce the original coded dimensions, as permitted by WebCodecs.
@@ -455,6 +471,15 @@ pub fn decode(
                     return Err("decoded dimensions differ from image header".into());
                 }
                 rgba.into_raw()
+            }
+            ImageType::Jxl => {
+                let (w, h, o, rgba) =
+                    pyro_raster::decode_jxl_frame(bytes, index, size + scratch).map_err(|e| e.to_string())?;
+                orientation = o;
+                if (w, h) != (width, height) || rgba.len() != size {
+                    return Err("decoded dimensions differ from image header".into());
+                }
+                rgba
             }
         })
     }))

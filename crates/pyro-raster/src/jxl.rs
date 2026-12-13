@@ -144,6 +144,33 @@ pub(crate) fn decode_animated_avif(
     }
 }
 
+pub struct JxlTrack {
+    pub width: u32,
+    pub height: u32,
+    pub orientation: u8,
+    pub animated: bool,
+    pub repetition_count: f64,
+    pub frames: Vec<(i64, Option<u64>)>,
+}
+
+pub fn jxl_track(bytes: &[u8], finished: bool) -> Result<Option<JxlTrack>, String> {
+    if bytes.len() < 2 {
+        return if finished { Err("incomplete image data".into()) } else { Ok(None) };
+    }
+    let container_prefix_ok = JXL_CONTAINER_SIG.starts_with(&bytes[..bytes.len().min(JXL_CONTAINER_SIG.len())]);
+    if !bytes.starts_with(&JXL_CODESTREAM_SIG) && !container_prefix_ok {
+        return Err("image data does not match its declared type".into());
+    }
+    if !finished && !bytes.starts_with(&JXL_CODESTREAM_SIG) && bytes.len() < JXL_CONTAINER_SIG.len() {
+        return Ok(None);
+    }
+    jxl_rs::track_info(bytes, finished)
+}
+
+pub fn decode_jxl_frame(bytes: &[u8], index: u32, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+    jxl_rs::decode_frame(bytes, index, max_alloc)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn decode_animated_gif_imageio(
     bytes: &[u8],
@@ -1418,5 +1445,124 @@ mod jxl_rs {
             })),
             density: (1.0, 1.0),
         }))
+    }
+
+    pub(super) fn track_info(bytes: &[u8], finished: bool) -> Result<Option<super::JxlTrack>, String> {
+        let (mut dec, mut input, info) = match open_decoder(bytes, false, true, None) {
+            Ok(v) => v,
+            Err(_) if !finished => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let width = info.size.0 as u32;
+        let height = info.size.1 as u32;
+        let orientation = (info.orientation as u8).clamp(1, 8);
+        let mut frames = Vec::new();
+        let mut timestamp_us: i64 = 0;
+        let mut current_dur_ms: Option<f64> = None;
+        loop {
+            match dec.process(&mut input, None, None) {
+                Ok(Event::FrameHeader) => {
+                    current_dur_ms = dec.frame_header().and_then(|fh| fh.duration);
+                }
+                Ok(Event::FrameComplete { has_more_frames }) => {
+                    let dur_us = info.animation.as_ref().map(|_| {
+                        current_dur_ms.map(|d| (d.max(0.0) * 1000.0).round() as u64).unwrap_or(0)
+                    });
+                    frames.push((timestamp_us, dur_us));
+                    if let Some(us) = dur_us {
+                        timestamp_us = timestamp_us.saturating_add(us as i64);
+                    }
+                    current_dur_ms = None;
+                    if !has_more_frames || frames.len() >= MAX_JXL_FRAMES {
+                        break;
+                    }
+                }
+                Ok(Event::Complete) => break,
+                Ok(Event::NeedMoreInput { .. }) => {
+                    if !finished {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if frames.is_empty() {
+                        return Err(e.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        if frames.is_empty() {
+            return if finished { Err("incomplete image data".into()) } else { Ok(None) };
+        }
+        let animated = info.animation.is_some() && frames.len() > 1;
+        let repetition_count = if animated {
+            let n = info.animation.as_ref().map_or(0, |a| a.num_loops);
+            if n == 0 { f64::INFINITY } else { (n - 1) as f64 }
+        } else {
+            0.0
+        };
+        if !animated && frames.len() == 1 {
+            frames[0] = (0, None);
+        }
+        Ok(Some(super::JxlTrack {
+            width,
+            height,
+            orientation,
+            animated,
+            repetition_count,
+            frames,
+        }))
+    }
+
+    pub(super) fn decode_frame(
+        bytes: &[u8],
+        index: u32,
+        max_alloc: usize,
+    ) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+        let (mut dec, mut input, info) = open_decoder(bytes, false, false, None)?;
+        let w = info.size.0 as u32;
+        let h = info.size.1 as u32;
+        let frame_bytes = rgba_bytes(w.into(), h.into())?;
+        if frame_bytes > max_alloc {
+            return Err(limit());
+        }
+        let orientation = (info.orientation as u8).clamp(1, 8);
+        let pipeline = configure_pipeline(&mut dec, &info)?;
+        let mut staging = FrameStaging::new(info.size.0, info.size.1, &pipeline)?;
+        let mut current = 0u32;
+        loop {
+            let mut bufs = staging.make_output_buffers();
+            match dec.process(&mut input, Some(&mut bufs), None) {
+                Ok(Event::FrameComplete { has_more_frames }) => {
+                    if current == index {
+                        let mut rgba = staging.to_rgba_vec(&pipeline)?;
+                        if rgba.len() > frame_bytes {
+                            rgba.truncate(frame_bytes);
+                        }
+                        return Ok((w, h, orientation, rgba));
+                    }
+                    current += 1;
+                    if !has_more_frames {
+                        break;
+                    }
+                }
+                Ok(Event::Complete) => break,
+                Ok(Event::NeedMoreInput { .. }) => {
+                    if current == index && dec.flush_pixels(&mut bufs, None).unwrap_or(false) {
+                        let mut rgba = staging.to_rgba_vec(&pipeline)?;
+                        if rgba.len() > frame_bytes {
+                            rgba.truncate(frame_bytes);
+                        }
+                        return Ok((w, h, orientation, rgba));
+                    }
+                    return Err(decode_err("missing JPEG XL frame".into()));
+                }
+                Ok(_) => {}
+                Err(e) => return Err(decode_err(e.to_string())),
+            }
+        }
+        Err(decode_err("JPEG XL frame index out of range".into()))
     }
 }
