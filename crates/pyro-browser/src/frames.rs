@@ -3654,10 +3654,18 @@ impl CrossLocationData {
                     .frame(source)
                     .and_then(|f| f.page_dom)
                     .map_or((false, false), |d| (d.has_sticky_activation(), d.has_transient_activation()));
+                let allow_top_by_sandbox = source_host
+                    .with_frame(source, |f| {
+                        f.sandbox.navigation_blocked
+                            && !f.sandbox.top_navigation_blocked
+                            && !f.sandbox.top_navigation_needs_activation
+                    })
+                    .unwrap_or(false);
                 if self.target.child.is_none()
                     && source != self.target
                     && !source_host.same_origin(source, self.target)
                     && !sticky
+                    && !allow_top_by_sandbox
                 {
                     return Err(JsError::dom(
                         "SecurityError",
