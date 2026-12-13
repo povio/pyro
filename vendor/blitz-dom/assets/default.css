@@ -1571,8 +1571,8 @@ nobr {
 }
 
 mark {
-    background: rgb(255, 255, 0);
-    color: black;
+    background: Mark;
+    color: MarkText;
 }
 
 /* titles */
