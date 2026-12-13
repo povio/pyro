@@ -8009,6 +8009,7 @@ impl Browser {
         let Some(url) = src_url else {
             if blocking {
                 pyro_webapi::lifecycle::written_script_fetched(bindings, node, "", Err("invalid URL".into()));
+                self.prepare_written_scripts(page);
             } else if info.src.is_none() && info.kind == ScriptKind::Module {
                 let script_base = node_base_url(&dom.borrow(), node).unwrap_or_else(|| base.clone());
                 let url = self.dynamic_inline_module_identity(page, &script_base);
@@ -8021,8 +8022,9 @@ impl Browser {
         if blocking {
             let bindings = bindings.clone();
             let u = url.clone();
-            self.fetch_script(page, url, ResourceKind::Script, ScriptFetch::of(&info), move |_, res| {
+            self.fetch_script(page, url, ResourceKind::Script, ScriptFetch::of(&info), move |b, res| {
                 pyro_webapi::lifecycle::written_script_fetched(&bindings, node, &u, res);
+                b.prepare_written_scripts(page);
             });
             return;
         }
