@@ -95,12 +95,6 @@ const UNPARSED: &[&str] = &[
     "-webkit-hyphens",
     "-webkit-line-clamp",
     "-webkit-mask",
-    "-webkit-mask-box-image",
-    "-webkit-mask-box-image-outset",
-    "-webkit-mask-box-image-repeat",
-    "-webkit-mask-box-image-slice",
-    "-webkit-mask-box-image-source",
-    "-webkit-mask-box-image-width",
     "-webkit-mask-image",
     "-webkit-mask-position",
     "-webkit-mask-repeat",
@@ -1116,12 +1110,6 @@ fn expose_on_style_properties_prototype(property: &str) -> bool {
                 | "scroll-snap-margin-bottom"
                 | "scroll-snap-margin-left"
                 | "-webkit-font-smoothing"
-                | "-webkit-mask-box-image"
-                | "-webkit-mask-box-image-outset"
-                | "-webkit-mask-box-image-repeat"
-                | "-webkit-mask-box-image-slice"
-                | "-webkit-mask-box-image-source"
-                | "-webkit-mask-box-image-width"
                 | "-webkit-print-color-adjust"
                 | "-webkit-user-drag"
         )
