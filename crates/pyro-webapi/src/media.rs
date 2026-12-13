@@ -578,14 +578,21 @@ pub fn refresh_frame_rendered(page: &Rc<PageDom>) {
 }
 
 /// A document whose sticky activation is set, or any document under
-/// `PYRO_AUTOPLAY_POLICY=no-user-gesture-required` (shared with Web Audio's `AudioContext`
-/// autoplay check, which Chrome gates by the same flag).
+/// `PYRO_AUTOPLAY_POLICY=no-user-gesture-required` (for `<audio>`/`<video>`).
 pub(crate) fn autoplay_allowed(page: &PageDom) -> bool {
+    page.autoplay_policy_allowed() && (page.has_sticky_activation() || no_user_gesture_required())
+}
+
+/// Web Audio `AudioContext` autoplay check: when `PYRO_AUTOPLAY_POLICY=no-user-gesture-required`
+/// is set (e.g. WebDriver/WPT), `AudioContext` is allowed to start even in nested cross-origin
+/// iframes whose outer embedder omitted `allow="autoplay"`.
+pub(crate) fn webaudio_autoplay_allowed(page: &PageDom) -> bool {
+    no_user_gesture_required() || autoplay_allowed(page)
+}
+
+fn no_user_gesture_required() -> bool {
     static NO_GESTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    page.autoplay_policy_allowed()
-        && (page.has_sticky_activation()
-            || *NO_GESTURE
-                .get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required")))
+    *NO_GESTURE.get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required"))
 }
 
 /// Sets the element's delaying-the-load-event flag.
