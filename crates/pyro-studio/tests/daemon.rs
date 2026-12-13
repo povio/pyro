@@ -170,6 +170,19 @@ impl Ws {
         self.send(json!({"type": "ack", "frame": h.frame, "seq": h.seq}));
     }
 
+    /// Text of the next `error` message (or panics).
+    fn wait_text_or_error(&mut self, _kind: &str) -> String {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10) {
+            match self.next(Duration::from_millis(200)) {
+                Some(In::Text(v)) if v["type"] == "error" => return v["message"].as_str().unwrap_or("").to_string(),
+                Some(In::Bin(b)) => self.ack(&b),
+                _ => {}
+            }
+        }
+        panic!("no error");
+    }
+
     /// The next pixel message, acked.
     fn wait_pixels(&mut self, timeout: Duration) -> (proto::MsgHeader, Vec<proto::Rect>, Vec<u8>) {
         let t = Instant::now();
@@ -321,5 +334,293 @@ fn encodings_agree_on_pixels() {
         ws.wait_text("closed", Duration::from_secs(5));
     }
     assert!(got.windows(2).all(|p| p[0] == p[1]), "all encodings decode to the same pixels");
+    d.shutdown();
+}
+
+// ---- Design view messages -------------------------------------------------------------------
+
+const PROJECT_HTML: &str = r#"<!doctype html><meta charset=utf-8><title>t</title>
+<style>
+body { margin: 0; background: #fff; font: 16px sans-serif; }
+#a { position: absolute; left: 20px; top: 20px; width: 100px; height: 60px; background: #0088ff; }
+#b { position: absolute; left: 300px; top: 300px; width: 50px; height: 50px; background: #ff8800; }
+</style>
+<div id="a">A</div><div id="b">B</div>
+"#;
+
+/// A project folder with index.html, served from disk on every request (a dev server of sorts).
+fn project() -> (tempdir::Dir, u16) {
+    let dir = tempdir::Dir::new();
+    std::fs::write(dir.path.join("index.html"), PROJECT_HTML).unwrap();
+    let root = dir.path.clone();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let mut s = s;
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b);
+                let body = std::fs::read_to_string(root.join("index.html")).unwrap_or_default();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    (dir, port)
+}
+
+fn connect(d: &Daemon) -> Ws {
+    let mut ws = Ws::connect(d.port, "/ws?token=sekrit", None).unwrap();
+    ws.send(json!({"type": "hello"}));
+    ws.wait_text("welcome", Duration::from_secs(3));
+    ws
+}
+
+fn open_frame(ws: &mut Ws, url: &str, w: u32, h: u32, dpr: u32) -> u64 {
+    ws.send(json!({"type": "openFrame", "url": url, "width": w, "height": h, "dpr": dpr, "keep": true}));
+    let f = ws.wait_text("opened", Duration::from_secs(20))["frame"].as_u64().unwrap();
+    ws.wait_pixels(Duration::from_secs(30));
+    f
+}
+
+/// Waits for `kind`, acking pixels, and returns the first one (events of other kinds are skipped).
+fn event(ws: &mut Ws, kind: &str) -> Value {
+    ws.wait_text(kind, Duration::from_secs(15))
+}
+
+#[test]
+fn pairing_gives_a_page_a_token_for_its_origin_only() {
+    let (d, dir) = start();
+    let code = d.pairing_code();
+    assert_eq!(code.len(), 6);
+    let origin = "http://localhost:5733";
+    // A page without a token is told to pair and may do nothing else.
+    let mut ws = Ws::connect(d.port, "/ws", Some(origin)).unwrap();
+    ws.send(json!({"type": "hello"}));
+    ws.wait_text("needsPairing", Duration::from_secs(3));
+    ws.send(json!({"type": "pair", "code": "WRONG1", "reqId": 3}));
+    let f = ws.wait_text("pairFailed", Duration::from_secs(3));
+    assert_eq!(f["reqId"], 3);
+    assert!(f["message"].as_str().unwrap().contains("not right"));
+    ws.send(json!({"type": "openFrame", "url": "data:text/html,x"}));
+    assert!(matches!(ws.next(Duration::from_secs(3)), Some(In::Close(1008))), "an unpaired page cannot open frames");
+    // The right code (any case) pairs, and the code is single use.
+    let mut ws = Ws::connect(d.port, "/ws", Some(origin)).unwrap();
+    ws.send(json!({"type": "pair", "code": code.to_lowercase()}));
+    let p = ws.wait_text("paired", Duration::from_secs(3));
+    let token = p["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 32);
+    assert_ne!(d.pairing_code(), code);
+    ws.send(json!({"type": "ping"}));
+    ws.wait_text("pong", Duration::from_secs(3));
+    // The token works for that origin, over hello and over the URL, and survives in pairings.json (0600).
+    let mut ws = Ws::connect(d.port, "/ws", Some(origin)).unwrap();
+    ws.send(json!({"type": "hello", "token": token}));
+    ws.wait_text("welcome", Duration::from_secs(3));
+    Ws::connect(d.port, &format!("/ws?token={token}"), Some(origin)).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(dir.path.join("pairings.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    // Not for another origin, not for a non-browser client.
+    assert!(Ws::connect(d.port, &format!("/ws?token={token}"), Some("http://localhost:9999")).unwrap_err().contains("401"));
+    assert!(Ws::connect(d.port, &format!("/ws?token={token}"), None).unwrap_err().contains("401"));
+    let mut ws = Ws::connect(d.port, "/ws", Some("http://localhost:9999")).unwrap();
+    ws.send(json!({"type": "hello", "token": token}));
+    ws.wait_text("needsPairing", Duration::from_secs(3));
+    // An origin off the allowlist is refused before any of this.
+    assert!(Ws::connect(d.port, "/ws", Some("https://evil.example")).unwrap_err().contains("403"));
+    // Five wrong codes lock pairing and rotate the code.
+    let before = d.pairing_code();
+    let mut ws = Ws::connect(d.port, "/ws", Some(origin)).unwrap();
+    for _ in 0..5 {
+        ws.send(json!({"type": "pair", "code": "AAAAAA"}));
+        ws.wait_text("pairFailed", Duration::from_secs(3));
+    }
+    assert_ne!(d.pairing_code(), before);
+    ws.send(json!({"type": "pair", "code": d.pairing_code()}));
+    let f = ws.wait_text("pairFailed", Duration::from_secs(3));
+    assert!(f["retryInMs"].as_u64().unwrap() > 0, "locked: even the right code waits");
+    d.shutdown();
+}
+
+#[test]
+fn project_layers_inspect_select_and_events_reach_every_client() {
+    let (proj, page) = project();
+    let (d, _dir) = start();
+    let mut a = connect(&d);
+    let mut b = connect(&d);
+    a.send(json!({"type": "project.open", "path": proj.path, "devUrl": format!("http://127.0.0.1:{page}/"), "reqId": 1}));
+    let p = a.wait_text("project", Duration::from_secs(3));
+    assert_eq!(p["project"]["devUrl"], format!("http://127.0.0.1:{page}/"));
+    assert!(p["project"]["root"].as_str().unwrap().ends_with(proj.path.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(event(&mut b, "projectChanged")["project"]["devUrl"], p["project"]["devUrl"]);
+    a.send(json!({"type": "project.open", "path": "/nonexistent-studio-dir"}));
+    assert!(a.wait_text_or_error("error").contains("not a folder"));
+
+    let url = format!("http://127.0.0.1:{page}/");
+    let f1 = open_frame(&mut a, &url, 390, 844, 1);
+    let f2 = open_frame(&mut a, &url, 768, 600, 1);
+    // A second client learns of the frames (and the project) in its welcome and attaches to them.
+    let mut c = Ws::connect(d.port, "/ws?token=sekrit", None).unwrap();
+    c.send(json!({"type": "hello"}));
+    let w = c.wait_text("welcome", Duration::from_secs(3));
+    assert_eq!(w["frameInfos"].as_array().unwrap().len(), 2);
+    assert_eq!(w["frameInfos"][0]["cssWidth"], 390);
+    assert_eq!(w["project"]["devUrl"], url);
+    c.send(json!({"type": "subscribe", "frame": f2}));
+    c.wait_text("subscribed", Duration::from_secs(3));
+    assert_eq!(c.wait_pixels(Duration::from_secs(10)).0.frame as u64, f2);
+
+    a.send(json!({"type": "layers", "frame": f1, "reqId": 2}));
+    let l = a.wait_text("layersList", Duration::from_secs(10));
+    let tags: Vec<&str> = l["layers"].as_array().unwrap().iter().map(|x| x["tag"].as_str().unwrap()).collect();
+    assert!(tags.contains(&"body") && tags.iter().filter(|t| **t == "div").count() == 2, "{tags:?}");
+    let div_a = l["layers"].as_array().unwrap().iter().find(|x| x["id"] == "a").unwrap()["path"].clone();
+
+    a.send(json!({"type": "inspect", "frame": f1, "node": div_a, "reqId": 3}));
+    let i = a.wait_text("inspected", Duration::from_secs(10));
+    let ins = &i["inspection"];
+    assert_eq!((ins["tag"].as_str(), ins["id"].as_str()), (Some("div"), Some("a")));
+    assert_eq!(ins["boxes"]["border_box"]["w"], 100.0);
+    assert!(ins["computed"].as_array().unwrap().iter().any(|c| c["name"] == "background-color"));
+    let rule = ins["rules"].as_array().unwrap().iter().find(|r| r["selector"] == "#a").expect("the #a rule matched");
+    assert!(rule["declarations"].as_array().unwrap().iter().any(|d| d["name"] == "background" || d["name"] == "background-color"));
+    assert_eq!(rule["sheet"], "<style> #0", "an inline <style> has no file, so no line");
+    assert_eq!(i["target"]["id"], "a");
+
+    // hitTest, then select by pixel: the selection goes to every client with the element's box in every frame.
+    a.send(json!({"type": "hitTest", "frame": f1, "x": 50, "y": 50}));
+    assert_eq!(a.wait_text("hit", Duration::from_secs(10))["hit"]["id"], "a");
+    a.send(json!({"type": "select", "frame": f1, "x": 50.0, "y": 50.0, "reqId": 4}));
+    let sel = a.wait_text("selected", Duration::from_secs(10));
+    assert_eq!(sel["target"]["id"], "a");
+    assert_eq!(sel["rects"][f1.to_string()], json!([20.0, 20.0, 100.0, 60.0]));
+    assert_eq!(sel["rects"][f2.to_string()], json!([20.0, 20.0, 100.0, 60.0]));
+    let ev = event(&mut b, "selectionChanged");
+    assert_eq!(ev["path"], div_a);
+    assert_eq!(event(&mut c, "selectionChanged")["path"], div_a);
+    // A client connecting later is told the selection too, and select with a node and no pixel works.
+    a.send(json!({"type": "select", "frame": f1, "node": null}));
+    assert!(event(&mut b, "selectionChanged")["path"].is_null());
+    a.send(json!({"type": "select", "frame": f2, "node": div_a}));
+    assert_eq!(event(&mut b, "selectionChanged")["target"]["id"], "a");
+    d.shutdown();
+}
+
+#[test]
+fn edits_preview_on_every_frame_undo_and_save_to_the_source_file() {
+    let (proj, page) = project();
+    let (d, _dir) = start();
+    let mut a = connect(&d);
+    let mut b = connect(&d);
+    let url = format!("http://127.0.0.1:{page}/");
+    // Nothing to save before a project is open: said in plain words.
+    a.send(json!({"type": "commitEdits"}));
+    assert!(a.wait_text("committed", Duration::from_secs(5))["error"].as_str().unwrap().contains("Open a project"));
+    a.send(json!({"type": "project.open", "path": proj.path, "devUrl": url}));
+    a.wait_text("project", Duration::from_secs(3));
+    let f1 = open_frame(&mut a, &url, 400, 400, 1);
+    let f2 = open_frame(&mut a, &url, 500, 400, 1);
+    a.send(json!({"type": "select", "frame": f1, "x": 50.0, "y": 50.0}));
+    let target = a.wait_text("selected", Duration::from_secs(10))["target"].clone();
+    // Drain what b got so far, so its next events are the edit's.
+    while b.next(Duration::from_millis(300)).is_some() {}
+    a.send(json!({"type": "edit", "id": 11, "intents": [{"type": "set_style", "target": target, "property": "background-color", "value": "rgb(255, 0, 0)"}]}));
+    let done = a.wait_text("editDone", Duration::from_secs(10));
+    assert_eq!((done["canUndo"].as_bool(), done["canRedo"].as_bool(), done["pending"].as_u64()), (Some(true), Some(false), Some(1)));
+    let frames: Vec<u64> = done["frames"].as_array().unwrap().iter().map(|f| f[0].as_u64().unwrap()).collect();
+    assert!(frames.contains(&f1) && frames.contains(&f2), "preview on all frames: {done}");
+    let applied = b.wait_text("editApplied", Duration::from_secs(10));
+    assert_eq!((applied["kind"].as_str(), applied["id"].as_u64(), applied["pending"].as_u64()), (Some("edit"), Some(11), Some(1)));
+    // Both frames repaint, tagged with the edit.
+    let mut seen = std::collections::HashSet::new();
+    let t = Instant::now();
+    while seen.len() < 2 && t.elapsed() < Duration::from_secs(10) {
+        if let Some(In::Bin(m)) = a.next(Duration::from_millis(200)) {
+            a.ack(&m);
+            let (h, _) = proto::parse(&m).unwrap();
+            if h.tag == 11 {
+                seen.insert(h.frame);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 2, "an edit's pixels arrive for both frames");
+
+    a.send(json!({"type": "undo", "id": 12}));
+    a.wait_text("undone", Duration::from_secs(10));
+    let u = b.wait_text("editApplied", Duration::from_secs(10));
+    assert_eq!((u["kind"].as_str(), u["canUndo"].as_bool(), u["canRedo"].as_bool()), (Some("undo"), Some(false), Some(true)));
+    a.send(json!({"type": "redo", "id": 13}));
+    a.wait_text("redone", Duration::from_secs(10));
+    assert_eq!(b.wait_text("editApplied", Duration::from_secs(10))["kind"], "redo");
+
+    // Save to source: the file changes, minimally, and every client hears of it.
+    a.send(json!({"type": "commitEdits", "timeoutMs": 5000, "reqId": 9}));
+    let c = a.wait_text("committed", Duration::from_secs(30));
+    assert!(c["error"].is_null(), "{c}");
+    assert_eq!(c["written"], json!(["index.html"]), "{c}");
+    let now = std::fs::read_to_string(proj.path.join("index.html")).unwrap();
+    assert_ne!(now, PROJECT_HTML);
+    assert!(now.contains("rgb(255, 0, 0)") || now.contains("#ff0000") || now.contains("red"), "{now}");
+    let changed = now.lines().zip(PROJECT_HTML.lines()).filter(|(x, y)| x != y).count();
+    assert_eq!(changed, 1, "a one-line diff:\n{now}");
+    assert!(c["summary"].as_str().unwrap().starts_with("Saved to index.html"));
+    assert!(c["diffs"][0]["diff"].as_str().unwrap().contains("-#a"), "{c}");
+    assert_eq!(b.wait_text("hmrReloaded", Duration::from_secs(10))["source"], "commit");
+    d.shutdown();
+}
+
+#[test]
+fn frames_marked_keep_outlive_their_connection() {
+    let page = serve_page();
+    let (d, _dir) = start();
+    let url = format!("http://127.0.0.1:{page}/");
+    let mut a = connect(&d);
+    let kept = open_frame(&mut a, &url, 200, 200, 1);
+    a.send(json!({"type": "openFrame", "url": url, "width": 100, "height": 100, "dpr": 1}));
+    let temp = a.wait_text("opened", Duration::from_secs(20))["frame"].as_u64().unwrap();
+    drop(a);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut b = Ws::connect(d.port, "/ws?token=sekrit", None).unwrap();
+    b.send(json!({"type": "hello"}));
+    let w = b.wait_text("welcome", Duration::from_secs(3));
+    assert_eq!(w["frames"], json!([kept]), "the unkept frame {temp} died with its connection");
+    b.send(json!({"type": "subscribe", "frame": kept}));
+    b.wait_text("subscribed", Duration::from_secs(3));
+    let (h, _, _) = b.wait_pixels(Duration::from_secs(10));
+    assert_eq!(h.frame as u64, kept);
+    b.send(json!({"type": "navigate", "url": url}));
+    b.wait_text("navigated", Duration::from_secs(3));
+    d.shutdown();
+}
+
+#[test]
+fn default_encoding_is_rle_at_dpr_two_and_raw_for_small_tiles_at_one() {
+    let page = serve_page();
+    let (d, _dir) = start();
+    let url = format!("http://127.0.0.1:{page}/");
+    let mut ws = connect(&d);
+    ws.send(json!({"type": "config", "tile": 16}));
+    ws.wait_text("configured", Duration::from_secs(3));
+    // dpr 2: every tile is rle, however small.
+    ws.send(json!({"type": "openFrame", "url": url, "width": 100, "height": 100, "dpr": 2}));
+    ws.wait_text("opened", Duration::from_secs(20));
+    let encs = |ws: &mut Ws| loop {
+        if let Some(In::Bin(b)) = ws.next(Duration::from_millis(500)) {
+            ws.ack(&b);
+            let (_, tiles) = proto::parse(&b).unwrap();
+            return tiles.iter().map(|t| t.enc).collect::<Vec<_>>();
+        }
+    };
+    assert!(encs(&mut ws).iter().all(|e| *e == Encoding::Rle));
+    // dpr 1 with 16 px tiles: raw.
+    ws.send(json!({"type": "openFrame", "url": url, "width": 100, "height": 100, "dpr": 1}));
+    ws.wait_text("opened", Duration::from_secs(20));
+    loop {
+        let e = encs(&mut ws);
+        if e.iter().all(|e| *e == Encoding::Raw) {
+            break;
+        }
+    }
     d.shutdown();
 }

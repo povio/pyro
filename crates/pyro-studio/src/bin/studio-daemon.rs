@@ -1,4 +1,5 @@
-//! `studio-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding raw|rle|png|deflate]`
+//! `studio-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
+//!   [--dev-token T] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL]`
 //! Serves Pyro Studio's frames to a browser canvas over a loopback WebSocket.
 
 #[cfg(not(unix))]
@@ -11,6 +12,7 @@ fn main() {
     use pyro_studio::daemon::proto::Encoding;
     use pyro_studio::daemon::server::{Config, Daemon};
     let mut cfg = Config::default();
+    cfg.print_pairing = true;
     cfg.data_dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".pyro-studio")).unwrap_or_else(|| ".".into());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -19,7 +21,23 @@ fn main() {
             "--port" => cfg.port = val("--port").parse().expect("port"),
             "--data-dir" => cfg.data_dir = val("--data-dir").into(),
             "--max-unacked" => cfg.max_unacked = val("--max-unacked").parse().expect("n"),
-            "--encoding" => cfg.encoding = Encoding::from_name(&val("--encoding")).expect("encoding: raw|rle|png|deflate"),
+            "--encoding" => match val("--encoding").as_str() {
+                "auto" => cfg.auto_encoding = true,
+                other => {
+                    cfg.encoding = Encoding::from_name(other).expect("encoding: auto|raw|rle|png|deflate");
+                    cfg.auto_encoding = false;
+                }
+            },
+            "--dev-token" => cfg.token = Some(val("--dev-token")),
+            "--allow-origin" => cfg.allow_origins.push(val("--allow-origin")),
+            "--project" => {
+                let p = val("--project").into();
+                cfg.project = Some((p, cfg.project.take().and_then(|x| x.1)));
+            }
+            "--dev-url" => {
+                let u = val("--dev-url");
+                cfg.project = Some((cfg.project.take().map(|x| x.0).unwrap_or_default(), Some(u)));
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);

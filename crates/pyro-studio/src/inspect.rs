@@ -49,7 +49,7 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
     pub path: Vec<u32>,
     pub depth: u32,
@@ -62,7 +62,7 @@ pub struct Layer {
     pub children: u32,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Sides {
     pub top: f64,
     pub right: f64,
@@ -70,7 +70,7 @@ pub struct Sides {
     pub left: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BoxModel {
     /// Each box's rectangle, viewport CSS px: the margin box is the outermost.
     pub margin_box: Rect,
@@ -82,14 +82,14 @@ pub struct BoxModel {
     pub padding: Sides,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Computed {
     pub group: String,
     pub name: String,
     pub value: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Declaration {
     pub name: String,
     pub value: String,
@@ -100,7 +100,7 @@ pub struct Declaration {
     pub overridden: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rule {
     /// The selector of the rule that matched (one of a list), or `element.style`.
     pub selector: String,
@@ -133,7 +133,7 @@ pub struct Source {
     pub inferred: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ComponentInfo {
     /// Nearest first: `Button`, `Toolbar`, `App`.
     pub chain: Vec<String>,
@@ -149,7 +149,7 @@ pub struct ComponentInfo {
     pub source_note: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Inspection {
     pub tag: String,
     pub id: String,

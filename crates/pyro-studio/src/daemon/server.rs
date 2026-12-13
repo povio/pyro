@@ -4,7 +4,8 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -26,13 +27,21 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub max_unacked: u32,
     pub encoding: Encoding,
-    /// A fixed token (tests); otherwise a random one.
+    /// A fixed token (tests, `--dev-token`); otherwise a random one.
     pub token: Option<String>,
+    /// Pick the encoding per message (rle at dpr >= 2 or for big tiles, raw below) until a client asks for one.
+    pub auto_encoding: bool,
+    /// WebSocket/CORS origins allowed besides `t3code://app` and loopback (`--allow-origin`).
+    pub allow_origins: Vec<String>,
+    /// Print the pairing code (and every new one) on stdout.
+    pub print_pairing: bool,
+    /// Project folder and dev-server URL to start with (`--project`, `--dev-url`).
+    pub project: Option<(PathBuf, Option<String>)>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None }
+        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None }
     }
 }
 
@@ -45,6 +54,62 @@ struct Inner {
     stop: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     live: Mutex<Vec<FrameId>>,
+    infos: Mutex<HashMap<FrameId, FrameInfo>>,
+    project: Mutex<Option<Project>>,
+    selection: Mutex<Option<Vec<u32>>>,
+    pairing: Mutex<Pairing>,
+    /// When the last edit, undo or redo ran: a change of a page's generation soon after is ours.
+    last_edit: Mutex<Instant>,
+    committing: AtomicBool,
+    next_conn: AtomicU64,
+}
+
+#[derive(Clone, Debug)]
+struct FrameInfo {
+    url: String,
+    width: u32,
+    height: u32,
+    dpr: f64,
+    mobile: bool,
+    /// Survives its connection (the Design page re-attaches after a reload).
+    keep: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Project {
+    root: PathBuf,
+    dev_url: Option<String>,
+}
+
+/// Pairing: a short code the daemon prints, typed once per origin into the page, which gets a token
+/// for that origin back. Five wrong codes lock pairing for 30 s and rotate the code.
+struct Pairing {
+    code: String,
+    fails: u32,
+    locked_until: Option<Instant>,
+    /// origin -> token; kept in `<data-dir>/pairings.json` (0600).
+    tokens: HashMap<String, String>,
+}
+
+const PAIR_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+fn random_code() -> String {
+    let mut b = [0u8; 6];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| PAIR_ALPHABET[*x as usize % PAIR_ALPHABET.len()] as char).collect()
+}
+
+fn load_pairings(dir: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(dir.join("pairings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_pairings(dir: &Path, tokens: &HashMap<String, String>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(dir.join("pairings.json")) {
+        let _ = f.write_all(serde_json::to_string(tokens).unwrap_or_default().as_bytes());
+    }
 }
 
 pub struct Daemon {
@@ -67,6 +132,11 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 impl Daemon {
+    /// The pairing code a page types in once (tests and the binary print it).
+    pub fn pairing_code(&self) -> String {
+        self.inner.pairing.lock().unwrap_or_else(|e| e.into_inner()).code.clone()
+    }
+
     pub fn start(cfg: Config) -> Result<Daemon, String> {
         let listener = TcpListener::bind(("127.0.0.1", cfg.port)).map_err(|e| format!("bind 127.0.0.1:{}: {e}", cfg.port))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -82,8 +152,26 @@ impl Daemon {
             stop: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             live: Mutex::new(Vec::new()),
+            infos: Mutex::new(HashMap::new()),
+            project: Mutex::new(cfg.project.as_ref().and_then(|(p, u)| p.canonicalize().ok().map(|root| Project { root, dev_url: u.clone() }))),
+            selection: Mutex::new(None),
+            pairing: Mutex::new(Pairing { code: random_code(), fails: 0, locked_until: None, tokens: HashMap::new() }),
+            last_edit: Mutex::new(Instant::now() - Duration::from_secs(60)),
+            committing: AtomicBool::new(false),
+            next_conn: AtomicU64::new(1),
         });
         write_daemon_json(&cfg.data_dir, port, &token)?;
+        {
+            let mut p = inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
+            p.tokens = load_pairings(&cfg.data_dir);
+            if cfg.print_pairing {
+                println!("studio-daemon pairing code {}", p.code);
+            }
+        }
+        let i3 = inner.clone();
+        if let Ok(h) = std::thread::Builder::new().name("studio-daemon-monitor".into()).spawn(move || monitor_loop(i3)) {
+            inner.threads.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        }
         let i2 = inner.clone();
         let accept = std::thread::Builder::new()
             .name("studio-daemon-accept".into())
@@ -145,7 +233,11 @@ fn accept_loop(listener: TcpListener, inner: Arc<Inner>) {
 
 /// `t3code://app` and the loopback origins (any port, http or https).
 pub fn origin_allowed(origin: &str) -> bool {
-    if origin == "t3code://app" {
+    origin_allowed_in(origin, &[])
+}
+
+pub fn origin_allowed_in(origin: &str, extra: &[String]) -> bool {
+    if origin == "t3code://app" || extra.iter().any(|e| e == origin) {
         return true;
     }
     let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else { return false };
@@ -200,7 +292,7 @@ fn serve(mut stream: TcpStream, inner: Arc<Inner>) {
     };
     let origin = head.header("origin");
     if let Some(o) = origin {
-        if !origin_allowed(o) {
+        if !origin_allowed_in(o, &inner.cfg.allow_origins) {
             return respond(&mut stream, "403 Forbidden", "text/plain", "", b"origin not allowed\n");
         }
     }
@@ -220,12 +312,12 @@ fn serve(mut stream: TcpStream, inner: Arc<Inner>) {
     }
     let upgrade = head.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     if path_only == "/health" && !upgrade && head.method == "GET" {
-        let body = json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL}).to_string();
+        let body = json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL, "auth": "pairing"}).to_string();
         return respond(&mut stream, "200 OK", "application/json", &cors_h, body.as_bytes());
     }
     if path_only == "/ws" && upgrade {
         let query_token = query_param(&head.path, "token");
-        if query_token.is_some_and(|t| !ct_eq(t, &inner.token)) {
+        if query_token.is_some_and(|t| !token_ok(&inner, origin, t)) {
             return respond(&mut stream, "401 Unauthorized", "text/plain", "", b"bad token\n");
         }
         // `route` refuses an Origin (browsers send one); the allowlist above already decided.
@@ -238,7 +330,7 @@ fn serve(mut stream: TcpStream, inner: Arc<Inner>) {
                 if stream.write_all(&bytes).is_err() {
                     return;
                 }
-                ws_session(stream, inner, buf[used..].to_vec(), query_token.is_some());
+                ws_session(stream, inner, buf[used..].to_vec(), query_token.is_some(), origin.map(str::to_string));
             }
             Routed::Response(b) => {
                 let _ = stream.write_all(&b);
@@ -247,6 +339,48 @@ fn serve(mut stream: TcpStream, inner: Arc<Inner>) {
         return;
     }
     respond(&mut stream, "404 Not Found", "text/plain", &cors_h, b"not found\n");
+}
+
+/// The daemon's own token (daemon.json), or the token paired for exactly this origin.
+fn token_ok(inner: &Inner, origin: Option<&str>, token: &str) -> bool {
+    if ct_eq(token, &inner.token) {
+        return true;
+    }
+    let p = inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
+    origin.and_then(|o| p.tokens.get(o)).is_some_and(|t| ct_eq(token, t))
+}
+
+/// A `pair {code}` request: the new token for `origin`, or why not.
+fn try_pair(inner: &Inner, origin: &str, code: &str) -> Result<String, (String, u64)> {
+    let mut p = inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = p.locked_until {
+        if Instant::now() < t {
+            return Err(("Too many wrong codes. Wait a moment and try again.".into(), (t - Instant::now()).as_millis() as u64));
+        }
+        p.locked_until = None;
+    }
+    if ct_eq(&code.trim().to_ascii_uppercase(), &p.code) {
+        let token = random_token();
+        p.tokens.insert(origin.to_string(), token.clone());
+        p.code = random_code();
+        p.fails = 0;
+        save_pairings(&inner.cfg.data_dir, &p.tokens);
+        if inner.cfg.print_pairing {
+            println!("studio-daemon paired {origin}; next pairing code {}", p.code);
+        }
+        return Ok(token);
+    }
+    p.fails += 1;
+    if p.fails >= 5 {
+        p.fails = 0;
+        p.code = random_code();
+        p.locked_until = Some(Instant::now() + Duration::from_secs(30));
+        if inner.cfg.print_pairing {
+            println!("studio-daemon pairing locked after 5 wrong codes; new code {}", p.code);
+        }
+        return Err(("Too many wrong codes. Wait a moment and try again.".into(), 30_000));
+    }
+    Err(("That code is not right. Check the one the service printed.".into(), 0))
 }
 
 fn close_frame(code: u16, reason: &str) -> Vec<u8> {
@@ -258,8 +392,14 @@ fn close_frame(code: u16, reason: &str) -> Vec<u8> {
     v
 }
 
-fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: bool) {
+fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: bool, origin: Option<String>) {
     let conn = Conn::new(inner.cfg.encoding, inner.cfg.max_unacked);
+    {
+        let mut st = conn.lock();
+        st.auto = inner.cfg.auto_encoding;
+        st.authed = authed;
+    }
+    let conn_id = inner.next_conn.fetch_add(1, Ordering::Relaxed);
     inner.hub.attach(&conn);
     let Ok(write_half) = stream.try_clone() else { return };
     let w_conn = conn.clone();
@@ -280,8 +420,24 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
                     };
                     let kind = v["type"].as_str().unwrap_or("");
                     if !authed {
-                        if kind == "hello" && v["token"].as_str().is_some_and(|t| ct_eq(t, &inner.token)) {
+                        if kind == "hello" && v["token"].as_str().is_some_and(|t| token_ok(&inner, origin.as_deref(), t)) {
                             authed = true;
+                            conn.lock().authed = true;
+                        } else if origin.is_some() && (kind == "hello" || kind == "pair") {
+                            // A page: it may pair. Anything else from it is refused below.
+                            if kind == "pair" {
+                                match try_pair(&inner, origin.as_deref().unwrap_or(""), v["code"].as_str().unwrap_or("")) {
+                                    Ok(token) => {
+                                        authed = true;
+                                        conn.lock().authed = true;
+                                        reply(&conn, &v, json!({"type": "paired", "token": token}));
+                                    }
+                                    Err((message, retry)) => reply(&conn, &v, json!({"type": "pairFailed", "message": message, "retryInMs": retry})),
+                                }
+                            } else {
+                                reply(&conn, &v, json!({"type": "needsPairing"}));
+                            }
+                            continue;
                         } else {
                             conn.lock().ctrl.push(close_frame(1008, "unauthorized"));
                             conn.cv.notify_all();
@@ -289,7 +445,7 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
                             break 'outer;
                         }
                     }
-                    handle(&inner, &conn, &v, &mut mine);
+                    handle(&inner, &conn, &v, &mut mine, conn_id);
                 }
                 Ok(Some(Message::Binary(_))) => conn.send_text(&json!({"type": "error", "message": "binary messages are not accepted"}).to_string()),
                 Ok(Some(Message::Ping(p))) => {
@@ -330,6 +486,7 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
 fn close_one(inner: &Inner, frame: FrameId) {
     inner.engine.close(frame);
     inner.hub.forget(frame);
+    inner.infos.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);
     let mut live = inner.live.lock().unwrap_or_else(|e| e.into_inner());
     live.retain(|f| *f != frame);
     inner.session.lock().unwrap_or_else(|e| e.into_inner()).set_frames(live.clone());
@@ -393,13 +550,16 @@ fn mark_next(conn: &Conn, frames: &[FrameId], tag: u32) {
     }
 }
 
-fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameId>) {
+fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameId>, conn_id: u64) {
     let kind = v["type"].as_str().unwrap_or("");
     match kind {
         "hello" | "config" => {
             let mut s = conn.lock();
             if let Some(e) = v["encoding"].as_str().and_then(Encoding::from_name) {
                 s.encoding = e;
+                s.auto = false;
+            } else if v["encoding"].as_str() == Some("auto") {
+                s.auto = true;
             }
             if let Some(n) = v["maxUnacked"].as_u64() {
                 s.max_unacked = (n as u32).clamp(1, 64);
@@ -408,8 +568,10 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 s.tile = n as u32;
             }
             let body = json!({"type": if kind == "hello" { "welcome" } else { "configured" }, "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION"),
-                "encoding": format!("{:?}", s.encoding).to_lowercase(), "maxUnacked": s.max_unacked, "tile": s.tile,
-                "frames": inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone()});
+                "encoding": if s.auto { "auto".to_string() } else { format!("{:?}", s.encoding).to_lowercase() }, "maxUnacked": s.max_unacked, "tile": s.tile,
+                "frames": inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                "frameInfos": frame_infos(inner), "project": project_json(inner), "connId": conn_id,
+                "selection": selection_json(inner), "canUndo": inner.session.lock().unwrap_or_else(|e| e.into_inner()).can_undo(), "canRedo": inner.session.lock().unwrap_or_else(|e| e.into_inner()).can_redo()});
             drop(s);
             reply(conn, v, body);
         }
@@ -419,7 +581,12 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let Some(url) = v["url"].as_str() else { return fail(conn, v, "url required") };
             match inner.engine.open(FrameSpec { url: url.to_string(), width: w, height: h, scale: dpr, mobile: v["mobile"].as_bool().unwrap_or(false) }) {
                 Ok(id) => {
-                    mine.push(id);
+                    let keep = v["keep"].as_bool().unwrap_or(false);
+                    if !keep {
+                        mine.push(id);
+                    }
+                    inner.hub.dprs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, dpr);
+                    inner.infos.lock().unwrap_or_else(|e| e.into_inner()).insert(id, FrameInfo { url: url.to_string(), width: w, height: h, dpr, mobile: v["mobile"].as_bool().unwrap_or(false), keep });
                     {
                         let mut live = inner.live.lock().unwrap_or_else(|e| e.into_inner());
                         live.push(id);
@@ -443,6 +610,10 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 let (w, h) = (v["width"].as_u64().unwrap_or(1280) as u32, v["height"].as_u64().unwrap_or(900) as u32);
                 let dpr = v["dpr"].as_f64().unwrap_or(1.0);
                 inner.engine.resize(f, w, h, dpr);
+                inner.hub.dprs.lock().unwrap_or_else(|e| e.into_inner()).insert(f, dpr);
+                if let Some(i) = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&f) {
+                    (i.width, i.height, i.dpr) = (w, h, dpr);
+                }
                 reply(conn, v, json!({"type": "resized", "frame": f, "width": (f64::from(w) * dpr).round() as u32, "height": (f64::from(h) * dpr).round() as u32}));
             }
         }
@@ -484,16 +655,137 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         }
         "inspect" => {
             let Some(f) = frame_of(v) else { return };
-            let path: Vec<u32> = v["path"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
+            let path = node_of(v);
             let t = Instant::now();
             match crate::inspect::inspect(&inner.engine, f, &path) {
                 Ok(i) => {
-                    let dbg = format!("{:?}", i.boxes);
-                    reply(conn, v, json!({"type": "inspected", "frame": f, "us": t.elapsed().as_micros() as u64, "tag": i.tag, "id": i.id, "classes": i.classes,
-                        "boxes": dbg, "computed": i.computed.len(), "rules": i.rules.len(), "scroll": [i.scroll.0, i.scroll.1]}));
+                    let target = Target::locate(&inner.engine, f, &path, i.component.source.clone()).ok();
+                    reply(conn, v, json!({"type": "inspected", "frame": f, "us": t.elapsed().as_micros() as u64, "node": path, "inspection": i, "target": target}));
                 }
                 Err(e) => fail(conn, v, &e),
             }
+        }
+        "layers" => {
+            let Some(f) = frame_of(v) else { return };
+            match crate::inspect::layers(&inner.engine, f) {
+                Ok(l) => reply(conn, v, json!({"type": "layersList", "frame": f, "layers": l, "generation": inner.engine.generation(f)})),
+                Err(e) => fail(conn, v, &e),
+            }
+        }
+        "select" => {
+            let Some(f) = frame_of(v) else { return };
+            let path: Option<Vec<u32>> = if v["node"].is_null() && v.get("x").is_none() {
+                None
+            } else if let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64()) {
+                match inner.engine.hit_test(f, x, y) {
+                    Some(h) => Some(h.path),
+                    None => None,
+                }
+            } else {
+                Some(node_of(v))
+            };
+            *inner.selection.lock().unwrap_or_else(|e| e.into_inner()) = path.clone();
+            let body = selection_json(inner);
+            let mut ev = json!({"type": "selectionChanged", "by": conn_id, "frame": f});
+            if let (Some(o), Some(sel)) = (ev.as_object_mut(), body.as_object()) {
+                for (k, x) in sel {
+                    o.insert(k.clone(), x.clone());
+                }
+            }
+            inner.hub.broadcast(&ev.to_string());
+            let mut r = ev;
+            r["type"] = json!("selected");
+            reply(conn, v, r);
+        }
+        "navigate" => {
+            let Some(url) = v["url"].as_str() else { return fail(conn, v, "url required") };
+            let frames = match frame_of(v) {
+                Some(f) => vec![f],
+                None => inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            };
+            for f in &frames {
+                inner.engine.navigate(*f, url.to_string());
+                if let Some(i) = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(f) {
+                    i.url = url.to_string();
+                }
+            }
+            reply(conn, v, json!({"type": "navigated", "frames": frames, "url": url}));
+        }
+        "subscribe" => {
+            let Some(f) = frame_of(v) else { return };
+            if inner.live.lock().unwrap_or_else(|e| e.into_inner()).contains(&f) {
+                inner.hub.subscribe(conn, f);
+                reply(conn, v, json!({"type": "subscribed", "frame": f}));
+            } else {
+                fail(conn, v, "no such frame");
+            }
+        }
+        "project.open" => {
+            let Some(path) = v["path"].as_str() else { return fail(conn, v, "path required") };
+            let root = match std::path::Path::new(path).canonicalize() {
+                Ok(r) if r.is_dir() => r,
+                _ => return fail(conn, v, &format!("{path} is not a folder")),
+            };
+            *inner.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(Project { root, dev_url: v["devUrl"].as_str().map(str::to_string) });
+            let body = json!({"type": "project", "project": project_json(inner)});
+            inner.hub.broadcast(&json!({"type": "projectChanged", "project": project_json(inner)}).to_string());
+            reply(conn, v, body);
+        }
+        "project.get" => reply(conn, v, json!({"type": "project", "project": project_json(inner)})),
+        "undo" | "redo" => {
+            let tag = v["id"].as_u64().unwrap_or(0) as u32;
+            let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            mark_next(conn, &frames, tag);
+            *inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            let r = {
+                let mut s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+                if kind == "undo" { s.undo(&inner.engine) } else { s.redo(&inner.engine) }
+            };
+            match r {
+                Ok(rep) => {
+                    let (can_undo, can_redo, pending) = session_state(inner);
+                    let done = json!({"type": if kind == "undo" { "undone" } else { "redone" }, "id": tag, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>()});
+                    reply(conn, v, done);
+                    inner.hub.broadcast(&json!({"type": "editApplied", "kind": kind, "by": conn_id, "id": tag, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "selection": selection_json(inner)}).to_string());
+                }
+                Err(e) => fail(conn, v, &e),
+            }
+        }
+        "commitEdits" => {
+            let Some(root) = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.root.clone()) else {
+                return reply(conn, v, json!({"type": "committed", "written": [], "refusals": [], "error": "Open a project first, so Studio knows where its source files are."}));
+            };
+            if inner.committing.swap(true, Ordering::SeqCst) {
+                return fail(conn, v, "A save is already running.");
+            }
+            let (inner2, conn2, v2) = (inner.clone(), conn.clone(), v.clone());
+            let timeout = Duration::from_millis(v["timeoutMs"].as_u64().unwrap_or(8000));
+            let _ = std::thread::Builder::new().name("studio-daemon-commit".into()).spawn(move || {
+                let out = crate::writeback::roundtrip::apply(&inner2.session, &inner2.engine, &root, &crate::writeback::Options::default(), timeout);
+                inner2.committing.store(false, Ordering::SeqCst);
+                *inner2.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                let rel = |p: &std::path::Path| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().into_owned();
+                let (can_undo, can_redo, pending) = session_state(&inner2);
+                let refusals: Vec<Value> = out.plan.refusals.iter().map(|r| json!({"change": r.change, "kind": r.kind, "reason": r.reason, "at": r.at})).collect();
+                let diffs: Vec<Value> = out.plan.preview().iter().map(|d| json!({"file": rel(&d.file), "diff": d.diff})).collect();
+                let written: Vec<String> = out.written.iter().map(|p| rel(p)).collect();
+                let summary = if let Some(e) = &out.error {
+                    format!("Nothing was saved: {e}")
+                } else if written.is_empty() {
+                    match out.plan.refusals.first() {
+                        Some(r) => format!("Nothing was saved. {}", r.reason),
+                        None => "There is nothing to save.".to_string(),
+                    }
+                } else {
+                    format!("Saved to {}.", written.join(", "))
+                };
+                reply(&conn2, &v2, json!({"type": "committed", "written": written, "refusals": refusals, "diffs": diffs, "notes": out.plan.notes.iter().map(|n| json!({"change": n.change, "text": n.text, "at": n.at})).collect::<Vec<_>>(),
+                    "formatter": out.format.tool, "formatError": out.format.error, "hmr": out.hmr, "kept": out.kept, "error": out.error, "summary": summary, "canUndo": can_undo, "canRedo": can_redo, "pending": pending}));
+                inner2.hub.broadcast(&json!({"type": "editApplied", "kind": "commit", "by": conn_id, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "selection": selection_json(&inner2)}).to_string());
+                if !out.written.is_empty() {
+                    inner2.hub.broadcast(&json!({"type": "hmrReloaded", "frames": inner2.live.lock().unwrap_or_else(|e| e.into_inner()).clone(), "hmr": out.hmr, "source": "commit"}).to_string());
+                }
+            });
         }
         "edit" => {
             let tag = v["id"].as_u64().unwrap_or(0) as u32;
@@ -504,10 +796,16 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
             mark_next(conn, &frames, tag);
             let t = Instant::now();
+            *inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let r = inner.session.lock().unwrap_or_else(|e| e.into_inner()).apply(&inner.engine, intents, v["coalesce"].as_bool().unwrap_or(false));
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             match r {
-                Ok(rep) => reply(conn, v, json!({"type": "editDone", "id": tag, "ms": ms, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>(), "skipped": rep.skipped.iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()})),
+                Ok(rep) => {
+                    let (can_undo, can_redo, pending) = session_state(inner);
+                    reply(conn, v, json!({"type": "editDone", "id": tag, "ms": ms, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>(), "skipped": rep.skipped.iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()}));
+                    // Everyone else's panels follow; the sender has its own reply.
+                    inner.hub.broadcast(&json!({"type": "editApplied", "kind": "edit", "by": conn_id, "id": tag, "intents": v["intents"], "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "selection": selection_json(inner)}).to_string());
+                }
                 Err(e) => fail(conn, v, &e),
             }
         }
@@ -525,5 +823,95 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         }
         "ping" => reply(conn, v, json!({"type": "pong"})),
         other => fail(conn, v, &format!("unknown message type {other:?}")),
+    }
+}
+
+fn node_of(v: &Value) -> Vec<u32> {
+    let a = if v["node"].is_array() { &v["node"] } else { &v["path"] };
+    a.as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default()
+}
+
+fn session_state(inner: &Inner) -> (bool, bool, usize) {
+    let s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+    (s.can_undo(), s.can_redo(), s.pending().len())
+}
+
+fn project_json(inner: &Inner) -> Value {
+    match inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(p) => json!({"root": p.root, "devUrl": p.dev_url}),
+        None => Value::Null,
+    }
+}
+
+fn frame_infos(inner: &Inner) -> Vec<Value> {
+    let live = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let infos = inner.infos.lock().unwrap_or_else(|e| e.into_inner());
+    live.iter()
+        .filter_map(|f| infos.get(f).map(|i| json!({"frame": f, "url": i.url, "cssWidth": i.width, "cssHeight": i.height, "dpr": i.dpr, "mobile": i.mobile, "width": (f64::from(i.width) * i.dpr).round() as u32, "height": (f64::from(i.height) * i.dpr).round() as u32, "keep": i.keep})))
+        .collect()
+}
+
+/// The selection as clients draw it: the path, the target of an edit, where the element is in
+/// every frame (CSS px `[x, y, w, h]` of that frame's viewport), and what the inspector says of it.
+fn selection_json(inner: &Inner) -> Value {
+    let Some(path) = inner.selection.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return json!({"path": null}) };
+    let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut rects = serde_json::Map::new();
+    for f in &frames {
+        if let Some(r) = inner.engine.rect(*f, path.clone()) {
+            rects.insert(f.to_string(), json!([r.0, r.1, r.2, r.3]));
+        }
+    }
+    let target = frames.first().and_then(|f| {
+        let src = crate::inspect::inspect(&inner.engine, *f, &path).ok().and_then(|i| i.component.source);
+        Target::locate(&inner.engine, *f, &path, src).ok()
+    });
+    if target.is_none() {
+        return json!({"path": null});
+    }
+    json!({"path": path, "target": target, "rects": rects})
+}
+
+/// Watches the pages: a change of a frame's generation that no edit of ours explains is the dev
+/// server's HMR (or a reload); clients are told so they refetch layers and the selection.
+fn monitor_loop(inner: Arc<Inner>) {
+    let mut last: HashMap<FrameId, u64> = HashMap::new();
+    while !inner.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(250));
+        if inner.committing.load(Ordering::SeqCst) {
+            continue;
+        }
+        let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        last.retain(|f, _| frames.contains(f));
+        let mut changed = Vec::new();
+        for f in frames {
+            let Some(g) = inner.engine.generation(f) else { continue };
+            if last.insert(f, g).is_some_and(|old| old != g) {
+                changed.push(f);
+            }
+        }
+        if changed.is_empty() || inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()).elapsed() < Duration::from_millis(900) {
+            continue;
+        }
+        let hub = inner.hub.clone();
+        hub.broadcast(&json!({"type": "hmrReloaded", "frames": changed, "source": "page"}).to_string());
+        for f in &changed {
+            hub.broadcast(&json!({"type": "layersChanged", "frame": f}).to_string());
+        }
+        // The selected element may have moved or gone.
+        let had = inner.selection.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if had {
+            let sel = selection_json(&inner);
+            if sel["path"].is_null() {
+                *inner.selection.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            let mut ev = json!({"type": "selectionChanged", "by": 0, "refreshed": true});
+            if let (Some(o), Some(b)) = (ev.as_object_mut(), sel.as_object()) {
+                for (k, x) in b {
+                    o.insert(k.clone(), x.clone());
+                }
+            }
+            hub.broadcast(&ev.to_string());
+        }
     }
 }

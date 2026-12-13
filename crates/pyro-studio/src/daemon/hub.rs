@@ -48,6 +48,12 @@ pub struct ConnState {
     pub max_unacked: u32,
     /// 0: one tile per message; else the largest tile edge in device px.
     pub tile: u32,
+    /// Pick the encoding per message (`pick_encoding`) instead of using `encoding`.
+    pub auto: bool,
+    /// Set once the connection proved itself; events go to authed connections only.
+    pub authed: bool,
+    /// The frame served last: the next job starts after it, so no frame starves another.
+    pub last_served: Option<FrameId>,
     pub bytes: u64,
     pub msgs: u64,
     pub encode_us: u64,
@@ -62,7 +68,7 @@ pub struct Conn {
 
 impl Conn {
     pub fn new(encoding: Encoding, max_unacked: u32) -> Arc<Conn> {
-        Arc::new(Conn { state: Mutex::new(ConnState { subs: HashMap::new(), ctrl: Vec::new(), closed: false, encoding, max_unacked, tile: 0, bytes: 0, msgs: 0, encode_us: 0, write_us: 0, max_write_us: 0 }), cv: Condvar::new() })
+        Arc::new(Conn { state: Mutex::new(ConnState { subs: HashMap::new(), ctrl: Vec::new(), closed: false, encoding, max_unacked, tile: 0, auto: false, authed: false, last_served: None, bytes: 0, msgs: 0, encode_us: 0, write_us: 0, max_write_us: 0 }), cv: Condvar::new() })
     }
 
     pub fn lock(&self) -> std::sync::MutexGuard<'_, ConnState> {
@@ -115,6 +121,13 @@ impl Conn {
         let (enc, tile) = (s.encoding, s.tile);
         let mut ids: Vec<FrameId> = s.subs.keys().copied().collect();
         ids.sort_unstable();
+        // Round robin: start after the frame served last, so a frame that is always dirty (a
+        // video, an animation) cannot starve the ones with a higher id.
+        if let Some(last) = s.last_served {
+            let k = ids.iter().position(|i| *i > last).unwrap_or(0);
+            ids.rotate_left(k);
+        }
+        let auto = s.auto;
         for id in ids {
             let sub = s.subs.get_mut(&id)?;
             if !sub.pending.is_empty() && sub.unacked < max {
@@ -130,11 +143,13 @@ impl Conn {
                         sub.seq
                     },
                     enc,
+                    auto,
                     tile,
                 };
                 sub.unacked += 1;
                 sub.sent += 1;
                 sub.max_unacked_seen = sub.max_unacked_seen.max(sub.unacked);
+                s.last_served = Some(id);
                 return Some(job);
             }
         }
@@ -167,11 +182,28 @@ pub struct Job {
     pub recv_to_sink_us: u32,
     pub seq: u32,
     pub enc: Encoding,
+    /// Choose per message with [`pick_encoding`]; `enc` is then ignored.
+    pub auto: bool,
     pub tile: u32,
+}
+
+/// Tiles of at least this many device pixels are worth the run-length encoder's time.
+pub const RLE_MIN_AREA: u32 = 64 * 64;
+
+/// The default encoding: run-length at dpr 2 and up (the pixels are four times as many and mostly
+/// flat) and for big tiles, raw below (copying beats encoding there).
+pub fn pick_encoding(dpr: f64, tile_w: u32, tile_h: u32) -> Encoding {
+    if dpr >= 2.0 || tile_w * tile_h >= RLE_MIN_AREA {
+        Encoding::Rle
+    } else {
+        Encoding::Raw
+    }
 }
 
 #[derive(Default)]
 pub struct Hub {
+    /// Device pixel ratio per frame (the encoding choice needs it).
+    pub dprs: Mutex<HashMap<FrameId, f64>>,
     pub frames: Mutex<HashMap<FrameId, Shadow>>,
     conns: Mutex<Vec<Weak<Conn>>>,
     pub updates: AtomicU64,
@@ -199,6 +231,15 @@ impl Hub {
         }
     }
 
+    /// Sends a text message to every authenticated connection (events).
+    pub fn broadcast(&self, text: &str) {
+        self.each(|c| {
+            if c.lock().authed {
+                c.send_text(text);
+            }
+        });
+    }
+
     /// Subscribes `conn` to `frame`; the whole frame is pending when a picture exists already.
     pub fn subscribe(&self, conn: &Arc<Conn>, frame: FrameId) {
         let size = self.frames.lock().unwrap_or_else(|e| e.into_inner()).get(&frame).map(|s| (s.w, s.h));
@@ -214,6 +255,7 @@ impl Hub {
 
     pub fn forget(&self, frame: FrameId) {
         self.frames.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);
+        self.dprs.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);
         self.each(|c| {
             c.lock().subs.remove(&frame);
         });
@@ -246,10 +288,10 @@ impl Hub {
                 encode_us: 0,
             },
         );
-        let mut n = 0;
+        let dpr = self.dprs.lock().unwrap_or_else(|e| e.into_inner()).get(&job.frame).copied().unwrap_or(1.0);
+        let mut rects = Vec::new();
         if job.tile == 0 {
-            proto::append_tile(&mut out, job.enc, &sh.rgba, sh.w, rect);
-            n = 1;
+            rects.push(rect);
         } else {
             let mut y = rect.y;
             while y < rect.y + rect.h {
@@ -257,11 +299,42 @@ impl Hub {
                 let mut x = rect.x;
                 while x < rect.x + rect.w {
                     let tw = job.tile.min(rect.x + rect.w - x);
-                    proto::append_tile(&mut out, job.enc, &sh.rgba, sh.w, Rect { x, y, w: tw, h: th });
-                    n += 1;
+                    rects.push(Rect { x, y, w: tw, h: th });
                     x += tw;
                 }
                 y += th;
+            }
+        }
+        let enc_of = |r: Rect| if job.auto { pick_encoding(dpr, r.w, r.h) } else { job.enc };
+        let n = rects.len() as u32;
+        if rects.len() < 4 || rects.iter().all(|r| enc_of(*r) == Encoding::Raw) {
+            for r in &rects {
+                proto::append_tile(&mut out, enc_of(*r), &sh.rgba, sh.w, *r);
+            }
+        } else {
+            // Encoding is the cost of a message: tiles are independent, so they run side by side
+            // (each into its own buffer, joined in order).
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8).min(rects.len());
+            let per = rects.len().div_ceil(workers);
+            let parts: Vec<Vec<u8>> = std::thread::scope(|sc| {
+                let handles: Vec<_> = rects
+                    .chunks(per)
+                    .map(|chunk| {
+                        let (rgba, fw) = (&sh.rgba, sh.w);
+                        let enc_of = &enc_of;
+                        sc.spawn(move || {
+                            let mut v = Vec::new();
+                            for r in chunk {
+                                proto::append_tile(&mut v, enc_of(*r), rgba, fw, *r);
+                            }
+                            v
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            for p in parts {
+                out.extend_from_slice(&p);
             }
         }
         drop(frames);
@@ -347,6 +420,61 @@ mod tests {
         assert!(job_rect(&conn).is_none());
         conn.ack(1, 3);
         assert_eq!(conn.lock().subs[&1].unacked, 0);
+    }
+
+    #[test]
+    fn a_busy_frame_does_not_starve_the_others() {
+        // Frame 1 is dirty again after every message; 2 and 3 are dirty once. The old lowest-id-first
+        // scan served frame 1 every time and 2 and 3 never.
+        let conn = Conn::new(Encoding::Raw, 64);
+        for f in 1..=3 {
+            conn.lock().subs.insert(f, Sub::default());
+        }
+        let mut order = Vec::new();
+        for f in 1..=3 {
+            conn.damage(f, Rect { x: 0, y: 0, w: 4, h: 4 }, false, 0);
+        }
+        for _ in 0..3 {
+            conn.damage(1, Rect { x: 0, y: 0, w: 4, h: 4 }, false, 0);
+            let j = Conn::take_job(&mut conn.lock()).unwrap();
+            order.push(j.frame);
+        }
+        assert_eq!(order, vec![1, 2, 3]);
+        conn.damage(1, Rect { x: 0, y: 0, w: 4, h: 4 }, false, 0);
+        assert_eq!(Conn::take_job(&mut conn.lock()).map(|j| j.frame), Some(1));
+    }
+
+    #[test]
+    fn auto_encoding_is_rle_at_dpr_two_or_for_big_tiles() {
+        assert_eq!(pick_encoding(2.0, 8, 8), Encoding::Rle);
+        assert_eq!(pick_encoding(1.0, 256, 256), Encoding::Rle);
+        assert_eq!(pick_encoding(1.0, 16, 16), Encoding::Raw);
+        assert_eq!(pick_encoding(1.0, 64, 64), Encoding::Rle);
+    }
+
+    #[test]
+    fn parallel_tile_encoding_matches_the_serial_message() {
+        let hub = Hub::new();
+        let (w, h) = (300u32, 200u32);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % 7) as u8 * 30, (i / w) as u8, 9, 255]).collect();
+        hub.frames.lock().unwrap().insert(1, Shadow { w, h, rgba: rgba.clone() });
+        let job = |auto, tile| Job { frame: 1, rect: Rect { x: 0, y: 0, w, h }, full: true, cause_us: 0, tag: 0, recv_to_sink_us: 0, seq: 1, enc: Encoding::Rle, auto, tile };
+        let msg = hub.build(&job(false, 64)).unwrap();
+        let (hd, tiles) = proto::parse(&msg[WS_ROOM..]).unwrap();
+        assert_eq!(hd.tile_count, 20);
+        let mut px = vec![0u8; rgba.len()];
+        for t in &tiles {
+            let tile = crate::daemon::encode::rle_decode(t.payload, t.rect.w, t.rect.h).unwrap();
+            for y in 0..t.rect.h as usize {
+                let o = ((t.rect.y as usize + y) * w as usize + t.rect.x as usize) * 4;
+                px[o..o + t.rect.w as usize * 4].copy_from_slice(&tile[y * t.rect.w as usize * 4..(y + 1) * t.rect.w as usize * 4]);
+            }
+        }
+        assert_eq!(px, rgba, "tiles come back in order and intact");
+        // Auto at dpr 1 chooses per tile: whole 64x64 tiles run-length, the narrow edge ones raw.
+        let msg2 = hub.build(&job(true, 64)).unwrap();
+        let (_, tiles2) = proto::parse(&msg2[WS_ROOM..]).unwrap();
+        assert!(tiles2.iter().any(|t| t.enc == Encoding::Rle) && tiles2.iter().any(|t| t.enc == Encoding::Raw));
     }
 
     #[test]

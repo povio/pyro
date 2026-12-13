@@ -155,7 +155,8 @@ pub fn append_tile(out: &mut Vec<u8>, enc: Encoding, frame: &[u8], fw: u32, rect
     }
     let len = (out.len() - start) as u32;
     out[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
-    while out.len() % 4 != 0 {
+    // Pad relative to the payload, not to `out`: the buffer may start with WS_ROOM bytes of room.
+    while (out.len() - start) % 4 != 0 {
         out.push(0);
     }
 }
