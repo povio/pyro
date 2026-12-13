@@ -866,6 +866,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         // pyro: a run script controls changed: its object takes the CSS properties script did not
         // override (`animations.js` `cssFollow`), in a task.
         let mut scripted_changed = false;
+        let mut force_create = false;
         let mut any_trigger = false;
         // (Each known run is one wanted animation's: two of one name are two runs.)
         for (el, pseudo, animation, known) in matches.into_iter().rev() {
@@ -918,6 +919,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
                 let driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
                 let timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
+                let was_driven = known.driven;
                 if driven != known.driven || timeline_none != known.timeline_none {
                     known.driven = driven;
                     known.timeline_none = timeline_none;
@@ -925,7 +927,10 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                         known.snapshotted.set(false);
                     }
                     changed = true;
-                    if scripted_ids.contains(&known.id) || state.listed.get() {
+                    if was_driven != driven {
+                        force_create = true;
+                        scripted_changed = true;
+                    } else if scripted_ids.contains(&known.id) || state.listed.get() {
                         scripted_changed = true;
                     }
                 }
@@ -1020,7 +1025,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
             state.bump();
         }
         if scripted_changed || any_trigger {
-            crate::animations::push_css_runs(page, any_trigger);
+            crate::animations::push_css_runs(page, any_trigger || force_create);
         }
         // Style change events of the elements whose style changed.
         if state.transitions_tracked(&dom, style) {

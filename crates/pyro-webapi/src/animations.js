@@ -1967,7 +1967,7 @@
     }
     // (A scroll-driven CSS animation `animation-play-state` holds is reported too: the engine would
     // follow the scroll position.)
-    if (a.css !== undefined && !a.scripted && !a.cssHeld) return;
+    if (a.css !== undefined && !a.scripted && !a.cssHeld && !a.cssTimelineConverted) return;
     const e = a.effect;
     if (a.key === undefined) {
       if (!e && a.css === undefined) return;
@@ -3589,11 +3589,48 @@
       }
       const next = scrollDriven ? cssTimeline(timelineText[0], target, pseudo) : documentTimeline;
       a.scrollDriven = scrollDriven;
-      if (wasProgress || scrollDriven) setTimelineOf(a, next);
+      if (wasProgress || scrollDriven) {
+        setTimelineOf(a, next);
+        if (next === null && !a.cssPaused && !ov.has('playState')) {
+          a.cssTimelineConverted = false;
+          if (!a.scripted && !a.cssHeld && a.key !== undefined) reportState(a.key, null);
+          if (key === 'none') {
+            a.holdTime = 0;
+            a.startTime = null;
+          } else {
+            a.holdTime = null;
+            a.startTime = null;
+            a.pending = null;
+            schedulePending(a, 'play');
+            a.autoAlign = true;
+            a.unresolvedProgress = null;
+          }
+        } else if (wasProgress && !scrollDriven && next === documentTimeline && a.startTime !== null) {
+          a.cssTimelineConverted = true;
+          track(a);
+          report(a);
+        } else if (next === documentTimeline && a.startTime === null && a.holdTime === null && !a.cssPaused && !ov.has('playState')) {
+          a.cssTimelineConverted = false;
+          play(a, false);
+        } else if (scrollDriven && next !== null && a.cssTimelineConverted) {
+          a.cssTimelineConverted = false;
+          if (!a.scripted && !a.cssHeld && a.key !== undefined) reportState(a.key, null);
+        }
+      }
     } else if (scrollDriven && a.scrollDriven) {
       if (key && key.startsWith('--') && !ov.has('timeline')) {
         const next = cssTimeline(key, target, pseudo);
-        if (next !== a.timeline) setTimelineOf(a, next);
+        if (next !== a.timeline) {
+          setTimelineOf(a, next);
+          if (next === null && !a.cssPaused && !ov.has('playState')) {
+            a.holdTime = null;
+            a.startTime = null;
+            a.pending = null;
+            schedulePending(a, 'play');
+            a.autoAlign = true;
+            a.unresolvedProgress = null;
+          }
+        }
       }
       // A new `animation-range`.
       let moved = false;
@@ -3683,10 +3720,12 @@
         const timelineNow = timelineTime(a.timeline);
         if (timelineNow !== null && a.rate !== 0) {
           a.cssHeld = false;
-          a.startTime = timelineNow - a.holdTime / a.rate;
+          const range = rangeOffsets(a) || [0, 100];
+          a.startTime = a.rate >= 0 ? range[0] : range[1];
           a.holdTime = null;
           a.pending = null;
           a.autoAlign = true;
+          if (!a.scripted && !a.cssTimelineConverted && a.key !== undefined) reportState(a.key, null);
           settle(a.ready, a.self, false);
           track(a);
           updateFinished(a, false, false);
