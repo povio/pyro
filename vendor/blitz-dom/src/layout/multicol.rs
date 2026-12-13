@@ -5137,11 +5137,25 @@ impl BaseDocument {
             {
                 let layout = node.unrounded_layout();
                 let content_bottom = top + layout.size.height - layout.padding.bottom - layout.border.bottom;
+                let trim_end = if container_content_top.is_none() && trims.1 {
+                    node.primary_styles()
+                        .or_else(|| node.parent.filter(|_| node.is_anonymous()).and_then(|p| self.nodes[p].primary_styles()))
+                        .and_then(|style| {
+                            text.layout
+                                .lines()
+                                .filter(|l| !(l.text_range().is_empty() && l.items().next().is_none()))
+                                .last()
+                                .map(|line| super::text_box::fragment_line_trim(&line, &style, false) / scale)
+                        })
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 let n = lines.len();
                 for index in 0..n {
                     let end = match index + 1 < n {
                         true => lines[index + 1].0,
-                        false if lines[index].1 - content_bottom < 1.0 => content_bottom,
+                        false if lines[index].1 - content_bottom < 1.0 + trim_end => content_bottom,
                         false => continue,
                     };
                     if end > lines[index].0 + EPSILON {
