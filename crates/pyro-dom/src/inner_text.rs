@@ -450,7 +450,15 @@ impl Dom {
         if style.in_skipped_contents(self, el) && style.engine_displayed(self, el) != Some(false) {
             return Ok(String::new());
         }
-        if style.is_hidden(self, el, CheckVisibilityOptions::default()) {
+        // `audio:not([controls])` is `display: none !important` in the UA stylesheet, so treat
+        // a rendered-parent `<audio>` without `controls` as replaced (`""`) rather than falling
+        // back to `textContent` (WPT `the-innertext-and-outertext-properties/getter.html`).
+        let ua_hidden_audio = e.is_html()
+            && &*e.name.local == "audio"
+            && e.attr("controls").is_none()
+            && (self.n(idx).parent == NIL
+                || !style.is_hidden(self, self.id_of(self.n(idx).parent), CheckVisibilityOptions::default()));
+        if !ua_hidden_audio && style.is_hidden(self, el, CheckVisibilityOptions::default()) {
             return text_content();
         }
         let mut anc = self.n(idx).parent;

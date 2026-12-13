@@ -1826,19 +1826,10 @@ pub(crate) fn aria_notify<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>, where_name: &
 /// `FrozenArray<Element>?` getter: null without the attribute (or explicit IDL elements);
 /// the same frozen array while the elements stay the same.
 fn aria_elements_get<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, attr: &'static str) -> JsResult<Value<'s>> {
-    let explicit = page.aria_refs.borrow().get(&(el, attr)).and_then(|r| r.explicit.clone());
-    if let Some(explicit) = explicit {
-        let dom = page.dom.borrow();
-        if dom.get_attribute(el, attr).ok().flatten().as_deref().is_none_or(str::is_empty) {
-            let elements: Vec<NodeId> = explicit
-                .into_iter()
-                .filter(|&t| dom.element(t).is_ok() && aria_reference_valid(&dom, el, t))
-                .collect();
-            drop(dom);
-            return aria_elements_frozen(s, page, el, attr, elements);
-        }
-    }
     if page.dom.borrow().get_attribute(el, attr).ok().flatten().is_none() {
+        if let Some(r) = page.aria_refs.borrow_mut().get_mut(&(el, attr)) {
+            r.explicit = None;
+        }
         return Ok(s.null());
     }
     let elements = aria_elements(page, el, attr, false);
