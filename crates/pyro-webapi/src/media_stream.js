@@ -831,6 +831,7 @@
       else flushStats(st);
     }
     get muted() { return trackOf(this, 'muted').muted; }
+    get isolated() { trackOf(this, 'isolated'); return false; }
     get readyState() { return trackOf(this, 'readyState').readyState; }
     get contentHint() { return trackOf(this, 'contentHint').contentHint; }
     set contentHint(v) {
@@ -902,6 +903,7 @@
   handler(MediaStreamTrack, 'mute', trackCheck);
   handler(MediaStreamTrack, 'unmute', trackCheck);
   handler(MediaStreamTrack, 'ended', trackCheck);
+  handler(MediaStreamTrack, 'isolationchange', trackCheck);
 
   // New settings for `st` under `norm` (null: keep the current ones); throws OverconstrainedError.
   const reconfigure = (st, norm) => {
