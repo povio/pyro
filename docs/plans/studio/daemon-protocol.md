@@ -22,7 +22,7 @@ is recognised by its pid). The token is 128 random bits.
 
 * `GET /health` -> `{"ok":true,"version":"...","protocol":1,"auth":"pairing"}`. Unauthenticated, no secrets in it.
 * `OPTIONS *` preflight -> 204; `Access-Control-Allow-Private-Network: true` when the request asks for it.
-* CORS and WebSocket `Origin` allowlist: `t3code://app`, `http(s)://localhost|127.0.0.1|[::1]` on any port. Any other
+* CORS and WebSocket `Origin` allowlist: `t3code://app` and the origins passed with `--allow-origin` (exact match; the fork's dev server is `http://127.0.0.1:5733`). There is no loopback wildcard. Any other
   `Origin` gets 403; requests without an `Origin` (curl, Node) pass. The `Host` header must be loopback (DNS rebinding).
 
 ## WebSocket `/ws`
@@ -101,11 +101,7 @@ alphabet without look-alikes) on start. The user types it into the Design page o
 What this does and does not stop:
 
 * A page on a **remote site** (evil.example, a DNS-rebinding host): refused, `Origin` and `Host` are checked before anything.
-* A page on **another loopback origin** (any local dev server, `http://localhost:<any port>` is on the allowlist because the fork's dev origin is
-  one of them): can connect and try codes, nothing else. It gets five guesses per code in 32^6 (about 10^9) and then a 30 s lockout, so about
-  one guess in 10^8 per half minute. It cannot read another origin's token from `localStorage`. If it is on a user's screen while they type
-  the code into it (a phishing page on localhost), it wins: pairing is one-time consent, not strong identity. Narrow the allowlist with
-  `--allow-origin` plus removing the loopback wildcard where the app's origin is fixed (a follow-up).
+* A page on **another loopback origin** (any other local dev server): refused like a remote site, because only `t3code://app` and the `--allow-origin` origins are allowed. A page on an allowed origin can try codes: five guesses per code in 32^6 (about 10^9), then a 30 s lockout. If the user types the code into a hostile page served from an allowed origin (XSS in the app itself), it pairs: pairing is one-time consent, not strong identity.
 * A **local process of the same user** can read `daemon.json` and the token in it, and can send any `Origin`: it is trusted, as it is by every CLI.
 * A **local process of another user**: `daemon.json` and `pairings.json` are 0600; the socket is loopback only, so it can connect, try codes and fail.
 * The WebSocket is not encrypted: another local user could sniff loopback traffic as root only.

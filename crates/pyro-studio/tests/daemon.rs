@@ -32,7 +32,7 @@ fn serve_page() -> u16 {
 
 fn start() -> (Daemon, tempdir::Dir) {
     let dir = tempdir::Dir::new();
-    let d = Daemon::start(Config { port: 0, data_dir: dir.path.clone(), token: Some("sekrit".into()), ..Config::default() }).unwrap();
+    let d = Daemon::start(Config { port: 0, data_dir: dir.path.clone(), token: Some("sekrit".into()), allow_origins: ["http://localhost:5173", "http://localhost:3000", "http://localhost:5733", "http://localhost:9999"].map(String::from).to_vec(), ..Config::default() }).unwrap();
     (d, dir)
 }
 
@@ -214,7 +214,12 @@ fn health_cors_and_private_network_preflight() {
     assert!(r.starts_with("HTTP/1.1 403"), "{r}");
     let r = http(d.port, "GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n");
     assert!(r.starts_with("HTTP/1.1 403"), "{r}");
-    assert!(origin_allowed("http://127.0.0.1:5173") && origin_allowed("t3code://app") && !origin_allowed("http://127.0.0.1.evil.com") && !origin_allowed("t3code://other"));
+    assert!(origin_allowed("t3code://app") && !origin_allowed("http://127.0.0.1:5173") && !origin_allowed("http://localhost:5173") && !origin_allowed("t3code://other"));
+    assert!(pyro_studio::daemon::server::origin_allowed_in("http://127.0.0.1:5733", &["http://127.0.0.1:5733".to_string()]));
+    // A loopback origin that was not named is refused, for the pre-flight and for the socket.
+    let r = http(d.port, &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\n\r\n", d.port));
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+    assert!(Ws::connect(d.port, "/ws", Some("http://localhost:8080")).unwrap_err().contains("403"));
     // daemon.json has the port and token, owner-only.
     let j: Value = serde_json::from_str(&std::fs::read_to_string(_dir.path.join("daemon.json")).unwrap()).unwrap();
     assert_eq!(j["port"], d.port);

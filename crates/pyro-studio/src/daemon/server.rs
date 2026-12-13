@@ -231,19 +231,14 @@ fn accept_loop(listener: TcpListener, inner: Arc<Inner>) {
     }
 }
 
-/// `t3code://app` and the loopback origins (any port, http or https).
+/// The origins allowed to connect: `t3code://app` (the desktop app) and what was passed with
+/// `--allow-origin` (the fork's dev origin). No loopback wildcard: another local dev server's page is refused.
 pub fn origin_allowed(origin: &str) -> bool {
     origin_allowed_in(origin, &[])
 }
 
 pub fn origin_allowed_in(origin: &str, extra: &[String]) -> bool {
-    if origin == "t3code://app" || extra.iter().any(|e| e == origin) {
-        return true;
-    }
-    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else { return false };
-    let host = if let Some(r) = rest.strip_prefix('[') { r.split_once(']').map_or("", |(h, _)| h) } else { rest.rsplit_once(':').map_or(rest, |(h, _)| h) };
-    let port_ok = rest.rsplit_once(':').is_none_or(|(_, p)| p.chars().all(|c| c.is_ascii_digit()));
-    port_ok && matches!(host, "localhost" | "127.0.0.1" | "::1")
+    origin == "t3code://app" || extra.iter().any(|e| e == origin)
 }
 
 fn cors(origin: Option<&str>, req: &RequestHead) -> String {
