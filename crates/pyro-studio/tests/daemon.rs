@@ -1,4 +1,4 @@
-//! studio-daemon over a real loopback socket: auth refusals, CORS, and a first full frame followed
+//! space-daemon over a real loopback socket: auth refusals, CORS, and a first full frame followed
 //! by a dirty tile after an edit. A raw-socket WebSocket client; every wait has a timeout.
 #![cfg(unix)]
 
@@ -42,7 +42,7 @@ mod tempdir {
     }
     impl Dir {
         pub fn new() -> Dir {
-            let path = std::env::temp_dir().join(format!("studio-daemon-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            let path = std::env::temp_dir().join(format!("space-daemon-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
             std::fs::create_dir_all(&path).unwrap();
             Dir { path }
         }

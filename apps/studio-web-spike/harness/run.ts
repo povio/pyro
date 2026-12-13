@@ -1,4 +1,4 @@
-// Headless measurement of studio-daemon -> browser canvas. `bun harness/run.ts` (after `bun run build`).
+// Headless measurement of space-daemon -> browser canvas. `bun harness/run.ts` (after `bun run build`).
 // env: SPIKE_GL=gpu|swiftshader  N=samples (200)  QUICK=1 (fewer cells)  CONFIGS="raw/gl/main,rle/gl/worker"  SKIP="matrix,edits,hover,sustained,panzoom"
 import { chromium } from "playwright-core";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -37,7 +37,7 @@ procs.push(dev);
 for (let i = 0; i < 100; i++) { try { if ((await fetch(`http://127.0.0.1:${devPort}/`)).ok) break; } catch {} await sleep(300); }
 const dataDir = mkdtempSync(join(tmpdir(), "spike-daemon-"));
 const daemonPort = await freePort();
-const daemon = spawn(join(ROOT, "target/test-fast/studio-daemon"), ["--port", String(daemonPort), "--data-dir", dataDir], { stdio: "ignore", detached: true });
+const daemon = spawn(join(ROOT, "target/test-fast/space-daemon"), ["--port", String(daemonPort), "--data-dir", dataDir], { stdio: "ignore", detached: true });
 procs.push(daemon);
 let token = "";
 for (let i = 0; i < 100 && !token; i++) { await sleep(200); try { token = JSON.parse(readFileSync(join(dataDir, "daemon.json"), "utf8")).token; } catch {} }

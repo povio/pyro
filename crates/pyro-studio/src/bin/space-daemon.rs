@@ -1,10 +1,10 @@
-//! `studio-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
+//! `space-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
 //!   [--dev-token T] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL]`
-//! Serves Pyro Studio's frames to a browser canvas over a loopback WebSocket.
+//! Serves Pyro Space's frames to a browser canvas over a loopback WebSocket.
 
 #[cfg(not(unix))]
 fn main() {
-    eprintln!("studio-daemon needs unix");
+    eprintln!("space-daemon needs unix");
 }
 
 #[cfg(unix)]
@@ -13,7 +13,7 @@ fn main() {
     use pyro_studio::daemon::server::{Config, Daemon};
     let mut cfg = Config::default();
     cfg.print_pairing = true;
-    cfg.data_dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".pyro-studio")).unwrap_or_else(|| ".".into());
+    cfg.data_dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".pyro-space")).unwrap_or_else(|| ".".into());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| panic!("{name} needs a value"));
@@ -45,10 +45,10 @@ fn main() {
         }
     }
     let d = Daemon::start(cfg.clone()).unwrap_or_else(|e| {
-        eprintln!("studio-daemon: {e}");
+        eprintln!("space-daemon: {e}");
         std::process::exit(1);
     });
-    println!("studio-daemon listening on 127.0.0.1:{} token {} data-dir {}", d.port, d.token, cfg.data_dir.display());
+    println!("space-daemon listening on 127.0.0.1:{} token {} data-dir {}", d.port, d.token, cfg.data_dir.display());
     // Runs until killed; SIGTERM ends the process (the data-dir file is stale then, its pid says so).
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));

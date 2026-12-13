@@ -165,16 +165,16 @@ impl Daemon {
             let mut p = inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
             p.tokens = load_pairings(&cfg.data_dir);
             if cfg.print_pairing {
-                println!("studio-daemon pairing code {}", p.code);
+                println!("space-daemon pairing code {}", p.code);
             }
         }
         let i3 = inner.clone();
-        if let Ok(h) = std::thread::Builder::new().name("studio-daemon-monitor".into()).spawn(move || monitor_loop(i3)) {
+        if let Ok(h) = std::thread::Builder::new().name("space-daemon-monitor".into()).spawn(move || monitor_loop(i3)) {
             inner.threads.lock().unwrap_or_else(|e| e.into_inner()).push(h);
         }
         let i2 = inner.clone();
         let accept = std::thread::Builder::new()
-            .name("studio-daemon-accept".into())
+            .name("space-daemon-accept".into())
             .spawn(move || accept_loop(listener, i2))
             .map_err(|e| e.to_string())?;
         Ok(Daemon { port, token, inner, accept: Some(accept) })
@@ -223,7 +223,7 @@ fn accept_loop(listener: TcpListener, inner: Arc<Inner>) {
         }
         let Ok(stream) = stream else { continue };
         let i2 = inner.clone();
-        if let Ok(h) = std::thread::Builder::new().name("studio-daemon-conn".into()).spawn(move || serve(stream, i2)) {
+        if let Ok(h) = std::thread::Builder::new().name("space-daemon-conn".into()).spawn(move || serve(stream, i2)) {
             let mut t = inner.threads.lock().unwrap_or_else(|e| e.into_inner());
             t.retain(|h| !h.is_finished());
             t.push(h);
@@ -319,7 +319,7 @@ fn serve(mut stream: TcpStream, inner: Arc<Inner>) {
         let text = String::from_utf8_lossy(&buf[..used]).into_owned();
         let stripped: String = text.split("\r\n").filter(|l| !l.to_ascii_lowercase().starts_with("origin:")).collect::<Vec<_>>().join("\r\n");
         let Ok(Some((head2, _))) = http::parse_head(stripped.as_bytes()) else { return respond(&mut stream, "400 Bad Request", "text/plain", "", b"bad upgrade\n") };
-        let info = ServerInfo { product: "pyro-studio-daemon", protocol_version: "1", user_agent: "studio-daemon", authority: "127.0.0.1" };
+        let info = ServerInfo { product: "pyro-space-daemon", protocol_version: "1", user_agent: "space-daemon", authority: "127.0.0.1" };
         match http::route(&head2, &info) {
             Routed::Upgrade(bytes) => {
                 if stream.write_all(&bytes).is_err() {
@@ -361,7 +361,7 @@ fn try_pair(inner: &Inner, origin: &str, code: &str) -> Result<String, (String, 
         p.fails = 0;
         save_pairings(&inner.cfg.data_dir, &p.tokens);
         if inner.cfg.print_pairing {
-            println!("studio-daemon paired {origin}; next pairing code {}", p.code);
+            println!("space-daemon paired {origin}; next pairing code {}", p.code);
         }
         return Ok(token);
     }
@@ -371,7 +371,7 @@ fn try_pair(inner: &Inner, origin: &str, code: &str) -> Result<String, (String, 
         p.code = random_code();
         p.locked_until = Some(Instant::now() + Duration::from_secs(30));
         if inner.cfg.print_pairing {
-            println!("studio-daemon pairing locked after 5 wrong codes; new code {}", p.code);
+            println!("space-daemon pairing locked after 5 wrong codes; new code {}", p.code);
         }
         return Err(("Too many wrong codes. Wait a moment and try again.".into(), 30_000));
     }
@@ -399,7 +399,7 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
     let Ok(write_half) = stream.try_clone() else { return };
     let w_conn = conn.clone();
     let w_hub = inner.hub.clone();
-    let writer = std::thread::Builder::new().name("studio-daemon-writer".into()).spawn(move || writer_loop(write_half, w_conn, w_hub));
+    let writer = std::thread::Builder::new().name("space-daemon-writer".into()).spawn(move || writer_loop(write_half, w_conn, w_hub));
     let mut stream = stream;
     let mut dec = Decoder::new(WsConfig { max_message_size: 4 * 1024 * 1024 });
     dec.feed(&leftover);
@@ -748,14 +748,14 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         }
         "commitEdits" => {
             let Some(root) = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.root.clone()) else {
-                return reply(conn, v, json!({"type": "committed", "written": [], "refusals": [], "error": "Open a project first, so Studio knows where its source files are."}));
+                return reply(conn, v, json!({"type": "committed", "written": [], "refusals": [], "error": "Open a project first, so Space knows where its source files are."}));
             };
             if inner.committing.swap(true, Ordering::SeqCst) {
                 return fail(conn, v, "A save is already running.");
             }
             let (inner2, conn2, v2) = (inner.clone(), conn.clone(), v.clone());
             let timeout = Duration::from_millis(v["timeoutMs"].as_u64().unwrap_or(8000));
-            let _ = std::thread::Builder::new().name("studio-daemon-commit".into()).spawn(move || {
+            let _ = std::thread::Builder::new().name("space-daemon-commit".into()).spawn(move || {
                 let out = crate::writeback::roundtrip::apply(&inner2.session, &inner2.engine, &root, &crate::writeback::Options::default(), timeout);
                 inner2.committing.store(false, Ordering::SeqCst);
                 *inner2.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();

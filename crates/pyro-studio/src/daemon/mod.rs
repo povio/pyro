@@ -1,4 +1,4 @@
-//! `studio-daemon`: the core as a local service. Frames reach a browser `<canvas>` as dirty tiles
+//! `space-daemon`: the core as a local service. Frames reach a browser `<canvas>` as dirty tiles
 //! over a loopback WebSocket (protocol in `docs/plans/studio/daemon-protocol.md`).
 //!
 //! * `proto`: the binary tile message (header, tile table, padded payloads) and its parser.

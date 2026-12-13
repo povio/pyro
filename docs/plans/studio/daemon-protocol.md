@@ -1,20 +1,20 @@
-# studio-daemon protocol (version 1)
+# space-daemon protocol (version 1)
 
-`studio-daemon` is Pyro Studio's core as a local service. A browser UI (T3 Code's renderer in
+`space-daemon` is Pyro Space's core as a local service. A browser UI (T3 Code's renderer in
 Electron, CSP `connect-src ... ws: ...`, no SharedArrayBuffer) paints frames on `<canvas>` from
 dirty tiles it receives over a loopback WebSocket.
 
 Code: `crates/pyro-studio/src/daemon/` (`proto.rs`, `encode.rs`, `hub.rs`, `server.rs`),
-`src/bin/studio-daemon.rs`. Reference client: `apps/studio-web-spike/`.
+`src/bin/space-daemon.rs`. Reference client: `apps/studio-web-spike/`.
 
 ## Process
 
 ```
-studio-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
+space-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
               [--dev-token T] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL]
 ```
 
-Binds `127.0.0.1` only. On start it prints `studio-daemon listening on 127.0.0.1:<port> token <token> ...` and
+Binds `127.0.0.1` only. On start it prints `space-daemon listening on 127.0.0.1:<port> token <token> ...` and
 writes `<data-dir>/daemon.json` (`{port, token, pid, protocol}`, mode 0600; removed on clean shutdown, a stale file
 is recognised by its pid). The token is 128 random bits.
 
@@ -88,7 +88,7 @@ fewer, current updates rather than a growing queue of stale ones. `seq` counts m
 
 ## Pairing (a web page gets a session)
 
-A page cannot read `daemon.json`. The daemon prints `studio-daemon pairing code ABC234` (6 characters from a 32-letter
+A page cannot read `daemon.json`. The daemon prints `space-daemon pairing code ABC234` (6 characters from a 32-letter
 alphabet without look-alikes) on start. The user types it into the Design page once per origin:
 
 1. page opens `/ws` (its `Origin` must be on the allowlist), sends `hello` with no token -> `needsPairing`.
