@@ -2934,11 +2934,6 @@ impl FrameHost {
 /// realm), as frame `from` (the popup's top-level frame) sees it.
 /// Whether frames `a` and `b` (of any pages) are same origin.
 pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
-    // Documents with vs without Document-Isolation-Policy isolation are in different agent clusters:
-    // they cannot script each other synchronously, which is what this answers for.
-    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
-        return false;
-    }
     if a.origin == "null" || b.origin == "null" {
         a.origin == b.origin && a.opaque_origin == b.opaque_origin
     } else {
@@ -2950,7 +2945,9 @@ pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
 /// both must have set it to the same value and share the same scheme; otherwise
 /// falls back to `frames_same_origin`.
 pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
-    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
+    let iso_a = isolation_of(a) != 0 || a.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
+    let iso_b = isolation_of(b) != 0 || b.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
+    if iso_a != iso_b {
         return false;
     }
     if a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
@@ -3458,7 +3455,7 @@ impl FrameHost {
             if cluster_isolated {
                 dom.set_origin_keyed(true);
             }
-            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation)) {
+            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation.max(u8::from(cross_origin_isolated)))) {
                 dom.set_window_agent_cluster(self.cluster_group.get(), key);
             }
         }
