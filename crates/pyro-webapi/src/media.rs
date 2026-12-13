@@ -856,7 +856,7 @@ fn fire(page: &Rc<PageDom>, node: NodeId, generation: u32, ty: &str) -> bool {
 }
 
 /// Rejects promises (in their realms) with a DOMException.
-fn reject_all(promises: Vec<(WeakRealm, Deferred)>, name: &'static str, message: &'static str) {
+pub(crate) fn reject_all(promises: Vec<(WeakRealm, Deferred)>, name: &'static str, message: &'static str) {
     for (realm, deferred) in promises {
         let Some(realm) = realm.upgrade() else { continue };
         let Ok(s) = realm.scope() else { continue };

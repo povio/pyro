@@ -338,20 +338,16 @@ fn apply_update(p: &Rc<PageDom>, node: NodeId, gen: u32, update: WorkerUpdate) {
             events.push("loadedmetadata");
         }
         if (status == "decode" || status == "network") && st.error.is_none() {
-            st.error_serial = st.error_serial.wrapping_add(1);
             source_failed = st.ready == HAVE_NOTHING;
-            st.error = Some((
-                if source_failed {
-                    4
-                } else if status == "decode" {
-                    3
-                } else {
-                    2
-                },
-                "MediaSource end of stream error",
-                st.error_serial,
-            ));
-            events.push("error");
+            if !source_failed {
+                st.error_serial = st.error_serial.wrapping_add(1);
+                st.error = Some((
+                    if status == "decode" { 3 } else { 2 },
+                    "MediaSource end of stream error",
+                    st.error_serial,
+                ));
+                events.push("error");
+            }
         }
     });
     for (init_data_type, init_data) in encrypted {
@@ -365,9 +361,23 @@ fn apply_update(p: &Rc<PageDom>, node: NodeId, gen: u32, update: WorkerUpdate) {
     }
     if source_failed {
         queue(p, node, gen, move |p| {
-            if let Some(attachment) = with(p, node, |st| st.mse.take()) {
-                attachment.detach();
-            }
+            let pending = with(p, node, |st| {
+                if st.error.is_none() {
+                    st.error_serial = st.error_serial.wrapping_add(1);
+                    st.error = Some((4, "MediaSource end of stream error", st.error_serial));
+                }
+                st.network = 3; // NETWORK_NO_SOURCE
+                if let Some(attachment) = st.mse.take() {
+                    attachment.detach();
+                }
+                std::mem::take(&mut st.pending_play)
+            });
+            crate::input::fire_simple(p, node, "error", false, false);
+            crate::media::reject_all(
+                pending,
+                "NotSupportedError",
+                "Failed to load because no supported source was found.",
+            );
         });
         return;
     }
