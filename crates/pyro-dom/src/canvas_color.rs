@@ -95,8 +95,22 @@ pub fn parse_in_with_style(
     style: Option<&style::properties::ComputedValues>,
     viewport: Option<&crate::media::Viewport>,
 ) -> Option<CanvasColor> {
+    parse_in_with_style_hdr(raw, current, space, style, viewport, false)
+}
+
+/// [`parse_in_with_style`] with optional HDR extended-range preservation (no gamut-mapping or
+/// `[0, 1]` clamping on RGB channels).
+pub fn parse_in_with_style_hdr(
+    raw: &str,
+    current: [f32; 4],
+    space: Space,
+    style: Option<&style::properties::ComputedValues>,
+    viewport: Option<&crate::media::Viewport>,
+    extended: bool,
+) -> Option<CanvasColor> {
     let color = absolute_with_style(raw.trim_matches(|c: char| c.is_ascii_whitespace()), current, style, viewport)?;
-    Some(CanvasColor { css: serialize(&color), rgba: components(&color, space), legacy: color.is_legacy_syntax() })
+    let rgba = if extended { components_extended(&color, space) } else { components(&color, space) };
+    Some(CanvasColor { css: serialize(&color), rgba, legacy: color.is_legacy_syntax() })
 }
 
 /// Converts straight-alpha RGBA8 `pixels` from `from` to `to` (gamut-clipped,
@@ -158,7 +172,7 @@ const P3_TO_SRGB: [[f32; 3]; 3] = [
     [-0.019_637_555, -0.078_636_05, 1.098_273_5],
 ];
 
-fn to_linear(v: f32) -> f32 {
+pub fn to_linear(v: f32) -> f32 {
     if v <= 0.040_45 {
         v / 12.92
     } else {
@@ -269,6 +283,12 @@ fn components(color: &AbsoluteColor, space: Space) -> [f32; 4] {
     }
     let unit = |v: Option<f32>| v.unwrap_or(0.0).clamp(0.0, 1.0);
     [unit(c.c0()), unit(c.c1()), unit(c.c2()), unit(color.alpha())]
+}
+
+fn components_extended(color: &AbsoluteColor, space: Space) -> [f32; 4] {
+    let c = color.to_color_space(space.stylo());
+    let chan = |v: Option<f32>| v.unwrap_or(0.0);
+    [chan(c.c0()), chan(c.c1()), chan(c.c2()), color.alpha().unwrap_or(0.0).clamp(0.0, 1.0)]
 }
 
 /// Legacy sRGB syntaxes (hex, names, `rgb()`, `hsl()`, `hwb()`) print as

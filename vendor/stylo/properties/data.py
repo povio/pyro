@@ -157,6 +157,8 @@ VISITED_DEPENDENT_PROPERTIES = set([
     "border-inline-start-color",
     "outline-color",
     "box-shadow-color",
+    "flood-color",
+    "lighting-color",
     "color",
 ])
 

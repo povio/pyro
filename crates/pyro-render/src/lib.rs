@@ -4592,6 +4592,14 @@ impl Renderer {
         m.doc.resolve_unforced_style(id)
     }
 
+    /// Whether SVG `<filter>` `key` or any descendant has a `:visited` `flood-color`
+    /// or `lighting-color` that differs from its unvisited value.
+    pub fn svg_filter_visited_differs(&self, page: u64, key: u64) -> Option<bool> {
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        Some(m.doc.svg_filter_visited_differs(id))
+    }
+
     /// [`Renderer::element_style`], and whether it was resolved on demand
     /// (the element is in a `display: none` subtree, so Stylo kept none):
     /// such a style holds until the document changes.

@@ -1169,6 +1169,11 @@ pub trait GeometrySource {
     fn element_unforced_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// Whether SVG `<filter>` `key` or any descendant has a `:visited` `flood-color`
+    /// or `lighting-color` that differs from its unvisited value.
+    fn svg_filter_visited_differs(&self, _key: u64) -> Option<bool> {
+        None
+    }
     fn generated_hit(&self, _owner: u64, _x: f64, _y: f64) -> Option<GeneratedHit> { None }
 
     fn flex_reading_positions(&self, _owner: u64) -> Vec<(u64, usize, usize)> { Vec::new() }

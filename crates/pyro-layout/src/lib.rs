@@ -1625,6 +1625,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_unforced_style(self.page, key))
     }
 
+    fn svg_filter_visited_differs(&self, key: u64) -> Option<bool> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.svg_filter_visited_differs(self.page, key))
+    }
+
     fn generated_hit(&self, owner: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::GeneratedHit> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.generated_hit(self.page, owner, x, y))
     }

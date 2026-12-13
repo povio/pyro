@@ -474,19 +474,34 @@ fn context_color(c: &ContextData, value: &str) -> Option<pyro_dom::canvas_color:
                 };
                 if needs_style {
                     let style = layout.style().stylo_style(&dom, canvas);
-                    return pyro_dom::canvas_color::parse_in_with_style(
+                    return pyro_dom::canvas_color::parse_in_with_style_hdr(
                         value,
                         current,
                         c.space,
                         style.as_deref(),
                         Some(layout.viewport()),
+                        c.float16 && c.tone_extended,
                     );
                 }
-                return pyro_dom::canvas_color::parse_in(value, current, c.space);
+                return pyro_dom::canvas_color::parse_in_with_style_hdr(
+                    value,
+                    current,
+                    c.space,
+                    None,
+                    None,
+                    c.float16 && c.tone_extended,
+                );
             }
         }
     }
-    pyro_dom::canvas_color::parse_in(value, black, c.space)
+    pyro_dom::canvas_color::parse_in_with_style_hdr(
+        value,
+        black,
+        c.space,
+        None,
+        None,
+        c.float16 && c.tone_extended,
+    )
 }
 
 /// The color of a [`canvas_color`] serialization.
@@ -1028,12 +1043,12 @@ fn canvas_filter(page: &Rc<PageDom>, value: &str, lh_px: f64, rlh_px: f64) -> (O
             let doc = page.document();
             if let Some(el) = dom.get_element_by_id(doc, id).ok().flatten() {
                 if let Ok(markup) = dom.xml_serialize(el) {
-                    taints |= visited_dependent_filter(&dom, el, &markup);
                     taints |= cross_origin_feimage_filter(&dom, doc, el);
                     if let Some(layout) = page.try_layout() {
                         taints |= layout.style().svg_filter_visited_differs(&dom, el);
                         defs.push_str(&inline_svg_filter_styles(&dom, &layout, el, &markup));
                     } else {
+                        taints |= visited_dependent_filter(&dom, el, &markup);
                         defs.push_str(&markup);
                     }
                 }
@@ -1801,6 +1816,44 @@ fn encode_context_data(c: &ContextData, encoding: pyro_canvas::Encoding) -> Opti
             if fp.len() == (w as usize) * (h as usize) * 4 {
                 match encoding {
                     pyro_canvas::Encoding::Png => {
+                        if c.tone_extended
+                            && fp.chunks_exact(4).any(|p| p[0] > 1.0 || p[1] > 1.0 || p[2] > 1.0)
+                        {
+                            let pq_cicp = match c.space {
+                                Space::Srgb | Space::SrgbLinear => [1, 16, 0, 1],
+                                Space::DisplayP3 | Space::DisplayP3Linear => [12, 16, 0, 1],
+                            };
+                            let encode_pq = |v: f32| -> u16 {
+                                let lin = match c.space {
+                                    Space::Srgb | Space::DisplayP3 => pyro_dom::canvas_color::to_linear(v),
+                                    Space::SrgbLinear | Space::DisplayP3Linear => v,
+                                };
+                                let l = (f64::from(lin.max(0.0)) * 203.0 / 10000.0).clamp(0.0, 1.0);
+                                if l == 0.0 {
+                                    return 0;
+                                }
+                                const M1: f64 = 2610.0 / 16384.0;
+                                const M2: f64 = 2523.0 / 4096.0 * 128.0;
+                                const C1: f64 = 3424.0 / 4096.0;
+                                const C2: f64 = 2413.0 / 4096.0 * 32.0;
+                                const C3: f64 = 2392.0 / 4096.0 * 32.0;
+                                let lm1 = l.powf(M1);
+                                let pq = ((C1 + C2 * lm1) / (1.0 + C3 * lm1)).powf(M2);
+                                (pq * 65535.0).round() as u16
+                            };
+                            let rgba16: Vec<u16> = fp
+                                .chunks_exact(4)
+                                .flat_map(|p| {
+                                    [
+                                        encode_pq(p[0]),
+                                        encode_pq(p[1]),
+                                        encode_pq(p[2]),
+                                        (p[3].clamp(0.0, 1.0) * 65535.0).round() as u16,
+                                    ]
+                                })
+                                .collect();
+                            return pyro_canvas::codec::encode_rgba16_png_with_cicp(&rgba16, w, h, Some(pq_cicp));
+                        }
                         let rgba16: Vec<u16> = fp
                             .iter()
                             .map(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)

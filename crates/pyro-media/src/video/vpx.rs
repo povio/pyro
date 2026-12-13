@@ -924,11 +924,15 @@ impl Vpx {
     /// BT.709-to-sRGB curve (unlike this crate's H.264 and AV1 packets); a `<video>` frame drawn to a canvas takes the
     /// matrix by resolution, BT.601 below 720 lines, which is also what H.264 and AV1 media elements do here.
     fn colour(&self, img: &sys::vpx_image_t, height: u32) -> Option<(Matrix, bool, OutputTransfer)> {
-        let transfer = OutputTransfer::Preserve;
         let unspecified = if self.packet_output { Matrix::Bt709 } else { Matrix::untagged(height) };
         if !self.vp9 {
             // A VP8 frame header carries no colour description (RFC 6386 section 9.2: a "color space" bit that
             // changes nothing in the decoder).
+            let transfer = if !self.packet_output && unspecified == Matrix::Bt601 {
+                OutputTransfer::Bt601ToSrgb
+            } else {
+                OutputTransfer::Preserve
+            };
             return Some((unspecified, false, transfer));
         }
         let matrix = match img.cs {
@@ -941,6 +945,11 @@ impl Vpx {
                 None => unspecified,
             },
             _ => return None,
+        };
+        let transfer = if !self.packet_output && matrix == Matrix::Bt601 {
+            OutputTransfer::Bt601ToSrgb
+        } else {
+            OutputTransfer::Preserve
         };
         Some((matrix, img.range == sys::VPX_CR_FULL_RANGE, transfer))
     }
