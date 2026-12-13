@@ -373,9 +373,6 @@ impl Tree {
             .ok_or(Error::Missing)?;
         let non_empty_dir =
             !path.is_empty() && !recursive && matches!(&entry.data, Data::Directory(children) if !children.is_empty());
-        if non_empty_dir {
-            return Err(Error::InvalidModification);
-        }
         let mut deleted = Vec::new();
         for (key, entry) in self.entries.range_mut(path.clone()..).take_while(|(key, _)| key.starts_with(&path)) {
             if let Data::File(file) = &mut entry.data {
@@ -384,6 +381,9 @@ impl Tree {
                 }
             }
             deleted.push(key.clone());
+        }
+        if non_empty_dir {
+            return Err(Error::InvalidModification);
         }
         Ok(Plan::Remove { path, deleted })
     }
