@@ -2031,7 +2031,11 @@
   function finishNotification(a, seeked) {
     if (playStateOf(a) !== 'finished') return;
     settle(a.finished, a.self, false);
-    queueEvent(a, 'finish', currentTimeOf(a));
+    const ct = currentTimeOf(a);
+    const scheduled = !seeked && !progressBased(a) && a.startTime !== null && a.rate !== 0 && ct !== null
+      ? a.startTime + ct / a.rate
+      : undefined;
+    queueEvent(a, 'finish', ct, undefined, stepEvents, scheduled);
     // (A finish the timeline's ticking reached replaces right here; one a seek or a timing change
     // caused waits for the next "update animations and send events".)
     if (seeked) replaceAtNextFrame(a); else removeReplaced(a);
@@ -2064,7 +2068,7 @@
   let stepEvents = null;
   let stepRemoves = null;
   const pendingFrameEvents = [];
-  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline), targetQueue = stepEvents) {
+  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline), targetQueue = stepEvents, scheduled = undefined) {
     let tt = time;
     // (On a progress-based timeline the times are percentages: CSSNumberish.)
     if (progressBased(a)) {
@@ -2072,10 +2076,11 @@
       if (tt !== null) tt = percent(tt);
     }
     const event = new AnimationPlaybackEvent(type, { currentTime, timelineTime: tt });
+    const sortTime = scheduled ?? tt ?? Infinity;
     if (targetQueue !== null) {
-      targetQueue.push([a, event]);
+      targetQueue.push([a, event, sortTime]);
     } else if (type === 'cancel' && native.requestRenderingUpdate()) {
-      pendingFrameEvents.push([a, event]);
+      pendingFrameEvents.push([a, event, sortTime]);
     } else {
       schedule(0, () => { apply(dispatch, a.self, [event]); });
     }
@@ -2157,8 +2162,8 @@
     }
     if (stepEvents.length > 1) {
       stepEvents.sort((x, y) => {
-        const tx = x[1].timelineTime ?? Infinity;
-        const ty = y[1].timelineTime ?? Infinity;
+        const tx = x[2] ?? Infinity;
+        const ty = y[2] ?? Infinity;
         if (tx !== ty) return tx - ty;
         return compareComposite(x[0], y[0]);
       });

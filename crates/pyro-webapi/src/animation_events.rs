@@ -209,6 +209,7 @@ pub(crate) struct State {
     queued: Cell<bool>,
     pending_script: RefCell<Vec<u64>>,
     pending_script_cancels: RefCell<Vec<Planned>>,
+    pending_frame_cancels: RefCell<Vec<Planned>>,
     script_flush_queued: Cell<bool>,
     animations: RefCell<Vec<Timeline>>,
     transitions: RefCell<Vec<Timeline>>,
@@ -1242,7 +1243,10 @@ pub(crate) fn scripted_state(
         }
     }
     if !queued_cancel.is_empty() {
-        if state.script_flush_queued.get() {
+        if let Some(hooks) = page.hooks() {
+            state.pending_frame_cancels.borrow_mut().extend(queued_cancel);
+            hooks.request_animation_frame();
+        } else if state.script_flush_queued.get() {
             state.pending_script_cancels.borrow_mut().extend(queued_cancel);
         } else {
             schedule(page, queued_cancel, true);
@@ -1264,6 +1268,19 @@ pub(crate) fn scripted_state(
                 flush_script_events(&page);
             }
         }));
+    }
+}
+
+/// Dispatches script-triggered CSS cancel events deferred to HTML "update the rendering" Step 11
+/// (after WAAPI playback `cancel` events in `flush_due_finished`).
+pub fn flush_frame_cancels(page: &Rc<PageDom>) {
+    if page.is_disposed() || page.scripting_disabled() {
+        page.animation_events.pending_frame_cancels.borrow_mut().clear();
+        return;
+    }
+    let cancels = std::mem::take(&mut *page.animation_events.pending_frame_cancels.borrow_mut());
+    if !cancels.is_empty() {
+        schedule(page, cancels, false);
     }
 }
 

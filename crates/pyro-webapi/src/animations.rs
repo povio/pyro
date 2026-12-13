@@ -141,6 +141,7 @@ pub fn flush_due_finished(s: &Scope<'_>, page: &Rc<PageDom>) {
     if let Ok(Some(module)) = existing(s, page) {
         let _ = call(module, "flushDueFinished", &[]);
     }
+    crate::animation_events::flush_frame_cancels(page);
 }
 
 /// Runs `animate(currentTime, effect)` for all active `WorkletAnimation`s in this realm
