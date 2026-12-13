@@ -1757,6 +1757,11 @@ impl Layout {
         self.layout_box(dom, el).map_or([0.0; 4], |b| b.padding)
     }
 
+    /// `el`'s border widths in layout px (`[TOP, RIGHT, BOTTOM, LEFT]`).
+    pub fn border_widths(&self, dom: &Dom, el: NodeId) -> [f64; 4] {
+        self.layout_box(dom, el).map_or([0.0; 4], |b| b.border)
+    }
+
     /// `el`'s untransformed content-box origin in layout px, for pixel-snapped
     /// `ResizeObserverEntry.devicePixelContentBoxSize`.
     pub fn content_box_origin(&self, dom: &Dom, el: NodeId) -> (f64, f64) {

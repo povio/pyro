@@ -267,19 +267,22 @@ struct Observation {
     observed: ObservedBox,
     /// The size last reported (logical, inline then block); none before the
     /// first report, so a target is reported once even at 0x0 (a `display:
-    /// none` or inline one: WPT `notify` test11, `observe-017`).
+    /// `None` before the first report, or when skipped (`display: none` or inline one: WPT `notify` test11, `observe-017`).
     last: Option<(f64, f64)>,
+    last_fragments: Vec<(f64, f64)>,
 }
 
 /// A target's boxes as an entry reports them: width and height as laid out
 /// (in CSS px of the target's own `zoom`, but for the device pixel box).
-#[derive(Copy, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Sizes {
     /// `contentRect`'s origin: the padding's left and top.
     origin: (f64, f64),
     content: (f64, f64),
     border: (f64, f64),
     device_pixel_content: (f64, f64),
+    /// Per-fragment `(content, border, device_pixel_content)` when the box is fragmented.
+    fragments: Vec<((f64, f64), (f64, f64), (f64, f64))>,
     /// The target's `writing-mode` is vertical: its inline size is its height.
     vertical: bool,
 }
@@ -298,6 +301,18 @@ impl Sizes {
             ObservedBox::Border => self.border,
             ObservedBox::DevicePixelContent => self.device_pixel_content,
         })
+    }
+    fn fragments_of(&self, observed: ObservedBox) -> Vec<(f64, f64)> {
+        self.fragments
+            .iter()
+            .map(|&(c, b, d)| {
+                self.logical(match observed {
+                    ObservedBox::Content => c,
+                    ObservedBox::Border => b,
+                    ObservedBox::DevicePixelContent => d,
+                })
+            })
+            .collect()
     }
 }
 
@@ -370,11 +385,34 @@ fn measure(page: &PageDom, id: NodeId) -> Sizes {
     let dpr = layout.device_pixel_ratio();
     let (ox, oy) = layout.content_box_origin(&dom, id);
     let snap = |start: f64, len: f64| (((start + len) * dpr).round() - (start * dpr).round()).max(0.0);
+    let rects = layout.client_rects(&dom, id);
+    let fragments = if rects.len() > 1 {
+        let [b_top, b_right, b_bottom, b_left] = layout.border_widths(&dom, id);
+        let top_bp = (b_top + top) / zoom;
+        let bot_bp = (b_bottom + bottom) / zoom;
+        let horiz_bp = (b_left + left + b_right + right) / zoom;
+        let n = rects.len();
+        rects
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let bw = r.width;
+                let bh = r.height;
+                let cw = (bw - horiz_bp).max(0.0);
+                let ch = (bh - if i == 0 { top_bp } else { 0.0 } - if i + 1 == n { bot_bp } else { 0.0 }).max(0.0);
+                let dpc = (snap(ox, cw * zoom), snap(oy, ch * zoom));
+                ((cw, ch), (bw, bh), dpc)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let sizes = Sizes {
         origin: (left / zoom, top / zoom),
         content: (width / zoom, height / zoom),
         border: (layout.offset_width(&dom, id) / zoom, layout.offset_height(&dom, id) / zoom),
         device_pixel_content: (snap(ox, width), snap(oy, height)),
+        fragments,
         vertical: false,
     };
     Sizes { vertical: has_vertical_writing_mode(&layout, &dom, id), ..sizes }
@@ -450,6 +488,7 @@ fn measure_svg(page: &PageDom, id: NodeId) -> Sizes {
         border: size,
         device_pixel_content: ((size.0 * zoom * dpr).round(), (size.1 * zoom * dpr).round()),
         vertical: false,
+        fragments: Vec::new(),
     }
 }
 
@@ -527,7 +566,7 @@ impl JsClass for ResizeObserver {
             if !o.targets.borrow().iter().any(|t| same_target(t) && t.observed == observed) {
                 o.targets.borrow_mut().retain(|t| !same_target(t));
                 let node = NodeLease::new(&target_page, id)?;
-                o.targets.borrow_mut().push(Observation { node, observed, last: None });
+                o.targets.borrow_mut().push(Observation { node, observed, last: None, last_fragments: Vec::new() });
                 if target_page.id() != page.id() {
                     let mut linked = target_page.resizes.linked_owners.borrow_mut();
                     linked.retain(|w| w.strong_count() > 0);
@@ -578,9 +617,9 @@ impl JsClass for ResizeObserverEntry {
             let (width, height) = d.sizes.content;
             crate::canvas::rect_value(s, &d.target.page, true, Rect { x, y, width, height })
         });
-        def.getter("borderBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.border)));
-        def.getter("contentBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.content)));
-        def.getter("devicePixelContentBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.device_pixel_content)));
+        def.getter("borderBoxSize", |s, d| sizes_list(s, &d.sizes, ObservedBox::Border));
+        def.getter("contentBoxSize", |s, d| sizes_list(s, &d.sizes, ObservedBox::Content));
+        def.getter("devicePixelContentBoxSize", |s, d| sizes_list(s, &d.sizes, ObservedBox::DevicePixelContent));
     }
 }
 
@@ -595,9 +634,17 @@ impl JsClass for ResizeObserverSize {
     }
 }
 
-fn sizes<'s>(s: &Scope<'s>, size: (f64, f64)) -> JsResult<Value<'s>> {
-    let item = s.wrap::<ResizeObserverSize>(size, None)?;
-    let list = s.array(&[item.value()])?;
+fn sizes_list<'s>(s: &Scope<'s>, sz: &Sizes, observed: ObservedBox) -> JsResult<Value<'s>> {
+    let list = if sz.fragments.is_empty() {
+        let item = s.wrap::<ResizeObserverSize>(sz.of(observed), None)?;
+        s.array(&[item.value()])?
+    } else {
+        let mut items = Vec::with_capacity(sz.fragments.len());
+        for frag in sz.fragments_of(observed) {
+            items.push(s.wrap::<ResizeObserverSize>(frag, None)?.value());
+        }
+        s.array(&items)?
+    };
     let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
     freeze.as_object().expect("Object.freeze").call(None, &[list.value()])
 }
@@ -811,7 +858,8 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
                 (measure(&tpage, target.node.id), target_depth(&tpage, target.node.id))
             };
             let size = sizes.of(target.observed);
-            if target.last == Some(size) {
+            let frags = sizes.fragments_of(target.observed);
+            if target.last == Some(size) && target.last_fragments == frags {
                 continue;
             }
             if limit.is_some_and(|limit| depth <= limit) {
@@ -819,6 +867,7 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
                 continue;
             }
             target.last = Some(size);
+            target.last_fragments = frags;
             if let Ok(node) = NodeLease::new(&tpage, target.node.id) {
                 let mut records = observer.records.borrow_mut();
                 // Only the latest size per target is reported.
