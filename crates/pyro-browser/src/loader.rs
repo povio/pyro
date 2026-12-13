@@ -4289,8 +4289,9 @@ impl Browser {
                     {
                         // A Content-Disposition: attachment response turns the
                         // navigation into a download: nothing commits (Chrome
-                        // reports net::ERR_ABORTED to Page.navigate).
-                        b.navigation_failed(page, &opts, loader_id, "net::ERR_ABORTED".into());
+                        // reports net::ERR_ABORTED to Page.navigate without
+                        // firing a Navigation API `navigateerror`).
+                        b.navigation_aborted_no_commit(page, &opts, loader_id, "net::ERR_ABORTED".into());
                         // HTML: a document sandboxed without `allow-downloads` starts none.
                         let sandboxed = b.doc(page).is_some_and(|p| {
                             p.main_frame.sandbox.downloads_blocked
