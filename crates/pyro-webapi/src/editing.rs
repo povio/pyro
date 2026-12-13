@@ -2148,6 +2148,47 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
                 });
                 return;
             }
+            let sole_empty_block = (!backward).then(|| {
+                let dom = page.dom.borrow();
+                let block = start.0;
+                if block != host
+                    && start.1 == 0
+                    && !is_text(&dom, block)
+                    && local(&dom, block) == "div"
+                    && placeholder_block(&dom, block)
+                {
+                    let mut top = block;
+                    while let Ok(Some(p)) = dom.parent(top) {
+                        if p == host {
+                            break;
+                        }
+                        if local(&dom, p) == "div" && dom.child_count(p).ok() == Some(1) {
+                            top = p;
+                        } else {
+                            break;
+                        }
+                    }
+                    (dom.parent(top).ok().flatten() == Some(host) && dom.child_count(host).ok() == Some(1))
+                        .then_some(top)
+                } else {
+                    None
+                }
+            }).flatten();
+            if let Some(top) = sole_empty_block {
+                apply_edit(page, host, input_type, None, None, |page| {
+                    let before = selection(page);
+                    let caret = {
+                        let mut dom = page.dom.borrow_mut();
+                        let _ = dom.remove_child(host, top);
+                        (host, 0)
+                    };
+                    set_selection(page, caret, caret);
+                    if before != Some((caret, caret)) {
+                        queue_selectionchange(page);
+                    }
+                });
+                return;
+            }
         }
         if backward && start == end {
             let empty_cell_li = {

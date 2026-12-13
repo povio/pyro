@@ -4320,10 +4320,26 @@ fn carry_list_text_style(page: &PageDom, dom: &mut Dom, source: NodeId, destinat
         }
         if !changed { continue; }
         if text_only {
-            let span = dom.create_element(doc, "span").ok()?;
-            dom.set_attribute(span, "style", &style.css_text()).ok()?;
-            dom.insert_before(item, span, children.first().copied()).ok()?;
-            for child in children { dom.append_child(span, child).ok()?; }
+            let use_css = dom.document_data(doc).is_ok_and(|d| d.style_with_css);
+            let mut wrapped = false;
+            if !use_css {
+                let color = style.value("color");
+                if !color.is_empty() && changes.len() == 1 {
+                    if let Some((_, Some(hex))) = pyro_dom::color_well::editing_color(&color) {
+                        let font = dom.create_element(doc, "font").ok()?;
+                        dom.set_attribute(font, "color", &hex).ok()?;
+                        dom.insert_before(item, font, children.first().copied()).ok()?;
+                        for child in &children { dom.append_child(font, *child).ok()?; }
+                        wrapped = true;
+                    }
+                }
+            }
+            if !wrapped {
+                let span = dom.create_element(doc, "span").ok()?;
+                dom.set_attribute(span, "style", &style.css_text()).ok()?;
+                dom.insert_before(item, span, children.first().copied()).ok()?;
+                for child in children { dom.append_child(span, child).ok()?; }
+            }
         } else {
             dom.set_attribute(item, "style", &style.css_text()).ok()?;
         }
@@ -4897,6 +4913,31 @@ fn listify_bare_text(
     if (split_block || replace_quoted_p) && dom.child_count(container).ok() == Some(0) {
         dom.remove_node(container).ok()?;
     }
+    if quoted {
+        let quote = if local_html(dom, container, "blockquote") {
+            Some(container)
+        } else {
+            dom.parent_element(item).ok().flatten()
+                .and_then(|l| dom.parent_element(l).ok().flatten())
+                .filter(|&q| local_html(dom, q, "blockquote"))
+        };
+        if let Some(quote) = quote {
+            if let Some(list) = dom.parent_element(item).ok().flatten().filter(|&l| local_html(dom, l, tag)) {
+                if dom.parent_element(list).ok().flatten() == Some(quote)
+                    && dom.prev_sibling(list).ok().flatten().is_none()
+                {
+                    if let Some(prev_list) = dom.prev_sibling(quote).ok().flatten()
+                        .filter(|&p| local_html(dom, p, tag) && editing::editing_host(dom, p) == Some(host))
+                    {
+                        dom.append_child(prev_list, list).ok()?;
+                        if dom.child_count(quote).ok() == Some(0) {
+                            dom.remove_node(quote).ok()?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     Some((points[0], points[1]))
 }
 
@@ -4909,6 +4950,28 @@ fn local_html(dom: &Dom, node: NodeId, name: &str) -> bool {
 /// the row must keep its cells even when the selection spans rows.
 fn listify_table_selection(page: &PageDom, dom: &mut Dom, host: NodeId, tag: &str, start: Point, end: Point) -> Option<(Point, Point)> {
     let doc = dom.node_document(host).ok()?;
+    if start.0 == end.0 && start.1 == 0 && local_html(dom, start.0, "table")
+        && end.1 == dom.child_count(start.0).ok()? && editing::editing_host(dom, start.0) == Some(host)
+    {
+        let table = start.0;
+        let parent = dom.parent_element(table).ok()??;
+        if local_html(dom, parent, "li") && dom.child_count(parent).ok()? == 1 {
+            let list = dom.parent_element(parent).ok()??;
+            if local_html(dom, list, tag) && list != host && dom.child_count(list).ok()? == 1 {
+                let mut points = [(table, 0), (table, dom.child_count(table).ok()?)];
+                indentation::unwrap(dom, parent, &mut points)?;
+                indentation::unwrap(dom, list, &mut points)?;
+                return Some((points[0], points[1]));
+            }
+            return None;
+        }
+        let list = dom.create_element(doc, tag).ok()?;
+        let item = dom.create_element(doc, "li").ok()?;
+        dom.insert_before(parent, list, Some(table)).ok()?;
+        dom.append_child(list, item).ok()?;
+        dom.append_child(item, table).ok()?;
+        return Some(((item, 0), (item, 1)));
+    }
     if start.0 == end.0 && end.1.checked_sub(start.1) == Some(1) {
         if let Some(table) = dom.child_at(start.0, start.1).ok()?.filter(|&n|
             dom.element(n).is_ok_and(|el| el.is_html() && &**el.local_name() == "table")
@@ -4939,6 +5002,82 @@ fn listify_table_selection(page: &PageDom, dom: &mut Dom, host: NodeId, tag: &st
     let last_cell = editing::enclosing_html(dom, last.0, &["td", "th"])?;
     let table = editing::enclosing_html(dom, first_cell, &["table"])?;
     if editing::enclosing_html(dom, last_cell, &["table"])? != table || !dom.contains(host, table).ok()? { return None; }
+    if first_cell == last_cell
+        && editing::editing_host(dom, first_cell) == Some(host)
+        && editing::rendered(page, dom, first_cell)
+        && !dom.descendants(first_cell).ok()?.skip(1).any(|n| editing::is_block(dom, n))
+        && dom.descendants(first_cell).ok()?.skip(1).any(|n| local_html(dom, n, "br"))
+    {
+        let mut points = [first, last];
+        let brs: Vec<NodeId> = dom.descendants(first_cell).ok()?.skip(1)
+            .filter(|&n| local_html(dom, n, "br"))
+            .collect();
+        for br in brs {
+            if dom.parent(br).ok()? != Some(first_cell) {
+                alignment::split_edge(dom, first_cell, br, false, &mut points)?;
+                let wrapper = alignment::split_edge(dom, first_cell, br, true, &mut points)?;
+                if wrapper != br {
+                    dom.insert_before(first_cell, br, Some(wrapper)).ok()?;
+                    if dom.child_count(wrapper).ok() == Some(0) {
+                        dom.remove_node(wrapper).ok()?;
+                    } else {
+                        // Remove any empty inline chain left inside `wrapper`.
+                        let empty: Vec<NodeId> = dom.descendants(wrapper).ok()?
+                            .filter(|&n| dom.element(n).is_ok() && dom.child_count(n).ok() == Some(0))
+                            .collect();
+                        for e in empty.into_iter().rev() {
+                            if e != wrapper && dom.child_count(e).ok() == Some(0) {
+                                let _ = dom.remove_node(e);
+                            }
+                        }
+                        if dom.child_count(wrapper).ok() == Some(0) {
+                            dom.remove_node(wrapper).ok()?;
+                        }
+                    }
+                }
+            }
+        }
+        let children: Vec<NodeId> = dom.children(first_cell).ok()?.collect();
+        let mut lines: Vec<(Vec<NodeId>, Option<NodeId>)> = vec![(Vec::new(), None)];
+        for child in children {
+            if local_html(dom, child, "br") {
+                lines.last_mut()?.1 = Some(child);
+                lines.push((Vec::new(), None));
+            } else {
+                lines.last_mut()?.0.push(child);
+            }
+        }
+        if lines.last().is_some_and(|(nodes, br)| nodes.is_empty() && br.is_none()) && lines.len() > 1 {
+            lines.pop();
+        }
+        let line_of = |pt: Point| -> Option<usize> {
+            lines.iter().position(|(nodes, br)| {
+                nodes.iter().any(|&n| n == pt.0 || dom.contains(n, pt.0).unwrap_or(false))
+                    || br.is_some_and(|b| b == pt.0)
+            })
+        };
+        if let (Some(l0), Some(l1)) = (line_of(points[0]), line_of(points[1])) {
+            let (lo, hi) = (l0.min(l1), l0.max(l1));
+            let list = dom.create_element(doc, tag).ok()?;
+            let anchor = lines[lo].0.first().copied().or(lines[lo].1);
+            dom.insert_before(first_cell, list, anchor).ok()?;
+            for idx in lo..=hi {
+                let item = dom.create_element(doc, "li").ok()?;
+                for &node in &lines[idx].0 {
+                    dom.append_child(item, node).ok()?;
+                }
+                if dom.child_count(item).ok()? == 0 {
+                    let br = dom.create_element(doc, "br").ok()?;
+                    dom.append_child(item, br).ok()?;
+                }
+                dom.append_child(list, item).ok()?;
+                if let Some(br) = lines[idx].1 {
+                    dom.remove_node(br).ok()?;
+                }
+            }
+            return Some((points[0], points[1]));
+        }
+    }
     // Include intervening cells even if they contain a BR or no text.
     // A nested table is a single piece of content in its outer cell.
     let mut containers = Vec::new();
