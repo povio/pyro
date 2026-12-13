@@ -33,6 +33,22 @@ macro_rules! reflect_str {
     };
 }
 
+macro_rules! reflect_usv {
+    ($def:expr, $prop:literal, $attr:literal) => {
+        $def.accessor(
+            $prop,
+            |s, n| {
+                let dom = n.page().dom.borrow();
+                Ok(s.string(dom.get_attribute(n.id, $attr).js()?.unwrap_or("")))
+            },
+            |_s, n, v| {
+                let arg0 = dom_string(v)?;
+                n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js()
+            },
+        );
+    };
+}
+
 macro_rules! reflect_bool {
     ($def:expr, $prop:literal, $attr:literal) => {
         $def.accessor(
@@ -2569,7 +2585,7 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>, stringif
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
-    reflect_str!(def, "ping", "ping");
+    reflect_usv!(def, "ping", "ping");
     reflect_tokens!(def, "relList", "rel");
     if stringifier {
         def.pure_method("toString", 0, |s, n, _a| {
@@ -4473,7 +4489,7 @@ simple_class!(HtmlDataListElement, "HTMLDataListElement", HtmlElement, |def| {
 simple_class!(HtmlPictureElement, "HTMLPictureElement", HtmlElement);
 simple_class!(HtmlSourceElement, "HTMLSourceElement", HtmlElement, |def| {
     reflect_url!(def, "src", "src");
-    reflect_str!(def, "srcset", "srcset");
+    reflect_usv!(def, "srcset", "srcset");
     reflect_str!(def, "sizes", "sizes");
     reflect_str!(def, "type", "type");
     reflect_str!(def, "media", "media");
@@ -5076,6 +5092,7 @@ fn svg_rect_check<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, enclosure: bool)
     Ok(s.boolean(pyro_dom::svg_geometry::check_intersection(&dom, &layout, n.id, element, rect, enclosure)))
 }
 simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
+    crate::handlers::define_window_handlers(def);
     svg_fit_to_view_box(def);
     def.pure_method("getElementById", 1, |s, n, a| {
         let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
@@ -6112,7 +6129,7 @@ simple_class!(SvgAElement, "SVGAElement", SvgGraphicsElement, |def| {
     reflect_str!(def, "rel", "rel");
     reflect_tokens!(def, "relList", "rel");
     reflect_str!(def, "download", "download");
-    reflect_str!(def, "ping", "ping");
+    reflect_usv!(def, "ping", "ping");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
