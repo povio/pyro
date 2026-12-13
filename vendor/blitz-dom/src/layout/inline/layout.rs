@@ -1589,16 +1589,26 @@ impl LayoutPassState<'_> {
             // pyro: a button with no baseline (empty, or layout-contained) has one synthesized at
             // its block-end content edge (HTML § 15.5.2 "the button element"; Chromium), not at
             // its bottom margin edge (WPT css-contain `contain-layout-button-001`).
-            let button_content_end = style.flags.intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT).then(|| {
+            // `<input type=color>` likewise aligns its baseline at its block-end content edge.
+            let is_color_input = self.nodes[NodeId::from_u64(ibox.id)]
+                .element_data()
+                .is_some_and(|element| {
+                    element.name.local == markup5ever::local_name!("input")
+                        && element
+                            .attr(markup5ever::local_name!("type"))
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("color"))
+                });
+            let button_content_end = (style.flags.intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT) || is_color_input).then(|| {
                 style.border().resolve_or_zero(margin_basis.width, resolve_calc_value).bottom
                     + style.padding().resolve_or_zero(margin_basis.width, resolve_calc_value).bottom
             });
-            // pyro: a checkbox or a radio button has its baseline at its block-end border edge,
-            // its margin below it (Chromium; WPT css-writing-modes
+            // pyro: a native checkbox or radio button (`appearance != none/base`) has its baseline
+            // at its block-end border edge, its margin below it (Chromium; WPT css-writing-modes
             // `forms/{checkbox,radio}-appearance-native-vertical-*-baseline` in sideways lines).
+            // With `appearance: none`, it aligns like a replaced element (bottom margin edge).
             let toggle_border_end = !matches!(
                 style.style.get_box().appearance,
-                style::values::specified::Appearance::Base
+                style::values::specified::Appearance::Base | style::values::specified::Appearance::None
             ) && self.nodes[NodeId::from_u64(ibox.id)]
                 .element_data()
                 .is_some_and(|element| {
@@ -1683,7 +1693,7 @@ impl LayoutPassState<'_> {
                         .intersects(NodeFlags::IS_MATH_BOX | NodeFlags::IS_MATH_FRACTION)
                         || matches!(
                             self.nodes[child_id].primary_styles().map(|s| s.clone_display().inside()),
-                            Some(DisplayInside::Flex)
+                            Some(DisplayInside::Flex | DisplayInside::Grid)
                         ))
                 {
                     output = self.compute_child_layout(
