@@ -1582,9 +1582,22 @@ fn run_activation_behavior(
                 | InputType::Time
                 | InputType::Week => {
                     page.consume_transient_activation();
+                    if ev.state.borrow().is_trusted {
+                        crate::popover::show_input_picker(page, el);
+                    }
                 }
-                // A button or a text field: nothing a link around it would not also do.
-                _ => handled = false,
+                // A button or a text field: nothing a link around it would not also do, except a
+                // text-like field with a `list` `<datalist>` opens its picker on trusted click.
+                _ => {
+                    if ev.state.borrow().is_trusted
+                        && crate::show_picker::input_has_picker(&page.dom.borrow(), el)
+                    {
+                        page.consume_transient_activation();
+                        crate::popover::show_input_picker(page, el);
+                    } else {
+                        handled = false;
+                    }
+                }
             }
             if !disabled && matches!(ty, InputType::Submit | InputType::Image | InputType::Reset | InputType::Button) {
                 crate::popover::popover_target_activation(

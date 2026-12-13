@@ -15,7 +15,7 @@
 use std::rc::Rc;
 
 use pyro_dom::forms::InputType;
-use pyro_dom::NodeId;
+use pyro_dom::{Dom, NodeId};
 use pyro_js::{JsError, JsResult, Scope, Value};
 
 use crate::node::NodeData;
@@ -42,7 +42,51 @@ pub(crate) fn input<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
     }
     require_activation(page, "HTMLInputElement")?;
     page.consume_transient_activation();
+    if input_has_picker(&page.dom.borrow(), n.id) {
+        crate::popover::show_input_picker(page, n.id);
+    }
     Ok(s.undefined())
+}
+
+/// Whether `el` is an `<input>` that has a picker (date/time/color or a `list` pointing to a
+/// `<datalist>`).
+pub(crate) fn input_has_picker(dom: &Dom, el: NodeId) -> bool {
+    let Ok(ty) = dom.input_type(el) else {
+        return false;
+    };
+    if matches!(
+        ty,
+        InputType::Color
+            | InputType::Date
+            | InputType::DateTimeLocal
+            | InputType::Month
+            | InputType::Time
+            | InputType::Week
+    ) {
+        return true;
+    }
+    let list_applies = matches!(
+        ty,
+        InputType::Text
+            | InputType::Search
+            | InputType::Url
+            | InputType::Tel
+            | InputType::Email
+            | InputType::Number
+            | InputType::Range
+    );
+    if !list_applies {
+        return false;
+    }
+    let Ok(root) = dom.root_node(el, false) else {
+        return false;
+    };
+    dom.get_attribute(el, "list")
+        .ok()
+        .flatten()
+        .and_then(|id| dom.get_element_by_id(root, id).ok().flatten())
+        .and_then(|host| dom.resolve_reference_target(host).ok().flatten())
+        .is_some_and(|target| dom.element(target).is_ok_and(|e| e.is_html() && &*e.name.local == "datalist"))
 }
 
 /// `select.showPicker()`.

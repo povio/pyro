@@ -91,6 +91,9 @@ pub(crate) struct TopLayer {
     /// Selects (customizable, `appearance: base-select`) whose picker is
     /// open: they match `:open` ([`Dom::set_select_picker_open`]).
     pickers: FxHashSet<NodeId>,
+    /// `<input>` controls whose picker is open: they match `:open`
+    /// ([`Dom::set_input_picker_open`]).
+    input_pickers: FxHashSet<NodeId>,
     /// Showing `popover=hint` popovers, bottom first.
     hint_stack: Vec<NodeId>,
     /// The element that showed each showing popover (`popovertarget`,
@@ -453,6 +456,27 @@ impl Dom {
         Ok(())
     }
 
+    /// Opens or closes an `<input>`'s picker. An open picker is an auto popover: it is on top of
+    /// the auto popover stack (other auto popovers, dialogs and light dismiss close it) and the
+    /// input matches `:open`.
+    pub fn set_input_picker_open(&mut self, el: NodeId, open: bool) -> DomResult<()> {
+        let i = self.check(el)?;
+        let changed = if open {
+            self.top_layer.input_pickers.insert(el)
+        } else {
+            self.top_layer.input_pickers.remove(&el)
+        };
+        self.top_layer.auto_stack.retain(|&e| e != el);
+        if open {
+            self.top_layer.auto_stack.push(el);
+        }
+        if changed {
+            self.bump();
+            self.note(crate::dom::Change::State(i));
+        }
+        Ok(())
+    }
+
     /// Gives an interest invoker interest in its target (`Some`), or takes it away (`None`): the
     /// invoker matches `:interest-source` and the target `:interest-target` meanwhile. The
     /// bindings run the steps around it (`pyro-webapi/src/interest.rs`). One invoker has one
@@ -657,6 +681,11 @@ impl Dom {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&el)
     }
 
+    /// Whether an `<input>`'s picker is open.
+    pub fn is_input_picker_open(&self, el: NodeId) -> bool {
+        !self.top_layer.input_pickers.is_empty() && self.top_layer.input_pickers.contains(&el)
+    }
+
     /// Sets or clears `:filtered` on an `<option>` element.
     pub fn set_option_filtered(&mut self, option: NodeId, filtered: bool) -> DomResult<()> {
         let idx = self.check(option)?;
@@ -721,6 +750,11 @@ impl Dom {
 
     pub(crate) fn is_select_picker_open_idx(&self, idx: u32) -> bool {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&self.id_of(idx))
+    }
+
+    pub(crate) fn is_input_picker_open_idx(&self, idx: u32) -> bool {
+        !self.top_layer.input_pickers.is_empty()
+            && self.top_layer.input_pickers.contains(&self.id_of(idx))
     }
 
     pub fn open_select_pickers_empty(&self) -> bool {
@@ -1114,9 +1148,12 @@ impl Dom {
                 }
                 self.bump();
             }
-            // A removed select's picker closes.
+            // A removed select's or input's picker closes.
             if self.top_layer.pickers.contains(&id) {
                 let _ = self.set_select_picker_open(id, false);
+            }
+            if self.top_layer.input_pickers.contains(&id) {
+                let _ = self.set_input_picker_open(id, false);
             }
             if self.top_layer.pending.remove(&id) {
                 self.top_layer.exit(id);

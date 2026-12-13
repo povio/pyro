@@ -1196,6 +1196,8 @@ impl Dom {
                         "details" | "dialog" => e.attr_local(&local_name!("open")).is_some(),
                         // A customizable select whose picker is open.
                         "select" => self.is_select_picker_open_idx(idx),
+                        // An input whose picker (date/color/datalist/etc.) is open.
+                        "input" => self.is_input_picker_open_idx(idx),
                         // A menuitem currently invoking a showing popover via submenu or `command="toggle-menu"`.
                         "menuitem" => {
                             let is_toggle_menu = self.n(idx).parent != NIL
