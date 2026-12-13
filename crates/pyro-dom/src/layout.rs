@@ -9123,14 +9123,19 @@ impl Layout {
             let mut axes = ScrollAxes { x: any, y: any };
             let explicit = !script && self.element_scroll.contains_key(&node);
             let clip_box = intersect_clip_nodes(self, &clip_nodes);
+            let (stuck_x, stuck_y) = self.target_stuck_in_scroller(dom, el, node);
             let target = rect_override.unwrap_or_else(|| {
                 let mut r = self.scroll_margin_rect_clipped(dom, el, clip_box);
                 if script {
                     let sticky = self.sticky_map(dom);
                     if !sticky.is_empty() {
                         let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
-                        r.x -= kx;
-                        r.y -= ky;
+                        if !stuck_x {
+                            r.x -= kx;
+                        }
+                        if !stuck_y {
+                            r.y -= ky;
+                        }
                     }
                 }
                 r
@@ -9158,7 +9163,6 @@ impl Layout {
                 target_owns_snap_area = false;
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                 let [mut pl, mut pt, mut pr, mut pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
-                let (stuck_x, stuck_y) = self.target_stuck_in_scroller(dom, el, node);
                 if stuck_x { pl = 0.0; pr = 0.0; }
                 if stuck_y { pt = 0.0; pb = 0.0; }
                 let left = (axes.x || explicit)
@@ -9187,14 +9191,20 @@ impl Layout {
             return moved;
         }
         let clip_box = intersect_clip_nodes(self, &clip_nodes);
+        let root = dom.document_element(self.document()).ok().flatten();
+        let (stuck_x, stuck_y) = root.map_or((false, false), |r| self.target_stuck_in_scroller(dom, el, r));
         let target = rect_override.unwrap_or_else(|| {
             let mut r = self.scroll_margin_rect_clipped(dom, el, clip_box);
             if script {
                 let sticky = self.sticky_map(dom);
                 if !sticky.is_empty() {
                     let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
-                    r.x -= kx;
-                    r.y -= ky;
+                    if !stuck_x {
+                        r.x -= kx;
+                    }
+                    if !stuck_y {
+                        r.y -= ky;
+                    }
                 }
             }
             r
@@ -9205,7 +9215,6 @@ impl Layout {
             self.synced_geometry_source(dom).and_then(|s| s.viewport_gutters()).unwrap_or([0.0; 4]);
         let (offset_x, offset_y) = alignment.offsets(|| self.viewport_style_element(dom)
             .and_then(|node| self.style.stylo_style(dom, node)).map(|style| style.writing_mode));
-        let root = dom.document_element(self.document()).ok().flatten();
         let any_axes = if script { alignment.any_axes() } else { [false, false] };
         let (offset_x, offset_y) = if target_owns_snap_area {
             if let Some(container) = root.or_else(|| self.viewport_style_element(dom)) {
@@ -9217,7 +9226,9 @@ impl Layout {
             (offset_x, offset_y)
         };
         let (width, height) = (self.inner_width() as f64 - gl - gr, self.inner_height() as f64 - gt - gb);
-        let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, root, width, height);
+        let [mut pl, mut pt, mut pr, mut pb] = self.reveal_scroll_padding(dom, alignment, root, width, height);
+        if stuck_x { pl = 0.0; pr = 0.0; }
+        if stuck_y { pt = 0.0; pb = 0.0; }
         let left = offset_x(target.left() - gl - pl, target.width, (width - pl - pr).max(0.0), self.window_scroll.0 as i64);
         let top = offset_y(target.top() - gt - pt, target.height, (height - pt - pb).max(0.0), self.window_scroll.1 as i64);
         if self.window_scroll_to(dom, left, top) {
