@@ -2442,6 +2442,7 @@ impl JsClass for WorkerGlobalScope {
         def.getter("indexedDB", |s, g| crate::indexeddb::window_factory(s, &g.target.page));
         def.getter("caches", |s, g| crate::cache_storage::caches(s, &g.target.page));
         crate::cache_storage::define_globals(def);
+        crate::webxr::define_webgl_globals(def);
         def.method("setTimeout", 1, |s, g, a| set_timer(s, g, a, false));
         def.method("setInterval", 1, |s, g, a| set_timer(s, g, a, true));
         def.method("clearTimeout", 0, clear_timer);

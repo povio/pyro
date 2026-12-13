@@ -54,6 +54,10 @@
     O.defineProperty(setter, 'name', { value: 'set ' + prop, configurable: true });
     O.defineProperty(ctor.prototype, prop, { configurable: true, enumerable: true, get: getter, set: setter });
   };
+  const ownTag = (self, target) => {
+    const tag = target && target.prototype && target.prototype[Symbol.toStringTag];
+    if (tag) O.defineProperty(self, Symbol.toStringTag, { value: tag, configurable: true });
+  };
   const task = (fn) => setTimeout(fn, 0);
   const fire = (target, ev) => { try { target.dispatchEvent(ev); } catch (_) {} };
   const token = Symbol('xr');
@@ -326,6 +330,7 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.session) throw new TypeErrorC("Failed to construct 'XRSessionEvent': session is required.");
       super(type, init);
+      ownTag(this, new.target);
       xrEvents.set(this, { session: init.session });
     }
     get session() { return slot(xrEvents, this).session; }
@@ -336,6 +341,7 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.frame || !init.inputSource) throw new TypeErrorC("Failed to construct 'XRInputSourceEvent': frame and inputSource are required.");
       super(type, init);
+      ownTag(this, new.target);
       xrEvents.set(this, { frame: init.frame, inputSource: init.inputSource });
     }
     get frame() { return slot(xrEvents, this).frame; }
@@ -347,6 +353,7 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.session || !init.added || !init.removed) throw new TypeErrorC("Failed to construct 'XRInputSourcesChangeEvent': session, added, removed are required.");
       super(type, init);
+      ownTag(this, new.target);
       xrEvents.set(this, {
         session: init.session,
         added: O.freeze(Array.from(init.added)),
@@ -363,6 +370,7 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.referenceSpace) throw new TypeErrorC("Failed to construct 'XRReferenceSpaceEvent': referenceSpace is required.");
       super(type, init);
+      ownTag(this, new.target);
       xrEvents.set(this, {
         referenceSpace: init.referenceSpace,
         transform: init.transform || null,
@@ -379,6 +387,7 @@
         throw new TypeErrorC("Failed to construct 'XRVisibilityMaskChangeEvent': session, eye, index are required.");
       }
       super(type, init);
+      ownTag(this, new.target);
       xrEvents.set(this, {
         session: init.session,
         eye: String(init.eye),
@@ -399,6 +408,7 @@
     constructor(type, init) {
       if (arguments.length < 2 || !init || !init.layer) throw new TypeErrorC("Failed to construct 'XRLayerEvent': layer is required.");
       super(type, init);
+      ownTag(this, new.target);
       xrEvents.set(this, { layer: init.layer });
     }
     get layer() { return slot(xrEvents, this).layer; }
@@ -411,6 +421,7 @@
     constructor(t, granted = []) {
       if (t !== token) throw illegal('XRPermissionStatus');
       super();
+      ownTag(this, new.target);
       xrPermStatuses.set(this, { granted: O.freeze(granted.slice()) });
     }
     get granted() { return slot(xrPermStatuses, this).granted; }
@@ -424,6 +435,7 @@
     constructor(t, info) {
       if (t !== token) throw illegal('XRSpace');
       super();
+      ownTag(this, new.target);
       spaces.set(this, info);
     }
   }
@@ -754,6 +766,7 @@
       }
       const init = eventInit === null ? {} : eventInit;
       super(type, init);
+      ownTag(this, new.target);
       this.#statusMessage = init.statusMessage === undefined ? '' : String(init.statusMessage);
     }
     get statusMessage() { return this.#statusMessage; }
@@ -2243,6 +2256,7 @@
     constructor(t) {
       if (t !== token) throw illegal('XRLayer');
       super();
+      ownTag(this, new.target);
     }
   }
   idl(XRLayer, 'XRLayer');
@@ -2581,6 +2595,7 @@
     constructor(t, session, format) {
       if (t !== token) throw illegal('XRLightProbe');
       super();
+      ownTag(this, new.target);
       const probeSpace = new XRSpace(token, { kind: 'light-probe', session, mat: matIdentity() });
       lightProbes.set(this, { session, format, probeSpace, handlers: O.create(null) });
     }
@@ -3430,6 +3445,7 @@
     constructor(t, info) {
       if (t !== token) throw illegal('XRSession');
       super();
+      ownTag(this, new.target);
       sessions.set(this, info);
       sessionsActive.add(this);
     }
@@ -4207,6 +4223,7 @@
     constructor(t) {
       if (t !== token) throw illegal('XRSystem');
       super();
+      ownTag(this, new.target);
     }
     get test() { return xrTestApi; }
     isSessionSupported(mode) {

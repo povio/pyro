@@ -298,6 +298,7 @@
       const init = initDict === undefined || initDict === null ? {} : initDict;
       if (!isObj(init)) throw new TypeErrorC("Failed to construct 'ValueEvent': The provided value is not of type 'ValueEventInit'.");
       super(type, init);
+      defineProperty(this, symbolToStringTag, { value: 'ValueEvent', configurable: true });
       weakMapSet(BRAND, this, { __cls: 'ValueEvent', value: init.value === undefined ? null : init.value });
     }
     get value() { return brandOf(this, 'ValueEvent', 'value').value; }
@@ -996,6 +997,7 @@
     constructor(...args) {
       if (args[0] !== token) throw illegal('BluetoothDevice');
       super();
+      defineProperty(this, symbolToStringTag, { value: 'BluetoothDevice', configurable: true });
     }
     get id() { return brandOf(this, 'BluetoothDevice', 'id').id; }
     get name() { return brandOf(this, 'BluetoothDevice', 'name').name; }
@@ -1278,6 +1280,7 @@
     constructor(...args) {
       if (args[0] !== token) throw illegal('Bluetooth');
       super();
+      defineProperty(this, symbolToStringTag, { value: 'Bluetooth', configurable: true });
       weakMapSet(BRAND, this, { __cls: 'Bluetooth', referringDevice: null });
     }
     get referringDevice() { return brandOf(this, 'Bluetooth', 'referringDevice').referringDevice; }
