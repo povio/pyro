@@ -538,13 +538,12 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
         }
     }
     state.math_stretch = saved_stretch;
-    let all_stretchy = stretchy.len() == metrics.len();
     let mut ascent = 0.0f32;
     let mut descent = 0.0f32;
     for (index, child) in metrics.iter().enumerate() {
         let is_stretchy = stretchy.iter().any(|&(i, _)| i == index);
         let is_large = stretchy.iter().find(|&&(i, _)| i == index).is_some_and(|&(_, core)| is_display_largeop(state, core));
-        if !is_stretchy || all_stretchy || is_large {
+        if !is_stretchy || is_large {
             ascent = ascent.max(child.ink_ascent);
             descent = descent.max(child.ink_descent);
         }

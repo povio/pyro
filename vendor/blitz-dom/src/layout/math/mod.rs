@@ -350,10 +350,14 @@ pub(crate) fn build_children_in(doc: &BaseDocument, node_id: NodeId, children: &
         &*e.name.local == "math"
             && e.attr(LocalName::from("display")).is_some_and(|v| v.eq_ignore_ascii_case("block"))
     });
+    let blockified_inline = node
+        .primary_styles()
+        .is_some_and(|s| s.get_box().original_display.outside() == DisplayOutside::Inline);
     let flow = display.inside() == DisplayInside::Flow
         && !display.is_list_item()
         && !display.is_pyro_ruby()
-        && (display.outside() == DisplayOutside::Inline || (display.outside() == DisplayOutside::Block && is_block_math));
+        && (display.outside() == DisplayOutside::Inline
+            || (display.outside() == DisplayOutside::Block && (is_block_math || blockified_inline)));
     if !flow && !(cell && display.inside() == DisplayInside::TableCell) {
         return false;
     }
