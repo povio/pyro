@@ -214,3 +214,10 @@ fn more_inline_spans_than_style_ids_paint() {
     let image = render(&format!("{}<p>end", "<span></span>".repeat(66_000)));
     assert!(image.data.chunks(4).any(|p| p[..3] != [255, 255, 255]), "the text is painted");
 }
+
+#[test]
+fn first_line_float_in_inline() {
+    let a = render("<style>div{color:red}div:first-line{color:green}</style><div><span><span style=\"float:left\">This should be green</span></span></div>");
+    let b = render("<style>div{color:green}</style><div><span style=\"float:left\">This should be green</span></div>");
+    assert_eq!(a.data, b.data);
+}
