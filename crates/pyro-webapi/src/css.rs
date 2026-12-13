@@ -1115,8 +1115,6 @@ fn expose_on_style_properties_prototype(property: &str) -> bool {
                 | "scroll-snap-margin-right"
                 | "scroll-snap-margin-bottom"
                 | "scroll-snap-margin-left"
-                | "max-size"
-                | "min-size"
                 | "-webkit-font-smoothing"
                 | "-webkit-mask-box-image"
                 | "-webkit-mask-box-image-outset"
