@@ -23,6 +23,7 @@ pub(crate) struct BuilderOptions<'a> {
     scale: f32,
     quantize: bool,
     base_direction: BaseDirection,
+    plaintext_rtl: bool,
     line_break_override: Option<&'a LineBreakOverrideFn>,
 }
 
@@ -32,6 +33,7 @@ impl BuilderOptions<'_> {
             scale,
             quantize,
             base_direction: BaseDirection::Auto,
+            plaintext_rtl: false,
             line_break_override: None,
         }
     }
@@ -88,6 +90,12 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
     /// The default is [`BaseDirection::Auto`], which infers the direction from the text.
     pub fn set_base_direction(&mut self, base_direction: BaseDirection) {
         self.options.base_direction = base_direction;
+    }
+
+    /// Sets the fallback direction (`rtl` when `true`) for `BaseDirection::Auto` when the first
+    /// paragraph has no strong directional characters.
+    pub fn set_plaintext_rtl(&mut self, plaintext_rtl: bool) {
+        self.options.plaintext_rtl = plaintext_rtl;
     }
 
 
@@ -195,6 +203,12 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
     /// The default is [`BaseDirection::Auto`], which infers the direction from the text.
     pub fn set_base_direction(&mut self, base_direction: BaseDirection) {
         self.options.base_direction = base_direction;
+    }
+
+    /// Sets the fallback direction (`rtl` when `true`) for `BaseDirection::Auto` when the first
+    /// paragraph has no strong directional characters.
+    pub fn set_plaintext_rtl(&mut self, plaintext_rtl: bool) {
+        self.options.plaintext_rtl = plaintext_rtl;
     }
 
 
@@ -398,6 +412,12 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
         self.options.base_direction = base_direction;
     }
 
+    /// Sets the fallback direction (`rtl` when `true`) for `BaseDirection::Auto` when the first
+    /// paragraph has no strong directional characters.
+    pub fn set_plaintext_rtl(&mut self, plaintext_rtl: bool) {
+        self.options.plaintext_rtl = plaintext_rtl;
+    }
+
 
     /// Set the callback which will be called as a first provider of line breaking decisions.
     ///
@@ -488,6 +508,7 @@ fn build_into_layout<B: Brush>(
             options.scale,
             options.quantize,
             options.base_direction,
+            options.plaintext_rtl,
             lbo,
         )
     {
@@ -506,6 +527,7 @@ fn build_into_layout<B: Brush>(
         lcx,
         text,
         options.base_direction,
+        options.plaintext_rtl,
         options.line_break_override,
     );
 
@@ -679,6 +701,7 @@ fn build_into_layout<B: Brush>(
             options.scale,
             options.quantize,
             options.base_direction,
+            options.plaintext_rtl,
             lbo,
         );
         lcx.build_cache.insert(key, &layout.data);

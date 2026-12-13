@@ -76,6 +76,9 @@ pub struct AnalysisOptions<'a> {
     ///
     /// Defaults to [`BaseDirection::Auto`], which infers the direction from the text.
     pub base_direction: BaseDirection,
+    /// Fallback direction (`rtl` when `true`) for `BaseDirection::Auto` when the first paragraph
+    /// has no strong directional characters.
+    pub plaintext_rtl: bool,
 
     /// Line breaking configuration for ranges of the source text.
     ///

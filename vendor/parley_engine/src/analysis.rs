@@ -1087,12 +1087,18 @@ pub(crate) fn analyze_text(
         analysis.object_levels.clear();
         analysis.paragraph_levels.clear();
         let mut start = 0;
+        let mut fallback = BidiLevel::new(u8::from(options.plaintext_rtl));
         while start < stream.len() {
             let end = stream[start..]
                 .iter()
                 .position(|(_, (class, _))| *class == BidiClass::ParagraphSeparator)
                 .map_or(stream.len(), |at| start + at + 1);
-            analyzer.bidi.resolve(stream[start..end].iter().cloned(), options.base_direction);
+            analyzer.bidi.resolve_with_fallback(
+                stream[start..end].iter().cloned(),
+                options.base_direction,
+                fallback,
+            );
+            fallback = analyzer.bidi.base_level();
             if start == 0 {
                 analysis.paragraph_level = analyzer.bidi.base_level();
             } else {

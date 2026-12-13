@@ -1245,6 +1245,10 @@ fn build_inline_layout_with(
             direction,
             root_bidi,
         ));
+        builder.set_plaintext_rtl(
+            stylo_to_parley::base_direction(direction, style::values::computed::UnicodeBidi::Normal)
+                == parley::BaseDirection::Rtl,
+        );
     }
 
     let text_transform = root_node_style
