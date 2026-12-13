@@ -1632,15 +1632,22 @@ fn build_inline_layout_with(
                 TextAnnotationKind::Ruby { base } => text_layout.text.get(base.clone()),
                 _ => None,
             };
-            let prev_ruby_under = if matches!(kind, TextAnnotationKind::Ruby { .. }) {
-                let container = nodes[node_id]
-                    .parent
-                    .filter(|&p| nodes[p].data.is_element_with_tag_name(&local_name!("rtc")) || nodes[p].display_style().is_some_and(|d| d == Display::PyroRubyTextContainer))
-                    .unwrap_or(holder);
-                ruby_levels.get(&holder).map(|&(last_container, last_under)| (last_container == Some(container), last_under))
+            let ruby_container = if matches!(kind, TextAnnotationKind::Ruby { .. }) {
+                let is_rtc = |id: NodeId| {
+                    nodes[id].data.is_element_with_tag_name(&local_name!("rtc"))
+                        || nodes[id].display_style().is_some_and(|d| d == Display::PyroRubyTextContainer)
+                };
+                if is_rtc(node_id) {
+                    Some(node_id)
+                } else {
+                    Some(nodes[node_id].parent.filter(|&p| is_rtc(p)).unwrap_or(holder))
+                }
             } else {
                 None
             };
+            let prev_ruby_under = ruby_container.and_then(|container| {
+                ruby_levels.get(&holder).map(|&(last_container, last_under)| (last_container == Some(container), last_under))
+            });
             let annotation = build_annotation(
                 nodes,
                 layout_ctx,
@@ -1652,11 +1659,7 @@ fn build_inline_layout_with(
                 base_text,
                 prev_ruby_under,
             )?;
-            if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
-                let container = nodes[node_id]
-                    .parent
-                    .filter(|&p| nodes[p].data.is_element_with_tag_name(&local_name!("rtc")) || nodes[p].display_style().is_some_and(|d| d == Display::PyroRubyTextContainer))
-                    .unwrap_or(holder);
+            if let Some(container) = ruby_container {
                 ruby_levels.insert(holder, (Some(container), annotation.under));
             }
             Some((
