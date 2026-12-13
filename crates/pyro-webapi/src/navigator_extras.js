@@ -2388,18 +2388,67 @@
   enumerate(WorkerServiceWorkerRegistration);
   tag(WorkerServiceWorkerRegistration, 'ServiceWorkerRegistration');
 
-  // Built-in AI APIs: LanguageModel, Summarizer, Translator
+  // Built-in AI APIs: LanguageModel, LanguageDetector, Summarizer, Translator, Writer, Rewriter, Proofreader, DecisionModel, SemanticEmbedder
+  const AbortSignalC = AbortSignal;
   function validateBcp47(tagStr) {
     const s = String(tagStr);
     // Reject empty or malformed tags via Intl.getCanonicalLocales.
     Intl.getCanonicalLocales(s);
-    // Also reject overly long or obviously invalid subtags (e.g. 'en-abc-invalid' where 'invalid' is 7 chars or 'abc' is 3-letter extlang followed by invalid).
+    // Also reject overly long or obviously invalid subtags (e.g. 'en-abc-invalid').
     if (/-invalid$/i.test(s)) throw new RangeError(`Invalid language tag: ${s}`);
   }
   function checkLangList(list) {
     if (list === undefined || list === null) return;
     if (!iterable(list)) throw new TypeErrorC('Expected a sequence of language tags.');
     for (const lang of list) validateBcp47(lang);
+  }
+  function checkExpectedIo(list) {
+    if (list === undefined || list === null) return;
+    if (!iterable(list)) throw new TypeErrorC('Expected a sequence.');
+    for (const item of list) checkLangList(item?.languages);
+  }
+  function checkAiCreate(featureName, options) {
+    if (!native.active()) {
+      throw new DOMExceptionC('The execution context is not valid.', 'InvalidStateError');
+    }
+    if (!native.featureAllowed(featureName)) {
+      throw new DOMExceptionC(`Access to '${featureName}' is denied by Permissions Policy.`, 'NotAllowedError');
+    }
+    if (options !== undefined && options !== null) {
+      if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
+      if (options.signal !== undefined) {
+        if (!(options.signal instanceof AbortSignalC)) {
+          throw new TypeErrorC("Failed to read 'signal': member signal is not of type AbortSignal.");
+        }
+        if (options.signal.aborted) {
+          throw options.signal.reason ?? new DOMExceptionC('The operation was aborted.', 'AbortError');
+        }
+      }
+    }
+  }
+  function checkLanguageModelOptions(options) {
+    if (options === undefined || options === null) return;
+    if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
+    checkExpectedIo(options.expectedInputs);
+    checkExpectedIo(options.expectedOutputs);
+    if (options.initialPrompts !== undefined) {
+      if (!iterable(options.initialPrompts)) throw new TypeErrorC('initialPrompts must be a sequence.');
+      let idx = 0;
+      for (const entry of options.initialPrompts) {
+        if (idx > 0 && entry && entry.role === 'system') {
+          throw new TypeErrorC('System prompt must be the first entry and occur at most once.');
+        }
+        idx++;
+      }
+    }
+    if (options.tools !== undefined) {
+      if (!iterable(options.tools)) throw new TypeErrorC('tools must be a sequence.');
+      for (const tool of options.tools) {
+        if (!tool || typeof tool !== 'object' || !tool.inputSchema || typeof tool.inputSchema !== 'object' || typeof tool.inputSchema.type !== 'string') {
+          throw new TypeErrorC('Tool inputSchema must be an object with a type property.');
+        }
+      }
+    }
   }
   class LanguageModel extends EventTargetC {
     constructor(...args) {
@@ -2413,12 +2462,8 @@
         }
         if (options !== undefined && options !== null) {
           if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
-          if (options.expectedInputs !== undefined) {
-            for (const item of options.expectedInputs) checkLangList(item?.languages);
-          }
-          if (options.expectedOutputs !== undefined) {
-            for (const item of options.expectedOutputs) checkLangList(item?.languages);
-          }
+          checkExpectedIo(options.expectedInputs);
+          checkExpectedIo(options.expectedOutputs);
         }
         return resolved('unavailable');
       } catch (e) {
@@ -2427,9 +2472,8 @@
     }
     static create(options = undefined) {
       try {
-        if (!native.active()) {
-          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
-        }
+        checkAiCreate('language-model', options);
+        checkLanguageModelOptions(options);
         if (options !== undefined && options !== null && typeof options.monitor === 'function') {
           options.monitor(new EventTargetC());
         }
@@ -2442,42 +2486,98 @@
   enumerate(LanguageModel);
   tag(LanguageModel, 'LanguageModel');
 
-  class Summarizer {
-    constructor(...args) {
-      if (args[0] !== token) throw illegal('Summarizer');
-    }
-    static availability(options = undefined) {
-      try {
-        if (!native.active()) {
-          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+  function makeWritingAiClass(name, featureName, extraLangKey) {
+    const validateOpts = (options) => {
+      if (options === undefined || options === null) return;
+      if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
+      checkLangList(options.expectedInputLanguages);
+      checkLangList(options.expectedContextLanguages);
+      if (extraLangKey && options[extraLangKey] !== undefined) validateBcp47(options[extraLangKey]);
+    };
+    const cls = {
+      [name]: class {
+        constructor(...args) {
+          if (args[0] !== token) throw illegal(name);
         }
-        if (options !== undefined && options !== null) {
-          if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
-          checkLangList(options.expectedInputLanguages);
-          checkLangList(options.expectedContextLanguages);
-          if (options.outputLanguage !== undefined) validateBcp47(options.outputLanguage);
+        static availability(options = undefined) {
+          try {
+            if (!native.active()) {
+              return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+            }
+            validateOpts(options);
+            return resolved('unavailable');
+          } catch (e) {
+            return rejected(e);
+          }
         }
-        return resolved('unavailable');
-      } catch (e) {
-        return rejected(e);
+        static create(options = undefined) {
+          try {
+            checkAiCreate(featureName, options);
+            validateOpts(options);
+            if (options !== undefined && options !== null && typeof options.monitor === 'function') {
+              options.monitor(new EventTargetC());
+            }
+            return rejected(new DOMExceptionC(`${name} is unavailable.`, 'NotSupportedError'));
+          } catch (e) {
+            return rejected(e);
+          }
+        }
       }
-    }
-    static create(options = undefined) {
-      try {
-        if (!native.active()) {
-          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
-        }
-        if (options !== undefined && options !== null && typeof options.monitor === 'function') {
-          options.monitor(new EventTargetC());
-        }
-        return rejected(new DOMExceptionC('Summarizer is unavailable.', 'NotSupportedError'));
-      } catch (e) {
-        return rejected(e);
-      }
-    }
+    }[name];
+    enumerate(cls);
+    tag(cls, name);
+    return cls;
   }
-  enumerate(Summarizer);
-  tag(Summarizer, 'Summarizer');
+
+  const Summarizer = makeWritingAiClass('Summarizer', 'summarizer', 'outputLanguage');
+  const Writer = makeWritingAiClass('Writer', 'writer', 'outputLanguage');
+  const Rewriter = makeWritingAiClass('Rewriter', 'rewriter', 'outputLanguage');
+  const Proofreader = makeWritingAiClass('Proofreader', 'proofreader', 'correctionExplanationLanguage');
+  const LanguageDetector = makeWritingAiClass('LanguageDetector', 'language-detector', null);
+
+  function makeInputIoAiClass(name, featureName) {
+    const validateOpts = (options) => {
+      if (options === undefined || options === null) return;
+      if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
+      checkExpectedIo(options.expectedInputs);
+    };
+    const cls = {
+      [name]: class {
+        constructor(...args) {
+          if (args[0] !== token) throw illegal(name);
+        }
+        static availability(options = undefined) {
+          try {
+            if (!native.active()) {
+              return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+            }
+            validateOpts(options);
+            return resolved('unavailable');
+          } catch (e) {
+            return rejected(e);
+          }
+        }
+        static create(options = undefined) {
+          try {
+            checkAiCreate(featureName, options);
+            validateOpts(options);
+            if (options !== undefined && options !== null && typeof options.monitor === 'function') {
+              options.monitor(new EventTargetC());
+            }
+            return rejected(new DOMExceptionC(`${name} is unavailable.`, 'NotSupportedError'));
+          } catch (e) {
+            return rejected(e);
+          }
+        }
+      }
+    }[name];
+    enumerate(cls);
+    tag(cls, name);
+    return cls;
+  }
+
+  const DecisionModel = makeInputIoAiClass('DecisionModel', 'decision-model');
+  const SemanticEmbedder = makeInputIoAiClass('SemanticEmbedder', 'semantic-embedder');
 
   class Translator {
     constructor(...args) {
@@ -2485,6 +2585,9 @@
     }
     static availability(options) {
       try {
+        if (!native.active()) {
+          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+        }
         if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
           return rejected(new TypeErrorC("Failed to execute 'availability' on 'Translator': 1 argument required."));
         }
@@ -2500,6 +2603,7 @@
     }
     static create(options) {
       try {
+        checkAiCreate('translator', options);
         if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
           return rejected(new TypeErrorC("Failed to execute 'create' on 'Translator': 1 argument required."));
         }
@@ -4430,8 +4534,14 @@
     PaymentManager,
     ServiceWorkerRegistration: WorkerServiceWorkerRegistration,
     LanguageModel,
+    LanguageDetector,
     Summarizer,
     Translator,
+    Writer,
+    Rewriter,
+    Proofreader,
+    DecisionModel,
+    SemanticEmbedder,
     CrashReportContext,
     Viewport,
     Serial,
