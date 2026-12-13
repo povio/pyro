@@ -600,8 +600,8 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
                 && dom.is_disabled(f).unwrap_or(false)
         })
     };
-    if let Some(f) = lost {
-        blur_element(page, f);
+    if lost.is_some() {
+        schedule_focus_fixup(page);
     }
 }
 
@@ -692,13 +692,10 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
 /// area, i.e. it landed in an inert or non-rendered subtree. As in Chromium
 /// the element then gets `blur` and `focusout` and the body is active.
 pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
-    let Some(hooks) = page.hooks() else { return };
-    let weak = Rc::downgrade(page);
-    hooks.post_task(Box::new(move || {
-        if let Some(page) = weak.upgrade() {
-            run_focus_fixup(&page);
-        }
-    }));
+    page.pending_focus_fixup.set(true);
+    if let Some(hooks) = page.hooks() {
+        hooks.request_rendering_frame();
+    }
 }
 
 /// Elements that take typed text (text controls, editable content): mouse
@@ -833,8 +830,8 @@ pub fn run_focus_fixup(page: &Rc<PageDom>) {
             || default_summary_stop(&layout, &dom, f);
         (!focusable).then_some(f)
     };
-    if let Some(f) = lost {
-        blur_element(page, f);
+    if lost.is_some() {
+        schedule_focus_fixup(page);
     }
 }
 
@@ -851,6 +848,9 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
     // Permission elements: a change of their look or place restarts their click cooldown (one
     // empty-map test without any).
     crate::permission_element::observe(page);
+    if page.pending_focus_fixup.replace(false) {
+        run_focus_fixup(page);
+    }
     if page.dom.borrow().focused(page.document()).ok().flatten().is_none() {
         return;
     }
@@ -859,12 +859,17 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let area = dom.element(f).is_ok_and(|e| e.is_html() && &*e.name.local == "area");
+        let dialog = dom.element(f).is_ok_and(|e| e.is_html() && &*e.name.local == "dialog");
         // Not rendered, `visibility: hidden` (Chromium's focusable-style check: a style change or a
         // container query that hides the focused element blurs it; WPT css-conditional
         // `container-queries/layout-dependent-focus`), or inert (`inert` on it or an ancestor, a
         // modal dialog elsewhere): no longer a focusable area.
         let rendered = layout.check_visibility(&dom, f, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false });
-        (!area && !page.popover.forced_focus(f) && (!rendered || layout.style().is_inert(&dom, f))).then_some(f)
+        let focusable = area || dialog
+            || node_focusable(&layout, &dom, f)
+            || is_keyboard_focusable_scroller(&layout, &dom, f)
+            || default_summary_stop(&layout, &dom, f);
+        (!area && !page.popover.forced_focus(f) && (!rendered || layout.style().is_inert(&dom, f) || !focusable)).then_some(f)
     };
     if let Some(f) = lost {
         blur_element(page, f);

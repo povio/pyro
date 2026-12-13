@@ -125,8 +125,7 @@ pub(crate) fn apply_window_features(
     let position = |requested: Option<i32>, available: u32| {
         (requested.unwrap_or(0).max(0) as u32).min(available) as i32
     };
-    (features.is_popup, position(features.left, screen_width.saturating_sub(viewport.width)),
-        position(features.top, screen_height.saturating_sub(viewport.height)))
+    (features.is_popup, position(features.left, screen_width), position(features.top, screen_height))
 }
 
 #[derive(Clone)]
