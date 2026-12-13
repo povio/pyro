@@ -46,6 +46,7 @@ where
         "BrowserCaptureMediaStreamTrack",
         "MediaStreamTrackProcessor",
         "MediaStreamTrackGenerator",
+        "MediaStreamTrackHandle",
     );
 }
 
@@ -64,6 +65,7 @@ where
         "MediaStreamTrackAudioStats",
         "MediaStreamTrackProcessor",
         "MediaStreamTrackGenerator",
+        "MediaStreamTrackHandle",
         "VideoTrackGenerator",
     );
 }
@@ -401,6 +403,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
     native.set_atom("active", active.value())?;
+    let close_writable = s.function("closeWritable", |s, _, args| {
+        let page = crate::target::page_of(s)?;
+        let m = crate::streams::module(s, &page)?;
+        if let Some(f) = m.get_atom("closeWritable")?.as_object() {
+            return f.call(None, &[args.get(0)]);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("closeWritable", close_writable.value())?;
     let note_track = s.function("noteTrack", |s, _, a| {
         if let Ok(page) = crate::target::page_of(s) {
             let delta = a.get(0).to_number().unwrap_or(1.0) as isize;

@@ -2442,6 +2442,7 @@ impl JsClass for WorkerGlobalScope {
         def.getter("indexedDB", |s, g| crate::indexeddb::window_factory(s, &g.target.page));
         def.getter("caches", |s, g| crate::cache_storage::caches(s, &g.target.page));
         crate::cache_storage::define_globals(def);
+        crate::webxr::define_webgl_globals(def);
         def.method("setTimeout", 1, |s, g, a| set_timer(s, g, a, false));
         def.method("setInterval", 1, |s, g, a| set_timer(s, g, a, true));
         def.method("clearTimeout", 0, clear_timer);
@@ -2669,7 +2670,7 @@ impl JsClass for WorkerGlobalScope {
             "MIDIConnectionEvent",
             "ContentIndex",
         );
-        def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
+        def.promise_method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
         def.method("structuredClone", 1, |s, _g, args| crate::structured_clone::invoke_public(s, &args));
     }
 }
@@ -2683,6 +2684,7 @@ impl JsClass for DedicatedWorkerGlobalScope {
         def.global_own_only();
         crate::canvas::define_video_globals(def);
         crate::media_stream::define_worker_globals(def);
+        crate::webnn::define_globals(def);
         // [Replaceable]: assignment shadows it; the worker's name stays.
         def.accessor(
             "name",
@@ -2888,6 +2890,7 @@ impl JsClass for WorkerNavigator {
         def.promise_method("setAppBadge", 0, |s, _ua, a| crate::window::set_app_badge(s, a));
         def.promise_method("clearAppBadge", 0, |s, _ua, _a| crate::window::resolved_undefined(s));
         def.getter("wakeLock", |s, _ua| crate::wake_lock::wake_lock(s, &crate::target::page_of(s)?));
+        def.getter("ml", |s, _ua| crate::webnn::ml(s, &crate::target::page_of(s)?));
     }
 }
 
@@ -3168,6 +3171,12 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     }
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some_and(|g| !g.secure) {
         s.global().delete("VideoDecoder")?;
+        for name in ["ML", "MLContext", "MLGraph", "MLGraphBuilder", "MLOperand", "MLTensor"] {
+            s.global().delete(name)?;
+        }
+    }
+    if s.global_data::<DedicatedWorkerGlobalScope>().is_none() || secure_worker(s) != Some(true) {
+        s.delete_prototype_members_by_name("WorkerNavigator", &["ml"])?;
     }
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
         s.eval(

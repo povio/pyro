@@ -1357,8 +1357,40 @@ fn build_inline_layout_with(
     let first_letter_split = text_layout.first_letter.clone();
     let first_letter = first_letter_split.as_ref();
 
-    // pyro: a piece of the split inlines whose box holds it is wrapped in their spans.
-    let pieces = split_pieces(nodes, inline_context_root_node_id);
+    // pyro: a piece of the split inlines whose box holds it is wrapped in their spans,
+    // except an empty split fragment (e.g. an empty `<span>` between two blocks) has no box
+    // fragment to wrap with `box-decoration-break: clone` (CSS Break 3 §3.4, WPT
+    // `box-decoration-break-clone-block-in-inline-001`).
+    fn inline_fragment_has_content(nodes: &crate::NodeTree, id: NodeId) -> bool {
+        let node = &nodes[id];
+        if node.before().is_some() || node.after().is_some() {
+            return true;
+        }
+        node.children.iter().any(|&child_id| {
+            let child = &nodes[child_id];
+            match &child.data {
+                NodeData::Text(data) => !data.content.is_empty(),
+                NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                    let Some(style) = child.primary_styles() else { return false };
+                    let d = style.clone_display();
+                    if d == style::values::computed::Display::None {
+                        return false;
+                    }
+                    if !matches!((d.outside(), d.inside()), (DisplayOutside::Inline, DisplayInside::Flow) | (DisplayOutside::None, DisplayInside::Contents)) {
+                        return true;
+                    }
+                    let (start_edge, end_edge, _) = span_edge_widths_with_wm(&style, 0.0, style.writing_mode);
+                    start_edge.is_some() || end_edge.is_some() || inline_fragment_has_content(nodes, child_id)
+                }
+                _ => false,
+            }
+        })
+    }
+    let pieces = if inline_fragment_has_content(nodes, inline_context_root_node_id) {
+        split_pieces(nodes, inline_context_root_node_id)
+    } else {
+        Vec::new()
+    };
     let mut piece_ends = Vec::with_capacity(pieces.len());
     for &(id, _, _) in pieces.iter().rev() {
         let end = nodes[id]

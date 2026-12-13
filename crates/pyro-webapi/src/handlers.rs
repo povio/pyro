@@ -276,6 +276,15 @@ where
     window_events!(window_reflecting_accessors!(def,));
 }
 
+/// `SVGSVGElement` (SVG 2 §5.1.1): `WindowEventHandlers` forward to the Window
+/// when the element's node document has a browsing context.
+pub(crate) fn define_window_handlers<C>(def: &mut ClassDef<C>)
+where
+    C: JsClass<Data = crate::node::NodeData>,
+{
+    window_events!(window_reflecting_accessors!(def,));
+}
+
 /// `setAttribute('on<type>', body)` on an element: installs the handler as its raw body, compiled
 /// when first read or called (`target::resolve_raw_handler`); `None` (removeAttribute) clears it.
 ///

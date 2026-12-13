@@ -14742,8 +14742,8 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-09 05:03:43
-@@ -184,8 +184,108 @@
++++ b/style_adjuster.rs	2026-12-13 03:09:09
+@@ -184,6 +184,120 @@
          self.style
              .mutate_box()
              .set_adjusted_display(new_display, false);
@@ -14831,28 +14831,40 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-     }
- 
++    }
++
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
 +    #[cfg(feature = "servo")]
 +    fn adjust_for_webkit_box_child(&mut self, layout_parent_style: &ComputedValues) {
++        use crate::values::generics::NonNegative;
 +        use crate::values::specified::align::SelfAlignment;
++        use crate::values::specified::position::FlexDirection;
++        use crate::values::computed::Size;
 +        if !layout_parent_style.flags.contains(ComputedValueFlags::IS_WEBKIT_BOX) {
 +            return;
 +        }
 +        let flex = self.style.get_box().slow_clone__webkit_box_flex();
++        let row = matches!(
++            layout_parent_style.get_position().slow_clone_flex_direction(),
++            FlexDirection::Row | FlexDirection::RowReverse
++        );
 +        let pos = self.style.mutate_position();
 +        pos.set_flex_grow(flex);
 +        pos.set_flex_shrink(flex);
 +        pos.set_align_self(SelfAlignment::auto());
-+    }
-+
++        if row {
++            if matches!(pos.min_width, Size::Auto) {
++                pos.set_min_width(Size::LengthPercentage(NonNegative(crate::Zero::zero())));
++            }
++        } else if matches!(pos.min_height, Size::Auto) {
++            pos.set_min_height(Size::LengthPercentage(NonNegative(crate::Zero::zero())));
++        }
+     }
+ 
      /// CSS 2.1 section 9.7:
-     ///
-     ///    If 'position' has the value 'absolute' or 'fixed', [...] the computed
-@@ -197,6 +297,37 @@
+@@ -197,6 +311,37 @@
          }
      }
  
@@ -14890,7 +14902,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -231,8 +362,25 @@
+@@ -231,21 +376,45 @@
  
          blockify_if!(self.style.is_root_element);
          if !self.skip_item_display_fixup(element) {
@@ -14918,17 +14930,17 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
  
          let is_item_or_root = blockify;
-@@ -240,12 +388,19 @@
+ 
          blockify_if!(self.style.is_floating());
          blockify_if!(self.style.is_absolutely_positioned());
- 
++
 +        let is_top_layer = self.style.pseudo == Some(&crate::selector_parser::PseudoElement::Backdrop)
 +            || element.is_some_and(|e| {
 +                let s = e.state();
 +                s.contains(dom::ElementState::MODAL) || s.contains(dom::ElementState::FULLSCREEN)
 +            });
 +        blockify_if!(is_top_layer);
-+
+ 
          if !blockify {
              return;
          }
@@ -14939,7 +14951,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          if display != blockified_display {
              self.style
                  .mutate_box()
-@@ -275,6 +430,11 @@
+@@ -275,6 +444,11 @@
              .is_item_container()
              || self
                  .style
@@ -14951,7 +14963,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
                  .get_parent_flags()
                  .contains(ComputedValueFlags::DISPLAY_CONTENTS_IN_ITEM_CONTAINER)
          {
-@@ -392,7 +552,8 @@
+@@ -392,7 +566,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -14961,12 +14973,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -404,6 +565,51 @@
-                 self.style.mutate_box().set_display(Display::InlineBlock);
-             }
+@@ -406,6 +581,51 @@
          }
-+    }
-+
+     }
+ 
 +    /// pyro: `text-combine-upright: all` on an inline box in a vertical (not sideways) line: its
 +    /// text is combined into one upright 1em square (CSS Writing Modes 4 § 9.1.1). Laid out as an
 +    /// inline-block of `horizontal-tb` writing (`adjust_for_writing_mode` below makes it one), 1em
@@ -15010,10 +15020,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        self.style
 +            .mutate_font()
 +            .set_line_height(crate::values::computed::LineHeight::Length(NonNegative(Length::new(em.px()))));
-     }
- 
++    }
++
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
-@@ -419,9 +625,14 @@
+     /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
+     /// "Computed value: as specified, except with `visible`/`clip` computing to
+@@ -419,9 +639,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -15030,19 +15042,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -493,6 +704,31 @@
-             return;
+@@ -502,6 +727,31 @@
          }
+     }
  
-+        let pos = self.style.mutate_position();
-+        if let Some(width) = new_width {
-+            pos.set_contain_intrinsic_width(width);
-+        }
-+        if let Some(height) = new_height {
-+            pos.set_contain_intrinsic_height(height);
-+        }
-+    }
-+
 +    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
 +    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
 +    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
@@ -15059,10 +15062,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if new_width.is_none() && new_height.is_none() {
 +            return;
 +        }
-         let pos = self.style.mutate_position();
-         if let Some(width) = new_width {
-             pos.set_contain_intrinsic_width(width);
-@@ -547,6 +783,7 @@
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
+     /// Handles the relevant sections in:
+     ///
+     /// https://drafts.csswg.org/css-display/#unbox-html
+@@ -547,6 +797,7 @@
          let new_collapse = match old_collapse {
              WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => old_collapse,
              WhiteSpaceCollapse::Collapse
@@ -15070,7 +15082,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              | WhiteSpaceCollapse::PreserveSpaces
              | WhiteSpaceCollapse::PreserveBreaks => WhiteSpaceCollapse::Preserve,
          };
-@@ -602,7 +839,6 @@
+@@ -602,7 +853,6 @@
              .set_text_align(TextAlign::Start)
      }
  
@@ -15078,7 +15090,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      fn should_suppress_linebreak<E>(&self, element: Option<E>) -> bool
      where
          E: TElement,
-@@ -627,17 +863,21 @@
+@@ -627,17 +877,21 @@
                  return true;
              }
          }
@@ -15108,7 +15120,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              Display::RubyBaseContainer | Display::RubyTextContainer
                  if element.is_none_or(|e| e.is_html_element()) =>
              {
-@@ -655,13 +895,10 @@
+@@ -655,13 +909,10 @@
      /// * inlinify block descendants,
      /// * suppress border and padding for ruby level containers,
      /// * correct unicode-bidi.
@@ -15122,7 +15134,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          let self_display = *self.style.get_box().get_display();
          // Check whether line break should be suppressed for this element.
          if self.should_suppress_linebreak(element) {
-@@ -681,14 +918,26 @@
+@@ -681,14 +932,26 @@
          // This is actually not part of the spec. It is currently unspecified
          // how border and padding should be handled for ruby level container,
          // and suppressing them here make it easier for layout to handle.
@@ -15150,7 +15162,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              let new_value = match *self.style.get_text().get_unicode_bidi() {
                  UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                  UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
-@@ -793,21 +1042,33 @@
+@@ -793,21 +1056,33 @@
              a => a,
          };
  
@@ -15170,6 +15182,11 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              }
 -            if self.style.pseudo.is_some() {
 -                return;
+-            }
+-            let is_html_select_element =
+-                element.is_some_and(|e| e.is_html_element() && e.local_name() == &*atom!("select"));
+-            if !is_html_select_element {
+-                return;
 +        }
 +        #[cfg(feature = "servo")]
 +        {
@@ -15186,18 +15203,13 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +            if is_switch && appearance != Appearance::None && *self.style.get_box().get_display() == Display::Inline {
 +                self.style.mutate_box().set_adjusted_display(Display::InlineBlock, false);
              }
--            let is_html_select_element =
--                element.is_some_and(|e| e.is_html_element() && e.local_name() == &*atom!("select"));
--            if !is_html_select_element {
--                return;
--            }
 -            self.style
 -                .mutate_font()
 -                .set_line_height(LineHeight::normal());
          }
      }
  
-@@ -821,6 +1082,271 @@
+@@ -821,6 +1096,271 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -15469,7 +15481,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1029,7 +1555,32 @@
+@@ -1029,7 +1569,32 @@
              pos.set_align_self(flipped);
          } else {
              pos.set_justify_self(flipped);
@@ -15493,16 +15505,16 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +            || box_style.will_change.bits.contains(WillChangeBits::FIXPOS_CB_NON_SVG)
 +        {
 +            return;
-+        }
+         }
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
-         }
++        }
 +        self.style.mutate_box().will_change.bits |= WillChangeBits::FIXPOS_CB_NON_SVG;
      }
  
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-@@ -1064,7 +1615,20 @@
+@@ -1064,7 +1629,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -15523,7 +15535,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1636,15 @@
+@@ -1072,6 +1650,15 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -15539,7 +15551,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1655,25 @@
+@@ -1082,14 +1669,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }

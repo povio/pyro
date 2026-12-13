@@ -33,6 +33,22 @@ macro_rules! reflect_str {
     };
 }
 
+macro_rules! reflect_usv {
+    ($def:expr, $prop:literal, $attr:literal) => {
+        $def.accessor(
+            $prop,
+            |s, n| {
+                let dom = n.page().dom.borrow();
+                Ok(s.string(dom.get_attribute(n.id, $attr).js()?.unwrap_or("")))
+            },
+            |_s, n, v| {
+                let arg0 = dom_string(v)?;
+                n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js()
+            },
+        );
+    };
+}
+
 macro_rules! reflect_bool {
     ($def:expr, $prop:literal, $attr:literal) => {
         $def.accessor(
@@ -2569,7 +2585,7 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>, stringif
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
-    reflect_str!(def, "ping", "ping");
+    reflect_usv!(def, "ping", "ping");
     reflect_tokens!(def, "relList", "rel");
     if stringifier {
         def.pure_method("toString", 0, |s, n, _a| {
@@ -4473,7 +4489,7 @@ simple_class!(HtmlDataListElement, "HTMLDataListElement", HtmlElement, |def| {
 simple_class!(HtmlPictureElement, "HTMLPictureElement", HtmlElement);
 simple_class!(HtmlSourceElement, "HTMLSourceElement", HtmlElement, |def| {
     reflect_url!(def, "src", "src");
-    reflect_str!(def, "srcset", "srcset");
+    reflect_usv!(def, "srcset", "srcset");
     reflect_str!(def, "sizes", "sizes");
     reflect_str!(def, "type", "type");
     reflect_str!(def, "media", "media");
@@ -5076,6 +5092,7 @@ fn svg_rect_check<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, enclosure: bool)
     Ok(s.boolean(pyro_dom::svg_geometry::check_intersection(&dom, &layout, n.id, element, rect, enclosure)))
 }
 simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
+    crate::handlers::define_window_handlers(def);
     svg_fit_to_view_box(def);
     def.pure_method("getElementById", 1, |s, n, a| {
         let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
@@ -6112,7 +6129,7 @@ simple_class!(SvgAElement, "SVGAElement", SvgGraphicsElement, |def| {
     reflect_str!(def, "rel", "rel");
     reflect_tokens!(def, "relList", "rel");
     reflect_str!(def, "download", "download");
-    reflect_str!(def, "ping", "ping");
+    reflect_usv!(def, "ping", "ping");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
@@ -6696,20 +6713,24 @@ fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom:
         }));
         return;
     }
+    // Trusted Types "prepare the script element": run default policy before inline CSP check.
+    let inline_text = if crate::trusted_types::script_source_unverified(page, info.node, &info.inline_text) {
+        let Some(source) = crate::trusted_types::script_source(&scope, page, info.node, &info.inline_text) else {
+            return;
+        };
+        source
+    } else {
+        info.inline_text.clone()
+    };
     // CSP3 "Should element's inline type behavior be blocked": an import map is an inline script to the policy.
     let nonce = crate::csp::element_nonce(page, info.node);
-    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
-        return;
-    }
-    // CSP `script-src-elem`, as for the loader's import maps: a blocked one is not registered.
-    let nonce = crate::csp::element_nonce(page, info.node);
-    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
+    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &inline_text, Some(info.node)) {
         return;
     }
     let base = page.dom.borrow().document_base_url(doc).map(str::to_owned).unwrap_or_default();
     let resolved = scope.resolved_modules();
-    let filtered = preprocess_import_map(&info.inline_text, &base, &resolved);
-    let raw_map = filtered.as_deref().unwrap_or(&info.inline_text);
+    let filtered = preprocess_import_map(&inline_text, &base, &resolved);
+    let raw_map = filtered.as_deref().unwrap_or(&inline_text);
     match scope.add_import_map(raw_map, &base) {
         Ok(warnings) => {
             crate::css_modules::record_import_map(page, raw_map, &base);

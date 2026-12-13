@@ -23,7 +23,9 @@
 
   // A Trusted* object: a host object whose hidden slot holds its text, made only by `native.makeValue`.
   function makeTrusted(Ctor, value) {
-    return native.makeValue(kindOf(Ctor), Ctor.prototype, value);
+    const obj = native.makeValue(kindOf(Ctor), Ctor.prototype, value);
+    defineProperty(obj, symbolToStringTag, { __proto__: null, value: Ctor.name, configurable: true });
+    return obj;
   }
   const kindOf = (Ctor) => (Ctor === TrustedHTML ? 'html' : Ctor === TrustedScript ? 'script' : 'scriptURL');
   function dataOf(Ctor, self, what) {
@@ -188,6 +190,7 @@
       };
       const policy = native.makeValue('policy', TrustedTypePolicy.prototype, createOptions, TrustedHTMLParserOptions.prototype,
         { __proto__: null, name, options: callbacks });
+      defineProperty(policy, symbolToStringTag, { __proto__: null, value: 'TrustedTypePolicy', configurable: true });
       createdNames[name] = true;
       if (name === 'default') {
         defaultPolicy = policy;

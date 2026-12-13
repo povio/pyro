@@ -591,6 +591,7 @@
         throw new TypeErrorC("Failed to construct 'USBConnectionEvent': required member device is undefined or is not of type 'USBDevice'.");
       }
       super(type, init);
+      define(this, Symbol.toStringTag, { value: 'USBConnectionEvent', configurable: true });
       connectionEvents.set(this, init.device);
     }
     get device() { return brand(connectionEvents, this, () => new TypeErrorC("Failed to read the 'device' property from 'USBConnectionEvent': Illegal invocation")); }
@@ -632,6 +633,7 @@
     constructor() {
       if (!constructing) throw illegal('USB');
       super();
+      define(this, Symbol.toStringTag, { value: 'USB', configurable: true });
     }
     getDevices() {
       try {
