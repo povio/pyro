@@ -338,6 +338,7 @@ pub fn painted_candidates(page: &Rc<PageDom>, frame: &FrameInfo) -> Rc<FrameScan
 /// What the first pass of a walk found, before geometry.
 enum Found {
     Image(NodeId, Kind),
+    ObjectImage(NodeId),
     VideoFrame(NodeId),
     Background(NodeId),
     /// An element's generated `::before` (1) or `::after` (2) box.
@@ -420,6 +421,9 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                             }
                         }
                         ("canvas", false) => found.push(Found::Canvas(id)),
+                        ("object", false) if el.attr("data").is_some_and(|d| !d.trim().is_empty()) => {
+                            found.push(Found::ObjectImage(id))
+                        }
                         ("svg", true) if dom.parent_element(id).ok().flatten().is_none_or(|p| !is_svg(&dom, p)) => {
                             found.push(Found::Svg(id))
                         }
@@ -538,6 +542,33 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 let border_box = layout.laid_out_client_rect(&dom, el);
                 let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
                 candidates.push(Candidate { node: el, kind: Kind::VideoPoster, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time: Some(load_time), first_painted: 0.0 });
+            }
+            Found::ObjectImage(el) => {
+                let Some(data) = dom.get_attribute(el, "data").ok().flatten() else { continue };
+                let Some((nw, nh)) = dom.reported_natural_size(el) else { continue };
+                let url = crate::html::resolve_url(&dom, el, data);
+                let load_time = if url.starts_with("data:") {
+                    Some(0.0)
+                } else {
+                    finished.get(&url).copied()
+                };
+                let Some(load_time) = load_time else { continue };
+                if !visible_el(el) {
+                    continue;
+                }
+                let border_box = layout.laid_out_client_rect(&dom, el);
+                let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
+                candidates.push(Candidate {
+                    node: el,
+                    kind: Kind::Image,
+                    url: Some(url),
+                    natural: Some((nw, nh)),
+                    border_box,
+                    visible,
+                    area: visible.width * visible.height,
+                    load_time: Some(load_time),
+                    first_painted: 0.0,
+                });
             }
             Found::VideoFrame(el) => {
                 let Some((vw, vh, url)) = crate::media::video_lcp_info(page, el) else {
