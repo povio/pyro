@@ -204,6 +204,7 @@ type SnapBox = (NodeId, Option<usize>);
 /// target, which its snap events report (WPT css-scroll-snap `snap-events-with-pseudo-target`).
 const SNAP_BEFORE: usize = usize::MAX - 1;
 const SNAP_AFTER: usize = usize::MAX;
+const SNAP_MARKER_BASE: usize = 1 << 30;
 
 /// pyro: a snap event's snap target for the box `target` of `scroller`: retargeted against it
 /// (CSS Scroll Snap 2 § 5.1), so an area in a shadow tree reports its host.
@@ -6164,7 +6165,12 @@ impl Layout {
                     columns = source.column_boxes(crate::snapshot::render_key(id));
                 }
             }
-            if !element_area && pseudo_boxes.is_empty() && columns.is_empty() {
+            let marker_areas = if !is_scroller && (snap_x || snap_y) && self.has_scroll_marker_group(dom, id) {
+                source.map_or_else(Vec::new, |s| s.scroll_marker_snap_areas(crate::snapshot::render_key(id)))
+            } else {
+                Vec::new()
+            };
+            if !element_area && pseudo_boxes.is_empty() && columns.is_empty() && marker_areas.is_empty() {
                 continue;
             }
             // Which axes of this scroller own the area. Each axis has its own scroll container: the
@@ -6275,6 +6281,13 @@ impl Layout {
                 let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
                 push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, align_mode, always, own);
+            }
+            for (index, (target_key, [mx, my, mw, mh], fixed, align, always)) in marker_areas.into_iter().enumerate() {
+                let Some(target_id) = crate::geometry::node_of(dom, target_key) else { continue };
+                let (dx, dy) = self.ancestor_scroll_offset(dom, id);
+                let (sx, sy) = if fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
+                let r = Rect { x: mx - sx - dx, y: my - sy - dy, width: mw, height: mh };
+                push_area((target_id, Some(SNAP_MARKER_BASE + index)), r, [0.0; 4], &align, align_mode, dir.is_some() && always, own);
             }
         }
         for &(sb, candidates, covering, spans, bounds, align, always) in &areas {

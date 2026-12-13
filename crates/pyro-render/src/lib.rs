@@ -2274,6 +2274,22 @@ impl Renderer {
         Some((targets.into_iter().map(|t| t.and_then(|(id, column)| Some((m.key_of(id)?, column)))).collect(), active))
     }
 
+    /// pyro: the `::scroll-marker` boxes of `owner`'s group that have `scroll-snap-align` set:
+    /// `(target_key, [x, y, width, height], fixed, align, always)`.
+    pub fn scroll_marker_snap_areas(&self, page: u64, owner: u64) -> Vec<(u64, [f64; 4], bool, String, bool)> {
+        let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
+        let Some(owner_id) = m.node(owner) else { return Vec::new() };
+        m.doc
+            .scroll_marker_snap_areas(owner_id)
+            .into_iter()
+            .filter_map(|(marker, target, align, always)| {
+                let target_key = m.key_of(target)?;
+                let b = m.geometry.element_box(&m.doc, marker)?;
+                Some((target_key, [b.x, b.y, b.width, b.height], b.fixed, align, always))
+            })
+            .collect()
+    }
+
     /// pyro: the `scroll-target-group: auto` links of `page` that currently match `:target-current`
     /// (bit 0), `:target-before` (bit 1), or `:target-after` (bit 2).
     pub fn scroll_target_states(&self, page: u64) -> Vec<(u64, u8)> {

@@ -1262,6 +1262,11 @@ pub trait GeometrySource {
     fn scroll_marker_group_targets(&self, _owner: u64) -> Option<(Vec<Option<(u64, Option<u32>)>>, Option<usize>)> {
         None
     }
+    /// pyro: the `::scroll-marker` boxes of `owner`'s group that have `scroll-snap-align` set:
+    /// `(target_key, [x, y, width, height], fixed, align, always)`.
+    fn scroll_marker_snap_areas(&self, _owner: u64) -> Vec<(u64, [f64; 4], bool, String, bool)> {
+        Vec::new()
+    }
     /// pyro: the `::scroll-button()` of the element `owner` that the painted hit test finds at the
     /// client point (`x`, `y`), as [`Self::generated_hit`]: the physical direction it scrolls
     /// (`(dx, dy)`, each -1, 0 or 1) and whether it is enabled (`owner` can still scroll that way).
