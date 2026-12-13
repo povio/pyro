@@ -189,6 +189,8 @@ impl FxMix {
 pub struct FirstLetterSplit {
     pub text: NodeId,
     pub range: std::ops::Range<usize>,
+    /// pyro: leading punctuation-only text nodes before `text` that belong to the same `::first-letter`.
+    pub prefix: Vec<(NodeId, std::ops::Range<usize>)>,
     pub style_node: NodeId,
     /// pyro: the `::first-letter` has an `initial-letter` (CSS Inline 3 § 7): the style node is
     /// the initial letter box, a float-like box of the letter (its child text), laid out by the
@@ -198,6 +200,16 @@ pub struct FirstLetterSplit {
     /// pyro: a floated `::first-letter` (a drop cap): the style node is a floated block box of
     /// the letter, as an initial letter's, placed as any float of the first line.
     pub floated: bool,
+}
+
+impl FirstLetterSplit {
+    pub fn range_for(&self, node_id: NodeId) -> Option<std::ops::Range<usize>> {
+        if self.text == node_id {
+            Some(self.range.clone())
+        } else {
+            self.prefix.iter().find(|(id, _)| *id == node_id).map(|(_, r)| r.clone())
+        }
+    }
 }
 
 /// pyro: what the first line needs to place an initial letter box (Blink's legacy initial
