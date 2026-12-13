@@ -1,0 +1,13 @@
+{
+  "name": "studio-web-spike",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/main.ts --outdir dist --target browser && bun build src/worker.ts --outdir dist --target browser",
+    "measure": "bun run build && bun harness/run.ts"
+  },
+  "devDependencies": {
+    "playwright-core": "1.55.0",
+    "@types/bun": "latest"
+  }
+}

@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>anim</title>
+<style>
+html,body{margin:0;background:#fff;font:14px sans-serif}
+#box{position:absolute;left:20px;top:60px;width:160px;height:160px;border-radius:12px;animation:mv 1.2s ease-in-out infinite alternate}
+@keyframes mv{from{transform:translateX(0);background:#e44}to{transform:translateX(120px);background:#48f}}
+p{margin:16px;color:#333}
+</style>
+<p>animation fixture: a box moving and changing colour</p><div id=box></div>

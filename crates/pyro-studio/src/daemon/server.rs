@@ -474,6 +474,14 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             };
             reply(conn, v, body);
         }
+        "locate" => {
+            let Some(f) = frame_of(v) else { return };
+            let path: Vec<u32> = v["path"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
+            match Target::locate(&inner.engine, f, &path, None) {
+                Ok(t) => reply(conn, v, json!({"type": "located", "frame": f, "target": t, "rect": inner.engine.rect(f, path).map(|r| [r.0, r.1, r.2, r.3])})),
+                Err(e) => fail(conn, v, &e),
+            }
+        }
         "inspect" => {
             let Some(f) = frame_of(v) else { return };
             let path: Vec<u32> = v["path"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
