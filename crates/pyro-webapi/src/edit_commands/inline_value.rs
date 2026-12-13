@@ -1383,7 +1383,9 @@ pub(crate) fn format_typed(
     let original_parent = dom.parent_element(typed).ok().flatten();
     let mut value_wrapper = None;
     let has_size = pending.values.iter().any(|fmt| fmt.kind == Kind::Size);
-    for fmt in &pending.values {
+    for fmt in pending.values.iter().filter(|fmt| fmt.kind != Kind::Background)
+        .chain(pending.values.iter().filter(|fmt| fmt.kind == Kind::Background))
+    {
         if fmt.kind == Kind::Background && pyro_dom::color_well::is_fully_transparent(&fmt.css) {
             clear_highlight(page, dom, typed);
         } else {
@@ -1415,8 +1417,19 @@ pub(crate) fn format_typed(
         let doc = dom.node_document(typed).ok()?;
         let css = !enabled || (!matches!(tag, "sub" | "sup") && dom.document_data(doc).ok()?.style_with_css);
         if css && enabled {
-            if let Some(span) = value_wrapper.filter(|&el| editing::local(dom, el) == "span"
-                && dom.parent_element(typed).ok().flatten() == Some(el)) {
+            let merge_span = value_wrapper
+                .filter(|&el| editing::local(dom, el) == "span"
+                    && dom.parent_element(typed).ok().flatten() == Some(el))
+                .or_else(|| {
+                    original_parent.filter(|&el| {
+                        el != host
+                            && editing::local(dom, el) == "span"
+                            && dom.has_attribute(el, "style").unwrap_or(false)
+                            && dom.child_count(el).ok() == Some(1)
+                            && dom.parent_element(typed).ok().flatten() == Some(el)
+                    })
+                });
+            if let Some(span) = merge_span {
                 let mut style = DeclarationBlock::parse(dom.get_attribute(span, "style").ok()?.unwrap_or(""));
                 style.set(property, value, false)?;
                 dom.set_attribute(span, "style", &style.css_text()).ok()?;
@@ -1436,6 +1449,22 @@ pub(crate) fn format_typed(
         let parent = dom.parent_element(target).ok()??;
         dom.insert_before(parent, wrapper, Some(target)).ok()?;
         dom.append_child(wrapper, target).ok()?;
+        if !css && !matches!(tag, "sub" | "sup") {
+            let same_plain = |el: NodeId| {
+                dom.element(el).is_ok_and(|e| e.is_html())
+                    && editing::local(dom, el) == tag
+                    && dom.attributes(el).is_ok_and(|a| a.is_empty())
+            };
+            if let Ok(Some(next)) = dom.next_sibling(wrapper) {
+                if same_plain(next) {
+                    let first = dom.first_child(next).ok().flatten();
+                    while let Ok(Some(c)) = dom.first_child(wrapper) {
+                        let _ = dom.insert_before(next, c, first);
+                    }
+                    let _ = dom.remove_child(parent, wrapper);
+                }
+            }
+        }
     }
     if let Some(href) = link {
         let mut target = typed;
