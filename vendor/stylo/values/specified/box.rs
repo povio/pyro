@@ -641,10 +641,6 @@ impl Display {
             }
             return Display::from3(DisplayOutside::Block, self.inside(), self.is_list_item());
         }
-        // pyro: `math` blockifies to `block math`.
-        if self.is_pyro_math() {
-            return Self(Display::new(DisplayOutside::Block, DisplayInside::Flow).0 | Self::MATH_MASK);
-        }
         // pyro: `ruby` blockifies to `block ruby`, `ruby-text` to `block` (as Blink).
         if self.is_pyro_ruby() {
             return Display::PyroBlockRuby;

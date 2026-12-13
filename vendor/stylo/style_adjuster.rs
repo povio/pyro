@@ -389,8 +389,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                 // represented in the UA sheet by inline-flow MathML elements) are blockified, as
                 // Chromium's `LayoutNG` MathML box does (`first-line-first-letter-pseudo-elements-004`).
                 let in_math_layout = element.is_some_and(|e| {
-                    e.traversal_parent().is_some_and(|p| p.is_mathml_element())
-                        && (!e.is_mathml_element() || self.style.get_box().get_display().is_pyro_math())
+                    !e.is_mathml_element()
+                        && e.traversal_parent().is_some_and(|p| p.is_mathml_element())
                 }) && parent_display.outside() == DisplayOutside::Inline
                     && parent_display.inside() == DisplayInside::Flow;
                 blockify_if!(parent_display.is_item_container() || parent_display.is_pyro_math() || in_math_layout);
