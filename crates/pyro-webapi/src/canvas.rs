@@ -997,10 +997,13 @@ fn root_line_height(page: &PageDom) -> f64 {
     16.0 * 1.2
 }
 
-fn canvas_filter(page: &PageDom, value: &str, lh_px: f64, rlh_px: f64) -> (Option<pyro_canvas::CanvasFilter>, bool) {
+fn canvas_filter(page: &Rc<PageDom>, value: &str, lh_px: f64, rlh_px: f64) -> (Option<pyro_canvas::CanvasFilter>, bool) {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return (None, false);
+    }
+    if trimmed.contains("url(") {
+        crate::animation_events::layout_flush(page, page.document());
     }
     let mut taints = false;
     let mut defs = String::new();
@@ -1027,7 +1030,12 @@ fn canvas_filter(page: &PageDom, value: &str, lh_px: f64, rlh_px: f64) -> (Optio
                 if let Ok(markup) = dom.xml_serialize(el) {
                     taints |= visited_dependent_filter(&dom, el, &markup);
                     taints |= cross_origin_feimage_filter(&dom, doc, el);
-                    defs.push_str(&markup);
+                    if let Some(layout) = page.try_layout() {
+                        taints |= layout.style().svg_filter_visited_differs(&dom, el);
+                        defs.push_str(&inline_svg_filter_styles(&dom, &layout, el, &markup));
+                    } else {
+                        defs.push_str(&markup);
+                    }
                 }
             }
             normalized.push_str("url(#");
@@ -1265,6 +1273,131 @@ fn object_filter(page: &PageDom, markup: &str) -> Option<pyro_canvas::CanvasFilt
         defs: markup.to_string(),
         transform: Affine::IDENTITY,
     })
+}
+
+fn refresh_url_filter(c: &ContextData) {
+    let filter = {
+        let state = c.state.borrow();
+        if state.filter_object.is_some() || !state.filter.contains("url(") {
+            return;
+        }
+        state.filter.clone()
+    };
+    if let Some((spec, taints)) = css_filter(c, &filter) {
+        let mut state = c.state.borrow_mut();
+        state.filter_spec = spec;
+        state.filter_taints = taints;
+    }
+}
+
+/// Inlines computed `flood-color`, `flood-opacity`, and `lighting-color` onto
+/// SVG filter primitives in `markup` so `usvg` sees document stylesheet rules.
+fn inline_svg_filter_styles(
+    dom: &pyro_dom::Dom,
+    layout: &pyro_dom::layout::Layout,
+    filter_el: NodeId,
+    markup: &str,
+) -> String {
+    let mut styles: Vec<(&'static str, String)> = Vec::new();
+    let mut stack = vec![filter_el];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        if let Ok(el) = dom.element(id) {
+            let local: &str = &el.name.local;
+            let tag = if local.eq_ignore_ascii_case("feFlood") {
+                Some(("feflood", true, false))
+            } else if local.eq_ignore_ascii_case("feDropShadow") {
+                Some(("fedropshadow", true, false))
+            } else if local.eq_ignore_ascii_case("feDiffuseLighting") {
+                Some(("fediffuselighting", false, true))
+            } else if local.eq_ignore_ascii_case("feSpecularLighting") {
+                Some(("fespecularlighting", false, true))
+            } else {
+                None
+            };
+            if let Some((name, has_flood, has_light)) = tag {
+                let mut css = String::new();
+                if has_flood {
+                    let fc = layout.computed_style_value(dom, id, "flood-color");
+                    if !fc.is_empty() {
+                        css.push_str("flood-color:");
+                        css.push_str(&fc);
+                        css.push(';');
+                    }
+                    let fo = layout.computed_style_value(dom, id, "flood-opacity");
+                    if !fo.is_empty() {
+                        css.push_str("flood-opacity:");
+                        css.push_str(&fo);
+                        css.push(';');
+                    }
+                }
+                if has_light {
+                    let lc = layout.computed_style_value(dom, id, "lighting-color");
+                    if !lc.is_empty() {
+                        css.push_str("lighting-color:");
+                        css.push_str(&lc);
+                        css.push(';');
+                    }
+                }
+                styles.push((name, css));
+            }
+        }
+        if let Ok(children) = dom.children(id) {
+            let kids: Vec<NodeId> = children.collect();
+            for child in kids.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    if styles.iter().all(|(_, css)| css.is_empty()) {
+        return markup.to_owned();
+    }
+    let lower = markup.to_ascii_lowercase();
+    let mut out = String::with_capacity(markup.len() + 128);
+    let mut pos = 0usize;
+    for (name, css) in styles {
+        let needle = format!("<{name}");
+        let mut search_from = pos;
+        let Some(found) = (loop {
+            let Some(rel) = lower[search_from..].find(&needle) else {
+                break None;
+            };
+            let idx = search_from + rel;
+            let next = lower.as_bytes().get(idx + needle.len()).copied();
+            if next.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+                break Some(idx);
+            }
+            search_from = idx + needle.len();
+        }) else {
+            break;
+        };
+        let Some(gt_rel) = markup[found..].find('>') else {
+            break;
+        };
+        let tag_end = found + gt_rel;
+        if css.is_empty() {
+            out.push_str(&markup[pos..=tag_end]);
+            pos = tag_end + 1;
+            continue;
+        }
+        let insert_at = if markup[..tag_end].ends_with('/') {
+            tag_end - 1
+        } else {
+            tag_end
+        };
+        out.push_str(&markup[pos..insert_at]);
+        out.push_str(" style=\"");
+        out.push_str(&css.replace('"', "&quot;"));
+        out.push('"');
+        out.push_str(&markup[insert_at..=tag_end]);
+        pos = tag_end + 1;
+    }
+    out.push_str(&markup[pos..]);
+    out
 }
 
 /// Whether the filter `el` (serialized as `markup`) has a flood or lighting
@@ -2858,6 +2991,7 @@ fn with_paint(
     draw: impl FnOnce(&mut Surface, &Paint, &State),
 ) -> JsResult<()> {
     c.sync_size();
+    refresh_url_filter(c);
     let (style, fill_style, stroke_style, filter_defs) = {
         let state = c.state.borrow();
         let chosen = if fill { state.fill_style.clone() } else { state.stroke_style.clone() };
@@ -3237,6 +3371,7 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
         c.clean.set(false);
     }
     c.sync_size();
+    refresh_url_filter(c);
     let state = c.state.borrow().clone();
     if state.filter_taints {
         c.clean.set(false);
@@ -3451,6 +3586,7 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     // (Chrome; WPT drawElementImage-dest-rect/-src-rect read the element transform back).
     let (src, dst) = (src.abs(), dst.abs());
     c.sync_size();
+    refresh_url_filter(c);
     let state = c.state.borrow().clone();
     // Privacy: what the page must not read back (an image of unknown origin, a nested
     // document) leaves the canvas not origin-clean, as a cross-origin drawImage;
