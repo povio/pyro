@@ -664,6 +664,19 @@ pub(crate) fn push_css_runs(page: &Rc<PageDom>, create: bool) {
     }));
 }
 
+pub(crate) fn sync_css_runs_now(page: &Rc<PageDom>) {
+    if page.is_disposed() || page.scripting_disabled() {
+        return;
+    }
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(s) = realm.scope() else { return };
+    if matches!(existing(&s, page), Ok(Some(_))) {
+        if let Err(error) = with_css_runs(&s, page) {
+            s.report_exception(&error);
+        }
+    }
+}
+
 /// Hands this realm's module the CSS animations and transitions the engine
 /// keeps; `None` when there are none and the module was never made.
 fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Object<'s>>> {

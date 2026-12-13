@@ -1832,6 +1832,7 @@ impl PageDom {
             }
         }
         crate::animation_events::before_render(self);
+        crate::animations::sync_css_runs_now(self);
         self.sync_image_animations();
     }
 
