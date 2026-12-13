@@ -428,6 +428,9 @@ fn find_letter(
                 if node.is_line_break() {
                     return Some(Found::Stop);
                 }
+                if !prefix.is_empty() {
+                    return Some(Found::Stop);
+                }
                 let display = node.display_style().unwrap_or(Display::inline());
                 match (display.outside(), display.inside()) {
                     (DisplayOutside::None, DisplayInside::None) => None,
@@ -435,11 +438,24 @@ fn find_letter(
                         node.children.iter().find_map(|&child| crate::util::ensure_stack(|| walk(doc, child, prefix)))
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow) if !is_inline_box(element) => {
-                        node.before()
+                        let found = node
+                            .before()
                             .into_iter()
                             .chain(node.children.iter().copied())
                             .chain(node.after())
-                            .find_map(|child| crate::util::ensure_stack(|| walk(doc, child, prefix)))
+                            .find_map(|child| {
+                                let res = crate::util::ensure_stack(|| walk(doc, child, prefix));
+                                if res.is_none() && !prefix.is_empty() && doc.nodes[child].is_element() {
+                                    Some(Found::Stop)
+                                } else {
+                                    res
+                                }
+                            });
+                        if found.is_none() && !prefix.is_empty() {
+                            Some(Found::Stop)
+                        } else {
+                            found
+                        }
                     }
                     // Floats and positioned boxes are not on the line; any other box is an
                     // atomic inline, before which there is no first letter.
