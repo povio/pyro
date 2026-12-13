@@ -3499,18 +3499,30 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
             false
         }
         ("select", _) => {
-            if !matches!(key, "ArrowUp" | "ArrowDown" | "Home" | "End")
-                || page.dom.borrow().has_attribute(el, "multiple").unwrap_or(true)
-            {
+            if !matches!(key, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End") {
                 return false;
             }
+            let mode = {
+                let dom = page.dom.borrow();
+                page.layout().computed_style_value(&dom, el, "writing-mode")
+            };
+            let step: i32 = match (key, mode.as_str()) {
+                ("ArrowDown", _) => 1,
+                ("ArrowUp", _) => -1,
+                ("ArrowRight", "vertical-lr" | "sideways-lr") | ("ArrowLeft", "vertical-rl" | "sideways-rl") => 1,
+                ("ArrowLeft", "vertical-lr" | "sideways-lr") | ("ArrowRight", "vertical-rl" | "sideways-rl") => -1,
+                ("ArrowLeft" | "ArrowRight", _) => return false,
+                ("End", _) => 2,
+                ("Home", _) => -2,
+                _ => return false,
+            };
             mutable
                 && select_by_key(page, el, |options, current| {
                     let pos = current.and_then(|c| options.iter().position(|&o| o == c));
-                    match (key, pos) {
-                        ("ArrowDown", Some(p)) => options.get(p + 1).copied(),
-                        ("ArrowUp", Some(p)) => p.checked_sub(1).map(|p| options[p]),
-                        ("ArrowDown" | "Home", _) => options.first().copied(),
+                    match (step, pos) {
+                        (1, Some(p)) => options.get(p + 1).copied(),
+                        (-1, Some(p)) => p.checked_sub(1).map(|p| options[p]),
+                        (1 | -2, _) => options.first().copied(),
                         _ => options.last().copied(),
                     }
                 })
@@ -4244,15 +4256,37 @@ fn select_by_key(
     select: NodeId,
     pick: impl FnOnce(&[NodeId], Option<NodeId>) -> Option<NodeId>,
 ) -> bool {
-    let mut dom = page.dom.borrow_mut();
-    let Ok(options) = dom.select_options(select) else { return false };
-    let enabled: Vec<NodeId> = options.into_iter().filter(|&o| !dom.is_disabled(o).unwrap_or(true)).collect();
-    let current = dom.selected_options(select).ok().and_then(|s| s.first().copied());
-    let current_enabled = current.filter(|c| enabled.contains(c));
-    match pick(&enabled, current_enabled) {
-        Some(next) if Some(next) != current => dom.set_option_selected(next, true).is_ok(),
-        _ => false,
-    }
+    let next = {
+        let mut dom = page.dom.borrow_mut();
+        let Ok(options) = dom.select_options(select) else { return false };
+        let enabled: Vec<NodeId> = options.iter().copied().filter(|&o| !dom.is_disabled(o).unwrap_or(true)).collect();
+        let current = dom.selected_options(select).ok().and_then(|s| s.first().copied());
+        let current_enabled = current.filter(|c| enabled.contains(c));
+        match pick(&enabled, current_enabled) {
+            Some(next) if Some(next) != current => {
+                let ok = match options.iter().position(|&o| o == next) {
+                    Some(i) => dom.set_selected_index(select, i as i32).is_ok(),
+                    None => dom.set_option_selected(next, true).is_ok(),
+                };
+                if !ok {
+                    return false;
+                }
+                next
+            }
+            _ => return false,
+        }
+    };
+    let scrolled = {
+        let dom = page.dom.borrow();
+        page.layout.borrow_mut().scroll_into_view_nearest_script_targets(
+            &dom,
+            next,
+            pyro_dom::layout::ScrollAlign::Nearest,
+            pyro_dom::layout::ScrollAlign::Nearest,
+        )
+    };
+    queue_scroll_targets(page, scrolled);
+    true
 }
 
 /// Typeahead in a focused single-selection `<select>`: the next enabled
