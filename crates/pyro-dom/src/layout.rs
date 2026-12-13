@@ -9584,7 +9584,11 @@ impl Layout {
                 | "margin-block-start" | "margin-block-end" | "margin-left" | "margin-right" | "margin-top" | "margin-bottom"
                 | "padding" | "padding-inline" | "padding-block" | "padding-inline-start" | "padding-inline-end"
                 | "padding-block-start" | "padding-block-end" | "padding-left" | "padding-right" | "padding-top" | "padding-bottom")
-            && declared.as_deref().is_some_and(|value| value.contains('%') || value.contains("auto"))
+            && (declared.as_deref().is_some_and(|value| value.contains('%') || value.contains("auto"))
+                || (name.starts_with("margin")
+                    && self.style.stylo_style(dom, el).is_some_and(|s| {
+                        !matches!(s.get_box().block_step_size, style::values::computed::Perspective::None)
+                    })))
             && !self.style.has_display_none(dom, el) && !self.computed(dom, el).display_contents
         {
             if let Some(value) = self.synced_geometry_source(dom)
