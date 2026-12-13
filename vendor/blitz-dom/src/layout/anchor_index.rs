@@ -16,6 +16,25 @@ fn tick(work: &std::cell::Cell<u64>) {
     work.set(work.get().saturating_add(1));
 }
 
+fn cb_parent(doc: &BaseDocument, id: NodeId) -> Option<NodeId> {
+    let node = &doc.nodes[id];
+    let layout_parent = node.layout_parent.get();
+    if doc.column_span_styles
+        && node
+            .primary_styles()
+            .is_some_and(|s| s.get_column().column_span == style::values::computed::ColumnSpan::All)
+    {
+        let mut up = layout_parent;
+        while let Some(m) = up {
+            if doc.is_column_spanner_of(m, id) && super::multicol::is_multicol_node(&doc.nodes[m]) {
+                return Some(m);
+            }
+            up = doc.nodes[m].layout_parent.get();
+        }
+    }
+    layout_parent
+}
+
 struct Order {
     boundaries: HashMap<Name, Vec<(usize, Option<NodeId>)>>,
     dom: HashMap<NodeId, usize>,
@@ -68,10 +87,10 @@ impl Order {
                 dom.insert(id, ids.len());
                 ids.push(id);
             }
-            let mut parent = node.layout_parent.get();
+            let mut parent = cb_parent(doc, id);
             if node.is_out_of_flow() {
                 let fixed = node.taffy_position() == taffy::Position::Fixed;
-                let mut cursor = node.layout_parent.get();
+                let mut cursor = parent;
                 let mut path = Vec::new();
                 while let Some(id) = cursor {
                     tick(work);
@@ -89,7 +108,7 @@ impl Order {
                     {
                         break;
                     }
-                    cursor = ancestor.layout_parent.get();
+                    cursor = cb_parent(doc, id);
                 }
                 for ancestor in path {
                     claims.insert((ancestor, fixed), cursor);

@@ -296,6 +296,13 @@ impl ColumnFragments {
         self.fragments[first..last].iter().filter(move |f| !f.spanner && top < f.end && bottom > f.start)
     }
 
+    /// Like [`Self::hoisted_columns`], but includes column-spanner fragments when an anchor is inside a spanner.
+    pub fn anchor_fragments(&self, top: f32, bottom: f32) -> impl DoubleEndedIterator<Item = &ColumnFragment> {
+        let first = self.fragments.partition_point(|f| f.end <= top);
+        let last = self.fragments.partition_point(|f| f.start < bottom).max(first);
+        self.fragments[first..last].iter().filter(move |f| top < f.end && bottom > f.start)
+    }
+
     /// The strip point shown at `point` (container coordinates), through the column nearest to
     /// it in the inline axis (a gap split down its middle). Above a column other than the first
     /// and below one other than the last nothing of the strip is shown: the point is moved past

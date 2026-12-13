@@ -630,6 +630,28 @@ impl BaseDocument {
                 break;
             }
             let current = &self.nodes[cursor];
+            if !current.is_out_of_flow()
+                && self.column_span_styles
+                && current
+                    .primary_styles()
+                    .is_some_and(|s| s.get_column().column_span == style::values::computed::ColumnSpan::All)
+            {
+                // A column spanner's containing block is its multicol container, skipping any
+                // positioned ancestors between them.
+                let mut up = current.layout_parent.get();
+                let mut between = false;
+                while let Some(m) = up {
+                    if m == container.id {
+                        between = true;
+                    } else if self.is_column_spanner_of(m, cursor) && super::multicol::is_multicol_node(&self.nodes[m]) {
+                        if between {
+                            return None;
+                        }
+                        break;
+                    }
+                    up = self.nodes[m].layout_parent.get();
+                }
+            }
             let parent = if current.is_out_of_flow() { self.unhoisted_containing_block(current, container).or_else(|| current.containing_block()) } else { current.layout_parent.get() };
             let Some(parent) = parent else { break };
             if current.is_out_of_flow() && parent == container.id && let Some(origin) = check_order.take() && !self.compare_document_order(cursor, origin).is_lt() { return None; }
@@ -690,11 +712,13 @@ impl BaseDocument {
                 p.strip.x += layout.location.x;
                 p.strip.y += layout.location.y;
             }
-            if let Some(columns) = self.nodes[parent].column_fragments() {
+            if parent != container.id
+                && let Some(columns) = self.nodes[parent].column_fragments()
+            {
                 let mut next = Vec::new();
                 for p in &pieces {
                     let bottom = p.strip.y + p.extent.height;
-                    for fragment in columns.hoisted_columns(p.strip.y, bottom) {
+                    let make_frag = |fragment: &super::multicol::ColumnFragment| -> Option<AnchorPiece> {
                         let start = p.strip.y.max(fragment.start);
                         let end = bottom.min(fragment.end);
                         let frag_h = (end - start).max(0.0);
@@ -712,23 +736,37 @@ impl BaseDocument {
                         } else {
                             p.matrix
                         };
-                        let Some(rect) = projected_bounds(&frag_matrix, taffy::Point { x: p.point.x, y: p.point.y + (start - p.strip.y) }, taffy::Size { width: p.extent.width, height: frag_h }) else {
-                            continue;
-                        };
+                        let rect = projected_bounds(&frag_matrix, taffy::Point { x: p.point.x, y: p.point.y + (start - p.strip.y) }, taffy::Size { width: p.extent.width, height: frag_h })?;
                         let pt = taffy::Point { x: rect.left + fragment.offset.x, y: rect.top + fragment.offset.y };
-                        next.push(AnchorPiece {
+                        Some(AnchorPiece {
                             point: pt,
                             extent: taffy::Size { width: rect.right - rect.left, height: rect.bottom - rect.top },
                             strip: pt,
                             matrix: Transform3D::identity(),
                             own_anchor_transform: None,
-                        });
+                        })
+                    };
+                    let mut pushed = false;
+                    for fragment in columns.hoisted_columns(p.strip.y, bottom) {
+                        if let Some(piece) = make_frag(fragment) {
+                            next.push(piece);
+                            pushed = true;
+                        }
+                    }
+                    if !pushed {
+                        for fragment in columns.anchor_fragments(p.strip.y, bottom) {
+                            if let Some(piece) = make_frag(fragment) {
+                                next.push(piece);
+                            }
+                        }
                     }
                 }
                 if !next.is_empty() {
                     pieces = next;
                 }
-            } else if let Some((columns, rtl)) = self.nodes[parent].vertical_column_fragments() {
+            } else if parent != container.id
+                && let Some((columns, rtl)) = self.nodes[parent].vertical_column_fragments()
+            {
                 let parent_w = self.anchor_physical_size(&self.nodes[parent]).width;
                 let (sign, origin) = if rtl { (-1.0f64, f64::from(parent_w)) } else { (1.0f64, 0.0f64) };
                 let axes = kurbo::Affine::new([0.0, 1.0, sign, 0.0, origin, 0.0]);
