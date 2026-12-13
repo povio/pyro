@@ -3829,6 +3829,30 @@ impl LayoutPassState<'_> {
                     Point { x: x + container_pb.left + offset.x, y: y + line_box_top + offset.y },
                 ));
             }
+            if oof_candidates.as_mut_slice().len() > 1 {
+                let root_parent = self.nodes[node_id].is_anonymous().then_some(self.nodes[node_id].parent).flatten();
+                let cb_depth = |box_id: NodeId, pos: taffy::Position| {
+                    let mut depth = 0usize;
+                    let mut cur = self.nodes[box_id].parent;
+                    while let Some(id) = cur {
+                        if id == node_id || Some(id) == root_parent {
+                            break;
+                        }
+                        let anc = &self.nodes[id];
+                        if anc.is_non_atomic_inline()
+                            && let Some(style) = anc.primary_styles()
+                            && stylo_taffy::convert::inline_containing_block_claims(&style).for_position(pos)
+                        {
+                            depth += 1;
+                        }
+                        cur = anc.parent;
+                    }
+                    depth
+                };
+                oof_candidates.as_mut_slice().sort_by_key(|c| {
+                    core::cmp::Reverse(cb_depth(crate::dom_node_id(c.node), c.position))
+                });
+            }
         }
 
         let sideways_inverted = sideways_inverted_lines(self.nodes[node_id].writing_mode());

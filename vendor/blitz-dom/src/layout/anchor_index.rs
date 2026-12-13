@@ -32,6 +32,21 @@ fn cb_parent(doc: &BaseDocument, id: NodeId) -> Option<NodeId> {
             up = doc.nodes[m].layout_parent.get();
         }
     }
+    if let Some(lp) = layout_parent {
+        let mut cur = node.parent;
+        while let Some(p) = cur {
+            if p == lp {
+                break;
+            }
+            let p_node = &doc.nodes[p];
+            if p_node.is_non_atomic_inline() {
+                return Some(p);
+            }
+            cur = p_node.parent;
+        }
+    } else if node.is_non_atomic_inline() {
+        return node.parent;
+    }
     layout_parent
 }
 
@@ -149,9 +164,9 @@ impl Order {
                     if let Some(kids) = children.remove(&id) {
                         let (inflow, oof): (Vec<_>, Vec<_>) =
                             kids.into_iter().partition(|&kid| !doc.nodes[kid].is_out_of_flow());
-                        stack.extend(oof.into_iter().map(Step::Enter));
+                        stack.extend(oof.into_iter().rev().map(Step::Enter));
                         stack.push(Step::InflowEnd(id));
-                        stack.extend(inflow.into_iter().map(Step::Enter));
+                        stack.extend(inflow.into_iter().rev().map(Step::Enter));
                     } else {
                         inflow_end.insert(id, clock);
                     }
@@ -304,8 +319,37 @@ impl AnchorIndex {
                 _ => bucket.best(range, max_rank, work),
             }
         };
-        let best = query_without_exclude(full.start..inflow_end, usize::MAX)
-            .max(query_without_exclude(inflow_end..full.end, limit));
+        let inline_cb = {
+            let root = &doc.nodes[container];
+            let root_parent = root.is_anonymous().then_some(root.parent).flatten();
+            let pos = doc.nodes[origin].taffy_position();
+            let mut current = doc.nodes[origin].parent;
+            let mut found = None;
+            while let Some(id) = current {
+                if id == container || Some(id) == root_parent {
+                    break;
+                }
+                let ancestor = &doc.nodes[id];
+                if ancestor.is_non_atomic_inline()
+                    && let Some(style) = ancestor.primary_styles()
+                    && stylo_taffy::convert::inline_containing_block_claims(&style).for_position(pos)
+                {
+                    found = Some(id);
+                    break;
+                }
+                current = ancestor.parent;
+            }
+            found
+        };
+        let best = if let Some(inline_cb) = inline_cb
+            && let (Some(span_box), Some(&span_inflow)) = (order.boxes.get(&inline_cb), order.inflow_end.get(&inline_cb))
+        {
+            query_without_exclude(full.start..span_inflow, usize::MAX)
+                .max(query_without_exclude(span_inflow..span_box.end, limit))
+        } else {
+            query_without_exclude(full.start..inflow_end, usize::MAX)
+                .max(query_without_exclude(inflow_end..full.end, limit))
+        };
         best.map(|rank| order.ids[rank])
     }
 }
