@@ -690,10 +690,11 @@
   const DIRECTIONS = ['auto', 'ltr', 'rtl'];
   // A realm without timers still gets the rest of this module.
   const setTimeoutC = globalThis.setTimeout;
+  const apply = Reflect.apply, iteratorKey = Symbol.iterator;
   // A task of a window whose document is gone (a closed popup's Notification) is never run; queueing it
   // is not an error (the realm's setTimeout throws there).
   const queueTask = (f) => {
-    try { setTimeoutC(f, 0); } catch (e) { /* the document is no longer fully active */ }
+    try { apply(setTimeoutC, globalThis, [f, 0]); } catch (e) { /* the document is no longer fully active */ }
   };
   const stringMember = (value) => value === undefined ? '' : `${value}`;
   const urlMember = (value) => {
@@ -706,7 +707,6 @@
   };
   const optionalString = value => value === undefined ? undefined : `${value}`;
   const notificationObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
-  const apply = Reflect.apply, iteratorKey = Symbol.iterator;
   // WebIDL sequence conversion propagates a member conversion error directly.
   const readActions = value => {
     if (value === undefined) return [];
@@ -875,8 +875,12 @@
     static requestPermission(callback = undefined) {
       const finish = () => {
         const state = notificationPermission();
-        if (typeof callback === 'function') queueTask(() => callback(state));
-        return resolved(state);
+        return new PromiseC((resolve) => {
+          queueTask(() => {
+            if (typeof callback === 'function') callback(state);
+            resolve(state);
+          });
+        });
       };
       return !native.worker && native.prerendering() ? native.whenActivated(finish) : finish();
     }

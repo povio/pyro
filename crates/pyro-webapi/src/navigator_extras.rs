@@ -903,7 +903,7 @@ fn clipboard_writable(page: &PageDom) -> bool {
 }
 
 pub(crate) fn permission_state(page: &PageDom, name: &str) -> PermissionSetting {
-    if name == "notifications" && page.hooks().is_some_and(|h| !h.autofocus_same_origin_ancestors()) {
+    if name == "notifications" && page.notifications_denied_by_ancestors() {
         return PermissionSetting::Denied;
     }
     if name == "storage-access" {

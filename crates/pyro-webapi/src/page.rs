@@ -174,6 +174,8 @@ pub struct PageDom {
     /// Schemeful site of this environment's top-level document at creation.
     cookie_partition_key: RefCell<Option<String>>,
     cookie_site_context: Cell<pyro_net::cookies::SiteContext>,
+    /// Inherited by dedicated workers from an iframe with cross-origin ancestors.
+    notifications_denied_by_ancestors: Cell<bool>,
     /// The document's `Document-Isolation-Policy` (0 none, 1 `isolate-and-require-corp`, 2
     /// `isolate-and-credentialless`), which keys its agent cluster with its origin.
     isolation: Cell<u8>,
@@ -1826,6 +1828,7 @@ impl PageDom {
                 pyro_net::cookies::SiteContext::CrossSite
             }),
             cookie_partition_key: RefCell::new(cookie_partition_key),
+            notifications_denied_by_ancestors: Cell::new(false),
             isolation: Cell::new(0),
             anonymous: RefCell::new(None),
             credentialless_root: std::cell::OnceCell::new(),
@@ -2878,6 +2881,13 @@ impl PageDom {
     }
     pub fn origin_keyed(&self) -> bool {
         self.origin_keyed.get()
+    }
+    pub fn set_notifications_denied_by_ancestors(&self, denied: bool) {
+        self.notifications_denied_by_ancestors.set(denied);
+    }
+    pub fn notifications_denied_by_ancestors(&self) -> bool {
+        self.notifications_denied_by_ancestors.get()
+            || self.hooks().is_some_and(|h| !h.autofocus_same_origin_ancestors())
     }
     pub fn same_object_id(&self) -> u64 {
         let id = self.same_object_id.get();
