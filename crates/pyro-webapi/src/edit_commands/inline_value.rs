@@ -228,6 +228,24 @@ pub(crate) fn retain_replacement_style(
             (1 + FONT_PX.windows(2).take_while(|pair| px >= (pair[0] + pair[1]) / 2.).count()).to_string()
         })
     };
+    let link_el = editing::editing_host(dom, text).and_then(|host| {
+        let mut cur = Some(element);
+        while let Some(el) = cur {
+            if editing::local(dom, el) == "a" && dom.has_attribute(el, "href").unwrap_or(false) {
+                return Some(el);
+            }
+            if el == wrapper || el == host {
+                break;
+            }
+            cur = dom.parent_element(el).ok().flatten();
+        }
+        None
+    });
+    if let Some(a) = link_el {
+        if let Ok(Some(href)) = dom.get_attribute(a, "href") {
+            set_link(page, range, &href);
+        }
+    }
     let size_target = editing::editing_host(dom, text)
         .and_then(|host| script_carrier(page, dom, text, host))
         .filter(|&(carrier, _)| carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
@@ -236,7 +254,8 @@ pub(crate) fn retain_replacement_style(
     for kind in [Kind::Foreground, Kind::Background, Kind::Family, Kind::Size] {
         let target = if kind == Kind::Size { size_target } else { text };
         let val = effective(page, dom, kind, target);
-        let parent_val = effective(page, dom, kind, parent);
+        let base_node = if kind == Kind::Foreground { link_el.unwrap_or(parent) } else { parent };
+        let parent_val = effective(page, dom, kind, base_node);
         let raw = if kind == Kind::Size {
             let Some(v) = size_bucket(&val) else { continue };
             if size_bucket(&parent_val).as_deref() == Some(v.as_str()) { continue; }
@@ -264,7 +283,7 @@ pub(crate) fn retain_replacement_style(
         }
     }
     let authored = super::decoration::Lines::at(page, dom, text);
-    let base = super::decoration::Lines::at(page, dom, parent);
+    let base = super::decoration::Lines::at(page, dom, link_el.unwrap_or(parent));
     if authored != base {
         let mut slot = page.typing_values.borrow_mut();
         let pending = pending_at(&mut slot, range);
@@ -1328,7 +1347,11 @@ pub(crate) fn format_typed(
 ) -> Option<Point> {
     let mut slot = page.typing_values.borrow_mut();
     let pending = slot.as_mut().filter(|v| v.range == range)?;
-    pending.values.retain(|fmt| !equivalent(fmt, &effective(page, dom, fmt.kind, end.0)));
+    let has_link = pending.link.is_some();
+    pending.values.retain(|fmt| {
+        (has_link && fmt.kind == Kind::Foreground)
+            || !equivalent(fmt, &effective(page, dom, fmt.kind, end.0))
+    });
     let host = editing::editing_host(dom, end.0)?;
     let parent = dom.parent_element(end.0).ok()??;
     let layout = page.layout();

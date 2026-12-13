@@ -3849,10 +3849,11 @@ fn selected_inline_wrapper(dom: &Dom, block: NodeId, leaf: NodeId, start: Point,
     let mut wrapper = None;
     while let Some(el) = dom.parent_element(node).ok()? {
         if el == block || !dom.element(el).ok()?.is_html()
-            || !matches!(
+            || !(matches!(
                 local(dom, el).as_str(),
                 "span" | "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "sub" | "sup" | "font"
-            ) { break; }
+            ) || (local(dom, el) == "a" && dom.has_attribute(el, "href").unwrap_or(false)))
+        { break; }
         let first = deep_forward(dom, (el, 0));
         let last = deep_backward(dom, (el, len(dom, el)));
         if crate::range::compare_boundary_points_dom(dom, start, first) > 0
