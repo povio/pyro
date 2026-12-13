@@ -984,7 +984,7 @@ impl Dom {
             let local = self.element(n).ok().filter(|e| e.is_html()).map(|e| &*e.name.local);
             match local {
                 Some("menubar" | "menulist") => root_menu = Some(n),
-                Some("submenu" | "fieldset") => {}
+                Some("submenu" | "fieldset" | "div") => {}
                 _ => {
                     if cur != Some(id) {
                         break;
@@ -1013,7 +1013,7 @@ impl Dom {
                 let in_fieldset = tag.as_deref() == Some("fieldset");
                 let in_submenu = tag.as_deref() == Some("submenu");
                 match &*e.name.local {
-                    "menubar" | "menulist" => stack.push(child),
+                    "menubar" | "menulist" | "div" => stack.push(child),
                     "submenu" => {
                         if in_fieldset {
                             return true;
