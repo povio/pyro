@@ -823,7 +823,7 @@ impl Dom {
         let submit = |i: u32| match self.html_local(i).map(|l| &**l) {
             Some("button") => self.button_type_is_submit_idx(i) && !self.is_select_button_idx(i),
             Some("input") => matches!(self.input_type_idx(i), InputType::Submit | InputType::Image),
-            _ => self.has_submit_behavior_idx(i),
+            _ => self.has_form_submit_behavior_idx(i),
         };
         if !submit(idx) {
             return false;

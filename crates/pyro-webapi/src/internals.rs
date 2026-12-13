@@ -127,7 +127,11 @@ impl JsClass for HtmlSubmitButtonBehavior {
             "disabled",
             |s, d| Ok(s.boolean(d.disabled.get())),
             |_s, d, v| {
-                d.disabled.set(v.to_bool());
+                let disabled = v.to_bool();
+                d.disabled.set(disabled);
+                if let Some(el) = d.el.borrow().as_ref() {
+                    let _ = el.page.dom.borrow_mut().set_behavior_disabled(el.id, disabled);
+                }
                 Ok(())
             },
         );
@@ -550,7 +554,10 @@ pub(crate) fn attach<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, options:
     for b in &parsed_behaviors {
         b.attached.set(true);
         *b.el.borrow_mut() = Some(NodeHold::new(page, el)?);
-        let _ = page.dom.borrow_mut().set_has_submit_behavior(el);
+        let mut dom = page.dom.borrow_mut();
+        let _ = dom.set_has_submit_behavior(el);
+        let _ = dom.set_behavior_disabled(el, b.disabled.get());
+        drop(dom);
         page.submit_behaviors.borrow_mut().insert(el, b.clone());
     }
     let data = InternalsData {

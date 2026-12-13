@@ -1159,7 +1159,7 @@ impl Dom {
                         && e.attr_local(&local_name!("selected")).is_some())
                     // A form's default button (HTML: "the form's default button").
                     || (e.is_html()
-                        && (matches!(&*e.name.local, "button" | "input") || self.has_submit_behavior_idx(idx))
+                        && (matches!(&*e.name.local, "button" | "input") || self.has_form_submit_behavior_idx(idx))
                         && self.is_default_button_idx(idx))
             }
             Empty => false,

@@ -726,7 +726,7 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
     if dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && dom.has_submit_behavior(el)
-        && dom.is_form_associated(el)
+        && !dom.is_behavior_disabled(el)
     {
         return true;
     }
