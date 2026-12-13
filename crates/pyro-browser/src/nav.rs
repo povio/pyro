@@ -3973,9 +3973,6 @@ impl JsClass for History {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        // Browsers accept an unbound receiver here; TanStack History calls
-        // `(push ? history.pushState : history.replaceState)(state, "", url)`.
-        def.global_receiver(|s| s.global_data::<crate::Window>().map(|w| w.nav()));
         def.getter("length", |s, n| {
             require_fully_active(s, n, "length")?;
             Ok(s.number(n.history_length() as f64))
