@@ -3306,6 +3306,9 @@ pub(crate) fn incumbent_window_for(s: &pyro_js::Scope<'_>, host: &Rc<FrameHost>)
         matched
     };
     if let Some(top_url) = top_js_stack_url(&stack) {
+        if entry_host.page_dom(entry_key).is_some_and(|dom| dom.matches_script_url_base(top_url)) {
+            return Some((entry_host, entry_key));
+        }
         if let Some(key) = match_unique(top_url) {
             return Some((host.clone(), key));
         }
