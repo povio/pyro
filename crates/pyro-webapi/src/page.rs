@@ -2589,6 +2589,7 @@ impl PageDom {
         if !self.detached.replace(true) {
             crate::popup::close_document_pips(self);
             crate::popup::document_pip_left(self);
+            crate::image_decode::reject_all_in_document(self);
             self.release_activity();
         }
         crate::custom::release_document(self);
@@ -2643,6 +2644,7 @@ impl PageDom {
         // record of it when it is a Picture-in-Picture window's document that a navigation replaced.
         crate::popup::close_document_pips(self);
         crate::popup::document_pip_left(self);
+        crate::image_decode::reject_all_in_document(self);
         crate::webmcp::release_document(self);
         self.release_activity();
     }
