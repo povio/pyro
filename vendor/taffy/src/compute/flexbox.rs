@@ -1775,9 +1775,7 @@ fn determine_flex_base_size(
                 .with_main(
                     dir,
                     table_fit_width.or(keyword_main_available_space).unwrap_or(
-                        if available_space.main(dir) == AvailableSpace::MinContent
-                            && !(dir.is_row() && !constants.is_wrap && child.flex_shrink == 0.0)
-                        {
+                        if available_space.main(dir) == AvailableSpace::MinContent {
                             AvailableSpace::MinContent
                         } else {
                             AvailableSpace::MaxContent
@@ -2749,7 +2747,7 @@ fn compute_intrinsic_main_size(
                                 if line_flex_fraction > 0.0 {
                                     item.flex_basis + item.flex_grow * line_flex_fraction * grow_scale
                                 } else if item.content_flex_fraction <= 0.0
-                                    && item.flex_shrink > 0.0
+                                    && (item.flex_shrink > 0.0 || !item.flex_basis_is_definite)
                                     && item.content_contribution < item.flex_basis
                                 {
                                     item.content_contribution
