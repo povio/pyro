@@ -131,6 +131,56 @@ pub fn decode_jpeg_with_budget(bytes: &[u8], available: usize, color_convert: bo
     decode_jpeg_noting(bytes, available, color_convert, None).map(|(image, orientation, _)| (image, orientation))
 }
 
+/// Decode an 8-bit 4:2:0 YCbCr JPEG to packed I420 YUV bytes within `available`,
+/// returning `Ok(None)` if the image is not 4:2:0 or has an ICC profile.
+pub fn decode_jpeg_yuv420_with_budget(
+    bytes: &[u8],
+    available: usize,
+) -> ImageResult<Option<(Vec<u8>, u32, u32, Orientation)>> {
+    use libjpeg_turbo_rs::{DecodeLimits, Decoder, Subsampling};
+    let limits = DecodeLimits {
+        max_memory: Some((available as u64).min(Limits::default().max_alloc.unwrap_or(u64::MAX))),
+        ..Default::default()
+    };
+    let error = |err: libjpeg_turbo_rs::JpegError| {
+        if matches!(err, libjpeg_turbo_rs::JpegError::LimitExceeded { .. }) {
+            limit()
+        } else {
+            ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), err))
+        }
+    };
+    let decoder = Decoder::new_with_limits(bytes, limits).map_err(error)?;
+    let header = decoder.header();
+    let (width, height) = (u32::from(header.width), u32::from(header.height));
+    let is_420 = header.precision == 8
+        && header.components.len() == 3
+        && header.components[0].horizontal_sampling == 2
+        && header.components[0].vertical_sampling == 2
+        && header.components[1].horizontal_sampling == 1
+        && header.components[1].vertical_sampling == 1
+        && header.components[2].horizontal_sampling == 1
+        && header.components[2].vertical_sampling == 1;
+    if !is_420 || decoder.icc_profile().ok().flatten().is_some() {
+        return Ok(None);
+    }
+    if !capture::surface(width.into(), height.into(), 5) || rgba_bytes(width.into(), height.into())? > available {
+        return Err(limit());
+    }
+    let orientation = decoder.exif_orientation().and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
+    #[cfg(any(test, feature = "test-budgets"))]
+    PIXEL_DECODES.update(|count| count + 1);
+    let (packed, yuv_w, yuv_h, subsampling) = libjpeg_turbo_rs::yuv::decompress_to_yuv(bytes).map_err(error)?;
+    if subsampling != Subsampling::S420 || yuv_w != width as usize || yuv_h != height as usize {
+        return Ok(None);
+    }
+    let y_len = yuv_w * yuv_h;
+    let uv_len = yuv_w.div_ceil(2) * yuv_h.div_ceil(2);
+    if packed.len() != y_len + 2 * uv_len {
+        return Ok(None);
+    }
+    Ok(Some((packed, width, height, orientation)))
+}
+
 /// [`decode_jpeg_with_budget`], and whether the pixels are the file's own: decoded without a
 /// warning (a truncated or damaged file decodes to what a lenient decoder makes of it) and not
 /// converted from another colour space by an embedded profile.
