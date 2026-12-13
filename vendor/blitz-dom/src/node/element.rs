@@ -445,6 +445,8 @@ pub struct LayoutData {
     /// pyro: how far down a table cell's content is laid out in its box: its row's baseline less its
     /// own, for a cell aligned on its row's baseline (`NodeFlags::HAS_TABLE_BASELINE_OFFSET`).
     pub table_baseline_offset: f32,
+    /// pyro: horizontal content shift for a cell spanning a collapsed column before its first visible column.
+    pub table_collapsed_offset: f32,
     /// pyro: a multi-column container's columns, from its last layout (`layout::multicol`). Read
     /// through `Node::column_fragments`, which ignores them once the box's style makes it no
     /// multi-column container.
@@ -488,6 +490,7 @@ impl LayoutData {
             collapsed_border: None,
             table_cell_index: u32::MAX,
             table_baseline_offset: 0.0,
+            table_collapsed_offset: 0.0,
             columns: None,
             subgrid: None,
             remembered_size: [None; 2],

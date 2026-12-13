@@ -540,9 +540,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // it to be painted here, its colour alone, as before.
         if self.backgrounds
             && let Some(source) = self.canvas_background
-            && root_element
-                .primary_styles()
-                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
+            && (matches!(root_element.taffy_display(), taffy::Display::None)
+                || root_element
+                    .primary_styles()
+                    .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible))
             && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
         {
             let bg_color = style
@@ -2662,6 +2663,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // Offset cx.transform in order to draw our contents scrolled (content_position stays
                 // relative to the element's own origin).
                 cx.transform = self.scrolled_transform(node, cx.transform);
+                let collapsed_offset = node.layout_data().table_collapsed_offset;
+                if collapsed_offset != 0.0 {
+                    cx.transform = cx.transform * Affine::translate((f64::from(collapsed_offset) * self.scale, 0.0));
+                }
                 // pyro: an `<svg>` paints whatever its own visibility: what in it is visible
                 // (`visibility: visible` on a child, a filter's region) is (usvg drops the hidden
                 // shapes; WPT filter-effects `svg-visibility-hidden-element-with-filter-002`).

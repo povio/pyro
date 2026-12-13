@@ -627,6 +627,10 @@ pub trait LayoutGridContainer: LayoutPartialTree {
     /// called in a table without them: the tree resets the offset of a cell that stops being aligned itself.
     fn set_table_cell_baseline_offset(&mut self, _node_id: NodeId, _child_node_id: NodeId, _offset: f32) {}
 
+    /// pyro: horizontal content shift for a table cell spanning a collapsed column (`visibility: collapse`)
+    /// before its first visible column (CSS 2.1 § 17.5.5).
+    fn set_table_cell_collapsed_offset(&mut self, _node_id: NodeId, _child_node_id: NodeId, _offset: f32) {}
+
     /// pyro: a baseline-aligned cell's baseline from the top of its border box, laid out with `inputs` (its
     /// columns' width), without any offset set for it: its first line box's (or row's), else the bottom of its
     /// content box when it has content; `None` for a cell without content (it takes no part). The default:
