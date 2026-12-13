@@ -262,6 +262,8 @@ pub(crate) struct State {
     backdrop_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
     /// Last rendered `@position-try` fallback style of out-of-flow elements.
     try_style_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
+    /// Last `StyleEngine::timeline_epoch()` seen when syncing CSS runs.
+    timeline_epoch: Cell<u64>,
 }
 
 /// A CSS animation or transition `getAnimations()` lists.
@@ -914,13 +916,24 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 // running again goes on from there, and its events follow
                 // (unless script controls it: then its object's state does).
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
-                known.driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
-                known.timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
-                if scripted_ids.contains(&known.id) || state.listed.get() {
-                    let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
-                    if text != known.timeline_text {
-                        known.timeline_text = text;
-                        changed = true;
+                let driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
+                let timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
+                if driven != known.driven || timeline_none != known.timeline_none {
+                    known.driven = driven;
+                    known.timeline_none = timeline_none;
+                    if !driven {
+                        known.snapshotted.set(false);
+                    }
+                    changed = true;
+                    if scripted_ids.contains(&known.id) || state.listed.get() {
+                        scripted_changed = true;
+                    }
+                }
+                let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
+                if text != known.timeline_text {
+                    known.timeline_text = text;
+                    changed = true;
+                    if scripted_ids.contains(&known.id) || state.listed.get() {
                         scripted_changed = true;
                     }
                 }
@@ -997,6 +1010,10 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, false, &mut planned);
             }
             animations.push(timeline);
+        }
+        let epoch = page.try_layout().map_or(0, |l| l.timeline_epoch());
+        if epoch != state.timeline_epoch.replace(epoch) && state.listed.get() {
+            scripted_changed = true;
         }
         drop(animations);
         if changed {
