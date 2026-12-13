@@ -654,10 +654,18 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
         };
         (f, prev, focused_tabindex)
     };
-    blur_element(page, focused);
-    // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
-    // (the removal itself will find the element unfocused), so queue `focusreset` for the document
-    // the element was in (whatwg/html#13050). A blur handler that focused something else cancels it.
+    if crate::editing::editing_host(&page.dom.borrow(), focused).is_some() {
+        page.caret_hidden.set(true);
+        if page.editing_target.get() == Some(focused) {
+            page.editing_target.set(None);
+        }
+    }
+    let doc = page.document();
+    let _ = page.dom.borrow_mut().set_focused(doc, None);
+    page.focus_values.borrow_mut().remove(&focused);
+    crate::interest::focus_changed(page, Some(focused), None);
+    // The removal left nothing focused: queue `focusreset` for the document the element was in
+    // (whatwg/html#13050).
     let mut dom = page.dom.borrow_mut();
     if let Ok(doc) = dom.node_document(focused) {
         if dom.focused(doc).ok().flatten().is_none() {
