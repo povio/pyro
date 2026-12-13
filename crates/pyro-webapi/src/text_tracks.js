@@ -400,13 +400,14 @@
         const items=l ? l.items : native.children(media).map(elementTrack);
         if (!items || !items.length) return null;
         const now=mediaTime.call(media);
-        const cues=[], styles=[];
-        for (const t of items) {
+        const cues=[], styles=[], trackStyles=[];
+        for (let ti=0; ti<items.length; ti++) {
+          const t=items[ti];
           const s=tracks.get(t);
           if (!s || s.mode!=='showing') continue;
           const k=t.kind;
           if (k!=='subtitles' && k!=='captions') continue;
-          if (s.styles && s.styles.length) styles.push(...s.styles);
+          trackStyles[ti] = (s.styles && s.styles.length) ? s.styles.slice() : [];
           const listActive=(s.active && s.active.length) ? s.active : (!native.showPoster(media) ? active(s, now) : []);
           for (const c of listActive) {
             const cs=cueAPI.localState('cue',c) ?? native.foreignState('cue',c);
@@ -422,6 +423,7 @@
               };
             }
             cues.push({
+              trackIndex:ti,
               id:cs.id,
               startTime:cs.startTime,
               endTime:cs.endTime,
@@ -440,7 +442,7 @@
           }
         }
         if (!cues.length) return null;
-        return JSON.stringify({currentTime:now, styles, cues});
+        return JSON.stringify({currentTime:now, styles, trackStyles, cues});
       }
     };
   };
