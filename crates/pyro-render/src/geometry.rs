@@ -2482,8 +2482,9 @@ pub(crate) fn inline_item_rect(
             // The content area of the span the run is in: the ascent and
             // descent of its first font in whole CSS pixels, as Chromium's
             // font metrics and Parley's quantized lines round them (18px SF:
-            // 17 + 4, not 21.1875), whatever font the run fell back to.
-            let (top, bottom) = line.span_content_area(run.style_index());
+            // 17 + 4, not 21.1875), whatever font the run fell back to,
+            // trimmed by `text-box-trim` (`span_box_area`).
+            let (top, bottom) = line.span_box_area(run.style_index());
             let mut x = run.offset() as f64;
             // Chromium's text fragments are their advance ceiled to a layout
             // unit (1/64 px).
