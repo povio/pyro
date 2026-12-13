@@ -1029,12 +1029,60 @@ fn delete_range_with_merging_in(
     let end_table = ancestor_named(dom, host, end.0, &["table"]);
     let start_block = if merge_crossed { orig_start_block } else { block_at(dom, start.0) };
     let mut end_block = if merge_crossed { orig_end_block } else { block_at(dom, end.0) };
+    if merge_crossed
+        && orig_start.0 == start_block
+        && dom.child_at(orig_start.0, orig_start.1).ok().flatten() == Some(end_block)
+        && orig_end == editable_edge(dom, (end_block, 0), true)
+    {
+        if let Some(br) = dom
+            .prev_sibling(end_block)
+            .ok()
+            .flatten()
+            .filter(|&n| local(dom, n) == "br" && is_editable(dom, n))
+        {
+            let br_prev = dom.prev_sibling(br).ok().flatten();
+            let _ = dom.remove_child(start_block, br);
+            if br_prev.is_some_and(|p| local(dom, p) == "br" || is_block(dom, p)) {
+                return orig_end;
+            }
+        }
+    }
     if !crossed && merge_blocks && start_block == end_block && orig_start_block != orig_end_block && orig_end_block == host {
         end_block = orig_end_block;
     }
     let mut start_fallback = None;
     if !crossed && start.0 == end.0 && is_text(dom, start.0) {
         let _ = dom.replace_data(start.0, start.1, end.1 - start.1, "");
+        if merge_blocks
+            && start_block != end_block
+            && len(dom, start.0) == 0
+            && dom.contains(end_block, start_block).unwrap_or(false)
+        {
+            let mut branch = start_block;
+            while let Ok(Some(parent)) = dom.parent(branch) {
+                if parent == end_block { break; }
+                branch = parent;
+            }
+            let mut next = dom.next_sibling(branch).ok().flatten();
+            let can_pull_inline = next.is_some_and(|n| {
+                let is_blk = page.map_or_else(|| is_block(dom, n), |p| is_layout_block(p, dom, n));
+                !is_blk && is_editable(dom, n) && !html_select(dom, n) && local(dom, n) != "br"
+            });
+            if can_pull_inline {
+                let _ = prune_empty_inline(dom, host, start_block, start.0);
+                while let Some(child) = next {
+                    let is_blk = page.map_or_else(|| is_block(dom, child), |p| is_layout_block(p, dom, child));
+                    if is_blk || !is_editable(dom, child) { break; }
+                    if local(dom, child) == "br" {
+                        let _ = dom.remove_child(end_block, child);
+                        break;
+                    }
+                    next = dom.next_sibling(child).ok().flatten();
+                    if dom.append_child(start_block, child).is_err() { break; }
+                }
+                return deep_forward(dom, (start_block, 0));
+            }
+        }
         if placeholder && len(dom, start.0) == 0 {
             if let Some(fallback) = prune_empty_inline(dom, host, start_block, start.0) {
                 if let Some(caret) = placeholder_if_empty_in(page, dom, start_block) {
@@ -4433,7 +4481,15 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
             // At the beginning, insert the empty item before the original.
             // The original paragraph, caret and surrounding siblings stay put.
             let Some(left_item) = clone_split_shell(dom, item) else { return caret };
+            if let Ok(Some(id)) = dom.get_attribute(item, "id").map(|v| v.map(|s| s.to_owned())) {
+                let _ = dom.set_attribute(left_item, "id", &id);
+                let _ = dom.remove_attribute(item, "id");
+            }
             let Some(left_block) = clone_split_shell(dom, block) else { return caret };
+            if let Ok(Some(id)) = dom.get_attribute(block, "id").map(|v| v.map(|s| s.to_owned())) {
+                let _ = dom.set_attribute(left_block, "id", &id);
+                let _ = dom.remove_attribute(block, "id");
+            }
             let Ok(br) = dom.create_element(doc, "br") else { return caret };
             let mut content = br;
             if formatted_split_edge(dom, block, caret) == Some(false) {
@@ -4585,7 +4641,14 @@ fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Poi
         let mut prune = text_parent;
         while let Some(el) = prune.filter(|&n| n != block && dom.child_count(n).ok() == Some(0)) {
             let parent_el = dom.parent(el).ok().flatten();
-            if local(dom, el) == "a" {
+            let should_prune = local(dom, el) == "a"
+                || (!plaintext_at(dom, host)
+                    && dom.child_count(block).ok().is_some_and(|c| c > 1)
+                    && matches!(
+                        local(dom, el).as_str(),
+                        "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "sub" | "sup" | "font" | "span"
+                    ));
+            if should_prune {
                 if let Some(p) = parent_el {
                     let _ = dom.remove_child(p, el);
                 }
