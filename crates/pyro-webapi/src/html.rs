@@ -757,6 +757,7 @@ pub enum ElClass {
     TableCol,
     IFrame,
     FencedFrame,
+    PersistentWidget,
     Template,
     Slot,
     SelectedContent,
@@ -1000,6 +1001,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "col" | "colgroup" => TableCol,
         "iframe" => IFrame,
         "fencedframe" => FencedFrame,
+        "persistentwidget" => PersistentWidget,
         "template" => Template,
         "slot" => Slot,
         "selectedcontent" => SelectedContent,
@@ -1096,6 +1098,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         TableCol => s.wrap::<HtmlTableColElement>(d, k),
         IFrame => s.wrap::<HtmlIFrameElement>(d, k),
         FencedFrame => s.wrap::<HtmlFencedFrameElement>(d, k),
+        PersistentWidget => s.wrap::<HtmlPersistentWidgetElement>(d, k),
         Template => s.wrap::<HtmlTemplateElement>(d, k),
         Slot => s.wrap::<HtmlSlotElement>(d, k),
         SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
@@ -1330,6 +1333,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         TableCol => HtmlTableColElement::NAME,
         IFrame => HtmlIFrameElement::NAME,
         FencedFrame => HtmlFencedFrameElement::NAME,
+        PersistentWidget => HtmlPersistentWidgetElement::NAME,
         Template => HtmlTemplateElement::NAME,
         Slot => HtmlSlotElement::NAME,
         SelectedContent => HtmlSelectedContentElement::NAME,
@@ -1505,6 +1509,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         TableCol => crate::node::wrap_new_node::<HtmlTableColElement>(s, page, el, new_target),
         IFrame => crate::node::wrap_new_node::<HtmlIFrameElement>(s, page, el, new_target),
         FencedFrame => crate::node::wrap_new_node::<HtmlFencedFrameElement>(s, page, el, new_target),
+        PersistentWidget => crate::node::wrap_new_node::<HtmlPersistentWidgetElement>(s, page, el, new_target),
         Template => crate::node::wrap_new_node::<HtmlTemplateElement>(s, page, el, new_target),
         Slot => crate::node::wrap_new_node::<HtmlSlotElement>(s, page, el, new_target),
         SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
@@ -2325,7 +2330,7 @@ impl JsClass for HtmlElement {
             crate::input::blur_element(n.page(), n.id);
             Ok(s.undefined())
         });
-        def.method("attachInternals", 0, |s, n, _a| crate::internals::attach(s, n.page(), n.id));
+        def.method("attachInternals", 0, |s, n, a| crate::internals::attach(s, n.page(), n.id, a.get(0)));
         // The popover methods act for the document the element is in now: a popover moved into
         // another frame's document (sharing this DOM) is that page's.
         def.method("showPopover", 0, |s, n, a| {
@@ -4238,6 +4243,14 @@ simple_class!(HtmlFencedFrameElement, "HTMLFencedFrameElement", HtmlElement, |de
             Ok(())
         },
     );
+});
+simple_class!(HtmlPersistentWidgetElement, "HTMLPersistentWidgetElement", HtmlElement, |def| {
+    reflect_url!(def, "src", "src");
+    reflect_str!(def, "name", "name");
+    def.method("postMessage", 1, |s, _n, a| {
+        a.require(1, "HTMLPersistentWidgetElement.postMessage")?;
+        Ok(s.undefined())
+    });
 });
 simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
     // HTML-in-Canvas: a paint event in the next frame, and its handler.
@@ -7000,6 +7013,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlTableColElement>();
     engine.register::<HtmlIFrameElement>();
     engine.register::<HtmlFencedFrameElement>();
+    engine.register::<HtmlPersistentWidgetElement>();
     engine.register::<HtmlTemplateElement>();
     engine.register::<HtmlSlotElement>();
     engine.register::<HtmlSelectedContentElement>();

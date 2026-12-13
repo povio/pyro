@@ -555,6 +555,7 @@ where
         },
         |s, w, v| replace_window_attribute(s, w.page(), "visualViewport", v),
     );
+    def.getter("persistentWidgetOpener", |s, _w| Ok(s.null()));
     def.method("getComputedStyle", 1, |s, _, a| {
         let element = s.unwrap::<crate::node::Element>(a.get(0))
             .ok_or_else(|| JsError::Type("Window.getComputedStyle requires an Element".into()))?;
@@ -2239,6 +2240,22 @@ impl JsClass for Fence {
     }
 }
 
+/// `PersistentWidgetOpener` (`window.persistentWidgetOpener` interface; non-constructible).
+pub struct PersistentWidgetOpener;
+impl JsClass for PersistentWidgetOpener {
+    const NAME: &'static str = "PersistentWidgetOpener";
+    type Data = crate::target::EventTargetData;
+    type Parent = crate::target::EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &crate::target::EventTargetData| d);
+        def.constructor(0, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
+        def.method("postMessage", 1, |s, _, a| {
+            a.require(1, "PersistentWidgetOpener.postMessage")?;
+            Ok(s.undefined())
+        });
+    }
+}
+
 /// `window.external` (HTML obsolete `External`): its search provider methods do nothing.
 pub struct External;
 impl JsClass for External {
@@ -2388,6 +2405,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<External>();
     engine.register::<FencedFrameConfig>();
     engine.register::<Fence>();
+    engine.register::<PersistentWidgetOpener>();
     engine.register::<MimeTypeArray>();
     engine.register::<MimeType>();
     engine.register::<crate::user_activation::UserActivation>();

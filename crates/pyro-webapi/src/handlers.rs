@@ -68,7 +68,7 @@ macro_rules! window_events {
         $callback!($($args)* [
             "afterprint", "beforeprint", "beforeunload", "gamepadconnected", "gamepaddisconnected",
             "hashchange", "languagechange", "message", "messageerror", "move",
-            "offline", "online", "orientationchange", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate", "rejectionhandled",
+            "offline", "online", "openerchange", "orientationchange", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate", "rejectionhandled",
             "storage", "unhandledrejection", "unload"
         ])
     };
