@@ -531,6 +531,98 @@ fn wrap(dom: &mut Dom, node: NodeId, fmt: &Format) -> Option<NodeId> {
 /// Replace a selected portion of a single-purpose FONT or SPAN. Keep
 /// the original value on either side of the range, and leave carriers
 /// with unrelated attributes or declarations intact.
+fn push_down_size_ancestors(page: &PageDom, dom: &mut Dom, host: NodeId, node: NodeId, fmt: &Format) {
+    let Ok(doc) = dom.node_document(node) else { return };
+    let use_css = dom.document_data(doc).is_ok_and(|d| d.style_with_css);
+    let mut ancestors = Vec::new();
+    let mut cur = dom.parent_element(node).ok().flatten();
+    while let Some(anc) = cur {
+        if anc == host {
+            break;
+        }
+        ancestors.push(anc);
+        cur = dom.parent_element(anc).ok().flatten();
+    }
+    let direct_parent = dom.parent_element(node).ok().flatten();
+    // Walk from outermost to innermost so outer inherited sizes are pushed down first.
+    for anc in ancestors.into_iter().rev() {
+        let Some(anc_parent) = dom.parent_element(anc).ok().flatten() else { continue };
+        if !inherited_format(page, dom, fmt, anc_parent) {
+            continue;
+        }
+        let tag = editing::local(dom, anc);
+        if Some(anc) == direct_parent && matches!(tag.as_str(), "span" | "font") {
+            continue;
+        }
+        let is_font = tag == "font" && dom.has_attribute(anc, "size").unwrap_or(false);
+        let mut style = DeclarationBlock::parse(dom.get_attribute(anc, "style").ok().flatten().unwrap_or(""));
+        let css_size = style.value("font-size");
+        if !is_font && css_size.is_empty() {
+            continue;
+        }
+        if dom.child_count(anc).ok().unwrap_or(0) <= 1 && matches!(tag.as_str(), "span" | "font") {
+            continue;
+        }
+        let (legacy_num, css_val) = if is_font {
+            let raw = dom.get_attribute(anc, "size").ok().flatten().unwrap_or("").to_owned();
+            let num = font_size(&raw);
+            let css = num.and_then(|n| SIZES.get((n - 1) as usize).copied()).unwrap_or("").to_owned();
+            (num.map(|n| n.to_string()), css)
+        } else {
+            let num = SIZES.iter().position(|&s| s.eq_ignore_ascii_case(&css_size)).map(|i| (i + 1).to_string());
+            (num, css_size)
+        };
+        if css_val.is_empty() {
+            continue;
+        }
+        let children: Vec<NodeId> = dom.children(anc).map(|c| c.collect()).unwrap_or_default();
+        for child in children {
+            if child == node || dom.contains(child, node).unwrap_or(false) {
+                continue;
+            }
+            if dom.element(child).is_ok() {
+                let c_tag = editing::local(dom, child);
+                if (c_tag == "font" && dom.has_attribute(child, "size").unwrap_or(false))
+                    || !DeclarationBlock::parse(dom.get_attribute(child, "style").ok().flatten().unwrap_or("")).value("font-size").is_empty()
+                {
+                    continue;
+                }
+            }
+            let wrapper = if !use_css {
+                if let Some(ref num) = legacy_num {
+                    let Ok(el) = dom.create_element(doc, "font") else { continue };
+                    let _ = dom.set_attribute(el, "size", num);
+                    el
+                } else {
+                    let Ok(el) = dom.create_element(doc, "span") else { continue };
+                    let _ = dom.set_attribute(el, "style", &format!("font-size:{css_val}"));
+                    el
+                }
+            } else {
+                let Ok(el) = dom.create_element(doc, "span") else { continue };
+                let _ = dom.set_attribute(el, "style", &format!("font-size:{css_val}"));
+                el
+            };
+            let _ = dom.insert_before(anc, wrapper, Some(child));
+            let _ = dom.append_child(wrapper, child);
+        }
+        if is_font {
+            let _ = dom.remove_attribute(anc, "size");
+        }
+        if style.remove("font-size") {
+            if style.is_empty() {
+                let _ = dom.remove_attribute(anc, "style");
+            } else {
+                let _ = dom.set_attribute(anc, "style", &style.css_text());
+            }
+        }
+        if matches!(tag.as_str(), "span" | "font") && dom.attributes(anc).is_ok_and(|a| a.is_empty()) {
+            let mut dummy = [(node, 0), (node, 0)];
+            let _ = super::indentation::unwrap(dom, anc, &mut dummy);
+        }
+    }
+}
+
 fn format_selected(page: &PageDom, dom: &mut Dom, host: NodeId, node: NodeId, range: (Point, Point), fmt: &Format) -> Option<()> {
     let parent = dom.parent_element(node).ok()??;
     if parent != host && dom.element(parent).ok()?.is_html() {
@@ -567,7 +659,11 @@ fn format_selected(page: &PageDom, dom: &mut Dom, host: NodeId, node: NodeId, ra
             }
             super::indentation::unwrap(dom, middle, &mut edges)?;
             if inherited { return Some(()); }
+        } else if fmt.kind == Kind::Size && inherited_format(page, dom, fmt, parent) {
+            return Some(());
         }
+    } else if fmt.kind == Kind::Size && inherited_format(page, dom, fmt, parent) {
+        return Some(());
     }
     let target = super::contained_inline_unit(page, dom, host, node, range.0, range.1, &["span"], &[]);
     wrap(dom, target, fmt).map(|_| ())
@@ -890,6 +986,9 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
                 *first = right;
             }
         }
+    }
+    if kind == Kind::Size && nodes.len() == 1 {
+        push_down_size_ancestors(page, &mut dom, host, nodes[0], &fmt);
     }
     let mut changed = false;
     let mut previous = None;

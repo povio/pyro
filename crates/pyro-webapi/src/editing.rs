@@ -3443,6 +3443,15 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
                 if let Ok(Some(br)) = dom.child_at(container, to.1) {
                     if local(dom, br) == "br" && editing_host(dom, br) == Some(host) {
                         let _ = dom.remove_child(container, br);
+                        if !placeholder_block_in(page, dom, first) {
+                            if let Some(tbr) = dom.last_child(first).ok().flatten().filter(|&b| {
+                                local(dom, b) == "br"
+                                    && editing_host(dom, b) == Some(host)
+                                    && dom.prev_sibling(b).ok().flatten().is_some_and(|p| local(dom, p) != "br")
+                            }) {
+                                let _ = dom.remove_child(first, tbr);
+                            }
+                        }
                         return Some(if placeholder_block_in(page, dom, first) {
                             (first, 0)
                         } else {
