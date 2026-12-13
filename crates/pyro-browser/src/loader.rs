@@ -610,6 +610,9 @@ fn prepare_net_request(
     document: Option<&Rc<pyro_webapi::PageDom>>,
 ) -> pyro_net::Request {
     let mut req = pyro_net::Request::get(url, destination);
+    if matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch))) {
+        req.is_prefetch_as_fetch = true;
+    }
     req.parser_priority = request.parser_priority;
     req.csp = request.csp.clone();
     if let Some(integrity) = &request.integrity {
@@ -790,9 +793,10 @@ impl ResourceLoader for NetLoader {
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             ResourceKind::Preconnect => pyro_net::Destination::Other,
             ResourceKind::Icon => pyro_net::Destination::Other,
-            // Destination "": `<link rel=prefetch>` always sends `Sec-Fetch-Dest: empty`
-            // regardless of its `as` attribute.
-            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
+            ResourceKind::Prefetch => match request.purpose {
+                Some(Purpose::PrefetchAs(dest)) => dest,
+                _ => pyro_net::Destination::Prefetch,
+            },
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
             ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
@@ -941,7 +945,8 @@ impl ResourceLoader for NetLoader {
         }
         req.is_frame_element = request.kind == ResourceKind::Iframe
             && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
-        req.is_prefetch_as_fetch = false;
+        req.is_prefetch_as_fetch =
+            matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch)));
         req.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed
@@ -7272,20 +7277,23 @@ impl Browser {
     /// automation client started commits. Runs as a task queued by the
     /// open, so a navigation a script queued after it has not started yet.
     pub(crate) fn document_reopened(&mut self, page: FrameKey, sync_leaving: bool) {
+        let stale_refresh = self.doc(page).is_some_and(|d| {
+            d.refresh.has_immediate() && d.refresh.stop_count() != d.nav.stop_count()
+        });
         let navigating = sync_leaving
             || self.doc(page).is_some_and(|d| {
                 d.pending_script
                     .as_ref()
                     .is_some_and(|(id, _)| d.pending_loader() == Some(id))
                     || d.nav.leaving_document()
-                    || d.refresh.has_immediate()
-            });
+            })
+            || stale_refresh;
         self.stop_script_navigation(page);
         let Some(mut state) = self.doc_mut(page) else { return };
         let dom = navigating.then(|| state.main_frame.page_dom.clone()).flatten();
         if navigating {
             state.images.abort_pending();
-            if state.refresh.has_immediate() {
+            if stale_refresh {
                 state.refresh.cancel();
             }
         }
