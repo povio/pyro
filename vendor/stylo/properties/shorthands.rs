@@ -866,6 +866,62 @@ pub mod border_image {
     }
 }
 
+/// Legacy `-webkit-line-clamp` shorthand expanding to `line-clamp` and the CSS Overflow 4
+/// line-clamp longhands (`continue`, `block-ellipsis`, `max-lines`).
+pub mod _webkit_line_clamp {
+    pub use crate::properties::generated::shorthands::_webkit_line_clamp::*;
+
+    use super::*;
+    use crate::values::specified::{BlockEllipsisProp, Continue, LineClamp, MaxLinesProp};
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let v = LineClamp::parse_legacy(context, input)?;
+        if v.is_none() {
+            Ok(expanded! {
+                line_clamp: v,
+                continue_: Continue::Normal,
+                block_ellipsis: BlockEllipsisProp::NoEllipsis,
+                max_lines: MaxLinesProp::auto(),
+            })
+        } else {
+            let max_lines = v.max_lines.clone();
+            Ok(expanded! {
+                line_clamp: v,
+                continue_: Continue::WebkitLegacy,
+                block_ellipsis: BlockEllipsisProp::Ellipsis,
+                max_lines: max_lines,
+            })
+        }
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            if self.line_clamp.is_none() {
+                if *self.continue_ != Continue::Normal
+                    || *self.block_ellipsis != BlockEllipsisProp::NoEllipsis
+                    || !self.max_lines.is_auto()
+                {
+                    return Err(fmt::Error);
+                }
+                return dest.write_str("none");
+            }
+            if *self.continue_ != Continue::WebkitLegacy
+                || *self.block_ellipsis != BlockEllipsisProp::Ellipsis
+                || *self.max_lines != self.line_clamp.max_lines
+            {
+                return Err(fmt::Error);
+            }
+            self.line_clamp.to_css_legacy(dest)
+        }
+    }
+}
+
 pub mod border {
     pub use crate::properties::generated::shorthands::border::*;
 
