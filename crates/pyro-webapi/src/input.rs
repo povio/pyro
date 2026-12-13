@@ -1982,6 +1982,9 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         .and_then(|d| crate::custom::document_page(page, d))
         .unwrap_or_else(|| page.clone());
     let page = &owner;
+    if !page.is_fully_active() {
+        return;
+    }
     let (url, target, noopener, referrer_policy, pings) = {
         let dom = page.dom.borrow();
         // An `<area>` that is not connected is not followed (its activation behavior needs it
@@ -2123,9 +2126,19 @@ fn send_pings(
 /// fires `submit` (with interactive validation), then navigates with the
 /// form data set via the page hook.
 pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, request: bool) {
-    // HTML "submit" step 1: a form that cannot navigate (it is not connected)
-    // is not submitted, and gets no `submit` event.
-    if !page.dom.borrow().is_connected(form).unwrap_or(false) {
+    let owner = page
+        .dom
+        .borrow()
+        .node_document(form)
+        .ok()
+        .and_then(|d| crate::custom::document_page(page, d));
+    let Some(owner) = owner else {
+        return;
+    };
+    let page = &owner;
+    // HTML "submit" step 1: a form that cannot navigate (it is not connected or
+    // its node document is not fully active) is not submitted, and gets no `submit` event.
+    if !page.is_fully_active() || !page.dom.borrow().is_connected(form).unwrap_or(false) {
         return;
     }
     // HTML "submit" step 3: a document with the sandboxed forms browsing context flag (a sandbox
@@ -2187,6 +2200,11 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     } else {
         true
     };
+    // HTML "submit" step 10: re-check after firing `submit` (e.g. `onsubmit` removed the form
+    // or deactivated its document).
+    if proceed && (!page.is_fully_active() || !page.dom.borrow().is_connected(form).unwrap_or(false)) {
+        return;
+    }
     let dialog = proceed && crate::popover::is_dialog_method(page, form, submitter);
     if dialog {
         crate::popover::submit_dialog(page, form, submitter);
