@@ -745,6 +745,7 @@ All by Urban, 2026-12-03 unless a date is given.
 | Workspace model (2026-12-04) | One ticket = one branch = one workspace. Scratch workspaces are allowed. Base is read-only. One local database per workspace. Studio has no server of its own. The prototype is one app with one store and one simulated demo app, structured so that the desktop app swaps adapters |
 | Threads and T3 Code (2026-12-12) | Studio takes on what T3 Code offers (threads, agent sessions, approvals, pull request and CI status) natively. T3 Code is the reference design, not the base: no Electron fork, no bundled Node server; its server features are rebuilt in the Rust core. Providers: Claude Code, Codex and Antigravity only |
 | Phones (2026-12-12) | A phone client for iPhone and Android, in React Native. The thread and approval screens exist twice (SwiftUI on the Mac, React Native on phones); that duplication is accepted |
+| Relay (2026-12-13) | Robodev is the relay for everything remote: reaching the Mac from outside its network, and push notifications to phones. No third-party tunnel service. LAN and Tailscale stay as direct paths |
 
 ## Companion files
 
