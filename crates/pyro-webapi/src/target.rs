@@ -696,8 +696,13 @@ fn target_is_fully_active(page: &PageDom, target: TargetKey) -> bool {
 impl ListenerInvoker for Invoker<'_> {
     fn invoke(&mut self, callback: ListenerHandle, current: TargetKey, target: TargetKey) {
         // DOM "inner invoke": skip listeners when the event target's relevant
-        // global object's associated Document is not fully active.
-        if !target_is_fully_active(self.page, target) {
+        // global object's associated Document is not fully active (except
+        // ToggleEvent from hidePopover on an inactive document, where active
+        // parent listeners still run; `cannot_run` below still checks the
+        // callback's own realm).
+        if self.event.iface != crate::event::EventInterface::ToggleEvent
+            && !target_is_fully_active(self.page, target)
+        {
             return;
         }
         // The relatedTarget as this invocation target sees it (DOM "invoke").
