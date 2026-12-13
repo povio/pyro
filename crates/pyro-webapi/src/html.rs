@@ -6713,20 +6713,24 @@ fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom:
         }));
         return;
     }
+    // Trusted Types "prepare the script element": run default policy before inline CSP check.
+    let inline_text = if crate::trusted_types::script_source_unverified(page, info.node, &info.inline_text) {
+        let Some(source) = crate::trusted_types::script_source(&scope, page, info.node, &info.inline_text) else {
+            return;
+        };
+        source
+    } else {
+        info.inline_text.clone()
+    };
     // CSP3 "Should element's inline type behavior be blocked": an import map is an inline script to the policy.
     let nonce = crate::csp::element_nonce(page, info.node);
-    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
-        return;
-    }
-    // CSP `script-src-elem`, as for the loader's import maps: a blocked one is not registered.
-    let nonce = crate::csp::element_nonce(page, info.node);
-    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
+    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &inline_text, Some(info.node)) {
         return;
     }
     let base = page.dom.borrow().document_base_url(doc).map(str::to_owned).unwrap_or_default();
     let resolved = scope.resolved_modules();
-    let filtered = preprocess_import_map(&info.inline_text, &base, &resolved);
-    let raw_map = filtered.as_deref().unwrap_or(&info.inline_text);
+    let filtered = preprocess_import_map(&inline_text, &base, &resolved);
+    let raw_map = filtered.as_deref().unwrap_or(&inline_text);
     match scope.add_import_map(raw_map, &base) {
         Ok(warnings) => {
             crate::css_modules::record_import_map(page, raw_map, &base);
