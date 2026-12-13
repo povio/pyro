@@ -831,7 +831,11 @@ fn define_parent_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             let focused = dom.focused(n.page().document()).ok().flatten();
             focused.is_some_and(|f| dom.contains(c, f).unwrap_or(false))
         };
+        let sel_before = crate::editing::selection_endpoints(n.page());
         n.page().dom.borrow_mut().move_before(n.id, c, r).js()?;
+        if let Some((old_start, old_end)) = sel_before {
+            crate::editing::snap_selection_after_move_before(n.page(), c, old_start, old_end);
+        }
         if n.page().hovered().is_some() {
             n.page().hover_dirty_on_frame.set(true);
         }

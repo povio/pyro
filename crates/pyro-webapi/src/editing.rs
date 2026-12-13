@@ -257,6 +257,80 @@ fn sync_selection_hint(page: &Rc<PageDom>) {
     }
 }
 
+pub(crate) fn selection_endpoints(page: &PageDom) -> Option<(Point, Point)> {
+    let sel = page.selection.borrow();
+    let s = sel.as_ref()?;
+    Some((s.range.live.start(), s.range.live.end()))
+}
+
+pub(crate) fn snap_selection_after_move_before(
+    page: &Rc<PageDom>,
+    moved: NodeId,
+    old_start: Point,
+    old_end: Point,
+) {
+    let Some((new_start, new_end)) = selection_endpoints(page) else { return };
+    if new_start == old_start && new_end == old_end {
+        return;
+    }
+    let has_visible_text = |dom: &Dom, n: NodeId| -> Option<u32> {
+        if !is_text(dom, n) {
+            return None;
+        }
+        let s = dom.text_content_ref(n).ok().flatten()?;
+        (!s.trim().is_empty()).then_some(s.encode_utf16().count() as u32)
+    };
+    let snap = |dom: &Dom, pt: Point| -> Point {
+        if is_text(dom, pt.0) {
+            return pt;
+        }
+        let Ok(children) = dom.children(pt.0) else { return pt };
+        let kids: Vec<NodeId> = children.collect();
+        let k = (pt.1 as usize).min(kids.len());
+        for &c in kids[..k].iter().rev() {
+            if let Ok(desc) = dom.descendants(c) {
+                let mut last = None;
+                for d in desc {
+                    if let Some(len) = has_visible_text(dom, d) {
+                        last = Some((d, len));
+                    }
+                }
+                if let Some(found) = last {
+                    return found;
+                }
+            }
+        }
+        for &c in &kids[k..] {
+            if let Ok(desc) = dom.descendants(c) {
+                for d in desc {
+                    if has_visible_text(dom, d).is_some() {
+                        return (d, 0);
+                    }
+                }
+            }
+        }
+        pt
+    };
+    let (snapped_start, snapped_end) = {
+        let dom = page.dom.borrow();
+        let s = if new_start != old_start { snap(&dom, new_start) } else { new_start };
+        let e = if new_end != old_end { snap(&dom, new_end) } else { new_end };
+        (s, e)
+    };
+    // If `end` was moved before `start` (inverting the selection), collapse to `start`.
+    let (final_start, final_end) = if new_start == old_start && new_end != old_end && compare(page, (moved, 0), snapped_start) <= 0 {
+        (snapped_start, snapped_start)
+    } else if compare(page, snapped_start, snapped_end) > 0 {
+        (snapped_end, snapped_end)
+    } else {
+        (snapped_start, snapped_end)
+    };
+    let sel = page.selection.borrow();
+    if let Some(s) = sel.as_ref() {
+        let _ = page.dom.borrow_mut().set_live_range(&s.range.live, final_start, final_end);
+    }
+}
+
 pub fn clear_selection(page: &Rc<PageDom>) {
     page.typing_values.take();
     let old = page.selection.take();

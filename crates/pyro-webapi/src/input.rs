@@ -5712,8 +5712,35 @@ fn update_hover_now(page: &Rc<PageDom>) {
     let Some(prev) = page.hovered_raw() else { return };
     let Some(m) = page.pointer.borrow().clone() else { return };
     let Some(target) = pointer_target(page, m.x, m.y, true) else { return };
-    if target == prev && !refresh_hover_trail(page) {
-        return;
+    if target == prev {
+        if !refresh_hover_trail(page) {
+            return;
+        }
+        // Temporary removal and immediate re-insertion under the same surviving ancestor chain
+        // (e.g. `parent.appendChild(child)` in a boundary listener) must not re-fire boundary
+        // events on `target`.
+        let new_chain = hover_chain(page, target);
+        let dom = page.dom.borrow();
+        let same_surviving = dom.is_connected(prev).unwrap_or(false)
+            && !new_chain.is_empty()
+            && page
+                .hover_trail
+                .borrow()
+                .chain
+                .iter()
+                .filter(|&&n| dom.is_connected(n).unwrap_or(false))
+                .all(|n| new_chain.contains(n));
+        if same_surviving {
+            let now = dom.removal_count();
+            drop(dom);
+            *page.hover_trail.borrow_mut() = HoverTrail {
+                chain: new_chain,
+                mark: now,
+                removed: false,
+                prev_removed: false,
+            };
+            return;
+        }
     }
     let Some(tkey) = key_of(page, target) else { return };
     dispatch_boundary_events(page, Some(prev), target, tkey, &m, None);
