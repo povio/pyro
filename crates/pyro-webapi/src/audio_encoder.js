@@ -172,6 +172,8 @@
   class AudioEncoder extends EventTarget {
     constructor(init) {
       super();
+      const tag = new.target && new.target.prototype && new.target.prototype[Symbol.toStringTag];
+      if (tag) Object.defineProperty(this, Symbol.toStringTag, { value: tag, configurable: true });
       const d = dictionary(init);
       const error = d.error;
       if (typeof error !== 'function') throw new TypeError('Expected an error callback.');

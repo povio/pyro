@@ -2004,13 +2004,24 @@
   const trackEndWatchers = (st, f) => {
     (st.watchers || (st.watchers = [])).push(f);
   };
+  const trackHandles = new WeakMap();
+  class MediaStreamTrackHandle {
+    constructor(track) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamTrackHandle': 1 argument required, but only 0 present.");
+      if (!isTrack(track)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackHandle': parameter 1 is not of type 'MediaStreamTrack'.");
+      trackHandles.set(this, { track, detached: false });
+    }
+  }
+  idl(MediaStreamTrackHandle, 'MediaStreamTrackHandle');
   class MediaStreamTrackProcessor {
     constructor(init) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': 1 argument required, but only 0 present.");
       if (!isObj(init)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': The provided value is not of type 'MediaStreamTrackProcessorInit'.");
       // Chrome also takes the track itself (the form Element Capture's tests use).
-      if (isTrack(init)) init = { track: init };
-      const track = init.track;
+      if (isTrack(init) || trackHandles.has(init)) init = { track: init };
+      let track = init.track;
+      if (trackHandles.has(track)) track = trackHandles.get(track).track;
+      else if (videoTrackGenerators.has(track)) track = videoTrackGenerators.get(track).track;
       if (!isTrack(track)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': Failed to read the 'track' property from 'MediaStreamTrackProcessorInit': The provided value is not of type 'MediaStreamTrack'.");
       let max = 1;
       if (init.maxBufferSize !== undefined) {
@@ -2018,18 +2029,28 @@
         if (!(n >= 0 && n <= 65535)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': Failed to read the 'maxBufferSize' property from 'MediaStreamTrackProcessorInit': Value is outside the 'unsigned short' value range.");
         max = MathC.max(1, MathC.trunc(n));
       }
-      processors.set(this, { track, readable: null, maxBufferSize: max });
+      processors.set(this, { track, readable: null, maxBufferSize: max, discardedFrames: 0, totalFrames: 0 });
     }
     get readable() {
       const p = processors.get(this);
       if (!p) throw invocation('readable', 'MediaStreamTrackProcessor');
-      if (!p.readable) p.readable = processorStream(tracks.get(p.track));
+      if (!p.readable) p.readable = processorStream(tracks.get(p.track), p);
       return p.readable;
+    }
+    get discardedFrames() {
+      const p = processors.get(this);
+      if (!p) throw invocation('discardedFrames', 'MediaStreamTrackProcessor');
+      return p.discardedFrames;
+    }
+    get totalFrames() {
+      const p = processors.get(this);
+      if (!p) throw invocation('totalFrames', 'MediaStreamTrackProcessor');
+      return p.totalFrames;
     }
   }
   const processors = new WeakMap();
   idl(MediaStreamTrackProcessor, 'MediaStreamTrackProcessor');
-  const processorStream = (st) => {
+  const processorStream = (st, proc) => {
     let ctrl = null;
     let done = false;
     const finish = () => {
@@ -2055,19 +2076,28 @@
         if (done) return;
         if (st.readyState !== 'live') return finish();
         let p = null;
-        if (!st.muted) {
+        let frameTimestamp;
+        if (st.muted || !st.enabled) {
           if (st.source.pullAfter) {
             const next = st.source.pullAfter(seen);
             if (next) {
               seen = next.seq;
-              p = st.enabled ? next.bitmap : blackFrame(st.settings.width || 1, st.settings.height || 1);
+              if (proc) { proc.totalFrames++; proc.discardedFrames++; }
             }
-          } else if (!st.enabled) p = blackFrame(st.settings.width || 1, st.settings.height || 1);
-          else if (st.source.pullFrame) p = st.source.pullFrame(st.settings, st);
+          }
+        } else {
+          if (st.source.pullAfter) {
+            const next = st.source.pullAfter(seen);
+            if (next) {
+              seen = next.seq;
+              frameTimestamp = next.timestamp;
+              p = next.bitmap;
+            }
+          } else if (st.source.pullFrame) p = st.source.pullFrame(st.settings, st);
         }
         last = perfNow();
         if (!p) {
-          // Nothing to show right now (muted, no frame written yet, a restricted element that is gone).
+          // Nothing to show right now (muted, disabled, no frame written yet, a restricted element that is gone).
           await sleep(MathC.max(1, gap));
           continue;
         }
@@ -2081,7 +2111,8 @@
         const VF = globalThis.VideoFrame;
         let frame;
         try {
-          frame = new VF(bitmap, { timestamp: MathC.round((perfNow() - t0) * 1000) });
+          const ts = frameTimestamp !== undefined ? frameTimestamp : MathC.round((perfNow() - t0) * 1000);
+          frame = new VF(bitmap, { timestamp: ts });
         } finally {
           if (bitmap.close) bitmap.close();
         }
@@ -2089,6 +2120,7 @@
           frame.close();
           return finish();
         }
+        if (proc) proc.totalFrames++;
         ctrl.enqueue(frame);
         return;
       }
@@ -2157,7 +2189,7 @@
       // every written frame once; a <video> or grabFrame() takes the newest).
       source.pullAfter = (seen) => {
         const next = source.log.find((e) => e.seq > seen);
-        return next ? { seq: next.seq, bitmap: createImageBitmap(next.bitmap) } : null;
+        return next ? { seq: next.seq, bitmap: createImageBitmap(next.bitmap), timestamp: next.timestamp } : null;
       };
       source.stop = () => {
         for (const e of source.log.splice(0)) e.bitmap.close();
@@ -2226,7 +2258,7 @@
                   bitmap = canvas.transferToImageBitmap();
                 }
                 const log = source.log;
-                log.push({ seq: ++source.seq, bitmap });
+                log.push({ seq: ++source.seq, bitmap, timestamp: chunk.timestamp });
                 while (log.length > FRAME_LOG) log.shift().bitmap.close();
                 st.settings = { width: bitmap.width, height: bitmap.height, aspectRatio: bitmap.height ? bitmap.width / bitmap.height : 0 };
               } else {
@@ -2275,7 +2307,7 @@
             throw new TypeErrorC('The chunk is not a VideoFrame.');
           }
           try {
-            if (st.readyState !== 'live' && !source.sharedId) return;
+            if (source.muted || (st.readyState !== 'live' && !source.sharedId)) return;
             let bitmap;
             try {
               bitmap = await createImageBitmap(chunk);
@@ -2285,7 +2317,7 @@
               bitmap = canvas.transferToImageBitmap();
             }
             const log = source.log;
-            log.push({ seq: ++source.seq, bitmap });
+            log.push({ seq: ++source.seq, bitmap, timestamp: chunk.timestamp });
             while (log.length > FRAME_LOG) log.shift().bitmap.close();
             st.settings = { width: bitmap.width, height: bitmap.height, aspectRatio: bitmap.height ? bitmap.width / bitmap.height : 0 };
             if (source.sharedId) {
@@ -2297,6 +2329,11 @@
           }
         },
       });
+      const baseStop = source.stop;
+      source.stop = () => {
+        baseStop();
+        native.closeWritable(writable);
+      };
       videoTrackGenerators.set(this, { source, track, st, writable, muted: false });
     }
     get writable() {
@@ -2627,9 +2664,21 @@
     return source;
   };
   const exportTrack = (value, mode) => {
+    let isHandle = false;
+    if (isObj(value) && trackHandles.has(value)) {
+      const h = trackHandles.get(value);
+      if (h.detached) throw new DOMExceptionC('MediaStreamTrackHandle is already detached.', 'DataCloneError');
+      if (mode === 'probe') return true;
+      if (mode === 'detach') {
+        h.detached = true;
+        return true;
+      }
+      isHandle = true;
+      value = h.track;
+    }
     if (!isTrack(value)) return null;
     const st = tracks.get(value);
-    if (st.detached) throw new DOMExceptionC('MediaStreamTrack is already detached.', 'DataCloneError');
+    if (!isHandle && st.detached) throw new DOMExceptionC('MediaStreamTrack is already detached.', 'DataCloneError');
     if (mode === 'probe') return true;
     if (mode === 'detach') {
       st.detached = true;
@@ -2642,6 +2691,7 @@
     }
     const sharedId = ensureSharedSource(st.source, st);
     const meta = JSON.stringify({
+      isHandle,
       id: st.id,
       kind: st.kind,
       label: st.label,
@@ -2663,7 +2713,7 @@
     const ended = m.readyState === 'ended' || !!sourceEnded;
     const muted = ended ? m.muted : (m.muted || !!sourceMuted);
     const source = sharedSourceOf(m.kind, m.label, m.settings, m.capabilities, sharedId, w, h, m.isDevice, m.isDisplay, sourceMuted, m.isGenerator);
-    return createTrack(MediaStreamTrack, m.kind, source, {
+    const track = createTrack(MediaStreamTrack, m.kind, source, {
       id: m.id,
       label: m.label,
       enabled: m.enabled,
@@ -2673,6 +2723,7 @@
       settings: m.settings,
       contentHint: m.contentHint,
     });
+    return m.isHandle ? new MediaStreamTrackHandle(track) : track;
   };
 
   return {
@@ -2686,7 +2737,7 @@
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, DeviceChangeEvent, InputDeviceInfo, ImageCapture,
     CaptureController, CapturedMouseEvent, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
-    MediaStreamTrackProcessor, MediaStreamTrackGenerator, VideoTrackGenerator,
+    MediaStreamTrackProcessor, MediaStreamTrackGenerator, MediaStreamTrackHandle, VideoTrackGenerator,
     exportTrack, importTrack,
     captureCanvas, captureElement, getUserMedia, enumerate, selectAudioOutput, supportedConstraints, streamInfo, attachElement,
     makeTrack, trackSource, outputDeviceIds, mediaSinkId, mediaSetSinkId,
