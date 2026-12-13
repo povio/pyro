@@ -679,7 +679,7 @@ pub(crate) fn rewrite_inline_size_text(
     let mut line_ranges: Vec<(std::ops::Range<usize>, f64)> = Vec::new();
     SVG_TEXT_LAYOUT_CTX.with(|ctx| {
         let mut layout_ctx = ctx.borrow_mut();
-        let mut builder = layout_ctx.tree_builder(&mut font_ctx, 1.0, true, &root_parley);
+        let mut builder = layout_ctx.tree_builder(&mut font_ctx, 1.0, false, &root_parley);
         for run in &runs {
             let props = [
                 parley::StyleProperty::FontSize(run.parley_style.font_size),
@@ -999,7 +999,7 @@ fn break_first_shape_line(
 ) -> Option<(usize, f64)> {
     SVG_TEXT_LAYOUT_CTX.with(|ctx| {
         let mut layout_ctx = ctx.borrow_mut();
-        let mut builder = layout_ctx.tree_builder(font_ctx, 1.0, true, root_parley);
+        let mut builder = layout_ctx.tree_builder(font_ctx, 1.0, false, root_parley);
         builder.push_text(rem);
         let (mut layout, _) = builder.build();
         layout.break_all_lines(Some(max_extent as f32));
@@ -1034,7 +1034,7 @@ fn emit_shape_line(
             SVG_TEXT_LAYOUT_CTX.with(|ctx| {
                 let mut layout_ctx = ctx.borrow_mut();
                 for w in &words {
-                    let mut builder = layout_ctx.tree_builder(font_ctx, 1.0, true, root_parley);
+                    let mut builder = layout_ctx.tree_builder(font_ctx, 1.0, false, root_parley);
                     builder.push_text(w);
                     let (mut layout, _) = builder.build();
                     layout.break_all_lines(None);
@@ -1149,7 +1149,7 @@ pub(crate) fn rewrite_shape_inside_text(
     let fs = f64::from(root_parley.font_size);
     let (line_height, baseline_from_top) = SVG_TEXT_LAYOUT_CTX.with(|ctx| {
         let mut layout_ctx = ctx.borrow_mut();
-        let mut builder = layout_ctx.tree_builder(&mut font_ctx, 1.0, true, &root_parley);
+        let mut builder = layout_ctx.tree_builder(&mut font_ctx, 1.0, false, &root_parley);
         builder.push_text(&flat_owned);
         let (mut layout, _) = builder.build();
         layout.break_all_lines(None);
