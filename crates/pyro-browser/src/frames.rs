@@ -3245,6 +3245,27 @@ fn strip_stack_line_col(loc: &str) -> &str {
     before_line
 }
 
+/// Returns the top-most JavaScript stack frame URL (without `:line:col`), skipping leading
+/// `[native code]` and internal (`lightpanda://`, `pyro://`) frames. Returns `None` if the
+/// top-most user JS frame has no URL (`eval code@`).
+fn top_js_stack_url(stack: &str) -> Option<&str> {
+    for line in stack.lines() {
+        let rest = line.split_once('@').map_or(line, |(_, r)| r);
+        if rest == "[native code]" {
+            continue;
+        }
+        let url = strip_stack_line_col(rest);
+        if url.starts_with("lightpanda://") || url.starts_with("pyro://") {
+            continue;
+        }
+        if url.is_empty() {
+            return None;
+        }
+        return Some(url);
+    }
+    None
+}
+
 /// Returns the bottom-most JavaScript stack frame URL (without `:line:col`), skipping trailing
 /// `[native code]` frames. Returns `None` if the bottom-most JS frame has no URL (`eval code@`)
 /// or belongs to `pyro://`.
@@ -3274,24 +3295,32 @@ pub(crate) fn incumbent_window_for(s: &pyro_js::Scope<'_>, host: &Rc<FrameHost>)
         return Some((entry_host, entry_key));
     }
     let stack = s.current_stack().ok()?;
+    let match_unique = |url: &str| -> Option<FrameKey> {
+        let mut keys: Vec<FrameKey> = vec![FrameKey::from(host.page)];
+        keys.extend(host.children.borrow().keys().map(|id| FrameKey { page: host.page, child: Some(*id) }));
+        let mut matched: Option<FrameKey> = None;
+        for key in keys {
+            if host.page_dom(key).is_some_and(|dom| dom.matches_script_url_base(url)) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(key);
+            }
+        }
+        matched
+    };
+    if let Some(top_url) = top_js_stack_url(&stack) {
+        if let Some(key) = match_unique(top_url) {
+            return Some((host.clone(), key));
+        }
+    }
     let Some(bottom_url) = bottom_js_stack_url(&stack) else {
         return Some((entry_host, entry_key));
     };
     if entry_host.page_dom(entry_key).is_some_and(|dom| dom.matches_script_url_base(bottom_url)) {
         return Some((entry_host, entry_key));
     }
-    let mut keys: Vec<FrameKey> = vec![FrameKey::from(host.page)];
-    keys.extend(host.children.borrow().keys().map(|id| FrameKey { page: host.page, child: Some(*id) }));
-    let mut matched: Option<FrameKey> = None;
-    for key in keys {
-        if host.page_dom(key).is_some_and(|dom| dom.matches_script_url_base(bottom_url)) {
-            if matched.is_some() {
-                return Some((entry_host, entry_key));
-            }
-            matched = Some(key);
-        }
-    }
-    matched.map(|k| (host.clone(), k)).or(Some((entry_host, entry_key)))
+    match_unique(bottom_url).map(|k| (host.clone(), k)).or(Some((entry_host, entry_key)))
 }
 
 /// The window whose script is running (HTML's incumbent global, as
