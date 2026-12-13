@@ -3844,6 +3844,7 @@ dependencies = [
 name = "pyro-studio"
 version = "0.0.17"
 dependencies = [
+ "flate2",
  "libc",
  "oxc_allocator",
  "oxc_ast",

@@ -13,6 +13,8 @@ pub mod build;
 pub mod overview;
 #[cfg(unix)]
 pub mod demos;
+#[cfg(unix)]
+pub mod daemon;
 pub mod edit;
 #[cfg(unix)]
 pub mod e2e;
