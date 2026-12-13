@@ -2402,13 +2402,18 @@ fn image_source(
             // or without a decoder for the video.
             "video" => Ok(crate::media::current_frame(&source_page, n.id).and_then(|(frame, clean)| {
                 let pixmap = pyro_canvas::pixmap_from_straight((*frame.rgba).clone(), frame.width, frame.height)?;
+                let display_p3 = frame
+                    .display_p3
+                    .as_deref()
+                    .and_then(|p3| pyro_canvas::pixmap_from_straight(p3.clone(), frame.width, frame.height))
+                    .and_then(Bitmap::new);
                 Some(ImageHandle {
                     pixmap: Bitmap::new(pixmap),
                     width: frame.width,
                     height: frame.height,
                     clean,
                     space: Space::Srgb,
-                    display_p3: None,
+                    display_p3,
                     unoriented: None,
                     float_pixels: None,
                     svg_bytes: None,

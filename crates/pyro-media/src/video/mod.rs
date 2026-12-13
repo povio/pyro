@@ -49,11 +49,17 @@ pub fn decodes(codec: &Codec) -> bool {
     }
 }
 
+/// Returns `false` if `data` contains a demuxable video track whose codec this build cannot decode.
+pub fn has_decodable_video_track(data: &[u8]) -> bool {
+    demux::video_track(data).is_none_or(|t| decodes(&t.codec))
+}
+
 /// A decoded picture coming out of a decoder: the tag of the sample it
 /// was sent with, and the requested output pixels (RGBA for media elements).
 pub(crate) struct Decoded {
     pub tag: u64,
     pub image: Option<(u32, u32, Vec<u8>)>,
+    pub display_p3: Option<Vec<u8>>,
     pub native_yuv: Option<&'static str>,
 }
 
@@ -98,6 +104,7 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<Vec<u8>>,
+    pub display_p3: Option<Arc<Vec<u8>>>,
 }
 
 /// Largest frame decoded (Chrome's limit is similar).
@@ -218,7 +225,14 @@ impl Player {
                 if p == Some(target) {
                     if let Some((w, h, rgba)) = d.image {
                         if u64::from(w) * u64::from(h) <= MAX_AREA {
-                            found = Some(Frame { index: target, time, width: w, height: h, rgba: Arc::new(rgba) });
+                            found = Some(Frame {
+                                index: target,
+                                time,
+                                width: w,
+                                height: h,
+                                rgba: Arc::new(rgba),
+                                display_p3: d.display_p3.map(Arc::new),
+                            });
                         }
                     }
                 }

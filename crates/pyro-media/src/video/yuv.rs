@@ -140,6 +140,81 @@ pub fn to_rgba(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
     out
 }
 
+static BT2020_TO_LINEAR: std::sync::LazyLock<[f64; 4096]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let e = i as f64 / 4095.;
+        if e < 0.0812428582986315 {
+            e / 4.5
+        } else {
+            ((e + 0.09929682680944) / 1.09929682680944).powf(1. / 0.45)
+        }
+    })
+});
+
+#[inline]
+fn linear_to_srgb_u8(l: f64) -> u8 {
+    let l = l.clamp(0.0, 1.0);
+    let s = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Converts a BT.2020 (non-constant luminance) picture to `(srgb_rgba, display_p3_rgba)`.
+pub fn to_rgba_bt2020(p: &Picture<'_>) -> (Vec<u8>, Vec<u8>) {
+    let (kr, kb) = Matrix::Bt2020.coefficients();
+    let kg = 1.0 - kr - kb;
+    let max = ((1u32 << p.depth) - 1) as f32;
+    let shift = p.depth.saturating_sub(8) as i32;
+    let (y_off, y_scale, c_scale) = if p.full_range {
+        (0.0, 1.0, 1.0)
+    } else {
+        let unit = (1 << shift) as f32;
+        (16.0 * unit, 255.0 / 219.0, 255.0 / 224.0)
+    };
+    let half = (128 << shift) as f32;
+    let wide = p.depth > 8;
+    let read = |plane: &Plane<'_>, x: usize, y: usize| -> f32 {
+        if wide {
+            let at = y * plane.stride + x * 2;
+            plane.data.get(at..at + 2).map_or(0.0, |b| f32::from(u16::from_le_bytes([b[0], b[1]])))
+        } else {
+            plane.data.get(y * plane.stride + x).map_or(0.0, |&b| f32::from(b))
+        }
+    };
+    let lut = &*BT2020_TO_LINEAR;
+    let to_lin = |sample: f32| lut[(sample * (4095. / max)).round().clamp(0., 4095.) as usize];
+    let len = p.width * p.height * 4;
+    let mut srgb_out = vec![255u8; len];
+    let mut p3_out = vec![255u8; len];
+    for row in 0..p.height {
+        let srgb_line = &mut srgb_out[row * p.width * 4..(row + 1) * p.width * 4];
+        let p3_line = &mut p3_out[row * p.width * 4..(row + 1) * p.width * 4];
+        for col in 0..p.width {
+            let luma = (read(&p.y, col, row) - y_off) * y_scale;
+            let (cb, cr) = match &p.uv {
+                Some((u, v)) => {
+                    let (cx, cy) = (col >> p.ss.0, row >> p.ss.1);
+                    ((read(u, cx, cy) - half) * c_scale, (read(v, cx, cy) - half) * c_scale)
+                }
+                None => (0.0, 0.0),
+            };
+            let r = to_lin(luma + 2.0 * (1.0 - kr) * cr);
+            let b = to_lin(luma + 2.0 * (1.0 - kb) * cb);
+            let g = to_lin((luma - kr * (luma + 2.0 * (1.0 - kr) * cr) - kb * (luma + 2.0 * (1.0 - kb) * cb)) / kg);
+
+            let spx = &mut srgb_line[col * 4..col * 4 + 3];
+            spx[0] = linear_to_srgb_u8(1.6604910 * r - 0.5876411 * g - 0.0728499 * b);
+            spx[1] = linear_to_srgb_u8(-0.1245505 * r + 1.1328999 * g - 0.0083494 * b);
+            spx[2] = linear_to_srgb_u8(-0.0181508 * r - 0.1005789 * g + 1.1187297 * b);
+
+            let ppx = &mut p3_line[col * 4..col * 4 + 3];
+            ppx[0] = linear_to_srgb_u8(1.3435782 * r - 0.2821797 * g - 0.0613986 * b);
+            ppx[1] = linear_to_srgb_u8(-0.0652975 * r + 1.0757879 * g - 0.0104905 * b);
+            ppx[2] = linear_to_srgb_u8(0.0028218 * r - 0.0195985 * g + 1.0167767 * b);
+        }
+    }
+    (srgb_out, p3_out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

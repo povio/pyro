@@ -812,7 +812,7 @@ impl Vpx {
 
     /// Converts the picture libvpx returned. `Ok(None)`: a format or colour description this decoder does not convert.
     /// `Err`: the picture does not fit what was read from the stream (a decoder bug), which ends the stream.
-    fn convert(&self, img: &sys::vpx_image_t, size: (u32, u32)) -> Result<Option<(u32, u32, Vec<u8>, Option<&'static str>)>, String> {
+    fn convert(&self, img: &sys::vpx_image_t, size: (u32, u32)) -> Result<Option<(u32, u32, Vec<u8>, Option<Vec<u8>>, Option<&'static str>)>, String> {
         let bad = |what: &str| Err(format!("libvpx returned an inconsistent picture ({what})"));
         let (width, height) = (img.d_w, img.d_h);
         if (width, height) != size {
@@ -895,7 +895,7 @@ impl Vpx {
                         out.extend_from_slice(&src[start..start + row_bytes]);
                     }
                 }
-                return Ok(Some((width, height, out, Some(fmt_name))));
+                return Ok(Some((width, height, out, None, Some(fmt_name))));
             }
         }
         let picture = Picture {
@@ -908,7 +908,12 @@ impl Vpx {
             full_range,
             matrix,
         };
-        Ok(Some((width, height, yuv::to_rgba(&picture, transfer), None)))
+        if matrix == Matrix::Bt2020 {
+            let (srgb, p3) = yuv::to_rgba_bt2020(&picture);
+            Ok(Some((width, height, srgb, Some(p3), None)))
+        } else {
+            Ok(Some((width, height, yuv::to_rgba(&picture, transfer), None, None)))
+        }
     }
 
     /// The matrix, range and output transfer of a picture; `None` for a colour description that is not converted
@@ -990,15 +995,15 @@ impl Decoder for Vpx {
             let img = unsafe { &*img };
             // A picture for a packet whose last frame is hidden is libvpx disagreeing with the header read here.
             let Some(size) = expected else { return Err("libvpx returned a picture for a hidden frame".into()) };
-            let (image, native_yuv) = if want(tag, img.d_w, img.d_h) {
+            let (image, display_p3, native_yuv) = if want(tag, img.d_w, img.d_h) {
                 match self.convert(img, size)? {
-                    Some((w, h, bytes, fmt)) => (Some((w, h, bytes)), fmt),
-                    None => (None, None),
+                    Some((w, h, bytes, p3, fmt)) => (Some((w, h, bytes)), p3, fmt),
+                    None => (None, None, None),
                 }
             } else {
-                (None, None)
+                (None, None, None)
             };
-            out.push(Decoded { tag, image, native_yuv });
+            out.push(Decoded { tag, image, display_p3, native_yuv });
             Ok(())
         });
         if result.is_err() {

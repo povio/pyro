@@ -189,7 +189,7 @@ impl Presentation {
                     return None;
                 };
                 let frame =
-                    Frame { index: i, time: target.sample.pts, width: f.width, height: f.height, rgba: rgba.into() };
+                    Frame { index: i, time: target.sample.pts, width: f.width, height: f.height, rgba: rgba.into(), display_p3: None };
                 self.frame = Some(frame.clone());
                 return Some(frame);
             }
