@@ -433,7 +433,6 @@
                     return remember(source, new IDC(copy(data, depth + 1), width, height, {colorSpace, pixelFormat}));
                 }
                 if (kind === '[object RTCCertificate]') {
-                    if (forStorage) fail('Object cannot be serialized for storage');
                     const parts = host(source, 29);
                     if (!parts) fail('Object type is not supported');
                     const out = host(parts, 30);
