@@ -347,6 +347,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             "animationstart" => "animationstart",
             "animationiteration" => "animationiteration",
             "animationend" => "animationend",
+            "transitionstart" => "transitionstart",
+            "transitionend" => "transitionend",
             _ => return Ok(s.undefined()),
         };
         crate::animation_events::fire_driven_event(&page, id, ty);

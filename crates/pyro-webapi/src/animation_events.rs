@@ -208,6 +208,7 @@ pub(crate) struct State {
     idle_layout_stamp: Cell<Option<Stamp>>,
     queued: Cell<bool>,
     pending_script: RefCell<Vec<u64>>,
+    pending_script_cancels: RefCell<Vec<Planned>>,
     script_flush_queued: Cell<bool>,
     animations: RefCell<Vec<Timeline>>,
     transitions: RefCell<Vec<Timeline>>,
@@ -463,6 +464,7 @@ const ENDED: u32 = u32::MAX;
 /// `inherit-background-color-transition`), a later one when its time gets there at `rate`.
 fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted: bool, planned: &mut Vec<Planned>) {
     t.last_local_ms = Some(local);
+    let was_canceled = t.canceled;
     t.canceled = false;
     t.epoch.set(false);
     t.epoch = Rc::new(Cell::new(true));
@@ -470,6 +472,25 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
         return;
     }
     let (delay, duration) = (t.delay_ms, t.duration_ms);
+    if was_canceled && scripted {
+        let run_elapsed = (-delay).max(0.0);
+        let scheduled_ms = if rate != 0.0 { (delay + run_elapsed - local) / rate } else { 0.0 };
+        planned.push(Planned {
+            el: t.el,
+            pseudo: pseudo_name(t.pseudo),
+            ty: "transitionrun",
+            transition: true,
+            name: t.name.clone(),
+            elapsed_s: run_elapsed / 1000.0,
+            after: Duration::ZERO,
+            live: t.live.clone(),
+            ends: None,
+            epoch: None,
+            step: None,
+            run: Some(t.id),
+            scheduled_ms,
+        });
+    }
     let moving = !held && rate > 0.0;
     let at = |time: f64| {
         if time <= local {
@@ -1116,42 +1137,49 @@ pub(crate) fn scripted_state(
         (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * rate),
         _ => None,
     };
-    if let Ok(mut transitions) = state.transitions.try_borrow_mut() {
-        if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
-            let mut planned = Vec::new();
-            match local {
-                Some(local) => plan_transition(t, local, rate, hold.is_some(), true, &mut planned),
-                None => {
-                    t.epoch.set(false);
-                    if !t.canceled && t.progress.get() != ENDED {
-                        let elapsed_ms = t.last_local_ms.map_or(0.0, |l| (l - t.delay_ms).clamp(0.0, t.duration_ms));
-                        t.progress.set(0);
-                        t.canceled = true;
-                        planned.push(Planned {
-                            el: t.el,
-                            pseudo: pseudo_name(t.pseudo),
-                            ty: "transitioncancel",
-                            transition: true,
-                            name: t.name.clone(),
-                            elapsed_s: elapsed_ms / 1000.0,
-                            after: Duration::ZERO,
-                            live: t.live.clone(),
-                            ends: None,
-                            epoch: None,
-                            step: None,
-                            run: Some(t.id),
-                            scheduled_ms: 0.0,
-                        });
-                    }
-                }
-            }
-            drop(transitions);
-            schedule(page, planned, true);
-            return;
-        }
-    }
     let mut queued_cancel = Vec::new();
     let mut should_flush = false;
+    if let Ok(mut transitions) = state.transitions.try_borrow_mut() {
+        if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
+            if !has_effect {
+                t.effect_cleared = true;
+                t.pending_script = None;
+                t.epoch.set(false);
+            } else if local.is_none() {
+                let was_cleared = std::mem::take(&mut t.effect_cleared);
+                t.pending_script = None;
+                t.epoch.set(false);
+                if !was_cleared && !t.canceled && t.progress.get() != ENDED {
+                    let elapsed_ms = if origin.is_none() && hold.is_none() {
+                        0.0
+                    } else {
+                        t.last_local_ms.map_or(0.0, |l| (l - t.delay_ms).clamp(0.0, t.duration_ms))
+                    };
+                    t.progress.set(0);
+                    t.canceled = true;
+                    queued_cancel.push(Planned {
+                        el: t.el,
+                        pseudo: pseudo_name(t.pseudo),
+                        ty: "transitioncancel",
+                        transition: true,
+                        name: t.name.clone(),
+                        elapsed_s: elapsed_ms / 1000.0,
+                        after: Duration::ZERO,
+                        live: t.live.clone(),
+                        ends: None,
+                        epoch: None,
+                        step: None,
+                        run: Some(t.id),
+                        scheduled_ms: 0.0,
+                    });
+                }
+            } else {
+                t.effect_cleared = false;
+                t.pending_script = Some((start, hold, rate, origin));
+                should_flush = true;
+            }
+        }
+    }
     if let Ok(mut animations) = state.animations.try_borrow_mut() {
         if let Some(t) = animations.iter_mut().find(|t| t.id == id) {
             if !t.driven {
@@ -1198,7 +1226,11 @@ pub(crate) fn scripted_state(
         }
     }
     if !queued_cancel.is_empty() {
-        schedule(page, queued_cancel, true);
+        if state.script_flush_queued.get() {
+            state.pending_script_cancels.borrow_mut().extend(queued_cancel);
+        } else {
+            schedule(page, queued_cancel, true);
+        }
     }
     if !should_flush {
         return;
@@ -1224,15 +1256,35 @@ fn flush_script_events(page: &Rc<PageDom>) {
     state.script_flush_queued.set(false);
     if page.is_disposed() || page.scripting_disabled() {
         state.pending_script.borrow_mut().clear();
+        state.pending_script_cancels.borrow_mut().clear();
         return;
     }
+    let cancels = std::mem::take(&mut *state.pending_script_cancels.borrow_mut());
     let ids = std::mem::take(&mut *state.pending_script.borrow_mut());
-    if ids.is_empty() {
+    if cancels.is_empty() && ids.is_empty() {
         return;
+    }
+    if !cancels.is_empty() {
+        schedule(page, cancels, true);
     }
     let now_ms = state.task_now(page);
     let mut planned = Vec::new();
     for id in ids {
+        if let Ok(mut transitions) = state.transitions.try_borrow_mut() {
+            if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
+                if let Some((start, hold, rate, origin)) = t.pending_script.take() {
+                    let local = match (hold, start, origin) {
+                        (Some(hold), _, _) => Some(hold),
+                        (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * rate),
+                        _ => None,
+                    };
+                    if let Some(local) = local {
+                        plan_transition(t, local, rate, hold.is_some(), true, &mut planned);
+                    }
+                }
+                continue;
+            }
+        }
         if let Ok(mut animations) = state.animations.try_borrow_mut() {
             if let Some(t) = animations.iter_mut().find(|t| t.id == id) {
                 if t.driven {
@@ -1252,7 +1304,7 @@ fn flush_script_events(page: &Rc<PageDom>) {
         }
     }
     planned.sort_by(|a, b| a.scheduled_ms.total_cmp(&b.scheduled_ms).then_with(|| a.run.cmp(&b.run)));
-    schedule(page, planned, false);
+    schedule(page, planned, true);
 }
 
 /// pyro: the `ty` event (`animationstart`, `animationiteration`, `animationend`) of scroll-driven CSS
@@ -1264,21 +1316,28 @@ pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
         return;
     }
     let planned = {
-        let Ok(animations) = page.animation_events.animations.try_borrow() else { return };
-        let Some(t) = animations.iter().find(|t| t.id == id) else { return };
+        let anim_match = page.animation_events.animations.try_borrow().ok().and_then(|animations| {
+            animations.iter().find(|t| t.id == id).map(|t| (t.el, pseudo_name(t.pseudo), false, t.name.clone(), t.live.clone(), t.id))
+        });
+        let found = anim_match.or_else(|| {
+            page.animation_events.transitions.try_borrow().ok().and_then(|transitions| {
+                transitions.iter().find(|t| t.id == id).map(|t| (t.el, pseudo_name(t.pseudo), true, t.name.clone(), t.live.clone(), t.id))
+            })
+        });
+        let Some((el, pseudo, transition, name, live, run_id)) = found else { return };
         Planned {
-            el: t.el,
-            pseudo: pseudo_name(t.pseudo),
+            el,
+            pseudo,
             ty,
-            transition: false,
-            name: t.name.clone(),
+            transition,
+            name,
             elapsed_s: 0.0,
             after: Duration::ZERO,
-            live: t.live.clone(),
+            live,
             ends: None,
             epoch: None,
             step: None,
-            run: Some(t.id),
+            run: Some(run_id),
             scheduled_ms: 0.0,
         }
     };

@@ -2155,6 +2155,14 @@
       replaceTriggers.clear();
       for (const t of list) if (t.effect) removeReplaced(t);
     }
+    if (stepEvents.length > 1) {
+      stepEvents.sort((x, y) => {
+        const tx = x[1].timelineTime ?? Infinity;
+        const ty = y[1].timelineTime ?? Infinity;
+        if (tx !== ty) return tx - ty;
+        return compareComposite(x[0], y[0]);
+      });
+    }
     const batch = stepEvents.concat(stepRemoves);
     stepEvents = prevStep;
     stepRemoves = prevRemoves;
@@ -2737,7 +2745,7 @@
 
   function setEffect(a, effect) {
     if (a.effect === effect) return;
-    const trackCssEvents = a.css === CSS_ANIMATION && a.cssId != null && !a.scrollDriven;
+    const trackCssEvents = (a.css === CSS_ANIMATION || a.css === CSS_TRANSITION) && a.cssId != null && !a.scrollDriven;
     const wasPhase = trackCssEvents ? cssPhaseForEvent(a) : null;
     if (effect && effect.animation && effect.animation !== a) {
       const other = effect.animation;
@@ -2748,13 +2756,9 @@
     a.effect = effect;
     if (effect) effect.animation = a;
     updateFinished(a, false, false);
-    if (trackCssEvents) {
-      const newPhase = cssPhaseForEvent(a);
-      if (wasPhase === 'active' && newPhase !== 'active') {
-        native.fireCssEvent(a.cssId, 'animationend');
-      } else if (wasPhase !== 'active' && newPhase === 'active') {
-        native.fireCssEvent(a.cssId, 'animationstart');
-      }
+    if (trackCssEvents && !effect && wasPhase === 'active') {
+      const prefix = a.css === CSS_TRANSITION ? 'transition' : 'animation';
+      native.fireCssEvent(a.cssId, prefix + 'end');
     }
     // A new effect that is finished and fills replaces what it covers, at the next "update
     // animations and send events" (and may itself be replaced by what already covers it).
