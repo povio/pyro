@@ -2166,6 +2166,9 @@ impl DocumentMutator<'_> {
 
 impl<'doc> DocumentMutator<'doc> {
     pub fn flush(&mut self) {
+        if !self.eager_op_queue.is_empty() {
+            self.flush_eager_ops();
+        }
         if self.recompute_is_animating {
             self.doc.has_canvas = self.doc.compute_has_canvas();
         }
