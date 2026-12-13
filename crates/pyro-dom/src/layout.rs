@@ -5457,7 +5457,7 @@ impl Layout {
             Some(wm) if wm.is_vertical() => Some(wm),
             _ => dom.body(doc).ok().flatten().and_then(|b| self.style.stylo_style(dom, b)).map(|s| s.writing_mode).or(root_wm),
         };
-        wm.is_some_and(|wm| wm.is_vertical() && !wm.is_bidi_ltr())
+        wm.is_some_and(|wm| wm.is_vertical() && !wm.is_inline_tb())
     }
 
     fn viewport_scroll_range(&self, dom: &Dom) -> ((i32, i32), (i32, i32)) {

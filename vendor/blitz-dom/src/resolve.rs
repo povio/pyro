@@ -4873,7 +4873,7 @@ impl BaseDocument {
         };
         let scrolls_upward = root
             .primary_styles()
-            .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_bidi_ltr());
+            .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_inline_tb());
         let height = if scrolls_upward {
             let location = root.final_layout().location.y as f64;
             ((size.height as f64) + location).max(vh) - (location + overflow.y0).min(0.0)
