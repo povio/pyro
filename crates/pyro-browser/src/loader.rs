@@ -6491,6 +6491,18 @@ impl Browser {
         // document). Blocked, it fails as a network error. The guard checks its redirects. A
         // request its initiator checked already carries that guard.
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        let csp_integrity = if kind == ResourceKind::ModuleScript {
+            let mod_ty = module.unwrap_or(ModuleType::JavaScript);
+            let mismatch = self.doc(page).is_some_and(|d| {
+                d.preloads.has_module(&url, mod_ty)
+                    && d.preloads
+                        .module_integrity(&url, mod_ty)
+                        .is_some_and(|pre| pre.as_deref() != integrity.as_deref())
+            });
+            if mismatch { None } else { integrity.as_deref() }
+        } else {
+            integrity.as_deref()
+        };
         let csp_guard = match csp_checked {
             Some(guard) => Some(guard),
             None => match self.script_csp_check(
@@ -6500,7 +6512,7 @@ impl Browser {
                 element,
                 parser_inserted,
                 descendant_nonce.as_deref(),
-                integrity.as_deref(),
+                csp_integrity,
             ) {
                 Ok(guard) => guard,
                 Err(error) => {
