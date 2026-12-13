@@ -546,6 +546,7 @@ fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>
     // The element focus leaves for nothing is the sequential focus navigation starting point.
     if related.is_none() {
         page.sequential_start.set(Some(el));
+        page.sequential_start_range.borrow_mut().take();
         page.sequential_start_tabindex.set(None);
         page.sequential_start_column.set(None);
     }
@@ -614,52 +615,29 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
 /// Firefox and the spec's focus fixup rule fire nothing; Chromium-based
 /// browsers do (MDN, "Element: blur event").
 pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool) {
-    let (focused, prev_anchor, focused_tabindex) = {
-        let dom = page.dom.borrow();
+    let (focused, start_range, focused_tabindex) = {
+        let mut dom = page.dom.borrow_mut();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let inside = dom.is_connected(node).unwrap_or(false)
-            && dom.contains(node, f).unwrap_or(false)
+            && dom.shadow_including_contains(node, f)
             && !(children_only && f == node);
         if !inside {
             return;
         }
         let focused_tabindex = dom.tab_index(f).ok().filter(|&t| t > 0);
-        // HTML "sequential focus navigation starting point": remember a connected element immediately
-        // before the removed subtree so pressing Tab continues from where the focused element was.
-        let prev = if children_only {
-            Some(node)
+        // HTML "sequential focus navigation starting point": record a live boundary point
+        // where the removed subtree sat (or its assigned slot in the flat tree) so Tab and
+        // Shift+Tab continue from there even if surrounding nodes are later removed or moved.
+        let anchor = if children_only {
+            node
         } else {
-            let mut cur = dom.prev_sibling(node).ok().flatten();
-            let mut found = None;
-            while let Some(sib) = cur {
-                if dom.element(sib).is_ok() {
-                    let mut p = sib;
-                    while let Ok(Some(last)) = dom.last_child(p) {
-                        if dom.element(last).is_ok() {
-                            p = last;
-                        } else {
-                            let mut prev_el = dom.prev_sibling(last).ok().flatten();
-                            while let Some(e) = prev_el {
-                                if dom.element(e).is_ok() {
-                                    break;
-                                }
-                                prev_el = dom.prev_sibling(e).ok().flatten();
-                            }
-                            if let Some(e) = prev_el {
-                                p = e;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    found = Some(p);
-                    break;
-                }
-                cur = dom.prev_sibling(sib).ok().flatten();
-            }
-            found.or_else(|| dom.parent_element(node).ok().flatten())
+            dom.assigned_slot_any(node).unwrap_or(node)
         };
-        (f, prev, focused_tabindex)
+        let range = dom.new_live_range(anchor).ok();
+        if let Some(r) = &range {
+            r.track_shadow_host_removal();
+        }
+        (f, range, focused_tabindex)
     };
     if crate::editing::editing_host(&page.dom.borrow(), focused).is_some() {
         page.caret_hidden.set(true);
@@ -677,8 +655,9 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
     if let Ok(doc) = dom.node_document(focused) {
         if dom.focused(doc).ok().flatten().is_none() {
             dom.queue_focus_reset(doc);
-            if prev_anchor.is_some() {
-                page.sequential_start.set(prev_anchor);
+            if start_range.is_some() {
+                page.sequential_start.set(None);
+                *page.sequential_start_range.borrow_mut() = start_range;
                 page.sequential_start_tabindex.set(focused_tabindex);
                 page.sequential_start_column.set(None);
             }
@@ -1752,11 +1731,15 @@ fn run_activation_behavior(
                     !inside
                 };
                 if forwarded {
-                    forward_click(page, c, ev);
+                    let not_canceled = forward_click(page, c, ev);
+                    let trusted = ev.state.borrow().is_trusted;
                     // Chrome focuses the labeled control with the mouse focus type: no
                     // `:focus-visible` on a checkbox (WPT css/selectors `focus-visible-026`).
                     page.pointer_modality.set(true);
                     focus_element(page, c);
+                    if not_canceled && trusted && crate::popover::is_dropdown_select(page, c) {
+                        crate::popover::show_select_picker(page, c);
+                    }
                 }
                 true
             } else {
@@ -1897,12 +1880,12 @@ fn click_with_trust(page: &Rc<PageDom>, el: NodeId, trusted: bool) {
 
 /// A label's click forwarded to its control: trusted when the user's was,
 /// with its pointer type, id, primariness and click count (as Chrome).
-fn forward_click(page: &Rc<PageDom>, el: NodeId, from: &EventData) {
+fn forward_click(page: &Rc<PageDom>, el: NodeId, from: &EventData) -> bool {
     let trusted = from.state.borrow().is_trusted;
-    click_like(page, el, trusted, Some(from));
+    click_like(page, el, trusted, Some(from))
 }
 
-fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&EventData>) {
+fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&EventData>) -> bool {
     // HTML click(): a disabled form control does nothing. As in Chromium, a disabled
     // `<fieldset>` is not one here: its click is dispatched (WPT disabled-elements
     // fieldset-event-propagation).
@@ -1912,10 +1895,10 @@ fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&Event
             && !dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "fieldset")
     };
     if disabled_control {
-        return;
+        return false;
     }
     if !page.begin_click(el) {
-        return; // click in progress flag
+        return false; // click in progress flag
     }
     let ev = EventCore::new(page, EventInterface::PointerEvent, "click", true, true, true);
     {
@@ -1930,8 +1913,9 @@ fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&Event
         }
     }
     ev.state.borrow_mut().is_trusted = trusted;
-    dispatch_with_activation(page, el, &ev);
+    let not_canceled = dispatch_with_activation(page, el, &ev);
     page.end_click(el);
+    not_canceled
 }
 
 /// Controls a Space keyup clicks: buttons, checkable inputs and details summaries.
@@ -2755,6 +2739,7 @@ fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId,
     if let Some((owner, true)) = marker {
         page.pointer_modality.set(true);
         page.sequential_start.set(None);
+        page.sequential_start_range.borrow_mut().take();
         page.sequential_start_column.set(None);
         focus_element_with_options(page, owner, true);
         let focused = page.dom.borrow().focused(doc).ok().flatten() == Some(owner);
@@ -2771,6 +2756,7 @@ fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId,
     if matches!(button, Some((_, true))) {
         page.pointer_modality.set(true);
         page.sequential_start.set(None);
+        page.sequential_start_range.borrow_mut().take();
         page.sequential_start_column.set(None);
         focus_element_with_options(page, target, true);
         return page.dom.borrow().focused(doc).ok().flatten() == Some(target);
@@ -4656,18 +4642,38 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
             set_active(page, doc, None);
         }
     }
-    let (current, start_tabindex) = {
+    let (current, start_point, start_tabindex, skip_backward_focused) = {
         let dom = page.dom.borrow();
         let doc = page.document();
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
-        // text directive scrolled to (still in the document) is where the Tab starts from.
+        // text directive scrolled to (still in the document) or live removal boundary point is
+        // where the Tab starts from; when `start` is a descendant of `focused`, Tab starts from
+        // `start` rather than `focused`.
         let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
-        let start_tabindex = page.sequential_start_tabindex.take().filter(|_| start.is_some());
+        let start_point = page
+            .sequential_start_range
+            .borrow_mut()
+            .take()
+            .map(|r| r.start())
+            .filter(|&(c, _)| dom.is_connected(c).unwrap_or(false));
+        let start_tabindex = page.sequential_start_tabindex.take().filter(|_| start.is_some() || start_point.is_some());
         let focused = dom.focused(doc).ok().flatten();
-        let effective = menu_tab_invoker.and_then(|(_, inv)| inv).or(focused);
-        (effective.or(start), if focused.is_some() { None } else { start_tabindex })
+        if let Some((_, inv)) = menu_tab_invoker {
+            (inv.or(focused).or(start), start_point, None, None)
+        } else if let Some(f) = focused {
+            if let Some(s) = start.filter(|&s| dom.shadow_including_contains(f, s)) {
+                let f_tabindex = dom.tab_index(f).ok().filter(|&t| t > 0);
+                (Some(s), None, f_tabindex, Some(f))
+            } else {
+                (Some(f), None, None, None)
+            }
+        } else if start.is_some() {
+            (start, None, start_tabindex, None)
+        } else {
+            (None, start_point, start_tabindex, None)
+        }
     };
-    if !focus_next_from_with(page, current, start_tabindex, backward) {
+    if !focus_next_from_with(page, current, start_point, start_tabindex, skip_backward_focused, backward) {
         // Past the last (or first) focusable area focus moves to the
         // browser's UI (the page keeps its focused element): a Space held
         // on the control no longer activates it, as when it blurs.
@@ -4684,10 +4690,17 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
 /// Advances sequential focus navigation in `page` from `current`, descending into non-inert
 /// child frames and exiting child frames back to their container when reaching the scope's end.
 pub fn focus_next_from(page: &Rc<PageDom>, current: Option<NodeId>, backward: bool) -> bool {
-    focus_next_from_with(page, current, None, backward)
+    focus_next_from_with(page, current, None, None, None, backward)
 }
 
-fn focus_next_from_with(page: &Rc<PageDom>, current: Option<NodeId>, start_tabindex: Option<i32>, backward: bool) -> bool {
+fn focus_next_from_with(
+    page: &Rc<PageDom>,
+    current: Option<NodeId>,
+    start_point: Option<(NodeId, u32)>,
+    start_tabindex: Option<i32>,
+    skip_backward_focused: Option<NodeId>,
+    backward: bool,
+) -> bool {
     let next = {
         let layout = page.layout();
         let dom = page.dom.borrow();
@@ -4759,11 +4772,23 @@ fn focus_next_from_with(page: &Rc<PageDom>, current: Option<NodeId>, start_tabin
                     cand = step(Some(c));
                 }
                 cand
+            } else if let Some((container, offset)) = start_point {
+                dom.sequential_focus_target_from_point(doc, container, offset, backward, &area, &layout)
+            } else {
+                step(current)
+            }
+        } else if current.is_none() {
+            if let Some((container, offset)) = start_point {
+                dom.sequential_focus_target_from_point(doc, container, offset, backward, &area, &layout)
             } else {
                 step(current)
             }
         } else {
-            step(current)
+            let mut n = step(current);
+            if backward && skip_backward_focused.is_some() && n == skip_backward_focused {
+                n = step(n);
+            }
+            n
         };
         // Tab from an item that keeps the arrow keys goes to the adjacent
         // item of its focusgroup, the way out of it. An element past the
@@ -6556,7 +6581,12 @@ fn dispatch_mouse_inner(
                     // (WPT css/selectors `focus-visible-script-focus-002`, `-006`, `-016`).
                     Some(f) => {
                         page.pointer_modality.set(true);
-                        page.sequential_start.set(None);
+                        if f != target {
+                            page.sequential_start.set(Some(target));
+                        } else {
+                            page.sequential_start.set(None);
+                        }
+                        page.sequential_start_range.borrow_mut().take();
                         page.sequential_start_column.set(None);
                         // A mouse focus is a click, not interest (`interest::focus_changed`).
                         crate::interest::pointer_focus(page, |page| focus_element_with_options(page, f, true))
@@ -6578,6 +6608,7 @@ fn dispatch_mouse_inner(
                         // that cannot take focus moves it there, so Tab goes on from the clicked
                         // node (after the blur, whose own starting point it replaces).
                         page.sequential_start.set(Some(target));
+                        page.sequential_start_range.borrow_mut().take();
                         page.sequential_start_column.set(None);
                     }
                 }

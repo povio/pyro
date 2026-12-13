@@ -656,6 +656,8 @@ pub struct PageDom {
     /// The node a text directive scrolled to: where the next Tab starts from when nothing is
     /// focused (HTML "sequential focus navigation starting point").
     pub(crate) sequential_start: Cell<Option<NodeId>>,
+    /// Live DOM boundary point left behind when a focused element (or its ancestor) is removed.
+    pub(crate) sequential_start_range: RefCell<Option<Rc<pyro_dom::live_range::LiveRange>>>,
     /// Positive `tabindex` of a removed focused element whose removal left `sequential_start`.
     pub(crate) sequential_start_tabindex: Cell<Option<i32>>,
     /// Column sequential focus starting point (`(multicol, column_index)`) set on
@@ -2019,6 +2021,7 @@ impl PageDom {
             target_text: RefCell::new(Vec::new()),
             pending_fragment: RefCell::new(None),
             sequential_start: Cell::new(None),
+            sequential_start_range: RefCell::new(None),
             sequential_start_tabindex: Cell::new(None),
             sequential_start_column: Cell::new(None),
             undo: RefCell::new(Default::default()),
@@ -2543,6 +2546,7 @@ impl PageDom {
     /// reset): with nothing focused, the next Tab starts from the top of the document.
     pub fn clear_sequential_focus_start(&self) {
         self.sequential_start.set(None);
+        self.sequential_start_range.borrow_mut().take();
         self.sequential_start_tabindex.set(None);
         self.sequential_start_column.set(None);
     }
@@ -2777,6 +2781,7 @@ impl PageDom {
         self.suppressed_render.take();
         self.pending_fragment.take();
         self.sequential_start.take();
+        self.sequential_start_range.take();
         self.sequential_start_tabindex.take();
         self.sequential_start_column.take();
         self.opaque_storage.clear();
