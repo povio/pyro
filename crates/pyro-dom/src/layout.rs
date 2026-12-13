@@ -9785,6 +9785,33 @@ impl Layout {
             }
             // The used size: content box, or border box under `box-sizing: border-box`.
             let Some(b) = self.layout_box(dom, el) else { return "auto".into() };
+            if !self.style.style_overridden() {
+                use style::values::computed::{Rotate, Scale, Translate};
+                let mut cur = Some(el);
+                let mut has_transform = false;
+                while let Some(node) = cur {
+                    if let Some(s) = self.style.stylo_style(dom, node) {
+                        let box_style = s.get_box();
+                        if !box_style.transform.0.is_empty()
+                            || !matches!(box_style.scale, Scale::None)
+                            || !matches!(box_style.rotate, Rotate::None)
+                            || !matches!(box_style.translate, Translate::None)
+                        {
+                            has_transform = true;
+                            break;
+                        }
+                    }
+                    cur = dom.parent_element(node).ok().flatten();
+                }
+                if has_transform {
+                    if let Some(used) = self.synced_geometry_source(dom)
+                        .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
+                        .filter(|value| value.ends_with("px"))
+                    {
+                        return used;
+                    }
+                }
+            }
             let border_box = self.style.computed_value(dom, el, "box-sizing").as_deref() == Some("border-box");
             let (size, start, end) =
                 if name == "width" { (b.rect.width, LEFT, RIGHT) } else { (b.rect.height, TOP, BOTTOM) };
