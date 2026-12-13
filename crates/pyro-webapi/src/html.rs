@@ -3051,10 +3051,17 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
         }
         let before = selection_state(n);
-        {
+        let caret = {
             let mut dom = n.page().dom.borrow_mut();
             dom.set_selection_range(n.id, arg0, arg1).js()?;
             dom.set_selection_direction(n.id, direction).js()?;
+            (dom.focused(n.page().document()) == Ok(Some(n.id))).then(|| {
+                if direction == Some(true) { arg0.min(arg1) } else { arg0.max(arg1) }
+            })
+        };
+        if let Some(caret) = caret {
+            let dom = n.page().dom.borrow();
+            n.page().layout.borrow_mut().scroll_control_caret_into_view(&dom, n.id, caret);
         }
         queue_selection_events_if_changed(n, before);
         Ok(s.undefined())

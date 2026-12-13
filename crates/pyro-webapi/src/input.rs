@@ -534,6 +534,13 @@ fn set_active(page: &PageDom, doc: NodeId, el: Option<NodeId>) {
 
 fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>, token: &FocusTransition) {
     let _ = page.dom.borrow_mut().set_focused(doc, None);
+    {
+        let dom = page.dom.borrow();
+        let mut layout = page.layout.borrow_mut();
+        if layout.is_text_input(&dom, el) {
+            layout.element_scroll_to(&dom, el, Some(0), Some(0));
+        }
+    }
     // A button or checkable input that blurs stops being `:active`, pressed by Space or a pointer
     // (WPT checkable-active-onblur-with-click).
     // The element focus leaves for nothing is the sequential focus navigation starting point.

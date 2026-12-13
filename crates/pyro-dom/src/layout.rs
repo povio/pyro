@@ -1844,6 +1844,10 @@ impl Layout {
         )
     }
 
+    pub fn is_text_input(&self, dom: &Dom, el: NodeId) -> bool {
+        self.text_input_vertical(dom, el).is_some()
+    }
+
     fn text_input_vertical(&self, dom: &Dom, el: NodeId) -> Option<bool> {
         let idx = dom.check(el).ok()?;
         if self.html_local(dom, idx) != Some("input") {
@@ -2203,16 +2207,39 @@ impl Layout {
         }
         let (sl, st) = self.scroll_position(Some(el));
         let mut left = None;
-        if cx < sl as f64 {
-            left = Some(cx.floor() as i32);
-        } else if cx > sl as f64 + cw {
-            left = Some((cx - cw).ceil() as i32);
-        }
         let mut top = None;
-        if cy < st as f64 {
-            top = Some(cy.floor() as i32);
-        } else if cy + caret_rect.height > st as f64 + ch {
-            top = Some((cy + caret_rect.height - ch).ceil() as i32);
+        if !is_textarea && self.text_input_vertical(dom, el) == Some(true) {
+            let inline_len = ch;
+            if self.scroll_reversed(dom, el, Axis::Height) {
+                let cur = -st as f64;
+                if cx < cur {
+                    top = Some(-(cx.floor() as i32));
+                } else if cx > cur + inline_len {
+                    top = Some(-((cx - inline_len).ceil() as i32));
+                }
+            } else if cx < st as f64 {
+                top = Some(cx.floor() as i32);
+            } else if cx > st as f64 + inline_len {
+                top = Some((cx - inline_len).ceil() as i32);
+            }
+        } else {
+            if !is_textarea && self.scroll_reversed(dom, el, Axis::Width) {
+                let cur = -sl as f64;
+                if cx < cur {
+                    left = Some(-(cx.floor() as i32));
+                } else if cx > cur + cw {
+                    left = Some(-((cx - cw).ceil() as i32));
+                }
+            } else if cx < sl as f64 {
+                left = Some(cx.floor() as i32);
+            } else if cx > sl as f64 + cw {
+                left = Some((cx - cw).ceil() as i32);
+            }
+            if cy < st as f64 {
+                top = Some(cy.floor() as i32);
+            } else if cy + caret_rect.height > st as f64 + ch {
+                top = Some((cy + caret_rect.height - ch).ceil() as i32);
+            }
         }
         if left.is_none() && top.is_none() {
             return false;
