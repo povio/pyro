@@ -2868,7 +2868,7 @@ fn keyboard_scroll(page: &Rc<PageDom>, k: &KeyInput) -> bool {
     // (No borrow is held here: a smooth scroll starts its animation and queues the events.)
     let mut attempted = Vec::new();
     let mut moved_boxes = Vec::new();
-    let _ = crate::layout_api::perform_scroll(page, crate::layout_api::ScrollBehavior::Auto, &[], |dom, layout| {
+    let _ = crate::layout_api::perform_scroll(page, crate::layout_api::ScrollBehavior::Smooth, &[], |dom, layout| {
         let moved = keyboard_scroll_write(dom, layout, start, root, step, physical, block, &mut attempted);
         moved_boxes = moved.clone();
         moved
