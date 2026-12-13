@@ -276,4 +276,9 @@ impl FrameHost for Host {
             None => self.engine.flush(),
         }
     }
+
+    fn navigate(&self, frame: FrameId, url: String) -> bool {
+        // A State frame runs in another process and has its route: only a live frame loads a URL.
+        self.remote(frame).is_none() && FrameHost::navigate(&self.engine, frame, url)
+    }
 }

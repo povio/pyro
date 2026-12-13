@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,6 +19,9 @@ use super::proto::{self, Encoding, WS_ROOM};
 use super::PROTOCOL;
 use crate::edit::{EditIntent, EditSession, Target};
 use crate::engine::{Engine, FrameId, FrameSpec, Mouse};
+use crate::frames::{Host, Remotes};
+use crate::host::FrameHost;
+use crate::states::StatesCore;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -37,25 +40,32 @@ pub struct Config {
     pub print_pairing: bool,
     /// Project folder and dev-server URL to start with (`--project`, `--dev-url`).
     pub project: Option<(PathBuf, Option<String>)>,
+    /// The `pyro` binary that serves States (`--pyro`); otherwise `PYRO_BIN`, next to this one, or the repository's build.
+    pub pyro: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None }
+        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None, pyro: None }
     }
 }
 
-struct Inner {
-    engine: Engine,
-    hub: Arc<Hub>,
-    session: Mutex<EditSession>,
+pub(super) struct Inner {
+    /// Live frames in the engine, State frames in `remotes`: one `FrameHost` for the inspector and the edit session.
+    pub(super) host: Host,
+    pub(super) hub: Arc<Hub>,
+    pub(super) session: Mutex<EditSession>,
     token: String,
-    cfg: Config,
+    pub(super) cfg: Config,
     stop: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
-    live: Mutex<Vec<FrameId>>,
-    infos: Mutex<HashMap<FrameId, FrameInfo>>,
-    project: Mutex<Option<Project>>,
+    pub(super) live: Mutex<Vec<FrameId>>,
+    pub(super) infos: Mutex<HashMap<FrameId, FrameInfo>>,
+    pub(super) project: Mutex<Option<Project>>,
+    /// The open project's States, made with the first `states.*` message.
+    pub(super) states: Mutex<Option<Arc<StatesCore>>>,
+    /// Frame ids of State frames: a range of their own, so they never meet the engine's.
+    pub(super) next_state_frame: AtomicU32,
     selection: Mutex<Option<Vec<u32>>>,
     pairing: Mutex<Pairing>,
     /// When the last edit, undo or redo ran: a change of a page's generation soon after is ours.
@@ -65,20 +75,22 @@ struct Inner {
 }
 
 #[derive(Clone, Debug)]
-struct FrameInfo {
-    url: String,
-    width: u32,
-    height: u32,
-    dpr: f64,
-    mobile: bool,
+pub(super) struct FrameInfo {
+    pub(super) url: String,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) dpr: f64,
+    pub(super) mobile: bool,
     /// Survives its connection (the Design page re-attaches after a reload).
-    keep: bool,
+    pub(super) keep: bool,
+    /// The State this frame shows; `None`: the app's live page.
+    pub(super) state: Option<String>,
 }
 
 #[derive(Clone, Debug)]
-struct Project {
-    root: PathBuf,
-    dev_url: Option<String>,
+pub(super) struct Project {
+    pub(super) root: PathBuf,
+    pub(super) dev_url: Option<String>,
 }
 
 /// Pairing: a short code the daemon prints, typed once per origin into the page, which gets a token
@@ -142,9 +154,10 @@ impl Daemon {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let hub = Hub::new();
         let engine = Engine::start(Box::new(HubSink(hub.clone())))?;
+        let host = Host::new(engine, Remotes::new());
         let token = cfg.token.clone().unwrap_or_else(random_token);
         let inner = Arc::new(Inner {
-            engine,
+            host,
             hub,
             session: Mutex::new(EditSession::new(Vec::new())),
             token: token.clone(),
@@ -154,6 +167,8 @@ impl Daemon {
             live: Mutex::new(Vec::new()),
             infos: Mutex::new(HashMap::new()),
             project: Mutex::new(cfg.project.as_ref().and_then(|(p, u)| p.canonicalize().ok().map(|root| Project { root, dev_url: u.clone() }))),
+            states: Mutex::new(None),
+            next_state_frame: AtomicU32::new(super::states::STATE_FRAME_BASE),
             selection: Mutex::new(None),
             pairing: Mutex::new(Pairing { code: random_code(), fails: 0, locked_until: None, tokens: HashMap::new() }),
             last_edit: Mutex::new(Instant::now() - Duration::from_secs(60)),
@@ -192,6 +207,7 @@ impl Daemon {
         if let Some(a) = self.accept.take() {
             let _ = a.join();
         }
+        super::states::shutdown(&self.inner);
         let threads: Vec<_> = std::mem::take(&mut *self.inner.threads.lock().unwrap_or_else(|e| e.into_inner()));
         for t in threads {
             let _ = t.join();
@@ -478,8 +494,14 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
     }
 }
 
-fn close_one(inner: &Inner, frame: FrameId) {
-    inner.engine.close(frame);
+pub(super) fn close_one(inner: &Inner, frame: FrameId) {
+    match inner.host.remotes.get(frame) {
+        Some(r) => {
+            inner.host.remotes.unregister(frame);
+            r.frame.close();
+        }
+        None => inner.host.engine.close(frame),
+    }
     inner.hub.forget(frame);
     inner.infos.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);
     let mut live = inner.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,18 +538,18 @@ fn writer_loop(mut out: TcpStream, conn: Arc<Conn>, hub: Arc<Hub>) {
     let _ = out.shutdown(Shutdown::Write);
 }
 
-fn frame_of(v: &Value) -> Option<FrameId> {
+pub(super) fn frame_of(v: &Value) -> Option<FrameId> {
     v["frame"].as_u64().map(|f| f as FrameId)
 }
 
-fn reply(conn: &Conn, v: &Value, mut body: Value) {
+pub(super) fn reply(conn: &Conn, v: &Value, mut body: Value) {
     if let Some(r) = v.get("reqId") {
         body["reqId"] = r.clone();
     }
     conn.send_text(&body.to_string());
 }
 
-fn fail(conn: &Conn, v: &Value, msg: &str) {
+pub(super) fn fail(conn: &Conn, v: &Value, msg: &str) {
     reply(conn, v, json!({"type": "error", "message": msg}));
 }
 
@@ -574,14 +596,14 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let (w, h) = (v["width"].as_u64().unwrap_or(1280) as u32, v["height"].as_u64().unwrap_or(900) as u32);
             let dpr = v["dpr"].as_f64().unwrap_or(1.0);
             let Some(url) = v["url"].as_str() else { return fail(conn, v, "url required") };
-            match inner.engine.open(FrameSpec { url: url.to_string(), width: w, height: h, scale: dpr, mobile: v["mobile"].as_bool().unwrap_or(false) }) {
+            match inner.host.engine.open(FrameSpec { url: url.to_string(), width: w, height: h, scale: dpr, mobile: v["mobile"].as_bool().unwrap_or(false) }) {
                 Ok(id) => {
                     let keep = v["keep"].as_bool().unwrap_or(false);
                     if !keep {
                         mine.push(id);
                     }
                     inner.hub.dprs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, dpr);
-                    inner.infos.lock().unwrap_or_else(|e| e.into_inner()).insert(id, FrameInfo { url: url.to_string(), width: w, height: h, dpr, mobile: v["mobile"].as_bool().unwrap_or(false), keep });
+                    inner.infos.lock().unwrap_or_else(|e| e.into_inner()).insert(id, FrameInfo { url: url.to_string(), width: w, height: h, dpr, mobile: v["mobile"].as_bool().unwrap_or(false), keep, state: None });
                     {
                         let mut live = inner.live.lock().unwrap_or_else(|e| e.into_inner());
                         live.push(id);
@@ -604,7 +626,10 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             if let Some(f) = frame_of(v) {
                 let (w, h) = (v["width"].as_u64().unwrap_or(1280) as u32, v["height"].as_u64().unwrap_or(900) as u32);
                 let dpr = v["dpr"].as_f64().unwrap_or(1.0);
-                inner.engine.resize(f, w, h, dpr);
+                if inner.host.remotes.contains(f) {
+                    return fail(conn, v, "A frame that shows a State has the size it was opened with: show the State again to change it.");
+                }
+                inner.host.engine.resize(f, w, h, dpr);
                 inner.hub.dprs.lock().unwrap_or_else(|e| e.into_inner()).insert(f, dpr);
                 if let Some(i) = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&f) {
                     (i.width, i.height, i.dpr) = (w, h, dpr);
@@ -617,23 +642,39 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let (x, y) = (v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
             let (dx, dy) = (v["dx"].as_f64().unwrap_or(0.0), v["dy"].as_f64().unwrap_or(0.0));
             mark_next(conn, &[f], v["tag"].as_u64().unwrap_or(0) as u32);
-            match v["kind"].as_str().unwrap_or("") {
-                "move" => inner.engine.mouse(f, Mouse::Move, x, y, 0.0, 0.0),
-                "down" => inner.engine.mouse(f, Mouse::Down, x, y, 0.0, 0.0),
-                "up" => inner.engine.mouse(f, Mouse::Up, x, y, 0.0, 0.0),
-                "wheel" => inner.engine.mouse(f, Mouse::Wheel, x, y, dx, dy),
-                "text" => inner.engine.text(f, v["text"].as_str().unwrap_or("").to_string()),
-                other => fail(conn, v, &format!("unknown input kind {other}")),
+            let mouse = match v["kind"].as_str().unwrap_or("") {
+                "move" => Some(Mouse::Move),
+                "down" => Some(Mouse::Down),
+                "up" => Some(Mouse::Up),
+                "wheel" => Some(Mouse::Wheel),
+                "text" => None,
+                other => return fail(conn, v, &format!("unknown input kind {other}")),
+            };
+            let text = v["text"].as_str().unwrap_or("").to_string();
+            // A State frame is a page in the fork server: its input goes there.
+            if let Some(r) = inner.host.remotes.get(f) {
+                let res = match mouse {
+                    Some(m) => r.frame.mouse(m, x, y, dx, dy),
+                    None => r.frame.text(&text),
+                };
+                if let Err(e) = res {
+                    fail(conn, v, &e);
+                }
+                return;
+            }
+            match mouse {
+                Some(m) => inner.host.engine.mouse(f, m, x, y, if m == Mouse::Wheel { dx } else { 0.0 }, if m == Mouse::Wheel { dy } else { 0.0 }),
+                None => inner.host.engine.text(f, text),
             }
         }
         "hitTest" => {
             let Some(f) = frame_of(v) else { return };
             let t = Instant::now();
-            let hit = inner.engine.hit_test(f, v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
+            let hit = inner.host.hit_test(f, v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
             let us = t.elapsed().as_micros() as u64;
             let body = match hit {
                 Some(h) => {
-                    let target = Target::locate(&inner.engine, f, &h.path, None).ok().and_then(|t| serde_json::to_value(t).ok());
+                    let target = Target::locate(&inner.host, f, &h.path, None).ok().and_then(|t| serde_json::to_value(t).ok());
                     json!({"type": "hit", "frame": f, "us": us, "hit": {"tag": h.tag, "id": h.id, "classes": h.classes, "rect": [h.rect.0, h.rect.1, h.rect.2, h.rect.3], "path": h.path, "source": h.source}, "target": target})
                 }
                 None => json!({"type": "hit", "frame": f, "us": us, "hit": null}),
@@ -643,8 +684,8 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         "locate" => {
             let Some(f) = frame_of(v) else { return };
             let path: Vec<u32> = v["path"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
-            match Target::locate(&inner.engine, f, &path, None) {
-                Ok(t) => reply(conn, v, json!({"type": "located", "frame": f, "target": t, "rect": inner.engine.rect(f, path).map(|r| [r.0, r.1, r.2, r.3])})),
+            match Target::locate(&inner.host, f, &path, None) {
+                Ok(t) => reply(conn, v, json!({"type": "located", "frame": f, "target": t, "rect": inner.host.rect(f, path).map(|r| [r.0, r.1, r.2, r.3])})),
                 Err(e) => fail(conn, v, &e),
             }
         }
@@ -652,9 +693,9 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let Some(f) = frame_of(v) else { return };
             let path = node_of(v);
             let t = Instant::now();
-            match crate::inspect::inspect(&inner.engine, f, &path) {
+            match crate::inspect::inspect(&inner.host, f, &path) {
                 Ok(i) => {
-                    let target = Target::locate(&inner.engine, f, &path, i.component.source.clone()).ok();
+                    let target = Target::locate(&inner.host, f, &path, i.component.source.clone()).ok();
                     reply(conn, v, json!({"type": "inspected", "frame": f, "us": t.elapsed().as_micros() as u64, "node": path, "inspection": i, "target": target}));
                 }
                 Err(e) => fail(conn, v, &e),
@@ -662,8 +703,8 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         }
         "layers" => {
             let Some(f) = frame_of(v) else { return };
-            match crate::inspect::layers(&inner.engine, f) {
-                Ok(l) => reply(conn, v, json!({"type": "layersList", "frame": f, "layers": l, "generation": inner.engine.generation(f)})),
+            match crate::inspect::layers(&inner.host, f) {
+                Ok(l) => reply(conn, v, json!({"type": "layersList", "frame": f, "layers": l, "generation": inner.host.generation(f)})),
                 Err(e) => fail(conn, v, &e),
             }
         }
@@ -672,7 +713,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let path: Option<Vec<u32>> = if v["node"].is_null() && v.get("x").is_none() {
                 None
             } else if let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64()) {
-                match inner.engine.hit_test(f, x, y) {
+                match inner.host.hit_test(f, x, y) {
                     Some(h) => Some(h.path),
                     None => None,
                 }
@@ -698,8 +739,10 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 Some(f) => vec![f],
                 None => inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             };
+            // A State frame has its route; only the live page navigates.
+            let frames: Vec<FrameId> = frames.into_iter().filter(|f| !inner.host.remotes.contains(*f)).collect();
             for f in &frames {
-                inner.engine.navigate(*f, url.to_string());
+                inner.host.engine.navigate(*f, url.to_string());
                 if let Some(i) = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(f) {
                     i.url = url.to_string();
                 }
@@ -722,6 +765,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 _ => return fail(conn, v, &format!("{path} is not a folder")),
             };
             *inner.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(Project { root, dev_url: v["devUrl"].as_str().map(str::to_string) });
+            super::states::project_changed(inner);
             let body = json!({"type": "project", "project": project_json(inner)});
             inner.hub.broadcast(&json!({"type": "projectChanged", "project": project_json(inner)}).to_string());
             reply(conn, v, body);
@@ -734,7 +778,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             *inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let r = {
                 let mut s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
-                if kind == "undo" { s.undo(&inner.engine) } else { s.redo(&inner.engine) }
+                if kind == "undo" { s.undo(&inner.host) } else { s.redo(&inner.host) }
             };
             match r {
                 Ok(rep) => {
@@ -756,7 +800,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let (inner2, conn2, v2) = (inner.clone(), conn.clone(), v.clone());
             let timeout = Duration::from_millis(v["timeoutMs"].as_u64().unwrap_or(8000));
             let _ = std::thread::Builder::new().name("space-daemon-commit".into()).spawn(move || {
-                let out = crate::writeback::roundtrip::apply(&inner2.session, &inner2.engine, &root, &crate::writeback::Options::default(), timeout);
+                let out = crate::writeback::roundtrip::apply(&inner2.session, &inner2.host, &root, &crate::writeback::Options::default(), timeout);
                 inner2.committing.store(false, Ordering::SeqCst);
                 *inner2.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 let rel = |p: &std::path::Path| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().into_owned();
@@ -778,6 +822,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                     "formatter": out.format.tool, "formatError": out.format.error, "hmr": out.hmr, "kept": out.kept, "error": out.error, "summary": summary, "canUndo": can_undo, "canRedo": can_redo, "pending": pending}));
                 inner2.hub.broadcast(&json!({"type": "editApplied", "kind": "commit", "by": conn_id, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "selection": selection_json(&inner2)}).to_string());
                 if !out.written.is_empty() {
+                    super::states::app_changed(&inner2);
                     inner2.hub.broadcast(&json!({"type": "hmrReloaded", "frames": inner2.live.lock().unwrap_or_else(|e| e.into_inner()).clone(), "hmr": out.hmr, "source": "commit"}).to_string());
                 }
             });
@@ -792,7 +837,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             mark_next(conn, &frames, tag);
             let t = Instant::now();
             *inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            let r = inner.session.lock().unwrap_or_else(|e| e.into_inner()).apply(&inner.engine, intents, v["coalesce"].as_bool().unwrap_or(false));
+            let r = inner.session.lock().unwrap_or_else(|e| e.into_inner()).apply(&inner.host, intents, v["coalesce"].as_bool().unwrap_or(false));
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             match r {
                 Ok(rep) => {
@@ -817,6 +862,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             reply(conn, v, body);
         }
         "ping" => reply(conn, v, json!({"type": "pong"})),
+        k if k.starts_with("states.") => super::states::handle(inner, conn, v),
         other => fail(conn, v, &format!("unknown message type {other:?}")),
     }
 }
@@ -826,40 +872,40 @@ fn node_of(v: &Value) -> Vec<u32> {
     a.as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default()
 }
 
-fn session_state(inner: &Inner) -> (bool, bool, usize) {
+pub(super) fn session_state(inner: &Inner) -> (bool, bool, usize) {
     let s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
     (s.can_undo(), s.can_redo(), s.pending().len())
 }
 
-fn project_json(inner: &Inner) -> Value {
+pub(super) fn project_json(inner: &Inner) -> Value {
     match inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         Some(p) => json!({"root": p.root, "devUrl": p.dev_url}),
         None => Value::Null,
     }
 }
 
-fn frame_infos(inner: &Inner) -> Vec<Value> {
+pub(super) fn frame_infos(inner: &Inner) -> Vec<Value> {
     let live = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let infos = inner.infos.lock().unwrap_or_else(|e| e.into_inner());
     live.iter()
-        .filter_map(|f| infos.get(f).map(|i| json!({"frame": f, "url": i.url, "cssWidth": i.width, "cssHeight": i.height, "dpr": i.dpr, "mobile": i.mobile, "width": (f64::from(i.width) * i.dpr).round() as u32, "height": (f64::from(i.height) * i.dpr).round() as u32, "keep": i.keep})))
+        .filter_map(|f| infos.get(f).map(|i| json!({"frame": f, "url": i.url, "cssWidth": i.width, "cssHeight": i.height, "dpr": i.dpr, "mobile": i.mobile, "width": (f64::from(i.width) * i.dpr).round() as u32, "height": (f64::from(i.height) * i.dpr).round() as u32, "keep": i.keep, "state": i.state})))
         .collect()
 }
 
 /// The selection as clients draw it: the path, the target of an edit, where the element is in
 /// every frame (CSS px `[x, y, w, h]` of that frame's viewport), and what the inspector says of it.
-fn selection_json(inner: &Inner) -> Value {
+pub(super) fn selection_json(inner: &Inner) -> Value {
     let Some(path) = inner.selection.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return json!({"path": null}) };
     let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut rects = serde_json::Map::new();
     for f in &frames {
-        if let Some(r) = inner.engine.rect(*f, path.clone()) {
+        if let Some(r) = inner.host.rect(*f, path.clone()) {
             rects.insert(f.to_string(), json!([r.0, r.1, r.2, r.3]));
         }
     }
     let target = frames.first().and_then(|f| {
-        let src = crate::inspect::inspect(&inner.engine, *f, &path).ok().and_then(|i| i.component.source);
-        Target::locate(&inner.engine, *f, &path, src).ok()
+        let src = crate::inspect::inspect(&inner.host, *f, &path).ok().and_then(|i| i.component.source);
+        Target::locate(&inner.host, *f, &path, src).ok()
     });
     if target.is_none() {
         return json!({"path": null});
@@ -871,8 +917,14 @@ fn selection_json(inner: &Inner) -> Value {
 /// server's HMR (or a reload); clients are told so they refetch layers and the selection.
 fn monitor_loop(inner: Arc<Inner>) {
     let mut last: HashMap<FrameId, u64> = HashMap::new();
+    let mut tick = 0u32;
     while !inner.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
+        tick = tick.wrapping_add(1);
+        if tick % 8 == 0 {
+            // States changed on disk (git, an agent): the core tells its listener, which tells the clients.
+            super::states::rescan(&inner);
+        }
         if inner.committing.load(Ordering::SeqCst) {
             continue;
         }
@@ -880,7 +932,7 @@ fn monitor_loop(inner: Arc<Inner>) {
         last.retain(|f, _| frames.contains(f));
         let mut changed = Vec::new();
         for f in frames {
-            let Some(g) = inner.engine.generation(f) else { continue };
+            let Some(g) = inner.host.generation(f) else { continue };
             if last.insert(f, g).is_some_and(|old| old != g) {
                 changed.push(f);
             }

@@ -71,19 +71,20 @@ pub struct StateInfo {
 }
 
 fn info(s: &State) -> StateInfo {
+    let m = s.summary();
     StateInfo {
-        id: s.id.clone(),
-        name: s.name.clone(),
-        base: s.base.clone(),
-        route: s.route.clone(),
-        mocks: s.network.len() as u32,
-        storage_entries: (s.storage.cookies.len() + s.storage.local_storage.len() + s.storage.session_storage.len()) as u32,
-        has_auth: s.auth.is_some(),
-        has_environment: s.environment != Default::default(),
-        form_values: s.ui.forms.len() as u32,
-        forced_pseudo_states: s.ui.pseudo.len() as u32,
-        steps: s.steps.len() as u32,
-        notes: s.notes.clone(),
+        id: m.id,
+        name: m.name,
+        base: m.base,
+        route: m.route,
+        mocks: m.mocks,
+        storage_entries: m.storage_entries,
+        has_auth: m.has_auth,
+        has_environment: m.has_environment,
+        form_values: m.form_values,
+        forced_pseudo_states: m.forced_pseudo_states,
+        steps: m.steps,
+        notes: m.notes,
     }
 }
 

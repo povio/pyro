@@ -137,6 +137,48 @@ Events, pushed to every authenticated connection:
 `tag`: the `id` of an `edit`, `undo` or `redo` is echoed in the header of the first pixel message each frame gets from it; a client measures
 edit -> presented with it.
 
+## States messages
+
+A project's States (named situations of the app: mocked API answers, storage, sign-in, form values ...) are files in
+`<project>/.pyro-studio/states/`, handled by the core's `StatesCore`. They need an open project (`project.open`); without one every `states.*`
+request answers `error` "Open a project first ...". A State's `id` is the slug of the name it was created with; renaming keeps the id.
+
+Requests (answers carry the request's `reqId`; a failure is `error {message}` with a sentence a person can read):
+
+| Request | Answer |
+| --- | --- |
+| `states.list` | `states.list {states:[summary], statuses:[status], frames:[{frame, state}], server}` |
+| `states.get {id, resolved?}` | `states.state {id, resolved, state, summary}`; `state` is the State as stored (its differences from its base), or with `resolved` the effective one |
+| `states.create {name, base?}` | `states.created {state: summary}` |
+| `states.update {state}` (the whole State object, `id` names which) | `states.updated {state: summary}`; a circle of bases is refused |
+| `states.rename {id, name}` / `states.duplicate {id, name}` | `states.renamed` / `states.duplicated {state: summary}` |
+| `states.delete {id}` | `states.deleted {id, frames:[old frame ids]}`; States derived from it move to its base, frames that showed it go back to the live page (`framesChanged`) |
+| `states.materialize {ids?}` | `states.materialized {statuses}`: builds them (all when empty) as fork profiles; takes seconds, on its own thread |
+| `states.show {frame, state}` (`state: null` = the live page) | `states.shown {oldFrame, frame, state, width, height, cssWidth, cssHeight, dpr}`; builds the State when it is not built, opens it, closes the old frame |
+| `states.openFrame {state, width, height, dpr?, mobile?}` | `states.shown` with `oldFrame: null`: one more frame |
+| `states.reset {frame}` | `states.resetDone {frame}`: Reset to state, a fresh fork of the frame's State |
+
+`summary`: `{id, name, base, route, mocks, storageEntries, hasAuth, hasEnvironment, formValues, forcedPseudoStates, steps, notes}` (counts of what the State itself holds).
+`status`: `{id, phase: building|ready|failed, message, part, buildMs, cached, hash}`. `server` (the fork server `pyro serve --fork`, started with the first build
+and stopped with the daemon): `{phase: stopped|starting|running|failed, appUrl, pid, message, starts}`; `appUrl` is the project's `devUrl`.
+
+Events, pushed to every authenticated connection:
+
+* `states.changed {ids, states:[summary]}`: States were added, changed or removed, by any client or on disk (git, an agent; the daemon looks every 2 s). `states` is the whole list.
+  `reset: true` when another project was opened.
+* `states.status {status}`: a State started building, became ready or failed. `states.server {server}`: the fork server started, stopped or died.
+* `framesChanged {frameInfos, replaced:[[old, new]]}`: the set of frames changed (a frame now shows another State, was replaced, a project closed them). `frameInfos` is as in `welcome`.
+
+**Frames that show a State.** A State frame is a page in the fork server, registered next to the engine's live frames, so `subscribe`, `input`, `hitTest`,
+`layers`, `inspect`, `select`, `edit`, `undo`, `redo` and `closeFrame` take its id like any other, and an edit previews on live and State frames together.
+Its id comes from its own range (1000000 and up; the engine's count from 1), and showing another State (or the live page) in a frame gives it a new id:
+the old frame is closed, the new one keeps its size, scale and `keep`. Every `frameInfos` entry has `state` (the State id, or `null` for the live page). State
+frames are always `keep: true`. Not supported on them: `resizeFrame` (error; show the State again), `navigate` (a State has its route; the message skips them),
+input of kind `key` (not in the protocol yet). Pending edits are applied again to a newly opened State frame. After `commitEdits` writes files, the next build
+starts from a fresh load of the app.
+
+`daemon.json` and the binary: `space-daemon --pyro PATH` names the `pyro` binary that serves States (else `PYRO_BIN`, the one next to `space-daemon`, or the repository's build).
+
 ## Encoding default
 
 A connection that did not ask for an encoding gets `auto` (`welcome.encoding`): per tile, rle at dpr >= 2 or when the tile has at least 64x64 device px,

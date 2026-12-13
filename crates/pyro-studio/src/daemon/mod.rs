@@ -6,11 +6,13 @@
 //! * `hub`: the engine's [`Sink`](crate::engine::Sink), a shadow copy of each frame, and per
 //!   connection backpressure: at most N unacked messages per frame, dirty regions coalesced
 //!   while the client is behind.
+//! * `states`: the `states.*` messages: a project's States over the core's `StatesCore`, and frames that show them.
 //! * `server`: HTTP (`/health`, CORS), the WebSocket upgrade, auth, and the JSON commands.
 
 pub mod encode;
 pub mod hub;
 pub mod proto;
 pub mod server;
+pub mod states;
 
 pub const PROTOCOL: u32 = 1;

@@ -629,3 +629,235 @@ fn default_encoding_is_rle_at_dpr_two_and_raw_for_small_tiles_at_one() {
     }
     d.shutdown();
 }
+
+// ---- States ---------------------------------------------------------------------------------
+
+/// A page whose #a is green when `/api/items` has items, red when it has none, blue when it fails.
+const STATES_HTML: &str = r#"<!doctype html><meta charset=utf-8><title>t</title>
+<style>body{margin:0;background:#fff}#a{position:absolute;left:20px;top:20px;width:100px;height:60px;background:#888}</style>
+<div id=a>A</div>
+<script>fetch('/api/items').then(r=>r.json()).then(i=>{document.getElementById('a').style.background=i.length?'#00ff00':'#ff0000'}).catch(()=>{document.getElementById('a').style.background='#0000ff'})</script>
+"#;
+
+/// A fixture app: the page above at every path but `/api/items`, which has three items.
+fn states_app() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = s;
+                let mut b = [0u8; 4096];
+                let n = s.read(&mut b).unwrap_or(0);
+                let req = String::from_utf8_lossy(&b[..n]).into_owned();
+                let (ctype, body) = if req.split_whitespace().nth(1).is_some_and(|p| p.starts_with("/api/items")) { ("application/json", "[1,2,3]") } else { ("text/html; charset=utf-8", STATES_HTML) };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    port
+}
+
+fn start_with_states(pyro: Option<std::path::PathBuf>) -> (Daemon, tempdir::Dir, tempdir::Dir, String) {
+    let dir = tempdir::Dir::new();
+    let proj = tempdir::Dir::new();
+    let url = format!("http://127.0.0.1:{}/", states_app());
+    let d = Daemon::start(Config { port: 0, data_dir: dir.path.clone(), token: Some("sekrit".into()), pyro, ..Config::default() }).unwrap();
+    (d, dir, proj, url)
+}
+
+fn request(ws: &mut Ws, v: Value, reply: &str, timeout: Duration) -> Value {
+    ws.send(v);
+    ws.wait_text(reply, timeout)
+}
+
+#[test]
+fn states_crud_reaches_every_client_and_needs_a_project() {
+    let (d, _dir, proj, url) = start_with_states(None);
+    let mut a = connect(&d);
+    let mut b = connect(&d);
+    a.send(json!({"type": "states.list"}));
+    assert!(a.wait_text_or_error("error").contains("Open a project"), "no project, no States");
+    a.send(json!({"type": "project.open", "path": proj.path, "devUrl": url, "reqId": 1}));
+    a.wait_text("project", Duration::from_secs(3));
+
+    let l = request(&mut a, json!({"type": "states.list", "reqId": 2}), "states.list", Duration::from_secs(5));
+    assert_eq!(l["states"], json!([]));
+    assert_eq!(l["server"]["phase"], "stopped", "the fork server starts with the first build, not before");
+    assert_eq!(l["server"]["appUrl"], url);
+
+    let c = request(&mut a, json!({"type": "states.create", "name": "Empty list", "reqId": 3}), "states.created", Duration::from_secs(5));
+    assert_eq!((c["state"]["id"].as_str(), c["state"]["name"].as_str()), (Some("empty-list"), Some("Empty list")));
+    // Every client hears of it, with the whole list.
+    let ev = b.wait_text("states.changed", Duration::from_secs(5));
+    assert_eq!(ev["ids"], json!(["empty-list"]));
+    assert_eq!(ev["states"][0]["name"], "Empty list");
+    // The file is where the core keeps States.
+    assert!(proj.path.join(".pyro-studio/states/empty-list.json").is_file());
+
+    // A derived State, a rename (the id stays), a duplicate, an update.
+    let d2 = request(&mut a, json!({"type": "states.create", "name": "Empty, signed out", "base": "empty-list"}), "states.created", Duration::from_secs(5));
+    assert_eq!(d2["state"]["base"], "empty-list");
+    let r = request(&mut a, json!({"type": "states.rename", "id": "empty-list", "name": "No items"}), "states.renamed", Duration::from_secs(5));
+    assert_eq!((r["state"]["id"].as_str(), r["state"]["name"].as_str()), (Some("empty-list"), Some("No items")));
+    let dup = request(&mut a, json!({"type": "states.duplicate", "id": "empty-list", "name": "No items copy"}), "states.duplicated", Duration::from_secs(5));
+    assert_eq!(dup["state"]["id"], "no-items-copy");
+    let g = request(&mut a, json!({"type": "states.get", "id": "empty-list"}), "states.state", Duration::from_secs(5));
+    let mut st = g["state"].clone();
+    st["network"] = json!([{"match": {"method": "GET", "url": "/api/items"}, "respond": {"status": 200, "json": []}}]);
+    let u = request(&mut a, json!({"type": "states.update", "state": st}), "states.updated", Duration::from_secs(5));
+    assert_eq!(u["state"]["mocks"], 1);
+    let resolved = request(&mut a, json!({"type": "states.get", "id": "empty-signed-out", "resolved": true}), "states.state", Duration::from_secs(5));
+    assert_eq!(resolved["state"]["network"].as_array().map(Vec::len), Some(1), "a derived State resolves with its base's mock");
+
+    // Refusals are plain sentences.
+    a.send(json!({"type": "states.rename", "id": "nope", "name": "x"}));
+    assert!(a.wait_text_or_error("error").contains("nope"));
+    a.send(json!({"type": "states.update", "state": {"id": 5}}));
+    assert!(a.wait_text_or_error("error").contains("not a State"));
+    a.send(json!({"type": "states.show", "frame": 4242, "state": "empty-list"}));
+    assert!(a.wait_text_or_error("error").contains("no such frame"));
+
+    let del = request(&mut a, json!({"type": "states.delete", "id": "no-items-copy"}), "states.deleted", Duration::from_secs(5));
+    assert_eq!(del["frames"], json!([]));
+    let l = request(&mut a, json!({"type": "states.list"}), "states.list", Duration::from_secs(5));
+    let ids: Vec<&str> = l["states"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["empty-signed-out", "empty-list"], "by name");
+    assert!(!proj.path.join(".pyro-studio/states/no-items-copy.json").exists());
+    // A change on disk by someone else (git, an agent) is noticed and announced.
+    std::fs::remove_file(proj.path.join(".pyro-studio/states/empty-signed-out.json")).unwrap();
+    // (b's queue still holds the earlier changes: skip to the one without it.)
+    let t = Instant::now();
+    loop {
+        let ch = b.wait_text("states.changed", Duration::from_secs(10));
+        if ch["states"].as_array().unwrap().iter().all(|s| s["id"] != "empty-signed-out") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "a change on disk was never announced");
+    }
+    d.shutdown();
+}
+
+/// The next `kind` text, or the next error's message: a page that is still loading may refuse a question.
+fn answer(ws: &mut Ws, kind: &str) -> Result<Value, String> {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(10) {
+        match ws.next(Duration::from_millis(200)) {
+            Some(In::Text(v)) if v["type"] == kind => return Ok(v),
+            Some(In::Text(v)) if v["type"] == "error" => return Err(v["message"].as_str().unwrap_or("").to_string()),
+            Some(In::Bin(b)) => ws.ack(&b),
+            _ => {}
+        }
+    }
+    Err(format!("no {kind}"))
+}
+
+fn inspected_background(ws: &mut Ws, frame: u64) -> Result<String, String> {
+    ws.send(json!({"type": "layers", "frame": frame}));
+    let l = answer(ws, "layersList")?;
+    let path = l["layers"].as_array().unwrap().iter().find(|x| x["id"] == "a").ok_or("no #a yet")?["path"].clone();
+    ws.send(json!({"type": "inspect", "frame": frame, "node": path}));
+    let i = answer(ws, "inspected")?;
+    Ok(i["inspection"]["computed"].as_array().unwrap().iter().find(|c| c["name"] == "background-color").unwrap()["value"].as_str().unwrap().to_string())
+}
+
+/// Waits for the page's script to have coloured #a (it fetches first).
+fn settled_background(ws: &mut Ws, frame: u64, want: &str) -> String {
+    let t = Instant::now();
+    loop {
+        let bg = inspected_background(ws, frame);
+        if bg.as_deref() == Ok(want) || t.elapsed() > Duration::from_secs(30) {
+            return bg.unwrap_or_else(|e| format!("error: {e}"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_frame_shows_a_state_and_hover_select_inspect_and_edits_work_on_it() {
+    let Ok(pyro) = pyro_studio::states::server::find_pyro() else {
+        eprintln!("no pyro binary (cargo build --profile test-fast -p pyro, or PYRO_BIN): skipped");
+        return;
+    };
+    let (d, _dir, proj, url) = start_with_states(Some(pyro));
+    let mut a = connect(&d);
+    let mut b = connect(&d);
+    a.send(json!({"type": "project.open", "path": proj.path, "devUrl": url}));
+    a.wait_text("project", Duration::from_secs(3));
+    request(&mut a, json!({"type": "states.create", "name": "Empty list"}), "states.created", Duration::from_secs(5));
+    let mut st = request(&mut a, json!({"type": "states.get", "id": "empty-list"}), "states.state", Duration::from_secs(5))["state"].clone();
+    st["network"] = json!([{"match": {"method": "GET", "url": "/api/items"}, "respond": {"status": 200, "json": []}}]);
+    request(&mut a, json!({"type": "states.update", "state": st}), "states.updated", Duration::from_secs(5));
+
+    let live = open_frame(&mut a, &url, 400, 300, 1);
+    assert_eq!(settled_background(&mut a, live, "rgb(0, 255, 0)"), "rgb(0, 255, 0)", "the live page has items");
+    while b.next(Duration::from_millis(200)).is_some() {}
+
+    // Show the State in that frame: it is built (the fork server starts), forked, and replaces the live frame.
+    let shown = request(&mut a, json!({"type": "states.show", "frame": live, "state": "empty-list", "reqId": 7}), "states.shown", Duration::from_secs(120));
+    let sf = shown["frame"].as_u64().unwrap();
+    assert!(sf >= 1_000_000, "State frames have ids of their own: {shown}");
+    assert_eq!((shown["oldFrame"].as_u64(), shown["cssWidth"].as_u64(), shown["cssHeight"].as_u64()), (Some(live), Some(400), Some(300)));
+    let fc = b.wait_text("framesChanged", Duration::from_secs(10));
+    assert_eq!(fc["replaced"], json!([[live, sf]]));
+    let infos = fc["frameInfos"].as_array().unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!((infos[0]["frame"].as_u64(), infos[0]["state"].as_str(), infos[0]["keep"].as_bool()), (Some(sf), Some("empty-list"), Some(true)));
+    // Its pixels arrive like any frame's, to a client that subscribes.
+    a.wait_pixels(Duration::from_secs(30));
+    b.send(json!({"type": "subscribe", "frame": sf}));
+    b.wait_text("subscribed", Duration::from_secs(5));
+    assert_eq!(b.wait_pixels(Duration::from_secs(30)).0.frame as u64, sf);
+    let l = request(&mut a, json!({"type": "states.list"}), "states.list", Duration::from_secs(5));
+    assert_eq!(l["frames"], json!([{"frame": sf, "state": "empty-list"}]));
+    assert_eq!(l["statuses"][0]["phase"], "ready");
+    assert_eq!(l["server"]["phase"], "running");
+
+    // The State's mock took effect: the page shows no items.
+    assert_eq!(settled_background(&mut a, sf, "rgb(255, 0, 0)"), "rgb(255, 0, 0)", "the State answers /api/items with []");
+    // Hover, select and inspect on it.
+    a.send(json!({"type": "hitTest", "frame": sf, "x": 50, "y": 50}));
+    let hit = a.wait_text("hit", Duration::from_secs(10));
+    assert_eq!(hit["hit"]["id"], "a");
+    a.send(json!({"type": "select", "frame": sf, "x": 50.0, "y": 50.0}));
+    let sel = a.wait_text("selected", Duration::from_secs(10));
+    assert_eq!(sel["target"]["id"], "a");
+    assert_eq!(sel["rects"][sf.to_string()], json!([20.0, 20.0, 100.0, 60.0]));
+    // An edit previews on the State frame, undo takes it back.
+    a.send(json!({"type": "edit", "id": 21, "intents": [{"type": "set_style", "target": sel["target"], "property": "background-color", "value": "rgb(1, 2, 3)"}]}));
+    let done = a.wait_text("editDone", Duration::from_secs(20));
+    assert!(done["frames"].as_array().unwrap().iter().any(|f| f[0].as_u64() == Some(sf) && f[1].as_u64().unwrap_or(0) > 0), "{done}");
+    assert_eq!(settled_background(&mut a, sf, "rgb(1, 2, 3)"), "rgb(1, 2, 3)");
+    a.send(json!({"type": "undo", "id": 22}));
+    a.wait_text("undone", Duration::from_secs(20));
+    assert_eq!(settled_background(&mut a, sf, "rgb(255, 0, 0)"), "rgb(255, 0, 0)");
+    // Input reaches the page: a click is an interaction, and Reset to state works.
+    a.send(json!({"type": "input", "frame": sf, "kind": "down", "x": 50.0, "y": 50.0}));
+    a.send(json!({"type": "input", "frame": sf, "kind": "up", "x": 50.0, "y": 50.0}));
+    a.send(json!({"type": "states.reset", "frame": sf, "reqId": 30}));
+    assert_eq!(a.wait_text("states.resetDone", Duration::from_secs(60))["frame"].as_u64(), Some(sf));
+
+    // Back to the live page, then onto the State again.
+    let back = request(&mut a, json!({"type": "states.show", "frame": sf, "state": null}), "states.shown", Duration::from_secs(60));
+    let lf = back["frame"].as_u64().unwrap();
+    assert!(lf < 1_000_000 && back["state"].is_null(), "{back}");
+    assert_eq!(settled_background(&mut a, lf, "rgb(0, 255, 0)"), "rgb(0, 255, 0)");
+    let again = request(&mut a, json!({"type": "states.show", "frame": lf, "state": "empty-list"}), "states.shown", Duration::from_secs(120));
+    let sf2 = again["frame"].as_u64().unwrap();
+    // Deleting the State sends the frame back to the live page.
+    let del = request(&mut a, json!({"type": "states.delete", "id": "empty-list"}), "states.deleted", Duration::from_secs(10));
+    assert_eq!(del["frames"], json!([sf2]));
+    let t = Instant::now();
+    let infos = loop {
+        let fc = a.wait_text("framesChanged", Duration::from_secs(60));
+        let infos = fc["frameInfos"].clone();
+        if infos[0]["state"].is_null() || t.elapsed() > Duration::from_secs(60) {
+            break infos;
+        }
+    };
+    assert!(infos[0]["state"].is_null() && infos[0]["frame"].as_u64().unwrap() < 1_000_000, "{infos}");
+    // A State that does not exist is refused in plain words.
+    a.send(json!({"type": "states.show", "frame": infos[0]["frame"], "state": "gone"}));
+    assert!(a.wait_text_or_error("error").contains("no State"));
+    d.shutdown();
+}

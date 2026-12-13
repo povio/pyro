@@ -83,6 +83,46 @@ pub struct State {
     pub notes: String,
 }
 
+/// A State in a list: enough to draw a row and to know what it changes. `states_ffi::StateInfo`
+/// (Swift) and the daemon's `states.*` messages are both made from it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateSummary {
+    pub id: String,
+    pub name: String,
+    /// The State it is derived from.
+    pub base: Option<String>,
+    pub route: Option<String>,
+    /// How many mocks, storage entries, form values, steps ... this State itself holds (its differences).
+    pub mocks: u32,
+    pub storage_entries: u32,
+    pub has_auth: bool,
+    pub has_environment: bool,
+    pub form_values: u32,
+    pub forced_pseudo_states: u32,
+    pub steps: u32,
+    pub notes: String,
+}
+
+impl State {
+    pub fn summary(&self) -> StateSummary {
+        StateSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            base: self.base.clone(),
+            route: self.route.clone(),
+            mocks: self.network.len() as u32,
+            storage_entries: (self.storage.cookies.len() + self.storage.local_storage.len() + self.storage.session_storage.len()) as u32,
+            has_auth: self.auth.is_some(),
+            has_environment: self.environment != Default::default(),
+            form_values: self.ui.forms.len() as u32,
+            forced_pseudo_states: self.ui.pseudo.len() as u32,
+            steps: self.steps.len() as u32,
+            notes: self.notes.clone(),
+        }
+    }
+}
+
 /// Which requests a mock answers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

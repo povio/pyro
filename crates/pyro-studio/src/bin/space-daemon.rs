@@ -1,5 +1,5 @@
 //! `space-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
-//!   [--dev-token T] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL]`
+//!   [--dev-token T] [--pyro PATH] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL]`
 //! Serves Pyro Space's frames to a browser canvas over a loopback WebSocket.
 
 #[cfg(not(unix))]
@@ -30,6 +30,7 @@ fn main() {
             },
             "--dev-token" => cfg.token = Some(val("--dev-token")),
             "--allow-origin" => cfg.allow_origins.push(val("--allow-origin")),
+            "--pyro" => cfg.pyro = Some(val("--pyro").into()),
             "--project" => {
                 let p = val("--project").into();
                 cfg.project = Some((p, cfg.project.take().and_then(|x| x.1)));
