@@ -2479,9 +2479,13 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     } else if border_collapse == BorderCollapse::Collapse || cursor.origin_columns == 0 {
         cursor.num_columns
     } else {
-        cursor.origin_columns
+        cursor.origin_columns.max(cursor.num_columns.min(columns.len() as u16))
     };
-    if doc.nodes[table_root_node_id].is_anonymous() && cursor.num_columns == 0 {
+    if rows.is_empty() {
+        // CSS Tables 3 §3.1 step 3B: a table with 0 rows is empty and ignores table-column widths.
+        column_sizes.clear();
+        columns.clear();
+    } else if doc.nodes[table_root_node_id].is_anonymous() && cursor.num_columns == 0 {
         column_sizes.clear();
         columns.clear();
     }
