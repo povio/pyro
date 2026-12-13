@@ -2670,7 +2670,7 @@ impl JsClass for WorkerGlobalScope {
             "MIDIConnectionEvent",
             "ContentIndex",
         );
-        def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
+        def.promise_method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
         def.method("structuredClone", 1, |s, _g, args| crate::structured_clone::invoke_public(s, &args));
     }
 }
