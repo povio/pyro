@@ -609,7 +609,15 @@ fn plan_transition(
 /// them; `animationstart` before the rest), the later ones when it gets
 /// there, playing at `rate` (none while `held`). Iteration boundaries it
 /// passed without playing through fire nothing.
-fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted: bool, planned: &mut Vec<Planned>) {
+fn plan_animation(
+    t: &mut Timeline,
+    local: f64,
+    rate: f64,
+    held: bool,
+    scripted: bool,
+    timing: Option<(f64, f64, f64)>,
+    planned: &mut Vec<Planned>,
+) {
     t.last_local_ms = Some(local);
     t.canceled = false;
     t.epoch.set(false);
@@ -617,7 +625,7 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted:
     if !t.live.get() {
         return;
     }
-    let (delay, duration, iterations) = (t.delay_ms, t.duration_ms, t.iterations);
+    let (delay, duration, iterations) = timing.unwrap_or((t.delay_ms, t.duration_ms, t.iterations));
     let triggered = t.timing.as_ref().is_some_and(|x| x.trigger.is_some());
     let tracked = scripted || triggered;
     let moving = !held && rate > 0.0;
@@ -965,7 +973,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                             known.ended.set(false);
                         }
                         let (local, held) = (known.local_ms(now_ms), known.paused_at.is_some());
-                        plan_animation(&mut known, local, 1.0, held, false, &mut planned);
+                        plan_animation(&mut known, local, 1.0, held, false, None, &mut planned);
                     }
                 }
                 // A change of how it plays: paused holds its local time,
@@ -1016,7 +1024,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     scripted_changed |= scripted_ids.contains(&known.id);
                     if replan && !scripted_ids.contains(&known.id) {
                         let (local, held) = (known.local_ms(now_ms), known.paused_at.is_some());
-                        plan_animation(&mut known, local, 1.0, held, false, &mut planned);
+                        plan_animation(&mut known, local, 1.0, held, false, None, &mut planned);
                     }
                 }
                 animations.push(known);
@@ -1068,7 +1076,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
             // no time-based events.)
             if !timeline.driven {
                 // (A triggered one waits just before its start: no `animationstart` yet.)
-                plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, false, &mut planned);
+                plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, false, None, &mut planned);
             }
             animations.push(timeline);
         }
@@ -1293,9 +1301,13 @@ fn flush_script_events(page: &Rc<PageDom>) {
         return;
     }
     let cancels = std::mem::take(&mut *state.pending_script_cancels.borrow_mut());
+    let frame_cancels = std::mem::take(&mut *state.pending_frame_cancels.borrow_mut());
     let ids = std::mem::take(&mut *state.pending_script.borrow_mut());
-    if cancels.is_empty() && ids.is_empty() {
+    if cancels.is_empty() && frame_cancels.is_empty() && ids.is_empty() {
         return;
+    }
+    if !frame_cancels.is_empty() {
+        schedule(page, frame_cancels, false);
     }
     if !cancels.is_empty() {
         schedule(page, cancels, true);
@@ -1345,7 +1357,17 @@ fn flush_script_events(page: &Rc<PageDom>) {
                         _ => None,
                     };
                     if let Some(local) = local {
-                        plan_animation(t, local, rate, hold.is_some(), true, &mut planned);
+                        let effect_timing = state
+                            .scripted
+                            .try_borrow()
+                            .ok()
+                            .and_then(|s| {
+                                s.values().find(|e| e.css_id() == Some(id)).map(|e| {
+                                    let tm = e.effect_timing();
+                                    (tm.delay, tm.duration, tm.iterations)
+                                })
+                            });
+                        plan_animation(t, local, rate, hold.is_some(), true, effect_timing, &mut planned);
                     }
                 }
             }

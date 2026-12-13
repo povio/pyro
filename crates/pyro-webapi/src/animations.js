@@ -3759,17 +3759,21 @@
       a.startTime = null;
       a.holdTime = null;
       const savedProgress = a.unresolvedProgress;
+      const savedPlayState = a.unresolvedPlayState;
       a.unresolvedProgress = null;
-      if (previous === 'running' || previous === 'finished') {
+      a.unresolvedPlayState = null;
+      const effectivePrevious = previous !== 'idle' ? previous : (savedPlayState ?? previous);
+      if (effectivePrevious === 'running' || effectivePrevious === 'finished') {
         if (a.pending === null) a.ready = deferred();
         cancelPending(a);
         schedulePending(a, 'play');
-      } else if (previous === 'paused') {
+      } else if (effectivePrevious === 'paused') {
         const p = savedProgress !== null && savedProgress !== undefined ? savedProgress : progress;
         if (p !== null) a.holdTime = p * endOf(a);
       }
     } else if (progress !== null) {
       a.unresolvedProgress = next === null ? progress : null;
+      a.unresolvedPlayState = next === null ? previous : null;
       a.autoAlign = false;
       a.alignedStart = false;
       if (a.startTime !== null) a.holdTime = null;
@@ -3780,6 +3784,7 @@
       }
     } else {
       a.unresolvedProgress = null;
+      a.unresolvedPlayState = next === null && previous !== 'idle' ? previous : null;
     }
     track(a);
     updateFinished(a, false, false);
