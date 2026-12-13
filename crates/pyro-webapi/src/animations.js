@@ -1332,7 +1332,7 @@
         const activeAfter = Math.max(Math.min(t.delay + activeDuration(t), endTime(t)), 0);
         const tt = timelineTime(anim.timeline);
         const unclamped = tt !== null && anim.startTime !== null ? (tt - anim.startTime) * rate : localTime;
-        const atStart = state[0] <= 0;
+        const atStart = state[0] <= 0 || (rate === -1 && state[0] >= state[7]);
         const atEnd = state[0] >= state[7] && (unclamped === null || unclamped <= activeAfter + 1e-5);
         bounds = [atStart, atEnd];
       }

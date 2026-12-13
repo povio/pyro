@@ -295,7 +295,7 @@ fn scroll_bounds(page: &PageDom, r: &ScrollRef, s: &Scripted) -> (bool, bool) {
     let end = (s.timing.delay + active + s.timing.end_delay).max(0.0);
     let active_after = (s.timing.delay + active).min(end).max(0.0);
     let unclamped = scroll_time(page, r).and_then(|tt| Some((tt - s.start?) * s.rate));
-    let at_start = offset <= 0.0;
+    let at_start = offset <= 0.0 || (s.rate == -1.0 && offset >= scroll_max);
     let at_end = offset >= scroll_max && unclamped.is_none_or(|u| u <= active_after + 1e-5);
     (at_start, at_end)
 }
