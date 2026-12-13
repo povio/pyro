@@ -1012,7 +1012,9 @@ fn push_inside_marker(
     let inline_item = node
         .primary_styles()
         .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline)
-        || empty_after_marker;
+        || (empty_after_marker
+            && parley_style.line_break != parley::LineBreak::Anywhere
+            && parley_style.overflow_wrap != parley::OverflowWrap::Anywhere);
     let space = if inline_item { '\u{a0}' } else { ' ' };
     match marker {
         _ if combined.is_some() => {}
