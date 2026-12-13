@@ -1841,32 +1841,34 @@ impl FrameHost {
     }
     pub fn detach(self: &Rc<Self>, key: FrameKey) {
         self.invalidate_focus(key, true);
-        let Some(frame) = self.frame(key) else { return };
+        let Some((frame_id, owner, parent_id)) = self.with_frame(key, |f| (f.id.clone(), f.owner, f.parent.clone())) else {
+            return;
+        };
         let descendants: Vec<_> = self
             .children
             .borrow()
             .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame.id))
+            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame_id))
             .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
             .collect();
         for child in descendants {
             self.detach(child);
         }
         if let Some(id) = key.child {
-            if let Some(owner) = frame.owner {
+            if let Some(owner) = owner {
                 if let Ok(mut dom) = self.dom.try_borrow_mut() {
                     dom.set_frame_document(owner, None);
                 }
             }
             // The proxies stay valid for whoever holds them (they reach the removed frame's last
             // document or a shield); only the frame's list of them goes.
-            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame.id.0);
+            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame_id.0);
             self.window_proxies.borrow_mut().remove(&id);
             let removed = self.children.borrow_mut().remove(&id);
             if let Some(state) = removed {
                 self.retired.borrow_mut().push(state);
             }
-            if let Some(parent) = frame.parent.and_then(|id| self.key(&id)) {
+            if let Some(parent) = parent_id.and_then(|id| self.key(&id)) {
                 self.refresh_indices(parent);
             }
         }

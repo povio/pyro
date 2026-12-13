@@ -3240,6 +3240,15 @@ impl Browser {
         let loader_id = LoaderId(format!("{:032X}", self.next()));
         // Invalidate the previous fetch even for blank or failed navigation.
         self.cancel_pending_document(page);
+        if page.child.is_none()
+            && opts.url.starts_with("data:")
+            && opts.cdp_request_id.is_none()
+            && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
+        {
+            self.navigation_failed(page, &opts, loader_id.clone(), "Not allowed to navigate top frame to data URL".into());
+            self.close_blocked_popup(page);
+            return Ok(loader_id);
+        }
         let frame_id = self.doc(page).ok_or(JsError::Type("no such page".into()))?.main_frame.id.clone();
         self.emit(
             page.page,

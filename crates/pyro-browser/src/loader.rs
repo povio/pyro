@@ -4327,6 +4327,15 @@ impl Browser {
                             );
                         }
                     }
+                    Ok(resource)
+                        if page.child.is_none()
+                            && resource.url.starts_with("data:")
+                            && opts.cdp_request_id.is_none()
+                            && !matches!(opts.reason, crate::NavigationReason::AddressBar | crate::NavigationReason::History) =>
+                    {
+                        b.navigation_failed(page, &opts, loader_id, "Not allowed to navigate top frame to data URL".into());
+                        b.close_blocked_popup(page);
+                    }
                     Ok(resource) if b.coop_sandbox_blocks(page, &resource) => {
                         // HTML "enforce a response's cross-origin opener policy": a sandboxed
                         // top-level navigation whose response has a COOP is a network error.
@@ -4576,7 +4585,7 @@ impl Browser {
     /// A popup whose first navigation a sandboxed creator's COOP refused (`coop_sandbox_blocks`)
     /// is closed, as Chrome does: its opener reads `closed` and loses it, and the page closes.
     /// A popup that already has a document of its own stays, on the document it had.
-    fn close_blocked_popup(&mut self, page: FrameKey) {
+    pub(crate) fn close_blocked_popup(&mut self, page: FrameKey) {
         if page.child.is_some() || !self.doc(page).is_some_and(|d| d.nav.is_initial_blank()) {
             return;
         }
@@ -4769,7 +4778,10 @@ impl Browser {
         let failed_frame = page.child.is_some()
             && !error.contains("The service worker's response failed:")
             && (shows_error_document(&error) || error == "net::ERR_INVALID_URL");
-        if (new_window && shows_error_document(&error)) || failed_frame || blocked_frame {
+        if new_window && error == "net::ERR_UNSAFE_REDIRECT" && opts.cdp_request_id.is_none() {
+            self.navigation_failed(page, &opts, loader_id, error);
+            self.close_blocked_popup(page);
+        } else if (new_window && shows_error_document(&error)) || failed_frame || blocked_frame {
             self.commit_error_document(page, opts, loader_id, error, history);
         } else {
             self.navigation_failed(page, &opts, loader_id, error);

@@ -2737,12 +2737,15 @@ impl PageNav {
         let frame_id = self.frame_id.clone();
         self.sched.post(TaskSource::Navigation, move |b| {
             let Some(page) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
-            let Some(p) = b.doc(page) else { return };
-            // Only for the document that navigated.
-            if p.nav.state.borrow().doc_seq != document {
-                return;
-            }
-            if let Some(dom) = p.main_frame.page_dom.clone() {
+            let dom = {
+                let Some(p) = b.doc(page) else { return };
+                // Only for the document that navigated.
+                if p.nav.state.borrow().doc_seq != document {
+                    return;
+                }
+                p.main_frame.page_dom.clone()
+            };
+            if let Some(dom) = dom {
                 pyro_webapi::lifecycle::hashchange(&dom, &old_url, &new_url);
             }
         });
