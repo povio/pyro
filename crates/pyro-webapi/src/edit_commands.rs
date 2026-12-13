@@ -294,11 +294,7 @@ fn target(units: &[u16], pos: usize, forward: bool, gran: Gran) -> usize {
         }
         (Gran::Paragraph, false) => {
             let s = line_start(units, pos, true);
-            if s == pos && pos > 0 {
-                line_start(units, pos - 1, true)
-            } else {
-                s
-            }
+            if s > 0 { s - 1 } else { 0 }
         }
         (Gran::ParagraphBoundary, true) => line_end(units, pos, true),
         (Gran::ParagraphBoundary, false) => line_start(units, pos, true),
@@ -948,7 +944,11 @@ pub(crate) fn selection_modify(page: &Rc<PageDom>, alter: &str, direction: &str,
         page,
         scope,
         forward,
-        if gran == Gran::Paragraph { Gran::Line } else { gran },
+        if gran == Gran::Paragraph && anchor != focus {
+            Gran::Line
+        } else {
+            gran
+        },
         extend,
     ) {
         editing::set_selection(page, a, f);
