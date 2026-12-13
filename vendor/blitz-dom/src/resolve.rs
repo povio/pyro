@@ -75,6 +75,7 @@ impl BaseDocument {
             self.nodes.anchor_query_choices.lock().unwrap().clear();
             self.nodes.scroll_state_queries.lock().unwrap().clear();
         }
+        let mut needs_layout = false;
         if has_queries || self.has_queried_container_units() {
             // Style-only queries also call the size adapter, including on normal
             // containers. Inspect final styles now that traversal has released
@@ -91,7 +92,7 @@ impl BaseDocument {
                         })
                 })
             });
-            let needs_layout = {
+            let query_needs_layout = {
                 let queried = self.nodes.container_query_sizes.lock().unwrap();
                 !queried.is_empty()
                     && (geometry_dirty || queried.values().any(|entry| !entry.axes.width && !entry.axes.height))
@@ -102,11 +103,18 @@ impl BaseDocument {
             // pyro: as do scroll-state queries (their containers' scroll ranges follow layout).
             let follows_layout = !self.nodes.anchor_query_choices.lock().unwrap().is_empty()
                 || !self.nodes.scroll_state_queries.lock().unwrap().is_empty();
-            if needs_layout || (geometry_dirty && follows_layout) {
-                self.resolve(current_time_for_animations);
-            }
+            needs_layout = query_needs_layout || (geometry_dirty && follows_layout);
         } else {
             self.nodes.container_query_sizes.lock().unwrap().clear();
+        }
+        // pyro: classic scrollbar gutters shrink viewport units (`vw`, `vh`, `dvw`, ...), so
+        // style-only queries that use viewport units need layout to resolve root gutters.
+        if needs_layout
+            || (self.nodes.classic_scrollbars
+                && geometry_dirty
+                && self.stylist.device().used_viewport_size())
+        {
+            self.resolve(current_time_for_animations);
         }
     }
 
