@@ -1068,7 +1068,7 @@ static HTML_ONLY: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::syn
 /// zero-sized and never visible or clickable.
 static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sync::LazyLock::new(|| {
     blitz_dom::UserAgentStylesheet::parse(
-        r#"input[type="file" i] { box-sizing: border-box; width: 253px; min-height: 21px; }"#,
+        r#"input[type="file" i] { box-sizing: border-box; inline-size: 253px; min-block-size: 21px; }"#,
     )
 });
 /// HTML § 15.3.5 bidi UA rules for documents whose encoding is visual `ISO-8859-8`:
