@@ -264,7 +264,7 @@ fn components(color: &AbsoluteColor, space: Space) -> [f32; 4] {
     let in_gamut = [c.c0(), c.c1(), c.c2()]
         .into_iter()
         .all(|v| v.unwrap_or(0.0) >= 0.0 && v.unwrap_or(0.0) <= 1.0);
-    if !in_gamut {
+    if !in_gamut && !color.is_legacy_syntax() {
         c = color.gamut_map_binary_search(target);
     }
     let unit = |v: Option<f32>| v.unwrap_or(0.0).clamp(0.0, 1.0);
