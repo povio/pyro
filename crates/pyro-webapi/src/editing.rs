@@ -1259,9 +1259,12 @@ fn delete_range_with_merging_in(
                 let keep_end_item = !dom.contains(start_block, end_block).unwrap_or(false)
                     && start_emptied
                     && !end_emptied
-                    && local(dom, start_block) == "li"
-                    && local(dom, end_block) == "li"
-                    && list_depth(dom, host, end_block) > list_depth(dom, host, start_block);
+                    && ((local(dom, start_block) == "li"
+                        && local(dom, end_block) == "li"
+                        && list_depth(dom, host, end_block) > list_depth(dom, host, start_block))
+                        || (local(dom, start_block) == "dt"
+                            && matches!(local(dom, end_block).as_str(), "dd" | "li")
+                            && start_at_block_begin));
                 if keep_end_item {
                     if let Ok(Some(p)) = dom.parent(start_block) {
                         let _ = dom.remove_child(p, start_block);
