@@ -317,6 +317,10 @@ pub(super) fn prepare_paragraph_split(
     let before = usize::from(cut > left.len());
     let after = usize::from(end > left.len() + before);
     let begin = pyro_dom::dom::utf16_len(left);
+    if before == 0 && after == 1 && end - left.len() == 1 && right.starts_with('\u{a0}') {
+        dom.replace_data(node, begin, 2, "\u{a0} ").ok()?;
+        return Some(((node, begin), None));
+    }
     let count = (end - left.len()) as u32;
     let replacement = "\u{a0}".repeat(before + after);
     dom.replace_data(node, begin, count, &replacement).ok()?;
