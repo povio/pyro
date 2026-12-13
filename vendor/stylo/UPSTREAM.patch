@@ -803,8 +803,45 @@ diff -ruN a/color/mix.rs b/color/mix.rs
  }
 diff -ruN a/color/mod.rs b/color/mod.rs
 --- a/color/mod.rs	2026-11-11 19:55:57
-+++ b/color/mod.rs	2026-11-23 07:11:34
-@@ -636,11 +636,17 @@
++++ b/color/mod.rs	2026-12-13 18:26:11
+@@ -404,6 +404,17 @@
+         c3: impl Into<ComponentDetails>,
+         alpha: impl Into<ComponentDetails>,
+     ) -> Self {
++        Self::new_inner(color_space, c1, c2, c3, alpha, true)
++    }
++
++    fn new_inner(
++        color_space: ColorSpace,
++        c1: impl Into<ComponentDetails>,
++        c2: impl Into<ComponentDetails>,
++        c3: impl Into<ComponentDetails>,
++        alpha: impl Into<ComponentDetails>,
++        clamp_lightness: bool,
++    ) -> Self {
+         let mut flags = ColorFlags::empty();
+ 
+         macro_rules! cd {
+@@ -424,13 +435,14 @@
+ 
+         let alpha = cd!(alpha, ColorFlags::ALPHA_IS_NONE);
+ 
+-        // Lightness for Lab and Lch is clamped to [0..100].
+-        if matches!(color_space, ColorSpace::Lab | ColorSpace::Lch) {
++        // Lightness for Lab and Lch is clamped to [0..100] at parse/evaluation time,
++        // but color space conversions (e.g. color-mix / relative colors) preserve out-of-range L.
++        if clamp_lightness && matches!(color_space, ColorSpace::Lab | ColorSpace::Lch) {
+             components.0 = components.0.clamp(0.0, 100.0);
+         }
+ 
+-        // Lightness for Oklab and Oklch is clamped to [0..1].
+-        if matches!(color_space, ColorSpace::Oklab | ColorSpace::Oklch) {
++        // Lightness for Oklab and Oklch is clamped to [0..1] at parse/evaluation time.
++        if clamp_lightness && matches!(color_space, ColorSpace::Oklab | ColorSpace::Oklch) {
+             components.0 = components.0.clamp(0.0, 1.0);
+         }
+ 
+@@ -636,12 +648,18 @@
              ($c:expr) => {{ crate::values::normalize($c.unwrap_or(0.0)) }};
          }
  
@@ -814,16 +851,17 @@ diff -ruN a/color/mod.rs b/color/mod.rs
              missing_to_zero!(self.c1()),
              missing_to_zero!(self.c2()),
          );
-+
+ 
 +        match self.color_space {
 +            Lch if components.1 <= convert::LCH_CHROMA_EPSILON => components.1 = 0.0,
 +            Oklch if components.1 <= convert::OKLCH_CHROMA_EPSILON => components.1 = 0.0,
 +            _ => {},
 +        }
- 
++
          let result = match (self.color_space, color_space) {
              // We have simplified conversions that do not need to convert to XYZ
-@@ -650,9 +656,11 @@
+             // first. This improves performance, because it skips at least 2
+@@ -650,9 +668,11 @@
              (Srgb, Hwb) => convert::rgb_to_hwb(&components),
              (Hsl, Srgb) => convert::hsl_to_rgb(&components),
              (Hwb, Srgb) => convert::hwb_to_rgb(&components),
@@ -835,6 +873,21 @@ diff -ruN a/color/mod.rs b/color/mod.rs
 +                if color_space == Lch { convert::LCH_CHROMA_EPSILON } else { convert::OKLCH_CHROMA_EPSILON },
              ),
              (Lch, Lab) | (Oklch, Oklab) => convert::polar_to_orthogonal(&components),
+ 
+@@ -704,12 +724,13 @@
+             ($v:expr) => {{ if $v.is_nan() { None } else { Some($v) } }};
+         }
+ 
+-        Self::new(
++        Self::new_inner(
+             color_space,
+             nan_to_missing!(result.0),
+             nan_to_missing!(result.1),
+             nan_to_missing!(result.2),
+             self.alpha(),
++            false,
+         )
+     }
  
 diff -ruN a/color/parsing.rs b/color/parsing.rs
 --- a/color/parsing.rs	2026-11-11 19:55:57
@@ -3123,7 +3176,7 @@ diff -ruN a/parser.rs b/parser.rs
  }
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-12-09 05:04:31
++++ b/properties/cascade.rs	2026-12-13 18:26:11
 @@ -126,8 +126,25 @@
      // Per rule state.
      declarations: DeclarationImportanceIterator<'a>,
@@ -3324,7 +3377,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  LonghandIdSet::late_group()
              }
          },
-@@ -454,6 +552,25 @@
+@@ -454,6 +552,42 @@
      context.builder.build()
  }
  
@@ -3347,10 +3400,27 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +    out
 +}
 +
++std::thread_local! {
++    static FORCE_VISITED_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Returns true while ancestor links are temporarily treated as `:visited` for filter tainting.
++pub fn force_visited_links_active() -> bool {
++    FORCE_VISITED_LINKS.with(|c| c.get())
++}
++
++/// Runs `f` treating all links as `:visited` and ignoring cached ancestor styles.
++pub fn with_forced_visited_links<R>(f: impl FnOnce() -> R) -> R {
++    let prev = FORCE_VISITED_LINKS.with(|c| c.replace(true));
++    let out = f();
++    FORCE_VISITED_LINKS.with(|c| c.set(prev));
++    out
++}
++
  /// For ignored colors mode, we sometimes want to do something equivalent to
  /// "revert-or-initial", where we `revert` for a given origin, but then apply a
  /// given initial value if nothing in other origins did override it.
-@@ -471,11 +588,24 @@
+@@ -471,11 +605,24 @@
                  Appearance::Listbox | Appearance::Menulist
              )
          },
@@ -3376,7 +3446,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
  fn tweak_when_ignoring_colors(
      context: &computed::Context,
      longhand_id: LonghandId,
-@@ -495,12 +625,16 @@
+@@ -495,12 +642,16 @@
          return;
      }
  
@@ -3395,7 +3465,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          return;
      }
  
-@@ -542,10 +676,10 @@
+@@ -542,10 +693,10 @@
                  .push(PropertyDeclaration::BackgroundColor(color.into()))
          },
          PropertyDeclaration::Color(ref color) => {
@@ -3408,7 +3478,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              {
                  return;
              }
-@@ -558,6 +692,11 @@
+@@ -558,6 +709,11 @@
                  .get_color()
                  .alpha
                  == 0.0
@@ -3420,7 +3490,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              {
                  let color = context.builder.device.default_color();
                  declarations_to_apply_unless_overridden.push(PropertyDeclaration::Color(
-@@ -566,10 +705,13 @@
+@@ -566,10 +722,13 @@
              }
          },
          // We honor url background-images if backplating.
@@ -3436,7 +3506,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  && bkg
                      .0
                      .iter()
-@@ -578,6 +720,50 @@
+@@ -578,6 +737,50 @@
                  return;
              }
          },
@@ -3487,7 +3557,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          _ => {
              // We honor system colors more generally for all colors.
              //
-@@ -630,6 +816,7 @@
+@@ -630,6 +833,7 @@
  #[derive(Copy, Clone)]
  struct Declaration<'a> {
      decl: &'a PropertyDeclaration,
@@ -3495,7 +3565,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      priority: CascadePriority,
      next_index: DeclarationIndex,
  }
-@@ -639,6 +826,7 @@
+@@ -639,6 +843,7 @@
  pub(crate) struct Declarations<'a> {
      /// Whether we have any prioritary property. This is just a minor optimization.
      has_prioritary_properties: bool,
@@ -3503,7 +3573,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      /// A list of all the applicable longhand declarations.
      longhand_declarations: SmallVec<[Declaration<'a>; 64]>,
      /// The prioritary property position data.
-@@ -671,14 +859,19 @@
+@@ -671,14 +876,19 @@
      fn note_declaration(
          &mut self,
          decl: &'a PropertyDeclaration,
@@ -3523,7 +3593,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              priority,
              next_index: 0,
          });
-@@ -693,6 +886,21 @@
+@@ -693,6 +903,21 @@
      custom: PrecomputedHashMap<Name, (CascadePriority, RevertKind)>,
  }
  
@@ -3545,53 +3615,56 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
  #[derive(Default)]
  struct SeenSubstitutionFunctions<'a> {
      /// The boolean means whether the value may have references. If false, we don't need to bother
-@@ -709,27 +917,58 @@
+@@ -709,30 +934,61 @@
  }
  
  /// Only registered (typed) properties emit a non-custom edge, from their own value.
+-fn find_non_custom_references(
+-    registration: &PropertyDescriptors,
+-    value: &VariableValue,
 +fn find_syntax_non_custom_references(
 +    syntax: &crate::properties_and_values::syntax::Descriptor,
 +    references: &References,
-+    is_root_element: bool,
-+) -> ReferenceFlags {
-+    use crate::properties_and_values::syntax::data_type::DependentDataTypes;
-+
-+    let mut result = ReferenceFlags::empty();
-+    let dependent_types = syntax.dependent_types();
+     is_root_element: bool,
+ ) -> ReferenceFlags {
+     use crate::properties_and_values::syntax::data_type::DependentDataTypes;
+ 
+     let mut result = ReferenceFlags::empty();
+-    let Some(syntax) = registration.syntax.as_ref() else {
+-        return result;
+-    };
+     let dependent_types = syntax.dependent_types();
+-    let may_reference_length = dependent_types.intersects(DependentDataTypes::LENGTH);
 +    let may_reference_length = dependent_types.intersects(DependentDataTypes::LENGTH | DependentDataTypes::NUMERIC_MATH);
-+    if may_reference_length {
+     if may_reference_length {
+-        result |= value.references.non_custom_references(is_root_element);
 +        result |= references.non_custom_references(is_root_element);
 +        if references.flags.intersects(ReferenceFlags::VAR | ReferenceFlags::ATTR) || !references.refs.is_empty() {
 +            result |= ReferenceFlags::FONT_UNITS | ReferenceFlags::LH_UNITS;
 +        }
-+    }
+     }
 +    if dependent_types.intersects(DependentDataTypes::LENGTH) {
 +        result |= ReferenceFlags::ZOOM;
 +    }
-+    if dependent_types.intersects(DependentDataTypes::COLOR) {
+     if dependent_types.intersects(DependentDataTypes::COLOR) {
+-        // The value depends on the used color-scheme (e.g. a `<color>` property referencing
+-        // `light-dark()` or a system color).
+-        result |= ReferenceFlags::COLOR_SCHEME;
 +        // The value depends on the used color-scheme / accent-color (e.g. a registered `<color>`
 +        // property referencing `light-dark()` or a system color).
 +        result |= ReferenceFlags::COLOR_SCHEME | ReferenceFlags::ACCENT_COLOR;
-+    }
-+    result
-+}
-+
- fn find_non_custom_references(
-     registration: &PropertyDescriptors,
-     value: &VariableValue,
-     is_root_element: bool,
- ) -> ReferenceFlags {
--    use crate::properties_and_values::syntax::data_type::DependentDataTypes;
--
--    let mut result = ReferenceFlags::empty();
-     let Some(syntax) = registration.syntax.as_ref() else {
--        return result;
+     }
+     result
+ }
+ 
++fn find_non_custom_references(
++    registration: &PropertyDescriptors,
++    value: &VariableValue,
++    is_root_element: bool,
++) -> ReferenceFlags {
++    let Some(syntax) = registration.syntax.as_ref() else {
 +        return ReferenceFlags::empty();
-     };
--    let dependent_types = syntax.dependent_types();
--    let may_reference_length = dependent_types.intersects(DependentDataTypes::LENGTH);
--    if may_reference_length {
--        result |= value.references.non_custom_references(is_root_element);
++    };
 +    find_syntax_non_custom_references(syntax, &value.references, is_root_element)
 +}
 +
@@ -3608,16 +3681,14 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +        if let Some(v) = val {
 +            result |= find_syntax_non_custom_references(&param.syntax, &v.references, is_root_element);
 +        }
-     }
--    if dependent_types.intersects(DependentDataTypes::COLOR) {
--        // The value depends on the used color-scheme (e.g. a `<color>` property referencing
--        // `light-dark()` or a system color).
--        result |= ReferenceFlags::COLOR_SCHEME;
--    }
-     result
- }
- 
-@@ -772,7 +1011,7 @@
++    }
++    result
++}
++
+ /// Resolves the custom properties for a single `@keyframes` keyframe, layered on top of the base
+ /// style's already-computed custom properties.
+ ///
+@@ -772,7 +1028,7 @@
          priority: CascadePriority,
      ) {
          self.cascade
@@ -3626,7 +3697,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      /// Resolves the cascaded custom properties into `context.builder.substitution_functions`.
-@@ -793,6 +1032,7 @@
+@@ -793,6 +1049,7 @@
  pub(crate) struct Cascade<'a> {
      first_line_reparenting: FirstLineReparenting<'a>,
      stylist: &'a Stylist,
@@ -3634,7 +3705,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      ignore_colors: bool,
      seen: SeenSet<'a>,
      reverted: RevertedSet,
-@@ -802,6 +1042,40 @@
+@@ -802,6 +1059,40 @@
      references_from_non_custom_properties: NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
      /// Set of prioritary properties that have already been applied.
      ensured_prioritary: PrioritaryPropertyIdSet,
@@ -3675,7 +3746,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
  }
  
  impl<'a> Cascade<'a> {
-@@ -809,10 +1083,12 @@
+@@ -809,10 +1100,12 @@
          first_line_reparenting: FirstLineReparenting<'a>,
          stylist: &'a Stylist,
          ignore_colors: bool,
@@ -3688,7 +3759,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              ignore_colors,
              seen: Default::default(),
              author_or_user_specified: Default::default(),
-@@ -821,6 +1097,12 @@
+@@ -821,6 +1114,12 @@
              may_have_custom_property_cycles: false,
              ensured_prioritary: PrioritaryPropertyIdSet::default(),
              references_from_non_custom_properties: Default::default(),
@@ -3701,7 +3772,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -830,6 +1112,7 @@
+@@ -830,6 +1129,7 @@
          Self {
              first_line_reparenting: FirstLineReparenting::No,
              stylist,
@@ -3709,7 +3780,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              ignore_colors: false,
              seen: Default::default(),
              author_or_user_specified: Default::default(),
-@@ -838,9 +1121,38 @@
+@@ -838,9 +1138,38 @@
              may_have_custom_property_cycles: false,
              ensured_prioritary: PrioritaryPropertyIdSet::default(),
              references_from_non_custom_properties: Default::default(),
@@ -3748,7 +3819,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      fn substitute_variables_if_needed<'cache, 'decl>(
          &self,
          context: &mut computed::Context,
-@@ -875,14 +1187,20 @@
+@@ -875,14 +1204,20 @@
              context.builder.stylist.is_some(),
              "Need a Stylist to substitute variables!"
          );
@@ -3771,7 +3842,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      fn apply_one_prioritary_property(
-@@ -909,6 +1227,7 @@
+@@ -909,6 +1244,7 @@
                  context,
                  longhand_id,
                  decl.decl,
@@ -3779,7 +3850,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  decl.priority,
                  cache,
                  attr_provider,
-@@ -947,6 +1266,16 @@
+@@ -947,6 +1283,16 @@
                      context
                          .included_cascade_flags
                          .insert(RuleCascadeFlags::APPEARANCE_BASE);
@@ -3796,7 +3867,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              WritingMode | Direction | TextOrientation => {
-@@ -976,7 +1305,6 @@
+@@ -976,7 +1322,6 @@
              },
              FontSize => {
                  if self.seen.longhands.contains(LonghandId::MathDepth) {
@@ -3804,7 +3875,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      Self::recompute_math_font_size_if_needed(context);
                  }
                  if self.seen.longhands.contains(LonghandId::XLang)
-@@ -1000,7 +1328,7 @@
+@@ -1000,7 +1345,7 @@
                      context.builder.get_inherited_ui().color_scheme_bits();
              },
              MozDefaultAppearance | MathDepth | FontWeight | FontWidth | FontStyle
@@ -3813,7 +3884,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -1033,6 +1361,7 @@
+@@ -1033,6 +1378,7 @@
                  context,
                  longhand_id,
                  declaration.decl,
@@ -3821,7 +3892,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  declaration.priority,
                  shorthand_cache,
                  attribute_tracker,
-@@ -1054,6 +1383,22 @@
+@@ -1054,6 +1400,22 @@
          if !context.builder.effective_zoom_for_inheritance.is_one() {
              self.recompute_zoom_dependent_inherited_lengths(context);
          }
@@ -3844,7 +3915,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      #[cold]
-@@ -1075,12 +1420,26 @@
+@@ -1075,12 +1437,26 @@
          context: &mut computed::Context,
          longhand_id: LonghandId,
          declaration: &PropertyDeclaration,
@@ -3871,7 +3942,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              return;
          }
  
-@@ -1096,8 +1455,28 @@
+@@ -1096,8 +1472,28 @@
              return;
          }
  
@@ -3902,7 +3973,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
  
          // When document colors are disabled, do special handling of
          // properties that are marked as ignored in that mode.
-@@ -1112,16 +1491,31 @@
+@@ -1112,16 +1508,31 @@
              );
          }
          let can_skip_apply = match declaration.get_css_wide_keyword() {
@@ -3943,7 +4014,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
  
                  let inherited = longhand_id.inherited();
-@@ -1140,7 +1534,10 @@
+@@ -1140,7 +1551,10 @@
          };
  
          self.seen.longhands.insert(longhand_id);
@@ -3955,7 +4026,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              self.author_or_user_specified.insert(longhand_id);
          }
  
-@@ -1153,6 +1550,31 @@
+@@ -1153,6 +1567,31 @@
              context.scope = cascade_level;
              unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
              context.scope = old_scope;
@@ -3987,10 +4058,12 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          }
      }
  
-@@ -1506,6 +1928,43 @@
+@@ -1504,6 +1943,43 @@
+             return;
+         }
          builder.mutate_font().set_font_size(new_size);
-     }
- 
++    }
++
 +    /// pyro: `font-size: math` for servo (MathML Core § 3.1.2): the parent's size scaled by the
 +    /// change of `math-depth`, by the first available font's MATH script scale-downs or else
 +    /// 0.71 a level (no `script-min-size` clamping, as Blink).
@@ -4026,12 +4099,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            keyword_info: context.builder.get_font().slow_clone_font_size().keyword_info,
 +        };
 +        context.builder.mutate_font().set_font_size(size);
-+    }
-+
+     }
+ 
      /// Special handling of font-size: math (used for MathML).
-     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
-     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
-@@ -1667,6 +2126,17 @@
+@@ -1667,6 +2143,17 @@
      /// becomes resolvable, `substitute_all` applies the prioritary property it needs (via
      /// `ensure_prioritary_property`) so it computes against the right value. Any prioritary
      /// property not triggered that way is applied at the end.
@@ -4049,7 +4120,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      fn apply_custom_and_prioritary_properties(
          &mut self,
          context: &mut computed::Context,
-@@ -1674,11 +2144,28 @@
+@@ -1674,11 +2161,28 @@
          shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
          attribute_tracker: &mut AttributeTracker,
      ) {
@@ -4081,7 +4152,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  &seen,
                  &references,
                  stylist,
-@@ -1688,7 +2175,30 @@
+@@ -1688,7 +2192,30 @@
                  shorthand_cache,
                  attribute_tracker,
              );
@@ -4112,7 +4183,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          // Apply any prioritary property that wasn't applied while resolving custom properties.
          if decls.has_prioritary_properties {
              for id in PrioritaryPropertyId::each() {
-@@ -1701,6 +2211,20 @@
+@@ -1701,6 +2228,20 @@
                  );
              }
          }
@@ -4133,7 +4204,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          self.finish_cascade_custom_properties(context);
      }
  
-@@ -1724,6 +2248,18 @@
+@@ -1724,6 +2265,18 @@
              }
          }
          self.apply_one_prioritary_property(context, decls, cache, id, attribute_tracker);
@@ -4152,7 +4223,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      /// Cascade a given custom property declaration.
-@@ -1731,6 +2267,7 @@
+@@ -1731,6 +2284,7 @@
          &mut self,
          context: &mut computed::Context,
          declaration: &'a CustomDeclaration,
@@ -4160,7 +4231,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          priority: CascadePriority,
      ) {
          let CustomDeclaration {
-@@ -1749,7 +2286,15 @@
+@@ -1749,7 +2303,15 @@
          }
  
          let entry = match self.seen.custom.var.entry(name) {
@@ -4177,7 +4248,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              Entry::Vacant(v) => v,
          };
  
-@@ -1785,6 +2330,13 @@
+@@ -1785,6 +2347,13 @@
              CustomDeclarationValue::CSSWideKeyword(..) => false,
          };
          self.may_have_custom_property_cycles |= has_references;
@@ -4191,7 +4262,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          entry.insert(has_references);
  
          match value {
-@@ -1793,7 +2345,18 @@
+@@ -1793,7 +2362,18 @@
                      // If the variable value has no references to other properties, perform
                      // substitution here instead of forcing a full traversal in `substitute_all`
                      // afterwards.
@@ -4211,7 +4282,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          name,
                          SubstitutionFunctionKind::Var,
                          unparsed_value,
-@@ -1801,7 +2364,13 @@
+@@ -1801,7 +2381,13 @@
                          context,
                          // We just checked there are no attr dependencies.
                          &mut AttributeTracker::new_dummy(),
@@ -4226,7 +4297,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      return;
                  }
                  let value = ComputedRegisteredValue::universal(Arc::clone(unparsed_value));
-@@ -1811,6 +2380,14 @@
+@@ -1811,6 +2397,14 @@
                      .insert_var(registration, name, value);
              },
              CustomDeclarationValue::Parsed(parsed_value) => {
@@ -4241,7 +4312,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let value = parsed_value.to_computed_value(context);
                  context
                      .builder
-@@ -1819,10 +2396,17 @@
+@@ -1819,10 +2413,17 @@
              },
              CustomDeclarationValue::CSSWideKeyword(keyword) => match keyword.revert_kind() {
                  Some(revert_kind) => {
@@ -4263,7 +4334,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  },
                  None => match keyword {
                      CSSWideKeyword::Initial => {
-@@ -1870,7 +2454,7 @@
+@@ -1870,7 +2471,7 @@
          decl: &PropertyDeclaration,
      ) -> bool {
          if let PropertyDeclaration::WithVariables(v) = decl {
@@ -4272,7 +4343,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  || v.value
                      .variable_value
                      .references
-@@ -1923,6 +2507,8 @@
+@@ -1923,6 +2524,8 @@
              LonghandId::FontSize => ReferenceFlags::FONT_UNITS,
              LonghandId::LineHeight => ReferenceFlags::LH_UNITS | ReferenceFlags::FONT_UNITS,
              LonghandId::ColorScheme => ReferenceFlags::COLOR_SCHEME,
@@ -4281,7 +4352,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              _ => return,
          };
  
-@@ -2087,7 +2673,7 @@
+@@ -2087,7 +2690,7 @@
      decls: &Declarations,
      shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
      attr_tracker: &mut AttributeTracker,
@@ -4290,7 +4361,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // The cycle dependencies removal in this function is a variant
      // of Tarjan's algorithm. It is mostly based on the pseudo-code
      // listed in
-@@ -2135,6 +2721,7 @@
+@@ -2135,6 +2738,7 @@
          /// Number of variables visited. This is used as the order index
          /// when we visit a new unresolved variable.
          count: usize,
@@ -4298,7 +4369,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          /// The map from a substitution function name to its order index.
          index_map: OrderIndexMap,
          /// Mapping from a non-custom dependency to its order index.
-@@ -2160,6 +2747,8 @@
+@@ -2160,6 +2764,8 @@
          cache: &'a mut ShorthandsWithPropertyReferencesCache,
          /// Tracks and resolves attributes queried by `attr()`.
          attribute_tracker: &'a mut AttributeTracker<'e>,
@@ -4307,7 +4378,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      }
  
      impl<'a, 'b: 'a, 'c, 'd, 'e> Context<'a, 'b, 'c, 'd, 'e> {
-@@ -2254,6 +2843,7 @@
+@@ -2254,6 +2860,7 @@
          lowlink: &mut usize,
          self_ref: &mut bool,
          non_custom_references: &mut ReferenceFlags,
@@ -4315,7 +4386,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      ) {
          macro_rules! check_declaration_value_cycle {
              ($arg:expr) => {{
-@@ -2270,6 +2860,7 @@
+@@ -2270,6 +2877,7 @@
                      &mut arg_lowlink,
                      &mut arg_self_ref,
                      non_custom_references,
@@ -4323,7 +4394,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  );
                  *lowlink = cmp::min(*lowlink, arg_lowlink);
                  *self_ref |= arg_self_ref;
-@@ -2278,20 +2869,101 @@
+@@ -2278,20 +2886,101 @@
          }
  
          // FIXME: Maybe avoid visiting the same var twice if not needed?
@@ -4430,7 +4501,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  env_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2313,21 +2985,20 @@
+@@ -2313,21 +3002,20 @@
                              })
                              .is_some();
                          if !present && let Some(ref fallback) = env_fn.fallback {
@@ -4457,7 +4528,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                      .value
                                      .map(|arg| Cow::Owned(arg.into_owned()))
                              },
-@@ -2336,7 +3007,7 @@
+@@ -2336,7 +3024,7 @@
                          };
                          let Some(arg) = arg else {
                              if let Some(ref fallback) = attr_fn.fallback {
@@ -4466,7 +4537,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                              }
                              continue;
                          };
-@@ -2359,14 +3030,16 @@
+@@ -2359,14 +3047,16 @@
                              attr_fn.fallback.as_ref(),
                          )
                      },
@@ -4484,7 +4555,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  var_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2377,10 +3050,21 @@
+@@ -2377,10 +3067,21 @@
                          };
                          let Some(name) = name else {
                              if let Some(ref fallback) = var_fn.fallback {
@@ -4507,7 +4578,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                      },
                  };
-@@ -2420,7 +3104,7 @@
+@@ -2420,7 +3121,7 @@
                  }
  
                  if !primary_valid && let Some(fallback) = fallback {
@@ -4516,7 +4587,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              }
          }
-@@ -2485,6 +3169,8 @@
+@@ -2485,6 +3186,8 @@
          // of the match so we can create the corresponding nodes once we've pushed this variable.
          let mut value_non_custom_refs = ReferenceFlags::empty();
          let mut registered = false;
@@ -4525,7 +4596,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          let value = match var {
              VarType::Custom(ref name) | VarType::Attr(ref name) => {
                  let map = &context.computed_context.builder.substitution_functions;
-@@ -2505,7 +3191,21 @@
+@@ -2505,7 +3208,21 @@
                  };
                  let is_root = context.computed_context.is_root_element();
                  value_non_custom_refs = find_non_custom_references(registration, value, is_root);
@@ -4547,7 +4618,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let has_dependency = value
                      .references
                      .flags
-@@ -2523,6 +3223,22 @@
+@@ -2523,6 +3240,22 @@
                          // turned out not to. Note that if this was already computed we would've
                          // bailed out in the as_universal() check.
                          let value = value.clone();
@@ -4570,7 +4641,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          substitute_references_if_needed_and_apply(
                              name,
                              kind,
-@@ -2531,6 +3247,10 @@
+@@ -2531,6 +3264,10 @@
                              context.computed_context,
                              context.attribute_tracker,
                          );
@@ -4581,7 +4652,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      }
                      return None;
                  }
-@@ -2588,12 +3308,16 @@
+@@ -2588,12 +3325,16 @@
                  &mut lowlink,
                  &mut self_ref,
                  &mut value_non_custom_refs,
@@ -4599,7 +4670,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  value_non_custom_refs.for_each_non_custom(is_root, |r| {
                      visit_link(
                          VarType::NonCustom(r),
-@@ -2618,6 +3342,15 @@
+@@ -2618,6 +3359,15 @@
              if non_custom == SingleNonCustomReference::LhUnits {
                  visit_link(
                      VarType::NonCustom(SingleNonCustomReference::FontUnits),
@@ -4615,7 +4686,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      index,
                      references_from_non_custom_properties,
                      context,
-@@ -2652,6 +3385,7 @@
+@@ -2652,6 +3402,7 @@
                          &mut lowlink,
                          &mut self_ref,
                          &mut Default::default(),
@@ -4623,7 +4694,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      );
                  }
              }
-@@ -2709,14 +3443,41 @@
+@@ -2709,14 +3460,41 @@
                      };
                      // We know we're not in a loop now, perform substitution.
                      // TODO(emilio): Merge with the cycle detection loop instead?
@@ -4667,7 +4738,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              VarType::NonCustom(non_custom) => {
-@@ -2729,6 +3490,7 @@
+@@ -2729,6 +3507,7 @@
  
      let mut context = Context {
          count: 0,
@@ -4675,7 +4746,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          index_map: OrderIndexMap::default(),
          non_custom_index_map: NonCustomReferenceMap::default(),
          stack: SmallVec::new(),
-@@ -2739,6 +3501,7 @@
+@@ -2739,6 +3518,7 @@
          decls,
          cache: &mut *shorthand_cache,
          attribute_tracker: attr_tracker,
@@ -4683,7 +4754,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      };
      let mut first = true;
      let mut reset = |context: &mut Context| {
-@@ -2747,6 +3510,50 @@
+@@ -2747,6 +3527,50 @@
          }
          first = false;
      };
@@ -4734,7 +4805,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // Note that `seen` doesn't contain names inherited from our parent, but
      // those can't have variable references (since we inherit the computed
      // variables) so we don't want to spend cycles traversing them anyway.
-@@ -2782,6 +3589,50 @@
+@@ -2782,6 +3606,50 @@
              &mut lowlink,
              &mut self_ref,
              &mut Default::default(),
@@ -4805,7 +4876,7 @@ diff -ruN a/properties/computed_value_flags.rs b/properties/computed_value_flags
  
 diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknown_properties.py
 --- a/properties/counted_unknown_properties.py	2026-11-11 19:55:57
-+++ b/properties/counted_unknown_properties.py	2026-12-08 12:17:14
++++ b/properties/counted_unknown_properties.py	2026-12-13 18:26:11
 @@ -3,12 +3,7 @@
  # file, You can obtain one at http://mozilla.org/MPL/2.0/.
  
@@ -4819,7 +4890,15 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-user-modify",
      "-webkit-margin-before",
      "-webkit-margin-after",
-@@ -26,7 +21,6 @@
+@@ -18,7 +13,6 @@
+     "-webkit-margin-end",
+     "-webkit-box-reflect",
+     "-webkit-print-color-adjust",
+-    "-webkit-mask-box-image",
+     "-webkit-line-break",
+     "-webkit-writing-mode",
+     "-webkit-hyphenate-character",
+@@ -26,7 +20,6 @@
      "background-repeat-x",
      "-webkit-padding-end",
      "background-repeat-y",
@@ -4827,7 +4906,19 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-margin-top-collapse",
      "-webkit-rtl-ordering",
      "-webkit-padding-before",
-@@ -86,7 +80,6 @@
+@@ -45,11 +38,6 @@
+     "-webkit-text-combine",
+     "-webkit-text-emphasis-style",
+     "-webkit-text-emphasis",
+-    "-webkit-mask-box-image-width",
+-    "-webkit-mask-box-image-source",
+-    "-webkit-mask-box-image-outset",
+-    "-webkit-mask-box-image-slice",
+-    "-webkit-mask-box-image-repeat",
+     "-webkit-margin-after-collapse",
+     "-webkit-border-before-color",
+     "-webkit-border-before-width",
+@@ -86,7 +74,6 @@
      "-webkit-mask-repeat-y",
      "user-zoom",
      "min-zoom",
@@ -4837,7 +4928,7 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-12-09 05:55:26
++++ b/properties/data.py	2026-12-13 18:26:11
 @@ -88,6 +88,8 @@
      # It depends on forced-color-adjust because it's one of the
      # "ignored_when_colors_disabled" properties.
@@ -4860,15 +4951,17 @@ diff -ruN a/properties/data.py b/properties/data.py
      "caret-color",
      "background-color",
      "border-top-color",
-@@ -150,6 +156,7 @@
+@@ -150,6 +156,9 @@
      "border-block-end-color",
      "border-inline-start-color",
      "outline-color",
 +    "box-shadow-color",
++    "flood-color",
++    "lighting-color",
      "color",
  ])
  
-@@ -186,7 +193,7 @@
+@@ -186,7 +195,7 @@
  
  def to_rust_ident(name):
      name = name.replace("-", "_")
@@ -4877,7 +4970,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          name += "_"
      return name
  
-@@ -248,6 +255,21 @@
+@@ -248,6 +257,21 @@
      return name.replace(logical, physical).replace("inset-", "")
  
  
@@ -4899,7 +4992,7 @@ diff -ruN a/properties/data.py b/properties/data.py
  class Property(object):
      def __init__(
          self,
-@@ -271,6 +293,8 @@
+@@ -271,6 +295,8 @@
          self.gecko_pref = gecko_pref
          self.idl_method = idl_method(name, self.camel_case)
          self.rule_types_allowed = rule_values_from_arg(rule_types_allowed)
@@ -4908,7 +5001,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          # For enabled_in, the setup is as follows:
          # It needs to be one of the four values: ["", "ua", "chrome", "content"]
          #  * "chrome" implies "ua", and implies that they're explicitly
-@@ -342,9 +366,19 @@
+@@ -342,9 +368,19 @@
          allow_quirks=False,
          ignored_when_colors_disabled=False,
          vector=None,
@@ -4929,7 +5022,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          Property.__init__(
              self,
              name=name,
-@@ -502,15 +536,51 @@
+@@ -502,15 +538,51 @@
              ty = "Box<{}>".format(ty)
          return ty
  
@@ -4982,7 +5075,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              "FontSize",
              "Inset",
              "Length",
-@@ -533,6 +603,7 @@
+@@ -533,6 +605,7 @@
              "SimpleShadow",
              "Size",
              "SVGLength",
@@ -4990,7 +5083,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              "SVGStrokeDashArray",
              "SVGWidth",
              "TextDecorationLength",
-@@ -554,6 +625,10 @@
+@@ -554,6 +627,10 @@
          if self.predefined_type:
              return self.predefined_type in {
                  "BackgroundOrigin",
@@ -5001,7 +5094,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "WhiteSpaceCollapse",
                  "FontVariantCaps",
                  "FontVariantPosition",
-@@ -583,6 +658,7 @@
+@@ -583,6 +660,7 @@
                  "MaskType",
                  "ObjectFit",
                  "BoxSizing",
@@ -5009,7 +5102,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "FlexDirection",
                  "ListStylePosition",
                  "TextWrapStyle",
-@@ -591,6 +667,7 @@
+@@ -591,6 +669,7 @@
                  "TextRendering",
                  "TextCombineUpright",
                  "RubyAlign",
@@ -5017,7 +5110,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextSizeAdjust",
                  "Hyphens",
                  "EmptyCells",
-@@ -600,16 +677,28 @@
+@@ -600,16 +679,28 @@
                  "ShapeRendering",
                  "TextAnchor",
                  "ImageOrientation",
@@ -5046,7 +5139,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TopLayer",
                  "FloatEdge",
                  "ImageLayerAttachment",
-@@ -628,6 +717,8 @@
+@@ -628,6 +719,8 @@
                  "BorderStyle",
                  "table::CaptionSide",
                  "Clear",
@@ -5055,7 +5148,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "Contain",
                  "ContentVisibility",
                  "ContainerType",
-@@ -643,7 +734,10 @@
+@@ -643,7 +736,10 @@
                  "FontVariantLigatures",
                  "FontVariantNumeric",
                  "GridAutoFlow",
@@ -5066,7 +5159,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "ImageRendering",
                  "Inert",
                  "Interactivity",
-@@ -670,6 +764,8 @@
+@@ -670,6 +766,8 @@
                  "OverscrollBehavior",
                  "PageOrientation",
                  "PointerEvents",
@@ -5075,7 +5168,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "PositionTryOrder",
                  "PositionVisibility",
                  "PrintColorAdjust",
-@@ -681,11 +777,21 @@
+@@ -681,11 +779,21 @@
                  "ScrollSnapAlign",
                  "ScrollSnapAxis",
                  "ScrollSnapStop",
@@ -5097,7 +5190,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextBoxEdge",
                  "TextBoxTrim",
                  "TextDecorationLine",
-@@ -1159,7 +1265,6 @@
+@@ -1159,7 +1267,6 @@
  
      props.remove("overflow-wrap")
      props.remove("text-align")
@@ -5105,7 +5198,7 @@ diff -ruN a/properties/data.py b/properties/data.py
      props.remove("white-space-collapse")
      props.remove("text-wrap-mode")
      props.remove("word-break")
-@@ -1226,10 +1331,12 @@
+@@ -1226,10 +1333,12 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -5118,7 +5211,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              ]
              + PropertyRestrictions.shorthand(data, "padding")
              + PropertyRestrictions.shorthand(data, "margin")
-@@ -1238,6 +1345,7 @@
+@@ -1238,6 +1347,7 @@
              + PropertyRestrictions.spec(data, "css-text")
              + PropertyRestrictions.spec(data, "css-shapes")
              + PropertyRestrictions.spec(data, "css-text-decor")
@@ -5126,7 +5219,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          )
          props = props.union(PropertyRestrictions.svg_text_properties())
          props = props.union(PropertyRestrictions.webkit_text_properties())
-@@ -1261,15 +1369,18 @@
+@@ -1261,15 +1371,18 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -5145,7 +5238,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          )
          props = props.union(PropertyRestrictions.svg_text_properties())
          props = props.union(PropertyRestrictions.webkit_text_properties())
-@@ -1323,8 +1434,17 @@
+@@ -1323,8 +1436,17 @@
                  "cursor",
                  "direction",
                  "hyphens",
@@ -6185,11 +6278,13 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-12-09 05:51:23
-@@ -105,6 +105,63 @@
++++ b/properties/longhands.toml	2026-12-13 18:26:11
+@@ -103,8 +103,65 @@
+ gecko_pref = "layout.css.line-clamp.enabled"
+ gecko_ffi_name = "mWebkitLineClamp"
  spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
- affects = "layout"
- 
++affects = "layout"
++
 +[continue]
 +type = "Continue"
 +initial = "computed::Continue::Normal"
@@ -6229,8 +6324,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "box"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-rhythm/#block-step-insert"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[block-step-align]
 +type = "BlockStepAlign"
 +initial = "computed::BlockStepAlign::Auto"
@@ -6284,10 +6379,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = ""
  
  [animation-fill-mode]
-@@ -316,6 +373,18 @@
+@@ -314,6 +371,18 @@
+ animation_type = "none"
+ extra_prefixes = ["moz:layout.css.prefixes.animations", "webkit"]
  spec = "https://drafts.csswg.org/css-transitions/#propdef-animation-timing-function"
- affects = ""
- 
++affects = ""
++
 +[animation-trigger]
 +type = "AnimationTrigger"
 +initial = "computed::AnimationTrigger::none()"
@@ -6298,11 +6395,9 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_pref = "layout.css.scroll-driven-animations.enabled"
 +spec = "https://drafts.csswg.org/css-animations-2/#animation-trigger"
 +rule_types_allowed = ["style"]
-+affects = ""
-+
+ affects = ""
+ 
  [appearance]
- type = "Appearance"
- initial = "computed::Appearance::None"
 @@ -325,7 +394,9 @@
  spec = "https://drafts.csswg.org/css-ui-4/#propdef-appearance"
  animation_type = "discrete"
@@ -6378,15 +6473,15 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-break/#propdef-break-before"
  animation_type = "discrete"
  affects = "layout"
-@@ -491,11 +604,28 @@
+@@ -491,9 +604,26 @@
  type = "BreakWithin"
  initial = "computed::BreakWithin::Auto"
  struct = "box"
 -engine = "gecko"
  spec = "https://drafts.csswg.org/css-break/#propdef-break-inside"
  animation_type = "discrete"
- affects = "layout"
- 
++affects = "layout"
++
 +[orphans]
 +type = "PositiveInteger"
 +initial = "From::from(2)"
@@ -6403,11 +6498,9 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +spec = "https://drafts.csswg.org/css-break/#propdef-widows"
 +animation_type = "normal"
 +servo_restyle_damage = "repaint"
-+affects = "layout"
-+
+ affects = "layout"
+ 
  [caption-side]
- type = "table::CaptionSide"
- initial = "computed::table::CaptionSide::Top"
 @@ -509,11 +639,32 @@
  type = "color::CaretColor"
  initial = "generics::color::CaretColor::auto()"
@@ -6735,12 +6828,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-fonts/#font-palette-prop"
  affects = "layout"
  
-@@ -1042,6 +1333,26 @@
- struct = "position"
- animation_type = "discrete"
+@@ -1044,6 +1335,26 @@
  spec = "https://drafts.csswg.org/css-grid/#propdef-grid-auto-flow"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[grid-lanes-direction]
 +type = "GridLanesDirection"
 +engine = "servo"
@@ -6759,16 +6850,15 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +animation_type = "discrete"
 +servo_pref = "layout.css.display-grid-lanes.enabled"
 +spec = "https://drafts.csswg.org/css-grid-3/#grid-lanes-pack"
- affects = "layout"
- 
- [fit-tolerance]
-@@ -1135,9 +1446,44 @@
- initial = "computed::ImageRendering::Auto"
- struct = "inherited_box"
- spec = "https://drafts.csswg.org/css-images/#propdef-image-rendering"
-+animation_type = "discrete"
-+affects = "paint"
++affects = "layout"
 +
+ [fit-tolerance]
+ aliases = ["flow-tolerance:layout.css.display-grid-lanes.enabled"]
+ type = "length::FitTolerance"
+@@ -1138,6 +1449,41 @@
+ animation_type = "discrete"
+ affects = "paint"
+ 
 +[image-resolution]
 +type = "ImageResolution"
 +initial = "computed::ImageResolution::initial()"
@@ -6783,9 +6873,9 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "inherited_box"
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-image-animation-1/#image-animation"
- animation_type = "discrete"
- affects = "paint"
- 
++animation_type = "discrete"
++affects = "paint"
++
 +[wrap-flow]
 +type = "WrapFlow"
 +initial = "computed::WrapFlow::Auto"
@@ -6854,12 +6944,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1425,13 +1765,22 @@
- struct = "position"
- boxed = true
+@@ -1427,11 +1767,20 @@
  spec = "https://drafts.csswg.org/css-images-3/#the-object-position"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +# pyro: `object-view-box: none | <basic-shape-rect>` (CSS Images 5): the part of a replaced
 +# element's content that is its view, as a `clip-path` value of `none` or one rectangle.
 +[object-view-box]
@@ -6868,8 +6956,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "position"
 +parse_method = "parse_object_view_box"
 +spec = "https://drafts.csswg.org/css-images-5/#the-object-view-box"
- affects = "layout"
- 
++affects = "layout"
++
  [offset-anchor]
  type = "PositionOrAuto"
  initial = "computed::PositionOrAuto::auto()"
@@ -7007,10 +7095,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  aliases = ["color-adjust"]
  spec = "https://drafts.csswg.org/css-color-adjust/#print-color-adjust"
  animation_type = "discrete"
-@@ -1787,11 +2148,26 @@
+@@ -1785,13 +2146,28 @@
+ animation_type = "discrete"
+ spec = "https://drafts.csswg.org/css-content/#propdef-quotes"
  servo_restyle_damage = "rebuild_box"
- affects = "layout"
- 
++affects = "layout"
++
 +[bookmark-level]
 +type = "BookmarkLevel"
 +initial = "computed::BookmarkLevel::None"
@@ -7025,8 +7115,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "counters"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-content/#propdef-bookmark-state"
-+affects = "layout"
-+
+ affects = "layout"
+ 
  [resize]
  type = "Resize"
  initial = "computed::Resize::None"
@@ -7049,19 +7139,19 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "box"
 -engine = "gecko"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-stop"
- animation_type = "discrete"
- affects = "paint"
- 
++animation_type = "discrete"
++affects = "paint"
++
 +[scroll-initial-target]
 +type = "ScrollInitialTarget"
 +initial = "computed::ScrollInitialTarget::None"
 +struct = "box"
 +engine = "servo"
-+animation_type = "discrete"
+ animation_type = "discrete"
 +servo_restyle_damage = "repaint"
 +spec = "https://drafts.csswg.org/css-scroll-snap-2/#scroll-initial-target"
-+affects = "paint"
-+
+ affects = "paint"
+ 
 +[scroll-marker-group]
 +type = "ScrollMarkerGroup"
 +initial = "computed::ScrollMarkerGroup::NONE"
@@ -7192,12 +7282,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2150,6 +2560,22 @@
- vector = { need_index = true }
- animation_type = "none"
+@@ -2152,6 +2562,22 @@
  spec = "https://drafts.csswg.org/css-transitions-2/#transition-behavior-property"
-+affects = ""
-+
+ affects = ""
+ 
 +[interest-delay-start]
 +type = "InterestDelay"
 +initial = "computed::InterestDelay::normal()"
@@ -7212,15 +7300,15 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
- affects = ""
- 
- [transition-delay]
-@@ -2210,6 +2636,42 @@
- extra_prefixes = ["moz", "webkit"]
- animation_type = "discrete"
- spec = "https://drafts.csswg.org/css-ui-4/#propdef-user-select"
 +affects = ""
 +
+ [transition-delay]
+ type = "Time"
+ initial = "computed::Time::zero()"
+@@ -2212,6 +2638,42 @@
+ spec = "https://drafts.csswg.org/css-ui-4/#propdef-user-select"
+ affects = ""
+ 
 +[nav-down]
 +type = "NavDir"
 +initial = "computed::NavDir::Auto"
@@ -7255,9 +7343,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +boxed = true
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-ui/#propdef-nav-up"
- affects = ""
- 
++affects = ""
++
  [-moz-force-broken-image-icon]
+ type = "BoolInteger"
+ initial = "computed::BoolInteger::zero()"
 @@ -2272,10 +2734,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
@@ -7353,20 +7443,20 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/coords.html#VectorEffects"
  affects = "layout"
-@@ -2422,6 +2903,13 @@
+@@ -2421,6 +2902,13 @@
+ spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-size"
  vector = { animation_type = "repeatable_list" }
  affects = "paint"
- 
++
 +[path-length]
 +type = "SVGPathLength"
 +initial = "computed::SVGPathLength::None"
 +struct = "svg"
 +spec = "https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute"
 +affects = "layout"
-+
+ 
  [r]
  type = "NonNegativeLengthPercentage"
- initial = "computed::NonNegativeLengthPercentage::zero()"
 @@ -2507,6 +2995,14 @@
  spec = "Nonstandard"
  affects = "layout"
@@ -7577,12 +7667,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-overflow]
  type = "TextOverflow"
  initial = "computed::TextOverflow::get_initial_value()"
-@@ -2786,6 +3388,24 @@
- ignored_when_colors_disabled = true
- spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration-color"
+@@ -2788,6 +3390,24 @@
  servo_restyle_damage = "recalculate_overflow"
-+affects = "paint"
-+
+ affects = "paint"
+ 
 +[text-decoration-fill]
 +type = "TextDecorationPaint"
 +initial = "crate::values::computed::TextDecorationPaint::MatchText"
@@ -7599,9 +7687,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +boxed = true
 +ignored_when_colors_disabled = true
 +spec = "https://drafts.fxtf.org/fill-stroke/#text-decor"
- affects = "paint"
- 
++affects = "paint"
++
  [text-decoration-inset]
+ type = "TextDecorationInset"
+ initial = "computed::text::TextDecorationInset::get_initial_value()"
 @@ -3173,6 +3793,14 @@
  logical = true
  affects = "paint"
@@ -7801,7 +7891,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "layout"
  type = "ColumnFill"
  initial = "computed::ColumnFill::Balance"
- 
++
 +# pyro: css-multicol-2 `column-height` and `column-wrap` (blitz-dom lays them out: multicol.rs).
 +[column-height]
 +type = "length::NonNegativeLengthOrAuto"
@@ -7811,7 +7901,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +spec = "https://drafts.csswg.org/css-multicol-2/#ch"
 +servo_restyle_damage = "rebuild_box"
 +affects = "layout"
-+
+ 
 +[column-wrap]
 +struct = "column"
 +spec = "https://drafts.csswg.org/css-multicol-2/#cwr"
@@ -7960,7 +8050,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [object-fit]
  struct = "position"
  spec = "https://drafts.csswg.org/css-images/#propdef-object-fit"
-@@ -4110,6 +4806,61 @@
+@@ -4110,6 +4806,66 @@
  type = "MaskType"
  initial = "computed::MaskType::Luminance"
  
@@ -7970,6 +8060,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "svg"
 +servo_pref = "layout.css.masking.enabled"
 +parse_method = "parse_with_cors_anonymous"
++aliases = ["-webkit-mask-box-image-source"]
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-source"
 +animation_type = "discrete"
 +affects = "paint"
@@ -7979,6 +8070,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::BorderImageSlice::zero()"
 +struct = "svg"
 +servo_pref = "layout.css.masking.enabled"
++aliases = ["-webkit-mask-box-image-slice"]
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-slice"
 +boxed = true
 +affects = "paint"
@@ -7988,6 +8080,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::BorderImageWidth::all(computed::BorderImageSideWidth::auto())"
 +struct = "svg"
 +servo_pref = "layout.css.masking.enabled"
++aliases = ["-webkit-mask-box-image-width"]
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-width"
 +boxed = true
 +affects = "paint"
@@ -7997,6 +8090,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "generics::rect::Rect::all(computed::NonNegativeLengthOrNumber::zero())"
 +struct = "svg"
 +servo_pref = "layout.css.masking.enabled"
++aliases = ["-webkit-mask-box-image-outset"]
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-outset"
 +boxed = true
 +affects = "paint"
@@ -8006,6 +8100,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::BorderImageRepeat::stretch()"
 +struct = "svg"
 +servo_pref = "layout.css.masking.enabled"
++aliases = ["-webkit-mask-box-image-repeat"]
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border-repeat"
 +animation_type = "discrete"
 +affects = "paint"
@@ -8022,7 +8117,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [mask-mode]
  struct = "svg"
  servo_pref = "layout.css.masking.enabled"
-@@ -4249,7 +5000,7 @@
+@@ -4249,7 +5005,7 @@
  
  [field-sizing]
  struct = "ui"
@@ -8031,13 +8126,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4287,9 +5038,64 @@
- affects = "layout"
- gecko_ffi_name = "mBoxOrient"
- aliases = ["-webkit-box-orient"]
-+type = "BoxOrient"
-+initial = "computed::BoxOrient::Horizontal"
-+
+@@ -4290,6 +5046,61 @@
+ type = "BoxOrient"
+ initial = "computed::BoxOrient::Horizontal"
+ 
 +# pyro: `-webkit-box-orient` for the servo engine (the gecko one is `-moz-box-orient`'s alias):
 +# with `display: -webkit-box` and `-webkit-line-clamp` it makes the legacy line clamp apply
 +# (`StyleAdjuster::adjust_for_webkit_box`).
@@ -8048,9 +8140,9 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +animation_type = "discrete"
 +affects = "layout"
 +servo_restyle_damage = "rebuild_box"
- type = "BoxOrient"
- initial = "computed::BoxOrient::Horizontal"
- 
++type = "BoxOrient"
++initial = "computed::BoxOrient::Horizontal"
++
 +# pyro: the other legacy `-webkit-box` properties for the servo engine (the gecko ones are the
 +# `-moz-box-*` aliases): `StyleAdjuster::adjust_for_webkit_box` maps them onto flex layout.
 +[-webkit-box-align]
@@ -8096,7 +8188,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [-moz-box-pack]
  struct = "xul"
  engine = "gecko"
-@@ -4344,8 +5150,92 @@
+@@ -4344,8 +5155,92 @@
  type = "ScopedName"
  initial = "computed::ScopedName::none()"
  struct = "ui"
@@ -10432,7 +10524,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      }
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
-+++ b/properties/shorthands.toml	2026-12-08 12:03:17
++++ b/properties/shorthands.toml	2026-12-13 18:26:11
 @@ -1,3 +1,78 @@
 +[column-rule-inset]
 +sub_properties = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"]
@@ -10552,19 +10644,20 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["scroll-padding-inline-start", "scroll-padding-inline-end"]
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-inline"
  kind = "two_properties"
-@@ -169,6 +238,11 @@
+@@ -168,6 +237,12 @@
+ [border-inline]
  sub_properties = ["border-inline-start-width", "border-inline-start-style", "border-inline-start-color", "border-inline-end-width", "border-inline-end-style", "border-inline-end-color"]
  spec = "https://drafts.csswg.org/css-logical/#propdef-border-inline"
- 
++
 +[mask-border]
 +sub_properties = ["mask-border-mode", "mask-border-outset", "mask-border-repeat", "mask-border-slice", "mask-border-source", "mask-border-width"]
 +servo_pref = "layout.css.masking.enabled"
++aliases = ["-webkit-mask-box-image"]
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border"
-+
+ 
  [border-image]
  sub_properties = ["border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width"]
- extra_prefixes = ["moz:layout.css.prefixes.border-image", "webkit"]
-@@ -209,7 +283,7 @@
+@@ -209,7 +284,7 @@
  kind = "two_properties"
  
  [container]
@@ -10573,7 +10666,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["container-name", "container-type"]
  spec = "https://drafts.csswg.org/css-contain-3/#container-shorthand"
  
-@@ -218,25 +292,21 @@
+@@ -218,25 +293,21 @@
  spec = "https://drafts.csswg.org/css-inline-3/#transverse-alignment"
  
  [page-break-before]
@@ -10599,7 +10692,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["offset-path", "offset-distance", "offset-rotate", "offset-anchor", "offset-position"]
  spec = "https://drafts.fxtf.org/motion-1/#offset-shorthand"
  
-@@ -285,11 +355,20 @@
+@@ -285,11 +356,20 @@
  kind = "two_properties"
  
  [contain-intrinsic-size]
@@ -10621,7 +10714,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [flex-flow]
  sub_properties = ["flex-direction", "flex-wrap"]
  spec = "https://drafts.csswg.org/css-flexbox/#flex-flow-property"
-@@ -301,6 +380,10 @@
+@@ -301,6 +381,10 @@
  extra_prefixes = ["webkit"]
  derive_serialize = true
  
@@ -10632,7 +10725,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [gap]
  sub_properties = ["row-gap", "column-gap"]
  spec = "https://drafts.csswg.org/css-align-3/#gap-shorthand"
-@@ -326,6 +409,11 @@
+@@ -326,6 +410,11 @@
  sub_properties = ["grid-template-rows", "grid-template-columns", "grid-template-areas", "grid-auto-rows", "grid-auto-columns", "grid-auto-flow"]
  spec = "https://drafts.csswg.org/css-grid/#propdef-grid"
  
@@ -10644,7 +10737,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [place-content]
  sub_properties = ["align-content", "justify-content"]
  spec = "https://drafts.csswg.org/css-align/#propdef-place-content"
-@@ -345,7 +433,6 @@
+@@ -345,7 +434,6 @@
  spec = "https://drafts.csswg.org/css-anchor-position-1/#position-try-prop"
  
  [marker]
@@ -10652,7 +10745,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["marker-start", "marker-end", "marker-mid"]
  spec = "https://svgwg.org/svg2-draft/painting.html#MarkerShorthand"
  
-@@ -361,23 +448,41 @@
+@@ -361,23 +449,41 @@
  rule_types_allowed = ["style"]
  
  [scroll-timeline]
@@ -10697,7 +10790,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [list-style]
  sub_properties = ["list-style-position", "list-style-image", "list-style-type"]
  spec = "https://drafts.csswg.org/css-lists/#propdef-list-style"
-@@ -388,7 +493,7 @@
+@@ -388,7 +494,7 @@
  spec = "https://drafts.csswg.org/css-backgrounds-4/#the-background-position"
  
  [mask]
@@ -10706,10 +10799,11 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  spec = "https://drafts.fxtf.org/css-masking/#propdef-mask"
  extra_prefixes = ["webkit"]
  servo_pref = "layout.css.masking.enabled"
-@@ -404,6 +509,149 @@
+@@ -403,7 +509,150 @@
+ sub_properties = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]
  spec = "https://drafts.csswg.org/css-backgrounds/#border-radius"
  extra_prefixes = ["webkit"]
- 
++
 +[border-top-radius]
 +sub_properties = ["border-top-left-radius", "border-top-right-radius"]
 +spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-top-radius"
@@ -10756,7 +10850,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 +spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner"
 +gecko_pref = "layout.css.corner-shape.enabled"
 +servo_pref = "layout.css.corner-shape.enabled"
-+
+ 
 +[corner-top-left]
 +sub_properties = ["border-top-left-radius", "corner-top-left-shape"]
 +spec = "https://drafts.csswg.org/css-borders-4/#corner-shorthand"
@@ -10856,7 +10950,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [corner-shape]
  sub_properties = ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"]
  spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner-shape"
-@@ -471,16 +719,58 @@
+@@ -471,16 +720,58 @@
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
  
  [columns]
@@ -10918,7 +11012,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [text-decoration]
  sub_properties = ["text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration"
-@@ -545,18 +835,25 @@
+@@ -545,18 +836,25 @@
  spec = "https://www.w3.org/TR/css-text-4/#text-wrap"
  
  [white-space]
@@ -14764,7 +14858,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-13 03:09:09
++++ b/style_adjuster.rs	2026-12-13 18:26:11
 @@ -184,6 +184,120 @@
          self.style
              .mutate_box()
@@ -14943,8 +15037,8 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +                // represented in the UA sheet by inline-flow MathML elements) are blockified, as
 +                // Chromium's `LayoutNG` MathML box does (`first-line-first-letter-pseudo-elements-004`).
 +                let in_math_layout = element.is_some_and(|e| {
-+                    !e.is_mathml_element()
-+                        && e.traversal_parent().is_some_and(|p| p.is_mathml_element())
++                    e.traversal_parent().is_some_and(|p| p.is_mathml_element())
++                        && (!e.is_mathml_element() || self.style.get_box().get_display().is_pyro_math())
 +                }) && parent_display.outside() == DisplayOutside::Inline
 +                    && parent_display.inside() == DisplayInside::Flow;
 +                blockify_if!(parent_display.is_item_container() || parent_display.is_pyro_math() || in_math_layout);
@@ -24709,12 +24803,13 @@ diff -ruN a/substitution/var.rs b/substitution/var.rs
              // are substituting against a partially-resolved map -- this happens while applying
 diff -ruN a/traversal.rs b/traversal.rs
 --- a/traversal.rs	2026-11-11 19:55:57
-+++ b/traversal.rs	2026-12-08 12:20:05
-@@ -235,8 +235,10 @@
++++ b/traversal.rs	2026-12-13 18:26:11
+@@ -235,8 +235,11 @@
  where
      E: TElement,
  {
-+    let ignore_existing = crate::properties::unforced_colors_active();
++    let ignore_existing =
++        crate::properties::unforced_colors_active() || crate::properties::force_visited_links_active();
      debug_assert!(
 -        rule_inclusion == RuleInclusion::DefaultOnly
 +        ignore_existing
@@ -24722,7 +24817,7 @@ diff -ruN a/traversal.rs b/traversal.rs
              || pseudo.is_some_and(|p| p.is_before_or_after())
              || element.borrow_data().is_none_or(|d| !d.has_styles()),
          "Why are we here?"
-@@ -254,7 +256,8 @@
+@@ -254,7 +257,8 @@
      let mut style = None;
      let mut ancestor = element.traversal_parent();
      while let Some(current) = ancestor {
@@ -24732,7 +24827,7 @@ diff -ruN a/traversal.rs b/traversal.rs
              && let Some(data) = current.borrow_data()
              && let Some(ancestor_style) = data.styles.get_primary()
          {
-@@ -288,7 +291,24 @@
+@@ -288,7 +292,24 @@
              ancestor.and_then(|a| a.borrow_data().map(|data| data.styles.primary().clone()));
      }
  
@@ -24757,7 +24852,7 @@ diff -ruN a/traversal.rs b/traversal.rs
          context.thread_local.bloom_filter.assert_complete(*ancestor);
          context.thread_local.current_dom_depth = context.thread_local.bloom_filter.matching_depth();
  
-@@ -312,8 +332,10 @@
+@@ -312,8 +333,10 @@
          if let Some(ref mut cache) = undisplayed_style_cache {
              cache.insert(ancestor.opaque(), style.clone().unwrap());
          }
@@ -24768,7 +24863,7 @@ diff -ruN a/traversal.rs b/traversal.rs
  
      context.thread_local.bloom_filter.assert_complete(element);
      context.thread_local.current_dom_depth = context.thread_local.bloom_filter.matching_depth();
-@@ -325,6 +347,7 @@
+@@ -325,14 +348,86 @@
      )
      .resolve_style(style.as_deref(), layout_parent_style.as_deref())
      .into();
@@ -24776,10 +24871,11 @@ diff -ruN a/traversal.rs b/traversal.rs
  
      if let Some(ref mut cache) = undisplayed_style_cache {
          cache.insert(element.opaque(), styles.primary().clone());
-@@ -333,6 +356,77 @@
-     styles
- }
+     }
  
+     styles
++}
++
 +/// pyro: whether [`custom_properties_only_recascade`] may stand for this
 +/// element's cascade: none of its rules declares a custom property or uses
 +/// `var()`/`env()`, and it has no eager pseudo-elements, visited style,
@@ -24806,8 +24902,8 @@ diff -ruN a/traversal.rs b/traversal.rs
 +            matches!(d, PropertyDeclaration::Custom(..) | PropertyDeclaration::WithVariables(..))
 +        })
 +    })
-+}
-+
+ }
+ 
 +#[cfg(not(feature = "servo"))]
 +fn custom_properties_only_recascade_possible<E: TElement>(_context: &StyleContext<E>, _data: &ElementData) -> bool {
 +    false
@@ -24854,7 +24950,7 @@ diff -ruN a/traversal.rs b/traversal.rs
  /// Calculates the style for a single node.
  #[inline]
  #[allow(unsafe_code)]
-@@ -568,6 +662,11 @@
+@@ -568,6 +663,11 @@
  
              resolver.cascade_styles_with_default_parents(cascade_inputs)
          },
@@ -32164,7 +32260,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
 +}
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-12-08 14:01:29
++++ b/values/specified/box.rs	2026-12-13 18:26:11
 @@ -11,11 +11,11 @@
  pub use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
  use crate::values::CustomIdent;
@@ -32687,7 +32783,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              _ => false,
          }
      }
-@@ -440,6 +634,24 @@
+@@ -440,6 +634,28 @@
          if is_root_element && (self.is_contents() || self.is_list_item()) {
              return Display::Block;
          }
@@ -32697,6 +32793,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +                return Display::PyroBlockRuby;
 +            }
 +            return Display::from3(DisplayOutside::Block, self.inside(), self.is_list_item());
++        }
++        // pyro: `math` blockifies to `block math`.
++        if self.is_pyro_math() {
++            return Self(Display::new(DisplayOutside::Block, DisplayInside::Flow).0 | Self::MATH_MASK);
 +        }
 +        // pyro: `ruby` blockifies to `block ruby`, `ruby-text` to `block` (as Blink).
 +        if self.is_pyro_ruby() {
@@ -32712,7 +32812,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  
          match self.outside() {
              DisplayOutside::Inline => {
-@@ -449,7 +661,7 @@
+@@ -449,7 +665,7 @@
                      DisplayInside::FlowRoot => DisplayInside::Flow,
                      inside => inside,
                  };
@@ -32721,7 +32821,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              },
              DisplayOutside::Block | DisplayOutside::None => *self,
              _ => Display::Block,
-@@ -458,8 +670,11 @@
+@@ -458,8 +674,11 @@
  
      /// Convert this display into an equivalent inline-outside display.
      /// https://drafts.csswg.org/css-display/#inlinify
@@ -32734,7 +32834,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          match self.outside() {
              DisplayOutside::Block => {
                  let inside = match self.inside() {
-@@ -468,7 +683,7 @@
+@@ -468,7 +687,7 @@
                      DisplayInside::Flow => DisplayInside::FlowRoot,
                      inside => inside,
                  };
@@ -32743,7 +32843,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              },
              _ => *self,
          }
-@@ -494,12 +709,32 @@
+@@ -494,12 +713,32 @@
      Full(Display),
      Inside(DisplayInside),
      Outside(DisplayOutside),
@@ -32776,7 +32876,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          Ok(try_match_ident_ignore_ascii_case! { input,
              "none" => Full(Display::None),
              "contents" => Full(Display::Contents),
-@@ -519,27 +754,35 @@
+@@ -519,27 +758,35 @@
              "table-cell" => Full(Display::TableCell),
              #[cfg(feature = "gecko")]
              "ruby-base" => Full(Display::RubyBase),
@@ -32814,7 +32914,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              "flex" => Inside(DisplayInside::Flex),
              "flow-root" => Inside(DisplayInside::FlowRoot),
              "table" => Inside(DisplayInside::Table),
-@@ -547,6 +790,8 @@
+@@ -547,6 +794,8 @@
              "grid-lanes" if is_display_grid_lanes_enabled() => Inside(DisplayInside::GridLanes),
              #[cfg(feature = "gecko")]
              "ruby" => Inside(DisplayInside::Ruby),
@@ -32823,7 +32923,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          })
      }
  }
-@@ -558,10 +803,52 @@
+@@ -558,10 +807,52 @@
      {
          let outside = self.outside();
          let inside = self.inside();
@@ -32877,7 +32977,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              Display::WebkitInlineBox => dest.write_str("-webkit-inline-box"),
              Display::TableCaption => dest.write_str("table-caption"),
              _ => match (outside, inside) {
-@@ -603,12 +890,23 @@
+@@ -603,12 +894,23 @@
  
          let outside = self.outside();
          let inside = self.inside();
@@ -32901,7 +33001,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          if self.is_list_item()
              && (outside != DisplayOutside::Block || inside != DisplayInside::Flow)
          {
-@@ -626,16 +924,37 @@
+@@ -626,16 +928,37 @@
  impl Parse for Display {
      fn parse(_: &ParserContext, input: &mut Parser) -> Result<Display, ParseError> {
          let mut got_list_item = false;
@@ -32939,7 +33039,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              DisplayKeyword::ListItem => {
                  got_list_item = true;
              },
-@@ -646,23 +965,63 @@
+@@ -646,23 +969,63 @@
                  DisplayKeyword::ListItem if !got_list_item => {
                      got_list_item = true;
                  },
@@ -32984,14 +33084,14 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        }
 +        if got_math {
 +            return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
-+        }
+         }
 +        if got_ruby {
 +            let mut raw = Display::new(outside, inside).0 | Display::RUBY_MASK;
 +            if got_run_in {
 +                raw |= Display::RUN_IN_MASK;
 +            }
 +            return Ok(Display(raw));
-         }
++        }
  
 -        Ok(Display::from3(outside, inside, got_list_item))
 +        if let Some(name) = layout_name {
@@ -33006,7 +33106,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -713,6 +1072,24 @@
+@@ -713,6 +1076,24 @@
  /// A specified value for the `line-clamp` property.
  pub type LineClamp = GenericLineClamp<PositiveInteger>;
  
@@ -33031,7 +33131,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// A specified value for the `baseline-shift` property.
  pub type BaselineShift = GenericBaselineShift<LengthPercentage>;
  
-@@ -788,7 +1165,6 @@
+@@ -788,7 +1169,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -33039,7 +33139,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,31 +1177,107 @@
+@@ -801,29 +1181,105 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -33117,8 +33217,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            other => other,
 +        }
 +    }
- }
- 
++}
++
 +impl ToCss for AlignmentBaseline {
 +    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
 +    where
@@ -33147,12 +33247,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            Self::WebkitBaselineMiddle => "-webkit-baseline-middle",
 +        })
 +    }
-+}
-+
+ }
+ 
  /// A specified value for the `baseline-source` property.
- /// https://drafts.csswg.org/css-inline-3/#baseline-source
- #[derive(
-@@ -889,6 +1341,8 @@
+@@ -889,6 +1345,8 @@
      Block,
      Inline,
      Both,
@@ -33161,7 +33259,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// https://drafts.csswg.org/css-scroll-snap-1/#snap-strictness
-@@ -953,7 +1407,7 @@
+@@ -953,7 +1411,7 @@
  }
  
  impl Parse for ScrollSnapType {
@@ -33170,7 +33268,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1093,8 +1547,12 @@
+@@ -1093,8 +1551,12 @@
  pub enum ScrollSnapStop {
      Normal,
      Always,
@@ -33183,7 +33281,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -1102,6 +1560,8 @@
+@@ -1102,6 +1564,8 @@
      Debug,
      Deserialize,
      Eq,
@@ -33192,7 +33290,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      MallocSizeOf,
      Parse,
      PartialEq,
-@@ -1114,6 +1574,30 @@
+@@ -1114,6 +1578,30 @@
      ToTyped,
  )]
  #[repr(u8)]
@@ -33223,13 +33321,11 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  pub enum OverscrollBehavior {
      Auto,
      Contain,
-@@ -1336,11 +1820,17 @@
+@@ -1336,11 +1824,17 @@
      ToShmem,
      ToTyped,
  )]
 -#[css(bitflags(single = "none,auto,manipulation", mixed = "pan-x,pan-y,pinch-zoom"))]
--#[repr(C)]
--pub struct TouchAction(u8);
 +// pyro: `pan-left`, `pan-right`, `pan-up` and `pan-down` too (Pointer Events 3, as Chromium):
 +// `[pan-x | pan-left | pan-right] || [pan-y | pan-up | pan-down] || pinch-zoom`.
 +#[css(bitflags(
@@ -33237,7 +33333,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    mixed = "pan-x,pan-left,pan-right,pan-y,pan-up,pan-down,pinch-zoom",
 +    validate_mixed = "Self::validate_mixed_flags",
 +))]
-+#[repr(C)]
+ #[repr(C)]
+-pub struct TouchAction(u8);
 +pub struct TouchAction(u16);
  bitflags! {
 -    impl TouchAction: u8 {
@@ -33245,7 +33342,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          /// `none` variant
          const NONE = 1 << 0;
          /// `auto` variant
-@@ -1353,10 +1843,25 @@
+@@ -1353,10 +1847,25 @@
          const MANIPULATION = 1 << 4;
          /// `pinch-zoom` variant
          const PINCH_ZOOM = 1 << 5;
@@ -33271,7 +33368,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      #[inline]
      /// Get default `touch-action` as `auto`
      pub fn auto() -> TouchAction {
-@@ -1373,7 +1878,6 @@
+@@ -1373,7 +1882,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -33279,7 +33376,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToCss,
      ToResolvedValue,
      ToShmem,
-@@ -1381,7 +1885,7 @@
+@@ -1381,7 +1889,7 @@
  )]
  #[css(bitflags(
      single = "none,strict,content",
@@ -33288,7 +33385,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      overlapping_bits
  ))]
  #[repr(C)]
-@@ -1410,6 +1914,25 @@
+@@ -1410,6 +1918,25 @@
      }
  }
  
@@ -33314,7 +33411,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  impl Parse for ContainIntrinsicSize {
      /// none | <length> | auto <length>
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-@@ -1467,16 +1990,21 @@
+@@ -1467,16 +1994,21 @@
              return Ok(Self::none());
          }
  
@@ -33340,7 +33437,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              if block_ellipsis.is_none()
                  && let Ok(value) = input.try_parse(|i| BlockEllipsis::parse(context, i))
              {
-@@ -1487,7 +2015,7 @@
+@@ -1487,7 +2019,7 @@
              break;
          }
  
@@ -33349,7 +33446,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
-@@ -1496,7 +2024,10 @@
+@@ -1496,7 +2028,10 @@
              .is_ok();
  
          let block_ellipsis = block_ellipsis.unwrap_or(BlockEllipsis::Ellipsis);
@@ -33361,7 +33458,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  
          Ok(Self {
              max_lines,
-@@ -1593,7 +2124,7 @@
+@@ -1593,7 +2128,7 @@
  )]
  #[css(bitflags(
      single = "normal",
@@ -33370,7 +33467,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      validate_mixed = "Self::validate_mixed_flags",
  ))]
  #[repr(C)]
-@@ -1614,6 +2145,8 @@
+@@ -1614,6 +2149,8 @@
          const SIZE = 1 << 1;
          /// The `scroll-state` variant.
          const SCROLL_STATE = 1 << 2;
@@ -33379,10 +33476,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -1789,6 +2322,63 @@
+@@ -1787,6 +2324,63 @@
+     // https://drafts.csswg.org/css-logical-props/#float-clear
+     InlineStart,
      InlineEnd,
- }
- 
++}
++
 +/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow
 +#[allow(missing_docs)]
 +#[derive(
@@ -33438,12 +33537,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum WrapThrough {
 +    Wrap,
 +    None,
-+}
-+
+ }
+ 
  /// https://drafts.csswg.org/css-ui/#propdef-resize
- #[allow(missing_docs)]
- #[derive(
-@@ -2013,8 +2603,20 @@
+@@ -2013,8 +2607,20 @@
      Auto,
      Page,
      Avoid,
@@ -33464,7 +33561,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakBetween {
-@@ -2030,7 +2632,14 @@
+@@ -2030,7 +2636,14 @@
              BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                  Ok(break_value)
              },
@@ -33480,7 +33577,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  
-@@ -2047,7 +2656,14 @@
+@@ -2047,7 +2660,14 @@
                  self.to_css(dest)
              },
              BreakBetween::Page => dest.write_str("always"),
@@ -33496,7 +33593,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  }
-@@ -2078,6 +2694,7 @@
+@@ -2078,6 +2698,7 @@
      Avoid,
      AvoidPage,
      AvoidColumn,
@@ -33504,7 +33601,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakWithin {
-@@ -2090,7 +2707,7 @@
+@@ -2090,7 +2711,7 @@
          let break_value = BreakWithin::parse(input)?;
          match break_value {
              BreakWithin::Auto | BreakWithin::Avoid => Ok(break_value),
@@ -33513,7 +33610,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
                  Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
              },
          }
-@@ -2106,11 +2723,102 @@
+@@ -2106,11 +2727,102 @@
      {
          match *self {
              BreakWithin::Auto | BreakWithin::Avoid => self.to_css(dest),
@@ -33617,7 +33714,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// The value for the `overflow-x` / `overflow-y` properties.
  #[allow(missing_docs)]
  #[derive(
-@@ -2254,6 +2962,7 @@
+@@ -2254,6 +2966,7 @@
      PartialEq,
      Serialize,
      SpecifiedValueInfo,
@@ -33625,10 +33722,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToComputedValue,
      ToCss,
      ToResolvedValue,
-@@ -2293,6 +3002,15 @@
+@@ -2291,6 +3004,15 @@
+ pub enum ScrollBehavior {
+     Auto,
      Smooth,
- }
- 
++}
++
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq,
 +         Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -33636,12 +33735,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum ScrollAxisLock {
 +    Auto,
 +    None,
-+}
-+
+ }
+ 
  /// https://drafts.fxtf.org/compositing/#isolation
- #[allow(missing_docs)]
- #[derive(
-@@ -2320,6 +3038,48 @@
+@@ -2320,6 +3042,48 @@
      Isolate,
  }
  
@@ -33690,7 +33787,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
  #[allow(missing_docs)]
  #[derive(
-@@ -2457,7 +3217,7 @@
+@@ -2457,7 +3221,7 @@
  pub enum TextOrientation {
      Mixed,
      Upright,
@@ -33699,10 +33796,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2488,6 +3248,42 @@
+@@ -2486,8 +3250,44 @@
+ pub enum ImageOrientation {
+     FromImage,
      None,
- }
- 
++}
++
 +/// CSS Display 4 reading-flow keyword selected on a container.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -33728,8 +33827,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    Auto,
 +    Never,
 +    Always,
-+}
-+
+ }
+ 
 +/// Controls interpolation between intrinsic sizing keywords and numeric sizes.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq, Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -33742,7 +33841,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
  #[allow(missing_docs)]
  #[derive(
-@@ -2629,3 +3425,131 @@
+@@ -2629,3 +3429,131 @@
      Ltr,
      Rtl,
  }
@@ -36533,7 +36632,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
  /// We use different defaults for sync vs. async decoding, which sometimes cause site issues.
 diff -ruN a/values/specified/length.rs b/values/specified/length.rs
 --- a/values/specified/length.rs	2026-11-11 19:55:57
-+++ b/values/specified/length.rs	2026-11-27 23:49:20
++++ b/values/specified/length.rs	2026-12-13 18:26:11
 @@ -187,13 +187,14 @@
              "lvi" if !in_page_rule => Self::Lvi,
              "dvi" if !in_page_rule => Self::Dvi,
@@ -36575,7 +36674,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
          let (reference_size, length) =
              self.reference_font_size_and_length(context, base_size, line_height_base);
          (reference_size * length).finite()
-@@ -728,9 +741,13 @@
+@@ -728,19 +741,30 @@
                  FontMetricsOrientation::MatchContextPreferHorizontal,
                  QueryFontMetricsFlags::NEEDS_CH,
              );
@@ -36590,7 +36689,25 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
              )
          }
  
-@@ -763,6 +780,10 @@
+-        fn cap_size(context: &Context, base_size: FontBaseSize) -> computed::Length {
++        fn cap_size(
++            context: &Context,
++            base_size: FontBaseSize,
++            reference_font_size: &FontSize,
++        ) -> computed::Length {
+             let metrics = query_font_metrics(
+                 context,
+                 base_size,
+                 FontMetricsOrientation::Horizontal,
+                 QueryFontMetricsFlags::empty(),
+             );
++            if metrics.cap_height.is_none() && metrics.ascent.px() == 0.0 {
++                return reference_font_size.used_size();
++            }
+             metrics.cap_height_or_default()
+         }
+ 
+@@ -763,6 +787,10 @@
              .add_flags(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS);
  
          let reference_font_size = base_size.resolve(context);
@@ -36601,7 +36718,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
          let length = self.value;
          match self.unit {
              LengthUnit::Em => {
-@@ -789,7 +810,7 @@
+@@ -789,7 +817,7 @@
                      let line_height = context.builder.calc_line_height(
                          context.device(),
                          line_height_base,
@@ -36610,7 +36727,25 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
                      );
                      if context.for_non_inherited_property
                          && line_height_base == LineHeightBase::CurrentStyle
-@@ -869,7 +890,7 @@
+@@ -805,7 +833,7 @@
+             },
+             LengthUnit::Ex => (ex_size(context, base_size, &reference_font_size), length),
+             LengthUnit::Ch => (ch_size(context, base_size, &reference_font_size), length),
+-            LengthUnit::Cap => (cap_size(context, base_size), length),
++            LengthUnit::Cap => (cap_size(context, base_size, &reference_font_size), length),
+             LengthUnit::Ic => (ic_size(context, base_size, &reference_font_size), length),
+             LengthUnit::Rex => {
+                 let reference_size = if context.builder.is_root_element || context.in_media_query {
+@@ -831,7 +859,7 @@
+             },
+             LengthUnit::Rcap => {
+                 let reference_size = if context.builder.is_root_element || context.in_media_query {
+-                    cap_size(context, base_size)
++                    cap_size(context, base_size, &reference_font_size)
+                 } else {
+                     context
+                         .device()
+@@ -869,7 +897,7 @@
                          .calc_line_height(
                              context.device(),
                              line_height_base,
@@ -36619,7 +36754,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
                          )
                          .0
                  } else if context.in_media_query {
-@@ -934,11 +955,22 @@
+@@ -934,11 +962,22 @@
                  context
                      .builder
                      .add_flags(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS);
@@ -36647,7 +36782,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
                      size.width
                  } else {
                      size.height
-@@ -1678,11 +1710,22 @@
+@@ -1678,11 +1717,22 @@
  
  /// A wrapper of LengthPercentage, whose value must be >= 0.
  pub type NonNegativeLengthPercentage = NonNegative<LengthPercentage>;
@@ -36670,7 +36805,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
  /// A specified `fit-tolerance` value.
  pub type FitTolerance = GenericFitTolerance<NonNegativeLengthPercentage>;
  
-@@ -1830,6 +1873,13 @@
+@@ -1830,6 +1880,13 @@
      No,
  }
  
@@ -36684,7 +36819,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
  impl Size {
      /// Parses, with quirks.
      pub fn parse_quirky(
-@@ -1844,6 +1894,7 @@
+@@ -1844,6 +1901,7 @@
              allow_quirks,
              allow_webkit_fill_available,
              ParseAnchorFunctions::Yes,
@@ -36692,7 +36827,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
          )
      }
  
-@@ -1858,6 +1909,7 @@
+@@ -1858,6 +1916,7 @@
              AllowQuirks::No,
              true,
              ParseAnchorFunctions::No,
@@ -36700,7 +36835,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
          )
      }
  
-@@ -1871,10 +1923,15 @@
+@@ -1871,10 +1930,15 @@
          allow_quirks: AllowQuirks,
          allow_webkit_fill_available: bool,
          allow_anchor_functions: ParseAnchorFunctions,
@@ -36716,7 +36851,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
  
          let allow_anchor = allow_anchor_functions == ParseAnchorFunctions::Yes
              && crate::pref!("layout.css.anchor-positioning.enabled", gecko = true);
-@@ -1916,6 +1973,7 @@
+@@ -1916,6 +1980,7 @@
              allow_quirks,
              allow_webkit_fill_available,
              ParseAnchorFunctions::Yes,
@@ -36724,7 +36859,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
          )
      }
  
-@@ -1935,6 +1993,7 @@
+@@ -1935,6 +2000,7 @@
              AllowQuirks::No,
              allow_webkit_fill_available,
              ParseAnchorFunctions::Yes,
@@ -36732,7 +36867,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
          )
      }
  
-@@ -1943,8 +2002,93 @@
+@@ -1943,8 +2009,93 @@
      pub fn zero_percent() -> Self {
          GenericSize::LengthPercentage(NonNegativeLengthPercentage::zero_percent())
      }
@@ -36826,7 +36961,7 @@ diff -ruN a/values/specified/length.rs b/values/specified/length.rs
  /// A specified value for `max-width` or `max-height` property.
  pub type MaxSize = GenericMaxSize<NonNegativeLengthPercentage>;
  
-@@ -1965,6 +2109,9 @@
+@@ -1965,6 +2116,9 @@
          parse_size_non_length!(MaxSize, input, allow_webkit_fill_available,
                                 "none" => None);
          parse_fit_content_function!(MaxSize, input, context, allow_quirks);
