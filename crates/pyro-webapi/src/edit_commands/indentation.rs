@@ -412,7 +412,7 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
         prev = dom.prev_sibling(n).ok()?;
     }
     left_ws.reverse();
-    let left = prev.filter(|&n| simple(n));
+    let mut left = prev.filter(|&n| simple(n));
     let mut right_ws = Vec::new();
     let mut next = dom.next_sibling(last).ok()?;
     while next.is_some_and(&is_ws) {
@@ -421,6 +421,37 @@ fn indent(dom: &mut Dom, nodes: &[NodeId], host: NodeId, points: &mut [Point; 2]
         next = dom.next_sibling(n).ok()?;
     }
     let right = next.filter(|&n| simple(n));
+    if left.is_none() && list(dom, parent) {
+        if let Some(prev_li) = prev.filter(|&n| editing::local(dom, n) == "li") {
+            let mut last_child = dom.last_child(prev_li).ok().flatten();
+            let mut trailing_ws = Vec::new();
+            while let Some(c) = last_child.filter(|&n| {
+                editing::is_text(dom, n) && dom.char_data(n).is_ok_and(|s| s.chars().all(char::is_whitespace))
+            }) {
+                trailing_ws.push(c);
+                last_child = dom.prev_sibling(c).ok().flatten();
+            }
+            if let Some(sub) = last_child.filter(|&n| {
+                editing::editing_host(dom, n) == Some(host)
+                    && list(dom, n)
+                    && editing::local(dom, n) == tag
+                    && dom.prev_sibling(n).ok().flatten().is_some()
+            }) {
+                for ws in trailing_ws.into_iter().rev() {
+                    let _ = dom.append_child(sub, ws);
+                }
+                let ins_at = dom.index_in_parent(prev_li).ok()? + 1;
+                let next_sib = dom.next_sibling(prev_li).ok().flatten();
+                dom.insert_before(parent, sub, next_sib).ok()?;
+                for point in &mut *points {
+                    if point.0 == parent && point.1 >= ins_at {
+                        point.1 += 1;
+                    }
+                }
+                left = Some(sub);
+            }
+        }
+    }
     let mut move_nodes = Vec::with_capacity(left_ws.len() + nodes.len() + right_ws.len());
     if left.is_some() {
         move_nodes.extend(left_ws);
@@ -1017,5 +1048,52 @@ fn elevate_indent_groups(dom: &Dom, groups: &mut Vec<(NodeId, Vec<NodeId>)>) {
         if !changed {
             break;
         }
+    }
+    // If every cell of a table is covered by the selected groups, indent the table as a whole.
+    let mut i = 0;
+    while i < groups.len() {
+        let owner = groups[i].0;
+        let Some(&first) = groups[i].1.first() else {
+            i += 1;
+            continue;
+        };
+        let Some(table) = editing::enclosing_html(dom, first, &["table"])
+            .filter(|&t| t != owner && editing::editing_host(dom, t) == Some(owner))
+        else {
+            i += 1;
+            continue;
+        };
+        let mut j = i;
+        while j < groups.len()
+            && groups[j].0 == owner
+            && groups[j].1.iter().all(|&n| dom.contains(table, n).unwrap_or(false))
+        {
+            j += 1;
+        }
+        let all_cells_covered = dom.descendants(table).ok().is_some_and(|ds| {
+            let mut has_cell = false;
+            for c in ds {
+                if !matches!(editing::local(dom, c).as_str(), "td" | "th")
+                    || editing::enclosing_html(dom, c, &["table"]) != Some(table)
+                {
+                    continue;
+                }
+                has_cell = true;
+                let ok = dom.children(c).ok().is_some_and(|mut kids| {
+                    kids.all(|k| {
+                        is_ws(k)
+                            || groups[i..j].iter().any(|(_, ns)| ns.iter().any(|&n| n == k || dom.contains(n, k).unwrap_or(false)))
+                    })
+                });
+                if !ok {
+                    return false;
+                }
+            }
+            has_cell
+        });
+        if all_cells_covered {
+            groups.splice(i..j, std::iter::once((owner, vec![table])));
+        }
+        i += 1;
     }
 }
