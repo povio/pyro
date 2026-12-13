@@ -400,7 +400,7 @@ impl Scripted {
 pub(crate) fn report(page: &Rc<PageDom>, seq: u64, state: Option<ReportedState>) {
     let events = &page.animation_events;
     // A CSS animation's object: its events follow the object's state.
-    let css_state = state.as_ref().and_then(|s| Some((s.css?, s.start, s.hold, s.rate, s.origin)));
+    let css_state = state.as_ref().and_then(|s| Some((s.css?, s.start, s.hold, s.rate, s.origin, s.el.is_some())));
     {
         let Ok(mut scripted) = events.scripted.try_borrow_mut() else { return };
         match state {
@@ -440,8 +440,8 @@ pub(crate) fn report(page: &Rc<PageDom>, seq: u64, state: Option<ReportedState>)
     if let Some(layout) = page.try_layout() {
         events.install_source(page, layout.style());
     }
-    if let Some((id, start, hold, rate, origin)) = css_state {
-        crate::animation_events::scripted_state(page, id, start, hold, rate, origin);
+    if let Some((id, start, hold, rate, origin, has_effect)) = css_state {
+        crate::animation_events::scripted_state(page, id, start, hold, rate, origin, has_effect);
     }
 }
 
