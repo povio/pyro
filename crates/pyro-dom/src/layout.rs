@@ -2902,7 +2902,10 @@ impl Layout {
         let paint_only = contain.contains(Contain::PAINT) && !contain.contains(Contain::LAYOUT);
         let as_clip = |o: Overflow| if paint_only && o == Overflow::Visible { Overflow::Clip } else { o };
         let (ox, oy) = (as_clip(s.get_box().overflow_x), as_clip(s.get_box().overflow_y));
-        if ox != Overflow::Clip && oy != Overflow::Clip {
+        let is_svg = dom.element(el).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg));
+        let clips_x = ox == Overflow::Clip || (is_svg && ox == Overflow::Hidden);
+        let clips_y = oy == Overflow::Clip || (is_svg && oy == Overflow::Hidden);
+        if !clips_x && !clips_y {
             return padding_box;
         }
         let cm = &s.get_margin().overflow_clip_margin;
@@ -2916,15 +2919,17 @@ impl Layout {
                 lb.border[BOTTOM] + lb.padding[BOTTOM],
             ),
         };
-        let m = cm.offset.px() as f64;
-        let (x, width) = if ox == Overflow::Clip {
+        let offset = cm.offset.px() as f64;
+        let (x, width) = if clips_x {
+            let m = if ox == Overflow::Clip { offset } else { 0.0 };
             let x0 = border_box.x + il - m;
             let x1 = border_box.x + border_box.width - ir + m;
             (x0, (x1 - x0).max(0.0))
         } else {
             (padding_box.x, padding_box.width)
         };
-        let (y, height) = if oy == Overflow::Clip {
+        let (y, height) = if clips_y {
+            let m = if oy == Overflow::Clip { offset } else { 0.0 };
             let y0 = border_box.y + it - m;
             let y1 = border_box.y + border_box.height - ib + m;
             (y0, (y1 - y0).max(0.0))
