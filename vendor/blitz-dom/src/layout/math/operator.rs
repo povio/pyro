@@ -538,12 +538,18 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
         }
     }
     state.math_stretch = saved_stretch;
+    let all_stretchy = stretchy.len() == metrics.len();
     let mut ascent = 0.0f32;
     let mut descent = 0.0f32;
     for (index, child) in metrics.iter().enumerate() {
-        let is_stretchy = stretchy.iter().any(|&(i, _)| i == index);
-        let is_large = stretchy.iter().find(|&&(i, _)| i == index).is_some_and(|&(_, core)| is_display_largeop(state, core));
-        if !is_stretchy || is_large {
+        let stretchy_core = stretchy.iter().find(|&&(i, _)| i == index).map(|&(_, core)| core);
+        let is_large = stretchy_core.is_some_and(|core| is_display_largeop(state, core));
+        if stretchy_core.is_none() || is_large {
+            ascent = ascent.max(child.ink_ascent);
+            descent = descent.max(child.ink_descent);
+        } else if all_stretchy && stretchy_core == Some(child.id) && metrics.len() > 1 {
+            // When every child in a multi-child row is a bare stretchy operator, they stretch to
+            // the tallest unstretched operator (WPT stretch-along-block-axis-001).
             ascent = ascent.max(child.ink_ascent);
             descent = descent.max(child.ink_descent);
         }
