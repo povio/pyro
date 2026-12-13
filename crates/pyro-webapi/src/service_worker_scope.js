@@ -935,16 +935,28 @@
     entry.reject(new TypeErrorC(message));
   }
   const reflectApply = Reflect.apply;
-  const origFetch = globalThis.fetch;
+  const workerProto = typeof WorkerGlobalScope === 'function' ? WorkerGlobalScope.prototype : null;
+  const fetchDesc = workerProto ? O.getOwnPropertyDescriptor(workerProto, 'fetch') : null;
+  const origFetch = fetchDesc && typeof fetchDesc.value === 'function' ? fetchDesc.value : globalThis.fetch;
   if (typeof origFetch === 'function') {
-    globalThis.fetch = function fetch(input, init) {
-      if (arguments.length === 1 && raceRequests.has(input)) {
+    const wrappedFetch = function fetch(input) {
+      if (arguments.length === 1 && raceRequests.has(input) && (this === undefined || this === globalThis || this instanceof WorkerGlobalScope)) {
         const id = raceRequests.get(input);
         raceRequests.delete(input);
         return takeRaceResponse(id);
       }
       return reflectApply(origFetch, this, arguments);
     };
+    if (workerProto && fetchDesc) {
+      defineProperty(workerProto, 'fetch', {
+        value: wrappedFetch,
+        writable: fetchDesc.writable,
+        enumerable: fetchDesc.enumerable,
+        configurable: fetchDesc.configurable,
+      });
+    } else {
+      globalThis.fetch = wrappedFetch;
+    }
   }
 
   // `FetchEvent.handled`: resolved when the event's outcome is known and good, rejected for a
