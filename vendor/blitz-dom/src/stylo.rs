@@ -3656,7 +3656,9 @@ impl Node {
                     let value = if named == "none" {
                         ListStyleType::none()
                     } else {
-                        ListStyleType(CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))))
+                        ListStyleType(style::values::generics::position::TreeScoped::with_default_level(
+                            CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))),
+                        ))
                     };
                     push_style(PropertyDeclaration::ListStyleType(value));
                 }

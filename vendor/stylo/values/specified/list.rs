@@ -7,6 +7,7 @@
 use crate::counter_style::{CounterStyle, CounterStyleParsingFlags};
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
+use crate::values::generics::position::TreeScoped;
 use cssparser::{Parser, Token};
 use style_traits::{ParseError, StyleParseErrorKind};
 
@@ -18,7 +19,6 @@ use style_traits::{ParseError, StyleParseErrorKind};
     MallocSizeOf,
     PartialEq,
     SpecifiedValueInfo,
-    ToComputedValue,
     ToCss,
     ToResolvedValue,
     ToShmem,
@@ -26,25 +26,39 @@ use style_traits::{ParseError, StyleParseErrorKind};
 )]
 #[repr(transparent)]
 #[typed(todo_derive_fields)]
-pub struct ListStyleType(pub CounterStyle);
+pub struct ListStyleType(pub TreeScoped<CounterStyle>);
+
+impl crate::values::computed::ToComputedValue for ListStyleType {
+    type ComputedValue = Self;
+
+    #[inline]
+    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self {
+        Self(self.0.to_computed_value(context))
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &Self) -> Self {
+        Self(crate::values::computed::ToComputedValue::from_computed_value(&computed.0))
+    }
+}
 
 impl ListStyleType {
     /// Initial specified value for `list-style-type`.
     #[inline]
     pub fn disc() -> Self {
-        Self(CounterStyle::disc())
+        Self(TreeScoped::with_default_level(CounterStyle::disc()))
     }
 
     /// none value.
     #[inline]
     pub fn none() -> Self {
-        Self(CounterStyle::None)
+        Self(TreeScoped::with_default_level(CounterStyle::None))
     }
 
     /// Returns whether `self` is a particular identifier.
     #[inline]
     pub fn is_name(&self, n: &crate::Atom) -> bool {
-        self.0.is_name(n)
+        self.0.value.is_name(n)
     }
 
     /// Convert from gecko keyword to list-style-type.
@@ -60,7 +74,7 @@ impl ListStyleType {
             return Self::none();
         }
 
-        Self(CounterStyle::Name(CustomIdent(match v8 {
+        Self(TreeScoped::with_default_level(CounterStyle::Name(CustomIdent(match v8 {
             structs::ListStyle_Disc => atom!("disc"),
             structs::ListStyle_Circle => atom!("circle"),
             structs::ListStyle_Square => atom!("square"),
@@ -70,20 +84,20 @@ impl ListStyleType {
             structs::ListStyle_LowerAlpha => atom!("lower-alpha"),
             structs::ListStyle_UpperAlpha => atom!("upper-alpha"),
             _ => unreachable!("Unknown counter style keyword value"),
-        })))
+        }))))
     }
 
     /// Is this a bullet? (i.e. `list-style-type: disc|circle|square|disclosure-closed|disclosure-open`)
     #[inline]
     pub fn is_bullet(&self) -> bool {
-        self.0.is_bullet()
+        self.0.value.is_bullet()
     }
 }
 
 impl Parse for ListStyleType {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         let flags = CounterStyleParsingFlags::ALLOW_NONE | CounterStyleParsingFlags::ALLOW_STRING;
-        Ok(Self(CounterStyle::parse(context, input, flags)?))
+        Ok(Self(TreeScoped::with_default_level(CounterStyle::parse(context, input, flags)?)))
     }
 }
 
