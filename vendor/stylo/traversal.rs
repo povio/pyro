@@ -235,7 +235,8 @@ pub fn resolve_style<E>(
 where
     E: TElement,
 {
-    let ignore_existing = crate::properties::unforced_colors_active();
+    let ignore_existing =
+        crate::properties::unforced_colors_active() || crate::properties::force_visited_links_active();
     debug_assert!(
         ignore_existing
             || rule_inclusion == RuleInclusion::DefaultOnly

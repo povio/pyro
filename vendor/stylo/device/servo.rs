@@ -675,7 +675,7 @@ impl Device {
                 | SystemColor::Inactivecaptiontext => srgb(109, 109, 109),
                 SystemColor::Highlight => srgb(0, 65, 198),
                 SystemColor::Highlighttext => srgb(0, 0, 0),
-                SystemColor::Mark => srgb(255, 235, 59),
+                SystemColor::Mark => srgb(255, 255, 0),
                 SystemColor::Marktext => srgb(0, 0, 0),
                 SystemColor::Selecteditem => srgb(0, 102, 204),
                 SystemColor::Selecteditemtext => srgb(255, 255, 255),

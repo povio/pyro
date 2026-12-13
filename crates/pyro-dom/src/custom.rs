@@ -516,6 +516,7 @@ impl Dom {
             if self.n(i).element().is_some_and(|e| e.attrs.iter().any(|a| a.name == *name)) {
                 continue;
             }
+            self.bump();
             self.append_attr(i, name.clone(), value);
         }
         Ok(())

@@ -1536,6 +1536,20 @@ impl Browser {
                             }
                         }
                     }
+                } else if event.kind == pyro_dom::script::ResourceKind::StyleText
+                    && (event.reason == pyro_dom::script::ResourceReason::Removed
+                        || host.dom.borrow().is_connected(event.node).unwrap_or(false))
+                {
+                    // HTML: connected `<style>` elements load `@import`s even without a browsing context.
+                    let target = FrameKey::from(host.page);
+                    if event.reason == pyro_dom::script::ResourceReason::Removed {
+                        style_nodes.remove(&event.node);
+                        self.style_element_event(target, event.node, event.reason);
+                    } else if !style_nodes.contains(&event.node)
+                        && self.style_element_event(target, event.node, event.reason)
+                    {
+                        style_nodes.insert(event.node);
+                    }
                 }
                 continue;
             };

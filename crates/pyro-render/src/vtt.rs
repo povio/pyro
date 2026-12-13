@@ -14,12 +14,16 @@ struct Payload {
     #[serde(default)]
     styles: Vec<String>,
     #[serde(default)]
+    track_styles: Vec<Option<Vec<String>>>,
+    #[serde(default)]
     cues: Vec<Cue>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Cue {
+    #[serde(default)]
+    track_index: usize,
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -112,10 +116,28 @@ pub(crate) fn build_overlay(
 
     // 2. Collect embedded WebVTT STYLE blocks (placed after author stylesheets so they win
     //    cascade priority per WebVTT § 7.2, with @import and external URLs blocked).
+    //    When per-track `track_styles` are provided, scope each track's styles to its own cues.
     let mut embedded_cue_css = String::new();
     for block in &payload.styles {
         extract_at_rules(block, &mut font_faces);
         rewrite_cue_stylesheet(block, true, media_props, media_device, &mut embedded_cue_css);
+    }
+    for (ti, blocks) in payload.track_styles.iter().enumerate() {
+        let Some(blocks) = blocks else { continue };
+        let mut scoped = String::new();
+        for block in blocks {
+            extract_at_rules(block, &mut font_faces);
+            rewrite_cue_stylesheet(block, true, media_props, media_device, &mut scoped);
+        }
+        if !scoped.is_empty() {
+            let scoped = scoped
+                .replace(".vtt-cue-box", "@@VTT_BOX@@")
+                .replace(".vtt-region-child", "@@VTT_RCHILD@@")
+                .replace(".vtt-cue", &format!("[data-vtt-track=\"{ti}\"] .vtt-cue"))
+                .replace("@@VTT_BOX@@", &format!(".vtt-cue-box[data-vtt-track=\"{ti}\"]"))
+                .replace("@@VTT_RCHILD@@", &format!(".vtt-region-child[data-vtt-track=\"{ti}\"]"));
+            embedded_cue_css.push_str(&scoped);
+        }
     }
 
     // 3. Build cue HTML body (grouping cues by region when a region is attached).
@@ -160,7 +182,8 @@ pub(crate) fn build_overlay(
             let inner = cue_text_to_html(&cue.text, payload.current_time);
             let cue_attrs = cue_root_attrs(cue);
             body.push_str(&format!(
-                "<div class=\"vtt-region-child\" style=\"text-align:{align_css};\"><span class=\"vtt-cue\" data-vtt-root=\"1\"{cue_attrs}>{inner}</span></div>"
+                "<div class=\"vtt-region-child\" data-vtt-track=\"{}\" style=\"text-align:{align_css};\"><span class=\"vtt-cue\" data-vtt-root=\"1\"{cue_attrs}>{inner}</span></div>",
+                cue.track_index
             ));
         }
         body.push_str("</div>");
@@ -284,7 +307,8 @@ pub(crate) fn build_overlay(
         let inner = cue_text_to_html(&cue.text, payload.current_time);
         let cue_attrs = cue_root_attrs(cue);
         body.push_str(&format!(
-            "<div id=\"vtt-cue-{idx}\" class=\"vtt-cue-box\" style=\"{style}\"><span class=\"vtt-cue\" data-vtt-root=\"1\"{cue_attrs}>{inner}</span></div>"
+            "<div id=\"vtt-cue-{idx}\" class=\"vtt-cue-box\" data-vtt-track=\"{}\" style=\"{style}\"><span class=\"vtt-cue\" data-vtt-root=\"1\"{cue_attrs}>{inner}</span></div>",
+            cue.track_index
         ));
     }
 

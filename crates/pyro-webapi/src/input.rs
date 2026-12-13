@@ -534,6 +534,13 @@ fn set_active(page: &PageDom, doc: NodeId, el: Option<NodeId>) {
 
 fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>, token: &FocusTransition) {
     let _ = page.dom.borrow_mut().set_focused(doc, None);
+    {
+        let dom = page.dom.borrow();
+        let mut layout = page.layout.borrow_mut();
+        if layout.is_text_input(&dom, el) {
+            layout.element_scroll_to(&dom, el, Some(0), Some(0));
+        }
+    }
     // A button or checkable input that blurs stops being `:active`, pressed by Space or a pointer
     // (WPT checkable-active-onblur-with-click).
     // The element focus leaves for nothing is the sequential focus navigation starting point.
@@ -593,8 +600,8 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
                 && dom.is_disabled(f).unwrap_or(false)
         })
     };
-    if let Some(f) = lost {
-        blur_element(page, f);
+    if lost.is_some() {
+        schedule_focus_fixup(page);
     }
 }
 
@@ -654,10 +661,18 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
         };
         (f, prev, focused_tabindex)
     };
-    blur_element(page, focused);
-    // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
-    // (the removal itself will find the element unfocused), so queue `focusreset` for the document
-    // the element was in (whatwg/html#13050). A blur handler that focused something else cancels it.
+    if crate::editing::editing_host(&page.dom.borrow(), focused).is_some() {
+        page.caret_hidden.set(true);
+        if page.editing_target.get() == Some(focused) {
+            page.editing_target.set(None);
+        }
+    }
+    let doc = page.document();
+    let _ = page.dom.borrow_mut().set_focused(doc, None);
+    page.focus_values.borrow_mut().remove(&focused);
+    crate::interest::focus_changed(page, Some(focused), None);
+    // The removal left nothing focused: queue `focusreset` for the document the element was in
+    // (whatwg/html#13050).
     let mut dom = page.dom.borrow_mut();
     if let Ok(doc) = dom.node_document(focused) {
         if dom.focused(doc).ok().flatten().is_none() {
@@ -677,13 +692,10 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
 /// area, i.e. it landed in an inert or non-rendered subtree. As in Chromium
 /// the element then gets `blur` and `focusout` and the body is active.
 pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
-    let Some(hooks) = page.hooks() else { return };
-    let weak = Rc::downgrade(page);
-    hooks.post_task(Box::new(move || {
-        if let Some(page) = weak.upgrade() {
-            run_focus_fixup(&page);
-        }
-    }));
+    page.pending_focus_fixup.set(true);
+    if let Some(hooks) = page.hooks() {
+        hooks.request_rendering_frame();
+    }
 }
 
 /// Elements that take typed text (text controls, editable content): mouse
@@ -818,8 +830,8 @@ pub fn run_focus_fixup(page: &Rc<PageDom>) {
             || default_summary_stop(&layout, &dom, f);
         (!focusable).then_some(f)
     };
-    if let Some(f) = lost {
-        blur_element(page, f);
+    if lost.is_some() {
+        schedule_focus_fixup(page);
     }
 }
 
@@ -836,6 +848,9 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
     // Permission elements: a change of their look or place restarts their click cooldown (one
     // empty-map test without any).
     crate::permission_element::observe(page);
+    if page.pending_focus_fixup.replace(false) {
+        run_focus_fixup(page);
+    }
     if page.dom.borrow().focused(page.document()).ok().flatten().is_none() {
         return;
     }
@@ -844,12 +859,17 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let area = dom.element(f).is_ok_and(|e| e.is_html() && &*e.name.local == "area");
+        let dialog = dom.element(f).is_ok_and(|e| e.is_html() && &*e.name.local == "dialog");
         // Not rendered, `visibility: hidden` (Chromium's focusable-style check: a style change or a
         // container query that hides the focused element blurs it; WPT css-conditional
         // `container-queries/layout-dependent-focus`), or inert (`inert` on it or an ancestor, a
         // modal dialog elsewhere): no longer a focusable area.
         let rendered = layout.check_visibility(&dom, f, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false });
-        (!area && !page.popover.forced_focus(f) && (!rendered || layout.style().is_inert(&dom, f))).then_some(f)
+        let focusable = area || dialog
+            || node_focusable(&layout, &dom, f)
+            || is_keyboard_focusable_scroller(&layout, &dom, f)
+            || default_summary_stop(&layout, &dom, f);
+        (!area && !page.popover.forced_focus(f) && (!rendered || layout.style().is_inert(&dom, f) || !focusable)).then_some(f)
     };
     if let Some(f) = lost {
         blur_element(page, f);

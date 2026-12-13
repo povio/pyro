@@ -1169,6 +1169,11 @@ pub trait GeometrySource {
     fn element_unforced_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// Whether SVG `<filter>` `key` or any descendant has a `:visited` `flood-color`
+    /// or `lighting-color` that differs from its unvisited value.
+    fn svg_filter_visited_differs(&self, _key: u64) -> Option<bool> {
+        None
+    }
     fn generated_hit(&self, _owner: u64, _x: f64, _y: f64) -> Option<GeneratedHit> { None }
 
     fn flex_reading_positions(&self, _owner: u64) -> Vec<(u64, usize, usize)> { Vec::new() }
@@ -1261,6 +1266,11 @@ pub trait GeometrySource {
     /// the markers of the scroll container `owner`'s group in order, and the index of the active one.
     fn scroll_marker_group_targets(&self, _owner: u64) -> Option<(Vec<Option<(u64, Option<u32>)>>, Option<usize>)> {
         None
+    }
+    /// pyro: the `::scroll-marker` boxes of `owner`'s group that have `scroll-snap-align` set:
+    /// `(target_key, [x, y, width, height], fixed, align, always)`.
+    fn scroll_marker_snap_areas(&self, _owner: u64) -> Vec<(u64, [f64; 4], bool, String, bool)> {
+        Vec::new()
     }
     /// pyro: the `::scroll-button()` of the element `owner` that the painted hit test finds at the
     /// client point (`x`, `y`), as [`Self::generated_hit`]: the physical direction it scrolls

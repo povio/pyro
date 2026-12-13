@@ -1669,6 +1669,9 @@ fn collect_layout_children_with_wrap(
                     container_node_id,
                     needs_wrap: text_item_needs_wrap,
                 });
+                if doc.first_line_styles {
+                    super::first_line::style_node_for(doc, container_node_id);
+                }
                 return push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
             }
 

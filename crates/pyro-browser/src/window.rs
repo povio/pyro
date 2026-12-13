@@ -1647,12 +1647,11 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     for frame in &frame_tree_extra {
         pyro_webapi::layout_api::record_remembered_sizes(frame);
     }
-    // HTML "update the rendering": the focused element loses focus when it is no longer
-    // rendered (the focus fixup rule, after the frame's style update).
-    pyro_webapi::input::run_rendering_focus_fixup(&w.target.page);
     // HTML "update the rendering": the ResizeObserver step, after the callbacks' and the style
     // update's changes (no work without an observer, or when the layout did not change).
     pyro_webapi::resize_observer::rendering_step(&w.target.page);
+    // HTML "update the rendering": the focus fixup rule runs after ResizeObserver.
+    pyro_webapi::input::run_rendering_focus_fixup(&w.target.page);
     // HTML "update the rendering": update intersection observations after ResizeObserver.
     pyro_webapi::intersection_observer::after_task(&w.target.page);
     for frame in &frame_tree_extra {

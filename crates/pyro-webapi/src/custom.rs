@@ -785,11 +785,13 @@ pub(crate) fn run_upgrades(page: &Rc<PageDom>) {
                 (doc != page.document() && dom.is_in_active_document(doc)).then_some(doc)
             }).collect()
         };
-        let mut resolved = FxHashMap::default();
+        let mut resolved: FxHashMap<NodeId, Option<Rc<PageDom>>> = FxHashMap::default();
         let (batch, deferred): (Vec<_>, Vec<_>) = batch.into_iter().zip(foreign).partition(|(_, doc)| {
-            doc.is_none_or(|doc| *resolved.entry(doc).or_insert_with(|| document_page(page, doc).is_some()))
+            doc.is_none_or(|doc| {
+                resolved.entry(doc).or_insert_with(|| document_page(page, doc)).is_some()
+            })
         });
-        let batch: Vec<_> = batch.into_iter().map(|(candidate, _)| candidate).collect();
+        let batch: Vec<_> = batch.into_iter().map(|(candidate, doc)| (candidate, doc)).collect();
         let deferred: Vec<_> = deferred.into_iter().map(|(candidate, _)| candidate).collect();
         if !deferred.is_empty() {
             page.dom.borrow_mut().requeue_upgrade_reactions(deferred);
@@ -801,22 +803,26 @@ pub(crate) fn run_upgrades(page: &Rc<PageDom>) {
         // any author constructor. It may adopt a later sibling or remove
         // the document that provided that sibling's definition.
         let main = page.main_world_realm().map(|r| r.id()).unwrap_or(RealmId(0));
-        let prepared: Vec<_> = batch.into_iter().map(|candidate| {
+        let prepared: Vec<_> = batch.into_iter().map(|(candidate, doc)| {
+            let target_page = doc
+                .and_then(|d| resolved.get(&d).and_then(|p| p.as_ref()))
+                .unwrap_or(page)
+                .clone();
             let selected = match &candidate {
                 pyro_dom::upgrade::UpgradeCandidate::Created { document, registry, name, .. } => {
-                    registry_owner(page, *document, *registry, main)
+                    registry_owner(&target_page, *document, *registry, main)
                         .and_then(|(owner, key)| prepare_upgrade(owner, key, name.clone()))
                 }
                 pyro_dom::upgrade::UpgradeCandidate::Connected(_) => None,
             };
-            (candidate, selected)
+            (candidate, target_page, selected)
         }).collect();
-        for (candidate, selected) in prepared {
+        for (candidate, target_page, selected) in prepared {
             match candidate {
-                pyro_dom::upgrade::UpgradeCandidate::Connected(el) => try_upgrade(page, el),
+                pyro_dom::upgrade::UpgradeCandidate::Connected(el) => try_upgrade(&target_page, el),
                 pyro_dom::upgrade::UpgradeCandidate::Created { node, document, registry, .. } => {
-                    if let Some(upgrade) = selected { upgrade.run(page, node); }
-                    page.dom.borrow_mut().finish_created_upgrade(node, document, registry);
+                    if let Some(upgrade) = selected { upgrade.run(&target_page, node); }
+                    target_page.dom.borrow_mut().finish_created_upgrade(node, document, registry);
                 }
             }
         }

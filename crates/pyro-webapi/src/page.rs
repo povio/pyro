@@ -395,6 +395,7 @@ pub struct PageDom {
     /// The DOM version scroll offsets were last re-clamped at, and whether a
     /// re-clamp is queued for the next frame (`layout_api::clamp_scrolls`).
     pub(crate) scroll_clamp: Cell<(Option<u64>, bool)>,
+    pub(crate) pending_focus_fixup: Cell<bool>,
     pub(crate) mutations: crate::mutation_observer::BindingState,
     /// `<img>` `currentSrc` between a relevant mutation and the microtask it queues
     /// (`html::current_src_checkpoint`).
@@ -513,6 +514,8 @@ pub struct PageDom {
     /// paired with the post-paint `(render_stamp, base_url)` so synchronous invalidations inside
     /// `onpaint` (`elementsFromPoint`) do not affect the current presented frame.
     pub(crate) pre_paint_render: RefCell<Option<(crate::render_snapshot::RenderSnapshot, (u64, u64, u64), String)>>,
+    /// Frozen render snapshot captured when a view transition begins rendering suppression.
+    pub(crate) suppressed_render: RefCell<Option<crate::render_snapshot::RenderSnapshot>>,
     /// ARIA element reflection (`ariaLabelledByElements`, ...): per element and attribute, the
     /// elements set explicitly and the frozen array last returned (html.rs `AriaRefs`).
     pub(crate) aria_refs: RefCell<FxHashMap<(NodeId, &'static str), crate::html::AriaRefs>>,
@@ -1904,6 +1907,7 @@ impl PageDom {
             cv_auto_states: Default::default(),
             cv_auto_check: Default::default(),
             scroll_clamp: Default::default(),
+            pending_focus_fixup: Cell::new(false),
             fetch_state: Default::default(),
             xhr_state: Default::default(),
             file_readers: Default::default(),
@@ -1949,6 +1953,7 @@ impl PageDom {
             dispose_hooks: RefCell::new(Vec::new()),
             html_in_canvas: Default::default(),
             pre_paint_render: RefCell::new(None),
+            suppressed_render: RefCell::new(None),
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
             editing_target: Cell::new(None),
@@ -2586,6 +2591,7 @@ impl PageDom {
         if !self.detached.replace(true) {
             crate::popup::close_document_pips(self);
             crate::popup::document_pip_left(self);
+            crate::image_decode::reject_all_in_document(self);
             self.release_activity();
         }
         crate::custom::release_document(self);
@@ -2640,6 +2646,7 @@ impl PageDom {
         // record of it when it is a Picture-in-Picture window's document that a navigation replaced.
         crate::popup::close_document_pips(self);
         crate::popup::document_pip_left(self);
+        crate::image_decode::reject_all_in_document(self);
         crate::webmcp::release_document(self);
         self.release_activity();
     }
@@ -2765,6 +2772,7 @@ impl PageDom {
         drop(self.highlights.take());
         drop(self.target_text.take());
         self.pre_paint_render.take();
+        self.suppressed_render.take();
         self.pending_fragment.take();
         self.sequential_start.take();
         self.sequential_start_tabindex.take();

@@ -202,6 +202,11 @@ impl PageDom {
 
     /// Returns the pre-`onpaint` presented snapshot if no post-`onpaint` DOM/sheet changes occurred.
     pub fn pre_paint_snapshot(&self, stamp: &(u64, u64, u64), base_url: &str) -> Option<RenderSnapshot> {
+        if self.view_transition_suppressed() {
+            if let Some(snap) = self.suppressed_render.borrow().as_ref() {
+                return Some(snap.clone());
+            }
+        }
         let borrowed = self.pre_paint_render.borrow();
         let (snap, recorded_stamp, base) = borrowed.as_ref()?;
         if recorded_stamp == stamp && base == base_url {
@@ -253,6 +258,7 @@ impl PageDom {
             || !self.video_frames().is_empty()
             || !self.image_anim_times().is_empty()
             || self.pre_paint_render.borrow().is_some()
+            || self.view_transition_suppressed()
             || self.has_layout_worklet()
             || crate::editing::composed_selection_range(self).is_some()
         {

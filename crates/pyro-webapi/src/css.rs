@@ -95,12 +95,6 @@ const UNPARSED: &[&str] = &[
     "-webkit-hyphens",
     "-webkit-line-clamp",
     "-webkit-mask",
-    "-webkit-mask-box-image",
-    "-webkit-mask-box-image-outset",
-    "-webkit-mask-box-image-repeat",
-    "-webkit-mask-box-image-slice",
-    "-webkit-mask-box-image-source",
-    "-webkit-mask-box-image-width",
     "-webkit-mask-image",
     "-webkit-mask-position",
     "-webkit-mask-repeat",
@@ -1115,15 +1109,7 @@ fn expose_on_style_properties_prototype(property: &str) -> bool {
                 | "scroll-snap-margin-right"
                 | "scroll-snap-margin-bottom"
                 | "scroll-snap-margin-left"
-                | "max-size"
-                | "min-size"
                 | "-webkit-font-smoothing"
-                | "-webkit-mask-box-image"
-                | "-webkit-mask-box-image-outset"
-                | "-webkit-mask-box-image-repeat"
-                | "-webkit-mask-box-image-slice"
-                | "-webkit-mask-box-image-source"
-                | "-webkit-mask-box-image-width"
                 | "-webkit-print-color-adjust"
                 | "-webkit-user-drag"
         )
@@ -1141,7 +1127,8 @@ impl JsClass for CssStyleProperties {
         let computed_names = crate::layout_api::computed_property_names();
         let names = crate::layout_api::property_attribute_names();
         assert!(names.len() <= MAX_STYLE_PROPERTIES, "CSS properties beyond getter table: raise MAX_STYLE_PROPERTIES");
-        for (i, attrs) in names.iter().enumerate() {
+        let ordinary = computed_names.len() - crate::computed_properties::EPUB_ALIASES.len();
+        for (i, attrs) in names[..ordinary].iter().enumerate() {
             if !expose_on_style_properties_prototype(computed_names[i]) {
                 continue;
             }

@@ -328,7 +328,7 @@ impl WorkerStart {
             url,
             name: String::new(),
             script: Some(script),
-            script_mime: None,
+            script_mime: Some("text/javascript".to_owned()),
             prefetched: None,
             net,
             poster,

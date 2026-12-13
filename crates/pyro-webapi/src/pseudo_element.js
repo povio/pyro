@@ -70,6 +70,7 @@
     get parent() { return this.#parent; }
     get selectorText() { return this.#selector; }
     pseudo(type) {
+      if (!(#element in this)) throw new TypeError('Illegal invocation');
       if (arguments.length === 0) throw new TypeError('A pseudo-element selector is required');
       const parsed = native.parse(type);
       if (!parsed) return null;

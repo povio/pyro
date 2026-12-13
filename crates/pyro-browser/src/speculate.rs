@@ -429,12 +429,10 @@ impl Browser {
                         }
                         with_policy(request, referrer_policy)
                     }
-                    Prescanned::VideoPoster { .. } if url.starts_with("blob:") => None,
-                    Prescanned::VideoPoster { .. } => {
-                        let mut request = requester.request(url, ResourceKind::Image, None, None);
-                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Video);
-                        with_policy(request, None)
-                    }
+                    // `<video poster>` is fetched by layout after parsing, so speculating it ahead
+                    // either duplicates its Resource Timing entry or records `loadTime` before
+                    // script measurement.
+                    Prescanned::VideoPoster { .. } => None,
                     // As `svg_image_event` fetches it (for its `load` and `error` events): an
                     // object-kind request whose CORS mode is its `crossorigin` attribute's.
                     Prescanned::SvgImage { .. } if url.starts_with("blob:") || url.starts_with("about:") => None,

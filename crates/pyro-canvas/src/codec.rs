@@ -322,6 +322,37 @@ pub fn decode_wide_gamut_bitmap(
                 float_pixels: decode_raw_png_float(bytes),
             });
         }
+        Some([primaries @ (1 | 12), 16, 0, 1]) => {
+            let space = if primaries == 12 {
+                DecodedColorSpace::DisplayP3Linear
+            } else {
+                DecodedColorSpace::SrgbLinear
+            };
+            let float_pixels = decode_raw_png_float(bytes).map(|mut fp| {
+                const M1: f64 = 2610.0 / 16384.0;
+                const M2: f64 = 2523.0 / 4096.0 * 128.0;
+                const C1: f64 = 3424.0 / 4096.0;
+                const C2: f64 = 2413.0 / 4096.0 * 32.0;
+                const C3: f64 = 2392.0 / 4096.0 * 32.0;
+                for px in fp.chunks_exact_mut(4) {
+                    for ch in &mut px[..3] {
+                        let e = f64::from((*ch).clamp(0.0, 1.0));
+                        let em2 = e.powf(1.0 / M2);
+                        let num = (em2 - C1).max(0.0);
+                        let den = (C2 - C3 * em2).max(1e-12);
+                        let l = (num / den).powf(1.0 / M1);
+                        *ch = (l * 10000.0 / 203.0) as f32;
+                    }
+                }
+                fp
+            });
+            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+                pixmap,
+                space,
+                display_p3: None,
+                float_pixels,
+            });
+        }
         _ => {}
     }
     if bytes.starts_with(b"\xff\xd8\xff") {

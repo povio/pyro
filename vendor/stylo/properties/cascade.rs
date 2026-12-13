@@ -571,6 +571,23 @@ pub fn with_unforced_colors<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+std::thread_local! {
+    static FORCE_VISITED_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns true while ancestor links are temporarily treated as `:visited` for filter tainting.
+pub fn force_visited_links_active() -> bool {
+    FORCE_VISITED_LINKS.with(|c| c.get())
+}
+
+/// Runs `f` treating all links as `:visited` and ignoring cached ancestor styles.
+pub fn with_forced_visited_links<R>(f: impl FnOnce() -> R) -> R {
+    let prev = FORCE_VISITED_LINKS.with(|c| c.replace(true));
+    let out = f();
+    FORCE_VISITED_LINKS.with(|c| c.set(prev));
+    out
+}
+
 /// For ignored colors mode, we sometimes want to do something equivalent to
 /// "revert-or-initial", where we `revert` for a given origin, but then apply a
 /// given initial value if nothing in other origins did override it.

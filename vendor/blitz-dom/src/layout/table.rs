@@ -5080,6 +5080,11 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
         set_cell_baseline_offset(&mut self.doc.nodes[cell], offset);
     }
 
+    fn set_table_cell_collapsed_offset(&mut self, _node_id: taffy::NodeId, child_node_id: taffy::NodeId, offset: f32) {
+        let cell = self.ctx.cells[usize::from(child_node_id)].node_id;
+        self.doc.nodes[cell].layout_data_mut().table_collapsed_offset = offset;
+    }
+
     fn table_cell_baseline(
         &mut self,
         _node_id: taffy::NodeId,

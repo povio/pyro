@@ -108,6 +108,14 @@ pub(crate) fn reject_all(page: &PageDom, el: NodeId) {
     }
 }
 
+/// Rejects every pending `decode()` in `page` (e.g. when its document becomes inactive).
+pub(crate) fn reject_all_in_document(page: &PageDom) {
+    let keys: Vec<NodeId> = page.image_decodes.borrow().keys().copied().collect();
+    for el in keys {
+        settle(page, el, |_| false);
+    }
+}
+
 impl PageDom {
     /// Embedder: an `<img>` started (`keep`) or finished (or dropped) a
     /// request. Its wrappers, which hold its listeners, stay alive

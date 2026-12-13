@@ -204,6 +204,7 @@ type SnapBox = (NodeId, Option<usize>);
 /// target, which its snap events report (WPT css-scroll-snap `snap-events-with-pseudo-target`).
 const SNAP_BEFORE: usize = usize::MAX - 1;
 const SNAP_AFTER: usize = usize::MAX;
+const SNAP_MARKER_BASE: usize = 1 << 30;
 
 /// pyro: a snap event's snap target for the box `target` of `scroller`: retargeted against it
 /// (CSS Scroll Snap 2 § 5.1), so an area in a shadow tree reports its host.
@@ -1756,6 +1757,11 @@ impl Layout {
         self.layout_box(dom, el).map_or([0.0; 4], |b| b.padding)
     }
 
+    /// `el`'s border widths in layout px (`[TOP, RIGHT, BOTTOM, LEFT]`).
+    pub fn border_widths(&self, dom: &Dom, el: NodeId) -> [f64; 4] {
+        self.layout_box(dom, el).map_or([0.0; 4], |b| b.border)
+    }
+
     /// `el`'s untransformed content-box origin in layout px, for pixel-snapped
     /// `ResizeObserverEntry.devicePixelContentBoxSize`.
     pub fn content_box_origin(&self, dom: &Dom, el: NodeId) -> (f64, f64) {
@@ -1836,6 +1842,10 @@ impl Layout {
                 | "time"
                 | "number"
         )
+    }
+
+    pub fn is_text_input(&self, dom: &Dom, el: NodeId) -> bool {
+        self.text_input_vertical(dom, el).is_some()
     }
 
     fn text_input_vertical(&self, dom: &Dom, el: NodeId) -> Option<bool> {
@@ -2197,16 +2207,39 @@ impl Layout {
         }
         let (sl, st) = self.scroll_position(Some(el));
         let mut left = None;
-        if cx < sl as f64 {
-            left = Some(cx.floor() as i32);
-        } else if cx > sl as f64 + cw {
-            left = Some((cx - cw).ceil() as i32);
-        }
         let mut top = None;
-        if cy < st as f64 {
-            top = Some(cy.floor() as i32);
-        } else if cy + caret_rect.height > st as f64 + ch {
-            top = Some((cy + caret_rect.height - ch).ceil() as i32);
+        if !is_textarea && self.text_input_vertical(dom, el) == Some(true) {
+            let inline_len = ch;
+            if self.scroll_reversed(dom, el, Axis::Height) {
+                let cur = -st as f64;
+                if cx < cur {
+                    top = Some(-(cx.floor() as i32));
+                } else if cx > cur + inline_len {
+                    top = Some(-((cx - inline_len).ceil() as i32));
+                }
+            } else if cx < st as f64 {
+                top = Some(cx.floor() as i32);
+            } else if cx > st as f64 + inline_len {
+                top = Some((cx - inline_len).ceil() as i32);
+            }
+        } else {
+            if !is_textarea && self.scroll_reversed(dom, el, Axis::Width) {
+                let cur = -sl as f64;
+                if cx < cur {
+                    left = Some(-(cx.floor() as i32));
+                } else if cx > cur + cw {
+                    left = Some(-((cx - cw).ceil() as i32));
+                }
+            } else if cx < sl as f64 {
+                left = Some(cx.floor() as i32);
+            } else if cx > sl as f64 + cw {
+                left = Some((cx - cw).ceil() as i32);
+            }
+            if cy < st as f64 {
+                top = Some(cy.floor() as i32);
+            } else if cy + caret_rect.height > st as f64 + ch {
+                top = Some((cy + caret_rect.height - ch).ceil() as i32);
+            }
         }
         if left.is_none() && top.is_none() {
             return false;
@@ -5456,7 +5489,7 @@ impl Layout {
             Some(wm) if wm.is_vertical() => Some(wm),
             _ => dom.body(doc).ok().flatten().and_then(|b| self.style.stylo_style(dom, b)).map(|s| s.writing_mode).or(root_wm),
         };
-        wm.is_some_and(|wm| wm.is_vertical() && !wm.is_bidi_ltr())
+        wm.is_some_and(|wm| wm.is_vertical() && !wm.is_inline_tb())
     }
 
     fn viewport_scroll_range(&self, dom: &Dom) -> ((i32, i32), (i32, i32)) {
@@ -6164,7 +6197,12 @@ impl Layout {
                     columns = source.column_boxes(crate::snapshot::render_key(id));
                 }
             }
-            if !element_area && pseudo_boxes.is_empty() && columns.is_empty() {
+            let marker_areas = if !is_scroller && (snap_x || snap_y) && self.has_scroll_marker_group(dom, id) {
+                source.map_or_else(Vec::new, |s| s.scroll_marker_snap_areas(crate::snapshot::render_key(id)))
+            } else {
+                Vec::new()
+            };
+            if !element_area && pseudo_boxes.is_empty() && columns.is_empty() && marker_areas.is_empty() {
                 continue;
             }
             // Which axes of this scroller own the area. Each axis has its own scroll container: the
@@ -6275,6 +6313,13 @@ impl Layout {
                 let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
                 push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, align_mode, always, own);
+            }
+            for (index, (target_key, [mx, my, mw, mh], fixed, align, always)) in marker_areas.into_iter().enumerate() {
+                let Some(target_id) = crate::geometry::node_of(dom, target_key) else { continue };
+                let (dx, dy) = self.ancestor_scroll_offset(dom, id);
+                let (sx, sy) = if fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
+                let r = Rect { x: mx - sx - dx, y: my - sy - dy, width: mw, height: mh };
+                push_area((target_id, Some(SNAP_MARKER_BASE + index)), r, [0.0; 4], &align, align_mode, dir.is_some() && always, own);
             }
         }
         for &(sb, candidates, covering, spans, bounds, align, always) in &areas {
@@ -9123,14 +9168,19 @@ impl Layout {
             let mut axes = ScrollAxes { x: any, y: any };
             let explicit = !script && self.element_scroll.contains_key(&node);
             let clip_box = intersect_clip_nodes(self, &clip_nodes);
+            let (stuck_x, stuck_y) = self.target_stuck_in_scroller(dom, el, node);
             let target = rect_override.unwrap_or_else(|| {
                 let mut r = self.scroll_margin_rect_clipped(dom, el, clip_box);
                 if script {
                     let sticky = self.sticky_map(dom);
                     if !sticky.is_empty() {
                         let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
-                        r.x -= kx;
-                        r.y -= ky;
+                        if !stuck_x {
+                            r.x -= kx;
+                        }
+                        if !stuck_y {
+                            r.y -= ky;
+                        }
                     }
                 }
                 r
@@ -9158,7 +9208,6 @@ impl Layout {
                 target_owns_snap_area = false;
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                 let [mut pl, mut pt, mut pr, mut pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
-                let (stuck_x, stuck_y) = self.target_stuck_in_scroller(dom, el, node);
                 if stuck_x { pl = 0.0; pr = 0.0; }
                 if stuck_y { pt = 0.0; pb = 0.0; }
                 let left = (axes.x || explicit)
@@ -9187,14 +9236,20 @@ impl Layout {
             return moved;
         }
         let clip_box = intersect_clip_nodes(self, &clip_nodes);
+        let root = dom.document_element(self.document()).ok().flatten();
+        let (stuck_x, stuck_y) = root.map_or((false, false), |r| self.target_stuck_in_scroller(dom, el, r));
         let target = rect_override.unwrap_or_else(|| {
             let mut r = self.scroll_margin_rect_clipped(dom, el, clip_box);
             if script {
                 let sticky = self.sticky_map(dom);
                 if !sticky.is_empty() {
                     let (kx, ky) = self.sticky_only_shift_in(dom, &sticky, el);
-                    r.x -= kx;
-                    r.y -= ky;
+                    if !stuck_x {
+                        r.x -= kx;
+                    }
+                    if !stuck_y {
+                        r.y -= ky;
+                    }
                 }
             }
             r
@@ -9205,7 +9260,6 @@ impl Layout {
             self.synced_geometry_source(dom).and_then(|s| s.viewport_gutters()).unwrap_or([0.0; 4]);
         let (offset_x, offset_y) = alignment.offsets(|| self.viewport_style_element(dom)
             .and_then(|node| self.style.stylo_style(dom, node)).map(|style| style.writing_mode));
-        let root = dom.document_element(self.document()).ok().flatten();
         let any_axes = if script { alignment.any_axes() } else { [false, false] };
         let (offset_x, offset_y) = if target_owns_snap_area {
             if let Some(container) = root.or_else(|| self.viewport_style_element(dom)) {
@@ -9217,7 +9271,9 @@ impl Layout {
             (offset_x, offset_y)
         };
         let (width, height) = (self.inner_width() as f64 - gl - gr, self.inner_height() as f64 - gt - gb);
-        let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, root, width, height);
+        let [mut pl, mut pt, mut pr, mut pb] = self.reveal_scroll_padding(dom, alignment, root, width, height);
+        if stuck_x { pl = 0.0; pr = 0.0; }
+        if stuck_y { pt = 0.0; pb = 0.0; }
         let left = offset_x(target.left() - gl - pl, target.width, (width - pl - pr).max(0.0), self.window_scroll.0 as i64);
         let top = offset_y(target.top() - gt - pt, target.height, (height - pt - pb).max(0.0), self.window_scroll.1 as i64);
         if self.window_scroll_to(dom, left, top) {
@@ -9555,7 +9611,11 @@ impl Layout {
                 | "margin-block-start" | "margin-block-end" | "margin-left" | "margin-right" | "margin-top" | "margin-bottom"
                 | "padding" | "padding-inline" | "padding-block" | "padding-inline-start" | "padding-inline-end"
                 | "padding-block-start" | "padding-block-end" | "padding-left" | "padding-right" | "padding-top" | "padding-bottom")
-            && declared.as_deref().is_some_and(|value| value.contains('%') || value.contains("auto"))
+            && (declared.as_deref().is_some_and(|value| value.contains('%') || value.contains("auto"))
+                || (name.starts_with("margin")
+                    && self.style.stylo_style(dom, el).is_some_and(|s| {
+                        !matches!(s.get_box().block_step_size, style::values::computed::Perspective::None)
+                    })))
             && !self.style.has_display_none(dom, el) && !self.computed(dom, el).display_contents
         {
             if let Some(value) = self.synced_geometry_source(dom)
@@ -9752,6 +9812,33 @@ impl Layout {
             }
             // The used size: content box, or border box under `box-sizing: border-box`.
             let Some(b) = self.layout_box(dom, el) else { return "auto".into() };
+            if !self.style.style_overridden() {
+                use style::values::computed::{Rotate, Scale, Translate};
+                let mut cur = Some(el);
+                let mut has_transform = false;
+                while let Some(node) = cur {
+                    if let Some(s) = self.style.stylo_style(dom, node) {
+                        let box_style = s.get_box();
+                        if !box_style.transform.0.is_empty()
+                            || !matches!(box_style.scale, Scale::None)
+                            || !matches!(box_style.rotate, Rotate::None)
+                            || !matches!(box_style.translate, Translate::None)
+                        {
+                            has_transform = true;
+                            break;
+                        }
+                    }
+                    cur = dom.parent_element(node).ok().flatten();
+                }
+                if has_transform {
+                    if let Some(used) = self.synced_geometry_source(dom)
+                        .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
+                        .filter(|value| value.ends_with("px"))
+                    {
+                        return used;
+                    }
+                }
+            }
             let border_box = self.style.computed_value(dom, el, "box-sizing").as_deref() == Some("border-box");
             let (size, start, end) =
                 if name == "width" { (b.rect.width, LEFT, RIGHT) } else { (b.rect.height, TOP, BOTTOM) };

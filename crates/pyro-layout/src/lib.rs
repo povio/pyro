@@ -1625,6 +1625,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_unforced_style(self.page, key))
     }
 
+    fn svg_filter_visited_differs(&self, key: u64) -> Option<bool> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.svg_filter_visited_differs(self.page, key))
+    }
+
     fn generated_hit(&self, owner: u64, x: f64, y: f64) -> Option<pyro_dom::geometry::GeneratedHit> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.generated_hit(self.page, owner, x, y))
     }
@@ -1799,6 +1803,10 @@ impl GeometrySource for BlitzGeometry {
 
     fn scroll_marker_group_targets(&self, owner: u64) -> Option<(Vec<Option<(u64, Option<u32>)>>, Option<usize>)> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.scroll_marker_group_targets(self.page, owner))
+    }
+
+    fn scroll_marker_snap_areas(&self, owner: u64) -> Vec<(u64, [f64; 4], bool, String, bool)> {
+        RENDERER.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|r| r.scroll_marker_snap_areas(self.page, owner))).unwrap_or_default())
     }
 
     fn scroll_button_hit(&self, owner: u64, x: f64, y: f64) -> Option<((i8, i8), bool)> {

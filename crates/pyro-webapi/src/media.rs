@@ -856,7 +856,7 @@ fn fire(page: &Rc<PageDom>, node: NodeId, generation: u32, ty: &str) -> bool {
 }
 
 /// Rejects promises (in their realms) with a DOMException.
-fn reject_all(promises: Vec<(WeakRealm, Deferred)>, name: &'static str, message: &'static str) {
+pub(crate) fn reject_all(promises: Vec<(WeakRealm, Deferred)>, name: &'static str, message: &'static str) {
     for (realm, deferred) in promises {
         let Some(realm) = realm.upgrade() else { continue };
         let Ok(s) = realm.scope() else { continue };
@@ -1787,6 +1787,20 @@ fn fetched(
         }
         _ => Err(FORMAT_ERROR),
     };
+    let probed = match probed {
+        Ok(info)
+            if source.is_some()
+                && is_video(page, node)
+                && info.video.is_some()
+                && !info.audio
+                && body
+                    .as_ref()
+                    .is_some_and(|(bytes, _)| !pyro_media::video::has_decodable_video_track(bytes)) =>
+        {
+            Err(FORMAT_ERROR)
+        }
+        other => other,
+    };
     match probed {
         Ok(info) => {
             // A video track a decoder of this build may read: its bytes
@@ -1924,7 +1938,7 @@ pub(crate) fn set_stream_frame<'s>(
         st.stream_frames += 1;
         let time = st.position_at(t);
         st.stream_frame =
-            Some(pyro_media::video::Frame { index: st.stream_frames, time, width: w, height: h, rgba: std::sync::Arc::new(rgba) });
+            Some(pyro_media::video::Frame { index: st.stream_frames, time, width: w, height: h, rgba: std::sync::Arc::new(rgba), display_p3: None });
         // The track's size changed: `videoWidth`/`videoHeight` follow (and `resize`).
         let resized = st.ready >= HAVE_METADATA && st.video != (w, h);
         if resized {

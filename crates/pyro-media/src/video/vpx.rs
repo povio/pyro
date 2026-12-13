@@ -812,7 +812,7 @@ impl Vpx {
 
     /// Converts the picture libvpx returned. `Ok(None)`: a format or colour description this decoder does not convert.
     /// `Err`: the picture does not fit what was read from the stream (a decoder bug), which ends the stream.
-    fn convert(&self, img: &sys::vpx_image_t, size: (u32, u32)) -> Result<Option<(u32, u32, Vec<u8>, Option<&'static str>)>, String> {
+    fn convert(&self, img: &sys::vpx_image_t, size: (u32, u32)) -> Result<Option<(u32, u32, Vec<u8>, Option<Vec<u8>>, Option<&'static str>)>, String> {
         let bad = |what: &str| Err(format!("libvpx returned an inconsistent picture ({what})"));
         let (width, height) = (img.d_w, img.d_h);
         if (width, height) != size {
@@ -895,7 +895,7 @@ impl Vpx {
                         out.extend_from_slice(&src[start..start + row_bytes]);
                     }
                 }
-                return Ok(Some((width, height, out, Some(fmt_name))));
+                return Ok(Some((width, height, out, None, Some(fmt_name))));
             }
         }
         let picture = Picture {
@@ -908,7 +908,12 @@ impl Vpx {
             full_range,
             matrix,
         };
-        Ok(Some((width, height, yuv::to_rgba(&picture, transfer), None)))
+        if matrix == Matrix::Bt2020 {
+            let (srgb, p3) = yuv::to_rgba_bt2020(&picture);
+            Ok(Some((width, height, srgb, Some(p3), None)))
+        } else {
+            Ok(Some((width, height, yuv::to_rgba(&picture, transfer), None, None)))
+        }
     }
 
     /// The matrix, range and output transfer of a picture; `None` for a colour description that is not converted
@@ -919,11 +924,15 @@ impl Vpx {
     /// BT.709-to-sRGB curve (unlike this crate's H.264 and AV1 packets); a `<video>` frame drawn to a canvas takes the
     /// matrix by resolution, BT.601 below 720 lines, which is also what H.264 and AV1 media elements do here.
     fn colour(&self, img: &sys::vpx_image_t, height: u32) -> Option<(Matrix, bool, OutputTransfer)> {
-        let transfer = OutputTransfer::Preserve;
         let unspecified = if self.packet_output { Matrix::Bt709 } else { Matrix::untagged(height) };
         if !self.vp9 {
             // A VP8 frame header carries no colour description (RFC 6386 section 9.2: a "color space" bit that
             // changes nothing in the decoder).
+            let transfer = if !self.packet_output && unspecified == Matrix::Bt601 {
+                OutputTransfer::Bt601ToSrgb
+            } else {
+                OutputTransfer::Preserve
+            };
             return Some((unspecified, false, transfer));
         }
         let matrix = match img.cs {
@@ -936,6 +945,11 @@ impl Vpx {
                 None => unspecified,
             },
             _ => return None,
+        };
+        let transfer = if !self.packet_output && matrix == Matrix::Bt601 {
+            OutputTransfer::Bt601ToSrgb
+        } else {
+            OutputTransfer::Preserve
         };
         Some((matrix, img.range == sys::VPX_CR_FULL_RANGE, transfer))
     }
@@ -990,15 +1004,15 @@ impl Decoder for Vpx {
             let img = unsafe { &*img };
             // A picture for a packet whose last frame is hidden is libvpx disagreeing with the header read here.
             let Some(size) = expected else { return Err("libvpx returned a picture for a hidden frame".into()) };
-            let (image, native_yuv) = if want(tag, img.d_w, img.d_h) {
+            let (image, display_p3, native_yuv) = if want(tag, img.d_w, img.d_h) {
                 match self.convert(img, size)? {
-                    Some((w, h, bytes, fmt)) => (Some((w, h, bytes)), fmt),
-                    None => (None, None),
+                    Some((w, h, bytes, p3, fmt)) => (Some((w, h, bytes)), p3, fmt),
+                    None => (None, None, None),
                 }
             } else {
-                (None, None)
+                (None, None, None)
             };
-            out.push(Decoded { tag, image, native_yuv });
+            out.push(Decoded { tag, image, display_p3, native_yuv });
             Ok(())
         });
         if result.is_err() {

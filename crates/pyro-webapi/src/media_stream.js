@@ -1145,6 +1145,7 @@
   const captureElement = (el) => {
     const stream = new MediaStream();
     const live = { audio: null, video: null };
+    let dropping = 0;
     const drop = () => {
       for (const kind of ['audio', 'video']) {
         const t = live[kind];
@@ -1153,10 +1154,18 @@
         const st = tracks.get(t);
         // The track ends first, the stream drops it in a later task.
         endTrack(st, false);
-        task(() => uaRemoveTrack(stream, t));
+        dropping++;
+        task(() => {
+          uaRemoveTrack(stream, t);
+          task(() => { dropping--; });
+        });
       }
     };
     const sync = () => {
+      if (dropping > 0) {
+        task(sync);
+        return;
+      }
       const kinds = native.elementKinds(el);
       if (!(kinds & 4) || el.ended) return;
       for (const [kind, bit] of [['video', 2], ['audio', 1]]) {

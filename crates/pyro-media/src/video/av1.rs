@@ -77,7 +77,7 @@ impl Av1 {
             };
             // SAFETY: the picture came from dav1d_get_picture.
             unsafe { dav1d_picture_unref(NonNull::new(&mut pic)) };
-            out.push(Decoded { tag, image, native_yuv: None });
+            out.push(Decoded { tag, image, display_p3: None, native_yuv: None });
         }
     }
 }

@@ -17,6 +17,7 @@
   const live = new Set();
   const pending = new Map();
   let pumpQueued = false;
+  let pendingSkips = 0;
 
   function deferred() {
     let resolve, reject;
@@ -25,9 +26,16 @@
   }
   const handled = (promise) => { promiseThen.call(promise, undefined, () => {}); };
   const later = (fn) => {
+    const run = () => {
+      if (pendingSkips > 0) {
+        setTimeout_(run, 0);
+        return;
+      }
+      fn();
+    };
     // The scope's frame: a realm without frames (a destroyed window's) still
     // settles its transitions.
-    try { raf(fn); } catch (_) { setTimeout_(fn, 0); }
+    try { raf(run); } catch (_) { setTimeout_(run, 0); }
   };
   const abortError = (message) => new DOMException(message, 'AbortError');
   // The scope of an element-scoped transition is marked from its start until the transition is
@@ -241,7 +249,13 @@
     // from a microtask so `finished` still settles.
     if (before) {
       if (st.inactive) promiseThen.call(PromiseCtor.resolve(), () => callUpdate(st));
-      else setTimeout_(() => callUpdate(st), 0);
+      else {
+        pendingSkips++;
+        setTimeout_(() => {
+          pendingSkips--;
+          callUpdate(st);
+        }, 0);
+      }
     }
     promiseThen.call(st.updateDone.promise, () => st.finished.resolve(), (e) => st.finished.reject(e));
   }

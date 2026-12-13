@@ -1588,6 +1588,49 @@ impl StyleEngine {
         external.as_ref()?.0.element_style(crate::snapshot::render_key(el))
     }
 
+    /// Whether `filter_el` or any descendant has a `:visited` style whose resolved
+    /// `flood-color` or `lighting-color` differs from its unvisited value
+    /// (Filter Effects: tainted filter primitives).
+    pub fn svg_filter_visited_differs(&self, dom: &Dom, filter_el: NodeId) -> bool {
+        if self.owns(dom, filter_el).is_some() && self.engine_styled(dom).is_some() {
+            if let Some(res) = self
+                .external
+                .borrow()
+                .as_ref()
+                .and_then(|(source, _)| source.svg_filter_visited_differs(crate::snapshot::render_key(filter_el)))
+            {
+                return res;
+            }
+        }
+        let mut stack = vec![filter_el];
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            if let Some(cv) = self.external_style(dom, id) {
+                if let Some(vs) = cv.visited_style() {
+                    let unvisited_view = cv.pyro_unvisited_view();
+                    let u_cv: &style::properties::ComputedValues = unvisited_view.as_ref().unwrap_or(&cv);
+                    let u_fg = u_cv.slow_clone_color();
+                    let v_fg = vs.slow_clone_color();
+                    if u_cv.get_svg().flood_color.resolve_to_absolute(&u_fg)
+                        != vs.get_svg().flood_color.resolve_to_absolute(&v_fg)
+                        || u_cv.get_svg().lighting_color.resolve_to_absolute(&u_fg)
+                            != vs.get_svg().lighting_color.resolve_to_absolute(&v_fg)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if let Ok(children) = dom.children(id) {
+                stack.extend(children);
+            }
+        }
+        false
+    }
+
     /// `el`'s starting style (`@starting-style`) from the layout engine (`None`: none applies).
     pub fn starting_style(
         &self,

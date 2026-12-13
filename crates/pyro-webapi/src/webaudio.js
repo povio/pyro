@@ -3020,14 +3020,20 @@
       c.pumpTimer = undefined;
       // Behind the clock by more than `bound` frames: skip ahead instead of computing them all.
       c.catchUp = (target, limit, bound) => {
-        const floorFrame = floor((target - bound) / quantum) * quantum;
-        if (c.rendered < floorFrame) c.rendered = floorFrame;
-        c.graphEpoch = (c.graphEpoch ?? 0) + 1;
-        for (let done = 0; c.rendered < target && done < limit; done++) {
-          renderBlock(c, c.rendered);
-          c.rendered += quantum;
+        if (c.catchingUp) return;
+        c.catchingUp = true;
+        try {
+          const floorFrame = floor((target - bound) / quantum) * quantum;
+          if (c.rendered < floorFrame) c.rendered = floorFrame;
+          c.graphEpoch = (c.graphEpoch ?? 0) + 1;
+          for (let done = 0; c.rendered < target && done < limit; done++) {
+            renderBlock(c, c.rendered);
+            c.rendered += quantum;
+          }
+          flushEnded(c);
+        } finally {
+          c.catchingUp = false;
         }
-        flushEnded(c);
       };
       c.syncPump = () => {
         const observed = c.state === 'running' && !!(c.pulled?.size || c.analyserNodes?.size);
@@ -3376,6 +3382,7 @@
     if (take) take(bus);
     // Started sources nothing pulled still play (and end) on time.
     for (const n of c.sources) if (n.q !== q) pull(n, q, f0);
+    if (c.pulled) for (const n of c.pulled) if (n.q !== q) pull(n, q, f0);
     if (c.analyserNodes) for (const ref of c.analyserNodes) {
       const node = ref.deref();
       if (!node) c.analyserNodes.delete(ref);
@@ -3394,7 +3401,6 @@
       if (!n) c.delayNodes.delete(ref);
       else if (n.q !== q && (n.inputs.length || n.blocks.size)) pull(n, q, f0);
     }
-    if (c.pulled) for (const n of c.pulled) if (n.q !== q) pull(n, q, f0);
     if (c.delayWriters?.size) {
       for (const n of c.delayWriters) writeDelay(n, q, f0);
       c.delayWriters.clear();

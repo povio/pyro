@@ -9,7 +9,7 @@
 //! realm's first use, and nothing exists for an element until its
 //! constructor calls `attachInternals()`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pyro_dom::forms::Validity;
@@ -52,12 +52,68 @@ pub(crate) fn face_entries(dom: &pyro_dom::Dom, el: NodeId, out: &mut Vec<(Strin
     }
 }
 
+#[derive(Default)]
+pub struct SubmitButtonBehaviorState {
+    attached: Cell<bool>,
+    name: RefCell<String>,
+    value: RefCell<String>,
+    disabled: Cell<bool>,
+}
+
+pub struct HtmlSubmitButtonBehavior;
+impl JsClass for HtmlSubmitButtonBehavior {
+    const NAME: &'static str = "HTMLSubmitButtonBehavior";
+    type Data = Rc<SubmitButtonBehaviorState>;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |s, new_target, _a| {
+            let ctor = s
+                .class_prototype::<Self>()?
+                .as_object()
+                .and_then(|p| p.get_atom("constructor").ok())
+                .and_then(|c| c.as_object());
+            if ctor.is_none_or(|c| !c.value().strict_equals(new_target.value())) {
+                return Err(JsError::Type("HTMLSubmitButtonBehavior cannot be subclassed.".into()));
+            }
+            let data = Rc::new(SubmitButtonBehaviorState::default());
+            let key = IdentityKey((1 << 59) | (8 << 56), Rc::as_ptr(&data) as u64);
+            s.wrap::<Self>(data, Some(key))
+        });
+        def.accessor(
+            "name",
+            |s, d| Ok(s.string(&d.name.borrow())),
+            |_s, d, v| {
+                *d.name.borrow_mut() = dom_string(v)?;
+                Ok(())
+            },
+        );
+        def.accessor(
+            "value",
+            |s, d| Ok(s.string(&d.value.borrow())),
+            |_s, d, v| {
+                *d.value.borrow_mut() = dom_string(v)?;
+                Ok(())
+            },
+        );
+        def.accessor(
+            "disabled",
+            |s, d| Ok(s.boolean(d.disabled.get())),
+            |_s, d, v| {
+                d.disabled.set(v.to_bool());
+                Ok(())
+            },
+        );
+    }
+}
+
 pub struct InternalsData {
     /// The target element, held strongly.
     el: NodeHold,
     /// ARIAMixin values set on the internals (default semantics; they are
     /// not reflected to content attributes).
     aria: RefCell<Vec<(&'static str, String)>>,
+    /// Element behaviors attached via `attachInternals({ behaviors })`.
+    behaviors: Vec<Rc<SubmitButtonBehaviorState>>,
 }
 
 impl InternalsData {
@@ -256,6 +312,23 @@ impl JsClass for ElementInternals {
             Ok(crate::collections::labels(s, d.page(), el)?.value())
         });
         def.getter("states", |s, d| states(s, d.page(), d.id()));
+        def.getter("behaviors", |s, d| {
+            let mut items = Vec::with_capacity(d.behaviors.len());
+            for b in &d.behaviors {
+                let key = IdentityKey((1 << 59) | (8 << 56), Rc::as_ptr(b) as u64);
+                let obj = match s.lookup_identity(key) {
+                    Some(o) => o,
+                    None => s.wrap::<HtmlSubmitButtonBehavior>(b.clone(), Some(key))?,
+                };
+                items.push(obj.value());
+            }
+            let arr = s.array(&items)?;
+            let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
+            if let Some(freeze_fn) = freeze.as_object() {
+                return freeze_fn.call(None, &[arr.value()]);
+            }
+            Ok(arr.value())
+        });
         aria_accessors!(
             def, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
             28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
@@ -329,8 +402,56 @@ fn validity_flags(v: Value<'_>) -> JsResult<Validity> {
     Ok(flags)
 }
 
-/// `HTMLElement.attachInternals()`.
-pub(crate) fn attach<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsResult<Value<'s>> {
+/// `HTMLElement.attachInternals(options)`.
+pub(crate) fn attach<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, options: Value<'s>) -> JsResult<Value<'s>> {
+    let mut parsed_behaviors: Vec<Rc<SubmitButtonBehaviorState>> = Vec::new();
+    if !options.is_nullish() {
+        let Some(opts) = options.as_object() else {
+            return Err(JsError::Type(
+                "Failed to execute 'attachInternals' on 'HTMLElement': parameter 1 ('options') is not an object.".into(),
+            ));
+        };
+        let behaviors_val = opts.get_atom("behaviors")?;
+        if !behaviors_val.is_undefined() {
+            let Some(seq_obj) = behaviors_val.as_object() else {
+                return Err(JsError::Type(
+                    "Failed to execute 'attachInternals' on 'HTMLElement': 'behaviors' is not a sequence.".into(),
+                ));
+            };
+            let arr_ctor = s.global().get_atom("Array")?.as_object().ok_or_else(|| JsError::Type("Array".into()))?;
+            let from_fn = arr_ctor.get_atom("from")?.as_object().ok_or_else(|| JsError::Type("Array.from".into()))?;
+            let arr = from_fn
+                .call(Some(arr_ctor), &[seq_obj.value()])?
+                .as_object()
+                .ok_or_else(|| JsError::Type("Array".into()))?;
+            let len = arr.get_atom("length")?.to_number()? as usize;
+            for i in 0..len {
+                let item = arr.get(&i.to_string())?;
+                let Some(b) = s.unwrap::<HtmlSubmitButtonBehavior>(item) else {
+                    return Err(JsError::Type(
+                        "Failed to execute 'attachInternals' on 'HTMLElement': Failed to convert value in 'behaviors' to 'ElementBehavior'.".into(),
+                    ));
+                };
+                if parsed_behaviors.iter().any(|existing| Rc::ptr_eq(existing, &b)) {
+                    return Err(JsError::Type(
+                        "Failed to execute 'attachInternals' on 'HTMLElement': Duplicate behavior instance in 'behaviors'.".into(),
+                    ));
+                }
+                if !parsed_behaviors.is_empty() {
+                    return Err(JsError::Type(
+                        "Failed to execute 'attachInternals' on 'HTMLElement': Multiple instances of the same behavior type are not allowed.".into(),
+                    ));
+                }
+                if b.attached.get() {
+                    return Err(JsError::Type(
+                        "Failed to execute 'attachInternals' on 'HTMLElement': Behavior is already attached to another element.".into(),
+                    ));
+                }
+                parsed_behaviors.push(b.clone());
+            }
+        }
+    }
+
     let not_supported = |why: &str| {
         Err(JsError::dom("NotSupportedError", format!("Failed to execute 'attachInternals' on 'HTMLElement': {why}")))
     };
@@ -358,7 +479,14 @@ pub(crate) fn attach<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRes
     if !page.dom.borrow_mut().attach_internals(el).js()? {
         return not_supported("ElementInternals for the specified element was already attached.");
     }
-    let data = InternalsData { el: NodeHold::new(page, el)?, aria: RefCell::new(Vec::new()) };
+    for b in &parsed_behaviors {
+        b.attached.set(true);
+    }
+    let data = InternalsData {
+        el: NodeHold::new(page, el)?,
+        aria: RefCell::new(Vec::new()),
+        behaviors: parsed_behaviors,
+    };
     Ok(s.wrap::<ElementInternals>(data, None)?.value())
 }
 
@@ -438,4 +566,5 @@ pub(crate) fn custom_state_set_global<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> 
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<ElementInternals>();
     engine.register::<CustomStateSet>();
+    engine.register::<HtmlSubmitButtonBehavior>();
 }

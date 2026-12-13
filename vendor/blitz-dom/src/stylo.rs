@@ -1428,6 +1428,74 @@ impl crate::document::BaseDocument {
 
         Some(styles)
     }
+
+    /// Whether `filter_id` or any descendant has a `:visited` style whose resolved
+    /// `flood-color` or `lighting-color` differs from its unvisited value, treating
+    /// any ancestor link as visited if not already visited (Filter Effects: tainted
+    /// filter primitives).
+    pub fn svg_filter_visited_differs(&self, filter_id: NodeId) -> bool {
+        let mut cur = Some(filter_id);
+        let mut inside_link = false;
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            let Some(node) = self.nodes.get(id) else { break };
+            if node.element_state().intersects(ElementState::VISITED_OR_UNVISITED) {
+                inside_link = true;
+                break;
+            }
+            cur = node.parent;
+        }
+        if !inside_link {
+            return false;
+        }
+
+        let mut stack = vec![filter_id];
+        let mut visited_nodes = 0usize;
+        while let Some(id) = stack.pop() {
+            visited_nodes += 1;
+            if visited_nodes > 4096 {
+                break;
+            }
+            let Some(node) = self.nodes.get(id) else { continue };
+            if node.is_element() {
+                let cv = node
+                    .primary_styles()
+                    .map(|s| (*s).clone())
+                    .or_else(|| self.resolve_undisplayed_style(id));
+                let cv = cv.and_then(|s| {
+                    if s.visited_style().is_some() {
+                        Some(s)
+                    } else {
+                        style::properties::with_forced_visited_links(|| {
+                            self.resolve_undisplayed_styles(id, None)
+                                .and_then(|styles| styles.primary.clone())
+                        })
+                    }
+                });
+                if let Some(cv) = cv {
+                    if let Some(vs) = cv.visited_style() {
+                        let unvisited_view = cv.pyro_unvisited_view();
+                        let u_cv: &ComputedValues = unvisited_view.as_ref().unwrap_or(&cv);
+                        let u_fg = u_cv.slow_clone_color();
+                        let v_fg = vs.slow_clone_color();
+                        if u_cv.get_svg().flood_color.resolve_to_absolute(&u_fg)
+                            != vs.get_svg().flood_color.resolve_to_absolute(&v_fg)
+                            || u_cv.get_svg().lighting_color.resolve_to_absolute(&u_fg)
+                                != vs.get_svg().lighting_color.resolve_to_absolute(&v_fg)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            stack.extend(node.children.iter().copied());
+        }
+        false
+    }
 }
 
 /// pyro: what [`BaseDocument::resolve_undisplayed_style_cached`] keeps
@@ -2551,6 +2619,7 @@ impl<'a> TElement for BlitzNode<'a> {
     // gives its colours (`StyleAdjuster::adjust_for_links`).
     fn is_visited_link(&self) -> bool {
         self.element_state().contains(ElementState::VISITED)
+            || (style::properties::force_visited_links_active() && self.is_link())
     }
 
     fn is_html_document_body_element(&self) -> bool {
@@ -3656,7 +3725,9 @@ impl Node {
                     let value = if named == "none" {
                         ListStyleType::none()
                     } else {
-                        ListStyleType(CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))))
+                        ListStyleType(style::values::generics::position::TreeScoped::with_default_level(
+                            CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))),
+                        ))
                     };
                     push_style(PropertyDeclaration::ListStyleType(value));
                 }

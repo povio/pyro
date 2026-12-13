@@ -757,6 +757,7 @@ pub enum ElClass {
     TableCol,
     IFrame,
     FencedFrame,
+    PersistentWidget,
     Template,
     Slot,
     SelectedContent,
@@ -1000,6 +1001,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "col" | "colgroup" => TableCol,
         "iframe" => IFrame,
         "fencedframe" => FencedFrame,
+        "persistentwidget" => PersistentWidget,
         "template" => Template,
         "slot" => Slot,
         "selectedcontent" => SelectedContent,
@@ -1096,6 +1098,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         TableCol => s.wrap::<HtmlTableColElement>(d, k),
         IFrame => s.wrap::<HtmlIFrameElement>(d, k),
         FencedFrame => s.wrap::<HtmlFencedFrameElement>(d, k),
+        PersistentWidget => s.wrap::<HtmlPersistentWidgetElement>(d, k),
         Template => s.wrap::<HtmlTemplateElement>(d, k),
         Slot => s.wrap::<HtmlSlotElement>(d, k),
         SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
@@ -1330,6 +1333,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         TableCol => HtmlTableColElement::NAME,
         IFrame => HtmlIFrameElement::NAME,
         FencedFrame => HtmlFencedFrameElement::NAME,
+        PersistentWidget => HtmlPersistentWidgetElement::NAME,
         Template => HtmlTemplateElement::NAME,
         Slot => HtmlSlotElement::NAME,
         SelectedContent => HtmlSelectedContentElement::NAME,
@@ -1505,6 +1509,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         TableCol => crate::node::wrap_new_node::<HtmlTableColElement>(s, page, el, new_target),
         IFrame => crate::node::wrap_new_node::<HtmlIFrameElement>(s, page, el, new_target),
         FencedFrame => crate::node::wrap_new_node::<HtmlFencedFrameElement>(s, page, el, new_target),
+        PersistentWidget => crate::node::wrap_new_node::<HtmlPersistentWidgetElement>(s, page, el, new_target),
         Template => crate::node::wrap_new_node::<HtmlTemplateElement>(s, page, el, new_target),
         Slot => crate::node::wrap_new_node::<HtmlSlotElement>(s, page, el, new_target),
         SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
@@ -2325,7 +2330,7 @@ impl JsClass for HtmlElement {
             crate::input::blur_element(n.page(), n.id);
             Ok(s.undefined())
         });
-        def.method("attachInternals", 0, |s, n, _a| crate::internals::attach(s, n.page(), n.id));
+        def.method("attachInternals", 0, |s, n, a| crate::internals::attach(s, n.page(), n.id, a.get(0)));
         // The popover methods act for the document the element is in now: a popover moved into
         // another frame's document (sharing this DOM) is that page's.
         def.method("showPopover", 0, |s, n, a| {
@@ -3046,10 +3051,17 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
         }
         let before = selection_state(n);
-        {
+        let caret = {
             let mut dom = n.page().dom.borrow_mut();
             dom.set_selection_range(n.id, arg0, arg1).js()?;
             dom.set_selection_direction(n.id, direction).js()?;
+            (dom.focused(n.page().document()) == Ok(Some(n.id))).then(|| {
+                if direction == Some(true) { arg0.min(arg1) } else { arg0.max(arg1) }
+            })
+        };
+        if let Some(caret) = caret {
+            let dom = n.page().dom.borrow();
+            n.page().layout.borrow_mut().scroll_control_caret_into_view(&dom, n.id, caret);
         }
         queue_selection_events_if_changed(n, before);
         Ok(s.undefined())
@@ -4238,6 +4250,14 @@ simple_class!(HtmlFencedFrameElement, "HTMLFencedFrameElement", HtmlElement, |de
             Ok(())
         },
     );
+});
+simple_class!(HtmlPersistentWidgetElement, "HTMLPersistentWidgetElement", HtmlElement, |def| {
+    reflect_url!(def, "src", "src");
+    reflect_str!(def, "name", "name");
+    def.method("postMessage", 1, |s, _n, a| {
+        a.require(1, "HTMLPersistentWidgetElement.postMessage")?;
+        Ok(s.undefined())
+    });
 });
 simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
     // HTML-in-Canvas: a paint event in the next frame, and its handler.
@@ -6310,9 +6330,6 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if n.id == page.document() && !page.is_active_document() {
-        return Ok(s.undefined());
-    }
     check_same_origin_for_open(s, page)?;
     let document = this.value();
     // From a script the active parser is running, or after an active parser was aborted: no-op.
@@ -6324,8 +6341,8 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     {
         return Ok(document);
     }
-    // HTML document open steps step 5-6: ignore opens on non-active documents or during unload.
-    if n.id == page.document() && (!page.is_active_document() || page.ignore_opens_during_unload()) {
+    // HTML document open steps step 6: ignore opens during unload.
+    if n.id == page.document() && page.ignore_opens_during_unload() {
         return Ok(document);
     }
     open_document(s, page, n.id)?;
@@ -6484,9 +6501,6 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if n.id == page.document() && !page.is_active_document() {
-        return Ok(s.undefined());
-    }
     if ln {
         text.push('\n');
     }
@@ -6529,9 +6543,6 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     let page = n.page();
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if n.id == page.document() && !page.is_active_document() {
-        return Ok(s.undefined());
-    }
     if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }
@@ -7009,6 +7020,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlTableColElement>();
     engine.register::<HtmlIFrameElement>();
     engine.register::<HtmlFencedFrameElement>();
+    engine.register::<HtmlPersistentWidgetElement>();
     engine.register::<HtmlTemplateElement>();
     engine.register::<HtmlSlotElement>();
     engine.register::<HtmlSelectedContentElement>();

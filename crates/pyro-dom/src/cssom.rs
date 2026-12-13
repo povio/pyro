@@ -1456,7 +1456,11 @@ fn import_prelude(p: &mut Parser<'_>) -> Option<ImportRequest> {
             Ok(Token::Ident(name)) if !saw_media && name.eq_ignore_ascii_case("layer") => {
                 media_start = p.position();
             }
-            Ok(Token::Function(name)) if !saw_media && name.eq_ignore_ascii_case("layer") => {
+            Ok(Token::Function(name))
+                if !saw_media
+                    && (name.eq_ignore_ascii_case("layer")
+                        || name.eq_ignore_ascii_case("scope")) =>
+            {
                 let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
                     while n.next().is_ok() {}
                     Ok(())

@@ -72,7 +72,7 @@ impl H264 {
         let native = self.native_i420();
         let image =
             if want(tag, buf.iWidth as u32, buf.iHeight as u32) { convert(info, dst, self.packet_mode, native, self.vui_colour) } else { None };
-        out.push(Decoded { tag, image, native_yuv: None });
+        out.push(Decoded { tag, image, display_p3: None, native_yuv: None });
     }
 
     /// Reads the SPS NAL units of an Annex B access unit (WebCodecs only).

@@ -1168,11 +1168,13 @@ impl LayoutPassState<'_> {
             inputs.available_space.width = AvailableSpace::MaxContent;
         }
         // pyro: a list box (`<select multiple>` or `size` > 1) with
-        // an auto height is `size` rows tall (4 for `multiple`), however many
+        // an auto block-size is `size` rows (4 for `multiple`), however many
         // options it has, as in Chromium: its options scroll inside.
+        // (`adjusted_child_inputs` runs in the child's own writing mode, so
+        // `known_dimensions.height` is always the block axis.)
         if inputs.known_dimensions.height.is_none() {
-            if let Some(height) = self.listbox_height(dom_node_id(node_id), inputs.parent_size.width) {
-                inputs.known_dimensions.height = Some(height);
+            if let Some(block_size) = self.listbox_height(dom_node_id(node_id), inputs.parent_size.width) {
+                inputs.known_dimensions.height = Some(block_size);
             }
         }
         if inputs.run_mode == RunMode::PerformLayout {
@@ -1201,10 +1203,13 @@ impl LayoutPassState<'_> {
             (false, _) => return None,
         };
         let style = node.primary_styles()?;
-        if style.writing_mode.is_vertical()
-            || stylo_taffy::convert::dimension(&style.slow_clone_height()).into_option().is_some()
-            || construct::is_base_select_dropdown(node)
-        {
+        let vertical = style.writing_mode.is_vertical();
+        let authored_block = if vertical {
+            stylo_taffy::convert::dimension(&style.slow_clone_width())
+        } else {
+            stylo_taffy::convert::dimension(&style.slow_clone_height())
+        };
+        if authored_block.into_option().is_some() || construct::is_base_select_dropdown(node) {
             return None;
         }
         // pyro: `field-sizing: content` makes a list box as tall as its options, whatever `size` or
@@ -1229,7 +1234,7 @@ impl LayoutPassState<'_> {
             let st = n.layout_style();
             let pb = st.padding().resolve_or_zero(parent_width, resolve_calc_value)
                 + st.border().resolve_or_zero(parent_width, resolve_calc_value);
-            pb.vertical_axis_sum()
+            if vertical { pb.horizontal_axis_sum() } else { pb.vertical_axis_sum() }
         };
         // The first option that is displayed, in an optgroup too (pyro: none in a size-contained
         // select, sized as if it had no options: css-contain-2 § 3.1).
@@ -1242,11 +1247,13 @@ impl LayoutPassState<'_> {
         // rows of the empty select (WPT css-sizing `contain-intrinsic-size-009`, `auto-007`).
         if contained {
             use style::values::generics::box_::ContainIntrinsicSize;
-            if remembered_intrinsic_size(node, &style, false).is_some()
-                || matches!(
-                    style.get_position().contain_intrinsic_height,
-                    ContainIntrinsicSize::Length(_) | ContainIntrinsicSize::AutoLength(_)
-                )
+            let ci_block = if vertical {
+                &style.get_position().contain_intrinsic_width
+            } else {
+                &style.get_position().contain_intrinsic_height
+            };
+            if remembered_intrinsic_size(node, &style, vertical).is_some()
+                || matches!(ci_block, ContainIntrinsicSize::Length(_) | ContainIntrinsicSize::AutoLength(_))
             {
                 return None;
             }
@@ -1271,17 +1278,22 @@ impl LayoutPassState<'_> {
             Some(o) => {
                 let o = &self.nodes[o];
                 let st = o.primary_styles()?;
-                let min = o.layout_style().min_size().height.resolve_or_zero(parent_width, resolve_calc_value);
+                let min_s = o.layout_style().min_size();
+                let min = (if vertical { min_s.width } else { min_s.height })
+                    .resolve_or_zero(parent_width, resolve_calc_value);
                 line(&st).max(min) + edges(o)
             }
             None => line(&style),
         };
-        let height = rows as f32 * item + edges(node);
+        let block = rows as f32 * item + edges(node);
         let st = node.layout_style();
-        let min = st.min_size().height.resolve_or_zero(parent_width, resolve_calc_value);
-        let max = st.max_size().height;
+        let min_s = st.min_size();
+        let min = (if vertical { min_s.width } else { min_s.height })
+            .resolve_or_zero(parent_width, resolve_calc_value);
+        let max_s = st.max_size();
+        let max = if vertical { max_s.width } else { max_s.height };
         let max = if max.is_auto() { f32::INFINITY } else { max.resolve_or_zero(parent_width, resolve_calc_value) };
-        Some(height.max(min).min(max))
+        Some(block.max(min).min(max))
     }
 
     /// The style of a node being laid out *by* the node whose algorithm is currently running,

@@ -1068,7 +1068,7 @@ static HTML_ONLY: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::syn
 /// zero-sized and never visible or clickable.
 static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sync::LazyLock::new(|| {
     blitz_dom::UserAgentStylesheet::parse(
-        r#"input[type="file" i] { box-sizing: border-box; width: 253px; min-height: 21px; }"#,
+        r#"input[type="file" i] { box-sizing: border-box; inline-size: 253px; min-block-size: 21px; }"#,
     )
 });
 /// HTML § 15.3.5 bidi UA rules for documents whose encoding is visual `ISO-8859-8`:
@@ -2272,6 +2272,22 @@ impl Renderer {
         let m = self.mirrors.get(&page)?;
         let (targets, active) = m.doc.scroll_marker_group_targets(m.node(owner)?)?;
         Some((targets.into_iter().map(|t| t.and_then(|(id, column)| Some((m.key_of(id)?, column)))).collect(), active))
+    }
+
+    /// pyro: the `::scroll-marker` boxes of `owner`'s group that have `scroll-snap-align` set:
+    /// `(target_key, [x, y, width, height], fixed, align, always)`.
+    pub fn scroll_marker_snap_areas(&self, page: u64, owner: u64) -> Vec<(u64, [f64; 4], bool, String, bool)> {
+        let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
+        let Some(owner_id) = m.node(owner) else { return Vec::new() };
+        m.doc
+            .scroll_marker_snap_areas(owner_id)
+            .into_iter()
+            .filter_map(|(marker, target, align, always)| {
+                let target_key = m.key_of(target)?;
+                let b = m.geometry.element_box(&m.doc, marker)?;
+                Some((target_key, [b.x, b.y, b.width, b.height], b.fixed, align, always))
+            })
+            .collect()
     }
 
     /// pyro: the `scroll-target-group: auto` links of `page` that currently match `:target-current`
@@ -4574,6 +4590,14 @@ impl Renderer {
         let m = self.mirrors.get(&page)?;
         let id = m.node(key)?;
         m.doc.resolve_unforced_style(id)
+    }
+
+    /// Whether SVG `<filter>` `key` or any descendant has a `:visited` `flood-color`
+    /// or `lighting-color` that differs from its unvisited value.
+    pub fn svg_filter_visited_differs(&self, page: u64, key: u64) -> Option<bool> {
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        Some(m.doc.svg_filter_visited_differs(id))
     }
 
     /// [`Renderer::element_style`], and whether it was resolved on demand

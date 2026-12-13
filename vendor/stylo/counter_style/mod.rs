@@ -119,6 +119,12 @@ impl CounterStyle {
     }
 }
 
+impl crate::values::generics::position::IsTreeScoped for CounterStyle {
+    fn is_tree_scoped(&self) -> bool {
+        matches!(self, Self::Name(_)) && !self.is_bullet()
+    }
+}
+
 bitflags! {
     #[derive(Clone, Copy)]
     /// Flags to control parsing of counter styles.

@@ -611,7 +611,7 @@ fn marker_style_node(
 /// `disc` (only the predefined bullets may be drawn otherwise). Overriding a predefined name
 /// (`@counter-style lower-roman { ... }`) is allowed.
 fn custom_counter_marker(doc: &BaseDocument, item: NodeId, list_style_type: &ListStyleType, number: i32) -> Option<Marker> {
-    let CounterStyle::Name(name) = &list_style_type.0 else {
+    let CounterStyle::Name(name) = &list_style_type.0.value else {
         return None;
     };
     super::counters::Lookup::for_list_style_type(doc, item).marker(&name.0, number).map(Marker::String)
@@ -623,7 +623,7 @@ fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Mark
     // `decimal`, formats them); `index` is the 0-based position of the others.
     let index = (number - 1).max(0) as usize;
     let positive = number >= 1;
-    Some(match &list_style_type.0 {
+    Some(match &list_style_type.0.value {
         CounterStyle::Name(name)
             if !positive
                 && matches!(
@@ -648,7 +648,7 @@ fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Mark
             "decimal" => Marker::String(format!("{number}. ")),
             "decimal-leading-zero" => Marker::String(format!(
                 "{}. ",
-                super::counters::format(number, &list_style_type.0)
+                super::counters::format(number, &list_style_type.0.value)
             )),
             "lower-roman" => Marker::String(format!("{}. ", roman(index + 1).to_ascii_lowercase())),
             "upper-roman" => Marker::String(format!("{}. ", roman(index + 1))),
@@ -672,7 +672,7 @@ fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Mark
             // pyro: and the suffix of the style (`、` after a CJK numeral).
             _ => Marker::String(format!(
                 "{}{}",
-                super::counters::format(number, &list_style_type.0),
+                super::counters::format(number, &list_style_type.0.value),
                 super::counters::predef_suffix(&name.0)
             )),
         },
@@ -680,7 +680,7 @@ fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Mark
         // pyro: `symbols()` is an anonymous style with the default suffix of a space (CSS Counter
         // Styles 3 § 3.5); a value its system cannot write is `decimal`.
         CounterStyle::Symbols { .. } => {
-            Marker::String(format!("{} ", super::counters::format(number, &list_style_type.0)))
+            Marker::String(format!("{} ", super::counters::format(number, &list_style_type.0.value)))
         }
     })
 }
@@ -700,7 +700,7 @@ pub(super) fn default_marker_text(doc: &BaseDocument, item: NodeId, styles: &sty
 
 // Override the font to our specific bullet font when rendering bullets
 fn font_for_bullet_style(list_style_type: &ListStyleType) -> Option<FontFamily<'static>> {
-    if list_style_type.0.is_bullet() {
+    if list_style_type.is_bullet() {
         return Some(BULLET_FONT_FAMILY.into());
     }
 
@@ -765,7 +765,9 @@ mod tests {
     use super::marker_for_style;
 
     fn list_style(s: &str) -> ListStyleType {
-        ListStyleType(CounterStyle::Name(CustomIdent(Atom::from(s))))
+        ListStyleType(style::values::generics::position::TreeScoped::with_default_level(
+            CounterStyle::Name(CustomIdent(Atom::from(s))),
+        ))
     }
 
     #[test]

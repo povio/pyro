@@ -301,6 +301,10 @@ fn scroll_bounds(page: &PageDom, r: &ScrollRef, s: &Scripted) -> (bool, bool) {
 }
 
 impl Scripted {
+    pub(crate) fn effect_timing(&self) -> &Timing {
+        &self.timing
+    }
+
     /// The current time at `now`: on a progress-based timeline, from the scroll position.
     fn current_on(&self, page: &PageDom, now: f64) -> Option<f64> {
         let Some(r) = &self.scroll else { return self.current(now) };
@@ -400,7 +404,7 @@ impl Scripted {
 pub(crate) fn report(page: &Rc<PageDom>, seq: u64, state: Option<ReportedState>) {
     let events = &page.animation_events;
     // A CSS animation's object: its events follow the object's state.
-    let css_state = state.as_ref().and_then(|s| Some((s.css?, s.start, s.hold, s.rate, s.origin)));
+    let css_state = state.as_ref().and_then(|s| Some((s.css?, s.start, s.hold, s.rate, s.origin, s.el.is_some())));
     {
         let Ok(mut scripted) = events.scripted.try_borrow_mut() else { return };
         match state {
@@ -440,8 +444,8 @@ pub(crate) fn report(page: &Rc<PageDom>, seq: u64, state: Option<ReportedState>)
     if let Some(layout) = page.try_layout() {
         events.install_source(page, layout.style());
     }
-    if let Some((id, start, hold, rate, origin)) = css_state {
-        crate::animation_events::scripted_state(page, id, start, hold, rate, origin);
+    if let Some((id, start, hold, rate, origin, has_effect)) = css_state {
+        crate::animation_events::scripted_state(page, id, start, hold, rate, origin, has_effect);
     }
 }
 
@@ -1832,6 +1836,7 @@ impl PageDom {
             }
         }
         crate::animation_events::before_render(self);
+        crate::animations::sync_css_runs_now(self);
         self.sync_image_animations();
     }
 

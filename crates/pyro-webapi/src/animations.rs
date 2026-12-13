@@ -141,6 +141,7 @@ pub fn flush_due_finished(s: &Scope<'_>, page: &Rc<PageDom>) {
     if let Ok(Some(module)) = existing(s, page) {
         let _ = call(module, "flushDueFinished", &[]);
     }
+    crate::animation_events::flush_frame_cancels(page);
 }
 
 /// Runs `animate(currentTime, effect)` for all active `WorkletAnimation`s in this realm
@@ -347,6 +348,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             "animationstart" => "animationstart",
             "animationiteration" => "animationiteration",
             "animationend" => "animationend",
+            "transitionstart" => "transitionstart",
+            "transitionend" => "transitionend",
             _ => return Ok(s.undefined()),
         };
         crate::animation_events::fire_driven_event(&page, id, ty);
@@ -662,6 +665,19 @@ pub(crate) fn push_css_runs(page: &Rc<PageDom>, create: bool) {
             }
         }
     }));
+}
+
+pub(crate) fn sync_css_runs_now(page: &Rc<PageDom>) {
+    if page.is_disposed() || page.scripting_disabled() {
+        return;
+    }
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(s) = realm.scope() else { return };
+    if matches!(existing(&s, page), Ok(Some(_))) {
+        if let Err(error) = with_css_runs(&s, page) {
+            s.report_exception(&error);
+        }
+    }
 }
 
 /// Hands this realm's module the CSS animations and transitions the engine

@@ -82,6 +82,8 @@ impl<T: IsTreeScoped + PartialEq> PartialEq for TreeScoped<T> {
     }
 }
 
+impl<T: IsTreeScoped + Eq> Eq for TreeScoped<T> {}
+
 impl<T> TreeScoped<T> {
     /// Creates a new `TreeScoped` value.
     pub fn new(value: T, scope: CascadeLevel) -> Self {

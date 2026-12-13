@@ -488,6 +488,8 @@ pub(super) fn deletion_plan(
                 .is_some_and(|c| matches!(local(dom, c).as_str(), "script" | "style" | "title"));
         if in_text_only_element(dom, p.0)
             || child_text_only
+            || cell(dom, host, from.0) != cell(dom, host, p.0)
+            || cell(dom, host, to.0) != cell(dom, host, p.0)
             || (from.0 != to.0
                 && (in_text_only_element(dom, from.0)
                     || in_text_only_element(dom, to.0)

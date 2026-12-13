@@ -208,7 +208,14 @@ impl PageDom {
         if self.render_blocking.suppressed.replace(on) == on {
             return;
         }
-        if !on {
+        if on {
+            let base = {
+                let dom = self.dom.borrow();
+                dom.document_base_url(self.document()).map(str::to_owned).unwrap_or_default()
+            };
+            *self.suppressed_render.borrow_mut() = Some(self.render_snapshot_tree(&base, None));
+        } else {
+            *self.suppressed_render.borrow_mut() = None;
             self.render_blocking.dirty.set(true);
             self.mutations.touch();
             self.update_render_blocking();

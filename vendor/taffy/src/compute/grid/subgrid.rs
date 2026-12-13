@@ -353,9 +353,57 @@ pub(super) fn place_subgrid_items<Tree: LayoutGridContainer>(
     let align_items = style.align_items();
     let justify_items = style.justify_items();
     let flow = style.grid_auto_flow();
+    let lanes = style.grid_lanes();
     drop(style);
 
     let child_count = tree.child_count(node);
+    if let Some(lanes) = lanes {
+        let gaxis = lanes.stacking_axis.other_axis();
+        let g_count = subgrid_track_count(Some(context), gaxis);
+        let track_count = g_count.unwrap_or_else(|| explicit.get_abs(gaxis)).max(1) as i16;
+        let s_line = Line { start: OriginZeroLine(0), end: OriginZeroLine(1) };
+        let set_axes = |item: &mut GridItem, g_line: Line<OriginZeroLine>| match gaxis {
+            AbsoluteAxis::Horizontal => {
+                item.column = g_line;
+                item.row = s_line;
+            }
+            AbsoluteAxis::Vertical => {
+                item.row = g_line;
+                item.column = s_line;
+            }
+        };
+        let mut items: Vec<GridItem> = Vec::with_capacity(child_count);
+        for (index, child) in tree.child_ids(node).enumerate() {
+            let child_style = tree.get_grid_child_style(child);
+            if child_style.box_generation_mode() == BoxGenerationMode::None || child_style.position().is_out_of_flow() {
+                continue;
+            }
+            let (placement, subgrid) = child_placement(tree, child, &child_style, &names, explicit);
+            let gp = placement.get(gaxis);
+            let mut item = GridItem::new_with_style_and_order(child, child_style, align_items, justify_items, index as u16);
+            item.subgrid = subgrid;
+            if gp.is_definite() {
+                let mut lines = gp.resolve_definite_grid_lines();
+                if let Some(count) = g_count {
+                    lines = clamp_to_subgrid(lines, count);
+                }
+                set_axes(&mut item, lines);
+                items.push(item);
+            } else {
+                let span = (gp.indefinite_span().max(1) as i16).min(track_count);
+                for start in 0..=(track_count - span).max(0) {
+                    let mut vitem = item.clone();
+                    set_axes(&mut vitem, Line { start: OriginZeroLine(start), end: OriginZeroLine(start + span) });
+                    items.push(vitem);
+                }
+            }
+        }
+        if !items.is_empty() {
+            clamp_items(&mut items, context);
+        }
+        return (items, names);
+    }
+
     let mut items: Vec<GridItem> = Vec::with_capacity(child_count);
     let mut placements: Vec<ItemPlacement> = Vec::with_capacity(child_count);
     for (index, child) in tree.child_ids(node).enumerate() {
