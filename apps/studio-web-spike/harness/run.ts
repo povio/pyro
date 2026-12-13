@@ -55,6 +55,7 @@ const server = Bun.serve({
 });
 const FIXTURE = `http://127.0.0.1:${devPort}/`;
 const ANIM = `http://127.0.0.1:${staticPort}/anim.html`;
+const STILL = `${ANIM}?still`;
 
 const args = ["--headless=new", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--no-first-run", "--ignore-gpu-blocklist", "--enable-gpu-rasterization", "--enable-zero-copy"];
 if (GL === "swiftshader") args.push("--use-angle=swiftshader", "--enable-unsafe-swiftshader");
@@ -133,6 +134,15 @@ async function bigTarget(page: any, ids: number[], deepest: number[]) {
   return { path: [1], prop: "background-color", vals: ["rgb(250, 235, 215)", "rgb(215, 235, 250)"] };
 }
 
+if (process.env.PROBE === "anim") {
+  const { page } = await newPage(1);
+  for (const [name, url, driver] of [["anim", ANIM, "none"], ["scroll", STILL, "wheel"]] as const) {
+    const ids = await setup(page, "raw/gl/main", 1, 1, url, [[800, 600]]);
+    const r: any = await ev(page, `async (s,a)=>s.measureSustained(a)`, { seconds: 3, driver, frame: ids[0] });
+    console.log("probe-anim", name, JSON.stringify({ msgs: r.msgs, server: r.server, perFrame: r.perFrame }));
+  }
+  await cleanup(); process.exit(0);
+}
 if (process.env.PROBE) {
   const { page } = await newPage(1);
   const ids = await setup(page, "raw/gl/main", 1, 1, FIXTURE, [[1280, 900]]);
@@ -207,7 +217,7 @@ try {
     // ---- D. sustained
     if (!SKIP.includes("sustained") && dpr === 2) {
       results.sustained = {};
-      for (const cfg of ["raw/gl/main", "rle/gl/worker"]) for (const [name, url, nFrames, driver] of [["anim x1", ANIM, 1, "none"], ["anim x3", ANIM, 3, "none"], ["scroll x1", FIXTURE, 1, "wheel"]] as const) {
+      for (const cfg of ["raw/gl/main", "rle/gl/worker"]) for (const [name, url, nFrames, driver] of [["anim x1", ANIM, 1, "none"], ["anim x3", ANIM, 3, "none"], ["scroll x1", STILL, 1, "wheel"]] as const) {
         const ids = await setup(page, cfg, dpr, nFrames, url);
         const r: any = await ev(page, `async (s,a)=>s.measureSustained(a)`, { seconds: 10, driver, frame: ids[0] });
         results.sustained[`${cfg} ${name}`] = r;

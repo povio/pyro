@@ -1,0 +1,235 @@
+{
+ "gl": "gpu",
+ "n": 200,
+ "when": "2026-12-13T08:23:28.261Z",
+ "chrome": "147.0.7727.15",
+ "edits": {},
+ "sustained": {
+  "raw/gl/main anim x1": {
+   "seconds": 10.0135,
+   "perFrame": {
+    "1": {
+     "msgs": 496,
+     "bytes": 2612250464,
+     "fps": 49.533130274129924
+    }
+   },
+   "server": {
+    "1": {
+     "sent": 494,
+     "coalesced": 582,
+     "maxUnacked": 2
+    }
+   },
+   "msgs": 496,
+   "mainBusyPerMsgMs": 0.2169354841593773,
+   "mainBusyPct": 1.0745493597947886,
+   "maxClientQueue": 1,
+   "maxMainBlockMs": 18.700000047683716,
+   "rafP50": 8.300000000001091,
+   "rafP95": 16.699999999999818,
+   "rafMax": 18.599999999998545,
+   "arriveToPaintedP50": 0.20000004768371582,
+   "arriveToPaintedP95": 0.30000007152557373,
+   "bytesPerSec": 260872868.02816197,
+   "avgTileArea": 1316640,
+   "serverWriteMaxMs": 33.908,
+   "serverEncodeAvgMs": 0.33670962479608485
+  },
+  "raw/gl/main anim x3": {
+   "seconds": 10.008200000047683,
+   "perFrame": {
+    "2": {
+     "msgs": 146,
+     "bytes": 768928564,
+     "fps": 14.588037808927119
+    },
+    "3": {
+     "msgs": 135,
+     "bytes": 1698703110,
+     "fps": 13.488939069898365
+    },
+    "4": {
+     "msgs": 3,
+     "bytes": 55296222,
+     "fps": 0.29975420155329696
+    }
+   },
+   "server": {
+    "2": {
+     "sent": 145,
+     "coalesced": 356,
+     "maxUnacked": 2
+    },
+    "3": {
+     "sent": 134,
+     "coalesced": 358,
+     "maxUnacked": 2
+    },
+    "4": {
+     "sent": 3,
+     "coalesced": 358,
+     "maxUnacked": 1
+    }
+   },
+   "msgs": 284,
+   "mainBusyPerMsgMs": 0.3637323962970519,
+   "mainBusyPct": 1.0321536394943203,
+   "maxClientQueue": 1,
+   "maxMainBlockMs": 74.89999997615814,
+   "rafP50": 8.400000000001455,
+   "rafP95": 41.80000000000291,
+   "rafMax": 75,
+   "arriveToPaintedP50": 0.30000007152557373,
+   "arriveToPaintedP95": 0.6000000238418579,
+   "bytesPerSec": 252086079.0140065,
+   "avgTileArea": 2220868.732394366,
+   "serverWriteMaxMs": 101.904,
+   "serverEncodeAvgMs": 0.4939271794871795
+  },
+  "raw/gl/main scroll x1": {
+   "seconds": 10.008299999952316,
+   "perFrame": {
+    "5": {
+     "msgs": 447,
+     "bytes": 2354185398,
+     "fps": 44.662929768505116
+    }
+   },
+   "server": {
+    "5": {
+     "sent": 447,
+     "coalesced": 422,
+     "maxUnacked": 2
+    }
+   },
+   "msgs": 447,
+   "mainBusyPerMsgMs": 0.22348993443269324,
+   "mainBusyPct": 0.998171524553519,
+   "maxClientQueue": 1,
+   "maxMainBlockMs": 24.100000023841858,
+   "rafP50": 8.39999999999418,
+   "rafP95": 16.69999999999709,
+   "rafMax": 24.900000000001455,
+   "arriveToPaintedP50": 0.20000004768371582,
+   "arriveToPaintedP95": 0.30000007152557373,
+   "bytesPerSec": 235223304.45842117,
+   "avgTileArea": 1316640,
+   "serverWriteMaxMs": 101.904,
+   "serverEncodeAvgMs": 0.4903507556675063
+  },
+  "rle/gl/worker anim x1": {
+   "seconds": 10.0015,
+   "perFrame": {
+    "6": {
+     "msgs": 601,
+     "bytes": 22068906,
+     "fps": 60.090986352047196
+    }
+   },
+   "server": {
+    "6": {
+     "sent": 601,
+     "coalesced": 0,
+     "maxUnacked": 2
+    }
+   },
+   "msgs": 601,
+   "mainBusyPerMsgMs": 0.21963394560948782,
+   "mainBusyPct": 1.3198020428066009,
+   "maxClientQueue": 1,
+   "maxMainBlockMs": 1.899999976158142,
+   "rafP50": 8.30000000000291,
+   "rafP95": 9.69999999999709,
+   "rafMax": 10.400000000001455,
+   "arriveToPaintedP50": 1,
+   "arriveToPaintedP95": 1.399999976158142,
+   "bytesPerSec": 2206559.6160575915,
+   "avgTileArea": 1316640,
+   "serverWriteMaxMs": 101.904,
+   "serverEncodeAvgMs": 1.0767602739726028
+  },
+  "rle/gl/worker anim x3": {
+   "seconds": 10.002,
+   "perFrame": {
+    "7": {
+     "msgs": 368,
+     "bytes": 13511868,
+     "fps": 36.79264147170566
+    },
+    "8": {
+     "msgs": 369,
+     "bytes": 13527974,
+     "fps": 36.89262147570486
+    },
+    "9": {
+     "msgs": 369,
+     "bytes": 13502914,
+     "fps": 36.89262147570486
+    }
+   },
+   "server": {
+    "7": {
+     "sent": 368,
+     "coalesced": 0,
+     "maxUnacked": 1
+    },
+    "8": {
+     "sent": 368,
+     "coalesced": 0,
+     "maxUnacked": 1
+    },
+    "9": {
+     "sent": 369,
+     "coalesced": 38,
+     "maxUnacked": 1
+    }
+   },
+   "msgs": 1106,
+   "mainBusyPerMsgMs": 1.210397830168981,
+   "mainBusyPct": 13.38432313704152,
+   "maxClientQueue": 3,
+   "maxMainBlockMs": 4.300000071525574,
+   "rafP50": 8.30000000000291,
+   "rafP95": 9.80000000000291,
+   "rafMax": 10.30000000000291,
+   "arriveToPaintedP50": 2.100000023841858,
+   "arriveToPaintedP95": 5.5,
+   "bytesPerSec": 4053464.907018596,
+   "avgTileArea": 3024999.233273056,
+   "serverWriteMaxMs": 101.904,
+   "serverEncodeAvgMs": 2.9577889009793252
+  },
+  "rle/gl/worker scroll x1": {
+   "seconds": 10.0015,
+   "perFrame": {
+    "10": {
+     "msgs": 625,
+     "bytes": 14893402,
+     "fps": 62.49062640603909
+    }
+   },
+   "server": {
+    "10": {
+     "sent": 625,
+     "coalesced": 1,
+     "maxUnacked": 2
+    }
+   },
+   "msgs": 625,
+   "mainBusyPerMsgMs": 0.19775999965667723,
+   "mainBusyPct": 1.2358146256603837,
+   "maxClientQueue": 2,
+   "maxMainBlockMs": 1.899999976158142,
+   "rafP50": 8.30000000000291,
+   "rafP95": 9.69999999999709,
+   "rafMax": 15.799999999988358,
+   "arriveToPaintedP50": 0.9000000953674316,
+   "arriveToPaintedP95": 1.2999999523162842,
+   "bytesPerSec": 1489116.8324751288,
+   "avgTileArea": 1316640,
+   "serverWriteMaxMs": 101.904,
+   "serverEncodeAvgMs": 2.8495988844991866
+  }
+ }
+}
