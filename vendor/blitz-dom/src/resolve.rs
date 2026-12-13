@@ -761,8 +761,9 @@ impl BaseDocument {
             }
         }
         self.cv_work.set(self.cv_work.get() + anchor_steps);
+        let mut selection_holders: HashSet<NodeId> = HashSet::new();
         if let Some((first, last)) = self.cv_selection {
-            let steps = self.cv_selection_holders(first, last, &mut holders);
+            let steps = self.cv_selection_holders(first, last, &mut selection_holders);
             self.cv_work.set(self.cv_work.get() + steps);
         }
         // (Chain steps walked, for `cv_work`.)
@@ -875,6 +876,7 @@ impl BaseDocument {
                 node.flags.remove(NodeFlags::CV_DETERMINED | NodeFlags::CV_FORCED);
                 self.cv_auto.remove(&id);
                 self.cv_forced.remove(&id);
+                self.cv_selection_only.remove(&id);
                 continue;
             }
             // Inside skipped contents it is not laid out and keeps its state.
@@ -927,12 +929,15 @@ impl BaseDocument {
             let near = p.planar || (visible && rect.x0 < view.x1 && rect.x1 > view.x0 && rect.y0 < view.y1 && rect.y1 > view.y0);
             // (A query forced it: rendered until the next frame, `clear_content_visibility_forcing`.)
             let forced = self.nodes[id].flags.contains(NodeFlags::CV_FORCED);
-            let relevant = forced || holders.contains(&id) || near;
-            // It starts skipping its contents: it was laid out with them at this layout, its size
-            // then is remembered first, as a rendering update would have (each frame records it
-            // while it shows), so a page that scrolls it away without a frame (no animation frame
-            // or ResizeObserver callbacks) still sizes it as it was, not as its fallback.
-            if !relevant && !self.nodes[id].flags.contains(NodeFlags::CV_SKIPPED) {
+            let held_non_sel = forced || holders.contains(&id) || near;
+            let relevant = held_non_sel || selection_holders.contains(&id);
+            if relevant {
+                if held_non_sel {
+                    self.cv_selection_only.remove(&id);
+                } else if self.nodes[id].flags.contains(NodeFlags::CV_SKIPPED) {
+                    self.cv_selection_only.insert(id);
+                }
+            } else if !self.nodes[id].flags.contains(NodeFlags::CV_SKIPPED) && !self.cv_selection_only.remove(&id) {
                 let work = self.record_remembered_size(id);
                 self.remembered_size_work.set(self.remembered_size_work.get() + work);
             }
@@ -1150,6 +1155,7 @@ impl BaseDocument {
     /// element skips its contents. On the current layout: a caller whose layout is stale asks
     /// for it at the next one instead (`request_remembered_sizes`).
     pub fn record_remembered_sizes(&mut self) {
+        self.cv_selection_only.clear();
         self.remembered_pending = false;
         let ids: Vec<NodeId> = self.cis_auto.iter().copied().collect();
         let mut work = 0u64;
