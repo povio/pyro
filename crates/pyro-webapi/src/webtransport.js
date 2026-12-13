@@ -134,9 +134,17 @@
   class WebTransportError extends DOMEx {
     #source;
     #code;
-    constructor(message = '', options = undefined) {
-      const text = S(message);
-      if (options !== undefined && options !== null && !isObject(options)) throw new TE('Expected a dictionary');
+    constructor(messageOrOptions = undefined, maybeOptions = undefined) {
+      let text = '';
+      let options;
+      if (isObject(messageOrOptions) && maybeOptions === undefined) {
+        options = messageOrOptions;
+        if (options.message !== undefined) text = S(options.message);
+      } else {
+        text = messageOrOptions === undefined ? '' : S(messageOrOptions);
+        options = maybeOptions;
+        if (options !== undefined && options !== null && !isObject(options)) throw new TE('Expected a dictionary');
+      }
       const source = options?.source === undefined ? 'stream' : S(options.source);
       if (source !== 'stream' && source !== 'session') throw new TE(`'${source}' is not a valid WebTransportErrorSource`);
       const rawCode = options?.streamErrorCode;

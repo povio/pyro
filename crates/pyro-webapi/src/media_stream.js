@@ -2711,7 +2711,7 @@
       readyState: st.readyState,
       contentHint: st.contentHint,
       constraints: st.constraints,
-      settings: st.source.settings ? O.assign({}, st.settings, st.source.settings()) : st.settings,
+      settings: st.source.settings ? O.assign({}, st.source.settings(), st.settings) : st.settings,
       capabilities: st.source.capabilities(),
       isDevice: !!st.source.device,
       isDisplay: !!st.source.display,
