@@ -461,6 +461,9 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
         let lower = property.to_ascii_lowercase();
         return crate::gecko_only::handles(&lower) && !value.trim().is_empty();
     };
+    if !id.allowed_in_rule(CssRuleType::Style.into()) {
+        return false;
+    }
     let mut declarations = SourcePropertyDeclaration::default();
     parse_one_declaration_into(
         &mut declarations,

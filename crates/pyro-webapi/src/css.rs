@@ -1139,7 +1139,8 @@ impl JsClass for CssStyleProperties {
         let computed_names = crate::layout_api::computed_property_names();
         let names = crate::layout_api::property_attribute_names();
         assert!(names.len() <= MAX_STYLE_PROPERTIES, "CSS properties beyond getter table: raise MAX_STYLE_PROPERTIES");
-        for (i, attrs) in names.iter().enumerate() {
+        let ordinary = computed_names.len() - crate::computed_properties::EPUB_ALIASES.len();
+        for (i, attrs) in names[..ordinary].iter().enumerate() {
             if !expose_on_style_properties_prototype(computed_names[i]) {
                 continue;
             }

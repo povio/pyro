@@ -751,13 +751,20 @@ impl NoCalcLength {
             )
         }
 
-        fn cap_size(context: &Context, base_size: FontBaseSize) -> computed::Length {
+        fn cap_size(
+            context: &Context,
+            base_size: FontBaseSize,
+            reference_font_size: &FontSize,
+        ) -> computed::Length {
             let metrics = query_font_metrics(
                 context,
                 base_size,
                 FontMetricsOrientation::Horizontal,
                 QueryFontMetricsFlags::empty(),
             );
+            if metrics.cap_height.is_none() && metrics.ascent.px() == 0.0 {
+                return reference_font_size.used_size();
+            }
             metrics.cap_height_or_default()
         }
 
@@ -826,7 +833,7 @@ impl NoCalcLength {
             },
             LengthUnit::Ex => (ex_size(context, base_size, &reference_font_size), length),
             LengthUnit::Ch => (ch_size(context, base_size, &reference_font_size), length),
-            LengthUnit::Cap => (cap_size(context, base_size), length),
+            LengthUnit::Cap => (cap_size(context, base_size, &reference_font_size), length),
             LengthUnit::Ic => (ic_size(context, base_size, &reference_font_size), length),
             LengthUnit::Rex => {
                 let reference_size = if context.builder.is_root_element || context.in_media_query {
@@ -852,7 +859,7 @@ impl NoCalcLength {
             },
             LengthUnit::Rcap => {
                 let reference_size = if context.builder.is_root_element || context.in_media_query {
-                    cap_size(context, base_size)
+                    cap_size(context, base_size, &reference_font_size)
                 } else {
                     context
                         .device()
