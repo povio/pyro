@@ -361,10 +361,11 @@
     constructor(options) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'SFrameEncryptorStream': 1 argument required.");
       const parsed = parseOptions("Failed to construct 'SFrameEncryptorStream'", options, false);
-      const state = { suite: parsed.suite, active: null, counter: 1n };
+      const state = { suite: parsed.suite, active: null, counter: 1n, pending: null };
       const ts = new TransformStreamC({
         async transform(chunk, controller) {
           const inp = extractInputBytes(chunk);
+          if (state.pending) await state.pending;
           const outBuf = await encryptBytes(state, inp.bytes);
           if (inp.kind === 'frame') {
             inp.frame.data = outBuf;
@@ -373,7 +374,7 @@
             controller.enqueue(outBuf);
           }
         },
-      });
+      }, undefined, { highWaterMark: 1 });
       weakMapSet(encStreams, this, { state, readable: ts.readable, writable: ts.writable });
     }
     get readable() {
@@ -395,10 +396,14 @@
       } catch (e) {
         return promiseReject(e);
       }
-      return deriveSuiteMaterial(s.state.suite, key, kid).then((material) => {
+      const prev = s.state.pending;
+      const run = () => deriveSuiteMaterial(s.state.suite, key, kid).then((material) => {
         s.state.active = { kid, material };
         s.state.counter = 1n;
       });
+      const work = prev ? prev.then(run) : run();
+      s.state.pending = work.catch(() => {});
+      return work;
     }
   }
   idl(SFrameEncryptorStream, 'SFrameEncryptorStream');
@@ -415,10 +420,11 @@
       const parsed = parseOptions("Failed to construct 'SFrameDecryptorStream'", options, false);
       super();
       const self = this;
-      const state = { suite: parsed.suite, keys: new MapC() };
+      const state = { suite: parsed.suite, keys: new MapC(), pending: null };
       const ts = new TransformStreamC({
         async transform(chunk, controller) {
           const inp = extractInputBytes(chunk);
+          if (state.pending) await state.pending;
           const res = await decryptBytes(state, inp.bytes);
           if (res.buffer) {
             if (inp.kind === 'frame') {
@@ -442,7 +448,7 @@
             }
           }
         },
-      });
+      }, undefined, { highWaterMark: 1 });
       weakMapSet(decStreams, this, { state, readable: ts.readable, writable: ts.writable });
     }
     get readable() {
@@ -464,9 +470,13 @@
       } catch (e) {
         return promiseReject(e);
       }
-      return deriveSuiteMaterial(s.state.suite, key, kid).then((material) => {
+      const prev = s.state.pending;
+      const run = () => deriveSuiteMaterial(s.state.suite, key, kid).then((material) => {
         s.state.keys.set(kid, material);
       });
+      const work = prev ? prev.then(run) : run();
+      s.state.pending = work.catch(() => {});
+      return work;
     }
     removeDecryptionKey(keyId) {
       let s, kid;
@@ -476,6 +486,11 @@
         kid = parseKeyId(keyId);
       } catch (e) {
         return promiseReject(e);
+      }
+      if (s.state.pending) {
+        const work = s.state.pending.then(() => { s.state.keys.delete(kid); });
+        s.state.pending = work.catch(() => {});
+        return work;
       }
       s.state.keys.delete(kid);
       return promiseResolve(undefined);
