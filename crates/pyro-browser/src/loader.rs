@@ -704,6 +704,8 @@ fn prepare_net_request(
         // destination such as `fetch` or `document`), so a service worker may answer with an
         // opaque response, as in Chrome.
         req.mode = pyro_net::RequestMode::NoCors;
+    } else if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
+        req.mode = pyro_net::RequestMode::Navigate;
     }
     req.credentials = request.effective_credentials();
     req
