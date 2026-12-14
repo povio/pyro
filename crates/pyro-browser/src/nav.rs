@@ -3562,6 +3562,39 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     if !nav.fully_active() || !is_current_document(s, nav) {
         return Ok(());
     }
+    // HTML "allowed by sandboxing to navigate": a sandboxed source frame may not navigate another
+    // frame's popup (only its own permitted sandboxed navigator) or disallowed ancestor/top.
+    if let (Some((source_host, source_key)), Some(win)) = (
+        crate::frames::incumbent_window(),
+        s.global_data::<crate::window::Window>(),
+    ) {
+        if let (Some(target_host), Some(target_key)) = (win.frame_host(), win.frame_key()) {
+            let activation = source_host
+                .frame(source_key)
+                .and_then(|f| f.page_dom)
+                .is_some_and(|d| d.has_transient_activation());
+            let allowed = if Rc::ptr_eq(&source_host, &target_host) {
+                source_host.allowed_by_sandboxing(source_key, target_key, activation)
+            } else {
+                let is_permitted_navigator = target_key.child.is_none()
+                    && target_host
+                        .opener
+                        .borrow()
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|h| Rc::ptr_eq(&h, &source_host))
+                    && target_host.opener_frame.get() == Some(source_key);
+                is_permitted_navigator
+                    || !source_host.with_frame(source_key, |f| f.sandbox.navigation_blocked).unwrap_or(false)
+            };
+            if !allowed {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "The frame attempting navigation is sandboxed and is not allowed to navigate this frame.",
+                ));
+            }
+        }
+    }
     let target = parse_location(nav, input)?;
     // HTML "navigate": a navigable whose active document's unload counter is above 0 (its
     // `beforeunload`, `pagehide` or `unload` listeners are running) ignores the navigation, so
