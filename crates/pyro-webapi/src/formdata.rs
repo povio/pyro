@@ -573,6 +573,7 @@ pub(crate) fn form_submission(
             form_entries: None,
             replace,
             user_initiated: crate::input::user_initiated_navigation(),
+            creator_base_url: None,
         });
     }
     let (ct, body) = match enctype.as_deref() {
@@ -605,6 +606,7 @@ pub(crate) fn form_submission(
         form_entries: Some(FormEntries(Rc::new(entries))),
         replace,
         user_initiated: crate::input::user_initiated_navigation(),
+        creator_base_url: None,
     })
 }
 

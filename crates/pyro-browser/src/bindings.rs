@@ -1709,7 +1709,7 @@ impl Hooks {
                 })
                 && host.frame(page).is_some_and(|f| !f.sandbox.popups_blocked);
             if new_context {
-                match host.prebuild_popup(page, ticket.session_storage(), ticket.name().to_owned(), request.window_features) {
+                match host.prebuild_popup(page, ticket.session_storage(), ticket.name().to_owned(), request.window_features, request.creator_base_url.as_deref()) {
                     Ok(mut prebuilt) => {
                         if request.url != "about:blank" && crate::matches_about_blank(&request.url) {
                             prebuilt.nav.update_initial_blank_url(&request.url);
@@ -2230,9 +2230,11 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     Some((target, dom, guard))
                 });
         }
-        let initiator_base_url = b.doc(page).and_then(|p| {
-            p.main_frame.page_dom.as_ref().and_then(|dom| {
-                dom.dom.borrow().document_base_url(dom.document()).ok().map(str::to_owned)
+        let initiator_base_url = request.creator_base_url.clone().or_else(|| {
+            b.doc(page).and_then(|p| {
+                p.main_frame.page_dom.as_ref().and_then(|dom| {
+                    dom.dom.borrow().document_base_url(dom.document()).ok().map(str::to_owned)
+                })
             })
         });
         let navigated = b.navigate_frame_with_handling(

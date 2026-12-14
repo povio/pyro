@@ -599,7 +599,7 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
         })
     };
     if lost.is_some() {
-        schedule_focus_fixup(page);
+        schedule_rendering_focus_fixup(page);
     }
 }
 
@@ -672,6 +672,27 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
 /// it keeps focus through the move, and loses it at the next rendering
 /// opportunity (here: a task of its own) when it is no longer a focusable
 /// area, i.e. it landed in an inert or non-rendered subtree. As in Chromium
+/// Schedules the HTML focus fixup rule for the next rendering opportunity
+/// ("update the rendering", after rAF and ResizeObserver), falling back to a
+/// queued task only when no rendering hooks exist (headless unit tests).
+fn schedule_rendering_focus_fixup(page: &Rc<PageDom>) {
+    if page.pending_focus_fixup.replace(true) {
+        return;
+    }
+    if let Some(hooks) = page.hooks() {
+        hooks.request_rendering_frame();
+        return;
+    }
+    let weak = Rc::downgrade(page);
+    page.post_task(Box::new(move || {
+        if let Some(page) = weak.upgrade() {
+            if page.pending_focus_fixup.get() {
+                run_focus_fixup_now(&page);
+            }
+        }
+    }));
+}
+
 /// the element then gets `blur` and `focusout` and the body is active.
 pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
     if page.pending_focus_fixup.replace(true) {
@@ -2105,6 +2126,7 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         form_entries: None,
         replace: false,
         user_initiated: user_initiated_navigation(),
+        creator_base_url: None,
     });
 }
 

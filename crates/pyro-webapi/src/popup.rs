@@ -979,6 +979,7 @@ pub(crate) fn open_document_pip<'s>(s: &Scope<'s>, page: &Rc<PageDom>, width: u3
         form_entries: None,
         replace: false,
         user_initiated: false,
+        creator_base_url: None,
     });
     // The embedder made the popup's initial document while handling the request (HTML creates it
     // synchronously): without it nothing opened.

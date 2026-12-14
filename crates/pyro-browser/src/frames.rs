@@ -554,12 +554,14 @@ impl FrameHost {
         session: pyro_webapi::StorageNamespace,
         name: String,
         features: pyro_webapi::window_features::WindowFeatures,
+        creator_base_override: Option<&str>,
     ) -> Result<PrebuiltPopup, JsError> {
         let from = self.frame(opener).ok_or(JsError::ContextDestroyed)?;
-        let creator_base = self
-            .page_dom(opener)
-            .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned))
-            .unwrap_or_else(|| from.base_url.clone());
+        let creator_base = creator_base_override.map(str::to_owned).unwrap_or_else(|| {
+            self.page_dom(opener)
+                .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned))
+                .unwrap_or_else(|| from.base_url.clone())
+        });
         let creator_secure = crate::window::frame_chain_secure(self, opener, &from.url);
         let id = PageId(self.next() as u32);
         // The initial about:blank document has its creator's policy container, whose CSP `sandbox`
