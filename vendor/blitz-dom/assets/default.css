@@ -1224,6 +1224,7 @@ table {
     display: table;
     border-spacing: 2px;
     border-collapse: separate;
+    border-color: gray;
     /* XXXldb do we want this if we're border-collapse:collapse ? */
     box-sizing: border-box;
     text-indent: 0;
@@ -1311,6 +1312,10 @@ table[frame="border" i] {
     border-style: outset;
 }
 
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"])) {
+    border-color: gray;
+}
+
 
 /* Internal Table Borders */
 
@@ -1324,6 +1329,7 @@ table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>td
 table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th {
     border-width: thin;
     border-style: inset;
+    border-color: gray;
 }
 
 /* collapse only if rules are really specified */
@@ -1362,6 +1368,7 @@ table[rules][rules="all" i]>td,
 table[rules][rules="all" i]>th {
     border-width: thin;
     border-style: solid;
+    border-color: gray;
 }
 
 table[rules][rules="rows" i]>tr,
