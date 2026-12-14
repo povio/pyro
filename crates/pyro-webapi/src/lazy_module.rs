@@ -109,6 +109,13 @@ pub(crate) fn replace(s: &Scope<'_>, page: &Rc<PageDom>, name: &str, value: Valu
     desc.set_atom("enumerable", s.boolean(false))?;
     desc.set_atom("configurable", s.boolean(true))?;
     define.call(None, &[s.global().value(), s.string(name), desc.value()])?;
+    if crate::worker_scope::module_holder(s, page).is_ok() {
+        let mut proto = s.global().prototype();
+        while let Some(p) = proto.as_object() {
+            let _ = p.delete(name);
+            proto = p.prototype();
+        }
+    }
     Ok(())
 }
 
