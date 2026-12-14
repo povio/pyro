@@ -24902,7 +24902,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
          ));
      }
  
-@@ -59,71 +1252,955 @@
+@@ -59,71 +1252,968 @@
          .map(|s| CaseTransform::from_style(s))
          .unwrap_or(CaseTransform::NONE);
  
@@ -25301,7 +25301,8 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    }
 +    // pyro: the annotations' own layouts, now that the builder has let go of the contexts. They
 +    // take room in their lines: the spans that hold them are built again with it.
-+    let mut ruby_levels: std::collections::HashMap<NodeId, (Option<NodeId>, bool)> = std::collections::HashMap::new();
++    let mut ruby_levels: std::collections::HashMap<NodeId, (Option<NodeId>, std::ops::Range<usize>, bool)> =
++        std::collections::HashMap::new();
 +    let built: Vec<(TextAnnotation, NodeId, Option<usize>, Option<NodeId>)> = std::mem::take(&mut annotations.found)
 +        .into_iter()
 +        .filter_map(|(node_id, kind, holder, base_idx, base_node)| {
@@ -25309,9 +25310,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                TextAnnotationKind::Ruby { base } => annotations.first_line_style(holder, base.start),
 +                _ => None,
 +            };
-+            let base_text = match &kind {
-+                TextAnnotationKind::Ruby { base } => text_layout.text.get(base.clone()),
-+                _ => None,
++            let (base_text, ruby_base_range) = match &kind {
++                TextAnnotationKind::Ruby { base } => (text_layout.text.get(base.clone()), Some(base.clone())),
++                _ => (None, None),
 +            };
 +            let ruby_container = if matches!(kind, TextAnnotationKind::Ruby { .. }) {
 +                let is_rtc = |id: NodeId| {
@@ -25327,7 +25328,13 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                None
 +            };
 +            let prev_ruby_under = ruby_container.and_then(|container| {
-+                ruby_levels.get(&holder).map(|&(last_container, last_under)| (last_container == Some(container), last_under))
++                let base_range = ruby_base_range.as_ref()?;
++                ruby_levels.get(&holder).and_then(|(last_container, last_base, last_under)| {
++                    let same_container = *last_container == Some(container);
++                    let overlaps = (base_range.start == last_base.start && base_range.end == last_base.end)
++                        || (base_range.start < last_base.end && last_base.start < base_range.end);
++                    (same_container || overlaps).then_some((same_container, *last_under))
++                })
 +            });
 +            let annotation = build_annotation(
 +                nodes,
@@ -25340,8 +25347,14 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                base_text,
 +                prev_ruby_under,
 +            )?;
-+            if let Some(container) = ruby_container {
-+                ruby_levels.insert(holder, (Some(container), annotation.under));
++            if let (Some(container), Some(base_range)) = (ruby_container, ruby_base_range) {
++                let merged_range = match ruby_levels.get(&holder) {
++                    Some((last_c, last_b, _)) if *last_c == Some(container) => {
++                        last_b.start.min(base_range.start)..last_b.end.max(base_range.end)
++                    }
++                    _ => base_range,
++                };
++                ruby_levels.insert(holder, (Some(container), merged_range, annotation.under));
 +            }
 +            Some((
 +                annotation,
@@ -25887,7 +25900,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      ) {
          let node = &nodes[node_id];
  
-@@ -143,11 +2220,68 @@
+@@ -143,11 +2233,68 @@
                      }
                  }
  
@@ -25956,7 +25969,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                  let box_kind = if position.is_absolutely_positioned() {
                      InlineBoxKind::OutOfFlow
                  } else if float.is_floating() {
-@@ -161,41 +2295,44 @@
+@@ -161,41 +2308,44 @@
                          // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                      }
                      (DisplayOutside::None, DisplayInside::Contents) => {
@@ -26023,7 +26036,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                              }
                              builder.push_inline_box(InlineBox {
                                  id: node_id.as_u64(),
-@@ -210,66 +2347,595 @@
+@@ -210,66 +2360,595 @@
                                      .primary_styles()
                                      .map(|s| stylo_to_parley::vertical_align(&s))
                                      .unwrap_or_default(),
@@ -26640,7 +26653,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                          }
                          builder.push_inline_box(InlineBox {
                              id: node_id.as_u64(),
-@@ -284,22 +2950,1802 @@
+@@ -284,22 +2963,1802 @@
                                  .primary_styles()
                                  .map(|s| stylo_to_parley::vertical_align(&s))
                                  .unwrap_or_default(),

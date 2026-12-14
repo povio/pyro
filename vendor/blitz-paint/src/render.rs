@@ -4806,14 +4806,11 @@ fn truncate_line_at_soft_wrap(
                         || text.get(cluster.text_range()).is_some_and(|s| s == "\u{1680}")
                         || cluster.is_hard_line_break()
                         || advance <= 0.0;
-                    // (Without soft wrapping, a `<wbr>` (U+200B) still is one, as Chromium has it;
-                    // the wrapping of the cluster before the opportunity, the one the line would
-                    // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`.)
+                    // (The wrapping of the cluster before the opportunity, the one the line would
+                    // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`, `-015`.)
                     let start = cluster.text_range().start;
                     let wraps_here = wraps && cluster.previous_logical().is_none_or(|before| before.wraps());
-                    let opportunity = (cluster.is_soft_wrap_opportunity()
-                        && (wraps_here || text.get(..start).is_some_and(|before| before.ends_with('\u{200B}'))))
-                    .then_some(start);
+                    let opportunity = (cluster.is_soft_wrap_opportunity() && wraps_here).then_some(start);
                     atoms.push((start as f64, x, x + advance, space, opportunity, cluster.text_range().end));
                     x += advance;
                 }
