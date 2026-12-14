@@ -72,10 +72,10 @@
     state.closed = true;
     state.type = '';
     abortRequests(state, reason);
-    if (!state.track) state.ready.reject(reason);
-    else tracks.get(state.track).decoder = null;
-    state.track = null;
-    state.selected = false;
+    if (!state.tracks.length) state.ready.reject(reason);
+    else for (const t of state.tracks) tracks.get(t).decoder = null;
+    state.tracks = [];
+    state.selectedIndex = -1;
     state.source.close();
     if (!state.complete) state.completed.reject(reason);
     const reader = state.reader;
@@ -95,19 +95,30 @@
         if (state.complete) close(state, new DE('Image metadata could not be decoded.', 'EncodingError'));
         return;
       }
-      if (!state.track) {
-        state.track = new ImageTrack(token, state, info);
-        state.selected = true;
+      if (!state.tracks.length) {
+        if (info.animated && state.mime === 'image/avif') {
+          const anim = new ImageTrack(token, state, info);
+          const still = new ImageTrack(token, state, {animated: false, frameCount: 1, repetitionCount: 0});
+          state.tracks = [anim, still];
+          state.selectedIndex = state.preferAnimation === false ? 1 : 0;
+          tracks.get(state.tracks[0]).selected = state.selectedIndex === 0;
+          tracks.get(state.tracks[1]).selected = state.selectedIndex === 1;
+        } else {
+          state.tracks = [new ImageTrack(token, state, info)];
+          state.selectedIndex = 0;
+        }
         state.ready.resolve();
       } else {
-        const track = tracks.get(state.track);
+        const track = tracks.get(state.tracks[0]);
         track.count = info.frameCount;
         track.animated = info.animated;
         track.repetitions = info.repetitionCount;
       }
 
+      const sel = state.selectedIndex >= 0 ? tracks.get(state.tracks[state.selectedIndex]) : null;
+      if (!sel) return;
       for (const req of state.pending) {
-        if (req.index >= info.frameCount) {
+        if (req.index >= sel.count) {
           if (!state.complete) continue;
           state.pending.delete(req);
           req.reject(indexError());
@@ -177,48 +188,65 @@
     get repetitionCount() { return slot(tracks, this).repetitions; }
     get selected() { return slot(tracks, this).selected; }
     set selected(value) {
-      const track = slot(tracks, this), selected = !!value;
-      if (!track.decoder || track.selected === selected) return;
-      track.selected = selected;
-      track.decoder.selected = selected;
-      abortRequests(track.decoder, aborted());
+      const track = slot(tracks, this), selected = !!value, state = track.decoder;
+      if (!state || track.selected === selected) return;
+      if (selected) {
+        for (let i = 0; i < state.tracks.length; i++) {
+          const t = state.tracks[i];
+          const data = tracks.get(t);
+          data.selected = (t === this);
+          if (t === this) state.selectedIndex = i;
+        }
+      } else {
+        track.selected = false;
+        if (state.tracks[state.selectedIndex] === this) state.selectedIndex = -1;
+      }
+      abortRequests(state, aborted());
     }
   }
 
-  // A format currently decoded by this backend carries one image track,
-  // with as many animation frames as were discovered. The indexed property
-  // appears/disappears with that track on the same live list object.
+  function isTrackIndex(key, state) {
+    if (typeof key !== 'string') return false;
+    const n = key >>> 0;
+    return n !== 4294967295 && String(n) === key && n < state.tracks.length;
+  }
+
+  // The indexed properties appear/disappear with the discovered tracks on the same live list object.
   class ImageTrackList {
     constructor(...args) {
       if (args[0] !== token) throw new TypeError('Illegal constructor');
       const state = args[1];
       const list = new Proxy(this, {
         get(target, key, receiver) {
-          if (key === '0' && state.track) return state.track;
+          if (isTrackIndex(key, state)) return state.tracks[+key];
           return Reflect.get(target, key, receiver);
         },
-        has(target, key) { return (key === '0' && !!state.track) || Reflect.has(target, key); },
+        has(target, key) { return isTrackIndex(key, state) || Reflect.has(target, key); },
         getOwnPropertyDescriptor(target, key) {
-          if (key === '0' && state.track)
-            return {value: state.track, enumerable: true, configurable: true, writable: false};
+          if (isTrackIndex(key, state))
+            return {value: state.tracks[+key], enumerable: true, configurable: true, writable: false};
           return Reflect.getOwnPropertyDescriptor(target, key);
         },
-        ownKeys(target) { return state.track ? ['0', ...Reflect.ownKeys(target)] : Reflect.ownKeys(target); },
+        ownKeys(target) {
+          const out = [];
+          for (let i = 0; i < state.tracks.length; i++) out.push(String(i));
+          return [...out, ...Reflect.ownKeys(target)];
+        },
         defineProperty(target, key, descriptor) {
           if (typeof key === 'string' && String(key >>> 0) === key && key !== '4294967295') return false;
           return Reflect.defineProperty(target, key, descriptor);
         },
         deleteProperty(target, key) {
-          return key === '0' && state.track ? false : Reflect.deleteProperty(target, key);
+          return isTrackIndex(key, state) ? false : Reflect.deleteProperty(target, key);
         },
         preventExtensions() { return false; }
       });
       lists.set(list, state);
       return list;
     }
-    get length() { return slot(lists, this).track ? 1 : 0; }
-    get selectedIndex() { return slot(lists, this).selected ? 0 : -1; }
-    get selectedTrack() { const s = slot(lists, this); return s.selected ? s.track : null; }
+    get length() { return slot(lists, this).tracks.length; }
+    get selectedIndex() { return slot(lists, this).selectedIndex; }
+    get selectedTrack() { const s = slot(lists, this); return s.selectedIndex >= 0 ? s.tracks[s.selectedIndex] : null; }
     get ready() { return promiseSlot(lists, this, 'ready'); }
   }
 
@@ -235,8 +263,7 @@
       const height = heightValue === undefined ? undefined : unsigned(heightValue);
       const widthValue = d.desiredWidth;
       const width = widthValue === undefined ? undefined : unsigned(widthValue);
-      // Read the member even though the installed codecs have one track.
-      void d.preferAnimation;
+      const preferAnimation = d.preferAnimation === undefined ? undefined : !!d.preferAnimation;
       const transfers = native.chunkTransferList(d.transfer);
       if (d.type === undefined) throw new TypeError("Failed to construct 'ImageDecoder': Failed to read the 'type' property from 'ImageDecoderInit': Required member is undefined.");
       const type = `${d.type}`;
@@ -263,9 +290,9 @@
       }
       // Current PNG, JPEG and GIF implementations have one track; the
       // preferAnimation hint matters only when a choice between tracks exists.
-      const state = {type, mime: backendType(type), width, height, conversion, source,
+      const state = {type, mime: backendType(type), width, height, conversion, preferAnimation, source,
                      complete: !stream, completed: deferred(true), ready: deferred(true), pending: new Set(),
-                     track: null, selected: false, closed: false, scheduled: false, reader: null};
+                     tracks: [], selectedIndex: -1, closed: false, scheduled: false, reader: null};
       state.list = new ImageTrackList(token, state);
       decoders.set(this, state);
       if (stream) state.reader = apply(getReader, data, []);
@@ -284,7 +311,7 @@
         void d.completeFramesOnly;
         const indexValue = d.frameIndex;
         const index = indexValue === undefined ? 0 : unsigned(indexValue);
-        if (state.closed || (state.track && !state.selected)) throw invalid();
+        if (state.closed || (state.tracks.length > 0 && state.selectedIndex < 0)) throw invalid();
         const req = deferred();
         req.index = index;
         state.pending.add(req);

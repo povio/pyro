@@ -171,6 +171,47 @@ pub fn decode_jxl_frame(bytes: &[u8], index: u32, max_alloc: usize) -> ImageResu
     jxl_rs::decode_frame(bytes, index, max_alloc)
 }
 
+#[inline]
+pub fn avif_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+pub fn avif_track(bytes: &[u8], finished: bool) -> Result<Option<JxlTrack>, String> {
+    if bytes.len() < 8 {
+        return if finished { Err("incomplete image data".into()) } else { Ok(None) };
+    }
+    if &bytes[4..8] != b"ftyp" {
+        return Err("image data does not match its declared type".into());
+    }
+    if bytes.len() < 12 {
+        return if finished { Err("incomplete image data".into()) } else { Ok(None) };
+    }
+    if !is_avif(bytes) {
+        return Err("image data does not match its declared type".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::avif_track(bytes, finished);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = finished;
+        Err("AVIF decoding is not supported".into())
+    }
+}
+
+pub fn decode_avif_frame(bytes: &[u8], index: u32, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::decode_rgba_at(bytes, index as usize, max_alloc);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, index, max_alloc);
+        Err(unsupported())
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn decode_animated_gif_imageio(
     bytes: &[u8],
@@ -433,13 +474,17 @@ mod macos {
     }
 
     pub(super) fn decode_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+        decode_rgba_at(bytes, 0, max_alloc)
+    }
+
+    pub(super) fn decode_rgba_at(bytes: &[u8], index: usize, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
         let src = create_source(bytes)?;
 
         // Read orientation and profile name metadata before decoding pixels.
         let mut orientation = 1u8;
         let mut profile_name = None;
         // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
-        if let Some(props) = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), 0, ptr::null()) }) {
+        if let Some(props) = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), index, ptr::null()) }) {
             // SAFETY: extern ImageIO CFStringRef constants are valid.
             let (k_o, k_p) = unsafe { (kCGImagePropertyOrientation, kCGImagePropertyProfileName) };
             if let Some(o) = dict_i32(props.as_ptr(), k_o).filter(|&v| (1..=8).contains(&v)) {
@@ -458,7 +503,7 @@ mod macos {
         let is_rec2020_709 = profile_name.as_deref() == Some("RGB_D65_202_Rel_709");
 
         // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
-        let img = CfGuard::new(unsafe { CGImageSourceCreateImageAtIndex(src.as_ptr(), 0, ptr::null()) })
+        let img = CfGuard::new(unsafe { CGImageSourceCreateImageAtIndex(src.as_ptr(), index, ptr::null()) })
             .ok_or_else(|| decode_err("CGImageSourceCreateImageAtIndex failed"))?;
 
         // SAFETY: `img.as_ptr()` is a valid CGImageRef.
@@ -588,6 +633,93 @@ mod macos {
         let Ok(src) = create_source(bytes) else { return false };
         // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
         unsafe { CGImageSourceGetCount(src.as_ptr()) > 1 }
+    }
+
+    pub(super) fn avif_track(bytes: &[u8], finished: bool) -> Result<Option<super::JxlTrack>, String> {
+        let src = match create_source(bytes) {
+            Ok(src) => src,
+            Err(_) if !finished => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+        let count = unsafe { CGImageSourceGetCount(src.as_ptr()) };
+        if count == 0 {
+            return if finished {
+                Err("AVIF image has no decodable frame".into())
+            } else {
+                Ok(None)
+            };
+        }
+        let (width, height, orientation) = match geometry(bytes) {
+            Ok(g) => g,
+            Err(_) if !finished => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        if count == 1 {
+            return Ok(Some(super::JxlTrack {
+                width,
+                height,
+                orientation,
+                animated: false,
+                repetition_count: 0.0,
+                frames: vec![(0, None)],
+            }));
+        }
+        let k_avis = cf_str(b"{AVIS}");
+        let k_loop_count = cf_str(b"LoopCount");
+        let mut repetition_count = f64::INFINITY;
+        if let (Some(k_avis_ref), Some(k_loop_ref)) = (&k_avis, &k_loop_count) {
+            // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+            if let Some(top) = CfGuard::new(unsafe { CGImageSourceCopyProperties(src.as_ptr(), ptr::null()) }) {
+                // SAFETY: `top` is a valid CFDictionaryRef.
+                let avis_dict = unsafe { CFDictionaryGetValue(top.as_ptr(), k_avis_ref.as_ptr()) };
+                if !avis_dict.is_null() {
+                    if let Some(loops) = dict_i32(avis_dict, k_loop_ref.as_ptr()).filter(|&v| v > 0) {
+                        repetition_count = f64::from(loops);
+                    }
+                }
+            }
+        }
+        let mut frames = Vec::with_capacity(count);
+        let mut timestamp = 0i64;
+        // SAFETY: extern ImageIO CFStringRef constants are always valid.
+        let (k_gif, k_unclamped, k_delay) = unsafe {
+            (
+                kCGImagePropertyGIFDictionary,
+                kCGImagePropertyGIFUnclampedDelayTime,
+                kCGImagePropertyGIFDelayTime,
+            )
+        };
+        for i in 0..count {
+            let mut delay_us = 100_000u64;
+            // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef and `i < count`.
+            if let Some(props) = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), i, ptr::null()) }) {
+                let avis_dict = k_avis
+                    .as_ref()
+                    .map(|k| unsafe { CFDictionaryGetValue(props.as_ptr(), k.as_ptr()) })
+                    .unwrap_or(ptr::null());
+                // SAFETY: `props` is a valid CFDictionaryRef.
+                let gif_dict = unsafe { CFDictionaryGetValue(props.as_ptr(), k_gif) };
+                let dict = if !avis_dict.is_null() { avis_dict } else { gif_dict };
+                if !dict.is_null() {
+                    if let Some(secs) = dict_f64(dict, k_unclamped).or_else(|| dict_f64(dict, k_delay)) {
+                        if secs.is_finite() && secs >= 0.0 {
+                            delay_us = (secs * 1_000_000.0).round().min(u64::MAX as f64) as u64;
+                        }
+                    }
+                }
+            }
+            frames.push((timestamp, Some(delay_us)));
+            timestamp = timestamp.saturating_add(delay_us as i64);
+        }
+        Ok(Some(super::JxlTrack {
+            width,
+            height,
+            orientation,
+            animated: true,
+            repetition_count,
+            frames,
+        }))
     }
 
     /// Decodes an animated GIF or AVIF sequence via macOS ImageIO.
