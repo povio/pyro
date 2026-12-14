@@ -537,6 +537,8 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "mask-mode",
     "mask-origin",
     "mask-position",
+    "mask-position-x",
+    "mask-position-y",
     "mask-repeat",
     "mask-size",
     "mask-type",
