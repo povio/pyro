@@ -1863,7 +1863,7 @@ fn mouse_layer(e: &EventData) -> (f64, f64) {
         }
         node = dom.parent_element(el).ok().flatten();
     }
-    (x, y)
+    mouse_page(e)
 }
 
 pub struct MouseEvent;
