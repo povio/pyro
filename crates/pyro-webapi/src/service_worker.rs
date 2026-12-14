@@ -1909,7 +1909,9 @@ pub fn navigation_route(services: &ContextServices, request: &Request) -> Option
     };
     Some(LoadRoute {
         version,
-        client_id: request.client_id.clone().unwrap_or_default(),
+        // Fetch / Service Workers "Handle Fetch": `clientId` is the empty string for
+        // non-subresource (navigation) requests; `resultingClientId` names the reserved client.
+        client_id: String::new(),
         resulting_client_id,
         preload,
     })
