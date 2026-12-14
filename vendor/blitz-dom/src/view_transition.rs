@@ -567,7 +567,9 @@ impl BaseDocument {
             let mut cur = Some(item.id);
             while let Some(nid) = cur {
                 let Some(node) = self.nodes.get(nid) else { break };
-                if node.primary_styles().is_some_and(|s| s.get_box().display.is_none()) {
+                if node.primary_styles().is_some_and(|s| s.get_box().display.is_none())
+                    && !(nid == item.id && !item.samples.is_empty())
+                {
                     hidden = true;
                     break;
                 }
