@@ -226,7 +226,7 @@ fn proxy_key(f: &Frame) -> String {
 /// (`CrossWindow`).
 pub(crate) struct WindowShield;
 impl pyro_js::JsClass for WindowShield {
-    const NAME: &'static str = "WindowShield";
+    const NAME: &'static str = "Object";
     type Data = ();
     type Parent = pyro_js::NoParent;
     fn define(def: &mut pyro_js::ClassDef<Self>) {

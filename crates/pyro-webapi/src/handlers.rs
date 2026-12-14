@@ -119,7 +119,7 @@ macro_rules! handler_accessors {
 macro_rules! global_handler_accessors {
     ($def:expr, $get:expr, [$($ty:literal),* $(,)?]) => {
         $(
-            $def.global_accessor(
+            $def.global_lenient_accessor(
                 concat!("on", $ty),
                 |s, d| event_handler(s, $get(d), $ty),
                 |s, d, v| set_event_handler(s, $get(d), $ty, v),

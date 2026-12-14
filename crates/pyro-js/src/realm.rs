@@ -608,6 +608,8 @@ pub(crate) struct RealmInner {
     /// True once a newer realm adopted this realm's global proxy via `adopt_global_proxy`,
     /// so `global_object` no longer reaches this realm's own global.
     proxy_adopted: Cell<bool>,
+    /// True once `set_global_chain` installed a cross-origin shield on this realm.
+    is_shield: Cell<bool>,
     /// The global has constant attributes ([`Scope::define_global_constant`]),
     /// whose values `dispose` releases.
     global_constants: Cell<bool>,
@@ -1067,7 +1069,16 @@ impl Realm {
         let Some(set) = sys::spi::get().set_named_properties_chain else { return Ok(false) };
         let ctx = self.inner.global_ctx()?;
         // SAFETY: a live context and two objects of its VM.
-        Ok(unsafe { set(ctx, interface.raw, parent.raw) })
+        let ok = unsafe { set(ctx, interface.raw, parent.raw) };
+        if ok {
+            self.inner.is_shield.set(true);
+        }
+        Ok(ok)
+    }
+
+    /// Whether this realm is a cross-origin `WindowShield` installed via [`Realm::set_global_chain`].
+    pub fn is_shield(&self) -> bool {
+        self.inner.is_shield.get()
     }
 
     pub fn set_origin(&self, origin: Option<String>) {
@@ -3684,6 +3695,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         global_object: Cell::new(ptr::null_mut()),
         global_target: Cell::new(ptr::null_mut()),
         proxy_adopted: Cell::new(false),
+        is_shield: Cell::new(false),
         global_constants: Cell::new(false),
         lazy_constants: RefCell::new(Vec::new()),
         global_members_on_instance: Cell::new(false),
