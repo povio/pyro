@@ -1319,6 +1319,18 @@ table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"])) {
 
 /* Internal Table Borders */
 
+/* only specified rules override 'border' settings
+  (increased specificity to achieve this) */
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>th,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>th,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>th {
+    border-width: thin;
+    border-style: none;
+}
+
 /* 'border' cell borders first */
 
 table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>td,
@@ -1335,18 +1347,6 @@ table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th
 /* collapse only if rules are really specified */
 table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
     border-collapse: collapse;
-}
-
-/* only specified rules override 'border' settings
-  (increased specificity to achieve this) */
-table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>td,
-table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>td,
-table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>th,
-table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>th,
-table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>td,
-table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>th {
-    border-width: thin;
-    border-style: none;
 }
 
 
