@@ -1308,8 +1308,12 @@ dialog:popover-open {
 /* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete
    transition of it keeps an element there past its removal). Not `!important` as in the spec:
    the sampled transition values rank below important declarations here. */
-*|*:not(:modal):not(:popover-open):not(:fullscreen) {
+*|*:not(:modal):not(:popover-open):not(:fullscreen):not(:-moz-topmost-modal) {
     overlay: none !important;
+}
+
+*|*:-moz-topmost-modal:not(:modal):not(:popover-open):not(:fullscreen) {
+    overlay: none;
 }
 
 dialog:modal, :popover-open {

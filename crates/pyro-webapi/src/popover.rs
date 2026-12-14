@@ -728,11 +728,18 @@ fn show_popover_with(
 /// styled before it enters or leaves the top layer, as Chromium styles it there: that style is
 /// the transition's before-change style. Whether it may.
 fn overlay_style_flush(page: &Rc<PageDom>, el: NodeId) -> bool {
-    let may = crate::animation_events::may_transition_overlay(page, el);
-    if may {
-        crate::animation_events::style_flush(page, Some(el));
+    let animates = {
+        let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else {
+            return false;
+        };
+        let style = layout.style();
+        page.animation_events.rules(&dom, style).animates()
+    };
+    if !animates {
+        return false;
     }
-    may
+    crate::animation_events::style_flush(page, Some(el));
+    crate::animation_events::may_transition_overlay(page, el)
 }
 
 /// HTML "hide popover".

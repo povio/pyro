@@ -420,7 +420,7 @@ impl State {
 
     /// The rules of the document's sheets (the style engine's, read again
     /// only when the sheets changed), looked up once per observation stamp.
-    fn rules(&self, dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Rc<TimingRules> {
+    pub(crate) fn rules(&self, dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Rc<TimingRules> {
         let stamp = style.observation_stamp(dom);
         if self.rules_stamp.replace(Some(stamp)) == Some(stamp) {
             if let Some(rules) = &*self.rules.borrow() {
@@ -2073,6 +2073,14 @@ fn transitions_from_changes(
                 drop_hidden_content(state, dom, el);
                 if !was_none {
                     hidden.insert(el);
+                    if dom.in_top_layer(el) && transitions_discrete_property(dom, style, &rules, el, None, &now, "overlay") {
+                        let mut only = Starting::default();
+                        start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut only);
+                        only.timelines.retain(|t| t.name == "overlay");
+                        only.events.retain(|e| e.name == "overlay");
+                        only.keys.clear();
+                        only.commit(state, planned);
+                    }
                 }
             }
             if was_content {
@@ -2282,7 +2290,9 @@ fn transitions_from_changes(
         let mut running = state.transitions.borrow_mut();
         let previous = running.len();
         running.retain(|transition| {
-            if !hidden.iter().any(|&root| root == transition.el || is_ancestor(dom, root, transition.el)) {
+            if !hidden.iter().any(|&root| root == transition.el || is_ancestor(dom, root, transition.el))
+                || (transition.name == "overlay" && dom.in_top_layer(transition.el))
+            {
                 return true;
             }
             cancel_running(state, transition, now_ms, planned);
@@ -2443,6 +2453,23 @@ fn transitions_display(
     transitions_display_for(dom, style, rules, el, None, now)
 }
 
+fn transitions_discrete_property(
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
+    rules: &TimingRules,
+    el: NodeId,
+    pseudo: Option<PseudoElement>,
+    now: &StyleSnapshot,
+    prop: &str,
+) -> bool {
+    let style_of = |e: NodeId| if e == el && pseudo.is_none() { Some(now.clone()) } else { style.stylo_style(dom, e) };
+    rules
+        .element_for(dom, el, pseudo, &style_of)
+        .transitions
+        .iter()
+        .any(|t| t.allow_discrete && (t.property == prop || t.property == "all"))
+}
+
 fn transitions_display_for(
     dom: &pyro_dom::Dom,
     style: &pyro_dom::style::StyleEngine,
@@ -2451,12 +2478,7 @@ fn transitions_display_for(
     pseudo: Option<PseudoElement>,
     now: &StyleSnapshot,
 ) -> bool {
-    let style_of = |e: NodeId| if e == el && pseudo.is_none() { Some(now.clone()) } else { style.stylo_style(dom, e) };
-    rules
-        .element_for(dom, el, pseudo, &style_of)
-        .transitions
-        .iter()
-        .any(|t| t.allow_discrete && matches!(t.property.as_str(), "display" | "all"))
+    transitions_discrete_property(dom, style, rules, el, pseudo, now, "display")
 }
 
 fn animation_display_suppressed(

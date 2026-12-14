@@ -271,8 +271,9 @@ impl Dom {
             return false;
         }
         let id = self.id_of(idx);
-        let dialog = self.n(idx).element().is_some_and(|e| e.is_html() && &*e.name.local == "dialog");
-        dialog && (tl.modal.contains(&id) || tl.pending.contains(&id))
+        tl.pending.contains(&id)
+            || (tl.modal.contains(&id)
+                && self.n(idx).element().is_some_and(|e| e.is_html() && &*e.name.local == "dialog"))
     }
 
     /// pyro: makes `el` the scope of an active element-scoped view transition (`Some`), or no
