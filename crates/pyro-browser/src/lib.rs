@@ -1884,6 +1884,9 @@ impl Browser {
             let origin = origin.to_owned();
             let _ = handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &origin));
         })));
+        client.set_clear_cookies_sink(Some(std::sync::Arc::new(|origin: &str| {
+            pyro_webapi::rotate_origin_device_salt(origin);
+        })));
         let part_handle = self.loop_handle();
         client.set_clear_storage_partition_sink(Some(std::sync::Arc::new(move |key: &str| {
             let key = key.to_owned();

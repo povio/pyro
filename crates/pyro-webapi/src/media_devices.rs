@@ -5,8 +5,10 @@
 //! switch of the same name): then a synthetic camera and microphone exist (media_stream.js) whose frames
 //! and samples are computed, never a real capture. `[SecureContext]` (`crate::secure_context`).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use pyro_js::{JsError, JsResult, Object, Scope, Value};
 
@@ -29,6 +31,24 @@ pub fn set_fake_devices(on: bool) {
 
 pub(crate) fn fake_devices() -> bool {
     FAKE_DEVICES.load(Ordering::Relaxed)
+}
+
+static ORIGIN_DEVICE_SALTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn device_salts() -> &'static Mutex<HashMap<String, u64>> {
+    ORIGIN_DEVICE_SALTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Rotates the per-origin `MediaDeviceInfo.deviceId` salt when site data/cookies are cleared.
+pub fn rotate_origin_device_salt(origin: &str) {
+    let mut map = device_salts().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(origin.to_owned()).or_insert(0);
+    *entry = entry.wrapping_add(1);
+}
+
+pub(crate) fn origin_device_salt(origin: &str) -> String {
+    let epoch = device_salts().lock().unwrap_or_else(|e| e.into_inner()).get(origin).copied().unwrap_or(0);
+    format!("{origin}#{epoch}")
 }
 
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {

@@ -349,8 +349,9 @@
     { kind: 'audiooutput', id: 'default', label: 'Default - Fake Audio Output', group: 'fake_group_audio_0' },
     { kind: 'audiooutput', id: 'fake_audio_output_1', label: 'Fake Audio Output 1', group: 'fake_group_audio_1' },
   ];
-  const deviceId = (d) => (d.id === 'default' ? 'default' : hex64('id:' + d.id));
-  const groupId = (d) => hex64('group:' + d.group);
+  const docSalt = Math.random().toString(36).slice(2) + ':' + Math.random().toString(36).slice(2);
+  const deviceId = (d) => hex64('id:' + native.deviceSalt() + ':' + d.kind + ':' + d.id);
+  const groupId = (d) => hex64('group:' + docSalt + ':' + d.group);
   const videoCapabilities = (d) => ({
     width: { min: 1, max: 3840 },
     height: { min: 1, max: 2160 },

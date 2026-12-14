@@ -243,7 +243,7 @@ pub fn cancel_event(s: &Scope<'_>, event: Value<'_>) {
         data.state.borrow_mut().canceled = true;
     }
 }
-pub use media_devices::set_fake_devices as set_fake_media_devices;
+pub use media_devices::{rotate_origin_device_salt, set_fake_devices as set_fake_media_devices};
 pub use fetch::{FetchLimits, RequestContext};
 pub use file_reader::FileReaderLimits;
 pub use scheduler::with_idle_scheduling_state;
