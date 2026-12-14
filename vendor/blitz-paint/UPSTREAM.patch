@@ -6030,7 +6030,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if self.dom.has_pending_critical_resources() {
              return;
          }
-@@ -198,53 +538,73 @@
+@@ -198,53 +538,70 @@
              return;
          };
          let root_id = root_element.id;
@@ -6081,10 +6081,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            && let Some(source) = self.canvas_background
 +            && root_element
 +                .primary_styles()
-+                .is_some_and(|style| {
-+                    style.get_inherited_box().visibility != StyloVisibility::Visible
-+                        || style.get_box().display.is_none()
-+                })
++                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
 +            && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
 +        {
 +            let bg_color = style
@@ -6144,7 +6141,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          self.render_element(
              scene,
              root_id,
-@@ -255,6 +615,22 @@
+@@ -255,6 +612,22 @@
              viewport_clip_rect,
          );
  
@@ -6167,7 +6164,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,179 +664,1115 @@
+@@ -288,179 +661,1115 @@
          }
      }
  
@@ -6761,6 +6758,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -        let should_clip = self.should_clip_node(node, &styles);
 -        let is_text_input = node
 -            .element_data()
+-            .and_then(|el| el.text_input_data())
+-            .is_some();
+-
 +    /// pyro: whether inline box `id` (inside inline root `stop_at`) is skipped because it is
 +    /// outside `only_within` or inside a nested/suppressed view-transition participant.
 +    pub(crate) fn is_inline_transition_excluded(&self, mut id: NodeId, stop_at: NodeId) -> bool {
@@ -7379,10 +7379,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        }
 +        let is_text_input = node
 +            .element_data()
-             .and_then(|el| el.text_input_data())
--            .is_some();
++            .and_then(|el| el.text_input_data())
 +            .is_some_and(|t| !t.is_multiline);
- 
++
          // Apply padding/border offset to inline root
 +        let mut node_layout = *node.final_layout();
 +        if let Some((_, w)) = self.fragment_inline_rect(node_id) {
@@ -7406,7 +7405,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let content_position = kurbo::Point {
              x: scaled_pb.left,
              y: scaled_pb.top,
-@@ -482,10 +1794,87 @@
+@@ -482,10 +1791,87 @@
          // Cull elements that fall entirely outside the current clip rectangle. In addition to
          // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
          // also culls elements scrolled out of view inside a clipping/scrolling container.
@@ -7498,7 +7497,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          {
              return;
          }
-@@ -508,10 +1897,23 @@
+@@ -508,10 +1894,23 @@
          }
  
          // Optimise zero-area (/very small area) clips by not rendering at all
@@ -7523,7 +7522,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              return;
          }
  
-@@ -522,29 +1924,202 @@
+@@ -522,29 +1921,202 @@
  
          // Apply CSS transform property (where transforms are 2d)
  
@@ -7735,7 +7734,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
          // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
          // the element's rendering (including outlines and shadows), so it is the outermost layer.
-@@ -552,6 +2127,82 @@
+@@ -552,6 +2124,82 @@
          if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
              return;
          }
@@ -7818,7 +7817,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
              scene,
              css_clip_rect.is_some(),
-@@ -566,40 +2217,143 @@
+@@ -566,40 +2214,143 @@
          // Use the viewport in scene coordinates so outlines, shadows and overflowing
          // descendants are not clipped to the element's border box.
          let blend = convert_blend_mode(effects.mix_blend_mode);
@@ -7982,7 +7981,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,861 +2362,10182 @@
+@@ -608,861 +2359,10182 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -8412,29 +8411,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                    None,
 -                    &track_rect,
 -                );
-+        }
-+        let own_eb_clip = self.early_break_own_clip(node.id);
-+        let eb_own_1 = self.push_eb_clip(own_eb_clip, scene);
-+        if paints_own_box && !own_bg_drawn_directly {
-+            // pyro: the root element paints the canvas background, under its own shadow, in
-+            // place of its background; the body whose background that is paints none.
-+            if is_root
-+                && cx.context.backgrounds
-+                && let Some(source) = self.canvas_background
-+            {
-+                // Not under the root element's own transform (Chromium paints the canvas in
-+                // the view's space): its images are positioned against the untransformed box.
-+                let own = node.transform().as_deref().copied().unwrap_or_default();
-+                if own.determinant().abs() > 1e-12 {
-+                    let canvas_cx = ElementCx {
-+                        transform: cx.transform * own.inverse(),
-+                        frame: cx.frame.clone(),
-+                        style: cx.style.clone(),
-+                        ..*cx
-+                    };
-+                    canvas_cx.draw_canvas_background(scene, source, self.canvas_rect());
-+                }
-             }
+-            }
 -
 -            let this = ScrollbarRef { node_id, axis };
 -            let is_active = drag_target == Some(this);
@@ -8470,12 +8447,8 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                    None,
 -                    &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
 -                );
-+            cx.draw_outset_box_shadow(scene);
-+            // pyro: a cell of a positioned row or row group paints their backgrounds first.
-+            if cx.context.backgrounds && !hidden {
-+                cx.draw_positioned_table_part_backgrounds(scene);
-             }
--        }
+-            }
+         }
 -    }
 -
 -    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
@@ -8515,7 +8488,28 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                    sel_start,
 -                    sel_end,
 -                );
--            }
++        let own_eb_clip = self.early_break_own_clip(node.id);
++        let eb_own_1 = self.push_eb_clip(own_eb_clip, scene);
++        if paints_own_box && !own_bg_drawn_directly {
++            // pyro: the root element paints the canvas background, under its own shadow, in
++            // place of its background; the body whose background that is paints none.
++            if is_root
++                && cx.context.backgrounds
++                && let Some(source) = self.canvas_background
++            {
++                // Not under the root element's own transform (Chromium paints the canvas in
++                // the view's space): its images are positioned against the untransformed box.
++                let own = node.transform().as_deref().copied().unwrap_or_default();
++                if own.determinant().abs() > 1e-12 {
++                    let canvas_cx = ElementCx {
++                        transform: cx.transform * own.inverse(),
++                        frame: cx.frame.clone(),
++                        style: cx.style.clone(),
++                        ..*cx
++                    };
++                    canvas_cx.draw_canvas_background(scene, source, self.canvas_rect());
++                }
+             }
 -
 -            // Render text
 -            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
@@ -8569,6 +8563,11 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                        None,
 -                        &convert_rect(rect),
 -                    );
++            cx.draw_outset_box_shadow(scene);
++            // pyro: a cell of a positioned row or row group paints their backgrounds first.
++            if cx.context.backgrounds && !hidden {
++                cx.draw_positioned_table_part_backgrounds(scene);
++            }
 +            if cx.context.backgrounds && !is_root && self.canvas_background != Some(node.id) {
 +                if should_clip && handed.is_none() && wrapper_clip.is_none() && !is_text_input {
 +                    shared_background = cx.background_inside_overflow(&own_clip);
