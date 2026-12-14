@@ -48,6 +48,7 @@ struct Active {
 /// A delayed gain (`show`) or loss, run by the task `token` names.
 struct Pending {
     invoker: NodeId,
+    target: Option<NodeId>,
     show: bool,
     trigger: Trigger,
     token: u64,
@@ -261,6 +262,21 @@ fn gain(page: &Rc<PageDom>, invoker: NodeId, trigger: Trigger) {
 fn show(page: &Rc<PageDom>, invoker: NodeId, trigger: Trigger) {
     let target = invoker_target(&page.dom.borrow(), invoker);
     let Some(target) = target else { return };
+    // If another invoker currently has interest in the same target, it loses interest first.
+    let prev_invokers: Vec<NodeId> = page
+        .interest
+        .borrow()
+        .active
+        .iter()
+        .filter(|a| a.target == target && a.invoker != invoker)
+        .map(|a| a.invoker)
+        .collect();
+    for prev in prev_invokers {
+        let _ = lose(page, prev, false);
+    }
+    if invoker_target(&page.dom.borrow(), invoker) != Some(target) {
+        return;
+    }
     if !fire_interest(page, "interest", target, invoker) {
         return;
     }
@@ -391,11 +407,12 @@ fn schedule_loss(page: &Rc<PageDom>, invoker: NodeId) {
 }
 
 fn schedule(page: &Rc<PageDom>, invoker: NodeId, show: bool, trigger: Trigger, delay: Duration) {
+    let target = show.then(|| invoker_target(&page.dom.borrow(), invoker)).flatten();
     let token = {
         let mut st = page.interest.borrow_mut();
         st.seq += 1;
         let token = st.seq;
-        st.pending.push(Pending { invoker, show, trigger, token });
+        st.pending.push(Pending { invoker, target, show, trigger, token });
         token
     };
     let weak = Rc::downgrade(page);
@@ -423,12 +440,17 @@ fn run_pending(page: &Rc<PageDom>, token: u64) {
     let Some(p) = pending else { return };
     prune(page);
     if p.show {
-        let from = match p.trigger {
-            Trigger::Hover => page.hovered(),
-            Trigger::Focus => page.dom.borrow().focused(page.document()).ok().flatten(),
+        let (inside, same_target) = {
+            let dom = page.dom.borrow();
+            let from = match p.trigger {
+                Trigger::Hover => page.hovered(),
+                Trigger::Focus => dom.focused(page.document()).ok().flatten(),
+            };
+            let inside = from.is_some_and(|f| flat_chain(&dom, f).contains(&p.invoker));
+            let same_target = p.target.is_some() && invoker_target(&dom, p.invoker) == p.target;
+            (inside, same_target)
         };
-        let inside = from.is_some_and(|f| flat_chain(&page.dom.borrow(), f).contains(&p.invoker));
-        if inside {
+        if inside && same_target {
             show(page, p.invoker, p.trigger);
         }
     } else {
