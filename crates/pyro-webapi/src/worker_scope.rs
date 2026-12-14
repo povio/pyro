@@ -2751,6 +2751,7 @@ impl JsClass for SharedWorkerGlobalScope {
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
         def.global_own_only();
+        crate::media_stream::define_legacy_generator_global(def);
         // [Replaceable]: assignment shadows it; the worker's name stays.
         def.accessor(
             "name",
@@ -2778,6 +2779,7 @@ impl JsClass for ServiceWorkerGlobalScope {
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
         def.global_own_only();
+        crate::media_stream::define_legacy_generator_global(def);
         def.getter("clients", |s, _g| crate::service_worker_scope::member(s, "clients"));
         def.getter("registration", |s, _g| crate::service_worker_scope::member(s, "registration"));
         def.getter("serviceWorker", |s, _g| crate::service_worker_scope::member(s, "serviceWorker"));
