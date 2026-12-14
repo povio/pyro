@@ -619,7 +619,7 @@ pub fn report_exception(s: &Scope<'_>, exception: &JsException) -> bool {
         fields.filename = String::new();
         fields.lineno = 0;
         fields.colno = 0;
-        fields.error = None;
+        fields.error = Some(pyro_js::Persistent::new(s, s.null()));
     } else {
         let mut fields = ev.fields.borrow_mut();
         fields.message = format!("Uncaught {}", exception.text());

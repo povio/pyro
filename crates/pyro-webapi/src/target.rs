@@ -1300,7 +1300,7 @@ fn store_event_handler(
                 };
                 let cancel = match error_fields {
                     Some((message, filename, lineno, colno, error)) => {
-                        let error = error.as_ref().map_or(s.null(), |e| e.get(s));
+                        let error = error.as_ref().map_or(s.undefined(), |e| e.get(s));
                         let args = [
                             s.string(&message),
                             s.string(&filename),
