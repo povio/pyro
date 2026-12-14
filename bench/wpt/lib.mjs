@@ -146,9 +146,10 @@ export function discover(wpt, dirs, { sampleEncoding = 1, reasons, wptserve = fa
         code = stripComments(src);
         if (!tagsOf(code, 'script').some((a) => /(^|\/)resources\/testharness\.js$/.test(a.src ?? a['xlink:href'] ?? a.href ?? ''))) continue;
         url = rel;
-        const v = [...src.matchAll(/<meta\s+name=["']?variant["']?\s+content=["']([^"']*)["']/gi)].map((m) => m[1]);
+        const metas = tagsOf(code, 'meta');
+        const v = metaOf(metas, 'variant');
         if (v.length) variants = v;
-        long = /<meta\s+name=["']?timeout["']?\s+content=["']?long/i.test(src);
+        long = metaOf(metas, 'timeout').some((c) => c.trim().toLowerCase() === 'long');
       } else continue;
       if (!wptserve && /\.sub\.|\.https\.|\.h2\.|\.www\./.test(base)) { exclude('needs wptserve substitution/https/h2'); continue; }
       if (!testdriver && /testdriver\.js|testdriver-vendor/.test(src)) { exclude('needs testdriver'); continue; }
