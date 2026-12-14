@@ -7,12 +7,14 @@
 //!   connection backpressure: at most N unacked messages per frame, dirty regions coalesced
 //!   while the client is behind.
 //! * `states`: the `states.*` messages: a project's States over the core's `StatesCore`, and frames that show them.
+//! * `service`: `install`/`uninstall`/`status`/`code` (the macOS LaunchAgent), the pairing code file and the pairing dialog.
 //! * `server`: HTTP (`/health`, CORS), the WebSocket upgrade, auth, and the JSON commands.
 
 pub mod encode;
 pub mod hub;
 pub mod proto;
 pub mod server;
+pub mod service;
 pub mod states;
 
 pub const PROTOCOL: u32 = 1;

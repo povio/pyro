@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 
 use super::hub::{Conn, Hub, HubSink};
 use super::proto::{self, Encoding, WS_ROOM};
+use super::service::{self, PairingPrompt, PromptGate};
 use super::PROTOCOL;
 use crate::edit::{EditIntent, EditSession, Target};
 use crate::engine::{Engine, FrameId, FrameSpec, Mouse};
@@ -42,11 +43,13 @@ pub struct Config {
     pub project: Option<(PathBuf, Option<String>)>,
     /// The `pyro` binary that serves States (`--pyro`); otherwise `PYRO_BIN`, next to this one, or the repository's build.
     pub pyro: Option<PathBuf>,
+    /// Show the pairing code in a native dialog when an unpaired page asks (`--pairing-prompt`); `None`: nothing pops up.
+    pub pairing_prompt: Option<PairingPrompt>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None, pyro: None }
+        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None, pyro: None, pairing_prompt: None }
     }
 }
 
@@ -93,12 +96,13 @@ pub(super) struct Project {
     pub(super) dev_url: Option<String>,
 }
 
-/// Pairing: a short code the daemon prints, typed once per origin into the page, which gets a token
+/// Pairing: a short code the daemon prints (or shows in a dialog, or keeps in `<data-dir>/pairing-code`), typed once per origin into the page, which gets a token
 /// for that origin back. Five wrong codes lock pairing for 30 s and rotate the code.
 struct Pairing {
     code: String,
     fails: u32,
     locked_until: Option<Instant>,
+    gate: PromptGate,
     /// origin -> token; kept in `<data-dir>/pairings.json` (0600).
     tokens: HashMap<String, String>,
 }
@@ -170,7 +174,7 @@ impl Daemon {
             states: Mutex::new(None),
             next_state_frame: AtomicU32::new(super::states::STATE_FRAME_BASE),
             selection: Mutex::new(None),
-            pairing: Mutex::new(Pairing { code: random_code(), fails: 0, locked_until: None, tokens: HashMap::new() }),
+            pairing: Mutex::new(Pairing { code: random_code(), fails: 0, locked_until: None, gate: PromptGate::default(), tokens: HashMap::new() }),
             last_edit: Mutex::new(Instant::now() - Duration::from_secs(60)),
             committing: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
@@ -179,6 +183,7 @@ impl Daemon {
         {
             let mut p = inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
             p.tokens = load_pairings(&cfg.data_dir);
+            service::write_code_file(&cfg.data_dir, &p.code);
             if cfg.print_pairing {
                 println!("space-daemon pairing code {}", p.code);
             }
@@ -213,6 +218,7 @@ impl Daemon {
             let _ = t.join();
         }
         let _ = std::fs::remove_file(self.inner.cfg.data_dir.join("daemon.json"));
+        service::remove_code_file(&self.inner.cfg.data_dir);
     }
 }
 
@@ -374,6 +380,7 @@ fn try_pair(inner: &Inner, origin: &str, code: &str) -> Result<String, (String, 
         let token = random_token();
         p.tokens.insert(origin.to_string(), token.clone());
         p.code = random_code();
+        service::write_code_file(&inner.cfg.data_dir, &p.code);
         p.fails = 0;
         save_pairings(&inner.cfg.data_dir, &p.tokens);
         if inner.cfg.print_pairing {
@@ -385,6 +392,7 @@ fn try_pair(inner: &Inner, origin: &str, code: &str) -> Result<String, (String, 
     if p.fails >= 5 {
         p.fails = 0;
         p.code = random_code();
+        service::write_code_file(&inner.cfg.data_dir, &p.code);
         p.locked_until = Some(Instant::now() + Duration::from_secs(30));
         if inner.cfg.print_pairing {
             println!("space-daemon pairing locked after 5 wrong codes; new code {}", p.code);
@@ -392,6 +400,16 @@ fn try_pair(inner: &Inner, origin: &str, code: &str) -> Result<String, (String, 
         return Err(("Too many wrong codes. Wait a moment and try again.".into(), 30_000));
     }
     Err(("That code is not right. Check the one the service printed.".into(), 0))
+}
+
+/// A page asked for the code to be shown: `(dialog configured, a dialog was started now)`.
+fn request_dialog(inner: &Inner, origin: &str) -> (bool, bool) {
+    let Some(prompt) = inner.cfg.pairing_prompt.as_ref() else { return (false, false) };
+    let p = inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
+    if p.locked_until.is_some_and(|t| Instant::now() < t) {
+        return (true, false);
+    }
+    (true, p.gate.request(prompt, origin, &p.code))
 }
 
 fn close_frame(code: u16, reason: &str) -> Vec<u8> {
@@ -434,7 +452,7 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
                         if kind == "hello" && v["token"].as_str().is_some_and(|t| token_ok(&inner, origin.as_deref(), t)) {
                             authed = true;
                             conn.lock().authed = true;
-                        } else if origin.is_some() && (kind == "hello" || kind == "pair") {
+                        } else if origin.is_some() && (kind == "hello" || kind == "pair" || kind == "pair.request") {
                             // A page: it may pair. Anything else from it is refused below.
                             if kind == "pair" {
                                 match try_pair(&inner, origin.as_deref().unwrap_or(""), v["code"].as_str().unwrap_or("")) {
@@ -445,6 +463,9 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
                                     }
                                     Err((message, retry)) => reply(&conn, &v, json!({"type": "pairFailed", "message": message, "retryInMs": retry})),
                                 }
+                            } else if kind == "pair.request" {
+                                let (dialog, shown) = request_dialog(&inner, origin.as_deref().unwrap_or(""));
+                                reply(&conn, &v, json!({"type": "pairPrompt", "dialog": dialog, "shown": shown}));
                             } else {
                                 reply(&conn, &v, json!({"type": "needsPairing"}));
                             }
@@ -764,11 +785,9 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 Ok(r) if r.is_dir() => r,
                 _ => return fail(conn, v, &format!("{path} is not a folder")),
             };
-            *inner.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(Project { root, dev_url: v["devUrl"].as_str().map(str::to_string) });
-            super::states::project_changed(inner);
-            let body = json!({"type": "project", "project": project_json(inner)});
-            inner.hub.broadcast(&json!({"type": "projectChanged", "project": project_json(inner)}).to_string());
-            reply(conn, v, body);
+            let given = v["devUrl"].as_str().map(str::trim).filter(|u| !u.is_empty()).map(str::to_string);
+            let outcome = open_project(inner, root, given, conn_id);
+            reply(conn, v, json!({"type": "project", "project": project_json(inner), "changed": outcome.changed, "discardedEdits": outcome.discarded}));
         }
         "project.get" => reply(conn, v, json!({"type": "project", "project": project_json(inner)})),
         "undo" | "redo" => {
@@ -875,6 +894,90 @@ fn node_of(v: &Value) -> Vec<u32> {
 pub(super) fn session_state(inner: &Inner) -> (bool, bool, usize) {
     let s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
     (s.can_undo(), s.can_redo(), s.pending().len())
+}
+
+struct Opened {
+    changed: bool,
+    discarded: usize,
+}
+
+fn dev_urls_path(dir: &Path) -> PathBuf {
+    dir.join("projects.json")
+}
+
+fn load_dev_urls(dir: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(dev_urls_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_dev_urls(dir: &Path, urls: &HashMap<String, String>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(dev_urls_path(dir)) {
+        let _ = f.write_all(serde_json::to_string(urls).unwrap_or_default().as_bytes());
+    }
+}
+
+/// Opens `root` as the project (`project.open`). The dev URL is the one given, else the one the open
+/// project already has, else the one remembered for this folder (`<data-dir>/projects.json`).
+///
+/// Asking for what is already open changes nothing, so a page may send it on every connect. A real
+/// change (another folder, or another dev URL) starts the project over: the old project's States and
+/// the frames that show them go, the edit session (undo, redo, unsaved edits) and the selection are
+/// cleared, and the live frames load the new dev URL, or close when there is none. Clients are told
+/// with `projectChanged`, and, when there was something to clear, `editApplied` (kind `reset`) and
+/// `selectionChanged`, and `framesChanged` when the frames closed.
+fn open_project(inner: &Arc<Inner>, root: PathBuf, given: Option<String>, conn_id: u64) -> Opened {
+    let dir = &inner.cfg.data_dir;
+    let mut remembered = load_dev_urls(dir);
+    let key = root.to_string_lossy().into_owned();
+    let current = inner.project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let kept = current.as_ref().filter(|c| c.root == root).and_then(|c| c.dev_url.clone());
+    let dev_url = given.clone().or(kept).or_else(|| remembered.get(&key).cloned());
+    if let Some(u) = &given {
+        if remembered.get(&key) != Some(u) {
+            remembered.insert(key, u.clone());
+            save_dev_urls(dir, &remembered);
+        }
+    }
+    if current.as_ref().is_some_and(|c| c.root == root && c.dev_url == dev_url) {
+        return Opened { changed: false, discarded: 0 };
+    }
+    *inner.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(Project { root, dev_url: dev_url.clone() });
+    super::states::project_changed(inner);
+    let live: Vec<FrameId> = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (discarded, had_history) = {
+        let mut s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let n = s.pending().len();
+        let had = s.can_undo() || s.can_redo() || n > 0;
+        *s = EditSession::new(live.clone());
+        (n, had)
+    };
+    let had_selection = inner.selection.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+    match &dev_url {
+        Some(url) => {
+            for f in &live {
+                inner.host.engine.navigate(*f, url.clone());
+                if let Some(i) = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(f) {
+                    i.url = url.clone();
+                }
+            }
+        }
+        None => {
+            for f in &live {
+                close_one(inner, *f);
+            }
+        }
+    }
+    inner.hub.broadcast(&json!({"type": "projectChanged", "project": project_json(inner), "discardedEdits": discarded}).to_string());
+    if had_history {
+        inner.hub.broadcast(&json!({"type": "editApplied", "kind": "reset", "by": conn_id, "canUndo": false, "canRedo": false, "pending": 0, "selection": {"path": null}}).to_string());
+    }
+    if had_selection {
+        inner.hub.broadcast(&json!({"type": "selectionChanged", "by": conn_id, "path": null}).to_string());
+    }
+    if dev_url.is_none() {
+        inner.hub.broadcast(&json!({"type": "framesChanged", "frameInfos": frame_infos(inner), "replaced": []}).to_string());
+    }
+    Opened { changed: true, discarded }
 }
 
 pub(super) fn project_json(inner: &Inner) -> Value {

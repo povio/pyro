@@ -11,8 +11,36 @@ Code: `crates/pyro-studio/src/daemon/` (`proto.rs`, `encode.rs`, `hub.rs`, `serv
 
 ```
 space-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
-              [--dev-token T] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL]
+              [--dev-token T] [--pyro PATH] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL] [--pairing-prompt]
+space-daemon install|uninstall|status|code [--data-dir DIR] [--port N] [--launch-agents-dir DIR] [--no-launchctl]
 ```
+
+`--project` and `--dev-url` are optional: without them the service starts, serves `/health` and waits for a page to send `project.open`.
+
+### Running it as a service (macOS)
+
+```
+space-daemon install [--pyro PATH] [--allow-origin ORIGIN]...   # once; run it again to upgrade
+space-daemon uninstall
+space-daemon status
+space-daemon code
+```
+
+* `install` copies the running binary to `<data-dir>/bin/space-daemon` (temp file + rename), writes
+  `~/Library/LaunchAgents/com.povio.pyro-space.plist` (`RunAtLoad`, `KeepAlive`, `ThrottleInterval 5`, `ProcessType Interactive`,
+  `LimitLoadToSessionType Aqua`, a `PATH`, stdout and stderr to `<data-dir>/logs/daemon.log`; the arguments are
+  `<data-dir>/bin/space-daemon --data-dir <data-dir> --port <port> --pairing-prompt [--pyro PATH] [--allow-origin ORIGIN]...`), then
+  `launchctl bootout gui/<uid>/com.povio.pyro-space` (ignored when it was not loaded) and `launchctl bootstrap gui/<uid> <plist>`, so a
+  second run is an upgrade. It prints what it did. Running it from the installed copy skips the copy.
+* `uninstall` boots the agent out and removes the plist. The data dir (pairings, logs, binary, remembered dev URLs) stays.
+* `status` prints installed (plist exists), loaded (`launchctl print`), and whether `/health` answers on the port; exit 0 only when it answers.
+* `code` prints the pairing code of the running service (the file below). Exit 1 and a sentence when no service runs on that data dir.
+* `--launch-agents-dir DIR` and `--no-launchctl` exist so tests (and a dry run) write the plist and the file layout under a temp
+  dir and never call `launchctl`.
+* **Pairing code file.** The daemon keeps its current code in `<data-dir>/pairing-code` (mode 0600), rewritten whenever the code
+  rotates and removed on clean shutdown. It is not on `/health`, not on any WebSocket message, and under `--pairing-prompt` it is not
+  printed to the log either. `space-daemon code` reads it only when `daemon.json`'s pid is alive.
+* **`--pairing-prompt`.** See Pairing below. Without the flag nothing ever pops up.
 
 Binds `127.0.0.1` only. On start it prints `space-daemon listening on 127.0.0.1:<port> token <token> ...` and
 writes `<data-dir>/daemon.json` (`{port, token, pid, protocol}`, mode 0600; removed on clean shutdown, a stale file
@@ -94,6 +122,11 @@ alphabet without look-alikes) on start. The user types it into the Design page o
 1. page opens `/ws` (its `Origin` must be on the allowlist), sends `hello` with no token -> `needsPairing`.
 2. page sends `{"type":"pair","code":"ABC234"}` -> `paired {token}` (the connection is authenticated) or
    `pairFailed {message, retryInMs}`. The page keeps the token in `localStorage` and sends it in `hello` from then on.
+   An unpaired page may also send `{"type":"pair.request"}` -> `pairPrompt {dialog, shown}`. With `--pairing-prompt` the daemon then shows
+   the code in a native dialog (`osascript` `display dialog`, title "Pyro Space", the page's origin and the code, one OK button, gives up
+   after 120 s). At most one dialog is open at a time, at most one starts per 30 s, and none while pairing is locked; `shown` says whether
+   one started now and `dialog` whether the flag is on (the page can say "a dialog on this Mac shows the code", else "run
+   `space-daemon code`"). Only a connection with an allowed `Origin` can ask. The code is not in the reply.
 3. The code is single use: it rotates (and is printed again) after a pairing and after five wrong tries, which also lock pairing for 30 s.
 4. Tokens are per origin (random 128 bit), kept in `<data-dir>/pairings.json` (0600) so they survive a restart. A token does not work
    from another origin or in a connection without one.
@@ -106,6 +139,21 @@ What this does and does not stop:
 * A **local process of another user**: `daemon.json` and `pairings.json` are 0600; the socket is loopback only, so it can connect, try codes and fail.
 * The WebSocket is not encrypted: another local user could sniff loopback traffic as root only.
 
+## Opening and switching projects
+
+The service can start with no project. A page sends `project.open {path, devUrl?}` on every connect (the Design page sends the folder
+of the T3 Code project it is on), so it must be cheap and idempotent:
+
+* The dev URL is the one given, else the open project's own (same folder), else the one remembered for that folder in
+  `<data-dir>/projects.json` (mode 0600; a URL given is stored there). `devUrl: null` in the answer means none is known: the page asks the user.
+* Same folder and same dev URL as now: `changed: false`, nothing else happens and nobody is told.
+* Otherwise the project starts over, in this order: the old project's States, the fork server and the frames that show them close
+  (`states.changed {reset: true}`); the edit session is replaced (undo, redo and **unsaved edits are discarded**, their count is
+  `discardedEdits`) and the selection clears; live frames load the new dev URL (they keep their ids and sizes), or close when
+  there is no dev URL (`framesChanged`). Everyone hears `projectChanged {project, discardedEdits}`, then `editApplied {kind:"reset", canUndo:false,
+  canRedo:false, pending:0}` and `selectionChanged {path:null}` when there was history or a selection to clear.
+* A save (`commitEdits`) that is already running finishes against the folder it started with.
+
 ## Design view messages
 
 Frames opened with `"keep": true` outlive their connection (the Design page reattaches after a reload); all others still close with it.
@@ -114,7 +162,7 @@ Frames opened with `"keep": true` outlive their connection (the Design page reat
 
 | client -> daemon | reply |
 |---|---|
-| `project.open {path, devUrl?}` | `project {project:{root,devUrl}}` (and `projectChanged` to everyone). `error` when `path` is not a folder. `project.get` just answers. Write-back needs it. |
+| `project.open {path, devUrl?}` | `project {project:{root,devUrl}, changed, discardedEdits}`. `error` when `path` is not a folder. `project.get` just answers (`project: null` before the first open). Write-back needs it. See "Opening and switching projects". |
 | `subscribe {frame}` | `subscribed {frame}`, then pixels |
 | `navigate {url, frame?}` | `navigated {frames, url}` (no frame: all of them) |
 | `layers {frame}` | `layersList {frame, layers:[{path,depth,tag,id,classes,text,children}], generation}` |

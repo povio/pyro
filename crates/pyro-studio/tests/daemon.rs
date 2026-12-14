@@ -861,3 +861,373 @@ fn a_frame_shows_a_state_and_hover_select_inspect_and_edits_work_on_it() {
     assert!(a.wait_text_or_error("error").contains("no State"));
     d.shutdown();
 }
+
+// ---------------------------------------------------------------- service: install, code, dialog, projects
+
+mod service_tests {
+    use super::*;
+    use pyro_studio::daemon::service::{self, Launchctl, Options, PairingPrompt, PromptGate};
+    use std::sync::{Arc, Mutex};
+
+    /// A launchctl that remembers what it was asked and pretends to load and unload.
+    #[derive(Default)]
+    struct Fake {
+        calls: Mutex<Vec<Vec<String>>>,
+        loaded: Mutex<bool>,
+    }
+    impl Launchctl for Fake {
+        fn run(&self, args: &[String]) -> Result<(i32, String), String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let mut loaded = self.loaded.lock().unwrap();
+            Ok(match args[0].as_str() {
+                "bootout" if *loaded => {
+                    *loaded = false;
+                    (0, String::new())
+                }
+                "bootout" => (113, "Could not find service".into()),
+                "bootstrap" => {
+                    *loaded = true;
+                    (0, String::new())
+                }
+                "print" => (if *loaded { 0 } else { 113 }, String::new()),
+                _ => (1, "unexpected".into()),
+            })
+        }
+    }
+
+    fn opts(root: &std::path::Path) -> Options {
+        Options {
+            data_dir: root.join("data"),
+            port: 47655,
+            launch_agents_dir: root.join("LaunchAgents"),
+            pyro: Some("/opt/pyro/bin/pyro".into()),
+            allow_origins: vec![],
+            launchctl: true,
+            uid: 501,
+            source_exe: std::env::current_exe().unwrap(),
+        }
+    }
+
+    #[test]
+    fn install_writes_the_plist_and_the_binary_and_is_idempotent() {
+        let root = tempdir::Dir::new();
+        let o = opts(&root.path);
+        let lc = Fake::default();
+        let said = service::install(&o, &lc).unwrap();
+        assert!(said.iter().any(|l| l.starts_with("copied the binary")), "{said:?}");
+        let bin = o.data_dir.join("bin/space-daemon");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(&bin).unwrap().len(), std::fs::metadata(&o.source_exe).unwrap().len());
+        assert!(o.data_dir.join("logs").is_dir());
+        let plist_path = root.path.join("LaunchAgents/com.povio.pyro-space.plist");
+        assert_eq!(o.plist_path(), plist_path);
+        let text = std::fs::read_to_string(&plist_path).unwrap();
+        let expect = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.povio.pyro-space</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{d}/bin/space-daemon</string>
+        <string>--data-dir</string>
+        <string>{d}</string>
+        <string>--port</string>
+        <string>47655</string>
+        <string>--pairing-prompt</string>
+        <string>--pyro</string>
+        <string>/opt/pyro/bin/pyro</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>{d}/logs/daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>{d}/logs/daemon.log</string>
+</dict>
+</plist>
+"#,
+            d = o.data_dir.display()
+        );
+        assert_eq!(text, expect);
+        // First install: nothing to unload (bootout fails quietly), then bootstrap into the user's gui domain.
+        let calls = lc.calls.lock().unwrap().clone();
+        assert_eq!(calls[0], ["bootout", "gui/501/com.povio.pyro-space"]);
+        assert_eq!(calls[1], vec!["bootstrap".to_string(), "gui/501".to_string(), plist_path.to_string_lossy().into_owned()]);
+        // Again (an upgrade): same files, the loaded agent is unloaded first, then loaded.
+        let said = service::install(&o, &lc).unwrap();
+        assert!(said.iter().any(|l| l.starts_with("plist already up to date")), "{said:?}");
+        assert!(said.iter().any(|l| l.starts_with("unloaded")), "{said:?}");
+        assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), expect);
+        assert!(*lc.loaded.lock().unwrap());
+        let st = service::status(&o, &lc);
+        assert_eq!((st.installed, st.loaded, st.answering), (true, Some(true), false));
+        // Uninstall: unloaded, plist gone, data kept.
+        let said = service::uninstall(&o, &lc).unwrap();
+        assert!(said[0].starts_with("unloaded"), "{said:?}");
+        assert!(!plist_path.exists() && bin.exists() && o.data_dir.join("logs").is_dir());
+        assert!(!*lc.loaded.lock().unwrap());
+        let said = service::uninstall(&o, &lc).unwrap();
+        assert!(said[0].contains("was not loaded"), "{said:?}");
+        assert_eq!(service::status(&o, &lc).installed, false);
+    }
+
+    #[test]
+    fn install_from_the_installed_binary_does_not_copy_onto_itself() {
+        let root = tempdir::Dir::new();
+        let mut o = opts(&root.path);
+        o.launchctl = false;
+        service::install(&o, &Fake::default()).unwrap();
+        o.source_exe = o.installed_binary();
+        let said = service::install(&o, &Fake::default()).unwrap();
+        assert!(said[0].starts_with("binary already at"), "{said:?}");
+        assert!(said.iter().any(|l| l.contains("--no-launchctl")));
+    }
+
+    #[test]
+    fn the_binary_runs_the_subcommands_against_temp_dirs() {
+        let root = tempdir::Dir::new();
+        let exe = env!("CARGO_BIN_EXE_space-daemon");
+        let flags = |sub: &str| {
+            let mut c = std::process::Command::new(exe);
+            c.args([sub, "--data-dir"]).arg(root.path.join("d")).arg("--launch-agents-dir").arg(root.path.join("la")).args(["--port", "47656", "--no-launchctl"]);
+            c
+        };
+        let out = flags("install").args(["--pyro", "/x/pyro"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(root.path.join("d/bin/space-daemon").is_file());
+        let plist = std::fs::read_to_string(root.path.join("la/com.povio.pyro-space.plist")).unwrap();
+        assert!(plist.contains("--pairing-prompt") && plist.contains("/x/pyro"));
+        let out = flags("status").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("installed: yes") && text.contains("answering on 127.0.0.1:47656: no"), "{text}");
+        assert_eq!(out.status.code(), Some(1), "status exits 1 while nothing answers");
+        let out = flags("code").output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not running"));
+        let out = flags("bogus-flag-test").output().unwrap();
+        assert_ne!(out.status.code(), Some(0), "an unknown subcommand is not run as a daemon");
+        let out = flags("uninstall").output().unwrap();
+        assert!(out.status.success());
+        assert!(!root.path.join("la/com.povio.pyro-space.plist").exists());
+        let out = flags("install").arg("--bogus").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+
+    #[test]
+    fn code_is_the_live_pairing_code_and_never_on_health() {
+        let (d, dir) = start();
+        let port = d.port;
+        let cli = |sub: &str| service::run_cli(sub, &["--data-dir".into(), dir.path.to_string_lossy().into_owned(), "--port".into(), port.to_string(), "--no-launchctl".into()], &Fake::default(), &std::env::current_exe().unwrap());
+        let (c, text) = cli("code");
+        assert_eq!((c, text.trim()), (0, d.pairing_code().as_str()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dir.path.join("pairing-code")).unwrap().permissions().mode() & 0o777, 0o600);
+        // status sees the service answer, and /health carries no code.
+        let (c, text) = cli("status");
+        assert_eq!(c, 0, "{text}");
+        assert!(text.contains("answering on") && text.contains(": yes"));
+        let health = http(d.port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: t3code://app\r\n\r\n");
+        assert!(!health.contains(&d.pairing_code()));
+        // A rotation (five wrong codes) rewrites the file.
+        let before = d.pairing_code();
+        let mut ws = Ws::connect(d.port, "/ws", Some("http://localhost:5733")).unwrap();
+        for _ in 0..5 {
+            ws.send(json!({"type": "pair", "code": "AAAAAA"}));
+            ws.wait_text("pairFailed", Duration::from_secs(3));
+        }
+        let (_, text) = cli("code");
+        assert_eq!(text.trim(), d.pairing_code());
+        assert_ne!(text.trim(), before);
+        d.shutdown();
+        assert_eq!(cli("code").0, 1, "no service, no code");
+        assert!(!dir.path.join("pairing-code").exists());
+    }
+
+    #[test]
+    fn a_page_that_asks_gets_the_dialog_once_and_nothing_pops_up_without_the_flag() {
+        let shown: Arc<Mutex<Vec<(String, Vec<String>)>>> = Arc::default();
+        let rec = shown.clone();
+        let prompt = PairingPrompt::osascript(Arc::new(move |prog, args| rec.lock().unwrap().push((prog.to_string(), args.to_vec()))));
+        let dir = tempdir::Dir::new();
+        let d = Daemon::start(Config {
+            port: 0,
+            data_dir: dir.path.clone(),
+            allow_origins: vec!["http://localhost:5733".into()],
+            pairing_prompt: Some(prompt),
+            ..Config::default()
+        })
+        .unwrap();
+        let mut ws = Ws::connect(d.port, "/ws", Some("t3code://app")).unwrap();
+        ws.send(json!({"type": "hello"}));
+        ws.wait_text("needsPairing", Duration::from_secs(3));
+        ws.send(json!({"type": "pair.request", "reqId": 4}));
+        let r = ws.wait_text("pairPrompt", Duration::from_secs(3));
+        assert_eq!((r["dialog"].as_bool(), r["shown"].as_bool(), r["reqId"].as_u64()), (Some(true), Some(true), Some(4)));
+        let t = Instant::now();
+        while shown.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let calls = shown.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "osascript");
+        assert_eq!(calls[0].1[0], "-e");
+        let script = &calls[0].1[1];
+        assert!(script.starts_with("display dialog "), "{script}");
+        assert!(script.contains("t3code://app") && script.contains(&format!("Pairing code: {}", d.pairing_code())), "{script}");
+        assert!(script.contains("with title \"Pyro Space\"") && script.contains("buttons {\"OK\"}") && script.contains("giving up after 120"), "{script}");
+        // Rate limited: a second ask right away starts no second dialog.
+        ws.send(json!({"type": "pair.request"}));
+        let r = ws.wait_text("pairPrompt", Duration::from_secs(3));
+        assert_eq!((r["dialog"].as_bool(), r["shown"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(shown.lock().unwrap().len(), 1);
+        // The code still pairs, and the lock after five wrong codes stays.
+        ws.send(json!({"type": "pair", "code": d.pairing_code()}));
+        ws.wait_text("paired", Duration::from_secs(3));
+        let mut bad = Ws::connect(d.port, "/ws", Some("t3code://app")).unwrap();
+        for _ in 0..5 {
+            bad.send(json!({"type": "pair", "code": "AAAAAA"}));
+            bad.wait_text("pairFailed", Duration::from_secs(3));
+        }
+        bad.send(json!({"type": "pair.request"}));
+        assert_eq!(bad.wait_text("pairPrompt", Duration::from_secs(3))["shown"], false, "no dialog while pairing is locked");
+        bad.send(json!({"type": "pair", "code": d.pairing_code()}));
+        assert!(bad.wait_text("pairFailed", Duration::from_secs(3))["retryInMs"].as_u64().unwrap() > 0);
+        d.shutdown();
+
+        // Without the flag: dialog false, nothing runs.
+        let (d, _dir) = start();
+        let mut ws = Ws::connect(d.port, "/ws", Some("http://localhost:5733")).unwrap();
+        ws.send(json!({"type": "pair.request"}));
+        let r = ws.wait_text("pairPrompt", Duration::from_secs(3));
+        assert_eq!((r["dialog"].as_bool(), r["shown"].as_bool()), (Some(false), Some(false)));
+        // Not for a client without an Origin (a script) either: it has the daemon token or nothing.
+        let mut ws = Ws::connect(d.port, "/ws", None).unwrap();
+        ws.send(json!({"type": "pair.request"}));
+        assert!(matches!(ws.next(Duration::from_secs(3)), Some(In::Close(1008))));
+        d.shutdown();
+    }
+
+    #[test]
+    fn the_gate_runs_one_dialog_at_a_time_and_waits_between_them() {
+        let gate = PromptGate::default();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let runs = Arc::new(Mutex::new(0u32));
+        let r2 = runs.clone();
+        let prompt = PairingPrompt {
+            show: Arc::new(move |_, _| {
+                *r2.lock().unwrap() += 1;
+                let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }),
+            min_interval: Duration::from_millis(0),
+        };
+        assert!(gate.request(&prompt, "o", "AAAAAA"));
+        assert!(!gate.request(&prompt, "o", "AAAAAA"), "a dialog is still open");
+        tx.send(()).unwrap();
+        let t = Instant::now();
+        while !gate.request(&prompt, "o", "BBBBBB") {
+            assert!(t.elapsed() < Duration::from_secs(3), "the gate opens once the dialog was dismissed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let t = Instant::now();
+        while *runs.lock().unwrap() < 2 && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*runs.lock().unwrap(), 2);
+        tx.send(()).unwrap();
+    }
+
+    #[test]
+    fn the_dialog_text_escapes_what_it_quotes() {
+        let (prog, args) = service::dialog_command("http://x\"; do shell script \"id\"", "ABC234");
+        assert_eq!(prog, "osascript");
+        assert!(args[1].contains("x\\\"; do shell script \\\"id\\\""), "{}", args[1]);
+    }
+
+    #[test]
+    fn a_daemon_without_a_project_idles_then_opens_and_switches_projects() {
+        let (a_dir, a_page) = project();
+        let (b_dir, b_page) = project();
+        let (c_dir, _c_page) = project();
+        let (d, data) = start();
+        assert_eq!(http(d.port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").contains("200 OK"), true);
+        let mut a = connect(&d);
+        let mut b = connect(&d);
+        a.send(json!({"type": "project.get"}));
+        assert!(a.wait_text("project", Duration::from_secs(3))["project"].is_null());
+        a.send(json!({"type": "states.list"}));
+        assert!(a.wait_text_or_error("error").contains("Open a project"));
+        let (a_url, b_url) = (format!("http://127.0.0.1:{a_page}/"), format!("http://127.0.0.1:{b_page}/"));
+        a.send(json!({"type": "project.open", "path": a_dir.path, "devUrl": a_url}));
+        let r = a.wait_text("project", Duration::from_secs(5));
+        assert_eq!((r["changed"].as_bool(), r["discardedEdits"].as_u64()), (Some(true), Some(0)));
+        let f = open_frame(&mut a, &a_url, 400, 400, 1);
+        let t = Instant::now();
+        loop {
+            a.send(json!({"type": "hitTest", "frame": f, "x": 50, "y": 50}));
+            if a.wait_text("hit", Duration::from_secs(10))["hit"]["id"] == "a" {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "the page loads");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Opening the same project again (every reconnect of the page does) changes nothing and tells nobody.
+        a.send(json!({"type": "project.open", "path": a_dir.path, "devUrl": a_url}));
+        assert_eq!(a.wait_text("project", Duration::from_secs(5))["changed"], false);
+        a.send(json!({"type": "project.open", "path": a_dir.path}));
+        let r = a.wait_text("project", Duration::from_secs(5));
+        assert_eq!((r["changed"].as_bool(), r["project"]["devUrl"].as_str()), (Some(false), Some(a_url.as_str())));
+        // An unsaved edit and a selection exist...
+        a.send(json!({"type": "select", "frame": f, "x": 50.0, "y": 50.0}));
+        let target = a.wait_text("selected", Duration::from_secs(10))["target"].clone();
+        a.send(json!({"type": "edit", "id": 5, "intents": [{"type": "set_style", "target": target, "property": "background-color", "value": "rgb(255, 0, 0)"}]}));
+        assert_eq!(a.wait_text("editDone", Duration::from_secs(10))["pending"], 1);
+        while b.next(Duration::from_millis(300)).is_some() {}
+        // ...and another project replaces it: edits and undo are discarded, the frame loads the new dev URL.
+        a.send(json!({"type": "project.open", "path": b_dir.path, "devUrl": b_url}));
+        let r = a.wait_text("project", Duration::from_secs(5));
+        assert_eq!((r["changed"].as_bool(), r["discardedEdits"].as_u64()), (Some(true), Some(1)));
+        assert_eq!(event(&mut b, "projectChanged")["discardedEdits"], 1);
+        let reset = event(&mut b, "editApplied");
+        assert_eq!((reset["kind"].as_str(), reset["canUndo"].as_bool(), reset["pending"].as_u64()), (Some("reset"), Some(false), Some(0)));
+        let mut c2 = Ws::connect(d.port, "/ws?token=sekrit", None).unwrap();
+        c2.send(json!({"type": "hello"}));
+        let w = c2.wait_text("welcome", Duration::from_secs(3));
+        assert_eq!(w["frameInfos"][0]["url"], b_url);
+        assert_eq!((w["canUndo"].as_bool(), w["canRedo"].as_bool()), (Some(false), Some(false)));
+        assert!(w["selection"]["path"].is_null());
+        a.send(json!({"type": "undo"}));
+        // Nothing to undo: no panic, the connection lives.
+        a.send(json!({"type": "ping"}));
+        a.wait_text("pong", Duration::from_secs(5));
+        // A project opened without a dev URL gets the one remembered for its folder.
+        a.send(json!({"type": "project.open", "path": a_dir.path}));
+        let r = a.wait_text("project", Duration::from_secs(5));
+        assert_eq!((r["changed"].as_bool(), r["project"]["devUrl"].as_str()), (Some(true), Some(a_url.as_str())));
+        assert!(std::fs::read_to_string(data.path.join("projects.json")).unwrap().contains(&b_url));
+        // A folder with no dev URL known closes the live frames: nothing of the old app stays on the board.
+        a.send(json!({"type": "project.open", "path": c_dir.path}));
+        let r = a.wait_text("project", Duration::from_secs(5));
+        assert!(r["project"]["devUrl"].is_null());
+        let fc = event(&mut b, "framesChanged");
+        assert_eq!(fc["frameInfos"], json!([]));
+        d.shutdown();
+    }
+}
