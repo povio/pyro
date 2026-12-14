@@ -4698,8 +4698,9 @@ impl PageDom {
     }
     /// Installs the clock `Event.timeStamp` reads: milliseconds since the
     /// document's time origin, as `performance.now()` reports them.
-    pub fn set_event_clock(&self, clock: Rc<dyn Fn(std::time::Instant) -> f64>) {
+    pub fn set_event_clock(self: &Rc<Self>, clock: Rc<dyn Fn(std::time::Instant) -> f64>) {
         *self.event_clock.borrow_mut() = Some(clock);
+        self.add_finished_fetches();
     }
     /// The document's clock now, if the embedder installed one.
     pub(crate) fn event_time(&self) -> Option<f64> {

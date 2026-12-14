@@ -23,6 +23,30 @@ impl Browser {
         }
     }
 
+    /// `Clear-Site-Data: "executionContexts"`: reloads every frame in `context` whose current
+    /// document has `origin`.
+    pub(crate) fn reload_origin_contexts(&self, context: ContextId, origin: &str) {
+        let mut targets: Vec<std::rc::Rc<crate::nav::PageNav>> = Vec::new();
+        for page in &self.pages {
+            if page.context != context {
+                continue;
+            }
+            for key in page.frames.keys() {
+                if let Some(state) = self.doc(key) {
+                    let doc_origin = url::Url::parse(&state.main_frame.url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization());
+                    if doc_origin.as_deref() == Some(origin) {
+                        targets.push(state.nav.clone());
+                    }
+                }
+            }
+        }
+        for nav in targets {
+            nav.navigate(nav.url(), crate::HistoryHandling::Reload);
+        }
+    }
+
     /// Whether a cookie of `site` was created in `context` after its jar had `sequence`.
     fn cookie_written_since(&self, context: ContextId, sequence: u64, site: &str) -> bool {
         self.context_net(context).is_some_and(|net| net.cookies().lock().is_ok_and(|jar| jar.site_written_since(sequence, site)))

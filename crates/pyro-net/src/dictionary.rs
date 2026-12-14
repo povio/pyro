@@ -390,6 +390,8 @@ pub(crate) struct ClearSiteData {
     /// `"storage"` (and `"*"`): the origin's Web Storage, IndexedDB, Cache Storage, file system, storage
     /// buckets and service worker registrations.
     pub storage: bool,
+    /// `"executionContexts"` (and `"*"`): reload every browsing context whose document has the origin.
+    pub execution_contexts: bool,
 }
 
 pub(crate) fn clear_site_data(headers: &HeaderMap) -> ClearSiteData {
@@ -401,7 +403,11 @@ pub(crate) fn clear_site_data(headers: &HeaderMap) -> ClearSiteData {
             "\"prefetchCache\"" | "\"prerenderCache\"" => out.prefetch_cache = true,
             "\"cookies\"" => out.cookies = true,
             "\"storage\"" => out.storage = true,
-            "\"*\"" => (out.cache, out.cookies, out.prefetch_cache, out.storage) = (true, true, true, true),
+            "\"executionContexts\"" => out.execution_contexts = true,
+            "\"*\"" => {
+                (out.cache, out.cookies, out.prefetch_cache, out.storage, out.execution_contexts) =
+                    (true, true, true, true, true)
+            }
             _ => {}
         }
     }
@@ -478,7 +484,7 @@ mod tests {
         h.insert(CLEAR_SITE_DATA, HeaderValue::from_static("\"storage\", \"cookies\""));
         assert_eq!(clear_site_data(&h), ClearSiteData { cookies: true, storage: true, ..Default::default() });
         h.insert(CLEAR_SITE_DATA, HeaderValue::from_static("\"*\""));
-        assert_eq!(clear_site_data(&h), ClearSiteData { cache: true, cookies: true, prefetch_cache: true, storage: true });
+        assert_eq!(clear_site_data(&h), ClearSiteData { cache: true, cookies: true, prefetch_cache: true, storage: true, execution_contexts: true });
         d.clear_origin(&url);
         assert!(best(&d).is_none());
     }

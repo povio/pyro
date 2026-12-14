@@ -1892,6 +1892,11 @@ impl Browser {
             let key = key.to_owned();
             let _ = part_handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &key));
         })));
+        let exec_handle = self.loop_handle();
+        client.set_clear_execution_contexts_sink(Some(std::sync::Arc::new(move |origin: &str| {
+            let origin = origin.to_owned();
+            let _ = exec_handle.post(move |browser: &mut Browser| browser.reload_origin_contexts(id, &origin));
+        })));
         client.set_dbsc_keys(Some(pyro_webapi::dbsc_keys()));
         let dbsc_handle = self.loop_handle();
         client.set_dbsc_observer_sink(Some(std::sync::Arc::new(move |session| {
