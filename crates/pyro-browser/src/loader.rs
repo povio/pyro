@@ -4244,7 +4244,7 @@ impl Browser {
         // A speculation-rules prefetch of this URL, made by the document that navigates, answers it
         // instead of the network (`crate::prefetch`), including reloads and history traversals
         // whose `Location` or `History` belongs to the initiator document.
-        let claim = self.claim_prefetch(page, &opts);
+        let claim = self.claim_prefetch(page, &opts, history);
         let claim_url = opts.url.clone();
         let done: FetchDone = Box::new(move |b, res| {
                 if let Some((dom, guard)) = &nav_guard {
