@@ -144,7 +144,7 @@ export async function cancelCalls(owner: unknown, reason: string, ms: number): P
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Playwright's retry intervals for client-side polling. */
-const POLL = [0, 50, 100, 250, 500, 1000];
+const POLL = [0, 5, 10, 25, 50, 100, 250, 500];
 
 // ---- network ----
 

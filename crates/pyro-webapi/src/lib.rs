@@ -495,6 +495,9 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
     if let Some(moved) = old.same_objects.borrow_mut().remove(&realm) {
         new.same_objects.borrow_mut().insert(realm, moved);
     }
+    if let Some(moved) = old.window_listeners.borrow_mut().remove(&realm) {
+        new.window_listeners.borrow_mut().insert(realm, moved);
+    }
     for (from, to) in [
         (&old.window_holders, &new.window_holders),
         (&old.blob_parts, &new.blob_parts),

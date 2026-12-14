@@ -2679,7 +2679,7 @@ impl Layout {
     pub fn text_range_rect(&self, dom: &Dom, text: NodeId, start: u32, end: u32) -> Option<Rect> {
         let result = self.text_result(dom);
         let mut bounds = None::<Rect>;
-        for run in result.text_runs.iter().filter(|run| run.node == text && run.start <= end && start <= run.end) {
+        for run in result.runs_for(text).filter(|run| run.start <= end && start <= run.end) {
             for pair in run.edges().windows(2) {
                 let [(first, left), (last, right)] = [pair[0], pair[1]];
                 let (lo, hi) = (first.min(last), first.max(last));
@@ -2725,7 +2725,7 @@ impl Layout {
         // (The rect of the covered part of each line, in order; a line's words share their box's
         // block-axis extent.)
         let mut lines: Vec<(Rect, bool)> = Vec::new();
-        for run in result.text_runs.iter().filter(|run| run.node == text && run.start <= end && start <= run.end) {
+        for run in result.runs_for(text).filter(|run| run.start <= end && start <= run.end) {
             let mut covered: Option<Rect> = None;
             for pair in run.edges().windows(2) {
                 let [(first, left), (last, right)] = [pair[0], pair[1]];
@@ -4450,7 +4450,7 @@ impl Layout {
     fn element_from_point_impl(&self, dom: &Dom, x: f64, y: f64, ignore_x: bool) -> Option<NodeId> {
         if ignore_x {
             // A whole row of the page: nothing a point index narrows.
-            return self.hit_test_descent(dom, x, y, true, None);
+            return self.hit_test_descent(dom, x, y, true, false, None);
         }
         // pyro: classic scrollbars: a point in the viewport's scrollbar gutters (outside its
         // scrollport) hits the root element (Chrome).
@@ -4473,10 +4473,10 @@ impl Layout {
             return Some(owner);
         }
         let hit = if let Some(index) = self.hit_index_for(dom, false) {
-            self.hit_test_indexed(dom, &index, x, y, None)
+            self.hit_test_indexed(dom, &index, x, y, false, None)
         } else {
             let started = std::time::Instant::now();
-            let hit = self.hit_test_descent(dom, x, y, false, None);
+            let hit = self.hit_test_descent(dom, x, y, false, false, None);
             let took = started.elapsed();
             let mut state = self.hit_index.borrow_mut();
             state.rented += took;
@@ -4543,8 +4543,8 @@ impl Layout {
         let mut hits = Vec::new();
         // (The descent is not timed here: its price feeds the index's, for single hits.)
         match self.hit_index_for(dom, false) {
-            Some(index) => self.hit_test_indexed(dom, &index, x, y, Some(&mut hits)),
-            None => self.hit_test_descent(dom, x, y, false, Some(&mut hits)),
+            Some(index) => self.hit_test_indexed(dom, &index, x, y, false, Some(&mut hits)),
+            None => self.hit_test_descent(dom, x, y, false, false, Some(&mut hits)),
         };
         let mut out = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
@@ -4655,7 +4655,7 @@ impl Layout {
     pub fn elements_from_point_indexed(&self, dom: &Dom, x: f64, y: f64) -> Vec<NodeId> {
         let mut hits = Vec::new();
         if let Some(index) = self.hit_index_for(dom, true) {
-            self.hit_test_indexed(dom, &index, x, y, Some(&mut hits));
+            self.hit_test_indexed(dom, &index, x, y, false, Some(&mut hits));
         }
         hits.into_iter().flat_map(|hit| hit.chain).collect()
     }
@@ -4664,7 +4664,7 @@ impl Layout {
     #[doc(hidden)]
     pub fn elements_from_point_descent(&self, dom: &Dom, x: f64, y: f64) -> Vec<NodeId> {
         let mut hits = Vec::new();
-        self.hit_test_descent(dom, x, y, false, Some(&mut hits));
+        self.hit_test_descent(dom, x, y, false, false, Some(&mut hits));
         hits.into_iter().flat_map(|hit| hit.chain).collect()
     }
 
@@ -4839,6 +4839,7 @@ impl Layout {
         index: &HitIndex,
         x: f64,
         y: f64,
+        ignore_pointer_events: bool,
         all: Option<&mut Vec<ListHit>>,
     ) -> Option<NodeId> {
         let candidates = index
@@ -4847,7 +4848,9 @@ impl Layout {
             .iter()
             .filter(|&&i| HitIndex::holds(&index.rects[i as usize], x, y))
             .map(|&i| index.els[i as usize]);
-        self.hit_select(dom, &index.result, candidates, x, y, false, &mut index.geometry.borrow_mut(), all)
+        let mut geom = index.geometry.borrow_mut();
+        geom.ignore_pointer_events = ignore_pointer_events;
+        self.hit_select(dom, &index.result, candidates, x, y, false, &mut geom, all)
     }
 
     /// `document.elementFromPoint(x, y)` answered from the index, built
@@ -4855,14 +4858,14 @@ impl Layout {
     #[doc(hidden)]
     pub fn element_from_point_indexed(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
         let index = self.hit_index_for(dom, true)?;
-        self.hit_test_indexed(dom, &index, x, y, None)
+        self.hit_test_indexed(dom, &index, x, y, false, None)
     }
 
     /// `document.elementFromPoint(x, y)` answered by a descent of the
     /// engine's tree, whether or not there is an index (tests).
     #[doc(hidden)]
     pub fn element_from_point_descent(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
-        self.hit_test_descent(dom, x, y, false, None)
+        self.hit_test_descent(dom, x, y, false, false, None)
     }
 
     /// How many hit-test indexes were built so far, and whether the current
@@ -4883,6 +4886,7 @@ impl Layout {
         x: f64,
         y: f64,
         ignore_x: bool,
+        ignore_pointer_events: bool,
         all: Option<&mut Vec<ListHit>>,
     ) -> Option<NodeId> {
         let source = self.synced_geometry_source(dom)?.clone();
@@ -4890,8 +4894,13 @@ impl Layout {
         let sticky = self.sticky_map(dom);
         let has_sticky = !sticky.is_empty();
         let has_fragments = source.has_fragmented_boxes();
-        let geometry =
-            RefCell::new(HitTestGeometry { has_element_scroll, has_sticky, has_fragments, ..Default::default() });
+        let geometry = RefCell::new(HitTestGeometry {
+            has_element_scroll,
+            has_sticky,
+            has_fragments,
+            ignore_pointer_events,
+            ..Default::default()
+        });
         let probe =
             HitProbe { x, y, ignore_x, window_scroll: (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
         // How far this document moves an element's box from where the
@@ -4914,7 +4923,7 @@ impl Layout {
         }
         shifted.extend(sticky.keys().map(|&el| crate::snapshot::render_key(el)));
         let Some(visits) = source.hit_candidates(&probe, &offset, &shifted) else {
-            return self.hit_test_scan(dom, x, y, ignore_x, all);
+            return self.hit_test_scan(dom, x, y, ignore_x, ignore_pointer_events, all);
         };
         let (document_width, document_height) = source.document_size().unwrap_or((0.0, 0.0));
         let mut result =
@@ -4946,6 +4955,7 @@ impl Layout {
         x: f64,
         y: f64,
         ignore_x: bool,
+        ignore_pointer_events: bool,
         all: Option<&mut Vec<ListHit>>,
     ) -> Option<NodeId> {
         let result = self.layout_result(dom);
@@ -4953,6 +4963,7 @@ impl Layout {
             has_element_scroll: self.element_scroll.values().any(|&(x, y)| x != 0 || y != 0),
             has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
             has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
+            ignore_pointer_events,
             ..Default::default()
         };
         let mut boxes: Vec<NodeId> = result.boxes.keys().copied().collect();
@@ -4976,14 +4987,14 @@ impl Layout {
     /// descent is checked against (tests).
     #[doc(hidden)]
     pub fn element_from_point_scan(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
-        self.hit_test_scan(dom, x, y, false, None)
+        self.hit_test_scan(dom, x, y, false, false, None)
     }
 
     /// [`Layout::element_from_vertical_point`] answered from every box of
     /// the document (tests).
     #[doc(hidden)]
     pub fn element_from_vertical_point_scan(&self, dom: &Dom, y: f64) -> Option<NodeId> {
-        self.hit_test_scan(dom, 0.0, y, true, None)
+        self.hit_test_scan(dom, 0.0, y, true, false, None)
     }
 
     /// The topmost hit-testable box among `candidates` (in tree order)
@@ -5313,17 +5324,11 @@ impl Layout {
     /// Topmost painted element at viewport point (`x`, `y`), ignoring `pointer-events: none`
     /// (for IntersectionObserver v2 visual occlusion checks).
     pub fn element_from_point_for_occlusion(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
-        let result = self.layout_result(dom);
-        let mut geometry = HitTestGeometry {
-            has_element_scroll: self.element_scroll.values().any(|&(x, y)| x != 0 || y != 0),
-            has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
-            has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
-            ignore_pointer_events: true,
-            ..Default::default()
-        };
-        let mut boxes: Vec<NodeId> = result.boxes.keys().copied().collect();
-        boxes.sort_by_key(|el| result.boxes[el].order);
-        self.hit_select(dom, &result, boxes.into_iter(), x, y, false, &mut geometry, None)
+        if let Some(index) = self.hit_index_for(dom, false) {
+            self.hit_test_indexed(dom, &index, x, y, true, None)
+        } else {
+            self.hit_test_descent(dom, x, y, false, true, None)
+        }
     }
 
     /// pyro: [`Layout::element_from_point`] without image maps: the element whose box holds the

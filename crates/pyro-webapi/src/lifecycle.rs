@@ -834,6 +834,7 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
     page.url_params_helpers.borrow_mut().remove(&realm);
     crate::custom::realm_disposed(page, realm);
     page.window_holders.borrow_mut().remove(&realm);
+    page.window_listeners.borrow_mut().remove(&realm);
     drop(page.same_objects.borrow_mut().remove(&realm));
     drop(page.structured_clones.borrow_mut().remove(&realm));
     drop(page.define_properties.borrow_mut().remove(&realm));

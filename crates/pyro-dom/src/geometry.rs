@@ -1602,9 +1602,18 @@ pub struct TextResult {
     pub texts: FxHashMap<NodeId, (Rect, bool)>,
     /// Every word, in layout order.
     pub text_runs: Vec<TextRun>,
+    /// Indices into `text_runs` grouped by `NodeId` for O(1) per-node lookup.
+    pub text_runs_by_node: FxHashMap<NodeId, Vec<usize>>,
 }
 
 impl TextResult {
+    pub fn runs_for(&self, node: NodeId) -> impl Iterator<Item = &TextRun> {
+        self.text_runs_by_node
+            .get(&node)
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().map(|&i| &self.text_runs[i]))
+    }
+
     pub fn from_words(dom: &Dom, words: Vec<(u64, ExternalWord)>) -> TextResult {
         let mut out = TextResult::default();
         let mut seen = FxHashSet::default();
@@ -1622,7 +1631,9 @@ impl TextResult {
                 let (x1, y1) = ((r.x + r.width).max(rect.x + rect.width), (r.y + r.height).max(rect.y + rect.height));
                 union.0 = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
             }
+            let idx = out.text_runs.len();
             out.text_runs.push(TextRun { node, start, end, rect, fixed: w.fixed, vertical_edges: w.vertical_edges, edges: w.edges.into() });
+            out.text_runs_by_node.entry(node).or_default().push(idx);
         }
         out
     }

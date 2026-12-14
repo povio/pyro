@@ -300,6 +300,8 @@ pub struct PageDom {
     /// Per-realm plain object holding Window listeners (page realms use the
     /// default JSC global, which cannot carry private properties).
     pub(crate) window_holders: RefCell<FxHashMap<RealmId, Persistent>>,
+    /// Rust-side mirror of each realm's Window listener array slots for O(1) lookup.
+    pub(crate) window_listeners: RefCell<FxHashMap<RealmId, crate::target::ListenerFns>>,
     /// Per-realm private holder (null-prototype object, next free index)
     /// keeping Window [SameObject] wrappers (navigator, crypto, ...) alive:
     /// the identity map is weak, and script expandos / defineProperty
@@ -1879,6 +1881,7 @@ impl PageDom {
             window_keys: RefCell::new(Vec::new()),
             retired_window_keys: RefCell::new(Vec::new()),
             window_holders: RefCell::new(FxHashMap::default()),
+            window_listeners: RefCell::new(FxHashMap::default()),
             same_objects: RefCell::new(FxHashMap::default()),
             viewport_targets: RefCell::new(Vec::new()),
             media_queries: RefCell::new(Vec::new()),
@@ -2761,6 +2764,7 @@ impl PageDom {
         drop(self.pinned.take());
         self.unkeep_all_nodes();
         drop(self.window_holders.take());
+        drop(self.window_listeners.take());
         drop(self.same_objects.take());
         drop(self.permission_watchers.take());
         drop(self.structured_clones.take());
