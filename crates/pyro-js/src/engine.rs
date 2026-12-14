@@ -180,6 +180,8 @@ pub(crate) struct EngineInner {
     /// The embedder's wake for the VM's deferred work ([`Engine::set_deferred_work_waker`]),
     /// boxed twice so the engine hands JavaScriptCore one stable thin pointer.
     deferred_waker: RefCell<Option<Box<DeferredWaker>>>,
+    /// Cross-origin WindowProxy delegate callback (patch 0057).
+    cross_origin_proxy_delegate: RefCell<Option<Box<CrossOriginProxyDelegate>>>,
     /// Garbage collections seen, for sweeping the realms' interned strings.
     pub(crate) collections: crate::interned::Collections,
     /// The property hooks' switches (see [`class::HookState`]).
@@ -704,6 +706,12 @@ impl EngineInner {
                 }
             }
             drop(self.deferred_waker.take());
+            if self.cross_origin_proxy_delegate.borrow().is_some() {
+                if let Some(set) = sys::spi::get().set_cross_origin_global_proxy_delegate_callback {
+                    set(self.group, None, std::ptr::null_mut());
+                }
+            }
+            drop(self.cross_origin_proxy_delegate.take());
             sys::JSGlobalContextRelease(self.root);
             sys::JSContextGroupRelease(self.group);
         }
@@ -745,6 +753,38 @@ unsafe extern "C" fn deferred_work_wake(info: *mut std::ffi::c_void) {
     // SAFETY: `info` is the waker `set_deferred_work_waker` registered, alive until unregistered.
     let wake = unsafe { &*(info as *const DeferredWaker) };
     wake();
+}
+
+/// What [`Engine::set_cross_origin_proxy_delegate`] keeps.
+type CrossOriginProxyDelegate = Box<dyn for<'s> Fn(&Scope<'s>, Object<'s>, &Realm) -> Option<Object<'s>>>;
+
+/// Patch 0057's cross-origin `JSGlobalProxy` delegate callback; `info` is [`CrossOriginProxyDelegate`].
+unsafe extern "C" fn cross_origin_proxy_delegate_trampoline(
+    caller_ctx: sys::JSContextRef,
+    proxy: sys::JSObjectRef,
+    target_global: sys::JSContextRef,
+    info: *mut std::ffi::c_void,
+) -> sys::JSObjectRef {
+    if caller_ctx.is_null() || proxy.is_null() || target_global.is_null() || info.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(caller_inner) = find_realm_for_global(caller_ctx as sys::JSGlobalContextRef) else {
+        return std::ptr::null_mut();
+    };
+    let Some(target_inner) = find_realm_for_global(target_global as sys::JSGlobalContextRef) else {
+        return std::ptr::null_mut();
+    };
+    let caller_realm = Realm { inner: caller_inner };
+    let target_realm = Realm { inner: target_inner };
+    let Ok(scope) = caller_realm.scope() else {
+        return std::ptr::null_mut();
+    };
+    let proxy_obj = unsafe { Object::from_raw(scope.ctx, proxy) };
+    let cb = unsafe { &*(info as *const CrossOriginProxyDelegate) };
+    match cb(&scope, proxy_obj, &target_realm) {
+        Some(delegate) => delegate.raw,
+        None => std::ptr::null_mut(),
+    }
 }
 
 impl Drop for EngineInner {
@@ -1383,6 +1423,7 @@ impl Engine {
             retired_members: RefCell::new(Vec::new()),
             lingering: RefCell::new(Vec::new()),
             deferred_waker: RefCell::new(None),
+            cross_origin_proxy_delegate: RefCell::new(None),
             collections: crate::interned::Collections::new(),
             coop_on: Cell::new(false),
             coop_flag: Cell::new(std::ptr::null_mut()),
@@ -1759,6 +1800,39 @@ impl Engine {
             None => false,
         }
     }
+
+    /// Registers the callback that returns a caller-realm cross-origin `WindowProxy`
+    /// delegate when a `JSGlobalProxy` is accessed across origins (patch 0057:
+    /// `WindowShield` or `document.domain` isolation).
+    pub fn set_cross_origin_proxy_delegate(
+        &self,
+        delegate: impl for<'s> Fn(&Scope<'s>, Object<'s>, &Realm) -> Option<Object<'s>> + 'static,
+    ) -> bool {
+        let Some(set) = sys::spi::get().set_cross_origin_global_proxy_delegate_callback else {
+            return false;
+        };
+        let boxed: Box<CrossOriginProxyDelegate> = Box::new(Box::new(delegate));
+        let info = &*boxed as *const CrossOriginProxyDelegate as *mut std::ffi::c_void;
+        unsafe { set(self.inner.group, Some(cross_origin_proxy_delegate_trampoline), info) };
+        *self.inner.cross_origin_proxy_delegate.borrow_mut() = Some(boxed);
+        true
+    }
+}
+
+impl EngineInner {
+    pub(crate) fn has_cross_origin_delegate(
+        &self,
+        scope: &Scope<'_>,
+        proxy: Object<'_>,
+        target_realm: &Realm,
+    ) -> bool {
+        let borrow = self.cross_origin_proxy_delegate.borrow();
+        let Some(cb) = borrow.as_ref() else { return false };
+        cb(scope, proxy, target_realm).is_some()
+    }
+}
+
+impl Engine {
 
     fn complete_jit_plans(&self, wait: bool) {
         if let Some(f) = sys::spi::get().complete_jit_plans {

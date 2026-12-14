@@ -1109,7 +1109,9 @@
             return data(w, false);
           }
         }
+        if (k === 'then') return data(reflectGet(standIn, k, standIn), false);
         if (undefinedNames(k)) return data(undefined, false);
+        if (typeof k === 'string') return data(reflectGet(standIn, k, standIn), false);
         return deny(k);
       };
       const crossGet = (origin, k) => {
@@ -1254,7 +1256,7 @@
     // with only `href` (set) and `replace()`; `then` and the well-known symbols are undefined and
     // anything else throws a SecurityError. [[GetPrototypeOf]] is null, [[SetPrototypeOf]] fails
     // for anything but null and [[PreventExtensions]] fails. `standIn` is never handed out.
-    crossOriginWindow(standIn, coop, noPrivate) {
+    crossOriginWindow(standIn, coop, noPrivate, outerProxy) {
       const GETTERS = { __proto__: null, window: 1, self: 1, location: 1, closed: 1, frames: 1, length: 1, top: 1, opener: 1, parent: 1 };
       const METHODS = { __proto__: null, close: 0, focus: 0, blur: 0, postMessage: 1 };
       const NAMES = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage', 'then'];
@@ -1322,12 +1324,14 @@
         if (typeof k === 'string' && GETTERS[k]) {
           const pair = keep('get ' + k, () => {
             const get = fn(k === 'location' ? function () { return location(); } : function () { return reflectGet(standIn, k, standIn); }, 'get ' + k, 0);
-            const set = k === 'location' ? fn(function (v) { if (this !== proxy) throw new TypeErrorC('Illegal invocation'); setHref(v); }, 'set location', 1) : undefined;
+            const set = k === 'location' ? fn(function (v) { if (this !== (outerProxy || proxy)) throw new TypeErrorC('Illegal invocation'); setHref(v); }, 'set location', 1) : undefined;
             return { __proto__: null, get, set };
           });
           return { __proto__: null, get: pair.get, set: pair.set, enumerable: false, configurable: true };
         }
+        if (k === 'then') return data(reflectGet(standIn, k, standIn), false);
         if (undefinedNames(k)) return data(undefined, false);
+        if (typeof k === 'string') return data(reflectGet(standIn, k, standIn), false);
         return deny(k);
       };
       // COOP access reporting: which CrossOriginProperty a script reached (see `windowProxy`).

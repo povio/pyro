@@ -702,6 +702,20 @@ pub mod spi {
         handle: *mut c_void,
         exception: *mut JSValueRef,
     ) -> JSObjectRef;
+    /// Patch 0057: cross-origin WindowProxy delegation when caller and target global are cross-origin.
+    pub type JSCrossOriginGlobalProxyDelegateCallback = unsafe extern "C" fn(
+        caller_ctx: JSContextRef,
+        proxy: JSObjectRef,
+        target_global: JSContextRef,
+        info: *mut c_void,
+    ) -> JSObjectRef;
+    pub type JSContextGroupSetCrossOriginGlobalProxyDelegateCallbackFn = unsafe extern "C" fn(
+        group: JSContextGroupRef,
+        callback: Option<JSCrossOriginGlobalProxyDelegateCallback>,
+        info: *mut c_void,
+    );
+    pub type JSGlobalContextSetMayBeCrossOriginFn =
+        unsafe extern "C" fn(ctx: JSContextRef, may_be_cross_origin: bool);
 
     /// Patch 0040: called whenever a VM's deferred work (the settling of WebAssembly.compile,
     /// instantiate and their streaming forms) is scheduled, from any thread and with JavaScriptCore
@@ -1125,6 +1139,10 @@ pub mod spi {
         pub copy_shared_array_buffer_contents: Option<JSObjectCopySharedArrayBufferContentsFn>,
         pub release_shared_array_buffer_contents: Option<JSReleaseSharedArrayBufferContentsFn>,
         pub make_shared_array_buffer_with_contents: Option<JSObjectMakeSharedArrayBufferWithContentsFn>,
+        /// Patch 0057: cross-origin WindowProxy delegation.
+        pub set_cross_origin_global_proxy_delegate_callback:
+            Option<JSContextGroupSetCrossOriginGlobalProxyDelegateCallbackFn>,
+        pub set_global_may_be_cross_origin: Option<JSGlobalContextSetMayBeCrossOriginFn>,
         pub set_fast_getter: Option<JSObjectSetFastGetterFn>,
         pub set_constant_accessor: Option<JSObjectSetConstantAccessorFn>,
         pub set_lazy_constant_accessor: Option<JSObjectSetLazyConstantAccessorFn>,
@@ -1360,6 +1378,10 @@ pub mod spi {
             copy_shared_array_buffer_contents: resolve!("JSObjectCopySharedArrayBufferContents"),
             release_shared_array_buffer_contents: resolve!("JSReleaseSharedArrayBufferContents"),
             make_shared_array_buffer_with_contents: resolve!("JSObjectMakeSharedArrayBufferWithContents"),
+            set_cross_origin_global_proxy_delegate_callback: resolve!(
+                "JSContextGroupSetCrossOriginGlobalProxyDelegateCallback"
+            ),
+            set_global_may_be_cross_origin: resolve!("JSGlobalContextSetMayBeCrossOrigin"),
             #[cfg(not(any(pyro_jsc_refuse_delete, not(pyro_jsc_static))))]
             refuse_delete_property: None,
             set_fast_getter: resolve!("JSObjectSetFastGetter"),

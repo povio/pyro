@@ -1556,6 +1556,7 @@ impl BrowserThread {
         pyro_webapi::register(&engine);
         engine.register::<frames::CrossWindow>();
         engine.register::<frames::WindowShield>();
+        engine.set_cross_origin_proxy_delegate(frames::cross_origin_proxy_delegate);
         engine.register::<frames::CrossLocation>();
         engine.register::<Window>();
         engine.register::<Location>();

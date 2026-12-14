@@ -224,10 +224,15 @@ fn proxy_key(f: &Frame) -> String {
 /// The global of a realm that stands behind a frame's shielded WindowProxy. It has nothing of the frame:
 /// the proxy reaches it, and what it does not have it takes from its prototype, the cross-origin stand-in
 /// (`CrossWindow`).
+pub(crate) struct WindowShieldData {
+    pub(crate) host: std::rc::Weak<FrameHost>,
+    pub(crate) target: FrameKey,
+}
+
 pub(crate) struct WindowShield;
 impl pyro_js::JsClass for WindowShield {
     const NAME: &'static str = "Object";
-    type Data = ();
+    type Data = Option<WindowShieldData>;
     type Parent = pyro_js::NoParent;
     fn define(def: &mut pyro_js::ClassDef<Self>) {
         def.not_exposed();
@@ -1092,7 +1097,11 @@ impl FrameHost {
             global_class: Some(self.shield_class.get()),
             origin: None,
         })?;
-        shield.set_global_data::<WindowShield>(())?;
+        shield.set_global_data::<WindowShield>(Some(WindowShieldData {
+            host: Rc::downgrade(self),
+            target: FrameKey { page: self.page, child: Some(child) },
+        }))?;
+        shield.set_may_be_cross_origin(true);
         // The shield lives as long as the proxy that reaches it: it lingers, and the stand-in in its global's chain
         // holds the realm's roots (a hidden property of it: not a property of the global, which a holder of the
         // proxy lists), so the engine disposes it after a collection finds both dead. (The realm lingers before the
@@ -2763,6 +2772,14 @@ impl FrameHost {
                     return Ok(proxy);
                 }
             }
+            if domain_modified && self.was_handed(target) && self.same_origin(source, target) {
+                if let Ok(realm) = self.realm(target, None) {
+                    if let Ok(scope) = realm.scope() {
+                        let value = pyro_js::Persistent::new(&scope, scope.global().value());
+                        return Ok(value.get(s));
+                    }
+                }
+            }
         }
         let data = CrossWindowData {
             host: Rc::downgrade(self),
@@ -3150,6 +3167,67 @@ fn opener_proxy<'s>(
     };
     let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, dynamic: false, require_domain_modified: false, holder: None };
     cross_window(s, data, key)
+}
+
+pub(crate) fn cross_origin_proxy_delegate<'s>(
+    s: &pyro_js::Scope<'s>,
+    proxy: pyro_js::Object<'s>,
+    target_realm: &pyro_js::Realm,
+) -> Option<pyro_js::Object<'s>> {
+    if s.realm().is_shield() {
+        return None;
+    }
+    let caller_win = s.global_data::<crate::Window>()?;
+    let caller_host = caller_win.frame_host()?;
+    let caller_key = caller_win.frame_key()?;
+    let target_scope = target_realm.scope().ok()?;
+    let (target_host, target_key) = if let Some(Some(shield_data)) = target_scope.global_data::<WindowShield>() {
+        let th = shield_data.host.upgrade()?;
+        let tk = shield_data.target;
+        if caller_host.same_origin_domain(caller_key, tk) {
+            return th.realm(tk, None).ok().and_then(|r| r.global_target_object(s));
+        }
+        (th, tk)
+    } else if let Some(target_win) = target_scope.global_data::<crate::Window>() {
+        let th = target_win.frame_host()?;
+        let tk = target_win.frame_key()?;
+        if caller_host.same_origin_domain(caller_key, tk) {
+            return None;
+        }
+        (th, tk)
+    } else {
+        return None;
+    };
+    const CACHE_KEY: &str = "cross origin delegates";
+    let cache = match s.kept_value(CACHE_KEY).and_then(|v| v.as_object()) {
+        Some(wm) => wm,
+        None => {
+            let wm_ctor = s.global().get("WeakMap").ok()?.as_object()?;
+            let wm = wm_ctor.construct(&[]).ok()?;
+            s.keep_value(CACHE_KEY, wm.value());
+            wm
+        }
+    };
+    let get_fn = cache.get("get").ok()?.as_object()?;
+    if let Some(existing) = get_fn.call(Some(cache), &[proxy.value()]).ok().and_then(|v| v.as_object()) {
+        return Some(existing);
+    }
+    let data = CrossWindowData {
+        host: Rc::downgrade(&target_host),
+        source: Some(caller_key),
+        from: Some((Rc::downgrade(&caller_host), caller_key)),
+        target: target_key,
+        foreign: false,
+        dynamic: false,
+        require_domain_modified: false,
+        holder: None,
+    };
+    let stand_in = s.wrap::<CrossWindow>(data, None).ok()?;
+    let delegate = s.cross_origin_window_for(stand_in, proxy).ok()?;
+    if let Ok(Some(set_fn)) = cache.get("set").map(|v| v.as_object()) {
+        let _ = set_fn.call(Some(cache), &[proxy.value(), delegate.value()]);
+    }
+    Some(delegate)
 }
 
 /// The WindowProxy this realm sees for a cross-origin window: HTML's cross-origin object
@@ -3795,7 +3873,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
         let value = match (name, source) {
             // `then` reads undefined, so that a cross-origin window can resolve a promise.
             // (HTML CrossOriginGetOwnPropertyHelper: unless a child window is named `then`.)
-            ("then", _) if w.holder.is_some() => match host.named_child(w.target, "then") {
+            ("then", _) => match host.named_child(w.target, "then") {
                 Some(child) => host.window_value(s, source.ok_or(JsError::ContextDestroyed)?, child)?,
                 None => s.undefined(),
             },
@@ -3870,7 +3948,11 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 .value()
             }
             ("location", _) => cross_location(s, w, &host)?,
-            _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+            _ => match (host.named_child(w.target, name), source) {
+                (Some(child), Some(source)) => host.window_value(s, source, child)?,
+                (Some(child), None) => opener_proxy(s, &host, child, w.from.clone())?,
+                _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+            },
         };
         Ok(Some(value))
 }

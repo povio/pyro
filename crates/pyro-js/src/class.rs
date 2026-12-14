@@ -2305,13 +2305,51 @@ pub(crate) unsafe extern "C" fn member_finalize(object: sys::JSObjectRef) {
     }
 }
 
+unsafe fn reject_if_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> JsResult<()> {
+    if unsafe { is_cross_origin_window_proxy(scope, this) } {
+        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    }
+    Ok(())
+}
+
+unsafe fn check_cross_realm_proxy(
+    scope: &Scope<'_>,
+    this: sys::JSObjectRef,
+    realm: &Option<&std::rc::Weak<crate::realm::RealmInner>>,
+) -> JsResult<()> {
+    if let Some(inner) = realm.and_then(|w| w.upgrade()) {
+        let realm = crate::Realm { inner };
+        let obj = unsafe { Object::from_raw(scope.ctx, this) };
+        if scope.engine_inner().has_cross_origin_delegate(scope, obj, &realm) {
+            return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+        }
+    }
+    Ok(())
+}
+
+unsafe fn this_data_checked<'a, C: JsClass>(
+    scope: &'a Scope<'a>,
+    this: sys::JSObjectRef,
+) -> JsResult<(&'a C::Data, Option<&'a std::rc::Weak<crate::realm::RealmInner>>)> {
+    let (data, realm) = match unsafe { this_data::<C>(scope, this) } {
+        Ok(pair) => pair,
+        Err(JsError::Type(msg)) => {
+            unsafe { reject_if_cross_origin_window_proxy(scope, this) }?;
+            return Err(JsError::Type(msg));
+        }
+        Err(e) => return Err(e),
+    };
+    unsafe { check_cross_realm_proxy(scope, this, &realm) }?;
+    Ok((data, realm))
+}
+
 unsafe fn method_invoke<C: JsClass>(
     scope: &Scope<'_>,
     this: sys::JSObjectRef,
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::method` from exactly this fn-pointer type.
     let f: MethodFn<C> = unsafe { std::mem::transmute(f) };
     if let Some(realm) = realm {
@@ -2327,7 +2365,7 @@ unsafe fn current_realm_method_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, _realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, _realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::current_realm_method` from exactly this fn-pointer type.
     let f: MethodFn<C> = unsafe { std::mem::transmute(f) };
     f(scope, data, args).map(|v| v.raw)
@@ -2480,7 +2518,7 @@ unsafe fn method_this_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::method_this` from exactly this fn-pointer type.
     let f: MethodThisFn<C> = unsafe { std::mem::transmute(f) };
     let receiver = receiver_object(scope, this);
@@ -2534,7 +2572,7 @@ unsafe fn getter_invoke<C: JsClass>(
     _args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::getter`/`accessor` from this fn-pointer type.
     let f: GetterFn<C> = unsafe { std::mem::transmute(f) };
     if let Some(realm) = realm {
@@ -2627,7 +2665,7 @@ unsafe fn setter_invoke<C: JsClass>(
     Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
 }
 
-unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> bool {
+pub(crate) unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> bool {
     let obj = unsafe { Object::from_raw(scope.ctx, this) };
     let Some(realm) = scope.object_realm(obj) else { return false };
     if realm.id() == scope.realm_id() {
@@ -2637,7 +2675,7 @@ unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef
     let Ok(target) = realm.scope() else { return true };
     target.is_cross_origin_window(obj)
         || (target.is_popup_window_proxy(obj) && target.accessible_popup_window(obj).ok().flatten().is_none())
-        || realm.is_shield()
+        || scope.engine_inner().has_cross_origin_delegate(scope, obj, &realm)
 }
 
 unsafe fn lenient_getter_invoke<C: JsClass>(
@@ -2646,12 +2684,12 @@ unsafe fn lenient_getter_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
+    if unsafe { is_cross_origin_window_proxy(scope, this) } {
+        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    }
     match unsafe { getter_invoke::<C>(scope, this, args, f) } {
         Ok(v) => Ok(v),
         Err(JsError::Type(_)) if unsafe { this_data::<C>(scope, this) }.is_err() => {
-            if unsafe { is_cross_origin_window_proxy(scope, this) } {
-                return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
-            }
             Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
         }
         Err(e) => Err(e),
@@ -2664,10 +2702,10 @@ unsafe fn lenient_setter_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
+    if unsafe { is_cross_origin_window_proxy(scope, this) } {
+        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    }
     if unsafe { this_data::<C>(scope, this) }.is_err() {
-        if unsafe { is_cross_origin_window_proxy(scope, this) } {
-            return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
-        }
         return Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) });
     }
     unsafe { setter_invoke::<C>(scope, this, args, f) }

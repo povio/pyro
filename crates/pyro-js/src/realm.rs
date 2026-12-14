@@ -1081,6 +1081,22 @@ impl Realm {
         self.inner.is_shield.get()
     }
 
+    /// Marks this realm's global as potentially cross-origin (patch 0057: `WindowShield` or `document.domain` set).
+    pub fn set_may_be_cross_origin(&self, may_be: bool) {
+        if let (Some(set), Ok(ctx)) = (sys::spi::get().set_global_may_be_cross_origin, self.inner.global_ctx()) {
+            unsafe { set(ctx, may_be) };
+        }
+    }
+
+    /// Returns this realm's underlying `JSGlobalObject` (not its `JSGlobalProxy`), rehomed into `s`.
+    pub fn global_target_object<'s>(&self, s: &Scope<'s>) -> Option<Object<'s>> {
+        let raw = self.inner.global_target.get();
+        if raw.is_null() {
+            return None;
+        }
+        Some(s.rehome_object(unsafe { Object::from_raw(s.ctx, raw) }))
+    }
+
     pub fn set_origin(&self, origin: Option<String>) {
         *self.inner.origin.borrow_mut() = origin;
     }
@@ -1953,6 +1969,24 @@ impl<'s> Scope<'s> {
     /// proxy, a cross-origin Location, null as its prototype, and throws a SecurityError for
     /// anything else. `stand_in` is never handed to page code through it.
     pub fn cross_origin_window(&self, stand_in: Object<'_>) -> JsResult<Object<'s>> {
+        self.cross_origin_window_inner(stand_in, None)
+    }
+
+    /// Like [`Scope::cross_origin_window`], binding `outer_proxy` as the expected receiver
+    /// (`this` for `location` setter) when a `JSGlobalProxy` delegates cross-origin accesses.
+    pub fn cross_origin_window_for(
+        &self,
+        stand_in: Object<'_>,
+        outer_proxy: Object<'_>,
+    ) -> JsResult<Object<'s>> {
+        self.cross_origin_window_inner(stand_in, Some(outer_proxy))
+    }
+
+    fn cross_origin_window_inner(
+        &self,
+        stand_in: Object<'_>,
+        outer_proxy: Option<Object<'_>>,
+    ) -> JsResult<Object<'s>> {
         let make = self.realm.cached_helper(self, "crossOriginWindow")?;
         let no_private = self.function("", |s, _, a| {
             if let Some(obj) = a.get(0).as_object() {
@@ -1960,8 +1994,9 @@ impl<'s> Scope<'s> {
             }
             Ok(s.undefined())
         })?;
+        let outer = outer_proxy.map(|o| o.value()).unwrap_or_else(|| self.undefined());
         let proxy = make
-            .call(None, &[stand_in.value(), self.coop_flag(), no_private.value()])?
+            .call(None, &[stand_in.value(), self.coop_flag(), no_private.value(), outer])?
             .as_object()
             .ok_or_else(|| JsError::Type("crossOriginWindow made no object".into()))?;
         self.refuse_private_elements(proxy);
@@ -1989,6 +2024,12 @@ impl<'s> Scope<'s> {
     /// the helper cannot answer it says yes: callers use this to REFUSE, so they fail closed.
     pub fn is_cross_origin_window(&self, object: Object<'_>) -> bool {
         self.helper_says("isCrossOriginWindow", object)
+    }
+
+    /// Whether `object` is a cross-origin `WindowProxy` (either a `crossOriginWindow`
+    /// proxy, an inaccessible popup proxy, or a `JSGlobalProxy` that delegates cross-origin).
+    pub fn is_cross_origin_window_proxy(&self, object: Object<'_>) -> bool {
+        unsafe { crate::class::is_cross_origin_window_proxy(self, object.raw) }
     }
 
     /// Whether `object` is a popup handle the helpers made in this realm (`window.open`'s result),
