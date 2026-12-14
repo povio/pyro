@@ -2031,15 +2031,13 @@ pub(crate) fn chrome_computed_property(name: &str) -> bool {
 }
 
 /// The engine's longhands a computed style lists (its indexed properties): those
-/// Chrome has, under Chrome's name where the engine's is a newer one
-/// (`font-width` is `font-stretch`), so every listed name also reads by name.
+/// Chrome has.
 fn listed_longhands() -> &'static [&'static str] {
-    const CHROME_NAMES: [(&str, &str); 1] = [("font-width", "font-stretch")];
     static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         let mut names: Vec<&'static str> = pyro_dom::stylo::longhand_names()
             .iter()
-            .map(|&name| CHROME_NAMES.iter().find(|&&(engine, _)| engine == name).map_or(name, |&(_, chrome)| chrome))
+            .copied()
             .filter(|name| chrome_computed_property(name))
             .collect();
         // CSSOM "getComputedStyle": lexicographic order, vendor-prefixed (`-webkit-*`) names after the standard ones.
