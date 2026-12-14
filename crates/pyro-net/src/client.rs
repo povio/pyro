@@ -576,6 +576,7 @@ impl Shared {
         // request went to another origin): Fetch includes credentials for "same-origin" then only.
         same_origin: bool,
         origin_tainted: bool,
+        redirected: bool,
     ) -> HeaderMap {
         // Read under the lock: the settings are a header map and strings a
         // request would otherwise copy to read them once.
@@ -755,7 +756,7 @@ impl Shared {
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
         let send_cookies = includes_credentials(req.hop_credentials(same_origin), same_origin);
         if send_cookies && !req.cross_site_prefetch && !h.contains_key(header::COOKIE) && !cookies_blocked(req, &req.url) {
-            let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
+            let (ctx, ancestor) = cookie_site_context(req, origin_url, site, redirected);
             let cookie = {
                 let mut jar = jar_of(req, cookies).lock().unwrap();
                 if jar.is_empty() {
@@ -852,12 +853,14 @@ fn is_top_level_cookie_request(req: &Request) -> bool {
     req.destination == Destination::Document || req.is_top_level_navigation
 }
 
-fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (SiteContext, bool) {
+fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite, redirected: bool) -> (SiteContext, bool) {
     let top = is_top_level_cookie_request(req);
     let safe = matches!(req.method, Method::GET | Method::HEAD);
     let ancestor = cookie_partition_cross_site(req, &req.url);
     let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
         SiteContext::CrossSite
+    } else if top && req.is_reload_navigation && !redirected {
+        SiteContext::SameSite
     } else if site == FetchSite::CrossSite {
         if top && safe {
             SiteContext::CrossSiteTopLevelSafe
@@ -1562,6 +1565,7 @@ impl LocalPause {
             site,
             same_origin,
             req.origin_tainted,
+            false,
         );
         shared.cache_mode(&req, &mut headers);
         let info = || RequestInfo {
@@ -3290,6 +3294,7 @@ impl Io {
                         site,
                         basic_tainting,
                         tainted,
+                        redirects > 0,
                     ),
                     None,
                 ),
@@ -3316,6 +3321,7 @@ impl Io {
                         site,
                         basic_tainting,
                         tainted,
+                        redirects > 0,
                     );
                     match fresh.get(header::COOKIE) {
                         Some(v) => {
@@ -5584,7 +5590,7 @@ impl NetClient {
         }
         let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
         let site = hop_site(req, origin_url.as_ref());
-        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true, req.origin_tainted);
+        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true, req.origin_tainted, false);
         let now = shared.now();
         shared.emit(NetEvent::RequestWillBeSent {
             id,
