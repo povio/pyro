@@ -2106,7 +2106,7 @@ impl TextCombineUpright {
 }
 
 impl Parse for TextCombineUpright {
-    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
             return Ok(Self::None);
         }
@@ -2114,7 +2114,13 @@ impl Parse for TextCombineUpright {
             return Ok(Self::All);
         }
         input.expect_ident_matching("digits")?;
-        match input.try_parse(|i| i.expect_integer()).unwrap_or(2) {
+        let n = match input.try_parse(|i| Integer::parse(context, i)) {
+            Ok(int) => int
+                .resolve()
+                .ok_or_else(|| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?,
+            Err(_) => 2,
+        };
+        match n {
             2 => Ok(Self::Digits2),
             3 => Ok(Self::Digits3),
             4 => Ok(Self::Digits4),
