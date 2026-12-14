@@ -1839,7 +1839,11 @@ impl PageDom {
                 }
             }
         }
-        crate::animation_events::before_render(self);
+        if push_stuck {
+            crate::animation_events::before_render(self);
+        } else {
+            crate::animation_events::before_render_in_frame(self);
+        }
         crate::animations::sync_css_runs_now(self);
         self.sync_image_animations();
     }

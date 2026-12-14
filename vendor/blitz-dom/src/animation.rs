@@ -1007,7 +1007,7 @@ impl BaseDocument {
                 stylist: &self.stylist,
                 options: GLOBAL_STYLE_DATA.options.clone(),
                 guards,
-                visited_styles_enabled: true,
+                visited_styles_enabled: false,
                 animations: self.animations.clone(),
                 current_time_for_animations: 0.0,
                 snapshot_map: &self.snapshots,
@@ -1026,7 +1026,9 @@ impl BaseDocument {
                     return false;
                 }
                 // Not styled (inside `display: none`): nothing to sample into.
-                let Some(style) = node.primary_styles().map(|s| (*s).clone()) else {
+                let Some(style) = node.primary_styles().map(|s| {
+                    s.pyro_unvisited_view().map(ServoArc::new).unwrap_or_else(|| (*s).clone())
+                }) else {
                     return true;
                 };
                 let rules = shared

@@ -340,6 +340,14 @@ where
     /// parents.
     pub fn resolve_style_with_default_parents(&mut self) -> ResolvedElementStyles {
         with_default_parent_styles(self.element, |parent_style, layout_parent_style| {
+            #[cfg(feature = "servo")]
+            let unvisited_parent = if !self.context.shared.visited_styles_enabled {
+                parent_style.and_then(|s| s.pyro_unvisited.as_deref())
+            } else {
+                None
+            };
+            #[cfg(feature = "servo")]
+            let parent_style = unvisited_parent.or(parent_style);
             self.resolve_style(parent_style, layout_parent_style)
         })
     }
@@ -350,6 +358,14 @@ where
         inputs: CascadeInputs,
     ) -> ResolvedStyle {
         with_default_parent_styles(self.element, |parent_style, layout_parent_style| {
+            #[cfg(feature = "servo")]
+            let unvisited_parent = if !self.context.shared.visited_styles_enabled {
+                parent_style.and_then(|s| s.pyro_unvisited.as_deref())
+            } else {
+                None
+            };
+            #[cfg(feature = "servo")]
+            let parent_style = unvisited_parent.or(parent_style);
             self.cascade_style_and_visited(
                 inputs,
                 parent_style,
