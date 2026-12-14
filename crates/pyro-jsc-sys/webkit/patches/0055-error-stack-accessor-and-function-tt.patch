@@ -1,0 +1,203 @@
+diff --git a/Source/JavaScriptCore/runtime/ErrorInstance.cpp b/Source/JavaScriptCore/runtime/ErrorInstance.cpp
+index fae86316..e67a0137 100644
+--- a/Source/JavaScriptCore/runtime/ErrorInstance.cpp
++++ b/Source/JavaScriptCore/runtime/ErrorInstance.cpp
+@@ -358,9 +358,6 @@ bool ErrorInstance::materializeErrorInfoIfNeeded(VM& vm)
+         putDirect(vm, vm.propertyNames->column, jsNumber(m_lineColumn.column), attributes);
+         if (!m_sourceURL.isEmpty())
+             putDirect(vm, vm.propertyNames->sourceURL, jsString(vm, WTF::move(m_sourceURL)), attributes);
+-
+-        if (!m_stackPropertyProvidedByCapturedStackTrace)
+-            putDirect(vm, vm.propertyNames->stack, jsString(vm, WTF::move(m_stackString)), attributes);
+     }
+ 
+     m_errorInfoMaterialized = true;
+diff --git a/Source/JavaScriptCore/runtime/ErrorInstance.h b/Source/JavaScriptCore/runtime/ErrorInstance.h
+index 0fa4a04c..d7934d37 100644
+--- a/Source/JavaScriptCore/runtime/ErrorInstance.h
++++ b/Source/JavaScriptCore/runtime/ErrorInstance.h
+@@ -107,6 +107,8 @@ public:
+ 
+     bool materializeErrorInfoIfNeeded(VM&);
+     bool materializeErrorInfoIfNeeded(VM&, PropertyName);
++    const String& stackString() const { return m_stackString; }
++    bool hasErrorInfo() const { return m_hasErrorInfo; }
+ 
+     // Replaces the stack trace captured by finishCreationForEmbedderError() with information that
+     // came from somewhere else, such as a structured clone of an embedder error. The properties are
+diff --git a/Source/JavaScriptCore/runtime/ErrorPrototype.cpp b/Source/JavaScriptCore/runtime/ErrorPrototype.cpp
+index 7e3ae120..42465e92 100644
+--- a/Source/JavaScriptCore/runtime/ErrorPrototype.cpp
++++ b/Source/JavaScriptCore/runtime/ErrorPrototype.cpp
+@@ -23,6 +23,8 @@
+ 
+ #include "IntegrityInlines.h"
+ #include "JSCInlines.h"
++#include "ErrorInstance.h"
++#include "GetterSetter.h"
+ 
+ namespace JSC {
+ 
+@@ -30,6 +32,8 @@ STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(ErrorPrototypeBase);
+ STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(ErrorPrototype);
+ 
+ static JSC_DECLARE_HOST_FUNCTION(errorProtoFuncToString);
++static JSC_DECLARE_HOST_FUNCTION(errorProtoGetterStack);
++static JSC_DECLARE_HOST_FUNCTION(errorProtoSetterStack);
+ 
+ }
+ 
+@@ -63,6 +67,15 @@ ErrorPrototype::ErrorPrototype(VM& vm, Structure* structure)
+ {
+ }
+ 
++void ErrorPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
++{
++    Base::finishCreation(vm, "Error"_s);
++    GetterSetter* stackAccessor = GetterSetter::create(vm, globalObject,
++        JSFunction::create(vm, globalObject, 0, "get stack"_s, errorProtoGetterStack, ImplementationVisibility::Public),
++        JSFunction::create(vm, globalObject, 1, "set stack"_s, errorProtoSetterStack, ImplementationVisibility::Public));
++    putDirectNonIndexAccessorWithoutTransition(vm, vm.propertyNames->stack, stackAccessor, PropertyAttribute::Accessor | PropertyAttribute::DontEnum);
++}
++
+ // ------------------------------ Functions ---------------------------
+ 
+ // ECMA-262 5.1, 15.11.4.4
+@@ -120,4 +133,35 @@ JSC_DEFINE_HOST_FUNCTION(errorProtoFuncToString, (JSGlobalObject* globalObject,
+     RELEASE_AND_RETURN(scope, JSValue::encode(jsMakeNontrivialString(globalObject, nameString, ": "_s, messageString)));
+ }
+ 
++JSC_DEFINE_HOST_FUNCTION(errorProtoGetterStack, (JSGlobalObject* globalObject, CallFrame* callFrame))
++{
++    VM& vm = globalObject->vm();
++    JSValue thisValue = callFrame->thisValue();
++    auto* errorInstance = dynamicDowncast<ErrorInstance>(thisValue);
++    if (!errorInstance)
++        return JSValue::encode(jsUndefined());
++    errorInstance->materializeErrorInfoIfNeeded(vm);
++    if (JSValue direct = errorInstance->getDirect(vm, vm.propertyNames->stack))
++        return JSValue::encode(direct);
++    if (!errorInstance->hasErrorInfo() && errorInstance->stackString().isNull())
++        return JSValue::encode(jsUndefined());
++    return JSValue::encode(jsString(vm, errorInstance->stackString()));
++}
++
++JSC_DEFINE_HOST_FUNCTION(errorProtoSetterStack, (JSGlobalObject* globalObject, CallFrame* callFrame))
++{
++    VM& vm = globalObject->vm();
++    auto scope = DECLARE_THROW_SCOPE(vm);
++    JSValue thisValue = callFrame->thisValue();
++    if (!thisValue.isObject())
++        return throwVMTypeError(globalObject, scope, "Error.prototype.stack setter called on non-object"_s);
++    JSObject* thisObj = asObject(thisValue);
++    if (thisObj == globalObject->errorPrototype())
++        return JSValue::encode(jsUndefined());
++    JSValue value = callFrame->argument(0);
++    thisObj->createDataProperty(globalObject, vm.propertyNames->stack, value, true);
++    RETURN_IF_EXCEPTION(scope, encodedJSValue());
++    return JSValue::encode(jsUndefined());
++}
++
+ } // namespace JSC
+diff --git a/Source/JavaScriptCore/runtime/ErrorPrototype.h b/Source/JavaScriptCore/runtime/ErrorPrototype.h
+index e880874a..f299127c 100644
+--- a/Source/JavaScriptCore/runtime/ErrorPrototype.h
++++ b/Source/JavaScriptCore/runtime/ErrorPrototype.h
+@@ -52,15 +52,16 @@ public:
+ 
+     inline static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
+ 
+-    static ErrorPrototype* create(VM& vm, JSGlobalObject*, Structure* structure)
++    static ErrorPrototype* create(VM& vm, JSGlobalObject* globalObject, Structure* structure)
+     {
+         ErrorPrototype* prototype = new (NotNull, allocateCell<ErrorPrototype>(vm)) ErrorPrototype(vm, structure);
+-        prototype->finishCreation(vm, "Error"_s);
++        prototype->finishCreation(vm, globalObject);
+         return prototype;
+     }
+ 
+ private:
+     ErrorPrototype(VM&, Structure*);
++    void finishCreation(VM&, JSGlobalObject*);
+ };
+ 
+ } // namespace JSC
+diff --git a/Source/JavaScriptCore/runtime/FunctionConstructor.cpp b/Source/JavaScriptCore/runtime/FunctionConstructor.cpp
+index 28c6d392..e875adbd 100644
+--- a/Source/JavaScriptCore/runtime/FunctionConstructor.cpp
++++ b/Source/JavaScriptCore/runtime/FunctionConstructor.cpp
+@@ -83,6 +83,17 @@ ASCIILiteral functionConstructorPrefix(FunctionConstructionMode functionConstruc
+     return ASCIILiteral { };
+ }
+ 
++static String stringifyFunctionArg(JSGlobalObject* globalObject, JSValue value, ThrowScope& scope)
++{
++    if (globalObject->trustedTypesEnforcement() != TrustedTypesEnforcement::None && value.isObject()) [[unlikely]] {
++        String trusted = globalObject->globalObjectMethodTable()->codeForEval(globalObject, value);
++        RETURN_IF_EXCEPTION(scope, { });
++        if (!trusted.isNull())
++            return trusted;
++    }
++    return value.toWTFString(globalObject);
++}
++
+ static String stringifyFunction(JSGlobalObject* globalObject, const ArgList& args, const Identifier& functionName, FunctionConstructionMode functionConstructionMode, ThrowScope& scope, std::optional<int>& functionConstructorParametersEndPosition)
+ {
+     ASCIILiteral prefix = functionConstructorPrefix(functionConstructionMode);
+@@ -98,7 +109,7 @@ static String stringifyFunction(JSGlobalObject* globalObject, const ArgList& arg
+         if (arg0.isString()) [[likely]]
+             program = tryMakeString(prefix, functionName.string(), "(\n) {\n"_s, asString(arg0), "\n}"_s);
+         else {
+-            auto body = arg0.toWTFString(globalObject);
++            auto body = stringifyFunctionArg(globalObject, arg0, scope);
+             RETURN_IF_EXCEPTION(scope, { });
+             program = tryMakeString(prefix, functionName.string(), "(\n) {\n"_s, body, "\n}"_s);
+         }
+@@ -116,9 +127,9 @@ static String stringifyFunction(JSGlobalObject* globalObject, const ArgList& arg
+             arg0Length = asString(arg0)->length();
+             program = tryMakeString(prefix, functionName.string(), "("_s, asString(arg0), "\n) {\n"_s, asString(arg1), "\n}"_s);
+         } else {
+-            auto arg = arg0.toWTFString(globalObject);
++            auto arg = stringifyFunctionArg(globalObject, arg0, scope);
+             RETURN_IF_EXCEPTION(scope, { });
+-            auto body = arg1.toWTFString(globalObject);
++            auto body = stringifyFunctionArg(globalObject, arg1, scope);
+             RETURN_IF_EXCEPTION(scope, { });
+             arg0Length = arg.length();
+             program = tryMakeString(prefix, functionName.string(), "("_s, arg, "\n) {\n"_s, body, "\n}"_s);
+@@ -133,17 +144,13 @@ static String stringifyFunction(JSGlobalObject* globalObject, const ArgList& arg
+         StringBuilder builder(OverflowPolicy::RecordOverflow);
+         builder.append(prefix, functionName.string(), '(');
+ 
+-        auto* jsString = args.at(0).toString(globalObject);
+-        RETURN_IF_EXCEPTION(scope, { });
+-        auto view = jsString->view(globalObject);
++        auto first = stringifyFunctionArg(globalObject, args.at(0), scope);
+         RETURN_IF_EXCEPTION(scope, { });
+-        builder.append(view.data);
++        builder.append(first);
+         for (size_t i = 1; !builder.hasOverflowed() && i < args.size() - 1; i++) {
+-            auto* jsString = args.at(i).toString(globalObject);
++            auto arg = stringifyFunctionArg(globalObject, args.at(i), scope);
+             RETURN_IF_EXCEPTION(scope, { });
+-            auto view = jsString->view(globalObject);
+-            RETURN_IF_EXCEPTION(scope, { });
+-            builder.append(',', view.data);
++            builder.append(',', arg);
+         }
+         if (builder.hasOverflowed()) [[unlikely]] {
+             throwOutOfMemoryError(globalObject, scope);
+@@ -152,11 +159,9 @@ static String stringifyFunction(JSGlobalObject* globalObject, const ArgList& arg
+ 
+         functionConstructorParametersEndPosition = builder.length() + "\n)"_s.length();
+ 
+-        auto* bodyString = args.at(args.size() - 1).toString(globalObject);
+-        RETURN_IF_EXCEPTION(scope, { });
+-        auto body = bodyString->view(globalObject);
++        auto body = stringifyFunctionArg(globalObject, args.at(args.size() - 1), scope);
+         RETURN_IF_EXCEPTION(scope, { });
+-        builder.append("\n) {\n"_s, body.data, "\n}"_s);
++        builder.append("\n) {\n"_s, body, "\n}"_s);
+         if (builder.hasOverflowed()) [[unlikely]] {
+             throwOutOfMemoryError(globalObject, scope);
+             return { };
