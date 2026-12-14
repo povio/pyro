@@ -45,11 +45,13 @@ pub struct Config {
     pub pyro: Option<PathBuf>,
     /// Show the pairing code in a native dialog when an unpaired page asks (`--pairing-prompt`); `None`: nothing pops up.
     pub pairing_prompt: Option<PairingPrompt>,
+    /// The shell whose login environment dev servers start in (`--login-shell`); `None`: `$SHELL`, else `/bin/zsh`.
+    pub login_shell: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None, pyro: None, pairing_prompt: None }
+        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None, pyro: None, pairing_prompt: None, login_shell: None }
     }
 }
 
@@ -65,6 +67,8 @@ pub(super) struct Inner {
     pub(super) live: Mutex<Vec<FrameId>>,
     pub(super) infos: Mutex<HashMap<FrameId, FrameInfo>>,
     pub(super) project: Mutex<Option<Project>>,
+    /// The open project's dev server: found or started by the service.
+    pub(super) dev: super::dev::Dev,
     /// The open project's States, made with the first `states.*` message.
     pub(super) states: Mutex<Option<Arc<StatesCore>>>,
     /// Frame ids of State frames: a range of their own, so they never meet the engine's.
@@ -171,6 +175,7 @@ impl Daemon {
             live: Mutex::new(Vec::new()),
             infos: Mutex::new(HashMap::new()),
             project: Mutex::new(cfg.project.as_ref().and_then(|(p, u)| p.canonicalize().ok().map(|root| Project { root, dev_url: u.clone() }))),
+            dev: super::dev::Dev::new(),
             states: Mutex::new(None),
             next_state_frame: AtomicU32::new(super::states::STATE_FRAME_BASE),
             selection: Mutex::new(None),
@@ -180,6 +185,18 @@ impl Daemon {
             next_conn: AtomicU64::new(1),
         });
         write_daemon_json(&cfg.data_dir, port, &token)?;
+        super::dev::reap_orphans(&cfg.data_dir);
+        super::dev::Dev::attach(&inner);
+        {
+            let p = inner.project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match p {
+                Some(Project { dev_url: Some(u), .. }) => {
+                    inner.dev.state.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&super::dev::DevState { status: "ready", url: Some(u), how: Some("manual"), ..Default::default() });
+                }
+                Some(Project { root, dev_url: None }) => super::dev::begin(&inner, root, false),
+                None => {}
+            }
+        }
         {
             let mut p = inner.pairing.lock().unwrap_or_else(|e| e.into_inner());
             p.tokens = load_pairings(&cfg.data_dir);
@@ -213,6 +230,7 @@ impl Daemon {
             let _ = a.join();
         }
         super::states::shutdown(&self.inner);
+        self.inner.dev.shutdown(&self.inner.cfg.data_dir);
         let threads: Vec<_> = std::mem::take(&mut *self.inner.threads.lock().unwrap_or_else(|e| e.into_inner()));
         for t in threads {
             let _ = t.join();
@@ -806,6 +824,37 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             reply(conn, v, json!({"type": "project", "project": project_json(inner), "changed": outcome.changed, "discardedEdits": outcome.discarded}));
         }
         "project.get" => reply(conn, v, json!({"type": "project", "project": project_json(inner)})),
+        "devServer.get" => reply(conn, v, json!({"type": "devServer", "project": project_json(inner)["root"], "devServer": inner.dev.json(inner)})),
+        "devServer.restart" => match super::dev::restart(inner) {
+            Ok(()) => reply(conn, v, json!({"type": "devServer", "devServer": inner.dev.json(inner)})),
+            Err(e) => fail(conn, v, &e),
+        },
+        "devServer.stop" => {
+            super::dev::stop(inner);
+            reply(conn, v, json!({"type": "devServer", "devServer": inner.dev.json(inner)}));
+        }
+        "devServer.output" => {
+            let max = v["max"].as_u64().unwrap_or(200).min(500) as usize;
+            let root = project_json(inner)["root"].as_str().map(str::to_string);
+            let lines = root.map(|r| inner.dev.servers.output(&r, "", max)).unwrap_or_default();
+            reply(conn, v, json!({"type": "devServerOutput", "lines": lines}));
+        }
+        "devServer.setCommand" => {
+            let Some(root) = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.root.clone()) else { return fail(conn, v, "Open a project first.") };
+            let command = v["command"].as_str().map(str::trim).filter(|c| !c.is_empty());
+            super::dev::save_command(&inner.cfg.data_dir, &root, command);
+            // Setting a command means "run this": stop what we started, and start it. Clearing goes back to looking.
+            super::dev::stop_started(inner);
+            server_dev_url_none(inner);
+            super::dev::begin(inner, root, command.is_some());
+            reply(conn, v, json!({"type": "devServer", "devServer": inner.dev.json(inner), "command": command}));
+        }
+        "devServer.command" => {
+            let Some(root) = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.root.clone()) else { return fail(conn, v, "Open a project first.") };
+            let saved = super::dev::load_commands(&inner.cfg.data_dir).get(root.to_string_lossy().as_ref()).cloned();
+            let plan = super::dev::plan_for(&root, saved.as_deref());
+            reply(conn, v, json!({"type": "devServerCommand", "override": saved, "plan": plan.as_ref().ok().map(|p| json!({"command": p.command, "cwd": p.cwd, "source": p.source})), "error": plan.err()}));
+        }
         "undo" | "redo" => {
             let tag = v["id"].as_u64().unwrap_or(0) as u32;
             let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -932,22 +981,25 @@ fn save_dev_urls(dir: &Path, urls: &HashMap<String, String>) {
     }
 }
 
-/// Opens `root` as the project (`project.open`). The dev URL is the one given, else the one the open
-/// project already has, else the one remembered for this folder (`<data-dir>/projects.json`).
+/// Opens `root` as the project (`project.open`). The dev URL is the one given; else the one the open
+/// project already has; else the one remembered for this folder (`<data-dir>/projects.json`) if it still answers.
+/// With none of them, the service finds a running dev server for the folder or starts one (`dev.rs`): the reply
+/// has no `devUrl` yet and `devServer` events follow.
 ///
 /// Asking for what is already open changes nothing, so a page may send it on every connect. A real
-/// change (another folder, or another dev URL) starts the project over: the old project's States and
-/// the frames that show them go, the edit session (undo, redo, unsaved edits) and the selection are
-/// cleared, and the live frames load the new dev URL, or close when there is none. Clients are told
-/// with `projectChanged`, and, when there was something to clear, `editApplied` (kind `reset`) and
-/// `selectionChanged`, and `framesChanged` when the frames closed.
+/// change (another folder, or another dev URL) starts the project over: what the service started for the
+/// old project is stopped, the old project's States and the frames that show them go, the edit session
+/// (undo, redo, unsaved edits) and the selection are cleared, and the live frames load the new dev URL, or
+/// close when there is none yet. Clients are told with `projectChanged`, and, when there was something to clear,
+/// `editApplied` (kind `reset`) and `selectionChanged`, and `framesChanged` when the frames closed.
 fn open_project(inner: &Arc<Inner>, root: PathBuf, given: Option<String>, conn_id: u64) -> Opened {
     let dir = &inner.cfg.data_dir;
     let mut remembered = load_dev_urls(dir);
     let key = root.to_string_lossy().into_owned();
     let current = inner.project.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let kept = current.as_ref().filter(|c| c.root == root).and_then(|c| c.dev_url.clone());
-    let dev_url = given.clone().or(kept).or_else(|| remembered.get(&key).cloned());
+    let from_memory = || remembered.get(&key).filter(|u| super::dev::url_alive(u)).cloned();
+    let dev_url = given.clone().or(kept).or_else(from_memory);
     if let Some(u) = &given {
         if remembered.get(&key) != Some(u) {
             remembered.insert(key, u.clone());
@@ -955,9 +1007,12 @@ fn open_project(inner: &Arc<Inner>, root: PathBuf, given: Option<String>, conn_i
         }
     }
     if current.as_ref().is_some_and(|c| c.root == root && c.dev_url == dev_url) {
+        if given.is_some() {
+            inner.dev.state.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&super::dev::DevState { status: "ready", url: dev_url, how: Some("manual"), ..Default::default() });
+        }
         return Opened { changed: false, discarded: 0 };
     }
-    *inner.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(Project { root, dev_url: dev_url.clone() });
+    *inner.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(Project { root: root.clone(), dev_url: dev_url.clone() });
     super::states::project_changed(inner);
     let live: Vec<FrameId> = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (discarded, had_history) = {
@@ -970,6 +1025,11 @@ fn open_project(inner: &Arc<Inner>, root: PathBuf, given: Option<String>, conn_i
     let had_selection = inner.selection.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
     match &dev_url {
         Some(url) => {
+            // Whatever the service started for the old project goes (in the background: the reply does not wait for it).
+            let i = inner.clone();
+            std::thread::spawn(move || super::dev::stop_started(&i));
+            let how = if given.is_some() { "manual" } else { "found" };
+            inner.dev.state.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&super::dev::DevState { status: "ready", url: Some(url.clone()), how: Some(how), ..Default::default() });
             for f in &live {
                 inner.host.engine.navigate(*f, url.clone());
                 if let Some(i) = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(f) {
@@ -992,13 +1052,54 @@ fn open_project(inner: &Arc<Inner>, root: PathBuf, given: Option<String>, conn_i
     }
     if dev_url.is_none() {
         inner.hub.broadcast(&json!({"type": "framesChanged", "frameInfos": frame_infos(inner), "replaced": []}).to_string());
+        super::dev::begin(inner, root, false);
     }
     Opened { changed: true, discarded }
 }
 
+/// The dev server is known (found, or started by the service): the project uses it and its live frames load it.
+pub(super) fn set_dev_url(inner: &Arc<Inner>, url: String) {
+    {
+        let mut p = inner.project.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = p.as_mut() else { return };
+        if p.dev_url.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        p.dev_url = Some(url.clone());
+    }
+    // The project's States may have been set up while the address was still unknown.
+    if let Some(c) = inner.states.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        c.set_app_url(Some(&url));
+    }
+    let live: Vec<FrameId> = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in &live {
+        inner.host.engine.navigate(*f, url.clone());
+        if let Some(i) = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get_mut(f) {
+            i.url = url.clone();
+        }
+    }
+    inner.hub.broadcast(&json!({"type": "projectChanged", "project": project_json(inner), "discardedEdits": 0}).to_string());
+}
+
+/// The dev server is gone (stopped, failed): the project has no URL. Frames stay as they are.
+pub(super) fn set_dev_url_none(inner: &Arc<Inner>) {
+    server_dev_url_none(inner);
+    inner.hub.broadcast(&json!({"type": "projectChanged", "project": project_json(inner), "discardedEdits": 0}).to_string());
+}
+
+fn server_dev_url_none(inner: &Inner) {
+    if let Some(p) = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        p.dev_url = None;
+    }
+    if let Some(c) = inner.states.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        c.set_app_url(None);
+    }
+}
+
 pub(super) fn project_json(inner: &Inner) -> Value {
-    match inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        Some(p) => json!({"root": p.root, "devUrl": p.dev_url}),
+    let p = inner.project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match p {
+        Some(p) => json!({"root": p.root, "devUrl": p.dev_url, "devServer": inner.dev.json(inner)}),
         None => Value::Null,
     }
 }

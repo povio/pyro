@@ -42,7 +42,9 @@ mod tempdir {
     }
     impl Dir {
         pub fn new() -> Dir {
-            let path = std::env::temp_dir().join(format!("space-daemon-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!("space-daemon-test-{}-{}-{n}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
             std::fs::create_dir_all(&path).unwrap();
             Dir { path }
         }
@@ -1236,6 +1238,369 @@ mod service_tests {
         assert!(r["project"]["devUrl"].is_null());
         let fc = event(&mut b, "framesChanged");
         assert_eq!(fc["frameInfos"], json!([]));
+        d.shutdown();
+    }
+}
+
+// ───────────────────────────── dev servers: found or started by the service ─────────────────────────────
+
+mod dev {
+    use super::*;
+    use pyro_studio::daemon::dev::plan_for;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+
+    /// A tiny dev server: prints its address in colour among other noise, serves HTML.
+    const SERVER_PY: &str = r#"
+import http.server, os, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = b"<!doctype html><title>fake</title><h1 id=a>fake dev</h1>"
+        self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+print("\x1b[2J\x1b[1;1H  \x1b[32mVITE\x1b[0m v9 ready", flush=True)
+print("env MARK=%s BROWSER=%s HOME=%s" % (os.environ.get("SPACE_TEST_MARK"), os.environ.get("BROWSER"), "yes" if os.environ.get("HOME") else "no"), flush=True)
+print("pid=%d" % os.getpid(), flush=True)
+print("  \x1b[32m➜\x1b[0m  \x1b[1mNetwork\x1b[22m: http://192.168.1.20:%d/" % port, flush=True)
+print("  \x1b[32m➜\x1b[0m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:\x1b[1m%d\x1b[22m/\x1b[0m" % port, flush=True)
+if os.environ.get("MARKER_FILE"):
+    open(os.environ["MARKER_FILE"], "w").write("x")
+srv.serve_forever()
+"#;
+
+    /// A login shell that greets, sets a variable the way an rc file would, and runs the script it is given.
+    const SHELL_SH: &str = "#!/bin/sh\necho \"Last login: Mon Dec 14\"\necho \"zsh: you have new mail\"\nshift 3\nexport SPACE_TEST_MARK=from-login-shell\nexec /bin/sh -c \"$1\"\n";
+
+    struct Fixture {
+        dir: tempdir::Dir,
+        app: PathBuf,
+        shell: PathBuf,
+    }
+
+    /// A project folder with `package.json` (`scripts`), a lockfile, `node_modules` (so nothing installs) and `server.py`.
+    fn fixture(scripts: &str, lock: &str) -> Fixture {
+        let dir = tempdir::Dir::new();
+        let app = dir.path.join("app");
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::fs::write(app.join("package.json"), format!(r#"{{"name":"fixture","scripts":{scripts}}}"#)).unwrap();
+        if !lock.is_empty() {
+            std::fs::write(app.join(lock), "").unwrap();
+        }
+        std::fs::write(app.join("server.py"), SERVER_PY).unwrap();
+        let shell = dir.path.join("shell.sh");
+        std::fs::write(&shell, SHELL_SH).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Fixture { dir, app, shell }
+    }
+
+    fn daemon(f: &Fixture) -> (Daemon, tempdir::Dir) {
+        let data = tempdir::Dir::new();
+        let d = Daemon::start(Config { port: 0, data_dir: data.path.clone(), token: Some("sekrit".into()), login_shell: Some(f.shell.clone()), ..Config::default() }).unwrap();
+        (d, data)
+    }
+
+    fn alive(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    fn gone(pid: u32) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(8) {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// The next `devServer` event with `status`; every status seen on the way is appended to `seen`.
+    fn until(ws: &mut Ws, status: &str, seen: &mut Vec<String>) -> Value {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(40) {
+            let v = ws.wait_text("devServer", Duration::from_secs(40));
+            let s = v["devServer"]["status"].as_str().unwrap_or("").to_string();
+            seen.push(s.clone());
+            if s == status {
+                return v["devServer"].clone();
+            }
+        }
+        panic!("no devServer {status}; saw {seen:?}");
+    }
+
+    fn open(ws: &mut Ws, path: &Path) -> Value {
+        ws.send(json!({"type": "project.open", "path": path}));
+        ws.wait_text("project", Duration::from_secs(5))
+    }
+
+    fn get(url: &str) -> String {
+        let hostport = url.trim_start_matches("http://").trim_end_matches('/');
+        let (host, port) = hostport.rsplit_once(':').unwrap();
+        let host = if host == "localhost" { "127.0.0.1" } else { host };
+        http(port.parse().unwrap(), &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"))
+    }
+
+    fn output_pid(ws: &mut Ws) -> u32 {
+        ws.send(json!({"type": "devServer.output"}));
+        let lines = ws.wait_text("devServerOutput", Duration::from_secs(5))["lines"].clone();
+        lines.as_array().unwrap().iter().filter_map(|l| l.as_str()?.strip_prefix("pid=")?.parse().ok()).next().expect("pid line")
+    }
+
+    #[test]
+    fn the_command_comes_from_the_override_then_t3_json_then_the_lockfiles_package_manager() {
+        let cmd = |lock: &str, scripts: &str| {
+            let f = fixture(scripts, lock);
+            plan_for(&f.app, None).map(|p| (p.command, p.source))
+        };
+        let scripts = r#"{"dev":"vite","start":"node s.js"}"#;
+        assert_eq!(cmd("bun.lock", scripts), Ok(("bun run dev".into(), "package.json")));
+        assert_eq!(cmd("bun.lockb", scripts), Ok(("bun run dev".into(), "package.json")));
+        assert_eq!(cmd("pnpm-lock.yaml", scripts), Ok(("pnpm run dev".into(), "package.json")));
+        assert_eq!(cmd("yarn.lock", scripts), Ok(("yarn dev".into(), "package.json")));
+        assert_eq!(cmd("package-lock.json", scripts), Ok(("npm run dev".into(), "package.json")));
+        assert_eq!(cmd("", scripts), Ok(("npm run dev".into(), "package.json")));
+        // dev, then start, then serve.
+        assert_eq!(cmd("pnpm-lock.yaml", r#"{"start":"x","serve":"y"}"#), Ok(("pnpm run start".into(), "package.json")));
+        assert_eq!(cmd("", r#"{"serve":"y","build":"z"}"#), Ok(("npm run serve".into(), "package.json")));
+        let err = cmd("", r#"{"build":"z"}"#).unwrap_err();
+        assert!(err.contains("Enter the command"), "{err}");
+        // An explicit override wins over everything.
+        let f = fixture(scripts, "bun.lock");
+        let p = plan_for(&f.app, Some("  make serve ")).unwrap();
+        assert_eq!((p.command.as_str(), p.source), ("make serve", "override"));
+        // t3.json: a script with a preview URL, else one named like a dev server; setup/build scripts never.
+        std::fs::write(f.app.join("t3.json"), r#"{"scripts":[{"name":"Install","command":"bun i","runOnWorktreeCreate":true},{"name":"Build","command":"bun run build"},{"name":"Dev server","command":"bun run web"}]}"#).unwrap();
+        let p = plan_for(&f.app, None).unwrap();
+        assert_eq!((p.command.as_str(), p.source), ("bun run web", "t3.json"));
+        std::fs::write(f.app.join("t3.json"), r#"{"scripts":[{"name":"Open app","command":"make up","previewUrl":"http://localhost:4000"},{"name":"Dev","command":"x"}]}"#).unwrap();
+        assert_eq!(plan_for(&f.app, None).unwrap().command, "make up");
+        std::fs::write(f.app.join("t3.json"), r#"{"scripts":[{"name":"Test","command":"bun test"}]}"#).unwrap();
+        assert_eq!(plan_for(&f.app, None).unwrap().source, "package.json");
+    }
+
+    #[test]
+    fn a_monorepo_runs_its_one_obvious_app_or_says_to_choose() {
+        let dir = tempdir::Dir::new();
+        let root = dir.path.join("repo");
+        let mk = |rel: &str, scripts: &str| {
+            let d = root.join(rel);
+            std::fs::create_dir_all(d.join("node_modules")).unwrap();
+            std::fs::write(d.join("package.json"), format!(r#"{{"scripts":{scripts}}}"#)).unwrap();
+            d
+        };
+        mk("", r#"{"build":"turbo build"}"#);
+        std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
+        mk("packages/ui", r#"{"build":"tsc"}"#);
+        let web = mk("apps/web", r#"{"dev":"vite"}"#);
+        let p = plan_for(&root, None).unwrap();
+        assert_eq!((p.command.as_str(), p.source, p.cwd.clone()), ("pnpm run dev", "workspace", web.clone()));
+        mk("apps/docs", r#"{"dev":"astro dev"}"#);
+        let err = plan_for(&root, None).unwrap_err();
+        assert!(err.contains("apps/docs") && err.contains("apps/web") && err.contains("several"), "{err}");
+    }
+
+    #[test]
+    fn a_dev_server_is_started_in_the_login_environment_and_its_address_read_from_noisy_output() {
+        let f = fixture(r#"{"dev":"python3 server.py"}"#, "pnpm-lock.yaml");
+        // The lockfile says pnpm, which is not necessarily installed: the saved command stands in, the choice is asserted above.
+        let (d, data) = daemon(&f);
+        let mut a = connect(&d);
+        let mut b = connect(&d);
+        let r = open(&mut a, &f.app);
+        assert!(r["project"]["devUrl"].is_null(), "the reply does not wait for the server");
+        assert_eq!(r["project"]["devServer"]["status"], "searching");
+        let mut seen = Vec::new();
+        a.send(json!({"type": "devServer.setCommand", "command": "python3 server.py"}));
+        let ready = until(&mut a, "ready", &mut seen);
+        assert!(seen.contains(&"starting".to_string()), "{seen:?}");
+        assert_eq!((ready["how"].as_str(), ready["command"].as_str(), ready["source"].as_str()), (Some("started"), Some("python3 server.py"), Some("override")));
+        let url = ready["url"].as_str().unwrap().to_string();
+        assert!(url.starts_with("http://localhost:") && url.ends_with('/') && !url.contains("192.168") && !url.contains('\u{1b}'), "{url}");
+        assert!(get(&url).contains("fake dev"));
+        // Another connection hears it too, and the project carries the address.
+        let ev = until(&mut b, "ready", &mut Vec::new());
+        assert_eq!(ev["url"], url.as_str());
+        a.send(json!({"type": "project.get"}));
+        let p = a.wait_text("project", Duration::from_secs(5));
+        assert_eq!((p["project"]["devUrl"].as_str(), p["project"]["devServer"]["status"].as_str()), (Some(url.as_str()), Some("ready")));
+        // The login shell's environment reached the command; nothing opens a browser.
+        a.send(json!({"type": "devServer.output"}));
+        let lines: Vec<String> = a.wait_text("devServerOutput", Duration::from_secs(5))["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+        assert!(lines.iter().any(|l| l.contains("MARK=from-login-shell BROWSER=none HOME=yes")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\u{1b}')));
+        // Opening the same project again, from a reload, starts nothing new.
+        let pid = output_pid(&mut a);
+        let r = open(&mut b, &f.app);
+        assert_eq!((r["changed"].as_bool(), r["project"]["devServer"]["status"].as_str()), (Some(false), Some("ready")));
+        assert_eq!(output_pid(&mut b), pid);
+        // Stopping kills the server's whole group; the service shutting down does the same.
+        a.send(json!({"type": "devServer.stop"}));
+        assert_eq!(a.wait_text("devServer", Duration::from_secs(10))["devServer"]["status"], "stopped");
+        assert!(gone(pid), "the server is gone after stop");
+        a.send(json!({"type": "devServer.restart"}));
+        let mut seen = Vec::new();
+        let again = until(&mut a, "ready", &mut seen);
+        let pid2 = output_pid(&mut a);
+        assert_ne!(pid2, pid);
+        assert!(get(again["url"].as_str().unwrap()).contains("fake dev"));
+        drop((a, b));
+        d.shutdown();
+        assert!(gone(pid2), "the server is gone after the service shuts down");
+        drop(data);
+    }
+
+    #[test]
+    fn a_failing_dev_server_reports_what_ran_and_what_it_printed_and_can_be_fixed_with_a_command() {
+        let f = fixture(r#"{"dev":"echo compiling; echo boom-on-stderr 1>&2; exit 3"}"#, "package-lock.json");
+        let (d, _data) = daemon(&f);
+        let mut a = connect(&d);
+        open(&mut a, &f.app);
+        let failed = until(&mut a, "failed", &mut Vec::new());
+        assert_eq!(failed["command"], "npm run dev");
+        assert!(failed["message"].as_str().unwrap().contains("exit code"), "{failed}");
+        let out: Vec<&str> = failed["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert!(out.iter().any(|l| l.contains("compiling")) && out.iter().any(|l| l.contains("boom-on-stderr")), "{out:?}");
+        // Reopening does not retry on its own; Retry does; a command fixes it, and is remembered.
+        assert_eq!(open(&mut a, &f.app)["changed"], false);
+        a.send(json!({"type": "devServer.setCommand", "command": "python3 server.py"}));
+        let ready = until(&mut a, "ready", &mut Vec::new());
+        assert_eq!(ready["source"], "override");
+        assert!(std::fs::read_to_string(_data.path.join("dev-commands.json")).unwrap().contains("python3 server.py"));
+        a.send(json!({"type": "devServer.command"}));
+        assert_eq!(a.wait_text("devServerCommand", Duration::from_secs(5))["override"], "python3 server.py");
+        d.shutdown();
+    }
+
+    #[test]
+    fn a_project_without_a_way_to_start_says_so() {
+        let f = fixture("{}", "");
+        let (d, _data) = daemon(&f);
+        let mut a = connect(&d);
+        open(&mut a, &f.app);
+        let failed = until(&mut a, "failed", &mut Vec::new());
+        assert!(failed["message"].as_str().unwrap().contains("Enter the command"), "{failed}");
+        assert!(failed["url"].is_null());
+        d.shutdown();
+    }
+
+    /// Starts the fixture's server on its own, the way a developer would in a terminal: in the project folder, its own group.
+    fn run_by_hand(f: &Fixture) -> (Child, u16) {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("python3").arg("server.py").current_dir(&f.app).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().unwrap();
+        let mut out = std::io::BufReader::new(c.stdout.take().unwrap());
+        let mut port = 0;
+        let mut line = String::new();
+        while port == 0 {
+            line.clear();
+            use std::io::BufRead;
+            assert!(out.read_line(&mut line).unwrap() > 0, "server printed no address");
+            if let Some(i) = line.find("localhost:") {
+                port = line[i + 10..].trim_start_matches("\u{1b}[1m").split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
+            }
+        }
+        std::mem::forget(out);
+        (c, port)
+    }
+
+    #[test]
+    fn a_server_that_already_runs_for_the_folder_is_used_and_never_stopped() {
+        let marker = tempdir::Dir::new().path.join("started");
+        let f = fixture(&format!(r#"{{"dev":"MARKER_FILE={} python3 server.py"}}"#, marker.display()), "");
+        let (mut child, port) = run_by_hand(&f);
+        let (d, _data) = daemon(&f);
+        let mut a = connect(&d);
+        open(&mut a, &f.app);
+        let ready = until(&mut a, "ready", &mut Vec::new());
+        assert_eq!((ready["how"].as_str(), ready["url"].as_str()), (Some("found"), Some(format!("http://127.0.0.1:{port}/").as_str())));
+        assert!(ready["command"].is_null());
+        assert!(!marker.exists(), "nothing was started");
+        // Restart refuses (not ours); stop forgets it; shutting down leaves it running.
+        a.send(json!({"type": "devServer.restart"}));
+        assert!(a.wait_text_or_error("error").contains("did not start"));
+        a.send(json!({"type": "devServer.stop"}));
+        a.wait_text("devServer", Duration::from_secs(5));
+        assert!(get(&format!("http://127.0.0.1:{port}/")).contains("fake dev"));
+        d.shutdown();
+        assert!(get(&format!("http://127.0.0.1:{port}/")).contains("fake dev"), "a found server outlives the service");
+        // SAFETY: kills the group of the process this test started.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_server_of_another_folder_is_not_taken() {
+        let f = fixture(r#"{"dev":"python3 server.py"}"#, "");
+        let g = fixture(r#"{"dev":"false"}"#, "");
+        let (mut child, port) = run_by_hand(&g);
+        let (d, _data) = daemon(&f);
+        let mut a = connect(&d);
+        open(&mut a, &f.app);
+        let ready = until(&mut a, "ready", &mut Vec::new());
+        assert_eq!(ready["how"], "started");
+        assert_ne!(url_port(ready["url"].as_str().unwrap()), port);
+        d.shutdown();
+        // SAFETY: kills the group of the process this test started.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = child.wait();
+    }
+
+    fn url_port(u: &str) -> u16 {
+        u.trim_end_matches('/').rsplit(':').next().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn switching_project_stops_what_the_service_started() {
+        let f = fixture(r#"{"dev":"python3 server.py"}"#, "");
+        let (other, other_page) = project();
+        let (d, _data) = daemon(&f);
+        let mut a = connect(&d);
+        open(&mut a, &f.app);
+        let ready = until(&mut a, "ready", &mut Vec::new());
+        let pid = output_pid(&mut a);
+        let url = ready["url"].as_str().unwrap().to_string();
+        assert!(alive(pid));
+        // Another project (with an address given) replaces it; the old server's group is killed, the page of the new one is untouched.
+        a.send(json!({"type": "project.open", "path": other.path, "devUrl": format!("http://127.0.0.1:{other_page}/")}));
+        a.wait_text("project", Duration::from_secs(5));
+        assert!(gone(pid), "the old project's server is gone");
+        assert!(TcpStream::connect(("127.0.0.1", url_port(&url))).is_err(), "nothing answers on the old address");
+        assert!(get(&format!("http://127.0.0.1:{other_page}/")).contains("200"));
+        d.shutdown();
+    }
+
+    #[test]
+    fn servers_left_by_a_crashed_service_are_reaped_at_start() {
+        use std::os::unix::process::CommandExt;
+        let f = fixture("{}", "");
+        let data = tempdir::Dir::new();
+        let script = "sleep 300";
+        let c = Command::new("/bin/sh").arg("-c").arg(script).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let pid = c.id();
+        std::fs::write(data.path.join("dev-pids.json"), serde_json::to_string(&[(pid, script)]).unwrap()).unwrap();
+        // A recorded pid whose command line is not ours is left alone.
+        let mut stranger = Command::new("sleep").arg("301").stdin(Stdio::null()).spawn().unwrap();
+        let mut recorded: Vec<(u32, &str)> = vec![(pid, script)];
+        recorded.push((stranger.id(), "sleep 300"));
+        std::fs::write(data.path.join("dev-pids.json"), serde_json::to_string(&recorded).unwrap()).unwrap();
+        let d = Daemon::start(Config { port: 0, data_dir: data.path.clone(), token: Some("sekrit".into()), login_shell: Some(f.shell.clone()), ..Config::default() }).unwrap();
+        let mut c = c;
+        let t = Instant::now();
+        while c.try_wait().unwrap().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(8), "the orphan was not killed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(alive(stranger.id()), "an unrelated process is not touched");
+        let _ = stranger.kill();
+        let _ = stranger.wait();
         d.shutdown();
     }
 }

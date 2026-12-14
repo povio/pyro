@@ -1,5 +1,5 @@
 //! `space-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
-//!   [--dev-token T] [--pyro PATH] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL] [--pairing-prompt]`
+//!   [--dev-token T] [--pyro PATH] [--login-shell PATH] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL] [--pairing-prompt]`
 //! `space-daemon install|uninstall|status|code [--data-dir DIR] [--port N] [--launch-agents-dir DIR] [--no-launchctl]`
 //!   (`install` also takes `--pyro PATH` and `--allow-origin ORIGIN`): the per-user LaunchAgent. Serves Pyro Space's frames to a browser canvas over a loopback WebSocket.
 
@@ -52,6 +52,7 @@ fn main() {
                 cfg.print_pairing = false;
             }
             "--pyro" => cfg.pyro = Some(val("--pyro").into()),
+            "--login-shell" => cfg.login_shell = Some(val("--login-shell").into()),
             "--project" => {
                 let p = val("--project").into();
                 cfg.project = Some((p, cfg.project.take().and_then(|x| x.1)));
@@ -71,8 +72,19 @@ fn main() {
         std::process::exit(1);
     });
     println!("space-daemon listening on 127.0.0.1:{} token {} data-dir {}", d.port, d.token, cfg.data_dir.display());
-    // Runs until killed; SIGTERM ends the process (the data-dir file is stale then, its pid says so).
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
+    // Runs until SIGTERM (launchd stopping the agent) or SIGINT: then the frames close and the dev servers this service started
+    // are stopped, so none is left behind. SIGKILL cannot be caught: the next start reaps those (`dev-pids.json`).
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    extern "C" fn on_signal(_: libc::c_int) {
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
+    }
+    while !STOP.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    d.shutdown();
 }

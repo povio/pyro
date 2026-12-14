@@ -11,11 +11,11 @@ Code: `crates/pyro-studio/src/daemon/` (`proto.rs`, `encode.rs`, `hub.rs`, `serv
 
 ```
 space-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
-              [--dev-token T] [--pyro PATH] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL] [--pairing-prompt]
+              [--dev-token T] [--pyro PATH] [--login-shell PATH] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL] [--pairing-prompt]
 space-daemon install|uninstall|status|code [--data-dir DIR] [--port N] [--launch-agents-dir DIR] [--no-launchctl]
 ```
 
-`--project` and `--dev-url` are optional: without them the service starts, serves `/health` and waits for a page to send `project.open`.
+`--project` and `--dev-url` are optional: without them the service starts, serves `/health` and waits for a page to send `project.open`. `--project` without `--dev-url` makes the service find or start the dev server (see "The dev server"). `--login-shell` names the shell whose environment dev servers get (default `$SHELL`, else `/bin/zsh`; tests pass a stub).
 
 ### Running it as a service (macOS)
 
@@ -144,8 +144,10 @@ What this does and does not stop:
 The service can start with no project. A page sends `project.open {path, devUrl?}` on every connect (the Design page sends the folder
 of the T3 Code project it is on), so it must be cheap and idempotent:
 
-* The dev URL is the one given, else the open project's own (same folder), else the one remembered for that folder in
-  `<data-dir>/projects.json` (mode 0600; a URL given is stored there). `devUrl: null` in the answer means none is known: the page asks the user.
+* The dev URL is the one given (stored in `<data-dir>/projects.json`, mode 0600, as the folder's address), else the open project's own
+  (same folder), else the remembered one **if it still answers** (a TCP connect). With none of them the service finds or starts the dev
+  server itself ("The dev server" below): the answer has `devUrl: null` and `devServer.status: "searching"`, and the address arrives later in
+  `devServer` and `projectChanged` events. Nobody has to type an address.
 * Same folder and same dev URL as now: `changed: false`, nothing else happens and nobody is told.
 * Otherwise the project starts over, in this order: the old project's States, the fork server and the frames that show them close
   (`states.changed {reset: true}`); the edit session is replaced (undo, redo and **unsaved edits are discarded**, their count is
@@ -153,6 +155,60 @@ of the T3 Code project it is on), so it must be cheap and idempotent:
   there is no dev URL (`framesChanged`). Everyone hears `projectChanged {project, discardedEdits}`, then `editApplied {kind:"reset", canUndo:false,
   canRedo:false, pending:0}` and `selectionChanged {path:null}` when there was history or a selection to clear.
 * A save (`commitEdits`) that is already running finishes against the folder it started with.
+
+## The dev server
+
+`project.open` returns at once. For a folder with no reachable address a thread (`daemon/dev.rs`, on the earlier app's dev-server manager
+`workspace/devserver.rs` in discover mode) does the following, and every step is pushed as an event. The project object everywhere
+(`welcome`, `project`, `projectChanged`) carries the current `devServer`.
+
+**State** (`devServer`): `{status, url, command, how, cwd, source, message, pid, output}`.
+`status` is `searching | starting | ready | failed | stopped`. `how`: `found` (already running, not ours; also a remembered address that still
+answers), `started` (the service started it), `manual` (an address was given). `command`/`cwd`/`source` say what was run and where it came from
+(`override`, `t3.json`, `package.json`, `workspace`). `message` is a sentence for the user on `failed`/`stopped`; `output` holds the last 30 lines on `failed`
+(ANSI stripped). `url` is the address of the page, with its path, when known.
+
+**Events** to every connection: `devServer {project, devServer}` on each change; `devServerOutput {lines}` with what the process prints
+while it runs (at most ten batches a second). When the address is known the service sets the project's `devUrl`, navigates its live frames
+to it and sends `projectChanged`; a page with no frames opens them then.
+
+**Requests**: `devServer.get` (answers `devServer`), `devServer.restart` (Retry: stop what we started and look again from the top; `error`
+for a found server, which is not ours to restart), `devServer.stop` (stops ours; a found one is only forgotten), `devServer.output {max?}`
+(answers `devServerOutput {lines}`, up to 500 lines), `devServer.setCommand {command: string|null}` (saves the folder's override in
+`<data-dir>/dev-commands.json`, mode 0600, stops what we started and runs it, skipping the search; `null` clears it and searches again),
+`devServer.command` (answers `devServerCommand {override, plan: {command, cwd, source}|null, error}`: what would run).
+
+**1. Find one that runs.** `lsof` lists every loopback (or wildcard) TCP listener. A listener counts when its process, or its parent or
+grandparent (an `npm run`/`sh -c` in front, never an interactive shell, `tmux`, `login`...), has its working directory inside the project
+folder. Each candidate gets `GET /` (0.5 s connect, 1.5 s read); ones that answer HTTP below 500 are kept, HTML before other content types,
+then ones started right in the folder before ones below it, then the lowest port. The address uses the bind address (`127.0.0.1`, `[::1]`;
+`localhost` for wildcard binds). Nothing is ever signalled. Skipped when a command was set explicitly.
+
+**2. Otherwise start one.** The command, first match wins: (a) the folder's saved override; (b) `t3.json` in the folder (T3 Code's project
+file: `scripts` is a list of `{name, command, icon?, previewUrl?, autoOpenPreview?, runOnWorktreeCreate?, runOnSettle?}`; it has no "dev"
+role, so the first script with a `previewUrl` that is not a setup/settle script, else the first whose name has the word `dev`, `serve`,
+`server`, `start`, `run` or `preview` and none of `build`, `test`, `lint`, `install`, `setup`, `deploy`, `format`, `typecheck`); (c) `package.json`
+scripts `dev`, then `start`, then `serve`, run as `bun run X` (`bun.lock`/`bun.lockb`), `pnpm run X` (`pnpm-lock.yaml`), `yarn X` (`yarn.lock`)
+or `npm run X`; (d) a monorepo (root `package.json` or workspace files, no script of its own): the one app that has such a script under `apps/`,
+else the only one under `apps/*`, `packages/*` or a direct subfolder, run in its folder with the lockfile's manager (the app's, else the root's); more than one
+is `failed` with a message naming them and asking to choose. When `node_modules` exists neither in the app nor in the root and the
+manifest has dependencies, `<manager> install` runs first (shown as `starting`). Nothing found: `failed`, "Enter the command to run".
+
+**3. Environment.** The service runs as a LaunchAgent with a minimal `PATH`, so once per service run it captures the user's login environment:
+`$SHELL -l -i -c 'echo BEGIN; env; echo END'` (stdin closed, 20 s limit, stderr dropped), keeping only what is between the markers, so greetings
+and rc-file noise do not matter. Interactive as well as login because version managers (nvm, asdf, mise, fnm) are set up in `.zshrc`. If that
+fails, the service's own environment with the usual tool directories appended to `PATH` is used. The command runs as `/bin/sh -c <command>`
+with exactly that environment (cleared first), `cwd` the project (or app) folder, its own process group, `BROWSER=none`, `FORCE_COLOR=0`, no
+stdin. No port is forced. The address is read from the output (ANSI stripped; the first `http(s)://localhost|127.0.0.1|[::1]|0.0.0.0:port` in
+a line, so a `Network:` line with a LAN address is ignored) and, when it prints none, from the listening ports of the process group and its
+descendants (`lsof`). `ready` is when that port accepts a connection; 180 s without one is `failed`. The process exiting is `failed`, with the output.
+
+**4. Lifecycle.** Only what the service started is stopped, always as a whole process group (`SIGTERM`, `SIGKILL` after three seconds); a
+found server is never signalled. Stopped: on a project switch (immediately, in the background, before the next open starts anything), on
+`devServer.stop`, on `devServer.restart`/`setCommand`, and on service shutdown. Reopening the same folder does not retry a `failed` or `stopped`
+server by itself (a page reconnecting would loop); `devServer.restart` does. After a crash the next start reads `<data-dir>/dev-pids.json` and
+kills the groups listed there, but only a group leader whose command line is still the recorded command. Keeping a started server alive
+across service restarts is not done: the server belongs to the service run that started it.
 
 ## Design view messages
 
@@ -162,7 +218,7 @@ Frames opened with `"keep": true` outlive their connection (the Design page reat
 
 | client -> daemon | reply |
 |---|---|
-| `project.open {path, devUrl?}` | `project {project:{root,devUrl}, changed, discardedEdits}`. `error` when `path` is not a folder. `project.get` just answers (`project: null` before the first open). Write-back needs it. See "Opening and switching projects". |
+| `project.open {path, devUrl?}` | `project {project:{root,devUrl,devServer}, changed, discardedEdits}`. `error` when `path` is not a folder. `project.get` just answers (`project: null` before the first open). Write-back needs it. See "Opening and switching projects". |
 | `subscribe {frame}` | `subscribed {frame}`, then pixels |
 | `navigate {url, frame?}` | `navigated {frames, url}` (no frame: all of them) |
 | `layers {frame}` | `layersList {frame, layers:[{path,depth,tag,id,classes,text,children}], generation}` |

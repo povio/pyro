@@ -8,7 +8,7 @@
 //! Git runs as the `git` program and GitHub through the `gh` program, so nothing here needs a
 //! token of its own. Every method blocks until done: call them off the main thread.
 
-mod devserver;
+pub(crate) mod devserver;
 pub(crate) mod git;
 mod project;
 
@@ -1712,7 +1712,7 @@ impl Manager {
         let Some(command) = project::dev_command(&t.dir, t.project.dev_command.as_deref()) else {
             return Err(WorkspaceError::DevServer { message: "This project has no dev command. Add a \"dev\" script to package.json, or set the command in the project's settings.".into() });
         };
-        let launch = Launch { install: project::install_command(&self.tools, &t.dir), dir: t.dir, command, path: self.tools.path.clone(), env: self.dev_env.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{project}/{workspace}")).cloned().unwrap_or_default() };
+        let launch = Launch { install: project::install_command(&self.tools, &t.dir), dir: t.dir, command, path: self.tools.path.clone(), env: self.dev_env.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{project}/{workspace}")).cloned().unwrap_or_default(), discover: false, clean_env: false };
         Ok(self.servers.start(&project, &workspace, launch))
     }
 
