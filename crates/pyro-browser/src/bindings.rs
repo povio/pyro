@@ -1103,8 +1103,8 @@ impl PageHooks for Hooks {
         // change leaves the child's `window.name` as it is (as in Chrome; WPT
         // nested-browsing-contexts/name-attribute).
         if attr != pyro_webapi::IframeAttribute::Name && attr != pyro_webapi::IframeAttribute::Sandbox {
-            if let Some(frame) = owner_host.frame(key) {
-                owner_host.queue_attributes(key, frame.loader_id);
+            if owner_host.frame(key).is_some() {
+                owner_host.queue_attributes(key, None);
             }
         }
     }

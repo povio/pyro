@@ -1692,7 +1692,7 @@ impl FrameHost {
                 }
                 self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| b.watch_network_idle(key, lid));
             } else {
-                self.queue_attributes(key, lid);
+                self.queue_attributes(key, Some(lid));
             }
             Ok(())
         })();
@@ -1780,14 +1780,14 @@ impl FrameHost {
     /// The lazy load check let the deferred iframe go: a queued attribute processing navigates it.
     pub(crate) fn approve_lazy_frame(&self, key: FrameKey, loader: LoaderId) {
         self.lazy_frames.borrow_mut().retain(|(k, _)| *k != key);
-        self.queue_attributes(key, loader);
+        self.queue_attributes(key, Some(loader));
         let ordinal = key
             .child
             .and_then(|id| self.children.borrow().get(&id).map(|c| c.nav.attributes_queued.get()))
             .unwrap_or(0);
         self.lazy_approved.borrow_mut().push((key, ordinal));
     }
-    pub fn queue_attributes(&self, key: FrameKey, loader: LoaderId) {
+    pub fn queue_attributes(&self, key: FrameKey, loader: Option<LoaderId>) {
         let Some(id) = key.child else { return };
         let parent = self.parent_key(key);
         let mut children = self.children.borrow_mut();
@@ -1832,7 +1832,7 @@ impl FrameHost {
                 doc.pending_frame_attributes -= 1;
                 doc.nav.attributes_run.set(doc.nav.attributes_run.get() + 1);
             }
-            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded, queued_sandbox, queued_user_activated);
+            b.process_iframe_attributes(key, loader.as_ref(), stops, nav_seq, completely_loaded, queued_sandbox, queued_user_activated);
             b.maybe_fire_load(parent);
         });
     }
@@ -4138,7 +4138,7 @@ impl Browser {
         );
         self.maybe_fire_load(key);
     }
-    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>, queued_user_activated: bool) {
+    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: Option<&LoaderId>, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>, queued_user_activated: bool) {
         let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
         // The cancel marker belongs to this queued processing: taken before any early return, so
         // a stale one cannot swallow a later lazy navigation of the frame.
@@ -4149,7 +4149,7 @@ impl Browser {
             (from_list || from_fragment, from_fragment)
         };
         let Some(frame) = host.frame(key).filter(|f| {
-            &f.loader_id == loader
+            loader.is_none_or(|l| &f.loader_id == l)
                 || f.unreachable.is_some()
                 || host.lazy_approved.borrow().iter().any(|(k, _)| *k == key)
         }) else {
@@ -4338,7 +4338,7 @@ impl Browser {
                 // frame stayed on that document).
                 if parent.origin != frame.origin {
                     if let Some(parent_dom) = parent.page_dom.clone() {
-                        let loader = loader.clone();
+                        let loader = frame.loader_id.clone();
                         self.sched.post(pyro_runtime::TaskSource::DomManipulation, move |b| {
                             // Not for a container removed since, or whose frame has begun
                             // another navigation (that one fires the load).
