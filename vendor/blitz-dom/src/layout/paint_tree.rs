@@ -2175,6 +2175,15 @@ impl BaseDocument {
         })
     }
 
+    /// pyro: whether `id` is kept in the top layer only for its `overlay` exit transition.
+    pub fn is_leaving_top_layer_overlay(&self, id: NodeId) -> bool {
+        self.nodes.get(id).is_some_and(|n| {
+            let s = n.element_state();
+            s.contains(style_dom::ElementState::TOPMOST_MODAL)
+                && !s.intersects(style_dom::ElementState::MODAL | style_dom::ElementState::POPOVER_OPEN)
+        })
+    }
+
     /// pyro: the elements of the top layer that are in the
     /// document, bottom first.
     pub fn top_layer_nodes(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
