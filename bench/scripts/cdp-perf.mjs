@@ -490,8 +490,8 @@ const SCENARIOS = [
     },
   },
   {
-    name: 'dom.restyle.paintOnly',
-    group: 'dom',
+    name: 'hotpath.restyle.paintOnly',
+    group: 'hotpath',
     what: 'Paint-only class toggle across 2000 elements followed by layout rect reads (preserves box cache)',
     iterations: 100,
     setup: async (env) => {
@@ -514,8 +514,8 @@ const SCENARIOS = [
     },
   },
   {
-    name: 'dom.listeners.500',
-    group: 'dom',
+    name: 'hotpath.listeners.500',
+    group: 'hotpath',
     what: 'Add and remove 500 event listeners on window',
     iterations: 40,
     setup: async (env) => {
@@ -538,8 +538,8 @@ const SCENARIOS = [
     },
   },
   {
-    name: 'dom.shadow.mutate',
-    group: 'dom',
+    name: 'hotpath.shadow.mutate',
+    group: 'hotpath',
     what: 'In-place text mutation on a 2000-row document that hosts a shadow root, then rect read',
     iterations: 100,
     setup: async (env) => {
@@ -562,8 +562,8 @@ const SCENARIOS = [
     },
   },
   {
-    name: 'dom.adopted.mutate',
-    group: 'dom',
+    name: 'hotpath.adopted.mutate',
+    group: 'hotpath',
     what: 'Attribute mutation + layout read on a 2000-row document with adoptedStyleSheets',
     iterations: 100,
     setup: async (env) => {

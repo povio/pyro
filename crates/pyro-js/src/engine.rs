@@ -461,30 +461,7 @@ pub fn process_footprint() -> Option<u64> {
         // SAFETY: filled in when the call succeeds.
         (done == 0).then(|| unsafe { info.assume_init() }.fields[RI_PHYS_FOOTPRINT])
     }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
-            for prefix in ["RssAnon:", "Rss:"] {
-                if let Some(kb) = text.lines().find_map(|line| {
-                    let rest = line.strip_prefix(prefix)?;
-                    rest.split_whitespace().next()?.parse::<u64>().ok()
-                }) {
-                    return Some(kb.saturating_mul(1024));
-                }
-            }
-        }
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
-                // SAFETY: sysconf(_SC_PAGESIZE) has no preconditions.
-                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-                if page_size > 0 {
-                    return Some(pages.saturating_mul(page_size as u64));
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     {
         None
     }
