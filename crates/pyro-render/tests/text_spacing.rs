@@ -243,3 +243,12 @@ fn text_fit_scales_lines_to_their_width() {
     let want: [[f64; 2]; 7] = [[40.0, 80.0], [200.0, 200.0], [40.0, 80.0], [100.0, 200.0], [60.0, 120.0], [20.0, 40.0], [40.0, 60.0]];
     assert_near(&fits.concat(), &want.concat());
 }
+
+#[test]
+fn min_content_drops_trailing_autospace_at_soft_break() {
+    let b = boxes(
+        "<div id=a style='width:min-content;display:inline-block'>国国AAAA国国</div><div id=b style='width:min-content;display:inline-block'>国国<br>AAAA<br>国国</div>",
+        &["a", "b"],
+    );
+    assert_near(&[b[0].width], &[b[1].width]);
+}

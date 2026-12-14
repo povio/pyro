@@ -467,12 +467,7 @@ impl<B: Brush> LayoutData<B> {
     /// pyro: the space `text-autospace` added after the shaped cluster at `cluster`, or 0.
     #[inline]
     pub(crate) fn trailing_autospace(&self, cluster: u32) -> f32 {
-        if self.autospace.is_empty() {
-            return 0.0;
-        }
-        self.autospace
-            .binary_search_by_key(&cluster, |&(index, _)| index)
-            .map_or(0.0, |found| self.autospace[found].1)
+        trailing_autospace_in(&self.autospace, cluster)
     }
 
     /// pyro: mutable access to `shaped_text` (copy-on-write when shared with `BuildCache`).
@@ -800,6 +795,18 @@ struct ContentWidthsMeasurer {
     last_letter: Option<(u16, f32, bool, bool, bool)>,
     /// pyro: trailing letter-spacing of the current min-content fragment (cleared on `soft_break`).
     min_last_letter: Option<(f32, bool)>,
+    /// pyro: `text-autospace` after the last cluster of the current min-content fragment.
+    min_last_autospace: f32,
+}
+
+#[inline]
+fn trailing_autospace_in(autospace: &[(u32, f32)], cluster: u32) -> f32 {
+    if autospace.is_empty() {
+        return 0.0;
+    }
+    autospace
+        .binary_search_by_key(&cluster, |&(index, _)| index)
+        .map_or(0.0, |found| autospace[found].1)
 }
 
 /// pyro: whether a line may wrap before the content that `items` starts with: text with a soft
@@ -851,6 +858,7 @@ impl ContentWidthsMeasurer {
             after_anywhere: false,
             last_letter: None,
             min_last_letter: None,
+            min_last_autospace: 0.0,
         }
     }
 
@@ -897,9 +905,10 @@ impl ContentWidthsMeasurer {
             Some((letter, false)) => letter,
             _ => 0.0,
         };
+        let autospace = core::mem::take(&mut self.min_last_autospace);
         self.min_width = self
             .min_width
-            .max(self.running_min_width - self.running_hanging_whitespace - trim);
+            .max(self.running_min_width - self.running_hanging_whitespace - trim - autospace);
         self.running_min_width = self.soft_indent;
         self.line_indent = self.soft_indent;
     }
@@ -916,13 +925,14 @@ impl ContentWidthsMeasurer {
             Some((letter, false)) => letter,
             _ => 0.0,
         };
+        let autospace = core::mem::take(&mut self.min_last_autospace);
         let max_trim = match self.last_letter.take() {
             Some((_, letter, _, hangs, _)) if !hangs || self.hangs_conditionally => letter,
             _ => 0.0,
         };
         self.min_width = self
             .min_width
-            .max(self.running_min_width - self.running_hanging_whitespace - self.running_end_hang - min_trim);
+            .max(self.running_min_width - self.running_hanging_whitespace - self.running_end_hang - min_trim - autospace);
         if !self.hangs_conditionally {
             self.running_max_width -= self.running_hanging_whitespace;
         }
@@ -962,6 +972,7 @@ impl ContentWidthsMeasurer {
                             &layout_data.hang_classes,
                             layout_data.last_content_cluster,
                             layout_data.shaped_text.runs()[item.index].shaped_clusters_range.start,
+                            &layout_data.autospace,
                         );
                     } else {
                         self.measure_text_run::<B, true>(
@@ -973,6 +984,7 @@ impl ContentWidthsMeasurer {
                             &layout_data.hang_classes,
                             layout_data.last_content_cluster,
                             layout_data.shaped_text.runs()[item.index].shaped_clusters_range.start,
+                            &layout_data.autospace,
                         );
                     }
                 }
@@ -1083,6 +1095,7 @@ impl ContentWidthsMeasurer {
         hang_classes: &[u8],
         last_content_cluster: u32,
         run_cluster_start: u32,
+        autospace: &[(u32, f32)],
     ) {
         let clusters = slice.shaped_clusters();
         // The cluster index at which nothing has been placed on the current line yet, if any.
@@ -1227,6 +1240,7 @@ impl ContentWidthsMeasurer {
             if !atom_zero_width && clusters.get(i + 1).is_none_or(|next| next.is_grapheme_start()) {
                 self.last_letter = Some((cluster.style_index, atom_letter, false, hangs, atom_cursive));
                 self.min_last_letter = Some((atom_letter, hangs));
+                self.min_last_autospace = trailing_autospace_in(autospace, run_cluster_start + i as u32);
             }
         }
         // pyro: zero-advance clusters at the start of a line (an empty text item before an atomic
@@ -1259,6 +1273,7 @@ impl ContentWidthsMeasurer {
         self.running_max_width += inline_box.width;
         self.last_letter = Some((style_index, 0.0, true, false, false));
         self.min_last_letter = Some((0.0, false));
+        self.min_last_autospace = 0.0;
         self.line_has_content = true;
         self.hard_line_has_content = true;
         if wraps && followed_by_inline_content {
